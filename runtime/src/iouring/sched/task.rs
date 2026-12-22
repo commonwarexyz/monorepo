@@ -2959,32 +2959,37 @@ mod loom_tests {
         foreign_pushes(2, 1, spin, Some(3));
     }
 
-    /// A pair pushed from outside the pool racing two workers' parks is never
-    /// lost, and each runnable runs once. The pusher runs neither, so a lost
-    /// wake leaves both workers parked with work queued, which loom reports
-    /// as a deadlock.
+    /// A pair pushed from outside the pool wakes a second worker while the
+    /// first it claims cannot run.
+    ///
+    /// Worker one is published idle before the push, so the pair claims it
+    /// first. It is held in its wait until both runnables have run, and keeps
+    /// the count the claim brings, so no return of a count can hand the search
+    /// on. Only worker two, whose park races the push, can run them. If the
+    /// pair does not wake it once it has parked, it stays parked with work
+    /// queued, which loom reports as a deadlock.
     #[test]
-    fn test_pair_racing_two_parks_is_never_lost() {
+    fn test_pair_wakes_a_second_worker_racing_its_park() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let (pool, mut parkers) = pool(3);
-            parkers.remove(0);
+            let (pool, parkers) = pool(3);
+            let [_p0, _p1, p2] = parker_array(parkers);
             let set = Arc::new(Tasks::new(3));
             let completed = Arc::new(AtomicUsize::new(0));
-            let peers: Vec<_> = parkers
-                .into_iter()
-                .zip(1..)
-                .map(|(parker, index)| {
-                    let (pool, set, completed) = (pool.clone(), set.clone(), completed.clone());
-                    thread::spawn(move || {
-                        let mut ready = pool.queue(index).owner();
-                        work(
-                            &pool, &set, &mut ready, &parker, index, &completed, 2, false,
-                        );
-                    })
-                })
-                .collect();
+
+            // Worker one waits for a wake.
+            let r1 = pool.queue(1).owner();
+            let mut held = Searcher::new(&pool, 1);
+            assert_eq!(held.prepare_park(&r1), Park::Wait);
+
+            let peer = thread::spawn({
+                let (pool, set, completed) = (pool.clone(), set.clone(), completed.clone());
+                move || {
+                    let mut ready = pool.queue(2).owner();
+                    work(&pool, &set, &mut ready, &p2, 2, &completed, 2, false);
+                }
+            });
 
             let (first_task, first) = Task::new(async {}, &set, std::sync::Arc::downgrade(&pool));
             let (second_task, second) = Task::new(async {}, &set, std::sync::Arc::downgrade(&pool));
@@ -2992,14 +2997,19 @@ mod loom_tests {
             assert!(set.insert(second_task.clone()).is_ok());
             pool.inject_pair(first, second);
 
-            for peer in peers {
-                peer.join().unwrap();
-            }
+            // Worker two runs each runnable once while worker one still holds
+            // the claim's count.
+            peer.join().unwrap();
             assert_eq!(completed.load(Ordering::Relaxed), 2);
             assert_eq!(refs(&first_task.state), 1);
             assert_eq!(refs(&second_task.state), 1);
-            assert_eq!(pool.idle().search_count(), 0);
             assert!(!pool.has_global());
+            assert_eq!(pool.idle().search_count(), 1);
+
+            // Worker one resumes and returns it.
+            held.finish_park();
+            held.leave_search();
+            assert_eq!(pool.idle().search_count(), 0);
         });
     }
 
