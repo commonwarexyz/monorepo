@@ -6781,6 +6781,7 @@ pub fn restart_restores_reported_finalization_after_interrupted_sync<H: TestHarn
 /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5831.
 ///
 /// A prune followed by a restart with a walkback block as the floor preserves ordered delivery.
+#[cfg(test)]
 pub fn issue_5831_regression<H: TestHarness>(gap: bool) {
     const PREFIX: &str = "pruned-walkback-floor";
     let runner = deterministic::Runner::timed(Duration::from_secs(30));

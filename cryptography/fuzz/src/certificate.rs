@@ -99,7 +99,7 @@ mod multisig_scheme {
 /// A cryptographic setting: how to build a committee, derive subjects, and corrupt a certificate.
 pub trait Fixture {
     /// Concrete certificate scheme exercised by this setting.
-    type Scheme: CertScheme + CertSigner + UnboundedCodec;
+    type Scheme: CertSigner + UnboundedCodec;
 
     /// Whether the scheme benefits from batch verification (cross-checked against the trait).
     const BATCHABLE: bool;

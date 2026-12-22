@@ -847,14 +847,16 @@ fn tamper<V: Params>(state: &mut State<V>, record: u8, change: Change) {
 
 /// Expected result of assembling `signers` into a certificate for `n` participants.
 fn expected_assembly(signers: &[Participant], n: usize) -> Result<Vec<Participant>, AssemblyError> {
-    if let Some(&unknown) = signers.iter().find(|s| s.get() as usize >= n) {
-        return Err(AssemblyError::UnknownSigner(unknown));
+    let mut seen = BTreeSet::new();
+    for &signer in signers {
+        if signer.get() as usize >= n {
+            return Err(AssemblyError::UnknownSigner(signer));
+        }
+        if !seen.insert(signer) {
+            return Err(AssemblyError::DuplicateSigner(signer));
+        }
     }
-    let mut sorted = signers.to_vec();
-    sorted.sort();
-    if let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
-        return Err(AssemblyError::DuplicateSigner(pair[0]));
-    }
+    let sorted: Vec<_> = seen.into_iter().collect();
     let quorum = quorum(n);
     let found = u32::try_from(sorted.len()).expect("few signers");
     if found < quorum {
