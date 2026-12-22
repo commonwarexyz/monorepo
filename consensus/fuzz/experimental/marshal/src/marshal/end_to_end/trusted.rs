@@ -63,7 +63,7 @@ use commonware_consensus_fuzz_core::{
     utils::{Partition, SetPartition, apply_partition},
 };
 use commonware_cryptography::{
-    Digestible, certificate::Scheme as CertificateScheme, sha256::Digest as Sha256Digest,
+    Digestible, certificate::Attester as CertificateScheme, sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Clock as _, Supervisor as _, deterministic};

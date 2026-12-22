@@ -984,9 +984,9 @@ impl State {
         self.ready_queue.compact(&self.waiters, queued);
     }
 
-    /// Stage operation SQEs in FIFO order, returning whether an SQ flush is
-    /// needed. A request whose deadline is at or before `latest_due` times
-    /// out instead of staging.
+    /// Stage ready requests. Network I/O can pass storage requests waiting
+    /// for capacity. Requests due by `latest_due` time out before staging.
+    /// Returns `true` if a full SQ blocks the next request.
     fn stage_ready_requests(
         &mut self,
         submission_queue: &mut SubmissionQueue<'_>,

@@ -54,6 +54,7 @@
 //! metadata they write to the operation log. For example, if byte values are limited to 4096 bytes,
 //! check the length of the final value before adding it to a batch. A commit can succeed with an
 //! out-of-bounds value. Reads, proofs, and recovery can then fail when they decode it.
+//! A successful open does not guarantee that every retained value was decoded.
 //! [Compact databases](compact) apply the same requirement to commit metadata in their witnesses.
 //!
 //! [`codec_config`]: crate::journal::contiguous::variable::Config#structfield.codec_config
@@ -63,7 +64,9 @@
 //! `commit()` makes applied state durable. `start_sync()` is its pipelined form, which also
 //! tries to advance the recovery watermark to bound startup recovery. `sync()` makes applied state
 //! durable and advances the operation journal's recovery watermark. Full databases rebuild their
-//! Merkle digests from retained operations at every startup.
+//! Merkle digests by hashing the retained operation encodings at every startup.
+//! For proofs and replay to agree, re-encoding a decoded key or value must reproduce the bytes
+//! the log holds, including writes from earlier versions.
 //!
 //! # Initialization bounds
 //!
@@ -101,7 +104,7 @@
 //!   Ranges](https://github.com/opentimestamps/opentimestamps-server/blob/master/doc/merkle-mountain-range.md)
 
 use crate::{
-    Context,
+    Context, Error as StorageError,
     index::{Cursor, Unordered as Index},
     journal::{
         Error as JournalError,
@@ -458,6 +461,18 @@ pub enum Error<F: Family> {
     /// The payload is the requested or selected operation count, not its inactivity floor.
     #[error("historical floor pruned for size: {0}")]
     HistoricalFloorPruned(Location<F>),
+}
+
+impl<F: Family> StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
 
 impl<F: Family> From<authenticated::Error<F>> for Error<F> {

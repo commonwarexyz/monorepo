@@ -17,6 +17,7 @@ use crate::{
             operation::{Operation, update::Update},
         },
         metrics::Metrics,
+        operation::KeyConfig,
         sync,
     },
 };
@@ -51,7 +52,7 @@ where
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     let hasher = qmdb::hasher::<H>();
 
@@ -97,7 +98,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     type Family = F;
     type Context = E;
@@ -144,7 +145,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     async fn from_sync_result(
         context: E,

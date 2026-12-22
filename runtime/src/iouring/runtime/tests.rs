@@ -5030,7 +5030,7 @@ fn test_direct_reads_outlive_their_origin_worker() {
         // The reads were never observed while their origin lived, so they
         // report closure.
         let result = thread::spawn(move || block_on(handle)).join().unwrap();
-        assert!(matches!(result, Err(Error::ReadFailed)));
+        assert!(matches!(result, Err(Error::Closed)));
 
         // First observed after the runner shut down.
         blob.start_read_many(&RANGES, ReadOptions::DONT_CACHE).await
@@ -5038,7 +5038,7 @@ fn test_direct_reads_outlive_their_origin_worker() {
 
     // The runner shut down before the handle was first polled, so it reports
     // closure.
-    assert!(matches!(block_on(unobserved), Err(Error::ReadFailed)));
+    assert!(matches!(block_on(unobserved), Err(Error::Closed)));
 }
 
 /// Worker zero must close the dedicated gate and blocking pool before closing

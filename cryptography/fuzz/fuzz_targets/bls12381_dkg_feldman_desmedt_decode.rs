@@ -490,8 +490,8 @@ fn decode_kind(
     };
     let round = round(players, acks);
     let max = NonZeroU32::new(limit).unwrap();
-    let quorum = N3f1::quorum(players);
-    let too_many_reveals = players - acks > N3f1::max_faults(players);
+    let quorum = N3f1::quorum(commonware_utils::NZU32!(players));
+    let too_many_reveals = players - acks > N3f1::max_faults(commonware_utils::NZU32!(players));
     let dealer = round.keys[0].public_key();
     match kind {
         Kind::Output => {

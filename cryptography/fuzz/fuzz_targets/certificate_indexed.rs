@@ -25,8 +25,8 @@ use commonware_codec::{Decode, Encode, EncodeSize, Read};
 use commonware_cryptography::{
     bls12381::primitives::variant::MinPk,
     certificate::{
-        Provider, Roster, Scheme as _, ScopeCfg as _, Scoped, UnboundedCodec, Verifier,
-        indexed::Index,
+        Attester as _, Provider, Roster, ScopeCfg as _, Scoped, Signer as _, UnboundedCodec,
+        Verifier, indexed::Index,
     },
     sha256::Digest as Sha256Digest,
 };
@@ -277,7 +277,9 @@ impl<F: Fixture> Committee<F> {
     /// Assembles a certificate from the first quorum of participants plus those in `extra`.
     fn assemble(&self, extra: u16, message: &[u8]) -> CertOf<F> {
         let n = self.signers.len();
-        let quorum = N3f1::quorum(n) as usize;
+        let quorum = N3f1::quorum(commonware_utils::NZU32!(
+            u32::try_from(n).expect("committee size fits in u32")
+        )) as usize;
         let attestations: Vec<_> = (0..n)
             .filter(|&i| i < quorum || (i < 16 && extra & (1 << i) != 0))
             .map(|i| {
@@ -335,8 +337,8 @@ fn fuzz(input: FuzzInput) {
             .max(BlsScheme::max_certificate_size(n))
     );
     assert_eq!(
-        <indexed::Verifier as Verifier>::Faults::quorum(n),
-        N3f1::quorum(n)
+        <indexed::Verifier as Verifier>::Faults::quorum(commonware_utils::NZU32!(n)),
+        N3f1::quorum(commonware_utils::NZU32!(n))
     );
 
     let index = Index::new();

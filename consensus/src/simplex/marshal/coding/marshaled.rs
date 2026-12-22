@@ -123,7 +123,7 @@ use commonware_codec::Codec;
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Roster, Scheme as CertificateScheme},
+    certificate::{Attester, Provider, Roster},
 };
 use commonware_macros::select;
 use commonware_parallel::Strategy;
@@ -1243,10 +1243,7 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<
-            Scope = Epoch,
-            Verifier: CertificateVerifier<Commitment<B, C, H>> + CertificateScheme,
-        >,
+    Z: Provider<Scope = Epoch, Verifier: CertificateVerifier<Commitment<B, C, H>> + Attester>,
     S: Strategy,
     ES: Epocher,
 {

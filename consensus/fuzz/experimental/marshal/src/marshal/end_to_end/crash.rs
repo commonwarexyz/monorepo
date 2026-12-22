@@ -168,7 +168,9 @@ impl Crash {
 /// The honest nodes that `cut` leaves on a side without a quorum.
 fn isolated(cut: &SetPartition) -> Vec<usize> {
     let nodes = NUM_VALIDATORS as usize;
-    let quorum = N3f1::quorum(nodes) as usize;
+    let quorum = N3f1::quorum(commonware_utils::NZU32!(
+        u32::try_from(nodes).expect("committee size fits in u32")
+    )) as usize;
     (0..nodes)
         .filter(|node| *node != BYZANTINE_IDX)
         .filter(|node| {

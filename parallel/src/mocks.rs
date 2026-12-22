@@ -4,6 +4,8 @@
 //! cannot tell which shape it ran. An [`Explorer`] chooses each shape by a fixed rule, and
 //! [`explore`] runs a closure under serial, most parallel, and seeded mixtures of shapes.
 
+#[cfg(all(target_os = "linux", not(miri)))]
+pub use crate::topology::worker_cpu_masks;
 use crate::{
     Batches, Grid, Rayon, Sequential, Strategy, ThreadPool, Tiles, rayon::ThreadPoolBuilder,
 };

@@ -11,7 +11,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Signer as _, Verifier as _,
-    certificate::{AssemblyError, Attestation, Scheme as _, Subject, Verifier as _},
+    certificate::{AssemblyError, Attestation, Attester as _, Signer as _, Subject, Verifier as _},
     sha256::Digest as Sha256Digest,
 };
 use commonware_cryptography_fuzz::fixed_bytes::check_array;

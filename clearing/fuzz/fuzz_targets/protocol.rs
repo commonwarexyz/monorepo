@@ -74,7 +74,7 @@ use commonware_clearing::bajillion::{
 use commonware_codec::{Codec, Decode, DecodeExt as _, Encode, RangeCfg, Write, varint::UInt};
 use commonware_cryptography::{
     Digest as _, Digestible as _, Hasher as _, Sha256, Signer as _, Verifier as _,
-    certificate::{self, Scheme as _},
+    certificate::{self, Attester as _, Signer as _},
     ed25519::{PrivateKey, PublicKey, Signature},
     sha256::Digest,
 };

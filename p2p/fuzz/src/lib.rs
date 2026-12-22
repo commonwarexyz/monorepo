@@ -207,10 +207,10 @@ fn selected(topo: &Topology, id: PeerId, keys: u16) -> ed25519::PublicKey {
 
 /// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and
 /// CUPS V1.
-fn legacy(
+fn keyed_entry(
     signer: &ed25519::PrivateKey,
 ) -> cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>> {
-    handshake(signer, 1).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+    handshake(signer, 1).keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1)
 }
 
 /// Information about a peer in the network.
@@ -343,7 +343,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 peer.topo.peers[0].address.into(),
-                legacy(&peer.info.signer).suite(&()),
+                keyed_entry(&peer.info.signer).suite(&()),
             )]
         } else {
             Vec::new()
@@ -379,7 +379,7 @@ impl NetworkScheme for Discovery {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
+            oracle.track(index as u64, keyed_entry(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -408,7 +408,7 @@ impl NetworkScheme for Discovery {
             .map(|&id| topo.peers[id as usize].public_key.clone())
             .try_collect()
             .expect("public keys are unique");
-        let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_pks));
+        let _ = oracle.track(index, keyed_entry(&topo.peers[0].signer).peers(peer_pks));
     }
 
     async fn rotate_keys<'a>(
@@ -470,7 +470,7 @@ impl NetworkScheme for Lookup {
         for index in 0..peer.topo.tracked_peer_sets.get() {
             oracle.track(
                 index as u64,
-                legacy(&peer.info.signer).peers(
+                keyed_entry(&peer.info.signer).peers(
                     Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
                 ),
             );
@@ -485,7 +485,7 @@ impl NetworkScheme for Lookup {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
+            oracle.track(index as u64, keyed_entry(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -517,7 +517,7 @@ impl NetworkScheme for Lookup {
             })
             .try_collect()
             .expect("public keys are unique");
-        oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_list));
+        oracle.track(index, keyed_entry(&topo.peers[0].signer).peers(peer_list));
     }
 
     async fn rotate_keys<'a>(

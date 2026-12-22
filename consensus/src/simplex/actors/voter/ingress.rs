@@ -7,13 +7,13 @@ use crate::{
     types::{Round as Rnd, View},
 };
 use commonware_actor::mailbox::{Overflow, Policy, Sender};
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Verifier};
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use std::collections::VecDeque;
 use tracing::{Span, info_span};
 
 /// Messages sent to the [super::actor::Actor].
-pub enum Message<S: Scheme, D: Digest> {
+pub enum Message<S: Verifier, D: Digest> {
     /// Leader's proposal from batcher.
     Proposal {
         /// The span carried with this message.
@@ -39,7 +39,7 @@ pub enum Message<S: Scheme, D: Digest> {
     },
 }
 
-impl<S: Scheme, D: Digest> Message<S, D> {
+impl<S: Verifier, D: Digest> Message<S, D> {
     /// Returns the message view used for pruning and deduplication.
     pub(crate) fn view(&self) -> View {
         match self {
@@ -69,12 +69,12 @@ impl<S: Scheme, D: Digest> Message<S, D> {
 }
 
 /// Pending voter messages retained after the mailbox fills.
-pub struct Pending<S: Scheme, D: Digest> {
+pub struct Pending<S: Verifier, D: Digest> {
     finalization: Option<Message<S, D>>,
     messages: VecDeque<Message<S, D>>,
 }
 
-impl<S: Scheme, D: Digest> Default for Pending<S, D> {
+impl<S: Verifier, D: Digest> Default for Pending<S, D> {
     fn default() -> Self {
         Self {
             finalization: None,
@@ -83,7 +83,7 @@ impl<S: Scheme, D: Digest> Default for Pending<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Overflow<Message<S, D>> for Pending<S, D> {
+impl<S: Verifier, D: Digest> Overflow<Message<S, D>> for Pending<S, D> {
     fn is_empty(&self) -> bool {
         self.finalization.is_none() && self.messages.is_empty()
     }
@@ -108,7 +108,7 @@ impl<S: Scheme, D: Digest> Overflow<Message<S, D>> for Pending<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Policy for Message<S, D> {
+impl<S: Verifier, D: Digest> Policy for Message<S, D> {
     type Overflow = Pending<S, D>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -210,11 +210,11 @@ impl<S: Scheme, D: Digest> Policy for Message<S, D> {
 }
 
 #[derive(Clone)]
-pub struct Mailbox<S: Scheme, D: Digest> {
+pub struct Mailbox<S: Verifier, D: Digest> {
     sender: Sender<Message<S, D>>,
 }
 
-impl<S: Scheme, D: Digest> Mailbox<S, D> {
+impl<S: Verifier, D: Digest> Mailbox<S, D> {
     /// Create a new mailbox.
     pub const fn new(sender: Sender<Message<S, D>>) -> Self {
         Self { sender }

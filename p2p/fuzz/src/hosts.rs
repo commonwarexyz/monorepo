@@ -31,7 +31,7 @@
 use crate::{
     Discovery, FuzzInput as BaseInput, KEYS, Lookup, MAX_INDEX, MAX_MSG_SIZE,
     MAX_SLEEP_DURATION_MS, NetworkOperation, NetworkScheme, PeerCtx, PeerId, PeerInfo, PeerNetwork,
-    SEQUENCE_SIZE, SETTLE, TRACKED_PEER_SETS, Topology, handshake, legacy, selected,
+    SEQUENCE_SIZE, SETTLE, TRACKED_PEER_SETS, Topology, handshake, keyed_entry, selected,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::codec::FixedSize;
@@ -389,7 +389,7 @@ impl HostScheme for Lookup {
         secondary: &'a [PeerId],
     ) {
         let peers = TrackedPeers::new(addressed(topo, primary), addressed(topo, secondary));
-        oracle.track(index, legacy(&topo.peers[0].signer).peers(peers));
+        oracle.track(index, keyed_entry(&topo.peers[0].signer).peers(peers));
     }
 }
 
@@ -461,7 +461,7 @@ impl HostScheme for Discovery {
         secondary: &'a [PeerId],
     ) {
         let peers = TrackedPeers::new(named(topo, primary), named(topo, secondary));
-        let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peers));
+        let _ = oracle.track(index, keyed_entry(&topo.peers[0].signer).peers(peers));
     }
 }
 

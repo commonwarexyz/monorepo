@@ -25,10 +25,9 @@ use commonware_cryptography::{
     sha256::Digest as Sha256Digest,
 };
 use commonware_cryptography_wots_c::{
-    LABEL_LEN, SEED_LEN, Variant, WotsCBlake3W16,
+    LABEL_LEN, SEED_LEN, TreeLayout, Variant, WotsCBlake3W16,
     consensus::{
-        Certificate as WotsCCertificate, Epoch2p10Roots4, EpochConfig, EpochRoots, EpochTree,
-        VoteSignature,
+        Certificate as WotsCCertificate, EpochConfig, EpochRoots, EpochTree, VoteSignature,
     },
 };
 use commonware_math::algebra::Random as _;
@@ -256,7 +255,7 @@ where
 
     /// The one-time slot a signature spent, for a scheme with one-time slots.
     fn signature_slot(
-        _signature: &<Self::Scheme as certificate::Scheme>::Signature,
+        _signature: &<Self::Scheme as certificate::Attester>::Signature,
     ) -> Option<u64> {
         None
     }
@@ -516,7 +515,7 @@ impl Simplex for SimplexCertificateMockByzantineFirstLeader {
 }
 
 /// The WOTS+C epoch tree of [`SimplexWotsC`].
-pub type WotsCEpoch = Epoch2p10Roots4;
+pub type WotsCEpoch = TreeLayout<4, 8>;
 
 /// What a WOTS+C committee keeps across runs, in participant order: tree seeds and registered
 /// roots. It holds no signer, so no slot is spent across runs.
@@ -685,7 +684,7 @@ mod tests {
         simplex::mocks::application::Certifier,
         types::{Epoch, Round, TermLength, ViewDelta},
     };
-    use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
+    use commonware_cryptography_wots_c::TreeLayout;
     use commonware_utils::{NZU32, TryCollect, ordered::Set};
 
     #[test]
@@ -710,10 +709,10 @@ mod tests {
     /// signer with every slot unspent.
     #[test]
     fn a_wots_c_restart_rebuilds_the_signer_with_every_slot_unspent() {
-        let keys = WotsCKeys::<Epoch2p4Roots2>::generate(4);
+        let keys = WotsCKeys::<TreeLayout<2, 3>>::generate(4);
         assert_eq!(
             keys.participants(),
-            WotsCKeys::<Epoch2p4Roots2>::generate(4).participants()
+            WotsCKeys::<TreeLayout<2, 3>>::generate(4).participants()
         );
         let signers = keys.signers(b"wots-c-restart");
         signers[1].recover_slot(5);
@@ -733,7 +732,7 @@ mod tests {
     #[test]
     fn a_threshold_vrf_setup_ignores_the_input() {
         use commonware_consensus::simplex::types::Subject;
-        use commonware_cryptography::certificate::{Attestation, Scheme as _};
+        use commonware_cryptography::certificate::{Attestation, Attester as _, Signer as _};
         use commonware_parallel::Sequential;
         use commonware_runtime::Runner as _;
         use commonware_utils::test_rng;

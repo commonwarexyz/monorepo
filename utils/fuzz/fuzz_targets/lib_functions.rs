@@ -10,7 +10,7 @@ use commonware_utils::{
 };
 use libfuzzer_sys::fuzz_target;
 use std::{
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     time::{Duration, SystemTime},
 };
 
@@ -38,10 +38,10 @@ enum FuzzInput {
         split_bits: u32,
     },
     MaxFaults {
-        n: u32,
+        n: NonZeroU32,
     },
     Quorum {
-        n: u32,
+        n: NonZeroU32,
     },
     Union {
         a: Vec<u8>,
@@ -205,40 +205,34 @@ fn fuzz(input: FuzzInput) {
         }
 
         FuzzInput::MaxFaults { n } => {
-            if n == 0 {
-                return;
-            }
             let n3f1_faults = N3f1::max_faults(n);
-            assert_eq!(n3f1_faults, (n - 1) / 3);
+            assert_eq!(n3f1_faults, (n.get() - 1) / 3);
 
             let n3f1_quorum = N3f1::quorum(n);
-            assert_eq!(n3f1_quorum + n3f1_faults, n);
-            assert!(2 * u64::from(n3f1_quorum) > u64::from(n) + u64::from(n3f1_faults));
+            assert_eq!(n3f1_quorum + n3f1_faults, n.get());
+            assert!(2 * u64::from(n3f1_quorum) > u64::from(n.get()) + u64::from(n3f1_faults));
 
             let n5f1_faults = N5f1::max_faults(n);
-            assert_eq!(n5f1_faults, (n - 1) / 5);
+            assert_eq!(n5f1_faults, (n.get() - 1) / 5);
 
             let n5f1_quorum = N5f1::quorum(n);
-            assert_eq!(n5f1_quorum + n5f1_faults, n);
+            assert_eq!(n5f1_quorum + n5f1_faults, n.get());
             // BFT safety / quorum-intersection: 2q > n + f
-            assert!(2 * u64::from(n5f1_quorum) > u64::from(n) + u64::from(n5f1_faults));
+            assert!(2 * u64::from(n5f1_quorum) > u64::from(n.get()) + u64::from(n5f1_faults));
         }
 
         FuzzInput::Quorum { n } => {
-            if n == 0 {
-                return;
-            }
             let n3f1_quorum = N3f1::quorum(n);
             let n3f1_faults = N3f1::max_faults(n);
-            assert_eq!(n3f1_quorum, n - n3f1_faults);
+            assert_eq!(n3f1_quorum, n.get() - n3f1_faults);
             // BFT safety / quorum-intersection: 2q > n + f
-            assert!(2 * u64::from(n3f1_quorum) > u64::from(n) + u64::from(n3f1_faults));
+            assert!(2 * u64::from(n3f1_quorum) > u64::from(n.get()) + u64::from(n3f1_faults));
 
             let n5f1_quorum = N5f1::quorum(n);
             let n5f1_faults = N5f1::max_faults(n);
-            assert_eq!(n5f1_quorum, n - n5f1_faults);
+            assert_eq!(n5f1_quorum, n.get() - n5f1_faults);
             // BFT safety / quorum-intersection: 2q > n + f
-            assert!(2 * u64::from(n5f1_quorum) > u64::from(n) + u64::from(n5f1_faults));
+            assert!(2 * u64::from(n5f1_quorum) > u64::from(n.get()) + u64::from(n5f1_faults));
         }
 
         FuzzInput::Union { a, b } => {

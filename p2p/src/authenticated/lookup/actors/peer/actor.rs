@@ -275,7 +275,7 @@ mod tests {
                             |_| async move {
                                 vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                     sake::X25519,
-                                    sake::Legacy::V1,
+                                    sake::KeyedVersion::V1,
                                     cups::Version::V1,
                                 )]
                                 .into()
@@ -300,7 +300,7 @@ mod tests {
                     remote_pk.clone(),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                     None,
@@ -420,7 +420,7 @@ mod tests {
                             |_| async move {
                                 vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                     sake::X25519,
-                                    sake::Legacy::V1,
+                                    sake::KeyedVersion::V1,
                                     cups::Version::V1,
                                 )]
                                 .into()
@@ -445,7 +445,7 @@ mod tests {
                     remote_pk.clone(),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                     None,
@@ -586,7 +586,7 @@ mod tests {
                             |_| async move {
                                 vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                     sake::X25519,
-                                    sake::Legacy::V1,
+                                    sake::KeyedVersion::V1,
                                     cups::Version::V1,
                                 )]
                                 .into()
@@ -607,7 +607,7 @@ mod tests {
                     remote_pk.clone(),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                     None,

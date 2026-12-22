@@ -30,7 +30,7 @@ use commonware_consensus_fuzz_core::simplex::WotsCKeys;
 use commonware_cryptography::{
     Digestible, Sha256,
     bls12381::primitives::variant::{MinPk, MinSig},
-    certificate::{Scheme as CertificateScheme, mocks::Fixture},
+    certificate::{Attester as CertificateScheme, mocks::Fixture},
     ed25519::PublicKey,
     sha256,
 };
@@ -38,7 +38,7 @@ use commonware_cryptography_faest::FaestEm128f;
 use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_cryptography_ml_dsa::MlDsa44;
 use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
 use commonware_math::algebra::Random;
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, non_empty, sequence::U64};
@@ -80,7 +80,7 @@ type SlhDsaScheme = slh_dsa::Scheme<PublicKey, SlhDsaBlake3_128f>;
 type FaestScheme = faest::Scheme<PublicKey, FaestEm128f>;
 /// The smallest epoch tree: 16 one-time slots in two subtrees of 8. A fresh signer per input
 /// builds only 16 one-time keys, and a signer past slot 7 signs under the second root.
-type WotsCEpoch = Epoch2p4Roots2;
+type WotsCEpoch = TreeLayout<2, 3>;
 type WotsCScheme = wots_c::Scheme<PublicKey, WotsCBlake3W16, WotsCEpoch>;
 
 /// Type tags `Artifact` writes: 0 to 6. Any other leading byte must be refused.

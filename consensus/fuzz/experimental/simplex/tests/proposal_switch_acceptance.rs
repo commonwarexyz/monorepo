@@ -645,7 +645,7 @@ fn proposal_switch_production_scheme_and_independent_election() {
         std::any::TypeId::of::<<SimplexSecp256r1 as Simplex>::Elector>(),
         std::any::TypeId::of::<RoundRobin>()
     );
-    assert!(!<Scheme as commonware_cryptography::certificate::Scheme>::is_batchable());
+    assert!(!<Scheme as commonware_cryptography::certificate::Attester>::is_batchable());
     assert_eq!(
         SimplexSecp256r1::effective_term_length(TermLength::ONE),
         TermLength::ONE

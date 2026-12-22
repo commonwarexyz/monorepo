@@ -1350,7 +1350,7 @@ impl Harness {
 
 /// The responses a floor needs: `f + 1` distinct committee members.
 fn sample_size() -> usize {
-    N3f1::max_faults(COMMITTEE) as usize + 1
+    N3f1::max_faults(commonware_utils::NZU32!(COMMITTEE)) as usize + 1
 }
 
 /// Whether a delivery `counts` decides the discovering probe recorded lies

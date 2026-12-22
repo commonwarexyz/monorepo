@@ -5,13 +5,8 @@
 //! failure is fatal because consensus cannot treat lost local state as a rejection.
 
 use crate::types::{Height, Round};
-use commonware_macros::select;
-use commonware_runtime::{Handle, poll_once};
-use futures::{
-    FutureExt as _,
-    future::{BoxFuture, join_all},
-    stream::FuturesUnordered,
-};
+use commonware_runtime::Handle;
+use futures::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered, try_join};
 use std::{collections::BTreeMap, future::Future};
 use tracing::{Instrument as _, debug, info_span};
 
@@ -29,7 +24,7 @@ impl Durable for Handle<()> {
         round: Round,
         name: &'static str,
     ) -> impl Future<Output = bool> + Send + Unpin {
-        wait(self, Some(round), name)
+        wait(self, Some(round), name).map(|result| result.is_ok())
     }
 }
 
@@ -39,7 +34,7 @@ pub(super) fn wait(
     handle: Handle<()>,
     round: Option<Round>,
     name: &'static str,
-) -> impl Future<Output = bool> + Send + Unpin {
+) -> impl Future<Output = Result<(), Interrupted>> + Send + Unpin {
     let span = info_span!(
         "marshal.durable",
         round = round.map(tracing::field::display),
@@ -47,10 +42,10 @@ pub(super) fn wait(
     );
     handle
         .map(move |result| match result {
-            Ok(()) => true,
+            Ok(()) => Ok(()),
             Err(err) if err.is_closed_or_aborted() => {
                 debug!(name, "runtime shutdown before sync completed");
-                false
+                Err(Interrupted)
             }
             Err(e) => round.map_or_else(
                 || panic!("{name} sync must succeed: {e}"),
@@ -63,57 +58,21 @@ pub(super) fn wait(
 /// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
 pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
 
-/// If one worker stops, its paired write can still report a storage failure.
-#[derive(Default)]
-pub(super) struct Interrupted(Option<BoxFuture<'static, bool>>);
+/// A storage operation or application acknowledgement was interrupted.
+pub(crate) struct Interrupted;
 
-/// Check outstanding reports after the actor drops its stores.
-pub(super) async fn finish_syncs(result: Result<(), Interrupted>, syncs: SyncPool) {
-    // The stream can yield with ready entries still queued. Check each observer directly.
-    let mut companions = Vec::new();
-    for observer in syncs {
-        if let Some(Err(stopped)) = poll_once(observer) {
-            companions.extend(stopped.0);
-        }
-    }
-
-    // After an interruption, wait for paired writes together so a slow write cannot hide
-    // another pair's failure. On normal shutdown, check only ready results.
-    if let Err(stopped) = result {
-        companions.extend(stopped.0);
-        join_all(companions).await;
-    } else {
-        for companion in companions {
-            let _ = poll_once(companion);
-        }
-    }
-}
-
-/// Wait for one report or flush. Return on the first interruption so the actor can drop the
-/// stores and check other reports before waiting for the rest of this pair.
+/// A report is durable only once every write it covers succeeds.
 pub(super) async fn observe(
     round: Option<Round>,
     (first, name): (Handle<()>, &'static str),
     second: Option<(Handle<()>, &'static str)>,
 ) -> Result<(), Interrupted> {
-    // A pair succeeds only after both writes.
-    let mut first = wait(first, round, name);
-    let last = if let Some((second, other_name)) = second {
-        let mut second = wait(second, round, other_name);
-        let (durable, remaining) = select! {
-            done = &mut first => (done, second),
-            done = &mut second => (done, first),
-        };
-        if !durable {
-            return Err(Interrupted(Some(remaining.boxed())));
-        }
-        remaining
-    } else {
-        first
+    let first = wait(first, round, name);
+    let Some((second, name)) = second else {
+        return first.await;
     };
-
-    // A single write or the last write of a pair settles the report.
-    last.await.then_some(()).ok_or(Interrupted(None))
+    try_join!(first, wait(second, round, name))?;
+    Ok(())
 }
 
 /// Defers application dispatch of finalized-archive writes until a sync
@@ -182,8 +141,7 @@ impl DispatchGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{Error, Runner as _, deterministic, mocks::with_last_budget_unit};
-    use futures::{TryFutureExt as _, future::try_join};
+    use commonware_runtime::{Error, Runner as _, deterministic};
 
     #[test]
     fn test_durable_resolves_true_on_success() {
@@ -217,50 +175,6 @@ mod tests {
         runner.start(|_| async move {
             let failure = Handle::<()>::ready(Err(Error::WriteFailed));
             let _ = failure.durable(Round::zero(), "test").await;
-        });
-    }
-
-    /// The index can spend the last unit before the failed value write is polled.
-    #[test]
-    #[should_panic(expected = "failed to sync notarization")]
-    fn interrupted_floor_observes_both_ready_writes() {
-        with_last_budget_unit(async {
-            // The archive receipt joins the index and value completions in that order.
-            let index = Handle::ready(Ok(()));
-            let values = Handle::<()>::ready(Err(Error::WriteFailed));
-            let receipt = Handle::from_future(try_join(index, values).map_ok(drop));
-            let syncs = SyncPool::new();
-            syncs.push(
-                observe(Some(Round::zero()), (receipt, "notarization"), None)
-                    .map_ok(|()| None)
-                    .boxed(),
-            );
-
-            // A floor interruption leaves this report for the actor's final check.
-            finish_syncs(Err(Interrupted(None)), syncs).await;
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "failed to sync finalizations")]
-    fn shutdown_observes_failure_paired_with_stopped_worker() {
-        with_last_budget_unit(async {
-            // The first receipt ends the report before it polls the second.
-            let blocks = Handle::ready(Err(Error::Closed));
-            let proofs = Handle::ready(Err(Error::WriteFailed));
-            let syncs = SyncPool::new();
-            syncs.push(
-                observe(
-                    Some(Round::zero()),
-                    (blocks, "finalized blocks"),
-                    Some((proofs, "finalizations")),
-                )
-                .map_ok(|()| None)
-                .boxed(),
-            );
-
-            // A simultaneous runtime stop leaves both receipts in the pool.
-            finish_syncs(Ok(()), syncs).await;
         });
     }
 

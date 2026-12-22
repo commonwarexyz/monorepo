@@ -31,9 +31,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
-/// Transcript state can contain shared secrets. `zeroize` must clear the state and all buffered
-/// input. Implementations must also wipe any hashers they create for `snapshot` or `noise`.
-pub trait Hasher: crate::Hasher + Clone + Zeroize {
+/// Implementations must wipe temporary hashers after deriving noise.
+pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///
     /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
@@ -43,9 +42,6 @@ pub trait Hasher: crate::Hasher + Clone + Zeroize {
         hasher.update(&[tag]).update(parent);
         hasher
     }
-
-    /// Return the 32-byte digest without disturbing the running state.
-    fn snapshot(&self) -> [u8; 32];
 
     /// Derive a deterministic byte stream from the tag, parent summary and label. The
     /// label slices hold the payload and its encoded length, in that order.
@@ -245,11 +241,11 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(summary, resumed.summarize());
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, summary, version)
+        Self::derive(StartTag::Resume, &summary, version)
     }
 
     /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
-    fn derive(tag: StartTag, summary: Summary, version: Version) -> Self {
+    fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
         Self {
             hasher: H::derive(tag as u8, &summary.hash),
             pending: 0,
@@ -318,6 +314,12 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
+    /// Wipe the parent summary before the fork absorbs its label.
+    #[inline(never)]
+    fn start_fork(&self) -> Self {
+        Self::derive(StartTag::Fork, &self.parent(), self.version)
+    }
+
     /// Start a branch from the current summary and commit `label` as its first packet.
     ///
     /// The label separates the branch's summaries and noise from other branches.
@@ -328,7 +330,7 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = Self::derive(StartTag::Fork, self.summarize(), self.version);
+        let mut out = self.start_fork();
         out.commit(label);
         out
     }
@@ -342,11 +344,12 @@ impl<H: Hasher> Transcript<H> {
         let length = self
             .version
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(
-            StartTag::Noise as u8,
-            &self.summarize().hash,
-            [label, length],
-        )
+        H::noise(StartTag::Noise as u8, &self.parent().hash, [label, length])
+    }
+
+    /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
+    fn parent(&self) -> Zeroizing<Summary> {
+        Zeroizing::new(self.summarize())
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -412,7 +415,7 @@ impl<H: Hasher> Transcript<H> {
             flush(&mut *hasher, self.pending, self.version);
             hasher.snapshot()
         };
-        Summary { hash }
+        Summary { hash: hash.into() }
     }
 
     /// Use a signer to create a signature over this transcript.
@@ -463,7 +466,7 @@ impl Summary {
 }
 
 /// A 32-byte commitment to a transcript. The protocol fixes the hasher and framing.
-#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray)]
+#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray, Zeroize)]
 #[allow(clippy::derived_hash_with_manual_eq)]
 pub struct Summary {
     hash: [u8; 32],
@@ -557,7 +560,7 @@ impl arbitrary::Arbitrary<'_> for Summary {
 mod test {
     use super::*;
     use crate::{
-        BatchEntry, BatchVerifier,
+        BatchEntry, BatchVerifier, SecretHasher as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use blake3::BLOCK_LEN;
@@ -635,7 +638,7 @@ mod test {
     ) {
         let mut actual = Blake3::default();
         flush(&mut actual, u64::MAX, version);
-        assert_eq!(actual.snapshot(), *blake3::hash(&length).as_bytes());
+        assert_eq!(actual.snapshot().as_ref(), blake3::hash(&length).as_bytes());
     }
 
     #[test]

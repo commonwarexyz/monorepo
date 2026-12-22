@@ -82,7 +82,7 @@ pub enum AutomatonEvent<D: Digest, P: Array> {
 
 /// A complete fuzz observation from either the Reporter or automaton boundary.
 #[derive(Clone, Debug)]
-pub enum Event<S: certificate::Scheme, D: Digest> {
+pub enum Event<S: certificate::Attester, D: Digest> {
     /// A Simplex activity together with an independent validity result.
     Activity {
         valid: bool,
@@ -94,19 +94,19 @@ pub enum Event<S: certificate::Scheme, D: Digest> {
 
 /// One item in a node's append-only audit history.
 #[derive(Clone, Debug)]
-pub struct RecordedEvent<S: certificate::Scheme, D: Digest> {
+pub struct RecordedEvent<S: certificate::Attester, D: Digest> {
     pub sequence: u64,
     pub generation: u32,
     pub event: Event<S, D>,
 }
 
 /// Shared append-only history for one validator identity.
-pub struct AuditLog<S: certificate::Scheme, D: Digest> {
+pub struct AuditLog<S: certificate::Attester, D: Digest> {
     observer: S::Name,
     state: Arc<Mutex<AuditState<S, D>>>,
 }
 
-struct AuditState<S: certificate::Scheme, D: Digest> {
+struct AuditState<S: certificate::Attester, D: Digest> {
     generation: u32,
     events: Vec<RecordedEvent<S, D>>,
     /// Whether the engine's application results reach this log (see
@@ -114,7 +114,7 @@ struct AuditState<S: certificate::Scheme, D: Digest> {
     application: bool,
 }
 
-impl<S: certificate::Scheme, D: Digest> Clone for AuditLog<S, D> {
+impl<S: certificate::Attester, D: Digest> Clone for AuditLog<S, D> {
     fn clone(&self) -> Self {
         Self {
             observer: self.observer.clone(),
@@ -123,7 +123,7 @@ impl<S: certificate::Scheme, D: Digest> Clone for AuditLog<S, D> {
     }
 }
 
-impl<S: certificate::Scheme, D: Digest> AuditLog<S, D> {
+impl<S: certificate::Attester, D: Digest> AuditLog<S, D> {
     fn new(observer: S::Name, generation: u32) -> Self {
         Self {
             observer,
@@ -219,7 +219,7 @@ impl<S: certificate::Scheme, D: Digest> AuditLog<S, D> {
 pub struct RecordingReporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -241,7 +241,7 @@ where
 impl<E, S, L, D> Clone for RecordingReporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -260,7 +260,7 @@ where
 impl<E, S, L, D> RecordingReporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -296,7 +296,7 @@ type Faults<S, D> =
 /// summary maps and the audit history. They hold plain data only, so they can cross a
 /// runtime crash, and [RecordingReporter::resume] builds a reporter around them in the next
 /// runtime. They are shared with the reporter they came from, not copied.
-pub struct ReporterRecords<S: certificate::Scheme, D: Digest> {
+pub struct ReporterRecords<S: certificate::Attester, D: Digest> {
     leaders: Arc<Mutex<HashMap<View, S::Name>>>,
     certified: Arc<Mutex<HashSet<View>>>,
     notarizes: Arc<Mutex<Participation<S::Name, D>>>,
@@ -315,7 +315,7 @@ pub struct ReporterRecords<S: certificate::Scheme, D: Digest> {
 impl<E, S, L, D> RecordingReporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -377,7 +377,7 @@ where
 impl<E, S, L, D> RecordingReporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -455,7 +455,7 @@ pub fn summaries<E, S, L, D>(
 ) -> Vec<reporter::Reporter<E, S, L, D>>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -492,7 +492,7 @@ where
 impl<E, S, L, D> Monitor for RecordingReporter<E, S, L, D>
 where
     E: CryptoRng + Send + Sync + 'static,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -509,14 +509,14 @@ where
 pub struct ActivityRecorder<E, S, L, D>(RecordingReporter<E, S, L, D>)
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest;
 
 impl<E, S, L, D> Clone for ActivityRecorder<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -528,7 +528,7 @@ where
 impl<E, S, L, D> ActivityRecorder<E, S, L, D>
 where
     E: CryptoRng,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -563,7 +563,7 @@ where
 impl<E, S, L, D> Monitor for ActivityRecorder<E, S, L, D>
 where
     E: CryptoRng + Send + Sync + 'static,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     L: ElectorConfig<S>,
     D: Digest,
 {
@@ -577,7 +577,7 @@ where
 /// Automaton decorator that records requests and their delivered outcomes.
 pub struct RecordingAutomaton<E, A, S, D>
 where
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
 {
     context: Arc<Mutex<E>>,
@@ -588,7 +588,7 @@ where
 impl<E, A, S, D> Clone for RecordingAutomaton<E, A, S, D>
 where
     A: Clone,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
 {
     fn clone(&self) -> Self {
@@ -604,7 +604,7 @@ impl<E, A, S, D> RecordingAutomaton<E, A, S, D>
 where
     E: Spawner,
     A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
 {
     pub fn new(context: E, inner: A, audit: AuditLog<S, D>) -> Self {
@@ -660,7 +660,7 @@ impl<E, A, S, D> Automaton for RecordingAutomaton<E, A, S, D>
 where
     E: Spawner,
     A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
 {
     type Context = Context<D, S::Name>;
@@ -703,7 +703,7 @@ impl<E, A, S, D> CertifiableAutomaton for RecordingAutomaton<E, A, S, D>
 where
     E: Spawner,
     A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
 {
     async fn prepare(

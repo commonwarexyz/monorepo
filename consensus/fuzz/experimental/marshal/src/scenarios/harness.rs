@@ -895,7 +895,7 @@ fn node_from_idx(idx: usize) -> Node {
 /// The view of the finalization an engine floor starts from (genesis is view 0).
 fn floor_view<S, D>(floor: &Floor<S, D>) -> View
 where
-    S: commonware_cryptography::certificate::Scheme,
+    S: commonware_cryptography::certificate::Attester,
     D: commonware_cryptography::Digest,
 {
     match floor {

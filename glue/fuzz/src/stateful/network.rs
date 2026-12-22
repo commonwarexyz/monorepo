@@ -45,7 +45,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digest as DigestTrait,
-    certificate::{Scheme as CertificateScheme, ScopeCfg, Verifier},
+    certificate::{Attester as CertificateScheme, ScopeCfg, Verifier},
 };
 use commonware_p2p::{
     Recipients,

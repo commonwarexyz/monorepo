@@ -202,8 +202,7 @@ impl<C: CheckedSender> CheckedSender for CountingChecked<C> {
 /// node other than `twin` counts under [`TWIN_SECONDARY`].
 ///
 /// A scripted round may give the secondary an empty set, or one holding only
-/// the twin itself. Such a message is accepted by the network but reaches no
-/// one, so it is not counted.
+/// the twin itself. Such a message reaches no other node, so it is not counted.
 pub fn twin_secondary<K: Array, F: SplitForwarder<K>>(
     forwarder: F,
     twin: K,
@@ -286,13 +285,15 @@ mod tests {
 
             reset();
             assert!(!primary.send(Recipients::All, vec![1u8], false).is_empty());
-            assert!(!secondary.send(Recipients::All, vec![1u8], false).is_empty());
+            assert!(secondary.send(Recipients::All, vec![1u8], false).is_empty());
+            assert_eq!(count("secondary"), 0, "self-only forwarding is rejected");
+            assert_eq!(count(TWIN_SECONDARY), 0);
             assert!(!secondary.send(Recipients::All, vec![2u8], false).is_empty());
             assert!(secondary.send(Recipients::All, vec![3u8], false).is_empty());
             assert_eq!(count("primary"), 1);
             assert_eq!(
                 count("secondary"),
-                2,
+                1,
                 "the sender counts every accepted send"
             );
             assert_eq!(
@@ -300,7 +301,7 @@ mod tests {
                 1,
                 "only the message that reaches a peer"
             );
-            assert_eq!(total(), 4);
+            assert_eq!(total(), 3);
 
             record("forgery");
             assert_eq!(count("forgery"), 1);

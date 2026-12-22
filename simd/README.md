@@ -429,8 +429,11 @@ minifuzz::test(|u| {
 
 The factory must create equivalent inputs each time, including fresh mutable
 buffers. Include observable buffer changes in the output so they are compared.
-These checks exercise different lane counts and specialized algorithm paths;
-agreement alone does not prove that the algorithm is correct.
+These checks exercise different lane counts and specialized algorithm paths.
+Agreement alone does not prove that the algorithm is correct. `check_consistent`
+returns the portable scalar output after all emulated backends agree, so callers
+can compare the returned value against a reference without running
+`test_dispatch` a second time.
 
 For deterministic unit tests whose input is `Copy` (typically a shared
 reference `&Op`), `check_dispatch` runs every emulated backend plus the

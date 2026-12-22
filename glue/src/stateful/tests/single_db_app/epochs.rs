@@ -17,7 +17,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digestible, Hasher as _, Sha256, Signer as _,
-    certificate::{Membership, Provider, Scheme, Scoped, Verifier},
+    certificate::{Membership, Provider, Roster, Scoped, Verifier},
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
 };
@@ -134,7 +134,7 @@ impl SingleDbEngine<EpochProvider> {
 }
 
 #[derive(Clone)]
-pub(super) struct Node<S: Scheme> {
+pub(super) struct Node<S: Verifier> {
     all: Set<PublicKey>,
     pub(super) observations: Arc<Mutex<Observations>>,
     wait_for: Arc<Mutex<Sources<S>>>,
@@ -143,7 +143,7 @@ pub(super) struct Node<S: Scheme> {
     entries: Arc<Mutex<Vec<Entry>>>,
 }
 
-impl<S: Scheme<Name = PublicKey>> Node<S> {
+impl<S: Roster<Name = PublicKey>> Node<S> {
     pub(super) async fn wait_for_crossing(&self, context: &Context) {
         let sources = std::mem::take(&mut *self.wait_for.lock());
         for source in sources {
@@ -286,7 +286,7 @@ impl Driver {
         )
     }
 
-    pub(super) async fn next<S: Scheme<Name = PublicKey>>(
+    pub(super) async fn next<S: Roster<Name = PublicKey>>(
         &mut self,
         epoch: Epoch,
         marshal: &Mailbox<S, Standard<Block>>,
@@ -344,7 +344,7 @@ pub(super) struct Inspect {
 }
 
 impl Inspect {
-    pub(super) fn wrap<S: Scheme>(
+    pub(super) fn wrap<S: Verifier>(
         pair: ChannelPair<PublicKey>,
         node: Option<&Node<S>>,
         traffic: Traffic,

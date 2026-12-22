@@ -325,7 +325,7 @@ jobs:
         --partition slice:${{ matrix.shard.partition }}/${{ matrix.shard.partitions }} --verbose
 
   Tests-Subset:
-    name: "Tests-Subset (os: ${{ matrix.os }}, package: ${{ matrix.package }}, flags: \"${{ matrix.flags }}\"${{ matrix.rustflags && format(', rustflags: \"{0}\"', matrix.rustflags) || '' }}, cpu: \"${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || matrix.qemu && format('native, else qemu -cpu {0}', matrix.qemu) || 'native' }}${{ matrix.cpu-features && format(' [{0}]', matrix.cpu-features) || '' }}\")${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
+    name: "Tests-Subset (os: ${{ matrix.os }}, package: ${{ matrix.package }}, flags: \"${{ matrix.flags }}\"${{ matrix.rustflags && format(', rustflags: \"{0}\"', matrix.rustflags) || '' }}, cpu: \"${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || matrix.qemu && format('native, else qemu -cpu {0}', matrix.qemu) || 'native' }}${{ matrix.cpu-features && format(' [{0}]', matrix.cpu-features) || '' }}\")"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -359,58 +359,6 @@ jobs:
           # their features, which the workspace test build leaves off.
           - package: commonware-allocator
             flags: *mailloc-api
-          # Ice Lake-SP has SHA-NI, AVX-512, IFMA, VNNI, GFNI, VAES, and VPCLMULQDQ. SDE emulates
-          # AVX-512 slowly on runners without it, so the SDE rows split their tests in two.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            sde: icx
-            simd-backend: x86_v4c
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            partition: 1/2
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            sde: icx
-            simd-backend: x86_v4c
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            partition: 2/2
-            skip-cache-save: true
-          # Skylake-SP has AVX-512 without SHA-NI, IFMA, VNNI, GFNI, VAES, or VPCLMULQDQ.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            sde: skx
-            simd-backend: x86_v3
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
-            partition: 1/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            sde: skx
-            simd-backend: x86_v3
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
-            partition: 2/2
-            skip-cache-save: true
-          # Zen 2 has AVX2 and SHA-NI without AVX-512, VAES, or VPCLMULQDQ. QEMU emulates it on
-          # every runner without that exact feature set, so the full row splits its tests in two.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            qemu: EPYC-Rome
-            simd-backend: x86_v3
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
-            partition: 1/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            qemu: EPYC-Rome
-            simd-backend: x86_v3
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
-            partition: 2/2
-            skip-cache-save: true
           - os: ubuntu-latest
             package: commonware-cryptography
             flags: "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-crc -p commonware-cryptography-curve25519"
@@ -418,31 +366,7 @@ jobs:
             static-features: "avx2 pclmulqdq sha !avx512f"
             qemu: EPYC-Rome
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
-          # Broadwell has AVX2, BMI2, and ADX without SHA-NI or AVX-512. Its full row splits its
-          # tests in two as well.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            qemu: Broadwell
-            simd-backend: x86_v3
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
-            partition: 1/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            qemu: Broadwell
-            simd-backend: x86_v3
-            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
-            partition: 2/2
-            skip-cache-save: true
           # Neoverse N2 has SHA-3 and SVE2.
-          - os: ubuntu-26.04-arm
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            qemu: neoverse-n2
-            simd-backend: arm_v9
-            cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
           - os: ubuntu-26.04-arm
             package: commonware-cryptography
             flags: "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-crc -p commonware-cryptography-curve25519"
@@ -451,13 +375,6 @@ jobs:
             qemu: neoverse-n2
             cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
           # Neoverse N1 has SHA-2 without SHA-3 or SVE.
-          - os: ubuntu-26.04-arm
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-coding-reed-solomon -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
-            qemu: neoverse-n1
-            simd-backend: neon
-            cpu-features: "neon aes pmull crc sha2"
-            skip-cache-save: true
           - os: ubuntu-26.04-arm
             package: commonware-cryptography
             flags: "--cargo-profile release --no-default-features --lib -p commonware-cryptography-crc -p commonware-cryptography-curve25519"
@@ -517,9 +434,10 @@ jobs:
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        additional-cache-key: ${{ matrix.flags || 'default' }}${{ matrix.rustflags }}
-        # Rows that differ only in the emulated CPU build the same target, so one of them saves.
-        rust-cache-save: ${{ !matrix.skip-cache-save }}
+        additional-cache-keys: |-
+          ${{ matrix.package }}
+          ${{ matrix.flags }}
+          ${{ matrix.rustflags }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
@@ -596,10 +514,243 @@ jobs:
       if: ${{ !matrix.no-std }}
       env:
         COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.simd-backend }}
-      run: just test ${{ matrix.flags }} -p ${{ matrix.package }} --verbose ${{ matrix.partition && format('--partition slice:{0}', matrix.partition) || '' }}
+      run: just test ${{ matrix.flags }} -p ${{ matrix.package }} --verbose
     - name: Run subset doc tests
       if: ${{ !matrix.sde && !matrix.qemu && !matrix.no-std }}
       run: just test-docs ${{ matrix.flags }} -p ${{ matrix.package }}
+
+  # All thirteen full-crate SIMD release rows (eleven x86_64 partitions and two aarch64 CPUs) run
+  # the exact same 16-crate release test binaries under different target runners, so build and
+  # archive them once per architecture. Separate x86_64 and aarch64 producer/consumer pairs let
+  # x86_64 partitions start as soon as the x86_64 archive finishes instead of waiting on ARM.
+  Tests-SIMD-Build-x86:
+    name: &simd-build-name "Tests-SIMD (os: ${{ matrix.os }}) (build)"
+    runs-on: ubuntu-latest-16
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    steps: &simd-build-steps
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Clear disk space
+      uses: ./.github/actions/disk
+    - name: Run setup
+      uses: ./.github/actions/setup
+      with:
+        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
+        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+    - name: Install nextest
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      with:
+        tool: cargo-nextest@0.9.152
+    - name: Build CPU feature checker and release test archive
+      run: |
+        mkdir -p "$RUNNER_TEMP/tests-simd"
+        rustc --edition 2024 -O -o "$RUNNER_TEMP/tests-simd/check_cpu_features" .github/scripts/check_cpu_features.rs
+        cargo nextest archive --cargo-profile release \
+          -p commonware-coding \
+          -p commonware-coding-reed-solomon \
+          -p commonware-cryptography \
+          -p commonware-cryptography-aes \
+          -p commonware-cryptography-blake3 \
+          -p commonware-cryptography-crc \
+          -p commonware-cryptography-curve25519 \
+          -p commonware-cryptography-faest \
+          -p commonware-cryptography-fn-dsa \
+          -p commonware-cryptography-keccak \
+          -p commonware-cryptography-ml-dsa \
+          -p commonware-cryptography-ml-kem \
+          -p commonware-cryptography-sha2 \
+          -p commonware-cryptography-slh-dsa \
+          -p commonware-cryptography-wots-c \
+          -p commonware-simd \
+          --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"
+    - name: Upload SIMD tests
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: tests-simd-${{ matrix.os }}
+        path: ${{ runner.temp }}/tests-simd
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+        overwrite: true
+
+  Tests-SIMD-Build-arm:
+    name: *simd-build-name
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        os: [ubuntu-26.04-arm]
+    steps: *simd-build-steps
+
+  # SDE and QEMU emulate x86_64 SIMD slowly on runners that do not match the listed CPU features,
+  # so the x86_64 rows split their tests across partitions (four for icx, three for skx, and two
+  # each for EPYC-Rome and Broadwell).
+  Tests-SIMD-x86:
+    name: &simd-test-name "Tests-SIMD (os: ${{ matrix.os }}, cpu: ${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || format('native, else qemu -cpu {0}', matrix.qemu) }} [${{ matrix.cpu-features }}])${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
+    needs: Tests-SIMD-Build-x86
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          # Ice Lake-SP has SHA-NI, AVX-512, IFMA, VNNI, GFNI, VAES, and VPCLMULQDQ.
+          - os: ubuntu-latest
+            sde: icx
+            simd-backend: x86_v4c
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+            partition: 1/4
+          - os: ubuntu-latest
+            sde: icx
+            simd-backend: x86_v4c
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+            partition: 2/4
+          - os: ubuntu-latest
+            sde: icx
+            simd-backend: x86_v4c
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+            partition: 3/4
+          - os: ubuntu-latest
+            sde: icx
+            simd-backend: x86_v4c
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+            partition: 4/4
+          # Skylake-SP has AVX-512 without SHA-NI, IFMA, VNNI, GFNI, VAES, or VPCLMULQDQ.
+          - os: ubuntu-latest
+            sde: skx
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
+            partition: 1/3
+          - os: ubuntu-latest
+            sde: skx
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
+            partition: 2/3
+          - os: ubuntu-latest
+            sde: skx
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
+            partition: 3/3
+          # Zen 2 has AVX2 and SHA-NI without AVX-512, VAES, or VPCLMULQDQ.
+          - os: ubuntu-latest
+            qemu: EPYC-Rome
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
+            partition: 1/2
+          - os: ubuntu-latest
+            qemu: EPYC-Rome
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
+            partition: 2/2
+          # Broadwell has AVX2, BMI2, and ADX without SHA-NI or AVX-512.
+          - os: ubuntu-latest
+            qemu: Broadwell
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
+            partition: 1/2
+          - os: ubuntu-latest
+            qemu: Broadwell
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
+            partition: 2/2
+    steps: &simd-test-steps
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Install nextest
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      with:
+        tool: cargo-nextest@0.9.152
+    - name: Download SIMD tests
+      id: download-simd-tests
+      timeout-minutes: 10
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: tests-simd-${{ matrix.os }}
+        path: ${{ runner.temp }}/tests-simd
+    - name: Retry SIMD test download
+      if: steps.download-simd-tests.outcome == 'failure'
+      timeout-minutes: 10
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: tests-simd-${{ matrix.os }}
+        path: ${{ runner.temp }}/tests-simd
+    - name: Check native CPU features
+      id: native
+      run: |
+        chmod +x "$RUNNER_TEMP/tests-simd/check_cpu_features"
+        if "$RUNNER_TEMP/tests-simd/check_cpu_features" ${{ matrix.cpu-features }}; then
+          echo "supported=true" >> "$GITHUB_OUTPUT"
+          echo "This runner matches the listed CPU features, so the tests run natively."
+        else
+          echo "This runner does not match the listed CPU features, so the tests run under the emulator."
+        fi
+    - name: Install Intel SDE
+      if: ${{ matrix.sde && steps.native.outputs.supported != 'true' }}
+      env:
+        SDE_URL: https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
+        SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
+      run: |
+        curl -sSfL "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
+        echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/sde"
+        tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+        emulator="$RUNNER_TEMP/sde/sde64 -${{ matrix.sde }} --"
+        echo "EMULATOR=$emulator" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$emulator" >> "$GITHUB_ENV"
+    - name: Install QEMU
+      if: ${{ matrix.qemu && steps.native.outputs.supported != 'true' }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y qemu-user
+        emulator="qemu-$(uname -m) -cpu ${{ matrix.qemu }}"
+        runner="CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_UNKNOWN_LINUX_GNU_RUNNER"
+        echo "EMULATOR=$emulator" >> "$GITHUB_ENV"
+        echo "$runner=$emulator" >> "$GITHUB_ENV"
+    - name: Check emulated CPU features
+      run: $EMULATOR "$RUNNER_TEMP/tests-simd/check_cpu_features" ${{ matrix.cpu-features }}
+    - name: Verify SIMD backend
+      env:
+        COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.simd-backend }}
+      run: >-
+        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"
+        --workspace-remap "$GITHUB_WORKSPACE"
+        -E 'package(commonware-simd) & test(=fuzz::test_selected_profile)' --verbose
+    - name: Run SIMD tests
+      env:
+        COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.simd-backend }}
+      run: >-
+        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"
+        --workspace-remap "$GITHUB_WORKSPACE"
+        ${{ matrix.partition && format('--partition slice:{0}', matrix.partition) || '' }} --verbose
+
+  Tests-SIMD-arm:
+    name: *simd-test-name
+    needs: Tests-SIMD-Build-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          # Neoverse N2 has SHA-3 and SVE2.
+          - os: ubuntu-26.04-arm
+            qemu: neoverse-n2
+            simd-backend: arm_v9
+            cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
+          # Neoverse N1 has SHA-2 without SHA-3 or SVE.
+          - os: ubuntu-26.04-arm
+            qemu: neoverse-n1
+            simd-backend: neon
+            cpu-features: "neon aes pmull crc sha2"
+    steps: *simd-test-steps
 
   Stability:
     name: "Stability (${{ matrix.level }})"
@@ -687,7 +838,7 @@ jobs:
   Tests-Gate:
     name: "Fast-Tests"
     runs-on: ubuntu-slim
-    needs: [Tests, Tests-Subset, Stability, Unstable-Public, Mailloc]
+    needs: [Tests, Tests-Subset, Tests-SIMD-x86, Tests-SIMD-arm, Stability, Unstable-Public, Mailloc]
     if: always()
     steps:
       - name: Check test results
@@ -698,6 +849,14 @@ jobs:
           fi
           if [ "${{ needs.Tests-Subset.result }}" != "success" ]; then
             echo "Tests-Subset failed"
+            exit 1
+          fi
+          if [ "${{ needs.Tests-SIMD-x86.result }}" != "success" ]; then
+            echo "Tests-SIMD-x86 failed"
+            exit 1
+          fi
+          if [ "${{ needs.Tests-SIMD-arm.result }}" != "success" ]; then
+            echo "Tests-SIMD-arm failed"
             exit 1
           fi
           if [ "${{ needs.Stability.result }}" != "success" ]; then
@@ -956,6 +1115,16 @@ jobs:
     - name: Check publish order
       run: python3 .github/scripts/check_publish_order.py
 
+  multimmit-properties-evidence:
+    name: Check Multimmit Properties Evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Check Multimmit properties evidence
+      run: python3 .github/scripts/check_multimmit_properties_evidence.py
+
   zepter:
     name: Feature Propagation
     runs-on: ubuntu-slim
@@ -1037,7 +1206,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           toolchain: ${{ steps.toolchain.outputs.version }}
-          rust-cache-save: ${{ matrix.partition.name == 'rest-1' }}
+          # Include the toolchain so kache only prefetches artifacts for this compiler.
+          additional-cache-keys: |-
+            ${{ matrix.partition.name }}
+            ${{ matrix.toolchain }}
           kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
           kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
           kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
