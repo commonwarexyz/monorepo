@@ -34,9 +34,7 @@ use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_p2p::Provider as _;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic, mocks};
-use commonware_stream::{
-    Admission, Receiver as _, SakeCupsSuite, Sender as _, Upgrader as _, cups, sake,
-};
+use commonware_stream::{Admission, Receiver as _, Sender as _, Upgrader as _, cups, sake};
 use commonware_stream_wots_c::Chains;
 use commonware_utils::{NZU64, channel::oneshot, test_rng};
 use rstest::rstest;
@@ -123,38 +121,29 @@ const fn dead(index: u64) -> SocketAddr {
 impl Identity {
     /// Build the suite specified for this era independently of the registered entries.
     pub(super) fn expected_suite(&self, era: Era) -> Suite {
-        Suite::cups(match era {
-            Era::Classical => SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+        match era {
+            Era::Classical => Suite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::KeyedVersion::V0,
                 cups::Version::V0,
             ),
-            Era::MlDsa => SakeCupsSuite::named::<_, _, Sha3_256>(
-                self.ml_dsa.clone(),
-                MlKem768,
-                0,
-                cups::Version::V1,
-            ),
-            Era::FnDsa => SakeCupsSuite::named::<_, _, Sha3_256>(
-                self.fn_dsa.clone(),
-                MlKem768,
-                1,
-                cups::Version::V1,
-            ),
-            Era::Rekeyed => SakeCupsSuite::named::<_, _, Sha3_256>(
-                self.rekeyed.clone(),
-                MlKem768,
-                1,
-                cups::Version::V1,
-            ),
-            Era::MlKem1024 => SakeCupsSuite::named::<_, _, Sha3_256>(
+            Era::MlDsa => {
+                Suite::named::<_, _, Sha3_256>(self.ml_dsa.clone(), MlKem768, 0, cups::Version::V1)
+            }
+            Era::FnDsa => {
+                Suite::named::<_, _, Sha3_256>(self.fn_dsa.clone(), MlKem768, 1, cups::Version::V1)
+            }
+            Era::Rekeyed => {
+                Suite::named::<_, _, Sha3_256>(self.rekeyed.clone(), MlKem768, 1, cups::Version::V1)
+            }
+            Era::MlKem1024 => Suite::named::<_, _, Sha3_256>(
                 self.rekeyed.clone(),
                 MlKem1024,
                 2,
                 cups::Version::V1,
             ),
-            Era::WotsC => return Suite::signed::<Chains, Blake3>(self.slh_dsa.clone(), 3),
-        })
+            Era::WotsC => Suite::signed::<Chains, Blake3>(self.slh_dsa.clone(), 3),
+        }
     }
 }
 

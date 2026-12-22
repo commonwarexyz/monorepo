@@ -2,6 +2,10 @@
 //!
 //! Each node can derive every tree from public inputs. Use this only for a demo.
 //! A deployed network must keep seeds private and authenticate each validator's roots.
+//!
+//! The voter's journal is the only record of spent one-time keys. A validator that loses it
+//! must not sign again in that epoch, even with private seeds. The rebuilt tree looks unused, so
+//! the validator could sign two messages with one key.
 
 use crate::{
     keys::{SlhPrivateKey, SlhPublicKey},
@@ -37,7 +41,6 @@ pub type Scheme = fallback::Scheme<PublicKey, WotsCBlake3W256Balanced, Layout, S
 pub struct Committees(Arc<State>);
 
 struct State {
-    first: Epoch,
     boundary: OnceLock<Digest>,
     roster: BiMap<PublicKey, SlhPublicKey>,
     local: Option<(PublicKey, SlhPrivateKey)>,
@@ -46,14 +49,12 @@ struct State {
 
 impl Committees {
     pub(crate) fn new(
-        first: Epoch,
         roster: BiMap<PublicKey, SlhPublicKey>,
         name: PublicKey,
         key: SlhPrivateKey,
     ) -> Self {
         let local = (roster.get_value(&name) == Some(&key.public_key())).then_some((name, key));
         Self(Arc::new(State {
-            first,
             boundary: OnceLock::new(),
             roster,
             local,
@@ -78,9 +79,6 @@ impl Committees {
     /// recovers its spent slots from the epoch's journal before releasing a vote.
     pub(crate) fn scheme(&self, epoch: Epoch) -> Option<Arc<Scheme>> {
         let state = &self.0;
-        if epoch < state.first {
-            return None;
-        }
         let boundary = state.boundary.get()?;
 
         // The engine and the archive verifier share the current committee.

@@ -51,6 +51,8 @@ independently as the network moves to signed plaintext records.
 Each validator gets a tree of 128 one-time keys per epoch. Simplex assigns two
 keys to each of the first 64 views. Later views use SLH-DSA so timeouts cannot
 exhaust the signing keys. The voter restores spent slots from its journal on restart.
+A validator that loses its journal must not sign again until the next epoch. Its tree would
+look unused, and it could sign two messages with one key.
 
 The demo derives each tree from the last standard block's digest, the validator's name
 and the epoch. All nodes already read that block to start coding marshal, including on

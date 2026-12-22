@@ -407,7 +407,6 @@ impl Network {
             rekeyed: FnDsa::signer(NAMESPACE, rekeyed.clone(), keys.rekeyed.clone())
                 .unwrap_or_else(|| FnDsa::verifier(NAMESPACE, rekeyed)),
             wots_c: crate::wots::Committees::new(
-                self.plan.start(Era::WotsC),
                 self.participants(|identity| identity.slh_dsa.clone()),
                 keys.identity.public_key(),
                 keys.slh_dsa.clone(),
