@@ -805,6 +805,12 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 ///   reply is missing only if marshal stops.
 ///
 /// The remaining requests keep the order they were sent in.
+///
+/// Finalizations that wait together are stored together before the first of them is handled. A
+/// [lookup](Self::get_finalization) sent between two of them can therefore return the later one.
+/// A reply means that marshal handled the request and those before it. It does not mean that the
+/// sync of an earlier report has started. [`Update::Block`](crate::simplex::marshal::Update::Block)
+/// signals durable delivery.
 #[derive(Clone)]
 pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
     sender: Sender<Message<S, V, N>>,
@@ -943,6 +949,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Retrieve the latest processed position, if any.
     ///
     /// Use [Self::get_anchor] to also read the stored block that backs it.
+    ///
+    /// A finalization reported just before this call is usually not processed yet. Poll until the
+    /// position reaches its height.
     pub async fn get_processed(&self) -> Option<Processed> {
         self.get_floor(info_span!("marshal.mailbox.get_processed"), false)
             .await?
