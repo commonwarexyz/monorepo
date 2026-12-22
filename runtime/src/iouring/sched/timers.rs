@@ -1545,10 +1545,6 @@ pub mod tests {
 
         /// Offset added to [`ServiceClock`] readings on this thread.
         static CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-
-        /// Whether this thread's clock was shifted since the last
-        /// [`take_clock_step`].
-        static CLOCK_STEPPED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Resets this thread's [`ServiceClock`] offset on drop.
@@ -1569,13 +1565,6 @@ pub mod tests {
     /// Shift [`ServiceClock`] readings on this thread forward by `offset`.
     pub fn advance_clock(offset: Duration) {
         CLOCK_OFFSET.set(CLOCK_OFFSET.get() + offset);
-        CLOCK_STEPPED.set(true);
-    }
-
-    /// Whether [`advance_clock`] shifted this thread's clock since the last
-    /// call, so that the worker does not read the shift as time its batch took.
-    pub fn take_clock_step() -> bool {
-        CLOCK_STEPPED.take()
     }
 
     /// Offset added to [`ServiceClock`] readings on this thread.
