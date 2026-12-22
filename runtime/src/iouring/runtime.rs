@@ -2035,11 +2035,13 @@ impl Worker {
             // next service pass, so a first poll in between must not take a
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
-            // only repolls registered sleeps reads no clock for them. The pick
-            // cadence forgets the wait as well.
+            // only repolls registered sleeps reads no clock for them.
             self.local.borrow_mut().mark_clock_stale();
+
+            // The pick cadence leaves the wait out of the time of its polls,
+            // unless the park was refused or the spin ended at once.
             if let Some(shift) = &mut shift {
-                shift.rest();
+                shift.rest(now, Instant::now());
             }
         }
     }

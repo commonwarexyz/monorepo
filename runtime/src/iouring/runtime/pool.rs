@@ -1394,9 +1394,9 @@ mod tests {
             let records = records.await.unwrap();
             yielder.stop().await;
 
-            // The first reading only starts the measurement, so the first two
-            // tasks can wait up to an interval each. The second reading has
-            // timed the yielder's polls.
+            // A first reading that no idle wait precedes only starts the
+            // measurement, so the first two tasks can wait up to an interval
+            // each. The second reading has timed the yielder's polls.
             assert_eq!(records.len(), CHAIN);
             for (index, pair) in records.windows(2).enumerate().skip(1) {
                 let waited = pair[1] - pair[0];
@@ -1411,15 +1411,16 @@ mod tests {
 
     /// An idle wait does not read as long polls. A worker of short polls that
     /// waits idle for far longer than an interval of them keeps its countdown
-    /// at the interval when work resumes, rather than looking at the global
+    /// near the interval when work resumes, rather than looking at the global
     /// queue every other pick until the pace recovers.
     ///
     /// Each round runs a chain of foreign spawns beside a yielder after an idle
     /// wait. The first task of the chain is taken by the first reading after
     /// the wait, and the second waits for the countdown that reading leaves. A
-    /// wait read as polls would cut it to one. A host that preempts the worker
-    /// can cut a round's span the same way, so most rounds, not all, must keep
-    /// it.
+    /// wait read as polls would cut it to one. That reading also times the
+    /// root's start of the round and any preemption, so it can cut the span a
+    /// little on a busy host, and most rounds, not all, must keep over a
+    /// quarter of the interval.
     #[test]
     fn test_idle_wait_does_not_pace_the_global_look() {
         /// Tasks in each chain of foreign spawns. Those after the second let a
@@ -1446,12 +1447,12 @@ mod tests {
                 context.sleep(Duration::from_millis(20)).await;
             }
 
-            // A kept countdown waits out the other polls of a whole interval,
-            // or of several if the helper spawned the second task late. A cut
-            // one waits out fewer, unless the helper was later still.
+            // A kept countdown waits out the other polls of about an interval,
+            // or of several if the helper spawned the second task late. One cut
+            // by the wait waits out a few, unless the helper was later still.
             let kept = gaps
                 .iter()
-                .filter(|&&waited| waited >= interval as usize - 1);
+                .filter(|&&waited| waited > interval as usize / 4);
             assert!(
                 kept.count() > ROUNDS / 2,
                 "interval {interval}: waited {gaps:?}"

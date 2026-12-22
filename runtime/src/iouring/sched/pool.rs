@@ -57,13 +57,15 @@
 //! queue keeps every other pick. A forced pick that finds the global queue
 //! empty reads no clock, unless pacing has cut the span and an interval of
 //! picks has passed since the last reading, so a cut span recovers while the
-//! global queue stays empty. The first reading, and the first after an idle
-//! wait, only starts the measurement, and an idle wait doubles a cut span
-//! toward the interval. Other picks try the local queue first. An empty local
-//! queue prompts a global take if its mirror is nonzero, and an empty global
-//! take falls back to the local queue. A global take appends a batch only when
-//! the run queue has room below half full. A worker whose run queue stays at
-//! least half full can take at most one global runnable per forced pick.
+//! global queue stays empty. The first reading only starts the measurement. An
+//! idle wait restarts it from the wake, so time parked does not read as long
+//! polls and the first forced pick of a burst already times its polls, and
+//! doubles a cut span toward the interval. Other picks try the local queue
+//! first. An empty local queue prompts a global take if its mirror is nonzero,
+//! and an empty global take falls back to the local queue. A global take
+//! appends a batch only when the run queue has room below half full. A worker
+//! whose run queue stays at least half full can take at most one global
+//! runnable per forced pick.
 //!
 //! [global queue interval]: crate::iouring::Config::with_global_queue_interval
 //!
@@ -251,6 +253,11 @@ const GLOBAL_CHECK_NANOS: u64 = GLOBAL_CHECK.as_nanos() as u64;
 /// Fewest picks between forced checks of the global queue, so a worker keeps
 /// polling its own run queue at least every other pick while global work waits.
 pub const MIN_SPAN: u32 = 2;
+
+/// Shortest idle wait that restarts pacing's measurement. A shorter one, such
+/// as a refused park or a spin that soon saw a notification, adds little to the
+/// time of the polls around it.
+const REST: Duration = Duration::from_micros(10);
 
 /// Why a runnable is delivered, which decides whether a pool worker keeps it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -678,10 +685,10 @@ pub struct Shift<'a> {
     /// Picks between the last forced check and the next, paced by time
     /// between [`MIN_SPAN`] and `interval`.
     span: u32,
-    /// When pacing last read the clock, or `None` before the first reading
-    /// and after an idle wait.
+    /// When pacing last read the clock or an idle wait last ended, whichever
+    /// is later, or `None` before either.
     checked: Option<Instant>,
-    /// Picks of the forced checks since that reading that read no clock.
+    /// Picks of the forced checks since then that read no clock.
     skipped: u64,
 }
 
@@ -764,9 +771,9 @@ impl<'a> Shift<'a> {
     /// [`Self::pace`] with the clock read at `now`. The span shrinks at once,
     /// grows at most to twice the picks since the last reading, and stays
     /// between [`MIN_SPAN`] and the configured interval, so short polls keep
-    /// the interval and a cut span recovers at once after many short picks. The
-    /// first reading, and the first after an idle wait (see [`Self::rest`]),
-    /// only starts the measurement and keeps the span.
+    /// the interval and a cut span recovers at once after many short picks. A
+    /// first reading that no idle wait precedes (see [`Self::rest`]) only
+    /// starts the measurement and keeps the span.
     fn pace_at(&mut self, now: Instant) {
         let picks = mem::take(&mut self.skipped).saturating_add(u64::from(self.span));
         let Some(checked) = self.checked.replace(now) else {
@@ -785,17 +792,23 @@ impl<'a> Shift<'a> {
         self.span = span.clamp(MIN_SPAN.into(), self.interval.into()) as u32;
     }
 
-    /// Forget the time since the last clock reading after an idle wait, whose
-    /// length says nothing about the polls, so the next reading only restarts
-    /// the measurement. The span doubles toward the interval and the countdown
-    /// restarts from it, so a worker idle between bursts returns to the
-    /// interval rather than keep a span it can no longer measure.
+    /// Restart the measurement after an idle wait that began at `parked` and
+    /// ended at `woke`, since its length says nothing about the polls. A wait
+    /// shorter than [`REST`] changes nothing.
+    ///
+    /// The countdown goes on, and the next reading divides by the time since
+    /// `woke`, so the first forced pick of a burst already times its polls.
+    /// That reading counts a whole span of picks, including those before the
+    /// wait, so it errs toward a longer span. The span doubles toward the
+    /// interval, so a worker idle between bursts returns to the interval.
     #[inline]
-    pub fn rest(&mut self) {
-        self.checked = None;
+    pub fn rest(&mut self, parked: Instant, woke: Instant) {
+        if woke.saturating_duration_since(parked) < REST {
+            return;
+        }
+        self.checked = Some(woke);
         self.skipped = 0;
         self.span = self.span.saturating_mul(2).min(self.interval);
-        self.until_global = self.span;
     }
 
     /// Return the oldest global runnable and append the rest of its capped
@@ -1382,8 +1395,7 @@ pub mod tests {
 
     /// A forced pick that finds the global queue empty at the interval reads no
     /// clock and keeps the span, and the next reading paces by the picks of
-    /// all the forced picks since the last one. An idle wait relaxes the span,
-    /// and the next reading only restarts the measurement.
+    /// all the forced picks since the last one.
     #[test]
     fn test_pace_counts_the_picks_of_skipped_checks() {
         let pool = pool(2);
@@ -1404,14 +1416,6 @@ pub mod tests {
         shift.pace_at(start + Duration::from_micros(1_860));
         assert_eq!(shift.span, 10);
         assert_eq!(shift.skipped, 0);
-
-        // An idle wait doubles the span toward the interval and restarts the
-        // countdown from it, and the next reading keeps the span.
-        shift.rest();
-        assert_eq!((shift.span, shift.until_global), (20, 20));
-        shift.pace();
-        assert_eq!(shift.span, 20);
-        assert!(shift.checked.is_some());
     }
 
     /// A span cut by long polls recovers while the global queue stays empty:
@@ -1447,8 +1451,9 @@ pub mod tests {
     }
 
     /// An idle wait doubles a cut span toward the interval and restarts the
-    /// countdown from it, so a worker idle between bursts returns to the
-    /// interval.
+    /// measurement from its end, but not the countdown, so a worker idle
+    /// between bursts returns to the interval. A wait shorter than [`REST`], as
+    /// when a park is refused, changes nothing.
     #[test]
     fn test_rest_relaxes_a_cut_span() {
         let pool = pool(2);
@@ -1457,11 +1462,57 @@ pub mod tests {
         shift.checked = Some(start);
         shift.pace_at(start + Duration::from_micros(3_100));
         assert_eq!(shift.span, MIN_SPAN);
+        shift.until_global = 1;
+        shift.skipped = 2;
+
+        // A park that hardly waited keeps the measurement and the span.
+        let parked = start + Duration::from_secs(1);
+        let checked = shift.checked;
+        shift.rest(parked, parked + REST - Duration::from_nanos(1));
+        assert_eq!((shift.span, shift.skipped), (MIN_SPAN, 2));
+        assert_eq!(shift.checked, checked);
+
+        // Every longer wait relaxes the span.
+        let woke = parked + REST;
         for span in [4, 8, 16, 31, 31] {
-            shift.rest();
-            assert_eq!((shift.span, shift.until_global), (span, span));
-            assert_eq!(shift.checked, None);
+            shift.rest(parked, woke);
+            assert_eq!((shift.span, shift.skipped), (span, 0));
+            assert_eq!(shift.checked, Some(woke));
+            assert_eq!(shift.until_global, 1);
         }
+    }
+
+    /// A burst of long polls right after an idle wait gets a paced look at its
+    /// first forced pick, which comes when the countdown the wait interrupted
+    /// runs out.
+    #[test]
+    fn test_first_forced_pick_after_a_wait_is_paced() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut shift = Shift::new(&pool, 31);
+
+        // Ten picks, then a wait that ended 2 ms ago. The clock only moves on
+        // from there, so however slowly this test runs, the burst's polls read
+        // as at least 2 ms.
+        for _ in 0..10 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
+        let woke = Instant::now() - Duration::from_millis(2);
+        shift.rest(woke - Duration::from_secs(1), woke);
+
+        // The burst's first twenty picks, then the forced one. A span of picks
+        // in 2 ms or more gives at most three for 200 us.
+        for _ in 0..20 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
+        assert_eq!(shift.span, 31);
+        let global = push(&pool, &set);
+        assert!(matches!(shift.step(|| None), Pick::Global));
+        assert!((MIN_SPAN..=3).contains(&shift.span));
+        assert_eq!(shift.until_global, shift.span);
+
+        pool.close();
+        global.clear();
     }
 
     /// A global pick whose queue another worker empties before the take falls
