@@ -71,8 +71,10 @@
 //! A wake decides where a task is first queued, not where it runs. A wake that
 //! publishes a runnable queues it on the waking worker when that worker belongs
 //! to the task's pool and is not closing. Otherwise it pushes the runnable into
-//! the pool's global queue, where any worker can take it. A wake during a poll
-//! leaves the requeue to the poller, on the poller's worker. A new task's first
+//! the pool's global queue, where any worker can take it. When another task's
+//! poll wakes it on a pool worker, its runnable is marked so a peer can steal
+//! it even while alone. A wake of a running task leaves the requeue to the
+//! poller, on the poller's worker. A new task's first
 //! runnable stays on a spawning worker that meets the same condition and either
 //! is its pool's only worker or has nothing else queued, for the first spawn of
 //! a poll or one outside any poll. A poll's second spawn takes the first back
@@ -244,6 +246,16 @@ impl Polling {
                 }
             })
             .unwrap_or(Spawn::Outside)
+    }
+
+    /// Whether this thread is polling a task or root.
+    #[inline]
+    pub(super) fn on_wake() -> bool {
+        POLLING
+            .try_with(|polling| {
+                polling.flags.get() & ROOT_POLL != 0 || !polling.task.get().is_null()
+            })
+            .unwrap_or(false)
     }
 
     /// Record a wake of `task` if this thread is polling it. Returns whether it

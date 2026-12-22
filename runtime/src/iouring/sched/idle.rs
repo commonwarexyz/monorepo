@@ -57,13 +57,12 @@
 //! A push into the global queue fences and claims the lowest published worker,
 //! even while another worker searches, so a burst of spawns wakes a worker per
 //! push while idle bits remain. A pair of spawns claims up to two workers
-//! behind one fence ([`Idle::notify_global_n`]). A kick is a push into a
-//! worker's own run queue that leaves it holding [`KICK`] or more runnables. A
-//! kick tries to wake a worker only while the search count is zero. A lone
-//! runnable kicks no one, though a worker that searches, or looks before it
-//! parks, can steal it if a spawn queued it (see [`super::pool`]). A look
-//! treats any other lone runnable as no work, so it takes no count for it, and
-//! the worker parks as if nothing were queued.
+//! behind one fence ([`Idle::notify_global_n`]). A local push kicks when it
+//! leaves [`KICK`] or more runnables, or when a task or root poll queues a
+//! wake. A kick tries to wake a worker only while the search count is zero.
+//! A lone spawn or in-poll wake is marked for a search or a look before
+//! parking (see [`super::pool`]). A look treats an unmarked lone runnable as
+//! no work and takes no count for it.
 //!
 //! The holder of a count finds the backlog or hands the duty on when it returns
 //! the count, and further kicks are suppressed while that count is held. A wake
@@ -113,11 +112,12 @@
 //! the kick. A push that sees no idle bit missed only workers that fence after
 //! it and workers that were claimed or withdrew and run again. A worker that
 //! fences after the push sees it in its last look. A push into the global queue
-//! is therefore never left queued with every worker asleep, and a backlog of
-//! [`KICK`] or more that persists is taken or offered to a parked worker. A
-//! lone runnable wakes no one, so one behind its owner's long poll waits for
-//! its owner unless a spawn queued it and some worker's search or look finds
-//! it. A worker that waits because a count is held, without reading the run
+//! is therefore never left queued with every worker asleep. A run queue with
+//! a backlog of [`KICK`] or more, or a lone marked runnable from an in-poll
+//! wake, is searched or offered to a parked worker while it stays stealable.
+//! A steal, a share taken from the global queue, or an overflow republishes
+//! runnables unmarked, so one of those can be left queued alone behind a long
+//! poll. A worker that waits because a count is held, without reading the run
 //! queues, relies on that count's last return, which looks or kicks as above.
 //!
 //! A take queues its share without a kick. A look that reads the length the
@@ -666,8 +666,8 @@ impl<'a> Searcher<'a> {
         // queue holds a backlog. A count taken here is this worker's own and
         // carries nothing to another thread, so the exchange is relaxed. A
         // failed exchange means a count appeared since the load, and that count
-        // delegates the same way. A lone runnable that a wake queued is no
-        // backlog, so no count is held for it.
+        // delegates the same way. An unmarked lone runnable is no backlog,
+        // so no count is held for it.
         if !queues.has_stealable(self.index)
             || idle
                 .searching
@@ -1097,9 +1097,8 @@ pub mod tests {
         release(&pool, &mut readies, tasks);
     }
 
-    /// A push that leaves its run queue holding [`KICK`] runnables wakes a
-    /// parked worker, and a lone runnable, even one a spawn queued, which is
-    /// stealable, does not.
+    /// An ordinary push kicks when its run queue holds [`KICK`] runnables.
+    /// A lone spawn stays available to peers already looking for work.
     #[test]
     fn test_kick_needs_two_queued_runnables() {
         let pool = pool(2);
@@ -1764,8 +1763,8 @@ mod loom_tests {
     use crate::iouring::{
         engine::park::Parker,
         sched::{
-            pool::{Pool, tests::pool},
-            task::{AfterPoll, Runnable, Task, tests::refs},
+            pool::{Origin, Placed, Pool, tests::pool},
+            task::{AfterPoll, Runnable, Task, tests::refs, with_root_poll},
             tasks::Tasks,
         },
     };
@@ -1831,18 +1830,17 @@ mod loom_tests {
         runs: &Arc<Runs>,
         range: std::ops::Range<usize>,
     ) -> Vec<Task> {
-        queue_runs(pool, set, ready, runs, range, false)
+        queue_runs(pool, set, ready, runs, range, Pool::enqueue)
     }
 
-    /// Queue tasks as [`enqueue_runs`] does, through
-    /// `Pool::enqueue_spawned`, as a spawn does, if `spawned` is set.
+    /// Queue tasks as [`enqueue_runs`] does, using the given placement.
     fn queue_runs(
         pool: &Arc<Pool>,
         set: &Tasks,
         ready: &mut Ready,
         runs: &Arc<Runs>,
         range: std::ops::Range<usize>,
-        spawned: bool,
+        enqueue: impl Fn(&Pool, &mut Ready, Runnable),
     ) -> Vec<Task> {
         range
             .map(|index| {
@@ -1855,11 +1853,7 @@ mod loom_tests {
                 });
                 let (task, runnable) = Task::new(future, set, Arc::downgrade(pool));
                 assert!(set.insert(task.clone()).is_ok());
-                if spawned {
-                    pool.enqueue_spawned(ready, runnable);
-                } else {
-                    pool.enqueue(ready, runnable);
-                }
+                enqueue(pool, ready, runnable);
                 task
             })
             .collect()
@@ -2156,7 +2150,7 @@ mod loom_tests {
             });
 
             let mut owner = pool.queue(0).owner();
-            let mut tasks = queue_runs(&pool, &set, &mut owner, &runs, 0..1, true);
+            let mut tasks = queue_runs(&pool, &set, &mut owner, &runs, 0..1, Pool::enqueue_spawned);
             run_queued(&pool, &set, &mut owner, &runs);
             tasks.extend(enqueue_runs(&pool, &set, &mut owner, &runs, 1..3));
             runs.wait(2);
@@ -2214,7 +2208,7 @@ mod loom_tests {
             let set = Arc::new(Tasks::new(1));
             let runs = Runs::new(1);
             let mut owner = pool.queue(0).owner();
-            let tasks = queue_runs(&pool, &set, &mut owner, &runs, 0..1, true);
+            let tasks = queue_runs(&pool, &set, &mut owner, &runs, 0..1, Pool::enqueue_spawned);
 
             let thief = thread::spawn({
                 let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
@@ -2226,6 +2220,44 @@ mod loom_tests {
 
             runs.wait(1);
             thief.join().unwrap();
+            check_done(&pool, &runs, &owner, tasks);
+        });
+    }
+
+    /// A lone wake from a poll races a peer's search, last look and wait.
+    /// The owner stays in the poll until the peer runs the wakee, so a wake
+    /// lost across either the idle bit publication or the search count
+    /// return leaves both blocked and loom reports a deadlock.
+    #[test]
+    fn test_lone_in_poll_wake_races_a_parking_worker() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let (pool, parker) = pool_with_parker(2, 1);
+            let pool = Arc::new(pool);
+            let set = Arc::new(Tasks::new(1));
+            let runs = Runs::new(1);
+            let mut owner = pool.queue(0).owner();
+            let peer = thread::spawn({
+                let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
+                move || {
+                    let mut searcher = Searcher::new(&pool, 1);
+                    search_until_done(&pool, &set, &mut searcher, &parker, 1, &runs);
+                }
+            });
+
+            let tasks = with_root_poll(|| {
+                let tasks =
+                    queue_runs(&pool, &set, &mut owner, &runs, 0..1, |pool, ready, task| {
+                        assert!(matches!(
+                            pool.place(ready, Origin::Wake, task),
+                            Placed::Local
+                        ));
+                    });
+                runs.wait(1);
+                tasks
+            });
+            peer.join().unwrap();
             check_done(&pool, &runs, &owner, tasks);
         });
     }

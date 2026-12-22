@@ -4190,8 +4190,8 @@ fn test_remote_driver_failure_interrupts_root_even_when_task_panics_are_caught()
     kept.check();
 }
 
-/// A task registers a receive and a sleep on worker zero, then a wake from
-/// another worker moves it there. Polled on that worker, both stay pending,
+/// A task registers a receive and a sleep on worker zero, then a callback on
+/// another worker wakes it there. Polled on that worker, both stay pending,
 /// the receive through a forward from worker zero and the sleep in worker
 /// zero's timers. Worker zero holds the registrations, and the receive's
 /// result arrives through its forward.
@@ -4241,12 +4241,13 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
         });
         reschedule().await;
 
-        // The waker wakes the task on worker one only once this worker is
-        // parked, then waits idle until that worker has polled it, so no other
-        // worker can steal it.
+        // Once worker zero parks, wake the task outside a poll on worker one.
+        // That queues it unmarked on worker one, which polls it next.
         let (waker, other) = spawn_elsewhere(&context, async move {
             spin_until(|| is_waiting(&pool, 0), "worker zero must park");
-            move_task.send(()).unwrap();
+            on_next_park(&pool, 1, ParkPoint::AfterMessages, move || {
+                move_task.send(()).unwrap();
+            });
             polled_there.await.unwrap();
         });
         waker.await.unwrap();

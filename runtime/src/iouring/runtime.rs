@@ -122,19 +122,18 @@
 //!
 //! A wake queues the task in the run queue of the pool worker that wakes it. A
 //! wake from outside the pool or on a closing worker pushes it into the global
-//! queue, which any pool worker takes from. A wake during a poll requeues the
-//! task on its poller. A queued task can still move, to the global queue when
-//! its run queue overflows or to a worker that steals it, as the
+//! queue, which any pool worker takes from. A wake of a running task leaves
+//! requeueing to its poller. A queued task can still move, to the global queue
+//! when its run queue overflows or to a worker that steals it, as the
 //! [pool](super::sched::pool) describes.
 //!
 //! A push that leaves two or more queued runnables offers them to a parked
 //! worker unless an existing search count covers finding or handing on that
-//! work. A lone runnable wakes no one, and a worker looking for work takes it
-//! only if a spawn queued it. Its owner usually polls a lone woken runnable
-//! next, so this keeps tasks that work together on one worker from splitting,
-//! and one stuck behind its owner's long poll waits for its owner. A count
-//! can belong to a searching worker or to a wake that has reserved it but has
-//! not yet claimed a worker.
+//! work. A wake from inside a task or root poll marks the runnable and offers
+//! it even while alone, so it can run while the waking poll continues. A lone
+//! spawn is marked for peers already looking for work. A count can belong to
+//! a searching worker or to a wake that has reserved it but has yet to claim
+//! a worker.
 //!
 //! ```text
 //! ordinary spawn:
