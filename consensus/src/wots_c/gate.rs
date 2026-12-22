@@ -19,38 +19,40 @@ use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
 use commonware_utils::{Participant, futures::Pool};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-    num::NonZeroUsize,
-};
+use std::{collections::BTreeMap, fmt, num::NonZeroUsize};
 
-/// Deduplicated set of `(Participant, ForestId)` dependencies needed to verify an object.
+/// Forests needed to verify an object, each with the participant that signed under it.
 #[derive(Default, Debug, Clone)]
-pub struct References(BTreeSet<(Participant, ForestId)>);
+pub struct References(BTreeMap<ForestId, Participant>);
 
 impl References {
     /// Records a dependency on `id` signed by `signer`.
-    pub fn insert(&mut self, signer: Participant, id: ForestId) {
-        self.0.insert((signer, id));
+    ///
+    /// Returns [`Error::Invalid`] if another signer already depends on `id`. A
+    /// forest has one issuer, so no manifest can make the object valid.
+    pub fn insert(&mut self, signer: Participant, id: ForestId) -> Result<(), Error> {
+        if *self.0.entry(id).or_insert(signer) != signer {
+            return Err(Error::Invalid);
+        }
+        Ok(())
     }
 
     /// Records the forest referenced by a single [`Attestation`].
     ///
-    /// Returns [`Error::Invalid`] if the attestation's signature is malformed.
+    /// Returns [`Error::Invalid`] if the attestation's signature is malformed or
+    /// another signer already depends on its forest.
     pub fn attestation<E: EpochConfig, V: Variant, S: Attester<Signature = Signature<E, V>>>(
         &mut self,
         attestation: &Attestation<S>,
     ) -> Result<(), Error> {
         let signature = attestation.signature.get().ok_or(Error::Invalid)?;
-        self.insert(attestation.signer, signature.forest);
-        Ok(())
+        self.insert(attestation.signer, signature.forest)
     }
 
     /// Records every signer's forest from a [`Certificate`], possibly spanning generations.
     ///
     /// Returns [`Error::Invalid`] if `certificate.signers.count()` does not
-    /// match `certificate.signatures.len()`.
+    /// match `certificate.signatures.len()` or two signers name one forest.
     pub fn certificate<E: EpochConfig, V: Variant>(
         &mut self,
         certificate: &Certificate<E, V>,
@@ -59,14 +61,14 @@ impl References {
             return Err(Error::Invalid);
         }
         for (owner, vote) in certificate.signers.iter().zip(&certificate.signatures) {
-            self.insert(owner, vote.forest);
+            self.insert(owner, vote.forest)?;
         }
         Ok(())
     }
 
-    /// Iterates over all recorded `(Participant, ForestId)` pairs in deterministic order.
+    /// Iterates over all recorded `(Participant, ForestId)` pairs in [`ForestId`] order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Participant, ForestId)> + '_ {
-        self.0.iter().copied()
+        self.0.iter().map(|(&id, &signer)| (signer, id))
     }
 }
 
@@ -234,16 +236,15 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// Classify one independently verified object and retain only cold references.
     fn classify(&self, refs: &mut References) -> RepairStatus {
         let mut invalid = false;
-        refs.0.retain(
-            |&(issuer, id)| match self.catalog.check_reference(issuer, id) {
+        refs.0
+            .retain(|&id, &mut issuer| match self.catalog.check_reference(issuer, id) {
                 Ok(()) => false,
                 Err(Error::Invalid) => {
                     invalid = true;
                     false
                 }
                 Err(_) => true,
-            },
-        );
+            });
         if invalid {
             RepairStatus::Invalid
         } else if refs.0.is_empty() {

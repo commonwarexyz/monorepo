@@ -61,7 +61,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                         return Err(Error::Invalid);
                     }
                     for (term, sig) in terms.iter().zip(bundle.signatures()) {
-                        refs.insert(term.signer, sig.get().ok_or(Error::Invalid)?.forest);
+                        refs.insert(term.signer, sig.get().ok_or(Error::Invalid)?.forest)?;
                     }
                 }
             }

@@ -29,15 +29,17 @@
 //!
 //! # Lifecycle and ownership
 //!
-//! 1. Choose the epoch's [`Protocol`], geometry and variant. Use [`Initial::provision`]
-//!    to persist the initial seed before publishing roots. Authenticate each
-//!    member's [`Registration`] together with its identity through the committee
-//!    source.
+//! 1. Choose the epoch's [`Protocol`], geometry and variant. Use
+//!    [`Registration::provision`] to persist the initial seed before publishing
+//!    roots. Authenticate each member's [`Registration`] together with its
+//!    identity through the committee source.
 //! 2. Build a [`Catalog`] per node. [`Actor::open`] replays the public journal.
-//!    Validators call [`Actor::signer`] with their [`Authority`] and `Some(initial)`
-//!    on first activation. Pass `None` on recovery, including after a crash
-//!    between provisioning and activation. Keep the private partition and
-//!    engine journal together on exclusive, rollback-protected storage.
+//!    Validators call [`Actor::signer`] with their [`Authority`] to activate the
+//!    provisioned partition, and again with the same [`Config::partition`] on
+//!    every recovery. Keep the private partition and engine journal together on
+//!    exclusive storage that returns synced data intact and never rolls back. A
+//!    damaged or restored lease record can reopen an older lease and sign two
+//!    messages with one key.
 //! 3. Call [`Actor::start`] on a dedicated authenticated channel before starting
 //!    the engine. Supply its P2P blocker and allow one [`Manifest`] plus a
 //!    one-byte tag per frame. The service owns the forests, so it panics if
@@ -153,7 +155,7 @@ pub enum Error {
     /// The requested forest manifest is not locally available (or timed out during repair).
     #[error("missing forest {0}")]
     Missing(ForestId),
-    /// The refresh actor's bounded admission queue is full. Retry later.
+    /// Every repair slot open to the supplier is taken. Retry later.
     #[error("refresh service busy")]
     Busy,
     /// The refresh service has stopped without a failure.

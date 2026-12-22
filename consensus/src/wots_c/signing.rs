@@ -38,23 +38,22 @@ const STEADY_REBUILD_BATCH: usize = 64;
 
 /// Fresh secret material for a validator's initial (generation-zero) forest.
 ///
-/// Create with [`Initial::provision`] to persist the seed durably before
-/// publishing the returned [`Registration`], or [`Initial::generate`] for
-/// ephemeral tests and manual provisioning. Pass the value to
-/// [`super::Actor::signer`] on first activation. Once activated, the private
-/// partition transitions to a lease cursor and reopens require `None`.
+/// The value lives only in memory. A deployment provisions its partition with
+/// [`Registration::provision`] instead, which never exposes the secret.
 pub struct Initial<E: EpochConfig, V: Variant = super::DefaultVariant> {
     seed: Seed,
     tree: Tree<E, V>,
 }
 
-impl<E: EpochConfig, V: Variant> Initial<E, V> {
-    /// Persists the initial secret before returning its registration material.
+impl<E: EpochConfig, V: Variant> Registration<E, V> {
+    /// Persists a fresh initial secret and returns its registration.
     ///
-    /// Safe to repeat with the same `authority` and `config` if the node
-    /// crashes before registering and activating the epoch. Once the signer
-    /// has activated via [`super::Actor::signer`], calling `provision` again
-    /// returns [`Error::Fenced`] so an active partition can never be reset.
+    /// The secret stays in the private partition of `config`, so only an actor
+    /// opened there can activate it. Call [`super::Actor::signer`] with `None`.
+    ///
+    /// Safe to repeat with the same `authority` and `config` until activation.
+    /// Every call returns the stored registration. Provisioning an active
+    /// partition returns [`Error::Fenced`].
     pub async fn provision<C: Context + Spawner + CryptoRng>(
         context: C,
         config: &super::Config,
@@ -67,30 +66,26 @@ impl<E: EpochConfig, V: Variant> Initial<E, V> {
                 let initial = context
                     .child("bootstrap")
                     .shared(true)
-                    .spawn(move |mut rng| async move { Self::generate(&mut rng, &strategy) })
+                    .spawn(move |mut rng| async move { Initial::generate(&mut rng, &strategy) })
                     .await
                     .map_err(|_| Error::Closed)?;
-                let record =
-                    Private::Registered(initial.seed.clone(), initial.registration(authority));
+                let registration = initial.registration(authority);
+                let record = Private::Registered(initial.seed, registration.clone());
                 store.put_sync(Unit, record).await?;
-                Ok(initial)
+                Ok(registration)
             }
-            Some(Private::Registered(seed, registration))
+            Some(Private::Registered(_, registration))
                 if registration.authority == authority.public_key() =>
             {
-                let seed = seed.clone();
-                let tree =
-                    restore(&context, seed.clone(), Arc::clone(&registration.roots), 0).await?;
-                Ok(Self { seed, tree })
+                Ok(registration.clone())
             }
             _ => Err(Error::Fenced),
         }
     }
+}
 
+impl<E: EpochConfig, V: Variant> Initial<E, V> {
     /// Generates independent initial forest material on the supplied CPU strategy.
-    ///
-    /// This material lives only in memory until activation. Use [`Self::provision`]
-    /// when registration must survive a crash before activation.
     pub fn generate(rng: &mut impl CryptoRng, strategy: &impl Strategy) -> Self {
         let mut seed = [0; SEED_LEN];
         let mut label = Label::default();
@@ -511,11 +506,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 Err(Error::Partition)
             }
             (None, Some(initial)) => activate(initial),
-            (Some(Private::Registered(_, entry)), Some(initial))
-                if *entry == catalog.keys[index] =>
-            {
-                activate(initial)
-            }
             (Some(Private::Registered(seed, entry)), None) if *entry == catalog.keys[index] => {
                 let tree = restore(context, seed.clone(), Arc::clone(&entry.roots), 0).await?;
                 activate(Initial {
