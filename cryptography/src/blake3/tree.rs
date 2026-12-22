@@ -238,7 +238,7 @@ impl Input<'_> {
 
 // The left child is the largest power of two strictly below the parent size,
 // whether measured in bytes or chunks.
-fn left_len(len: usize) -> usize {
+const fn left_len(len: usize) -> usize {
     1usize << (len - 1).ilog2()
 }
 
