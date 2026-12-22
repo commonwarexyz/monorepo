@@ -169,6 +169,7 @@ pub(crate) fn parent_cv(
 pub(crate) struct ChunkState {
     pub cv: [u32; 8],
     pub chunk_counter: u64,
+    /// Bytes past `buf_len` are zero, as the padding of the last block requires.
     pub buf: [u8; BLOCK_LEN],
     pub buf_len: u8,
     pub blocks_compressed: u8,
@@ -248,12 +249,9 @@ impl ChunkState {
 
     #[inline]
     pub(crate) fn output(&self) -> Output {
-        let mut block = [0u8; BLOCK_LEN];
-        let len = usize::from(self.buf_len);
-        block[..len].copy_from_slice(&self.buf[..len]);
         Output {
             input_cv: self.cv,
-            block,
+            block: self.buf,
             block_len: self.buf_len,
             counter: self.chunk_counter,
             flags: self.flags | self.start_flag() | CHUNK_END,

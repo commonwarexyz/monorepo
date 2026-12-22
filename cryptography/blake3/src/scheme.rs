@@ -49,7 +49,14 @@ pub struct Blake3 {
 
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(*self.hasher.finalize().as_bytes())
+        // A read of one whole block fills the guarded buffer directly.
+        let mut block = Zeroizing::new([0; crate::BLOCK_LEN]);
+        let mut reader = self.hasher.finalize_xof();
+        reader.fill(&mut *block);
+
+        // The reader holds the last input block. Moving it into a guard could leave a copy.
+        reader.zeroize();
+        Digest(*block.first_chunk().unwrap())
     }
 }
 

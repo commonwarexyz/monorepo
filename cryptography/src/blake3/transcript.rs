@@ -1,4 +1,4 @@
-use super::{Blake3, CoreBlake3};
+use super::{Blake3, CoreBlake3, Digest};
 use crate::{Hasher as _, SecretHasher, transcript};
 use blake3::BLOCK_LEN;
 use core::convert::Infallible;
@@ -7,7 +7,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
-        self.hasher.finalize().into()
+        // A read of one whole block fills the guarded buffer directly.
+        let mut block = Zeroizing::new([0; BLOCK_LEN]);
+        let mut reader = self.hasher.finalize_xof();
+        reader.fill(&mut *block);
+
+        // The reader holds the last input block. Moving it into a guard could leave a copy.
+        reader.zeroize();
+        Digest(*block.first_chunk().unwrap())
     }
 }
 
