@@ -97,12 +97,12 @@ mod tests {
                         self, B, BLOCKS_PER_EPOCH, BlockArrival, CachedOnly, Ctx, D,
                         DeferredHarness, Descending, EmptyProvider, FloorBlockSeen, FloorInput,
                         InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE,
-                        Prunable, QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness,
-                        UNRELIABLE_LINK, Unheld, V, ValidatorHandle, answer_parent_request,
-                        default_leader, held_marshal, make_raw_block, opened_cache_epochs,
-                        parse_processed_height, proposed_without_marshal, seed_processed_height,
-                        setup_network_links, setup_network_with_participants, take_proposed,
-                        wait_until,
+                        Prunable, QUORUM, ResponseOrder, S, StandardHarness, TEST_QUOTA,
+                        TestHarness, UNRELIABLE_LINK, Unheld, V, ValidatorHandle,
+                        answer_parent_request, default_leader, held_marshal, make_raw_block,
+                        opened_cache_epochs, parse_processed_height, proposed_without_marshal,
+                        seed_processed_height, setup_network_links,
+                        setup_network_with_participants, take_proposed, wait_until,
                     },
                     store::{Op, PacedStore, Recording},
                     strategy::{Gate, GatedStrategy},
@@ -179,7 +179,7 @@ mod tests {
         panic::AssertUnwindSafe,
         sync::{
             Arc, Weak,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -1320,7 +1320,9 @@ mod tests {
         #[values(
             BlockArrival::Verified,
             BlockArrival::Certified,
-            BlockArrival::Notarized
+            BlockArrival::Notarized,
+            BlockArrival::SubscribedByCommitment,
+            BlockArrival::SubscribedByDigest
         )]
         arrival: BlockArrival,
         #[values(12, 13)] finalized_view: u64,
@@ -1332,8 +1334,89 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn arriving_block_leaves_newer_floor_pending<H: TestHarness>(#[case] _harness: PhantomData<H>) {
-        harness::arriving_block_leaves_newer_floor_pending::<H>();
+    fn arriving_block_leaves_newer_floor_pending<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] subscribed: bool,
+    ) {
+        harness::arriving_block_leaves_newer_floor_pending::<H>(subscribed);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn arriving_block_is_archived_once<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::arriving_block_is_archived_once::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_when_archived_finalization_gets_block<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::stale_floor_settles_when_archived_finalization_gets_block::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_from_unretained_block<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] parent: bool,
+    ) {
+        harness::stale_floor_settles_from_unretained_block::<H>(parent);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn delivered_block_completes_chain_across_epochs<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] loaded: bool,
+        #[values(false, true)] newer: bool,
+    ) {
+        harness::delivered_block_completes_chain_across_epochs::<H>(loaded, newer);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn batched_responses_complete_chain<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(
+            ResponseOrder::FinalizedFirst,
+            ResponseOrder::ParentFirst,
+            ResponseOrder::Separate
+        )]
+        order: ResponseOrder,
+        #[values(false, true)] newer: bool,
+    ) {
+        harness::batched_responses_complete_chain::<H>(order, newer);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn floor_installs_after_delivered_block_in_batch<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::floor_installs_after_delivered_block_in_batch::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn unretained_block_leaves_newer_floor_pending<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::unretained_block_leaves_newer_floor_pending::<H>();
     }
 
     #[rstest]
@@ -14605,12 +14688,26 @@ mod tests {
     #[derive(Clone)]
     struct RetiredThrough<E> {
         epocher: E,
-        retired: Height,
+        retired: Arc<AtomicU64>,
+    }
+
+    impl<E> RetiredThrough<E> {
+        fn new(epocher: E, retired: Height) -> Self {
+            Self {
+                epocher,
+                retired: Arc::new(AtomicU64::new(retired.get())),
+            }
+        }
+
+        /// Retires every height at or below `retired` in all clones.
+        fn retire(&self, retired: Height) {
+            self.retired.store(retired.get(), Ordering::Relaxed);
+        }
     }
 
     impl<E: Epocher> Epocher for RetiredThrough<E> {
         fn containing(&self, height: Height) -> Option<EpochInfo> {
-            if height <= self.retired {
+            if height.get() <= self.retired.load(Ordering::Relaxed) {
                 return None;
             }
             self.epocher.containing(height)
@@ -15296,10 +15393,7 @@ mod tests {
             finalized,
             with_epocher(
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
-                RetiredThrough {
-                    epocher: FixedEpocher::new(REPROPOSAL_EPOCH_LENGTH),
-                    retired: Height::new(20),
-                },
+                RetiredThrough::new(FixedEpocher::new(REPROPOSAL_EPOCH_LENGTH), Height::new(20)),
             ),
         )
         .await;
@@ -15837,6 +15931,75 @@ mod tests {
         });
     }
 
+    /// A processed block can arrive after its finalization and after the application retired its
+    /// height. Its cached finalization still settles an older floor.
+    ///
+    /// ```text
+    ///   processed | pending | reported       | retired   | arrives last
+    ///      10     | floor 4 | finalization 9 | through 9 | block 9
+    /// ```
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_standard_stale_floor_settles_from_block_at_retired_height(
+        #[values(false, true)] retired: bool,
+    ) {
+        const PREFIX: &str = "stale-floor-retired-height";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let chain = harness::finalized_chain::<StandardHarness, 10>(&schemes);
+            let epocher = RetiredThrough::new(FixedEpocher::new(BLOCKS_PER_EPOCH), Height::zero());
+            let mut config = test_config(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            config.start = Start::Anchor(chain[9].0.clone());
+            let (certificates, blocks) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            let (actor, mut mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
+                context.child("actor"),
+                certificates,
+                blocks,
+                with_epocher(config, epocher.clone()),
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::manual_ack();
+            let _actor =
+                actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
+
+            // The floor waits for block 4, and the finalization of block 9 for its block.
+            let floor = &chain[3].1;
+            mailbox.set_floor(floor.clone());
+            let (block, finalization) = &chain[8];
+            StandardHarness::report_finalization(&mut mailbox, finalization.clone()).await;
+            let processed = Some(Processed::Block(Height::new(10)));
+            assert_eq!(mailbox.get_processed().await, processed);
+            assert_eq!(resolver.fetches().len(), 2);
+
+            // The write of block 9 is queued when the application retires its height.
+            let (ack, receiver) = oneshot::channel();
+            mailbox.verified_deferred(finalization.round(), block.clone(), ack);
+            if retired {
+                epocher.retire(Height::new(9));
+            }
+            let write = receiver.await.expect("marshal must answer the write");
+            write.await.expect("block 9 must be durable");
+
+            // The floor settles with no peer and no later finalization.
+            let settled = commonware_macros::select! {
+                settled = mailbox.wait_for_floor() => settled.expect("marshal must reply"),
+                _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+            };
+            assert_eq!(settled.processed(), processed);
+            assert_eq!(settled.cutoff(), Cutoff::Round(finalization.round()));
+            assert!(settled.cutoff().covers(floor.round()));
+            assert!(application.blocks().is_empty());
+            assert_eq!(resolver.fetches().len(), 2);
+        });
+    }
+
     /// Heights the epocher has retired cannot be placed, so each epoch below the witnessed one
     /// stands in for a single view of the retention window.
     #[test_traced("WARN")]
@@ -15849,10 +16012,7 @@ mod tests {
             let kept = epoch_retention(
                 &mut context,
                 "cache-retention-retired-heights",
-                RetiredThrough {
-                    epocher: FixedEpocher::new(NZU64!(3)),
-                    retired: Height::new(30),
-                },
+                RetiredThrough::new(FixedEpocher::new(NZU64!(3)), Height::new(30)),
                 NZU64!(3),
                 ViewDelta::new(10),
                 Epoch::zero(),

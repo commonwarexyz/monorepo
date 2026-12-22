@@ -100,11 +100,11 @@ mod tests {
                     harness::{
                         self, BLOCKS_PER_EPOCH, BlockArrival, CachedOnly, CodingB, CodingCtx,
                         CodingHarness, D, Descending, EmptyProvider, FloorBlockSeen, FloorInput, K,
-                        LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S, Stores, TEST_QUOTA,
-                        TestHarness, UNRELIABLE_LINK, Unheld, V, answer_parent_request,
-                        default_leader, genesis_commitment, held_marshal, make_coding_block,
-                        opened_cache_epochs, proposed_without_marshal, setup_network_links,
-                        setup_network_with_participants, take_proposed,
+                        LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, ResponseOrder, S,
+                        Stores, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld, V,
+                        answer_parent_request, default_leader, genesis_commitment, held_marshal,
+                        make_coding_block, opened_cache_epochs, proposed_without_marshal,
+                        setup_network_links, setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
                     verifying::{
@@ -2030,7 +2030,9 @@ mod tests {
         #[values(
             BlockArrival::Verified,
             BlockArrival::Certified,
-            BlockArrival::Notarized
+            BlockArrival::Notarized,
+            BlockArrival::SubscribedByCommitment,
+            BlockArrival::SubscribedByDigest
         )]
         arrival: BlockArrival,
         #[values(12, 13)] finalized_view: u64,
@@ -2041,9 +2043,59 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[test_traced("WARN")]
-    fn arriving_block_leaves_newer_floor_pending() {
-        harness::arriving_block_leaves_newer_floor_pending::<CodingHarness>();
+    fn arriving_block_leaves_newer_floor_pending(#[values(false, true)] subscribed: bool) {
+        harness::arriving_block_leaves_newer_floor_pending::<CodingHarness>(subscribed);
+    }
+
+    #[test_traced("WARN")]
+    fn arriving_block_is_archived_once() {
+        harness::arriving_block_is_archived_once::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn stale_floor_settles_when_archived_finalization_gets_block() {
+        harness::stale_floor_settles_when_archived_finalization_gets_block::<CodingHarness>();
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_from_unretained_block(#[values(false, true)] parent: bool) {
+        harness::stale_floor_settles_from_unretained_block::<CodingHarness>(parent);
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn delivered_block_completes_chain_across_epochs(
+        #[values(false, true)] loaded: bool,
+        #[values(false, true)] newer: bool,
+    ) {
+        harness::delivered_block_completes_chain_across_epochs::<CodingHarness>(loaded, newer);
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn batched_responses_complete_chain(
+        #[values(
+            ResponseOrder::FinalizedFirst,
+            ResponseOrder::ParentFirst,
+            ResponseOrder::Separate
+        )]
+        order: ResponseOrder,
+        #[values(false, true)] newer: bool,
+    ) {
+        harness::batched_responses_complete_chain::<CodingHarness>(order, newer);
+    }
+
+    #[test_traced("WARN")]
+    fn floor_installs_after_delivered_block_in_batch() {
+        harness::floor_installs_after_delivered_block_in_batch::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn unretained_block_leaves_newer_floor_pending() {
+        harness::unretained_block_leaves_newer_floor_pending::<CodingHarness>();
     }
 
     #[test_traced("WARN")]

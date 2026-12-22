@@ -479,10 +479,11 @@ pub trait TestHarness: 'static + Sized {
     /// Create a test block from parent and height.
     fn genesis_parent_commitment(num_participants: u16) -> Self::Commitment;
 
-    /// Create the first block of `epoch`. The parent is the last block of the epoch before it, and
-    /// the parent view is zero.
-    fn make_first_block(
-        epoch: Epoch,
+    /// Create the child of `parent` proposed in `round`. `parent_view` is the parent's view, or
+    /// zero if the child is the first block of its epoch.
+    fn make_child_block(
+        round: Round,
+        parent_view: View,
         parent: &Self::TestBlock,
         timestamp: u64,
         num_participants: u16,
@@ -2223,16 +2224,17 @@ impl TestHarness for StandardHarness {
         Sha256::hash(&[b""])
     }
 
-    fn make_first_block(
-        epoch: Epoch,
+    fn make_child_block(
+        round: Round,
+        parent_view: View,
         parent: &Digested<B>,
         timestamp: u64,
         _num_participants: u16,
     ) -> Digested<B> {
         let context = Ctx {
-            round: Round::new(epoch, View::new(1)),
+            round,
             leader: default_leader(),
-            parent: (View::zero(), parent.digest()),
+            parent: (parent_view, parent.digest()),
         };
         let height = parent.height().next();
         ready(B::new::<Sha256>(
@@ -2479,13 +2481,14 @@ impl TestHarness for InlineHarness {
         StandardHarness::genesis_parent_commitment(num_participants)
     }
 
-    fn make_first_block(
-        epoch: Epoch,
+    fn make_child_block(
+        round: Round,
+        parent_view: View,
         parent: &Self::TestBlock,
         timestamp: u64,
         num_participants: u16,
     ) -> Self::TestBlock {
-        StandardHarness::make_first_block(epoch, parent, timestamp, num_participants)
+        StandardHarness::make_child_block(round, parent_view, parent, timestamp, num_participants)
     }
 
     fn make_test_block(
@@ -2664,13 +2667,14 @@ impl TestHarness for DeferredHarness {
         InlineHarness::genesis_parent_commitment(num_participants)
     }
 
-    fn make_first_block(
-        epoch: Epoch,
+    fn make_child_block(
+        round: Round,
+        parent_view: View,
         parent: &Self::TestBlock,
         timestamp: u64,
         num_participants: u16,
     ) -> Self::TestBlock {
-        InlineHarness::make_first_block(epoch, parent, timestamp, num_participants)
+        InlineHarness::make_child_block(round, parent_view, parent, timestamp, num_participants)
     }
 
     fn make_test_block(
@@ -3008,16 +3012,17 @@ impl TestHarness for CodingHarness {
         }
     }
 
-    fn make_first_block(
-        epoch: Epoch,
+    fn make_child_block(
+        round: Round,
+        parent_view: View,
         parent: &Self::TestBlock,
         timestamp: u64,
         num_participants: u16,
     ) -> Self::TestBlock {
         let context = CodingCtx {
-            round: Round::new(epoch, View::new(1)),
+            round,
             leader: default_leader(),
-            parent: (View::zero(), parent.commitment()),
+            parent: (parent_view, parent.commitment()),
         };
         let height = parent.height().next();
         let raw = CodingB::new::<Sha256>(context, parent.digest(), height, timestamp);
@@ -6122,11 +6127,21 @@ where
     }
 }
 
-/// A buffer that serves the blocks a case inserted and never resolves a subscription.
+/// A subscription to a [`HeldBlocks`] buffer, by digest and, if given, by commitment.
+type HeldWaiter<H> = (
+    D,
+    Option<<H as TestHarness>::Commitment>,
+    oneshot::Sender<VariantBlock<H>>,
+);
+
+/// A buffer that serves the blocks a case inserted. It resolves subscriptions only when built with
+/// [`Self::announcing`].
 pub struct HeldBlocks<H: TestHarness> {
     blocks: Arc<Mutex<Vec<VariantBlock<H>>>>,
     /// Blocks that arrive right after the first lookup by their commitment.
     late: Arc<Mutex<Vec<VariantBlock<H>>>>,
+    /// Open subscriptions, or `None` if the buffer does not announce blocks.
+    waiters: Option<Arc<Mutex<Vec<HeldWaiter<H>>>>>,
 }
 
 impl<H: TestHarness> Clone for HeldBlocks<H> {
@@ -6134,6 +6149,7 @@ impl<H: TestHarness> Clone for HeldBlocks<H> {
         Self {
             blocks: self.blocks.clone(),
             late: self.late.clone(),
+            waiters: self.waiters.clone(),
         }
     }
 }
@@ -6143,14 +6159,54 @@ impl<H: TestHarness> Default for HeldBlocks<H> {
         Self {
             blocks: Arc::default(),
             late: Arc::default(),
+            waiters: None,
         }
     }
 }
 
 impl<H: TestHarness> HeldBlocks<H> {
-    /// Makes `block` available to marshal.
+    /// Builds a buffer that resolves a subscription when its block is inserted.
+    pub fn announcing() -> Self {
+        Self {
+            waiters: Some(Arc::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Makes `block` available to marshal and resolves the subscriptions it matches.
     pub fn insert(&self, block: H::TestBlock) {
-        self.blocks.lock().push(block.into());
+        self.blocks.lock().push(block.clone().into());
+        self.deliver(block);
+    }
+
+    /// Resolves the subscriptions `block` matches and does not keep it, as a buffer does for a
+    /// block from a peer that may not fill it.
+    pub fn deliver(&self, block: H::TestBlock) {
+        let block: VariantBlock<H> = block.into();
+        let Some(waiters) = &self.waiters else {
+            return;
+        };
+        let commitment = <H::Variant as Variant>::commitment(&block);
+        let matched = waiters
+            .lock()
+            .extract_if(.., |(digest, expected, _)| {
+                *digest == block.digest() && expected.is_none_or(|expected| expected == commitment)
+            })
+            .collect::<Vec<_>>();
+        for (_, _, waiter) in matched {
+            waiter.send_lossy(block.clone());
+        }
+    }
+
+    fn subscribe(
+        &self,
+        digest: D,
+        commitment: Option<H::Commitment>,
+    ) -> Option<oneshot::Receiver<VariantBlock<H>>> {
+        let waiters = self.waiters.as_ref()?;
+        let (waiter, receiver) = oneshot::channel();
+        waiters.lock().push((digest, commitment, waiter));
+        Some(receiver)
     }
 
     /// Makes `block` available once a lookup by its commitment has missed it.
@@ -6179,15 +6235,16 @@ impl<H: TestHarness> Buffer<H::Variant> for HeldBlocks<H> {
         found
     }
 
-    fn subscribe_by_digest(&self, _digest: D) -> Option<oneshot::Receiver<VariantBlock<H>>> {
-        None
+    fn subscribe_by_digest(&self, digest: D) -> Option<oneshot::Receiver<VariantBlock<H>>> {
+        self.subscribe(digest, None)
     }
 
     fn subscribe_by_commitment(
         &self,
-        _commitment: H::Commitment,
+        commitment: H::Commitment,
     ) -> Option<oneshot::Receiver<VariantBlock<H>>> {
-        None
+        let digest = <H::Variant as Variant>::commitment_to_inner(commitment);
+        self.subscribe(digest, Some(commitment))
     }
 
     fn send(&self, _round: Round, _block: VariantBlock<H>, _recipients: Recipients<K>) {}
@@ -6433,6 +6490,19 @@ pub async fn deliver<H: TestHarness>(
     subscriber: handler::Annotation,
     value: bytes::Bytes,
 ) -> Outcome {
+    enqueue_delivery(marshal, key, subscriber, value)
+        .await
+        .expect("marshal must answer the delivery")
+}
+
+/// Queues a peer's response to the fetch for `key`. Marshal handles responses queued without an
+/// await between them as one batch.
+pub fn enqueue_delivery<H: TestHarness>(
+    marshal: &Marshal<H>,
+    key: handler::Key<H::Commitment>,
+    subscriber: handler::Annotation,
+    value: bytes::Bytes,
+) -> oneshot::Receiver<Outcome> {
     let (response, response_rx) = oneshot::channel();
     assert!(
         marshal
@@ -6447,7 +6517,7 @@ pub async fn deliver<H: TestHarness>(
             })
             .accepted()
     );
-    response_rx.await.expect("marshal must answer the delivery")
+    response_rx
 }
 
 /// Sends marshal a peer request for a block it does not have and waits for the refusal. Marshal
@@ -7709,7 +7779,7 @@ pub fn pending_floor_reads_stored_run_once<H: TestHarness>() {
     });
 }
 
-/// How a block reaches marshal's cache.
+/// How a block reaches marshal.
 #[derive(Clone, Copy, Debug)]
 pub enum BlockArrival {
     /// The application verified it.
@@ -7718,6 +7788,10 @@ pub enum BlockArrival {
     Certified,
     /// Consensus reported its notarization while a buffer held it.
     Notarized,
+    /// A buffer delivered it to a caller that subscribed by commitment.
+    SubscribedByCommitment,
+    /// A buffer delivered it to a caller that subscribed by digest.
+    SubscribedByDigest,
 }
 
 /// A finalization can be reported before its block is local. A stale floor settles when the block
@@ -7737,7 +7811,7 @@ pub fn stale_floor_settles_when_finalized_block_arrives<H: TestHarness>(
         let Fixture { schemes, .. } =
             bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
         let chain = finalized_chain::<H, 12>(&schemes);
-        let buffer = HeldBlocks::<H>::default();
+        let buffer = HeldBlocks::<H>::announcing();
         let config = Config {
             epocher: FixedEpocher::new(NZU64!(13)),
             start: Start::Anchor(chain[9].0.clone().into()),
@@ -7780,7 +7854,7 @@ pub fn stale_floor_settles_when_finalized_block_arrives<H: TestHarness>(
         );
         assert!(application.blocks().is_empty());
 
-        // The block arrives. Its write is acknowledged as it would be without a floor.
+        // The block arrives. A write is acknowledged as it would be without a floor.
         match arrival {
             BlockArrival::Verified => {
                 assert!(marshal.mailbox.verified(round(12), block.clone()).await);
@@ -7792,6 +7866,23 @@ pub fn stale_floor_settles_when_finalized_block_arrives<H: TestHarness>(
                 buffer.insert(block.clone());
                 let notarization = H::make_notarization(proposal(12), &schemes, QUORUM);
                 H::report_notarization(&mut marshal.mailbox, notarization).await;
+            }
+            BlockArrival::SubscribedByCommitment | BlockArrival::SubscribedByDigest => {
+                let subscription = if matches!(arrival, BlockArrival::SubscribedByDigest) {
+                    marshal
+                        .mailbox
+                        .subscribe_by_digest(H::digest(block), DigestFallback::Wait)
+                } else {
+                    marshal
+                        .mailbox
+                        .subscribe_by_commitment(H::commitment(block), CommitmentFallback::Wait)
+                };
+                let _ = marshal.mailbox.get_processed().await;
+                buffer.insert(block.clone());
+                let delivered = subscription
+                    .await
+                    .expect("the subscriber must get the block");
+                assert_eq!(delivered.digest(), H::digest(block));
             }
         }
         let settled = select! {
@@ -7806,14 +7897,15 @@ pub fn stale_floor_settles_when_finalized_block_arrives<H: TestHarness>(
     });
 }
 
-/// A block cached after its finalization must leave a newer floor pending. The pair is archived,
-/// and repair walks back from it as far as the floor.
+/// A block that arrives after its finalization must leave a newer floor pending. The pair is
+/// archived, and repair walks back from it as far as the floor. With `subscribed`, a buffer
+/// delivers the block to a subscriber. Otherwise the application verifies it.
 ///
 /// ```text
 ///   processed | cached    | pending                 | reported        | arrives last
 ///      10     | 11 and 13 | floor 12, block missing | finalization 14 | block 14
 /// ```
-pub fn arriving_block_leaves_newer_floor_pending<H: TestHarness>() {
+pub fn arriving_block_leaves_newer_floor_pending<H: TestHarness>(subscribed: bool) {
     const PREFIX: &str = "arriving-newer-floor";
     deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
         let Fixture { schemes, .. } =
@@ -7829,13 +7921,14 @@ pub fn arriving_block_leaves_newer_floor_pending<H: TestHarness>() {
         };
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         let application = Application::manual_ack();
+        let buffer = HeldBlocks::<H>::announcing();
         let mut marshal = start_actor::<H, _, _, _>(
             &context,
             certificates,
             blocks,
             config,
             application.clone(),
-            None,
+            Some(buffer.clone()),
         )
         .await;
         let (anchor, floor) = &chain[11];
@@ -7849,7 +7942,17 @@ pub fn arriving_block_leaves_newer_floor_pending<H: TestHarness>() {
         let mailbox = marshal.mailbox.clone();
         let mut settled = pin!(mailbox.wait_for_floor());
         assert!(futures::poll!(&mut settled).is_pending());
-        assert!(mailbox.verified(finalization.round(), block.clone()).await);
+        if subscribed {
+            let subscription =
+                mailbox.subscribe_by_commitment(H::commitment(block), CommitmentFallback::Wait);
+            let _ = mailbox.get_processed().await;
+            buffer.insert(block.clone());
+            subscription
+                .await
+                .expect("the subscriber must get the block");
+        } else {
+            assert!(mailbox.verified(finalization.round(), block.clone()).await);
+        }
 
         // Blocks 13 and 14 are archived, and nothing is delivered.
         for height in [13, 14] {
@@ -7869,6 +7972,576 @@ pub fn arriving_block_leaves_newer_floor_pending<H: TestHarness>() {
             assert_eq!(application.acknowledged().await, Height::new(height));
         }
         assert_processed_block_is_covered(&context, &marshal, &application, &chain[13]).await;
+    });
+}
+
+/// A block can reach marshal several times after its finalization. Under a pending floor, only the
+/// first arrival writes the pair to the archives.
+pub fn arriving_block_is_archived_once<H: TestHarness>() {
+    const PREFIX: &str = "arriving-once";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 12>(&schemes);
+        let config = Config {
+            start: Start::Anchor(chain[9].0.clone().into()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let blocks = Recording::new(blocks, |_| 0);
+        let operations = blocks.ops();
+        let application = Application::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+
+        // Block 11 stays missing, so the floor waits throughout.
+        marshal.mailbox.set_floor(chain[3].1.clone());
+        let (block, finalization) = &chain[11];
+        H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
+        let round = finalization.round();
+        assert!(marshal.mailbox.verified(round, block.clone()).await);
+        let notarization = H::make_notarization(finalization.proposal.clone(), &schemes, QUORUM);
+        H::report_notarization(&mut marshal.mailbox, notarization).await;
+        assert!(marshal.mailbox.certified(round, block.clone()).await);
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(10)))
+        );
+        assert!(application.blocks().is_empty());
+        let writes = operations
+            .lock()
+            .iter()
+            .filter(|op| **op == Op::Put(Height::new(12), 0))
+            .count();
+        assert_eq!(writes, 1);
+    });
+}
+
+/// A finalization can be archived without its block. The floor settles when the block arrives, even
+/// though the finalization needs no write.
+///
+/// ```text
+///   processed | blocks | finalizations | cache                        | arrives last
+///      10     |        |      12       | block 11 and finalization 12 | block 12
+/// ```
+pub fn stale_floor_settles_when_archived_finalization_gets_block<H: TestHarness>() {
+    const PREFIX: &str = "stale-floor-archived-finalization";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 12>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        seed_stopped_state::<H>(&context, PREFIX, &[ten], &[twelve], &[eleven], &[twelve]).await;
+        let config = Config {
+            start: Start::Floor(chain[3].1.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        request_missing_block(&marshal, H::commitment(&chain[3].0)).await;
+        assert!(futures::poll!(&mut settled).is_pending());
+        assert!(
+            marshal
+                .mailbox
+                .verified(twelve.1.round(), twelve.0.clone())
+                .await
+        );
+        let settled = select! {
+            settled = settled => settled.expect("marshal must reply"),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+        };
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        assert_eq!(application.acknowledged().await, Height::new(11));
+        assert_processed_block_is_covered(&context, &marshal, &application, twelve).await;
+    });
+}
+
+/// A buffer can hand a block to a subscriber without keeping it. The block still completes the
+/// proof that a floor is stale, as a missing parent or as the block of an archived finalization.
+///
+/// ```text
+///                 processed | blocks | finalizations | cache    | delivered, not kept
+///   parent           10     |   12   |      12       |          | block 11
+///   otherwise        10     |        |      12       | block 11 | block 12
+/// ```
+pub fn stale_floor_settles_from_unretained_block<H: TestHarness>(parent: bool) {
+    const PREFIX: &str = "stale-floor-unretained";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 12>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        let (blocks, cached, delivered) = if parent {
+            (vec![ten, twelve], vec![], &eleven.0)
+        } else {
+            (vec![ten], vec![eleven], &twelve.0)
+        };
+        seed_stopped_state::<H>(&context, PREFIX, &blocks, &[twelve], &cached, &[]).await;
+        let buffer = HeldBlocks::<H>::announcing();
+        let config = Config {
+            start: Start::Floor(chain[3].1.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            Some(buffer.clone()),
+        )
+        .await;
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        let subscription = marshal
+            .mailbox
+            .subscribe_by_commitment(H::commitment(delivered), CommitmentFallback::Wait);
+        request_missing_block(&marshal, H::commitment(&chain[3].0)).await;
+        assert!(futures::poll!(&mut settled).is_pending());
+
+        // The subscriber gets the block, and no later lookup in the buffer finds it.
+        buffer.deliver(delivered.clone());
+        subscription
+            .await
+            .expect("the subscriber must get the block");
+        let settled = select! {
+            settled = settled => settled.expect("marshal must reply"),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+        };
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        assert_eq!(application.acknowledged().await, Height::new(11));
+        assert_processed_block_is_covered(&context, &marshal, &application, twelve).await;
+    });
+}
+
+/// A delivered block that the buffer does not keep must leave a newer floor pending. Repair stores
+/// it as the parent of block 14 and stops at the floor's own block.
+///
+/// ```text
+///   processed | blocks | finalizations | cache    | floor             | delivered, not kept
+///      10     |   14   |      14       | block 11 | 12, block missing | block 13
+/// ```
+pub fn unretained_block_leaves_newer_floor_pending<H: TestHarness>() {
+    const PREFIX: &str = "unretained-newer-floor";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 14>(&schemes);
+        let [ten, eleven, twelve, thirteen, fourteen] = [9, 10, 11, 12, 13].map(|i| &chain[i]);
+        let blocks = [ten, fourteen];
+        seed_stopped_state::<H>(&context, PREFIX, &blocks, &[fourteen], &[eleven], &[]).await;
+        let buffer = HeldBlocks::<H>::announcing();
+        let config = Config {
+            start: Start::Floor(twelve.1.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            Some(buffer.clone()),
+        )
+        .await;
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        let subscription = marshal
+            .mailbox
+            .subscribe_by_commitment(H::commitment(&thirteen.0), CommitmentFallback::Wait);
+        request_missing_block(&marshal, H::commitment(&chain[3].0)).await;
+        buffer.deliver(thirteen.0.clone());
+        subscription
+            .await
+            .expect("the subscriber must get the block");
+        assert!(marshal.mailbox.get_block(Height::new(13)).await.is_some());
+        assert!(marshal.mailbox.get_block(Height::new(12)).await.is_none());
+        assert!(futures::poll!(&mut settled).is_pending());
+        assert!(application.blocks().is_empty());
+    });
+}
+
+/// Builds blocks 1 to 12 of epoch zero with their finalizations, block 13 as the first block of
+/// epoch one, and block 14 with its finalization. The epocher must place 13 heights in an epoch.
+fn epoch_crossing_chain<H: TestHarness>(
+    schemes: &[S],
+) -> ([Finalized<H>; 12], H::TestBlock, Finalized<H>) {
+    let chain = finalized_chain::<H, 12>(schemes);
+    let round = |view| Round::new(Epoch::new(1), View::new(view));
+    let child = |view: u64, parent| {
+        H::make_child_block(
+            round(view),
+            View::new(view - 1),
+            parent,
+            view * 100,
+            NUM_VALIDATORS as u16,
+        )
+    };
+    let thirteen = child(1, &chain[11].0);
+    let fourteen = child(2, &thirteen);
+    let proposal = Proposal::new(round(2), View::new(1), H::commitment(&fourteen));
+    let finalization = H::make_finalization(proposal, schemes, QUORUM);
+    (chain, thirteen, (fourteen, finalization))
+}
+
+/// Marshal does not cache a fetched block from an epoch later than any it has cached. The block
+/// still completes a chain that a pending floor waits for. With `loaded`, block 14 is cached too,
+/// so marshal also caches the delivered block. With `newer`, the floor is above the processed
+/// height and must stay pending.
+///
+/// ```text
+///   epoch 0                               | epoch 1
+///   10 processed | 11 cached | 12         | 13            14
+///   stale floor 4            | cached     | delivered     stored and finalized
+///   newer floor 12           | missing    | delivered     stored and finalized
+/// ```
+pub fn delivered_block_completes_chain_across_epochs<H: TestHarness>(loaded: bool, newer: bool) {
+    const PREFIX: &str = "delivered-across-epochs";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Epoch zero ends at block 12. Blocks 13 and 14 are the first two of epoch one.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let (chain, thirteen, fourteen) = epoch_crossing_chain::<H>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+
+        // Nothing in the cache belongs to epoch one unless block 14 does.
+        let mut cached = vec![eleven];
+        if !newer {
+            cached.push(twelve);
+        }
+        if loaded {
+            cached.push(&fourteen);
+        }
+        let blocks = [ten, &fourteen];
+        seed_stopped_state::<H>(&context, PREFIX, &blocks, &[&fourteen], &cached, &[]).await;
+        let floor = if newer { &twelve.1 } else { &chain[3].1 };
+        let config = Config {
+            epocher: FixedEpocher::new(NZU64!(13)),
+            start: Start::Floor(floor.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+
+        // A caller walks down from block 14, and a peer answers its request for block 13.
+        let commitment = H::commitment(&thirteen);
+        let subscription = marshal.mailbox.subscribe_by_commitment(
+            commitment,
+            CommitmentFallback::FetchByCommitment {
+                height: Height::new(13),
+                round: None,
+            },
+        );
+        request_missing_block(&marshal, H::commitment(&chain[3].0)).await;
+        assert!(futures::poll!(&mut settled).is_pending());
+        let fetches = marshal.resolver.fetches();
+        assert_eq!(
+            fetches.len(),
+            2,
+            "only the floor and the subscriber may fetch"
+        );
+        let fetch = fetches
+            .into_iter()
+            .find(|fetch| fetch.key == handler::Key::Block(commitment))
+            .expect("the subscriber must fetch block 13");
+        let block: VariantBlock<H> = thirteen.into();
+        assert_eq!(
+            deliver(&marshal, fetch.key, fetch.subscriber, block.encode()).await,
+            Outcome::Resolved(Resolution::Complete)
+        );
+        subscription
+            .await
+            .expect("the subscriber must get the block");
+
+        // A newer floor keeps waiting for its own block, and nothing more is requested.
+        if newer {
+            assert!(marshal.mailbox.get_block(Height::new(13)).await.is_some());
+            assert!(marshal.mailbox.get_block(Height::new(12)).await.is_none());
+            assert!(futures::poll!(&mut settled).is_pending());
+            assert!(application.blocks().is_empty());
+            assert_eq!(marshal.resolver.fetches().len(), 2);
+            return;
+        }
+
+        // A stale floor settles, and every block is delivered in order.
+        let settled = select! {
+            settled = settled => settled.expect("marshal must reply"),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+        };
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        for height in 11..=13 {
+            assert_eq!(application.acknowledged().await, Height::new(height));
+        }
+        assert_processed_block_is_covered(&context, &marshal, &application, &fourteen).await;
+        assert_eq!(marshal.resolver.fetches().len(), 2);
+    });
+}
+
+/// The order in which two peer responses reach marshal.
+#[derive(Clone, Copy, Debug)]
+pub enum ResponseOrder {
+    /// The finalized block, then its parent, in one batch.
+    FinalizedFirst,
+    /// The parent, then the finalized block, in one batch.
+    ParentFirst,
+    /// The finalized block, then its parent, in two batches.
+    Separate,
+}
+
+/// Responses in one batch complete a chain in any order, even if the cache declines one of them.
+/// With `newer`, the floor is above the processed height and must stay pending.
+///
+/// ```text
+///   epoch 0                               | epoch 1
+///   10 processed | 11 cached | 12         | 13                      14
+///   stale floor 4            | cached     | fetched by commitment   fetched with its finalization
+///   newer floor 12           | missing    | fetched by commitment   fetched with its finalization
+/// ```
+pub fn batched_responses_complete_chain<H: TestHarness>(order: ResponseOrder, newer: bool) {
+    const PREFIX: &str = "batched-responses";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Nothing in the cache belongs to epoch one.
+        let Fixture {
+            schemes,
+            participants,
+            ..
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let (chain, thirteen, fourteen) = epoch_crossing_chain::<H>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        let mut cached = vec![eleven];
+        if !newer {
+            cached.push(twelve);
+        }
+        seed_stopped_state::<H>(&context, PREFIX, &[ten], &[], &cached, &[]).await;
+        let floor = if newer { &twelve.1 } else { &chain[3].1 };
+        let config = Config {
+            epocher: FixedEpocher::new(NZU64!(13)),
+            start: Start::Floor(floor.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+
+        // Open both requests before a peer answers either.
+        let commitment = H::commitment(&thirteen);
+        let subscription = marshal.mailbox.subscribe_by_commitment(
+            commitment,
+            CommitmentFallback::FetchByCommitment {
+                height: Height::new(13),
+                round: None,
+            },
+        );
+        let peer = participants[1].clone();
+        let finalized = hint_finalized(&context, &marshal, peer, Height::new(14)).await;
+        let parent = marshal
+            .resolver
+            .fetches()
+            .into_iter()
+            .find(|fetch| fetch.key == handler::Key::Block(commitment))
+            .expect("the subscriber must fetch block 13");
+        let block: VariantBlock<H> = thirteen.into();
+        let send_parent =
+            || enqueue_delivery(&marshal, parent.key, parent.subscriber, block.encode());
+        let send_finalized = || {
+            let value = finalized_response::<H>(&fourteen.0, &fourteen.1);
+            enqueue_delivery(&marshal, finalized.key, finalized.subscriber, value)
+        };
+        let responses = match order {
+            ResponseOrder::FinalizedFirst => [send_finalized(), send_parent()],
+            ResponseOrder::ParentFirst => [send_parent(), send_finalized()],
+            ResponseOrder::Separate => {
+                let first = send_finalized();
+                while marshal.mailbox.get_block(Height::new(14)).await.is_none() {
+                    context.sleep(Duration::from_millis(10)).await;
+                }
+                [first, send_parent()]
+            }
+        };
+        for response in responses {
+            assert_eq!(
+                response.await.expect("marshal must answer the delivery"),
+                Outcome::Resolved(Resolution::Complete)
+            );
+        }
+        subscription
+            .await
+            .expect("the subscriber must get the block");
+
+        // A newer floor keeps waiting for its own block, and nothing more is requested.
+        if newer {
+            for height in [13, 14] {
+                assert!(
+                    marshal
+                        .mailbox
+                        .get_block(Height::new(height))
+                        .await
+                        .is_some()
+                );
+            }
+            assert!(marshal.mailbox.get_block(Height::new(12)).await.is_none());
+            assert!(futures::poll!(&mut settled).is_pending());
+            assert!(application.blocks().is_empty());
+            assert_eq!(marshal.resolver.fetches().len(), 2);
+            return;
+        }
+
+        // A stale floor settles, and every block is delivered in order.
+        let settled = select! {
+            settled = settled => settled.expect("marshal must reply"),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+        };
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        for height in 11..=13 {
+            assert_eq!(application.acknowledged().await, Height::new(height));
+        }
+        assert_processed_block_is_covered(&context, &marshal, &application, &fourteen).await;
+        assert_eq!(marshal.resolver.fetches().len(), 2);
+    });
+}
+
+/// A batch can deliver the pending floor's block after another block that waits for the end of the
+/// batch. The floor installs, and delivery starts at its block.
+///
+/// ```text
+///   processed | cached | floor             | one batch
+///      10     |   11   | 12, block missing | block 13, then block 12
+/// ```
+pub fn floor_installs_after_delivered_block_in_batch<H: TestHarness>() {
+    const PREFIX: &str = "floor-installs-in-batch";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let (chain, thirteen, _) = epoch_crossing_chain::<H>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        seed_stopped_state::<H>(&context, PREFIX, &[ten], &[], &[eleven], &[]).await;
+        let floor = &twelve.1;
+        let config = Config {
+            epocher: FixedEpocher::new(NZU64!(13)),
+            start: Start::Floor(floor.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+
+        let commitment = H::commitment(&thirteen);
+        let _subscription = marshal.mailbox.subscribe_by_commitment(
+            commitment,
+            CommitmentFallback::FetchByCommitment {
+                height: Height::new(13),
+                round: None,
+            },
+        );
+        request_missing_block(&marshal, H::commitment(&chain[3].0)).await;
+
+        // Answer both open requests in one batch.
+        let responses = [thirteen, twelve.0.clone()].map(|block| {
+            let block: VariantBlock<H> = block.into();
+            let key = handler::Key::Block(<H::Variant as Variant>::commitment(&block));
+            let fetch = marshal
+                .resolver
+                .fetches()
+                .into_iter()
+                .find(|fetch| fetch.key == key)
+                .expect("the block must be requested");
+            enqueue_delivery(&marshal, fetch.key, fetch.subscriber, block.encode())
+        });
+        for response in responses {
+            assert_eq!(
+                response.await.expect("marshal must answer the delivery"),
+                Outcome::Resolved(Resolution::Complete)
+            );
+        }
+        let settled = settled.await.expect("the anchor must settle the floor");
+        assert_eq!(
+            settled.processed(),
+            Some(Processed::Absent(Height::new(11)))
+        );
+        assert_processed_block_is_covered(&context, &marshal, &application, twelve).await;
+        assert!(!application.blocks().contains_key(&Height::new(11)));
+        assert!(marshal.mailbox.get_block(Height::new(13)).await.is_none());
     });
 }
 
@@ -8149,7 +8822,13 @@ pub fn repair_leaves_pending_floor_anchor<H: TestHarness>(seen: FloorBlockSeen) 
         } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
         let chain = finalized_chain::<H, 12>(&schemes);
         let (anchor, floor) = &chain[11];
-        let block = H::make_first_block(Epoch::new(1), anchor, 1300, NUM_VALIDATORS as u16);
+        let block = H::make_child_block(
+            Round::new(Epoch::new(1), View::new(1)),
+            View::zero(),
+            anchor,
+            1300,
+            NUM_VALIDATORS as u16,
+        );
         let finalize = |round, parent, block| {
             let proposal = Proposal::new(round, parent, H::commitment(block));
             H::make_finalization(proposal, &schemes, QUORUM)
