@@ -39,13 +39,13 @@ pub const SHA3: u8 = 0x06;
 pub const STATES: usize = 8;
 
 /// Advances the states marked in `active`. A vector operation can also overwrite inactive states in
-/// the same group.
-struct Permute<'a> {
+/// the same group. If `SECRET`, it also clears the buffers that it gathers states into.
+struct Permute<'a, const SECRET: bool> {
     words: &'a mut [[u64; STATES]; WORDS],
     active: u8,
 }
 
-impl Permute<'_> {
+impl<const SECRET: bool> Permute<'_, SECRET> {
     /// Permutes the states of the vector that starts at state `first`, as the lanes of 25
     /// vectors.
     #[inline(always)]
@@ -64,7 +64,7 @@ impl Permute<'_> {
     fn registers(&mut self, state: usize) {
         let mut a = self.state(state);
         keccak::permute(&mut a);
-        self.set_state(state, a);
+        self.set_state(state, &a);
     }
 
     /// Returns the words of state `state`.
@@ -75,9 +75,9 @@ impl Permute<'_> {
 
     /// Sets the words of state `state`.
     #[inline(always)]
-    fn set_state(&mut self, state: usize, words: [u64; WORDS]) {
+    fn set_state(&mut self, state: usize, words: &[u64; WORDS]) {
         for (states, word) in self.words.iter_mut().zip(words) {
-            states[state] = word;
+            states[state] = *word;
         }
     }
 
@@ -87,7 +87,7 @@ impl Permute<'_> {
     }
 }
 
-impl<S: Simd> Operation<S> for Permute<'_> {
+impl<S: Simd, const SECRET: bool> Operation<S> for Permute<'_, SECRET> {
     type Output = ();
 
     /// Permutes a lone active state in scalar registers. Use the vector kernel when two or more
@@ -145,13 +145,19 @@ impl<S: Simd> Operation<S> for Permute<'_> {
                 active &= active - 1;
                 let mut words = self.state(third);
                 keccak::permute_hybrid(simd, &mut vectors, &mut words);
-                self.set_state(third, words);
+                self.set_state(third, &words);
+                if SECRET {
+                    clear(&mut words, 0);
+                }
             }
 
             // Finished streams leave holes, so write each lane back to its own slot.
             for (word, vector) in self.words.iter_mut().zip(vectors) {
                 word[first] = simd.u64_extract::<0>(vector);
                 word[second] = simd.u64_extract::<1>(vector);
+            }
+            if SECRET {
+                clear(&mut vectors, simd.u64_splat(0));
             }
         }
     }
@@ -168,6 +174,14 @@ impl<S: Simd> Operation<S> for Permute<'_> {
             self.vector(simd, 0);
         }
     }
+}
+
+/// Clears a gathered copy of a state. Assigning all the words at once stores whole vectors, and the
+/// barrier makes the compiler keep the stores.
+#[inline(always)]
+fn clear<T: Copy>(words: &mut [T; WORDS], zero: T) {
+    *words = [zero; WORDS];
+    zeroize::optimization_barrier(words);
 }
 
 /// Storage for eight Keccak states. The backend determines how many states [States::permute] can
@@ -268,16 +282,24 @@ impl States {
     /// Copies the first bytes of state `state` to `bytes`, as many as `bytes` holds, which must
     /// be at most 200.
     pub fn read_bytes(&self, state: usize, bytes: &mut [u8]) {
-        for (chunk, word) in bytes.chunks_mut(8).zip(&self.words) {
-            chunk.copy_from_slice(&word[state].to_le_bytes()[..chunk.len()]);
+        // Write the words straight to the output, since a digest can be secret.
+        let (chunks, tail) = bytes.as_chunks_mut::<8>();
+        for (chunk, word) in chunks.iter_mut().zip(&self.words) {
+            *chunk = word[state].to_le_bytes();
+        }
+        for (position, byte) in tail.iter_mut().enumerate() {
+            *byte = (self.words[chunks.len()][state] >> (8 * position)) as u8;
         }
     }
 
     /// Applies `Keccak-f[1600]` to state `j` if bit `j` of `active` is set. Inactive states can
     /// share a vector with an active state, so their contents must be disposable.
-    pub fn permute<S: Simd>(&mut self, simd: S, active: u8) {
+    ///
+    /// `SECRET` says whether any state may be secret. The permutation then clears the buffers that
+    /// it gathers states into.
+    pub fn permute<S: Simd, const SECRET: bool>(&mut self, simd: S, active: u8) {
         const { assert!(STATES.is_multiple_of(S::U64_LANES)) };
-        simd.execute(Permute {
+        simd.execute(Permute::<SECRET> {
             words: &mut self.words,
             active,
         })
@@ -434,7 +456,7 @@ pub mod fuzz {
                 if active == 0 {
                     return outputs;
                 }
-                states.permute(simd, active);
+                states.permute::<S, true>(simd, active);
                 for (state, sponge) in self.0.iter().enumerate() {
                     if active & (1 << state) != 0 && padded[state] {
                         // Read half of the block as bytes and half as words.

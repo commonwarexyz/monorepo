@@ -294,7 +294,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
             if let [input] = inputs
                 && self.suffix == SHA3_SUFFIX
             {
-                simd.execute(Sha3 {
+                simd.execute(Sha3::<_, false> {
                     parts: &[input.as_ref()],
                     output: &mut out[0],
                 });

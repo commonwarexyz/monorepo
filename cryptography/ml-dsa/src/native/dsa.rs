@@ -65,8 +65,8 @@ pub struct SigningKey<const K: usize, const L: usize> {
     #[cfg(test)]
     rho: [u8; 32],
 
-    /// The seed `K` of the masks.
-    key: [u8; 32],
+    /// The seed `K` of the masks. Keep it in place as the key moves.
+    key: Box<[u8]>,
 
     /// The hash `tr` of the public key.
     #[zeroize(skip)]
@@ -85,28 +85,34 @@ pub struct SigningKey<const K: usize, const L: usize> {
     vectors: Box<[Poly]>,
 }
 
-/// Returns SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
-fn h<S: Simd, const LEN: usize>(simd: S, parts: &[&[u8]]) -> [u8; LEN] {
-    let mut shake = Shake::<SHAKE256>::new();
+/// Fills `output` with SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
+///
+/// The parts can be secret, and the caller owns the only copy of the output.
+fn h<S: Simd>(simd: S, parts: &[&[u8]], output: &mut [u8]) {
+    let mut shake = Shake::<SHAKE256, true>::with_secrecy();
     for part in parts {
         shake.absorb(simd, part);
     }
-    let mut output = [0; LEN];
-    shake.finish().squeeze(simd, &mut output);
-    output
+    shake.finish().squeeze(simd, output);
 }
 
-/// Returns the message representative `mu`, the hash of `tr` and of the message that pure ML-DSA
+/// Writes to `mu` the message representative, the hash of `tr` and of the message that pure ML-DSA
 /// signs. Algorithm 2 of FIPS 204 forms that message from a zero byte, the length of the context,
 /// the context, and the message. Algorithm 7 hashes it with `tr`.
 ///
 /// # Panics
 ///
 /// Panics if `context` holds more than 255 bytes.
-fn representative<S: Simd>(simd: S, tr: &[u8; 64], context: &[u8], message: &[u8]) -> [u8; 64] {
+fn representative<S: Simd>(
+    simd: S,
+    tr: &[u8; 64],
+    context: &[u8],
+    message: &[u8],
+    mu: &mut [u8; 64],
+) {
     let context_length =
         u8::try_from(context.len()).expect("a context must hold at most 255 bytes");
-    h(simd, &[tr, &[0, context_length], context, message])
+    h(simd, &[tr, &[0, context_length], context, message], mu);
 }
 
 /// Fills `challenge` with the challenge hash `c~`, which commits to the message and to the high
@@ -115,7 +121,7 @@ fn representative<S: Simd>(simd: S, tr: &[u8; 64], context: &[u8], message: &[u8
 /// The `w1` of a signer is secret until its attempt passes the checks, so the function zeroizes the
 /// buffer that holds its encoding.
 fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly], challenge: &mut [u8]) {
-    let mut shake = Shake::<SHAKE256>::new();
+    let mut shake = Shake::<SHAKE256, true>::with_secrecy();
     shake.absorb(simd, mu);
     // Six bits is the widest coefficient of w1, that of ML-DSA-44.
     let mut encoded = [0; N * 6 / 8];
@@ -161,7 +167,8 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
 
     // Split the hash of the seed into the seeds of the matrix, of the private vectors, and of the
     // masks.
-    let seeds = Zeroizing::new(h::<S, 128>(simd, &[xi, &[K as u8, L as u8]]));
+    let mut seeds = Zeroizing::new([0; 128]);
+    h(simd, &[xi, &[K as u8, L as u8]], &mut *seeds);
     let (rho, seeds) = seeds
         .split_first_chunk::<32>()
         .expect("the hash of the seed must hold 128 bytes");
@@ -171,9 +178,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let mut key = SigningKey {
         #[cfg(test)]
         rho: *rho,
-        key: key
-            .try_into()
-            .expect("the hash of the seed must hold 128 bytes"),
+        key: Box::from(key),
         tr: [0; 64],
         a: matrix::<K, L>(),
         vectors: vec![Poly::ZERO; L + 2 * K].into_boxed_slice(),
@@ -200,7 +205,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     for (t1, encoded) in t1.iter().zip(encoded.as_chunks_mut::<{ N * 10 / 8 }>().0) {
         encode::pack(t1, T1_BITS, encoded);
     }
-    key.tr = h(simd, &[&public_key]);
+    h(simd, &[&public_key], &mut key.tr);
 
     // Signing multiplies the private vectors in the domain of the NTT.
     ntt::forward(simd, &mut key.vectors[L..]);
@@ -232,10 +237,12 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let (s2, t0) = rest.split_at(K);
 
     // Bind the message and context to this public key.
-    let mu = representative(simd, &key.tr, context, message);
+    let mut mu = [0; 64];
+    representative(simd, &key.tr, context, message, &mut mu);
 
     // The seed `rho''` of FIPS 204, which every mask of this signature expands from.
-    let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
+    let mut mask_seed = Zeroizing::new([0; 64]);
+    h(simd, &[&key.key, &RND, &mu], &mut *mask_seed);
 
     // A mask and every value computed from it are secret, so signing zeroizes the buffers that hold
     // them, with three exceptions. Each attempt overwrites `z` and `w1`, and each attempt that
@@ -398,7 +405,8 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     round::use_hint::<S, P>(simd, &hint, &mut w);
 
     // The signature is valid if the signer committed to the same w1.
-    let mu = representative(simd, &tr, context, message);
+    let mut mu = [0; 64];
+    representative(simd, &tr, context, message, &mut mu);
     let mut expected = [0; CHALLENGE];
     let expected = &mut expected[..P::CHALLENGE];
     commit::<S, P>(simd, &mu, &w, expected);
@@ -445,7 +453,7 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
         ntt::forward(simd, &mut vectors);
         Self {
             rho: *rho,
-            key: *key,
+            key: Box::from(&key[..]),
             tr: *tr,
             a,
             vectors,
@@ -678,7 +686,9 @@ pub mod fuzz {
             let simd = EmulatedScalar;
             let public_key = vec![0; P::PUBLIC_KEY];
             let message = b"message";
-            let mu = representative(simd, &h(simd, &[&public_key]), &[], message);
+            let [mut tr, mut mu] = [[0; 64]; 2];
+            h(simd, &[&public_key], &mut tr);
+            representative(simd, &tr, &[], message, &mut mu);
             let mut a = matrix::<K, L>();
             sample::expand_a(simd, &[0; 32], &mut a, None);
             let bound = P::GAMMA1 - P::BETA;

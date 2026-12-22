@@ -119,8 +119,11 @@ pub(super) fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) 
 }
 
 /// Absorbs a message at rate [SHAKE128] or [SHAKE256] and clears the state on drop.
+///
+/// If `SECRET`, no permutation leaves a copy of the state in a buffer. Use [Shake::new] for a
+/// public message and [Shake::with_secrecy] for a secret one.
 #[derive(Clone)]
-pub struct Shake<const RATE: usize> {
+pub struct Shake<const RATE: usize, const SECRET: bool = false> {
     /// Keccak state after XORing the buffered input into the rate portion.
     pub(super) state: [u64; WORDS],
 
@@ -128,17 +131,25 @@ pub struct Shake<const RATE: usize> {
     absorbed: usize,
 }
 
-impl<const RATE: usize> Drop for Shake<RATE> {
+impl<const RATE: usize, const SECRET: bool> Drop for Shake<RATE, SECRET> {
     fn drop(&mut self) {
         self.state.as_mut_slice().zeroize();
     }
 }
 
-impl<const RATE: usize> ZeroizeOnDrop for Shake<RATE> {}
+impl<const RATE: usize, const SECRET: bool> ZeroizeOnDrop for Shake<RATE, SECRET> {}
 
 impl<const RATE: usize> Shake<RATE> {
     /// Starts a computation with no input. Only the two FIPS 202 rates are supported.
     pub const fn new() -> Self {
+        Self::with_secrecy()
+    }
+}
+
+impl<const RATE: usize, const SECRET: bool> Shake<RATE, SECRET> {
+    /// Starts a computation with no input, on a secret message if `SECRET`. Only the two FIPS 202
+    /// rates are supported.
+    pub const fn with_secrecy() -> Self {
         const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
         Self::empty()
     }
@@ -216,7 +227,7 @@ impl<const RATE: usize> Shake<RATE> {
 
     /// Ends the input and returns the state that squeezes the output.
     #[inline]
-    pub fn finish(mut self) -> Squeeze<RATE> {
+    pub fn finish(mut self) -> Squeeze<RATE, SECRET> {
         // Defer the permutation until the first read.
         self.pad_block(0x1f);
         Squeeze {
@@ -254,7 +265,9 @@ impl<const RATE: usize> Default for Shake<RATE> {
 }
 
 /// Reads SHAKE output in blocks of `RATE` bytes and clears the state on drop.
-pub struct Squeeze<const RATE: usize> {
+///
+/// `SECRET` is that of the [Shake] that absorbed the message.
+pub struct Squeeze<const RATE: usize, const SECRET: bool = false> {
     /// Keccak state whose rate portion contains the current output block.
     state: [u64; WORDS],
 
@@ -263,25 +276,27 @@ pub struct Squeeze<const RATE: usize> {
     squeezed: usize,
 }
 
-impl<const RATE: usize> Drop for Squeeze<RATE> {
+impl<const RATE: usize, const SECRET: bool> Drop for Squeeze<RATE, SECRET> {
     fn drop(&mut self) {
         self.state.as_mut_slice().zeroize();
     }
 }
 
-impl<const RATE: usize> ZeroizeOnDrop for Squeeze<RATE> {}
+impl<const RATE: usize, const SECRET: bool> ZeroizeOnDrop for Squeeze<RATE, SECRET> {}
 
-struct Absorb<'a, const RATE: usize> {
-    shake: &'a mut Shake<RATE>,
+struct Absorb<'a, const RATE: usize, const SECRET: bool> {
+    shake: &'a mut Shake<RATE, SECRET>,
     input: &'a [u8],
 }
 
-impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
+impl<S: Simd, const RATE: usize, const SECRET: bool> Operation<S> for Absorb<'_, RATE, SECRET> {
     type Output = ();
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        if S::U64_LANES == 1 {
+        // The vectors of one lane would be a second copy of the state, so a secret one stays in
+        // place.
+        if S::U64_LANES == 1 && !SECRET {
             self.shake.absorb_with::<S, true>(simd, self.input);
         } else {
             self.shake.absorb_with::<S, false>(simd, self.input);
@@ -313,17 +328,17 @@ impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
     }
 }
 
-struct Read<'a, const RATE: usize> {
-    squeeze: &'a mut Squeeze<RATE>,
+struct Read<'a, const RATE: usize, const SECRET: bool> {
+    squeeze: &'a mut Squeeze<RATE, SECRET>,
     output: &'a mut [u8],
 }
 
-impl<S: Simd, const RATE: usize> Operation<S> for Read<'_, RATE> {
+impl<S: Simd, const RATE: usize, const SECRET: bool> Operation<S> for Read<'_, RATE, SECRET> {
     type Output = ();
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        if S::U64_LANES == 1 {
+        if S::U64_LANES == 1 && !SECRET {
             self.squeeze.read_with::<S, true>(simd, self.output);
         } else {
             self.squeeze.read_with::<S, false>(simd, self.output);
@@ -355,7 +370,7 @@ impl<S: Simd, const RATE: usize> Operation<S> for Read<'_, RATE> {
     }
 }
 
-impl<const RATE: usize> Squeeze<RATE> {
+impl<const RATE: usize, const SECRET: bool> Squeeze<RATE, SECRET> {
     /// Fills `output` from the current position in the SHAKE stream.
     pub fn read(&mut self, output: &mut [u8]) {
         if output.len() <= RATE - self.squeezed {
@@ -408,17 +423,19 @@ pub fn shake256(parts: &[&[u8]], output: &mut [u8]) {
 
 /// Computes SHA3-256 or SHA3-512 over the concatenation of `parts` on the
 /// caller's SIMD backend. The output length selects the function.
-pub struct Sha3<'a, const N: usize> {
+///
+/// If `SECRET`, no permutation leaves a copy of the state in a buffer.
+pub struct Sha3<'a, const N: usize, const SECRET: bool = false> {
     /// Input slices in message order.
     pub parts: &'a [&'a [u8]],
     /// Receives 32 bytes for SHA3-256 or 64 bytes for SHA3-512.
     pub output: &'a mut [u8; N],
 }
 
-impl<const N: usize> Sha3<'_, N> {
+impl<const N: usize, const SECRET: bool> Sha3<'_, N, SECRET> {
     #[inline(always)]
     fn hash<S: Simd, const RATE: usize>(self, simd: S) {
-        let mut state = Shake::<RATE>::empty();
+        let mut state = Shake::<RATE, SECRET>::empty();
         for part in self.parts {
             state.absorb(simd, part);
         }
@@ -426,12 +443,18 @@ impl<const N: usize> Sha3<'_, N> {
             SHA3_SUFFIX,
             self.output,
             #[inline(always)]
-            |a| simd.execute(Permute(a)),
+            |a| {
+                if S::U64_LANES == 1 && SECRET {
+                    permute(a);
+                } else {
+                    simd.execute(Permute(a));
+                }
+            },
         );
     }
 }
 
-impl<S: Simd> Operation<S> for Sha3<'_, 32> {
+impl<S: Simd, const SECRET: bool> Operation<S> for Sha3<'_, 32, SECRET> {
     type Output = ();
 
     #[inline(always)]
@@ -440,7 +463,7 @@ impl<S: Simd> Operation<S> for Sha3<'_, 32> {
     }
 }
 
-impl<S: Simd> Operation<S> for Sha3<'_, 64> {
+impl<S: Simd, const SECRET: bool> Operation<S> for Sha3<'_, 64, SECRET> {
     type Output = ();
 
     #[inline(always)]
@@ -452,7 +475,7 @@ impl<S: Simd> Operation<S> for Sha3<'_, 64> {
 /// Computes SHA3-256 over the concatenation of `parts`.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
     let mut output = [0; 32];
-    dispatch(Sha3 {
+    dispatch(Sha3::<_, false> {
         parts,
         output: &mut output,
     });
@@ -462,7 +485,7 @@ pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use commonware_simd::{check_consistent, test_dispatch};
     use core::array;
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
@@ -481,7 +504,15 @@ mod tests {
             let expected: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
             assert_eq!(sha3_256(parts), expected);
             let mut digest = [0; 64];
-            dispatch(Sha3 {
+            dispatch(Sha3::<_, false> {
+                parts,
+                output: &mut digest,
+            });
+            assert_eq!(digest[..], sha3::Sha3_512::digest(bytes)[..]);
+
+            // A secret message takes another path on the scalar backend.
+            let mut digest = [0; 64];
+            test_dispatch(Sha3::<_, true> {
                 parts,
                 output: &mut digest,
             });
@@ -530,7 +561,8 @@ mod tests {
             let mut full = [0; OUT];
             reader.squeeze(simd, &mut full);
 
-            let mut split = Shake::<RATE>::new();
+            // Both kinds of state compute the same function.
+            let mut split = Shake::<RATE, true>::with_secrecy();
             let mut rest = self.input;
             for &chunk in self.write_chunks {
                 let (part, tail) = rest.split_at(chunk.min(rest.len()));

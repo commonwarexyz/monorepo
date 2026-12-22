@@ -71,10 +71,10 @@
 //! In the implementation of this crate, key generation and signing also zeroize the buffers that
 //! hold seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
 //! signature reveals: the `z` and the hint of the attempt that passed, which the signature holds,
-//! and the `w1` of that attempt, which any verifier recomputes. A kernel does not clear the copies
-//! that it works on, such as a Keccak state while it permutes it or the coefficients that it packs.
-//! Temporaries that the compiler spills on the stack and values left in vector registers are not
-//! cleared either.
+//! and the `w1` of that attempt, which any verifier recomputes. A kernel works on a Keccak state in
+//! registers or in the buffer that holds it. Where it gathers secret states into another buffer, it
+//! clears that buffer. Temporaries that the compiler spills on the stack and values left in vector
+//! registers are not cleared.
 //!
 //! # Example
 //! ```rust

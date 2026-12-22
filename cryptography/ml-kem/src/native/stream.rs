@@ -149,18 +149,26 @@ impl<'a> Stream<'a> {
 
 /// Starts streams in input order and zeroizes the states on return. Supply the
 /// longest streams first so they can overlap the shorter ones.
-pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
-    simd.execute(Run(streams.into_iter()));
+///
+/// `SECRET` says whether any stream has a secret input. The permutations then also clear the
+/// buffers that they gather states into.
+pub fn run<'a, S: Simd, const SECRET: bool>(
+    simd: S,
+    streams: impl IntoIterator<Item = Stream<'a>>,
+) {
+    simd.execute(Run::<_, SECRET>(streams.into_iter()));
 }
 
-struct Run<I>(I);
+struct Run<I, const SECRET: bool>(I);
 
-impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
+impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>, const SECRET: bool> Operation<S>
+    for Run<I, SECRET>
+{
     type Output = ();
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        schedule::<S, STATES>(simd, self.0);
+        schedule::<S, STATES, SECRET>(simd, self.0);
     }
 
     #[inline(always)]
@@ -168,13 +176,13 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
     where
         S: ArmV9,
     {
-        schedule::<S, 3>(simd, self.0);
+        schedule::<S, 3, SECRET>(simd, self.0);
     }
 }
 
 // Keep the stream loop in the selected backend's target-feature scope.
 #[inline(always)]
-fn schedule<'a, S: Simd, const WIDTH: usize>(
+fn schedule<'a, S: Simd, const WIDTH: usize, const SECRET: bool>(
     simd: S,
     mut streams: impl Iterator<Item = Stream<'a>>,
 ) {
@@ -196,7 +204,7 @@ fn schedule<'a, S: Simd, const WIDTH: usize>(
         if active == 0 {
             return;
         }
-        states.permute(simd, active);
+        states.permute::<S, SECRET>(simd, active);
 
         // Continue every stream in one kernel, so that streams of the same kind share the vector
         // constants that the kernel loads.
@@ -324,7 +332,7 @@ pub mod fuzz {
                     _ => Output::Poly(Box::new(Poly::ZERO)),
                 })
                 .collect();
-            run(
+            run::<S, true>(
                 simd,
                 self.0
                     .iter()

@@ -21,6 +21,7 @@ use super::{
 };
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C};
+use core::borrow::BorrowMut;
 use zeroize::Zeroize;
 
 /// Length in bytes of the whole blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded
@@ -318,17 +319,17 @@ pub type Alongside<'a, 'b> = (&'a mut Shake<SHAKE256>, &'a mut &'b [u8]);
 /// that `reject` keeps of each block.
 ///
 /// `blocks` receives the output of the streams. The output is secret when the seed is, and the
-/// caller then zeroizes `blocks`.
+/// caller then zeroizes `blocks` and lends `batch`, since moving it could leave a copy.
 fn fill<S: Simd, const RATE: usize>(
     simd: S,
-    mut batch: Batch<RATE>,
+    mut batch: impl BorrowMut<Batch<RATE>>,
     polys: &mut [Poly],
     blocks: &mut [[u8; RATE]],
     reject: impl Fn(S, &[u8; RATE], &mut [u32]) -> usize,
 ) {
     let mut filled = [0; STREAMS];
     while filled[..polys.len()].iter().any(|&filled| filled < N) {
-        batch.squeeze(simd, blocks, 0);
+        batch.borrow_mut().squeeze(simd, blocks, 0);
         for ((poly, block), filled) in polys.iter_mut().zip(&*blocks).zip(&mut filled) {
             *filled += reject(simd, block, &mut poly.0[*filled..]);
         }
@@ -508,10 +509,15 @@ pub fn expand_s<S: Simd, P: Parameters>(simd: S, seed: &[u8; 64], secrets: &mut 
             *suffix = index.to_le_bytes();
             index += 1;
         }
-        let batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, &mut blocks, |_, block, coefficients| {
-            reject_bounded::<P>(block, coefficients)
-        });
+        let mut batch = Batch::<SHAKE256>::empty();
+        batch.absorb(seed, &suffixes[..polys.len()]);
+        fill(
+            simd,
+            &mut batch,
+            polys,
+            &mut blocks,
+            |_, block, coefficients| reject_bounded::<P>(block, coefficients),
+        );
     }
 
     // Wipe the secret SHAKE blocks in bulk before decoding the accepted candidates.
@@ -566,7 +572,8 @@ pub fn expand_mask<S: Simd, P: Parameters>(
     for (suffix, stream) in suffixes.iter_mut().zip(0..) {
         *suffix = kappa.wrapping_add(stream).to_le_bytes();
     }
-    let mut batch = Batch::<SHAKE256>::new(seed, suffixes);
+    let mut batch = Batch::<SHAKE256>::empty();
+    batch.absorb(seed, suffixes);
     for offset in (0..MASK_BYTES).step_by(SHAKE256) {
         batch.squeeze(simd, encoded, offset);
     }
@@ -582,7 +589,7 @@ pub fn expand_mask<S: Simd, P: Parameters>(
 /// The challenge of a signer is secret until its attempt passes the checks, so the function
 /// zeroizes the block that it reads from the stream.
 pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8], c: &mut Poly) {
-    let mut shake = Shake::<SHAKE256>::new();
+    let mut shake = Shake::<SHAKE256, true>::with_secrecy();
     shake.absorb(simd, challenge);
     let mut squeeze = shake.finish();
 
