@@ -1313,7 +1313,7 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
         O: Sink,
     {
         let (own, material) = self
-            .connect(context, namespace, peer, suite, own, stream, sink)
+            .connect(context, namespace, peer, (suite, own), stream, sink)
             .await?;
         Ok((own, material.secret()?))
     }
@@ -1347,8 +1347,7 @@ impl<N: CodecFixedShared + Clone + 'static> Sake<N> {
         mut context: E,
         namespace: &[u8],
         peer: N,
-        suite: Suite,
-        own: Option<Suite>,
+        (suite, own): (Suite, Option<Suite>),
         stream: &mut I,
         sink: &mut O,
     ) -> Result<(Suite, Material), Error>
