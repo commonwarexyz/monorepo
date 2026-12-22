@@ -861,7 +861,8 @@ mod tests {
                     block.digest(),
                     &ready(block),
                 )
-                .await;
+                .await
+                .unwrap();
             synced.await.expect("notarized block must sync");
             assert_eq!(block_cache.stats().appended, 1);
         });
@@ -2321,7 +2322,8 @@ mod tests {
                     let sync;
                     (cache, sync) = cache
                         .put_notarization(round, notarization.proposal.payload, &notarization)
-                        .await;
+                        .await
+                        .unwrap();
                     sync.await.expect("notarization must sync");
                 }
                 for &view in prunes {
@@ -2349,7 +2351,8 @@ mod tests {
                 let sync;
                 (cache, sync) = cache
                     .put_notarization(round, notarization.proposal.payload, &notarization)
-                    .await;
+                    .await
+                    .unwrap();
                 sync.await.expect("notarization must sync");
                 let expected = round == next || kept.contains(&round.view().get());
                 assert_eq!(
