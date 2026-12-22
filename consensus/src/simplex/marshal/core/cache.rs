@@ -5,7 +5,7 @@ use crate::{
     },
     types::{Epoch, Height, Round, View},
 };
-use commonware_codec::{CodecShared, Read};
+use commonware_codec::{CodecShared, Read, varint::UInt};
 use commonware_cryptography::{
     Digestible,
     certificate::{ScopeCfg, Verifier},
@@ -27,8 +27,11 @@ use std::{
 };
 use tracing::{debug, info};
 
-// The key used to store the current epoch in the metadata store.
+// The key used to store the range of epochs that may have data in the metadata store.
 const CACHED_EPOCHS_KEY: u8 = 0;
+
+// The key used to store the round of the view floor in the metadata store.
+const VIEW_FLOOR_KEY: u8 = 1;
 
 // Names of the archives that make up an epoch's cache.
 const VERIFIED: &str = "verified";
@@ -103,7 +106,6 @@ where
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
-        // View retention is a minimum. A restart may recover a section still being deleted.
         // Each archive keeps the completion for epoch teardown.
         (
             (self.verified_blocks, _),
@@ -179,12 +181,19 @@ where
     /// Codec configuration for the certificates of every epoch
     certificate_codec_config: <S::Certificate as Read>::Cfg,
 
-    /// Metadata store for recording which epochs may have data. The value is a tuple of the floor
-    /// and ceiling, the minimum and maximum epochs (inclusive) that may have data. A write keyed by
-    /// a round in an epoch above the ceiling raises it without creating the epochs in between. A
-    /// node whose first write lands far from genesis (a floor finalization or consensus activity at
-    /// the current epoch) therefore has nothing stored for most of the range.
-    metadata: Metadata<R, u8, (Epoch, Epoch)>,
+    /// Metadata store for recording which epochs may have data and which views were deleted. Each
+    /// value is a pair of varints.
+    ///
+    /// [`CACHED_EPOCHS_KEY`] holds the floor and ceiling, the minimum and maximum epochs
+    /// (inclusive) that may have data. A write keyed by a round in an epoch above the ceiling
+    /// raises it without creating the epochs in between. A node whose first write lands far from
+    /// genesis (a floor finalization or consensus activity at the current epoch) therefore has
+    /// nothing stored for most of the range.
+    ///
+    /// [`VIEW_FLOOR_KEY`] holds the epoch and view at which the kept sections started when a prune
+    /// last deleted one. The archives forget their floor on restart, so opening that epoch prunes
+    /// it to this view again.
+    metadata: Metadata<R, u8, (UInt<u64>, UInt<u64>)>,
 
     /// A map from epoch to its cache
     caches: BTreeMap<Epoch, Cache<R, V, S>>,
@@ -271,18 +280,26 @@ where
     fn get_metadata(&self) -> (Epoch, Epoch) {
         self.metadata
             .get(&CACHED_EPOCHS_KEY)
-            .cloned()
-            .unwrap_or((Epoch::zero(), Epoch::zero()))
+            .map_or((Epoch::zero(), Epoch::zero()), |(floor, ceiling)| {
+                (Epoch::new(floor.0), Epoch::new(ceiling.0))
+            })
     }
 
     /// Set the epoch range that may have data.
     async fn set_metadata(mut self, floor: Epoch, ceiling: Epoch) -> Self {
         self.metadata = self
             .metadata
-            .put_sync(CACHED_EPOCHS_KEY, (floor, ceiling))
+            .put_sync(CACHED_EPOCHS_KEY, (UInt(floor.get()), UInt(ceiling.get())))
             .await
             .expect("failed to write metadata");
         self
+    }
+
+    /// Retrieve the round at which the kept sections started when a prune last deleted one.
+    fn view_floor(&self) -> Option<Round> {
+        self.metadata
+            .get(&VIEW_FLOOR_KEY)
+            .map(|(epoch, view)| Round::new(Epoch::new(epoch.0), View::new(view.0)))
     }
 
     /// Runs `op` on the cache for `epoch`, initializing the epoch if it doesn't exist and
@@ -362,16 +379,22 @@ where
                 self.certificate_codec_config.clone(),
             ),
         );
-        let existing = self.caches.insert(
-            epoch,
-            Cache {
-                verified_blocks,
-                notarized_blocks,
-                certified_blocks,
-                notarizations,
-                finalizations,
-            },
-        );
+        let mut cache = Cache {
+            verified_blocks,
+            notarized_blocks,
+            certified_blocks,
+            notarizations,
+            finalizations,
+        };
+
+        // Skip writes to deleted sections, as before the restart, and finish deleting any that
+        // remain.
+        if let Some(floor) = self.view_floor()
+            && floor.epoch() == epoch
+        {
+            cache = cache.prune_by_view(floor.view()).await;
+        }
+        let existing = self.caches.insert(epoch, cache);
         assert!(existing.is_none(), "cache already exists for epoch {epoch}");
     }
 
@@ -820,7 +843,16 @@ where
     /// Prune the view-indexed caches below the given round.
     ///
     /// Destroy older epochs and hide earlier views in the retained epoch. A restart can
-    /// expose a retained section's prefix or a section whose deletion was interrupted.
+    /// expose a retained section's prefix. Deleted sections stay hidden and reject writes.
+    ///
+    /// ```text
+    /// sections of 10 views, prune to 25
+    ///
+    /// section          0 .. 9    10 .. 19    20 .. 24 | 25 .. 29
+    /// running          deleted   deleted     hidden   | kept
+    /// after restart    deleted   deleted     kept     | kept
+    ///                                        ^ view floor
+    /// ```
     pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
         // Finish destroying older epochs before publishing the new floor.
         let new_floor = round.epoch();
@@ -842,6 +874,24 @@ where
         if let Some(prunable) = self.caches.remove(&round.epoch()) {
             let prunable = prunable.prune_by_view(min_view).await;
             self.caches.insert(round.epoch(), prunable);
+
+            // Record where the kept sections start once a prune moves past one. The archives
+            // already enforce at least this floor, so a restart skips no write they would have
+            // accepted. A crash before this sync only repeats old writes. An epoch that is not
+            // open enforces no floor and records none.
+            let items = self.cfg.prunable_items_per_section.get();
+            let section = View::new(min_view.get() / items * items);
+            let floor = Round::new(round.epoch(), section);
+            if !section.is_zero() && Some(floor) > self.view_floor() {
+                self.metadata = self
+                    .metadata
+                    .put_sync(
+                        VIEW_FLOOR_KEY,
+                        (UInt(floor.epoch().get()), UInt(floor.view().get())),
+                    )
+                    .await
+                    .expect("failed to write metadata");
+            }
         }
         self
     }
