@@ -147,23 +147,37 @@ impl Input<'_> {
         &self.parts[0][offset - self.base..]
     }
 
-    fn subtree<H: Backend>(&mut self, mut offset: usize, mut len: usize) -> ChainingValue {
+    fn subtree<H: Backend>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        scratch: &mut Vec<u8>,
+    ) -> ChainingValue {
         // A contiguous subtree can reduce all its chunks in one pass.
-        let mut part = self.seek(offset);
+        let part = self.seek(offset);
         if let Some(input) = part.get(..len) {
             return H::hash_subtree(input, offset as u64);
         }
 
-        // Stream across part boundaries without copying the subtree.
-        let mut hasher = H::start(offset as u64);
-        while part.len() < len {
-            hasher.update(part);
-            offset += part.len();
-            len -= part.len();
-            part = self.seek(offset);
+        // Split only where a part boundary cuts the tree. Two vectors of
+        // sixteen chunks fill the widest kernel.
+        const GROUP: usize = 32 * CHUNK_LEN;
+        if len > GROUP {
+            let left = left_len(len);
+            let l = self.subtree::<H>(offset, left, scratch);
+            let r = self.subtree::<H>(offset + left, len - left, scratch);
+            return H::merge(&l, &r, false);
         }
-        hasher.update(&part[..len]);
-        hasher.finish()
+
+        // Gather one split group so even a short prefix can share the SIMD pass.
+        scratch.clear();
+        scratch.reserve(len);
+        scratch.extend_from_slice(part);
+        while scratch.len() < len {
+            let part = self.seek(offset + scratch.len());
+            scratch.extend_from_slice(&part[..part.len().min(len - scratch.len())]);
+        }
+        H::hash_subtree(scratch, offset as u64)
     }
 
     /// A batch can cross tree boundaries. Hash the largest aligned subtree
@@ -182,11 +196,14 @@ impl Input<'_> {
         if range.end == len / CHUNK_LEN {
             range.end = len.div_ceil(CHUNK_LEN);
         }
+
+        // Reuse one buffer per batch. Contiguous subtrees never allocate it.
+        let mut scratch = Vec::new();
         let mut next = |range: &mut Range<usize>| {
             let count = 1usize << range.start.trailing_zeros().min(range.len().ilog2());
             let offset = range.start * CHUNK_LEN;
             let bytes = (len - offset).min(count * CHUNK_LEN);
-            let value = self.subtree::<H>(offset, bytes);
+            let value = self.subtree::<H>(offset, bytes, &mut scratch);
             range.start += count;
             (count, value)
         };
@@ -201,6 +218,12 @@ impl Input<'_> {
     }
 }
 
+// The left child is the largest power of two strictly below the parent size,
+// whether measured in bytes or chunks.
+fn left_len(len: usize) -> usize {
+    1usize << (len - 1).ilog2()
+}
+
 /// Consume one BLAKE3 subtree from the ordered batch results.
 fn reduce<H: Backend>(
     nodes: &mut Peekable<impl Iterator<Item = (usize, ChainingValue)>>,
@@ -211,8 +234,8 @@ fn reduce<H: Backend>(
         return value;
     }
 
-    // The left child is the largest power of two strictly below the parent size.
-    let left = 1usize << (chunks - 1).ilog2();
+    // Consume the left subtree before the right one.
+    let left = left_len(chunks);
     let l = reduce::<H>(nodes, left, false);
     let r = reduce::<H>(nodes, chunks - left, false);
 

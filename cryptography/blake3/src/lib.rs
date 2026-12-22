@@ -564,13 +564,14 @@ commonware_macros::stability_scope!(ALPHA {
         }
 
         #[inline]
-        fn add_chunk_chaining_value(&mut self, mut new_cv: [u8; 32], mut total_chunks: u64) {
-            while total_chunks & 1 == 0 {
+        fn add_subtree(&mut self, mut cv: [u8; 32], mut count: u64) {
+            // Each trailing zero in the subtree count closes a pair at the next level.
+            while count & 1 == 0 {
                 let left = self.pop_stack();
-                new_cv = parent_cv(&left, &new_cv, &self.key, self.chunk_state.flags);
-                total_chunks >>= 1;
+                cv = parent_cv(&left, &cv, &self.key, self.chunk_state.flags);
+                count >>= 1;
             }
-            self.push_stack(new_cv);
+            self.push_stack(cv);
         }
 
         /// Absorbs input into the hasher.
@@ -603,10 +604,7 @@ commonware_macros::stability_scope!(ALPHA {
                 if !input.is_empty() {
                     let chunk_cv = self.chunk_state.output().chaining_value();
                     let next_counter = self.chunk_state.chunk_counter + 1;
-                    self.add_chunk_chaining_value(
-                        chunk_cv,
-                        next_counter - self.initial_chunk_counter,
-                    );
+                    self.add_subtree(chunk_cv, next_counter - self.initial_chunk_counter);
                     self.chunk_state =
                         ChunkState::new(self.key, next_counter, self.chunk_state.flags);
                 } else {
@@ -614,39 +612,25 @@ commonware_macros::stability_scope!(ALPHA {
                 }
             }
 
-            // Take aligned subtrees of up to 32 chunks. Reserve at least one byte for the final
-            // chunk.
+            // Take the largest aligned subtree that leaves at least one byte for the final chunk.
             while input.len() > CHUNK_LEN {
                 let remaining_full = (input.len() - 1) / CHUNK_LEN;
                 let ctr = self.chunk_state.chunk_counter;
-                let max_batch = remaining_full.min(32);
-                let pow2 = 1usize << max_batch.ilog2();
-                let aligned = if ctr == 0 {
-                    pow2
-                } else {
-                    pow2.min(1usize << (ctr.trailing_zeros().min(5)))
-                };
+                let height = remaining_full.ilog2().min(ctr.trailing_zeros());
+                let aligned = 1usize << height;
                 let subtree_bytes = aligned * CHUNK_LEN;
                 let subtree_cv = compress_subtree_non_root(
                     &self.key,
                     &input[..subtree_bytes],
-                    self.chunk_state.chunk_counter,
+                    ctr,
                     self.chunk_state.flags,
                 );
                 input = &input[subtree_bytes..];
                 self.chunk_state.chunk_counter += aligned as u64;
 
-                // Each trailing zero in the subtree count closes another pair of equal-sized
-                // subtrees.
+                // Count complete subtrees at this height relative to the input offset.
                 let rel_after = self.chunk_state.chunk_counter - self.initial_chunk_counter;
-                let mut new_cv = subtree_cv;
-                let mut shifted = rel_after >> aligned.trailing_zeros();
-                while shifted & 1 == 0 {
-                    let left = self.pop_stack();
-                    new_cv = parent_cv(&left, &new_cv, &self.key, self.chunk_state.flags);
-                    shifted >>= 1;
-                }
-                self.push_stack(new_cv);
+                self.add_subtree(subtree_cv, rel_after >> height);
             }
 
             // Keep the last chunk, even when full, until we know whether it is the root.
@@ -990,7 +974,7 @@ commonware_macros::stability_scope!(ALPHA {
         fn keyed_hash_and_derive_key_match_reference() {
             // Check both keyed modes on empty inputs, full chunks, and partial tails.
             let key = [0x42u8; 32];
-            for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000] {
+            for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000, 128 * CHUNK_LEN + 1] {
                 let data = pattern(len);
                 assert_eq!(
                     keyed_hash(&key, &data).as_bytes(),
@@ -1321,6 +1305,8 @@ commonware_macros::stability_scope!(ALPHA {
                 (4, 4 * CHUNK_LEN),
                 (32, 32 * CHUNK_LEN),
                 (64, 48 * CHUNK_LEN + 99),
+                (256, 256 * CHUNK_LEN),
+                (1 << 32, 128 * CHUNK_LEN + 8),
             ] {
                 let offset = offset_chunks * CHUNK_LEN as u64;
                 let data = pattern(len);
@@ -1331,11 +1317,13 @@ commonware_macros::stability_scope!(ALPHA {
                 ref_h.update(&data);
                 let expected = ref_h.finalize_non_root();
 
-                // Check both ways to obtain the chaining value without setting the root flag.
-                let mut h = Hasher::new();
-                h.set_input_offset(offset);
-                h.update(&data);
-                assert_eq!(h.finalize_non_root(), expected);
+                // A short prefix leaves a buffered chunk before the first aligned subtree.
+                for split in [0, 8] {
+                    let mut h = Hasher::new();
+                    h.set_input_offset(offset);
+                    h.update(&data[..split]).update(&data[split..]);
+                    assert_eq!(h.finalize_non_root(), expected);
+                }
                 assert_eq!(hash_subtree_non_root(&data, offset, Mode::Hash), expected);
             }
         }

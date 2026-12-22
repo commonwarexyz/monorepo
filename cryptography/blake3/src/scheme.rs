@@ -6,6 +6,7 @@ use alloc::{vec, vec::Vec};
 use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
+    hash::hash_many_bytes,
     strided, transcript,
 };
 use commonware_parallel::Strategy;
@@ -41,7 +42,7 @@ impl<S: Simd> Operation<S> for Layout {
     }
 }
 
-/// Commonware BLAKE3 with parallel subtrees and batched messages up to one chunk long.
+/// Commonware BLAKE3 with parallel subtrees and batched independent messages.
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: crate::Hasher,
@@ -121,6 +122,16 @@ impl Hasher for Blake3 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
+        // Keep a kernel group together so only the last group can be short.
+        if messages.len() > 1
+            && messages
+                .iter()
+                .all(|m| m.as_ref().len() == 4 * crate::CHUNK_LEN)
+            && let Some(width) = dispatch(crate::simd::FourChunkWidth)
+        {
+            return hash_many_bytes(messages, width, strategy, crate::hash_many);
+        }
+
         blake3::hash_many::<Self, _>(
             messages,
             |batch| {
@@ -231,6 +242,15 @@ mod tests {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
         test::secret_hasher::<Blake3>();
         test::hash_strided::<Blake3>();
+    }
+
+    #[test]
+    fn uneven_four_chunk_batches() {
+        // Give each message a distinct starting byte so reordering changes the result.
+        let data: Vec<_> = (0..4 * CHUNK_LEN + 62).map(|i| (i % 251) as u8).collect();
+        let messages: [_; 62] = core::array::from_fn(|i| &data[i..i + 4 * CHUNK_LEN]);
+        let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+        assert_eq!(explore(|s| Blake3::hash_many(&messages, s)), expected);
     }
 
     #[test]
