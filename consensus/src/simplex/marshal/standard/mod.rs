@@ -4236,8 +4236,8 @@ mod tests {
     #[test_traced("WARN")]
     fn issue_6563_regression() {
         deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
-            // Start marshal on empty stores with a max_repair of two, so each turn covers two
-            // messages.
+            // Start marshal on empty stores with a max_repair of two, so a batch holds at most two
+            // deliveries.
             const PREFIX: &str = "busy-mailbox";
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
@@ -4281,19 +4281,19 @@ mod tests {
                     harness::finalized_response::<StandardHarness>(block, finalization),
                 )
             }));
-            let lookups = join_all((0..5).map(|_| marshal.mailbox.get_info(Identifier::Latest)));
+            let lookups = join_all((0..2).map(|_| marshal.mailbox.get_info(Identifier::Latest)));
             let (outcomes, tips) = join(deliveries, lookups).await;
 
             // Each lookup sees the blocks delivered before it, and the request finds the last block.
             //
-            //   lookups 1-2 | blocks 1-2 | lookups 3-4 | blocks 3-4 | lookup 5 | block 5 | request
-            //   tip: none   |            | tip: 2      |            | tip: 4   |         | block 5
+            //   lookup 1  | blocks 1-2 | lookup 2 | blocks 3-4 | block 5 | request
+            //   tip: none |            | tip: 2   |            |         | block 5
             assert_eq!(outcomes, [Outcome::Resolved(Resolution::Complete); 5]);
             let heights: Vec<_> = tips
                 .into_iter()
                 .map(|tip| tip.map(|(height, _)| height.get()))
                 .collect();
-            assert_eq!(heights, [None, None, Some(2), Some(2), Some(4)]);
+            assert_eq!(heights, [None, Some(2)]);
             let served = request
                 .await
                 .expect("the request must wait for the last delivery");

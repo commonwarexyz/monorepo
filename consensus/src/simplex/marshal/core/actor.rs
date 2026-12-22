@@ -578,10 +578,6 @@ where
         .await?;
 
         let mut syncs = SyncPool::new();
-
-        // Mailbox messages handled in the current burst of max_repair. The count spans iterations,
-        // so the arms above the mailbox are polled between two messages.
-        let mut mailbox_burst = 0;
         select_loop! {
             self.context,
             on_start => {
@@ -652,11 +648,12 @@ where
                     .handle_ack(result, &mut application, &mut buffer, &mut resolver)
                     .await?;
             },
-            // Handle consensus inputs before backfill. Consensus can keep the mailbox busy, as it
-            // does while storage is slow, so a batch of waiting deliveries follows every max_repair
-            // messages. Those deliveries fill the gaps that hold back dispatch to the application.
+            // Handle every consensus input in order and before backfill. Consensus can keep the
+            // mailbox busy, as it does while storage is slow, so at most one batch of waiting
+            // deliveries runs between two messages. Those deliveries fill the gaps that hold back
+            // dispatch to the application.
             //
-            //   max_repair messages | up to max_repair deliveries | max_repair messages | ...
+            //   message | up to max_repair deliveries | message | ...
             Some(message) = self.mailbox.recv() else {
                 debug!("mailbox closed, shutting down");
                 break;
@@ -678,11 +675,8 @@ where
                     .instrument(span)
                     .await?;
 
-                // Give waiting deliveries a turn at the end of each burst.
-                mailbox_burst = (mailbox_burst + 1) % self.max_repair;
-                if mailbox_burst == 0
-                    && let Ok(message) = resolver_rx.deliveries.try_recv()
-                {
+                // Handle one batch of deliveries if any are waiting.
+                if let Ok(message) = resolver_rx.deliveries.try_recv() {
                     self = self
                         .handle_resolver_message(
                             message,
