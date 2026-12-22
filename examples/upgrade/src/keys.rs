@@ -26,9 +26,10 @@ use commonware_cryptography_slh_dsa::{self as slh_dsa, SlhDsaSha2_128f};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
 use commonware_stream::{
-    Entry, SakeCups, SakeCupsSuite,
+    Entry as _,
     cups::{self, Cups},
     sake::{self, Sake},
+    signed,
 };
 use commonware_stream_wots_c::{self as wots_c, WotsC};
 use commonware_utils::{
@@ -43,27 +44,15 @@ pub type BlsPublicKey = <MinSig as Variant>::Public;
 
 /// SLH-DSA-SHA2-128f identity used in the WOTS+C handshake.
 pub type SlhPublicKey = slh_dsa::PublicKey<SlhDsaSha2_128f>;
+
 /// Signing key for the SLH-DSA stream identity and the consensus fallback.
 pub type SlhPrivateKey = slh_dsa::PrivateKey<SlhDsaSha2_128f>;
 
-/// Credential and record protocol registered for one peer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Suite {
-    /// SAKE authenticates the peer and CUPS protects the records.
-    Sake(SakeCupsSuite),
-    /// SLH-DSA authenticates the peer and WOTS+C signs the records.
-    WotsC(SlhPublicKey),
-}
+/// Credentials one peer set assigns to a node.
+pub type Suite = signed::Suite<SlhPublicKey>;
 
-pub(crate) type SakeStream = SakeCups<PublicKey, ChaCha20Poly1305>;
-pub(crate) type WotsStream = WotsC<SlhPrivateKey>;
-
-/// Local credentials for the stream protocols in the upgrade schedule.
-#[derive(Clone)]
-pub struct Handshake {
-    pub(crate) sake: SakeStream,
-    pub(crate) wots_c: WotsStream,
-}
+/// One registry for all six eras of the network.
+pub type Handshake = signed::Registry<PublicKey, ChaCha20Poly1305, WotsC<SlhPrivateKey>>;
 
 /// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
 const ML_DSA_SCHEME: u8 = 0;
@@ -73,6 +62,9 @@ const FN_DSA_SCHEME: u8 = 1;
 
 /// SAKE V2 scheme byte of the FN-DSA-512 and ML-KEM-1024 entry.
 const ML_KEM_1024_SCHEME: u8 = 2;
+
+/// Scheme byte of the SLH-DSA and WOTS+C entry.
+const WOTS_C_SCHEME: u8 = 3;
 
 /// Long-term keys of one node. WOTS+C vote keys are derived separately for each epoch.
 ///
@@ -136,7 +128,7 @@ impl Keys {
         }
     }
 
-    /// Builds the WOTS+C upgrader and registers each SAKE key with its KEM and hasher.
+    /// Registers the keys each handshake can use under the same peer name.
     ///
     /// ```text
     ///   key           key exchange              transcript   entry (scheme byte)
@@ -144,23 +136,26 @@ impl Keys {
     ///   ML-DSA-65     ML-KEM-768                SHA3-256     SAKE V2 (0)
     ///   FN-DSA-512    ML-KEM-768                SHA3-256     SAKE V2 (1)
     ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SHA3-256     SAKE V2 (1), SAKE V2 (2)
+    ///   SLH-DSA       -                         BLAKE3       WOTS+C (3)
     /// ```
     pub fn handshake(&self) -> Handshake {
+        // Register both FN-DSA keys before peers begin rotating.
         let identity = sake::Identity::new(self.identity.public_key())
             .with::<Blake3>(self.identity.clone(), sake::X25519)
             .with::<Sha3_256>(self.ml_dsa.clone(), KEM)
             .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
-        Handshake {
-            sake: Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)),
-            wots_c: WotsC::new(
-                self.slh_dsa.clone(),
-                wots_c::Config {
-                    synchrony_bound: SYNCHRONY_BOUND,
-                },
-            ),
-        }
+        let cups = Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
+
+        // Reserve a distinct scheme byte for signed records on the same listener.
+        let wots_c = WotsC::new(
+            self.slh_dsa.clone(),
+            wots_c::Config {
+                synchrony_bound: SYNCHRONY_BOUND,
+            },
+        );
+        Handshake::new(cups, WOTS_C_SCHEME, wots_c)
     }
 }
 
@@ -186,74 +181,57 @@ pub struct Identity {
     pub slh_dsa: SlhPublicKey,
 }
 
-/// SAKE entries fix the public key type, key exchange, transcript hasher and record
-/// protocol. The WOTS+C suite takes its SLH-DSA key directly from the peer identity.
+type CupsEntry<E> = signed::CupsEntry<E, SlhPublicKey>;
+
+/// Each peer set registers its members under one entry. The entry fixes the public key type,
+/// key exchange, transcript hasher and record protocol for every connection in the set.
 ///
 /// ```text
-///   entry         SAKE    key type     KEM           transcript   CUPS   eras
-///   classical     V0      Ed25519      X25519        BLAKE3       V0     Classical
-///   ml_dsa        V2(0)   ML-DSA-65    ML-KEM-768    SHA3-256     V1     MlDsa
-///   fn_dsa        V2(1)   FN-DSA-512   ML-KEM-768    SHA3-256     V1     FnDsa, Rekeyed
-///   ml_kem_1024   V2(2)   FN-DSA-512   ML-KEM-1024   SHA3-256     V1     MlKem1024
+///   entry         scheme  key type     KEM           transcript   records   eras
+///   classical     -       Ed25519      X25519        BLAKE3       CUPS V0   Classical
+///   ml_dsa        0       ML-DSA-65    ML-KEM-768    SHA3-256     CUPS V1   MlDsa
+///   fn_dsa        1       FN-DSA-512   ML-KEM-768    SHA3-256     CUPS V1   FnDsa, Rekeyed
+///   ml_kem_1024   2       FN-DSA-512   ML-KEM-1024   SHA3-256     CUPS V1   MlKem1024
+///   wots_c        3       SLH-DSA      -             BLAKE3       WOTS+C    WotsC
 /// ```
 ///
 /// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
 /// under the entry of [Era::FnDsa], and [Era::MlKem1024] moves those keys to a new entry.
 #[derive(Clone, Debug)]
 pub struct Entries {
-    classical: cups::Entry<sake::Keyed<PublicKey, sake::X25519>>,
-    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
-    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
-    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
+    classical: CupsEntry<sake::Keyed<PublicKey, sake::X25519>>,
+    ml_dsa: CupsEntry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
+    fn_dsa: CupsEntry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
+    ml_kem_1024: CupsEntry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
+    wots_c: signed::SignedEntry<SlhPublicKey>,
 }
 
 impl Entries {
-    /// Returns the SAKE entries of the registry from `handshake`.
+    /// Returns the entries of the registry from `handshake`.
     ///
     /// # Panics
     ///
     /// Panics if `handshake` holds no key for one of the entries.
     pub fn new(handshake: &Handshake) -> Self {
         Self {
-            classical: handshake.sake.keyed(
-                sake::X25519,
-                sake::KeyedVersion::V0,
-                cups::Version::V0,
-            ),
-            ml_dsa: handshake.sake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
-            fn_dsa: handshake.sake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
-            ml_kem_1024: handshake
-                .sake
-                .named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
+            classical: handshake.keyed(sake::X25519, sake::KeyedVersion::V0, cups::Version::V0),
+            ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
+            fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
+            ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
+            wots_c: handshake.signed(),
         }
     }
 
     /// Returns the suite that authenticates `identity` in `era`.
     pub fn suite(&self, identity: &Identity, era: Era) -> Suite {
-        Suite::Sake(match era {
+        match era {
             Era::Classical => self.classical.suite(&()),
             Era::MlDsa => self.ml_dsa.suite(&identity.ml_dsa),
             Era::FnDsa => self.fn_dsa.suite(&identity.fn_dsa),
             Era::Rekeyed => self.fn_dsa.suite(&identity.rekeyed),
             Era::MlKem1024 => self.ml_kem_1024.suite(&identity.rekeyed),
-            Era::WotsC => return Suite::WotsC(identity.slh_dsa.clone()),
-        })
-    }
-}
-
-/// One era selects the same part of each peer's identity for the whole set.
-#[derive(Clone)]
-struct Registration<'a> {
-    entries: &'a Entries,
-    era: Era,
-}
-
-impl<'a> Entry for Registration<'a> {
-    type Suite = Suite;
-    type Key = &'a Identity;
-
-    fn suite(&self, identity: &&'a Identity) -> Suite {
-        self.entries.suite(identity, self.era)
+            Era::WotsC => self.wots_c.suite(&identity.slh_dsa),
+        }
     }
 }
 
@@ -377,16 +355,38 @@ impl Network {
     /// By default every node is a primary peer, so a validator can dial an observer that
     /// is behind the network.
     pub fn peer_set(&self, era: Era, entries: &Entries) -> AddressedPeerSet<PublicKey, Suite> {
-        let peers = self.map(|peer| (Address::Symmetric(peer.address), &peer.identity));
-        Registration { entries, era }.peers(peers).into()
+        let address = |peer: &Peer| Address::Symmetric(peer.address);
+        match era {
+            Era::Classical => entries.classical.peers(self.map(address)).into(),
+            Era::MlDsa => entries
+                .ml_dsa
+                .peers(self.map(|peer| (address(peer), peer.identity.ml_dsa.clone())))
+                .into(),
+            Era::FnDsa => entries
+                .fn_dsa
+                .peers(self.map(|peer| (address(peer), peer.identity.fn_dsa.clone())))
+                .into(),
+            Era::Rekeyed => entries
+                .fn_dsa
+                .peers(self.map(|peer| (address(peer), peer.identity.rekeyed.clone())))
+                .into(),
+            Era::MlKem1024 => entries
+                .ml_kem_1024
+                .peers(self.map(|peer| (address(peer), peer.identity.rekeyed.clone())))
+                .into(),
+            Era::WotsC => entries
+                .wots_c
+                .peers(self.map(|peer| (address(peer), peer.identity.slh_dsa.clone())))
+                .into(),
+        }
     }
 
     /// Returns the name of every node with what `value` gives it.
-    fn map<'a, V>(&'a self, value: impl Fn(&'a Peer) -> V) -> TrackedPeers<Map<PublicKey, V>> {
-        let member = |peer: &'a Peer| (peer.identity.name.clone(), value(peer));
+    fn map<V>(&self, value: impl Fn(&Peer) -> V) -> TrackedPeers<Map<PublicKey, V>> {
+        let member = |peer: &Peer| (peer.identity.name.clone(), value(peer));
         #[cfg(test)]
         if self.secondary_observers {
-            let group = |peers: &'a [Peer]| {
+            let group = |peers: &[Peer]| {
                 Map::try_from_iter(peers.iter().map(member))
                     .expect("every node must have a distinct name")
             };
@@ -527,11 +527,8 @@ mod tests {
                     Some(Era::ALL[index])
                 );
             }
-            let bytes = suites.map(|suite| match suite {
-                Suite::Sake(suite) => suite.handshake().scheme(),
-                Suite::WotsC(_) => None,
-            });
-            assert_eq!(bytes, [None, Some(0), Some(1), Some(1), Some(2), None]);
+            let bytes = suites.map(|suite| suite.scheme());
+            assert_eq!(bytes, [None, Some(0), Some(1), Some(1), Some(2), Some(3)]);
         }
         for era in Era::ALL {
             let peers = network.peer_set(era, &entries).into_inner();
@@ -575,7 +572,10 @@ mod tests {
                 let peer = &peers[i];
                 (
                     peer.identity.name.clone(),
-                    (Address::Symmetric(peer.address), &peer.identity),
+                    (
+                        Address::Symmetric(peer.address),
+                        peer.identity.ml_dsa.clone(),
+                    ),
                 )
             };
             let set = TrackedPeers::new(
@@ -585,11 +585,7 @@ mod tests {
             let connections = Connections::default();
             let launch = |i: usize, run: u8| {
                 let handshake = Keys::from_seed(i as u64).handshake();
-                let entries = Entries::new(&handshake);
-                let entry = Registration {
-                    entries: &entries,
-                    era: Era::MlDsa,
-                };
+                let entry = Entries::new(&handshake).ml_dsa;
                 let config = lookup::Config::local(
                     Observed::new(handshake, &network, connections.clone()),
                     NAMESPACE,

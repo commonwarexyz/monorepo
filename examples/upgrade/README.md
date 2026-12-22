@@ -10,7 +10,7 @@ authenticates peers and WOTS+C signs stream records and consensus votes.
 ```text
                   Classical     MlDsa         FnDsa         Rekeyed       MlKem1024     WotsC
   epochs          0 .. A-1      A .. B-1      B .. C-1      C .. D-1      D .. E-1      E ..
-  handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)   WOTS+C
+  handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)   WOTS+C (3)
   key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024   -
   transcript      BLAKE3        SHA3-256      SHA3-256      SHA3-256      SHA3-256      BLAKE3
   handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   SLH-DSA
@@ -21,8 +21,8 @@ authenticates peers and WOTS+C signs stream records and consensus votes.
   leader order    SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3        BLAKE3
 ```
 
-`FN-DSA-512'` is a second FN-DSA-512 key of each node. The number after `SAKE V2` is the scheme
-byte. Each byte identifies a key type, key exchange, transcript hasher and record protocol.
+`FN-DSA-512'` is a second FN-DSA-512 key of each node. The number in parentheses is the
+scheme byte. It selects the key type, key exchange, transcript hasher and record protocol.
 The classical suite keeps BLAKE3 while the V2 suites use SHA3-256 for the two public key
 hashes and the signed handshake transcript. CUPS derives both traffic keys from that same
 transcript, using SHAKE256 for the V2 suites. A node can serve both kinds of connection
@@ -44,10 +44,11 @@ and the entries for all six eras (`Keys` and `Entries` in `src/keys.rs`).
 
 ## WOTS+C streams and votes
 
-The dialer's first byte selects SAKE or WOTS+C. The listener checks the selected
-credentials against the tracked peer sets. Each peer name maps to one SLH-DSA-SHA2-128f
-public key for the WOTS+C handshake. Lookup can replace links independently as the
-network moves to signed plaintext records.
+The dialer sends its name, scheme byte 3 and the hashes of both SLH-DSA public keys
+in the same opening frame as SAKE V2. The listener checks the pair against the tracked
+peer sets. Each SLH-DSA signature covers the scheme, both names and the signer's
+WOTS+C offer. Lookup can replace each link independently as the network moves to
+signed plaintext records.
 
 Each validator gets a tree of 128 one-time keys per epoch. Simplex assigns two
 keys to each of the first 64 views. Later views use SLH-DSA so timeouts cannot

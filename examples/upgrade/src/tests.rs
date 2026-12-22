@@ -122,7 +122,7 @@ const fn dead(index: u64) -> SocketAddr {
 impl Identity {
     /// Build the suite specified for this era independently of the registered entries.
     pub(super) fn expected_suite(&self, era: Era) -> Suite {
-        Suite::Sake(match era {
+        Suite::Cups(match era {
             Era::Classical => SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::KeyedVersion::V0,
@@ -152,7 +152,12 @@ impl Identity {
                 2,
                 cups::Version::V1,
             ),
-            Era::WotsC => return Suite::WotsC(self.slh_dsa.clone()),
+            Era::WotsC => {
+                return Suite::Signed {
+                    scheme: 3,
+                    key: self.slh_dsa.clone(),
+                };
+            }
         })
     }
 }
@@ -660,7 +665,7 @@ fn wots_c_stream_and_votes_survive_restart() {
     });
 }
 
-/// A valid SLH-DSA signature cannot satisfy admission for a different registered identity.
+/// Check both SLH-DSA keys against the pair admitted for the Ed25519 name.
 #[test]
 fn wots_c_requires_the_admitted_identity_pair() {
     runner(0).start(|context| async move {
@@ -675,28 +680,12 @@ fn wots_c_requires_the_admitted_identity_pair() {
         };
         let suite = |i: usize| world.identities[i].expected_suite(Era::WotsC);
 
-        // Reject a dial whose public key belongs to another peer before sending a byte.
-        let (sink, mut incoming) = mocks::Channel::init();
-        let (_outgoing, stream) = mocks::Channel::init();
-        let dial = node(0).dial(
-            world.context.child("wrong_peer"),
-            b"link",
-            64,
-            world.name(1),
-            suite(2),
-            Some(suite(0)),
-            stream,
-            sink,
-        );
-        assert!(dial.await.is_err());
-        assert!(
-            commonware_runtime::Stream::recv(&mut incoming, 1)
-                .await
-                .is_err()
-        );
-
-        // The listener requires the exact combination of remote and local credentials.
-        for (remote, local) in [(suite(2), suite(1)), (suite(0), suite(2))] {
+        // Change the dialed key or one side of the pair admitted by the listener.
+        for (target, remote, local) in [
+            (suite(2), suite(0), suite(1)),
+            (suite(1), suite(2), suite(1)),
+            (suite(1), suite(0), suite(2)),
+        ] {
             let (a_sink, b_stream) = mocks::Channel::init();
             let (b_sink, a_stream) = mocks::Channel::init();
             let dial = node(0).dial(
@@ -704,7 +693,7 @@ fn wots_c_requires_the_admitted_identity_pair() {
                 b"link",
                 64,
                 world.name(1),
-                suite(1),
+                target,
                 Some(suite(0)),
                 a_stream,
                 a_sink,
@@ -721,7 +710,13 @@ fn wots_c_requires_the_admitted_identity_pair() {
                 b_sink,
             );
             let (dialed, accepted) = futures::join!(dial, listen);
-            assert!(dialed.is_err() && accepted.is_err());
+            assert!(dialed.is_err());
+            assert!(matches!(
+                accepted,
+                Err(commonware_stream::signed::Error::Handshake(
+                    sake::Error::UnacceptedKey | sake::Error::UnacceptedPair
+                ))
+            ));
         }
         assert_eq!(world.count(Era::WotsC), 0);
     });

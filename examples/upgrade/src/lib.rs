@@ -55,7 +55,7 @@
 //!
 //! Five parts must agree on the era of an epoch, and each follows [Plan](config::Plan):
 //!
-//! - [Keys::handshake](keys::Keys::handshake) builds the SAKE and WOTS+C upgraders.
+//! - [Keys::handshake](keys::Keys::handshake) registers SAKE/CUPS and WOTS+C together.
 //!   The registered [suites](keys::Suite) select the protocol and both credentials.
 //! - The peer sets of an epoch register every node under one entry with one key
 //!   ([Plan::peer_sets](config::Plan::peer_sets)). The network keeps a connection made under
@@ -78,7 +78,7 @@
 //!   FnDsa       fn_dsa (1)            FN-DSA-512      FnDsa       FN-DSA-512
 //!   Rekeyed     fn_dsa (1)            FN-DSA-512'     Rekeyed     FN-DSA-512'
 //!   MlKem1024   ml_kem_1024 (2)       FN-DSA-512'     Rekeyed     FN-DSA-512'
-//!   WotsC       WOTS+C                SLH-DSA         WotsC       per-epoch WOTS+C trees
+//!   WotsC       wots_c (3)            SLH-DSA         WotsC       per-epoch WOTS+C trees
 //! ```
 //!
 //! The scheme byte names an entry, never a key: `Rekeyed` gives every node a new key under the

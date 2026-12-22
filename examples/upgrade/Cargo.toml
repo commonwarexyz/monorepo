@@ -38,7 +38,6 @@ commonware-utils.workspace = true
 futures.workspace = true
 rand = { workspace = true, features = ["std_rng", "alloc"] }
 rand_core.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
