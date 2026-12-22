@@ -8,6 +8,88 @@ use blake3::{CHUNK_LEN, hazmat::ChainingValue};
 use commonware_parallel::Strategy;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
+/// Hash independent messages in order. `hash` returns one digest per whole message.
+/// Only messages cut by a batch boundary need subtree merges.
+pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
+    messages: &[M],
+    hash: impl Fn(&[M]) -> Vec<Digest> + Sync,
+    strategy: &impl Strategy,
+) -> Vec<Digest> {
+    // Keep the single-message path and the whole-message kernels for short inputs.
+    if let [message] = messages {
+        return Vec::from([H::hash_across(&[message.as_ref()], strategy)]);
+    }
+    if messages.iter().all(|m| m.as_ref().len() < 2 * CHUNK_LEN) {
+        return crate::hash_batches(messages, 1, strategy, hash);
+    }
+
+    // Give each message one unit per complete chunk, at least one even when empty.
+    // As in hash_across, the last unit owns any trailing bytes.
+    //
+    //   message   A A A A | A B C C    B is empty
+    //   unit      0 1 2 3 | 4 5 6 7
+    //   batch     0..4    | 4..8
+    let mut inputs = Vec::with_capacity(messages.len());
+    let mut units = 0usize;
+    for message in messages {
+        let bytes = message.as_ref();
+        let Some(end) = units.checked_add((bytes.len() / CHUNK_LEN).max(1)) else {
+            // Overlapping inputs can exceed the address space in aggregate.
+            return crate::hash_batches(messages, 1, strategy, hash);
+        };
+        inputs.push((units..end, bytes));
+        units = end;
+    }
+
+    strategy.run_batches(units, NonZeroUsize::MIN, CHUNK_LEN, |batches| {
+        if batches.is_whole() {
+            return hash(messages);
+        }
+
+        // Only the first and last messages can be partial. Keep whole messages
+        // together for kernels that hash several at once.
+        let batches = batches.map_collect_vec(
+            |ranges| ranges,
+            |range| {
+                let mut i = inputs.partition_point(|(span, _)| span.end <= range.start);
+                let mut nodes = Vec::new();
+                while i < inputs.len() && inputs[i].0.start < range.end {
+                    let (span, bytes) = &inputs[i];
+                    if span.start >= range.start && span.end <= range.end {
+                        let end = inputs.partition_point(|(span, _)| span.end <= range.end);
+                        let digests = hash(&messages[i..end]);
+                        assert_eq!(digests.len(), end - i, "expected one digest per message");
+                        nodes.extend(
+                            inputs[i..end]
+                                .iter()
+                                .zip(digests)
+                                .map(|((_, m), d)| (m.len().div_ceil(CHUNK_LEN), d.0)),
+                        );
+                        i = end;
+                    } else {
+                        let start = range.start.saturating_sub(span.start);
+                        let end = range.end.min(span.end) - span.start;
+                        let input = Input {
+                            parts: &[*bytes],
+                            base: 0,
+                        };
+                        nodes.extend(input.hash::<H>(start..end, bytes.len()));
+                        i += 1;
+                    }
+                }
+                nodes
+            },
+        );
+
+        // Each complete digest already covers its message. Reassemble only split roots.
+        let mut nodes = batches.into_iter().flatten().peekable();
+        inputs
+            .iter()
+            .map(|(_, m)| Digest(reduce::<H>(&mut nodes, m.len().div_ceil(CHUNK_LEN), true)))
+            .collect()
+    })
+}
+
 /// BLAKE3 subtree operations for [hash_across]. Each subtree starts at a whole chunk.
 pub trait Backend: Hasher<Digest = Digest> {
     /// Start at the absolute byte offset of the first chunk in the message.

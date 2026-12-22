@@ -1,15 +1,13 @@
 use crate::hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root};
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
-    hash::hash_many_bytes,
     strided, transcript,
 };
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
-use core::num::NonZeroUsize;
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -117,13 +115,15 @@ impl Hasher for Blake3 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        // A single message can split its subtrees across workers.
-        if let [one] = messages {
-            return Vec::from([Self::hash_across(&[one.as_ref()], strategy)]);
-        }
-
-        // Otherwise each worker owns a batch of independent messages.
-        hash_many_bytes(messages, NonZeroUsize::MIN, strategy, crate::hash_many)
+        blake3::hash_many::<Self, _>(
+            messages,
+            |batch| {
+                let mut out = vec![[0; crate::OUT_LEN]; batch.len()];
+                crate::hash_many(batch, &mut out);
+                out.into_iter().map(Digest).collect()
+            },
+            strategy,
+        )
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
@@ -238,6 +238,11 @@ mod tests {
                 let expected = commonware_cryptography::Blake3::hash(&[input]);
                 assert_eq!(explore(|s| Blake3::hash_across(&parts, s)), expected);
                 assert_eq!(explore(|s| Blake3::hash_many(&[input], s)), [expected]);
+
+                // A split message can share a batch with whole messages and another split.
+                let messages = [input, &[], &input[..64], &input[1..]];
+                let digests = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+                assert_eq!(explore(|s| Blake3::hash_many(&messages, s)), digests);
             }
         }
     }
