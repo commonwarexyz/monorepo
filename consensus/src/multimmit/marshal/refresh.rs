@@ -104,26 +104,29 @@ impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
         &self,
         scheme: &Generic<Scheme<P, E, V>>,
         mailbox: &Mailbox<P, E, V>,
-        select: fn((Bytes, Bytes)) -> Bytes,
+        select: fn((Lqc<S, H::Digest>, Lqc<N, H::Digest>)) -> Lqc<Scheme<P, E, V>, H::Digest>,
     ) -> Result<Preflight<P, U64>, Error> {
         let verifier = scheme.public_for(mailbox)?;
         let mailbox = mailbox.clone();
         let epoch = U64::from(self.current.epoch());
-        let bounds = self.proof_bounds();
+        let answer = self.answer();
         Ok(Box::new(move |source, key, value| {
             if *key != epoch {
                 return None;
             }
-            let Ok(pair) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds) else {
-                return Some(RepairCheck::Invalid);
-            };
-            let Ok(proof) = Lqc::decode_cfg(select(pair), &verifier.codec_config()) else {
-                return Some(RepairCheck::Invalid);
-            };
-            let Ok(refs) = verifier.references::<H>(&Artifact::Lqc(proof)) else {
-                return Some(RepairCheck::Invalid);
-            };
-            mailbox.preflight(source, refs)
+            // A pair that does not answer the request asks for no manifests.
+            answer
+                .split(value.clone())
+                .and_then(|(close, witness)| answer.open::<H, S, N>(close, witness))
+                .ok()
+                .and_then(|pair| {
+                    verifier
+                        .references::<H>(&Artifact::Lqc(select(pair)))
+                        .ok()
+                })
+                .map_or(Some(RepairCheck::Invalid), |refs| {
+                    mailbox.preflight(source, refs)
+                })
         }))
     }
 }
@@ -163,6 +166,7 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
+            marshal::{InvalidLqc, LqcVerifier, SchemeVerifier},
             epoch::fixtures::{leader_for, quorum_for},
             types::{ClosingReport, PaymentReport, ReportBase, TipRecord, genesis_history},
         },
@@ -241,12 +245,25 @@ mod tests {
                 ),
             };
             assert!(check(&source, &key, &wrong.encode()).is_none());
+
+            // Marshal's own verifier blames nobody for a forest it lacks.
+            let mut marshal =
+                SchemeVerifier::new(ctx.child("marshal"), verifier.clone(), Sequential);
+            assert!(matches!(
+                LqcVerifier::<Sha256, _>::verify(&mut marshal, &proof.lqc).await,
+                Err(InvalidLqc::Unresolved)
+            ));
             let bytes = proof.encode();
             let Some(RepairCheck::Pending(repair)) = check(&source, &key, &bytes) else {
                 panic!("the embedded certificate must be cold");
             };
             assert_eq!(repair.await, RepairStatus::Ready);
             assert!(verifier.verify_receipt(&mut ctx, &certificate, &Sequential));
+            assert!(
+                LqcVerifier::<Sha256, _>::verify(&mut marshal, &proof.lqc)
+                    .await
+                    .is_ok()
+            );
             assert_eq!(
                 verifier.verify_standalone_lqc::<Sha256>(&mut ctx, &proof.lqc, &Sequential),
                 Some(proof.lqc.id::<Sha256>())

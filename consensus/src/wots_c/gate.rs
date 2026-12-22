@@ -7,7 +7,7 @@
 //! [`Preflight`] provides the same repair boundary for matched resolver replies.
 
 use super::{
-    Certificate, Error, ForestId, Mailbox, Preflight, RepairCheck, RepairStatus, Signature,
+    Catalog, Certificate, Error, ForestId, Mailbox, Preflight, RepairCheck, RepairStatus, Signature,
 };
 use commonware_cryptography::{
     PublicKey,
@@ -222,7 +222,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// The object has a single verdict. A known owner mismatch
     /// suffices to reject the whole proof, even if other roots are missing.
     pub(crate) fn preflight(&self, source: &P, mut refs: References) -> Option<RepairCheck> {
-        match self.classify(&mut refs) {
+        match self.catalog.classify(&mut refs) {
             RepairStatus::Ready => None,
             RepairStatus::Invalid => Some(RepairCheck::Invalid),
             RepairStatus::Unavailable => {
@@ -240,14 +240,29 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
             return RepairStatus::Ready;
         }
         // Another fetch may have established ownership while we waited.
-        self.classify(&mut refs)
+        self.catalog.classify(&mut refs)
     }
 
+    /// Resolves every missing manifest in `refs` from `source` with bounded parallelism.
+    ///
+    /// Already-local entries require no network messages. Stops and returns the
+    /// first error if any required manifest cannot be obtained.
+    pub async fn resolve(&self, source: &P, refs: &References) -> Result<(), Error> {
+        stream::iter(refs.iter())
+            .filter(|&(issuer, id)| std::future::ready(!self.catalog.contains(issuer, id)))
+            .map(|(issuer, id)| self.ensure(source.clone(), issuer, id))
+            .buffer_unordered(self.parallelism)
+            .try_for_each(|()| std::future::ready(Ok(())))
+            .await
+    }
+}
+
+impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
     /// Classify one independently verified object and retain only cold references.
-    fn classify(&self, refs: &mut References) -> RepairStatus {
+    pub(crate) fn classify(&self, refs: &mut References) -> RepairStatus {
         let mut invalid = false;
         refs.0
-            .retain(|&id, &mut issuer| match self.catalog.check_reference(issuer, id) {
+            .retain(|&id, &mut issuer| match self.check_reference(issuer, id) {
                 Ok(()) => false,
                 Err(Error::Invalid) => {
                     invalid = true;
@@ -262,19 +277,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
         } else {
             RepairStatus::Unavailable
         }
-    }
-
-    /// Resolves every missing manifest in `refs` from `source` with bounded parallelism.
-    ///
-    /// Already-local entries require no network messages. Stops and returns the
-    /// first error if any required manifest cannot be obtained.
-    pub async fn resolve(&self, source: &P, refs: &References) -> Result<(), Error> {
-        stream::iter(refs.iter())
-            .filter(|&(issuer, id)| std::future::ready(!self.catalog.contains(issuer, id)))
-            .map(|(issuer, id)| self.ensure(source.clone(), issuer, id))
-            .buffer_unordered(self.parallelism)
-            .try_for_each(|()| std::future::ready(Ok(())))
-            .await
     }
 }
 

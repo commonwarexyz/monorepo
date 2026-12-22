@@ -6,7 +6,7 @@ use crate::{
     multimmit::{
         config::Protocol as EpochProtocol,
         epoch::{
-            Candidate, PriorParticipation, Selected,
+            Candidate, Error as TransitionError, PriorParticipation, Selected,
             fixtures::{leader_for, quorum_for, vote_body_for},
         },
         marshal::{
@@ -22,6 +22,7 @@ use commonware_cryptography_wots_c::{Variant, WotsCBlake3W16};
 use commonware_p2p::simulated::Oracle;
 use commonware_resolver::p2p;
 use commonware_runtime::deterministic::Context;
+use commonware_utils::sequence::U64;
 
 const ARCHIVE: u64 = 1;
 const READER: u64 = 2;
@@ -30,6 +31,8 @@ type Suite<V> = multi::Scheme<P, E, V>;
 
 struct Proof<V: Variant> {
     lqc: Lqc<Suite<V>, Digest>,
+    /// Another L-QC under the same forest.
+    rival: Lqc<Suite<V>, Digest>,
     verifier: Generic<Suite<V>>,
     reader: Mailbox<P, E, V>,
     forest: ForestId,
@@ -134,7 +137,7 @@ async fn proof<V: Variant>(
             .await
             .unwrap(),
     );
-    let reserved = Suite::<V>::reserve(&signer, 1, true)
+    let reserved = Suite::<V>::reserve(&signer, 2, true)
         .unwrap()
         .await
         .unwrap();
@@ -143,12 +146,14 @@ async fn proof<V: Variant>(
         .codec_config()
         .closing(View::new(view))
         .then(|| ClosingReport::<Suite<V>, Digest>::new(vec![]).encode());
-    let lqc = quorum_for(
-        &[reserved],
-        &verifier,
-        leader_for(protocol, view),
-        reports.as_slice(),
-    );
+    let [lqc, rival] = [view, view + 1].map(|view| {
+        quorum_for(
+            std::slice::from_ref(&reserved),
+            &verifier,
+            leader_for(protocol, view),
+            reports.as_slice(),
+        )
+    });
     let refs = verifier
         .references::<Sha256>(&Artifact::Lqc(lqc.clone()))
         .unwrap();
@@ -187,6 +192,7 @@ async fn proof<V: Variant>(
     assert!(!reader.catalog().contains(manifest.issuer(), manifest.id()));
     Proof {
         lqc,
+        rival,
         verifier,
         reader,
         forest: manifest.id(),
@@ -253,16 +259,27 @@ fn boundary_resolver_repairs_both_epochs_from_the_archive() {
             request.closing_preflight(&closing.reader).unwrap(),
             request.witness_preflight(&witness.reader).unwrap(),
         );
-        assert!(
-            request
-                .verify(
-                    closing.lqc.encode(),
-                    witness.lqc.encode(),
-                    &mut ctx,
-                    &Sequential
-                )
-                .is_err()
-        );
+        // The successor names one close. Another one cannot spend a fetch.
+        let pair = |close: &Lqc<M, Digest>| (close.encode(), witness.lqc.encode()).encode();
+        let key = U64::new(8);
+        assert!(matches!(
+            check(&peers[0], &key, &pair(&closing.rival)),
+            Some(RepairCheck::Invalid)
+        ));
+        assert!(matches!(
+            check(&peers[0], &key, &pair(&closing.lqc)),
+            Some(RepairCheck::Pending(_))
+        ));
+        // A cold forest is no evidence against the supplier.
+        assert!(matches!(
+            request.verify(
+                closing.lqc.encode(),
+                witness.lqc.encode(),
+                &mut ctx,
+                &Sequential
+            ),
+            Err(TransitionError::Missing)
+        ));
 
         let endpoint = |peer: P, producer: Archive, preflight| {
             let context = ctx.child("resolver").with_attribute("peer", peer.clone());

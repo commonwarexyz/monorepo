@@ -12,7 +12,7 @@ use crate::{
         epoch::{Candidate, CandidateVerifier, Error, Selected},
         scheme::{Generic, Scheme},
         types::{
-            Body, CertificateId, ChainId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
+            Artifact, Body, CertificateId, ChainId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
             genesis_history,
         },
     },
@@ -153,7 +153,9 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         let id = self
             .scheme
             .verify_standalone_lqc::<H>(&mut rng, &proof, strategy)
-            .ok_or(Error::Proof)?;
+            .ok_or_else(|| {
+                Error::unverified::<H, S>(&self.scheme, Artifact::Lqc(proof.clone()))
+            })?;
         if proof.leader().predecessor() != self.protocol.predecessor() {
             return Err(Error::Conflict);
         }
@@ -208,14 +210,14 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         {
             return Err(Error::Proof);
         }
-        if !S::producer_evidence(self.scheme.ordinary(), block.attestation()) {
-            return Err(Error::Missing);
-        }
         if !self
             .scheme
             .verify_transaction_block(&mut rng, &block, strategy)
         {
-            return Err(Error::Proof);
+            return Err(Error::unverified::<H, S>(
+                &self.scheme,
+                Artifact::TransactionBlock(block),
+            ));
         }
         Ok(block.header().clone())
     }

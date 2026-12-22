@@ -11,7 +11,7 @@
 //! [`super::Mailbox::resolve`]).
 
 use super::{
-    Catalog, Certificate, Error, Protocol, Roots, Session, Signature,
+    Catalog, Certificate, Error, Protocol, References, RepairStatus, Roots, Session, Signature,
     signing::{Issuer, Key},
 };
 use crate::types::Epoch;
@@ -315,6 +315,12 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Verifier for Scheme<P, E
             .into_iter()
             .map(|span| span.is_some_and(|range| valid[range].iter().all(|&ok| ok)))
             .collect()
+    }
+
+    fn lacks_evidence(&self, certificate: &Self::Certificate) -> bool {
+        let mut refs = References::default();
+        refs.certificate(certificate).is_ok()
+            && self.catalog.classify(&mut refs) == RepairStatus::Unavailable
     }
 
     fn max_certificate_size(n: u32) -> usize {

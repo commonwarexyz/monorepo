@@ -3,7 +3,7 @@
 use super::types::LqcVerifier;
 use crate::multimmit::{
     scheme::{Generic, Scheme},
-    types::Lqc,
+    types::{Artifact, Lqc},
 };
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
@@ -11,10 +11,16 @@ use commonware_runtime::Supervisor;
 use rand_core::CryptoRng;
 use std::{future::Future, sync::Arc};
 
-/// The committee rejected an L-QC.
+/// A committee's reason not to accept an L-QC.
 #[derive(Debug, thiserror::Error)]
-#[error("committee rejected the L-QC")]
-pub struct InvalidLqc;
+pub enum InvalidLqc {
+    /// The L-QC fails verification.
+    #[error("committee rejected the L-QC")]
+    Rejected,
+    /// This node lacks public material to check the L-QC, such as a signing forest.
+    #[error("missing evidence to check the L-QC")]
+    Unresolved,
+}
 
 /// Verifies each L-QC against a committee [`Scheme`] through `strategy`.
 ///
@@ -72,11 +78,23 @@ where
         let mut rng = self.context.child("verify");
         let proof = proof.clone();
         let verified = self.strategy.spawn(1, move |_| {
-            scheme
+            if scheme
                 .verify_standalone_lqc::<H>(&mut rng, &proof, &strategy)
                 .is_some()
+            {
+                return Ok(());
+            }
+            Err(if S::lacks_evidence::<H>(&scheme, &Artifact::Lqc(proof)) {
+                InvalidLqc::Unresolved
+            } else {
+                InvalidLqc::Rejected
+            })
         });
-        async move { verified.await.then_some(()).ok_or(InvalidLqc) }
+        async move { verified.await }
+    }
+
+    fn unresolved(error: &InvalidLqc) -> bool {
+        matches!(error, InvalidLqc::Unresolved)
     }
 }
 
@@ -110,7 +128,7 @@ mod tests {
             let mut clone = verifier.clone();
             assert!(matches!(
                 LqcVerifier::<Sha256, FnDsa>::verify(&mut clone, &other.lqc(View::new(3))).await,
-                Err(InvalidLqc)
+                Err(InvalidLqc::Rejected)
             ));
         });
     }

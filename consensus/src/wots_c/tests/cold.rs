@@ -8,6 +8,7 @@ use commonware_runtime::deterministic::Context;
 pub(crate) type Simplex = S;
 pub(crate) type Multimmit = M;
 pub(crate) const SLOTS: usize = E::SLOTS;
+pub(crate) const EPOCH: Epoch = super::EPOCH;
 
 pub(crate) struct Peers {
     pub(crate) network: Oracle<P, Context>,
