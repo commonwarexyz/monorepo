@@ -16,7 +16,7 @@
 //! worker stays to close them. Workers own only the [`Queue`], so they
 //! cannot keep the [`Pool`] alive while waiting for work.
 
-use super::open::Files;
+use super::{Unlinked, open::Files};
 use crate::Error;
 use commonware_utils::{
     bitmap::BitMap,
@@ -27,7 +27,6 @@ use commonware_utils::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
-    fs::File,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
@@ -114,8 +113,8 @@ struct State {
     reclaiming: usize,
     /// Whether to take a close next when both queues have runnable work.
     prefer_close: bool,
-    /// Each entry has one runnable or running job. Only its successors
-    /// wait here, without occupying a worker.
+    /// Each entry has one owner (a job or a batch reservation).
+    /// Its successors wait here without occupying a worker.
     waiting: HashMap<String, VecDeque<Job>>,
     /// Workers started or reserved for spawning, including idle workers.
     threads: usize,
@@ -184,6 +183,16 @@ impl State {
     }
 }
 
+/// All of a batch's places in the partition queues. An abandoned
+/// reservation releases granted turns immediately. Pending handoffs
+/// release their turns when they find the receiver gone.
+pub(super) struct Reservation {
+    /// Partitions available at submission.
+    pub(super) turns: Vec<Turn>,
+    /// Handoffs from partitions with a queued predecessor.
+    pub(super) waiting: Vec<oneshot::Receiver<Turn>>,
+}
+
 /// A directory operation releases its turn on every exit, including a panic.
 pub(super) struct Turn {
     queue: Arc<Queue>,
@@ -215,6 +224,13 @@ impl Drop for Turn {
         };
         let Some(job) = entry.get_mut().pop_front() else {
             entry.remove();
+
+            // A submitter racing shutdown may release the final turn
+            // outside a storage worker after the pool has sealed.
+            if state.closed && state.waiting.is_empty() {
+                state.wake_all();
+                self.queue.drained.notify_all();
+            }
             return;
         };
 
@@ -320,6 +336,49 @@ impl Pool {
         Ok(())
     }
 
+    /// Claim every partition in one critical section. Two batches can
+    /// never get opposite positions in the queues they share.
+    ///
+    /// A vacant queue grants its turn immediately. A busy one hands its
+    /// turn to the waiter when the predecessor releases it. Register all
+    /// of these handoffs before waiting for any of them.
+    pub(super) fn reserve(&self, removals: &[(String, Vec<u8>)]) -> Result<Reservation, Error> {
+        let mut names: Vec<_> = removals.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+
+        let mut turns = Vec::with_capacity(names.len());
+        let mut waiting = Vec::new();
+        let mut state = self.0.state.lock();
+        if state.closed {
+            return Err(Error::Closed);
+        }
+
+        for name in names {
+            let partition = name.to_owned();
+            let turn = Turn {
+                queue: self.0.clone(),
+                partition: partition.clone(),
+                // An abandoned waiter can release this turn off the pool.
+                wake: true,
+            };
+            match state.waiting.entry(partition) {
+                Entry::Vacant(entry) => {
+                    entry.insert(VecDeque::new());
+                    turns.push(turn);
+                }
+                Entry::Occupied(mut entry) => {
+                    let (send, receive) = oneshot::channel();
+                    entry.get_mut().push_back(Box::new(move || {
+                        let _ = send.send(turn);
+                    }));
+                    waiting.push(receive);
+                }
+            }
+        }
+        Ok(Reservation { turns, waiting })
+    }
+
     /// Register an open and keep the resident worker alive for its final close.
     /// If the background workers cannot take all queued closes, return one
     /// for the opener to drop after releasing its directory turn.
@@ -337,10 +396,10 @@ impl Pool {
         Some(Reclaim::new(files, &self.0, &mut state))
     }
 
-    /// Track an unlinked file until this worker closes it. Register it before
-    /// releasing the directory turn so the next job can wait for the descriptor.
-    pub(super) fn track_close(&self, file: File) -> Reclaim<File> {
-        Reclaim::new(file, &self.0, &mut self.0.state.lock())
+    /// Track the files retained by a removal until this worker closes them.
+    /// Register them after the last directory open and before releasing the turns.
+    pub(super) fn track_close(&self, files: Unlinked) -> Option<Reclaim<Unlinked>> {
+        (!files.is_empty()).then(|| Reclaim::new(files, &self.0, &mut self.0.state.lock()))
     }
 
     /// Close one queued file on this worker. If the queue is empty, wait
@@ -391,11 +450,13 @@ impl Pool {
         state.closed = true;
         state.wake_all();
 
-        // A waiting directory job always has a ready or running predecessor.
+        // A submitter racing shutdown may still hold a partition turn
+        // before handing its batch to the scheduler or the storage pool.
         // Only the resident stays if a file can still enqueue a close.
         while state.busy != 0
             || !state.jobs.is_empty()
             || !state.closes.is_empty()
+            || !state.waiting.is_empty()
             || state.threads > usize::from(state.files != 0)
         {
             self.0.drained.wait(&mut state);
@@ -495,7 +556,7 @@ impl Queue {
                 // Keep the last available worker while peers are busy.
                 // Once sealed, only escaped handles can submit more closes.
                 let retire = if state.closed {
-                    !resident || (state.files == 0 && state.busy == 0)
+                    !resident || (state.files == 0 && state.busy == 0 && state.waiting.is_empty())
                 } else {
                     !resident && state.threads > state.busy + 1 && idle.elapsed() >= self.keep_alive
                 };
@@ -562,10 +623,14 @@ mod tests {
     use super::*;
     use crate::storage::{
         hold::Hold,
-        iouring::{retry_on_fd_exhaustion, tests::create_test_directory},
+        iouring::{
+            retry_on_fd_exhaustion,
+            tests::{create_test_directory, create_test_storage},
+        },
     };
+    use commonware_formatting::hex;
     use std::{
-        fs,
+        fs::{self, File},
         sync::{Weak, mpsc},
     };
 
@@ -685,9 +750,17 @@ mod tests {
         let (started, release, hold) = if removal {
             let (entered, started) = mpsc::channel();
             let (release, wait) = mpsc::channel();
+            let (storage, root) = create_test_storage();
+            fs::create_dir(root.join("p")).unwrap();
+            fs::write(root.join("p").join(hex(b"a")), []).unwrap();
+            let mut files = Unlinked::default();
+            files.remove(&storage, &root, "p", b"a").unwrap();
+            storage.shutdown();
+            fs::remove_dir_all(root).unwrap();
+
             let worker = pool.clone();
             pool.submit(move || {
-                let close = worker.track_close(File::open("/dev/null").unwrap());
+                let close = worker.track_close(files).unwrap();
                 entered.send(()).unwrap();
                 wait.recv_timeout(TIMEOUT).unwrap();
                 drop(close);
@@ -798,6 +871,30 @@ mod tests {
         }
         pool.shutdown();
         assert!(pool.0.state.lock().waiting.is_empty());
+    }
+
+    /// An external caller can reserve a batch just before admission
+    /// closes. Releasing those turns must restart a queued successor even
+    /// when every file worker was idle when shutdown began.
+    #[test]
+    fn test_shutdown_while_reserving_batch() {
+        let pool = Pool::start(2, TIMEOUT);
+        let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
+        let reservation = pool.reserve(&items).unwrap();
+        let (send, receive) = mpsc::channel();
+        pool.submit_ordered("a", move |_| send.send(()).unwrap())
+            .unwrap();
+
+        let stopping = pool.clone();
+        let stopped = thread::spawn(move || stopping.shutdown());
+        pool.wait_for_shutdown();
+
+        // Model destruction of a refused waiter and its held turns.
+        assert!(!stopped.is_finished());
+        drop(reservation);
+        receive.recv_timeout(TIMEOUT).unwrap();
+        stopped.join().unwrap();
+        assert_eq!(pool.0.state.lock().threads, 0);
     }
 
     /// A failed start must return its slot. The resident can pick up

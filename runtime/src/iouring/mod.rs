@@ -79,6 +79,13 @@
 //! for a direct descriptor before registering its I/O. If the task moves
 //! during that wait, the worker that resumes it registers the read.
 //!
+//! [Removal batches](crate::Storage::start_remove_many) reserve every
+//! partition they name before returning a handle. A batch waiting for a
+//! turn or dependency runs as a background task independently of that
+//! handle. Shutdown can abandon this wait with [`crate::Error::Closed`].
+//! Once submitted to storage, the batch runs through its last directory
+//! sync or first error, even during shutdown.
+//!
 //! After draining the rings, the runner stops accepting new storage jobs
 //! and waits for accepted jobs to finish. A context that outlives the
 //! runner gets [`crate::Error::Closed`] on new directory operations. Blobs
