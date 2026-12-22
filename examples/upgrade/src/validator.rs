@@ -3,10 +3,10 @@
 use crate::{
     application::Application,
     config::{
-        BACKFILL_CHANNEL, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL, CODING_BACKFILL_CHANNEL,
-        IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX,
-        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARDS_CHANNEL, TRACKED_PEER_SETS,
-        VOTE_CHANNEL,
+        BACKFILL_CHANNEL, BLOCK_CACHE_SIZE, BROADCAST_CHANNEL, CERTIFICATE_CACHE_SIZE,
+        CERTIFICATE_CHANNEL, CODING_BACKFILL_CHANNEL, IO_BUFFER_SIZE, ITEMS_PER_SECTION,
+        MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX, PAGE_CACHE_SIZE, PAGE_SIZE,
+        RESOLVER_CHANNEL, SHARDS_CHANNEL, TRACKED_PEER_SETS, VOTE_CHANNEL,
     },
     epochs::Epochs,
     handshake::{Connections, Observed},
@@ -40,7 +40,9 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Network as RNetwork, Resolver, Spawner, Storage,
     buffer::paged::CacheRef,
 };
-use commonware_storage::{archive::prunable, translator::TwoCap};
+use commonware_storage::{
+    archive::prunable, journal::segmented::value_cache::ValueCache, translator::TwoCap,
+};
 use commonware_utils::{
     NZDuration, NZUsize,
     channel::{fallible::OneshotExt as _, oneshot},
@@ -117,13 +119,15 @@ fn max_message_size(participants: u32) -> u32 {
 }
 
 /// Returns the configuration of the archive named `name`.
-fn archive_config<C>(
+fn archive_config<C, V>(
     prefix: &str,
     name: &str,
     page_cache: CacheRef,
     codec_config: C,
-) -> prunable::Config<TwoCap, C> {
+    value_cache: &ValueCache<V>,
+) -> prunable::Config<TwoCap, C, V> {
     prunable::Config {
+        value_cache: Some(value_cache.clone()),
         translator: TwoCap,
         metadata_partition: format!("{prefix}-{name}-metadata"),
         key_partition: format!("{prefix}-{name}-key"),
@@ -266,6 +270,11 @@ where
 
     // Open the standard marshal archives and initialize the actor from height-zero genesis.
     let standard_provider = network.provider(&keys, epochs.standard_schedule());
+
+    // A marshal's archives of one value type share a cache, and with it one capacity.
+    let std_block_cache = ValueCache::new(BLOCK_CACHE_SIZE);
+    let std_notarization_cache = ValueCache::new(CERTIFICATE_CACHE_SIZE);
+    let std_finalization_cache = ValueCache::new(CERTIFICATE_CACHE_SIZE);
     let std_finalizations = prunable::Archive::init(
         context.child("finalizations_by_height"),
         archive_config(
@@ -273,13 +282,20 @@ where
             "finalizations",
             page_cache.clone(),
             standard_provider.certificate_codec_config_unbounded(),
+            &std_finalization_cache,
         ),
     )
     .await
     .expect("standard finalizations archive must open");
     let std_blocks = prunable::Archive::init(
         context.child("finalized_blocks"),
-        archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
+        archive_config(
+            &partition_prefix,
+            "blocks",
+            page_cache.clone(),
+            (),
+            &std_block_cache,
+        ),
     )
     .await
     .expect("standard blocks archive must open");
@@ -297,6 +313,9 @@ where
             view_retention: ViewDelta::new(10),
             prunable_items_per_section: ITEMS_PER_SECTION,
             page_cache: page_cache.clone(),
+            block_cache: Some(std_block_cache),
+            notarization_cache: Some(std_notarization_cache),
+            finalization_cache: Some(std_finalization_cache),
             replay_buffer: IO_BUFFER_SIZE,
             key_write_buffer: IO_BUFFER_SIZE,
             value_write_buffer: IO_BUFFER_SIZE,
@@ -342,6 +361,12 @@ where
     let (ready, coding) = oneshot::channel();
     let coding_app = application.coding();
     let start_coding = move |anchor| async move {
+        // The coding marshal's values differ in type from the standard marshal's, so its
+        // archives share caches of their own.
+        let coding_block_cache = ValueCache::new(BLOCK_CACHE_SIZE);
+        let coding_notarization_cache = ValueCache::new(CERTIFICATE_CACHE_SIZE);
+        let coding_finalization_cache = ValueCache::new(CERTIFICATE_CACHE_SIZE);
+
         // Install the anchor before the orchestrator names the first coding epoch.
         let coding_finalizations = prunable::Archive::init(
             context.child("coding_finalizations_by_height"),
@@ -350,13 +375,20 @@ where
                 "coding-finalizations",
                 page_cache.clone(),
                 coding_provider.certificate_codec_config_unbounded(),
+                &coding_finalization_cache,
             ),
         )
         .await
         .expect("coding finalizations archive must open");
         let coding_blocks = prunable::Archive::init(
             context.child("coding_finalized_blocks"),
-            archive_config(&partition_prefix, "coding-blocks", page_cache.clone(), ()),
+            archive_config(
+                &partition_prefix,
+                "coding-blocks",
+                page_cache.clone(),
+                (),
+                &coding_block_cache,
+            ),
         )
         .await
         .expect("coding blocks archive must open");
@@ -373,6 +405,9 @@ where
                 view_retention: ViewDelta::new(10),
                 prunable_items_per_section: ITEMS_PER_SECTION,
                 page_cache: page_cache.clone(),
+                block_cache: Some(coding_block_cache),
+                notarization_cache: Some(coding_notarization_cache),
+                finalization_cache: Some(coding_finalization_cache),
                 replay_buffer: IO_BUFFER_SIZE,
                 key_write_buffer: IO_BUFFER_SIZE,
                 value_write_buffer: IO_BUFFER_SIZE,

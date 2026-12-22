@@ -7,6 +7,7 @@ use commonware_storage::{
         Archive as _, Identifier, MultiArchive as _,
         prunable::{Archive, Config},
     },
+    journal::segmented::value_cache::ValueCache,
     translator::EightCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
@@ -139,6 +140,7 @@ fn fuzz(data: FuzzInput) {
 
     runner.start(|context| async move {
         let cfg = Config {
+            value_cache: Some(ValueCache::new(NZUsize!(1024))),
             translator: EightCap,
             metadata_partition: "test-metadata".into(),
             key_partition: "test-key".into(),

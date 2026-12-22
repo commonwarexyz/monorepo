@@ -282,8 +282,11 @@ fn failed_peer_read_stops_marshal(
     #[values(false, true)] fail: bool,
 ) {
     runner(63).start(|context| async move {
-        // Advance delivery past the first records so only the stores can answer.
+        // Advance delivery past the first records so only the stores can answer, and read every
+        // stored value from storage.
         let mut harness = Harness::new(context.child("harness"), 63, 1).await;
+        harness.limits.cached_blocks = None;
+        harness.limits.cached_proofs = None;
         harness.start(0).await;
         let mailbox = harness.mailbox(0);
         for view in 0..5 {

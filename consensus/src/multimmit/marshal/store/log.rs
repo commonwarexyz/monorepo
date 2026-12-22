@@ -38,6 +38,7 @@ use commonware_storage::{
         segmented::{
             glob,
             oversized::{self, Oversized, Record},
+            value_cache::ValueCache,
         },
     },
 };
@@ -71,13 +72,15 @@ type Journal<E, I, V> = Oversized<E, I, V>;
 pub(crate) type Snapshot<E, V> = glob::Reader<<E as Storage>::Blob, V>;
 
 /// Construction inputs for a [`Log`].
-pub(crate) struct Config<C> {
+pub(crate) struct Config<C, V> {
     /// Prefix from which every partition of the log is derived.
     pub(crate) prefix: String,
     /// Journal buffers and page cache.
     pub(crate) buffers: Buffers,
     /// Codec configuration of the values.
     pub(crate) codec: C,
+    /// Cache of the values, or `None` to read every value from storage.
+    pub(crate) value_cache: Option<ValueCache<V>>,
     /// Positions in each segment. It is fixed when the log is created.
     pub(crate) segment_capacity: NonZeroU64,
     /// Most segments the manifest may name.
@@ -129,9 +132,9 @@ impl Read for Manifest {
 }
 
 /// Everything needed to open one segment's journals or values, detached from the log.
-struct Opener<E: Context, C> {
+struct Opener<E: Context, V: CodecShared> {
     context: E,
-    config: oversized::Config<C>,
+    config: oversized::Config<V::Cfg, V>,
     markers: String,
     partitions: [String; 3],
     /// Whether the manifest named the segment before. An unnamed segment is reset before use.
@@ -139,11 +142,9 @@ struct Opener<E: Context, C> {
     capacity: u64,
 }
 
-impl<E: Context, C: Clone + Send + Sync + 'static> Opener<E, C> {
+impl<E: Context, V: CodecShared> Opener<E, V> {
     /// Opens the segment's journals, returning every recovered row in order.
-    async fn open<I: Record, V: CodecShared<Cfg = C>>(
-        self,
-    ) -> Result<(Journal<E, I, V>, Vec<I>), Error> {
+    async fn open<I: Record>(self) -> Result<(Journal<E, I, V>, Vec<I>), Error> {
         if !self.named {
             remove_partitions(&self.context, &self.partitions).await?;
         }
@@ -223,7 +224,7 @@ pub(crate) enum Access<E: Context, V: CodecShared> {
 pub(crate) struct OpenJob<E: Context, V: CodecShared> {
     segment: u64,
     context: E,
-    config: glob::Config<V::Cfg>,
+    config: glob::Config<V::Cfg, V>,
 }
 
 /// A completed open, to hand back through [`Log::finish_open`].
@@ -269,7 +270,7 @@ pub(crate) struct AppendJob<E: Context, I: Record, V: CodecShared> {
 /// The journal an append writes to.
 enum Target<E: Context, I: Record, V: CodecShared> {
     Open(Journal<E, I, V>),
-    Closed(Opener<E, V::Cfg>),
+    Closed(Opener<E, V>),
 }
 
 /// A completed append, to hand back through [`Log::finish_append`].
@@ -286,7 +287,7 @@ impl<E: Context, I: Record, V: CodecShared> AppendJob<E, I, V> {
         let journal = match self.target {
             Target::Open(journal) => journal,
             Target::Closed(opener) => {
-                let (journal, rows) = opener.open::<I, V>().await?;
+                let (journal, rows) = opener.open::<I>().await?;
                 if !rows.is_empty() {
                     return Err(Error::Inconsistent("a new log segment holds rows"));
                 }
@@ -491,6 +492,7 @@ pub(crate) struct Log<E: Context, I: Record, V: CodecShared> {
     prefix: String,
     buffers: Buffers,
     codec: V::Cfg,
+    value_cache: Option<ValueCache<V>>,
     capacity: u64,
     /// Absent while a job holds it.
     manifest: Option<DurableRecord<E, Manifest>>,
@@ -539,12 +541,13 @@ where
     /// Every recovered row starts live. The caller releases the ones it does not keep.
     pub(crate) async fn open(
         context: E,
-        config: Config<V::Cfg>,
+        config: Config<V::Cfg, V>,
     ) -> Result<(Self, Vec<(u64, I)>), Error> {
         let Config {
             prefix,
             buffers,
             codec,
+            value_cache,
             segment_capacity,
             max_segments,
         } = config;
@@ -576,6 +579,7 @@ where
             prefix,
             buffers,
             codec,
+            value_cache,
             capacity: segment_capacity.get(),
             manifest: Some(manifest),
             manifest_dirty: false,
@@ -600,7 +604,7 @@ where
             let start = segment
                 .checked_mul(log.capacity)
                 .ok_or(Error::Inconsistent("log position overflows"))?;
-            let (journal, recovered) = log.opener(segment).open::<I, V>().await?;
+            let (journal, recovered) = log.opener(segment).open::<I>().await?;
             let count = recovered.len() as u64;
             if count > 0 {
                 log.live.insert(segment, count);
@@ -961,16 +965,17 @@ where
     ///
     /// Values are stored uncompressed, so a value's frame size is its encoded length plus the
     /// fixed checksum trailer.
-    fn value_config(&self, segment: u64) -> glob::Config<V::Cfg> {
+    fn value_config(&self, segment: u64) -> glob::Config<V::Cfg, V> {
         glob::Config {
             partition: self.partition(VALUES, segment),
             compression: None,
             codec_config: self.codec.clone(),
             write_buffer: self.buffers.value_write_buffer,
+            value_cache: self.value_cache.clone(),
         }
     }
 
-    fn opener(&self, segment: u64) -> Opener<E, V::Cfg> {
+    fn opener(&self, segment: u64) -> Opener<E, V> {
         Opener {
             context: self
                 .context
@@ -985,6 +990,7 @@ where
                 replay_buffer: self.buffers.replay_buffer,
                 compression: None,
                 codec_config: self.codec.clone(),
+                value_cache: self.value_cache.clone(),
             },
             markers: self.partition(MARKERS, segment),
             partitions: self.partitions(segment),
@@ -1060,7 +1066,7 @@ mod tests {
 
     type TestLog = Log<deterministic::Context, Row, u64>;
 
-    fn config(capacity: u64) -> Config<()> {
+    fn config(capacity: u64) -> Config<(), u64> {
         Config {
             prefix: "log".into(),
             buffers: Buffers {
@@ -1070,6 +1076,7 @@ mod tests {
                 replay_buffer: NZUsize!(1024),
             },
             codec: (),
+            value_cache: None,
             segment_capacity: NZU64!(capacity),
             max_segments: NZUsize!(1024),
         }
@@ -1137,6 +1144,36 @@ mod tests {
         rows.iter()
             .map(|(position, row)| (*position, row.key))
             .collect()
+    }
+
+    /// Values enter the log's cache when appended to a segment and when read from a closed one,
+    /// and leave it when the log drops the segment's snapshot.
+    #[test]
+    fn value_cache_serves_open_and_closed_segments() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = ValueCache::new(NZUsize!(16));
+            let config = Config {
+                value_cache: Some(cache.clone()),
+                ..config(2)
+            };
+            let (mut log, _) = TestLog::open(context.child("log"), config).await.unwrap();
+            let rows = append(&mut log, 10..13).await;
+            cut(&mut log).await;
+            assert_eq!(cache.stats().appended, 3);
+            for (position, row) in &rows {
+                assert_eq!(read(&mut log, *position, *row).await, row.key);
+            }
+            assert_eq!((cache.stats().hits, cache.stats().misses), (3, 0));
+
+            // Dropping the closed segment's snapshot drops its values. The open one keeps its own.
+            log.release_snapshots();
+            assert_eq!(cache.stats().entries, 1);
+            for _ in 0..2 {
+                assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
+            }
+            let stats = cache.stats();
+            assert_eq!((stats.filled, stats.filled_hits, stats.misses), (1, 1, 1));
+        });
     }
 
     #[test]

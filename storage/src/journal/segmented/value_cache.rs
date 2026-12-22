@@ -1,9 +1,9 @@
 //! A bounded cache of decoded values, shared by the value journals given it.
 //!
-//! A [Glob](super::glob::Glob) reads every value from its blob, then checks and decodes it. A
-//! journal given a [ValueCache] keeps the values it appends and the values it reads, so a later
-//! read of one needs no I/O, checksum or decode. Journals of one value type can share a cache,
-//! and with it one capacity.
+//! A [Glob](super::glob::Glob) keeps the values it appends and the values it reads in its cache,
+//! so a later read of one needs no I/O, checksum or decode. On a miss, the journal reads the value
+//! through its write buffer, checks and decodes it, and caches it. Journals of one value type can
+//! share a cache, and with it one capacity.
 //!
 //! The cache replaces values with [Clock2Q+](commonware_utils::cache), which favors recently
 //! appended values and limits how much a sequential scan of older values can displace. Pruning or
@@ -14,7 +14,15 @@ use commonware_utils::{
     cache::{Cache, ExpectedEntry, SlotEntry},
     sync::Mutex,
 };
-use std::{collections::BTreeSet, num::NonZeroUsize, ops::RangeInclusive, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    num::NonZeroUsize,
+    ops::RangeInclusive,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Identifies a cached value by its journal, section, and the offset and size of its frame.
 type Key = (u64, u64, u64, u32);
@@ -153,6 +161,7 @@ impl<V> ValueCache<V> {
         Lease {
             cache: self.clone(),
             id,
+            min_section: AtomicU64::new(0),
         }
     }
 }
@@ -161,6 +170,10 @@ impl<V> ValueCache<V> {
 pub(crate) struct Lease<V> {
     cache: ValueCache<V>,
     id: u64,
+
+    /// Values of sections below this are not cached. Accessed only while holding the cache's lock,
+    /// so a fill either sees a prune's floor or finishes before that prune removes values.
+    min_section: AtomicU64,
 }
 
 impl<V> Lease<V> {
@@ -248,8 +261,9 @@ impl<V> Lease<V> {
                 ..
             } = &mut *state;
 
-            // Another read of this location filled it first.
-            if values.contains(&key) {
+            // The section was pruned during the read, or another read of this location filled it
+            // first.
+            if section < self.min_section.load(Ordering::Relaxed) || values.contains(&key) {
                 return;
             }
             let SlotEntry {
@@ -286,9 +300,13 @@ impl<V> Lease<V> {
         }
     }
 
-    /// Remove the values of sections below `min`.
+    /// Remove the values of sections below `min`, and cache no more of them.
     pub(crate) fn prune(&self, min: u64) {
         if let Some(last) = min.checked_sub(1) {
+            {
+                let _state = self.cache.state.lock();
+                self.min_section.fetch_max(min, Ordering::Relaxed);
+            }
             self.remove(0..=last);
         }
     }

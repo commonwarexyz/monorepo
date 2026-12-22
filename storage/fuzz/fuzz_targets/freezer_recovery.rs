@@ -22,7 +22,10 @@ use commonware_runtime::{
     buffer::paged::CacheRef,
     deterministic::{self, PartialWriteMode, WriteConfig},
 };
-use commonware_storage::freezer::{Config, Freezer, Identifier};
+use commonware_storage::{
+    freezer::{Config, Freezer, Identifier},
+    journal::segmented::value_cache::ValueCache,
+};
 use commonware_storage_fuzz::faulted_recovery;
 use commonware_utils::{Entropy, NZU8, NZU16, NZU32, NZUsize, Probability, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
@@ -64,8 +67,9 @@ struct FuzzInput {
 }
 
 /// Build the deterministic Freezer configuration used by the recovery scenario.
-fn config() -> Config<()> {
+fn config() -> Config<(), i32> {
     Config {
+        value_cache: Some(ValueCache::new(NZUsize!(1024))),
         key_partition: "freezer-recovery-index".into(),
         key_write_buffer: NZUsize!(1),
         // A page size that no key-record size divides, so terminal boundary entries straddle

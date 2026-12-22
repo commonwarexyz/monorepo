@@ -172,7 +172,10 @@
 //!
 //! ```rust
 //! use commonware_runtime::{Spawner, Runner, deterministic, buffer::paged::CacheRef};
-//! use commonware_storage::freezer::{Freezer, Config, Identifier};
+//! use commonware_storage::{
+//!     freezer::{Freezer, Config, Identifier},
+//!     journal::segmented::value_cache::ValueCache,
+//! };
 //! use commonware_utils::{sequence::FixedBytes, NZUsize, NZU16, NZU32, NZU8};
 //!
 //! let executor = deterministic::Runner::default();
@@ -192,6 +195,7 @@
 //!         table_resize_chunk_size: NZU32!(16_384), // ~1MB of table entries rewritten per sync
 //!         table_replay_buffer: NZUsize!(1024 * 1024), // 1MB
 //!         codec_config: (),
+//!         value_cache: Some(ValueCache::new(NZUsize!(1024))),
 //!     };
 //!     let freezer = Freezer::<_, FixedBytes<32>, i32>::init(context, cfg, None).await.unwrap();
 //!
@@ -215,7 +219,7 @@
 mod conformance;
 mod storage;
 
-use crate::Error as StorageError;
+use crate::{Error as StorageError, journal::segmented::value_cache::ValueCache};
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::Array;
 use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
@@ -253,7 +257,7 @@ impl StorageError for Error {
 
 /// Configuration for [Freezer].
 #[derive(Clone)]
-pub struct Config<C> {
+pub struct Config<C, V> {
     /// The [commonware_runtime::Storage] partition for the key index journal.
     pub key_partition: String,
 
@@ -296,6 +300,11 @@ pub struct Config<C> {
 
     /// The codec configuration to use for the value stored in the freezer.
     pub codec_config: C,
+
+    /// The cache the freezer keeps the values it stores and reads in, or `None` to read every value
+    /// from storage. Either way, the freezer asks the OS not to keep values in its page cache.
+    /// Freezers of one value type can share a cache.
+    pub value_cache: Option<ValueCache<V>>,
 }
 
 #[cfg(test)]
@@ -327,6 +336,7 @@ mod tests {
     const DEFAULT_TABLE_REPLAY_BUFFER: usize = 64 * 1024; // 64KB
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
+    const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 
     fn test_put_get(compression: Option<u8>) {
         // Initialize the deterministic context
@@ -334,6 +344,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -408,6 +419,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -460,6 +472,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -517,6 +530,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer with a very small table to force collisions
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -584,6 +598,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -659,6 +674,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -763,6 +779,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -835,6 +852,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -899,6 +917,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -969,6 +988,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1047,6 +1067,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1121,6 +1142,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1202,6 +1224,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1268,6 +1291,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1431,6 +1455,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the freezer
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
