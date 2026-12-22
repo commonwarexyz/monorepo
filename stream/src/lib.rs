@@ -9,6 +9,8 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+commonware_macros::stability_mod!(ALPHA, pub mod signed);
+
 commonware_macros::stability_scope!(BETA {
     use commonware_codec::CodecFixedShared;
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Hasher};
@@ -21,8 +23,6 @@ commonware_macros::stability_scope!(BETA {
     pub mod sake;
     mod secret;
     pub use secret::Secret;
-    #[commonware_macros::stability(ALPHA)]
-    pub mod signed;
     pub mod utils;
 
     /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers

@@ -96,27 +96,19 @@ impl<P> Suite<P> {
             Self::Signed { scheme, .. } => Some(*scheme),
         }
     }
-}
 
-/// Keep a peer's key and the local key it may dial in the same entry.
-enum Pair<P> {
-    Cups(SakeCupsSuite, Option<SakeCupsSuite>),
-    Signed(u8, P, Option<P>),
-}
+    /// Extract the local suite paired with a SAKE/CUPS peer.
+    fn into_cups(self) -> SakeCupsSuite {
+        match self {
+            Self::Cups(suite) => suite,
+            _ => panic!("own suite does not pair with the suite of the peer"),
+        }
+    }
 
-impl<P> Pair<P> {
-    fn new((remote, local): (Suite<P>, Option<Suite<P>>)) -> Self {
-        match (remote, local) {
-            (Suite::Cups(peer), None) => Self::Cups(peer, None),
-            (Suite::Cups(peer), Some(Suite::Cups(own))) => Self::Cups(peer, Some(own)),
-            (Suite::Signed { scheme, key }, None) => Self::Signed(scheme, key, None),
-            (
-                Suite::Signed { scheme, key },
-                Some(Suite::Signed {
-                    scheme: other,
-                    key: own,
-                }),
-            ) if scheme == other => Self::Signed(scheme, key, Some(own)),
+    /// Extract the local key paired with a peer under `scheme`.
+    fn into_key(self, scheme: u8) -> P {
+        match self {
+            Self::Signed { scheme: own, key } if own == scheme => key,
             _ => panic!("own suite does not pair with the suite of the peer"),
         }
     }
@@ -362,8 +354,8 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for
         );
 
         // SAKE writes its own prelude, including on a connection to a SAKE-only listener.
-        let (key, local) = match Pair::new((suite, own)) {
-            Pair::Cups(remote, local) if remote.handshake().scheme() != Some(self.scheme) => {
+        let (key, local) = match suite {
+            Suite::Cups(remote) if remote.handshake().scheme() != Some(self.scheme) => {
                 let (own, tx, rx) = self
                     .cups
                     .dial(
@@ -372,14 +364,16 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for
                         max_message_size,
                         peer,
                         remote,
-                        local,
+                        own.map(Suite::into_cups),
                         stream,
                         sink,
                     )
                     .await?;
                 return Ok((Suite::Cups(own), Half::Cups(tx), Half::Cups(rx)));
             }
-            Pair::Signed(scheme, key, local) if scheme == self.scheme => (key, local),
+            Suite::Signed { scheme, key } if scheme == self.scheme => {
+                (key, own.map(|s| s.into_key(scheme)))
+            }
             _ => return Err(sake::Error::Unsupported.into()),
         };
 
@@ -456,16 +450,17 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for
         );
         let (peer, claim) = recv_claim::<N, _>(&mut stream).await?;
         let Admission { pairs } = bouncer(peer.clone()).await;
-        let pairs = pairs.into_iter().map(Pair::new);
+        let pairs = pairs.into_iter();
 
         // A name alone and every other scheme go through the ordinary SAKE listener.
         let claim = match claim {
             Some(claim) if claim.scheme == self.scheme => claim,
             claim => {
-                let admission = SakeCups::<N, C>::admit(pairs.filter_map(|pair| match pair {
-                    Pair::Cups(remote, local) => Some((remote, local)),
-                    Pair::Signed(..) => None,
-                }));
+                let admission =
+                    SakeCups::<N, C>::admit(pairs.filter_map(|(remote, local)| match remote {
+                        Suite::Cups(peer) => Some((peer, local.map(Suite::into_cups))),
+                        Suite::Signed { .. } => None,
+                    }));
                 let accepted = self
                     .cups
                     .handshake
@@ -491,9 +486,9 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for
         };
 
         // Match both keys against one admitted pair, then locate the signer that was dialed.
-        let keys = pairs.filter_map(|pair| match pair {
-            Pair::Signed(scheme, key, own) => Some((scheme, key, own)),
-            Pair::Cups(..) => None,
+        let keys = pairs.filter_map(|(remote, local)| match remote {
+            Suite::Signed { scheme, key } => Some((scheme, key, local.map(|s| s.into_key(scheme)))),
+            Suite::Cups(_) => None,
         });
         let (scheme, key, _) = claim.select(keys, |(scheme, key, local)| {
             let hash = |key: &U::Name| key_hash::<U::Hasher>(&key.encode());
