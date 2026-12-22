@@ -9,7 +9,7 @@ use commonware_consensus::{
         mocks::application::{self, Certifier},
         types::{Context, Proposal},
     },
-    types::{Round, View},
+    types::{Epoch, Round, View},
 };
 use commonware_cryptography::{Hasher, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::select_loop;
@@ -896,6 +896,12 @@ pub fn mock_block(round: Round, parent: Sha256Digest, nonce: u64) -> (Sha256Dige
     (payload, contents)
 }
 
+/// The payload of the genesis block of `epoch`, the parent of a proposal
+/// whose parent view is zero.
+pub(crate) fn genesis_payload(epoch: Epoch) -> Sha256Digest {
+    application::genesis::<Sha256>(epoch)
+}
+
 pub(crate) fn genesis_backed_mock_block(
     proposal: &Proposal<Sha256Digest>,
     nonce: u64,
@@ -905,7 +911,7 @@ pub(crate) fn genesis_backed_mock_block(
     }
     let (payload, contents) = mock_block(
         proposal.round,
-        application::genesis::<Sha256>(proposal.round.epoch()),
+        genesis_payload(proposal.round.epoch()),
         nonce,
     );
     Some((

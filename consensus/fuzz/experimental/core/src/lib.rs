@@ -971,7 +971,8 @@ pub(crate) async fn start_network<P: simplex::Simplex>(
 /// Start a Disrupter with an explicit consensus `epoch`.
 /// The marshal liveness target passes `Epoch::zero()` so the disrupter shares
 /// the epoch its honest engines run in (making it an in-epoch adversary rather
-/// than wrong-epoch noise).
+/// than wrong-epoch noise), and the publisher of the blocks it leads with
+/// ([`disrupter::Publisher`]), if any.
 // Only the mocks-gated marshal end-to-end runner calls this thin wrapper; the
 // other disrupter paths use the `_and_relay`/`_relay_and_tag` variants directly.
 #[cfg(feature = "mocks")]
@@ -994,8 +995,9 @@ pub fn start_disrupter_with_epoch<P: simplex::Simplex>(
         impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
         impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
+    publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>>,
 ) {
-    start_disrupter_with_epoch_and_relay::<P>(
+    start_disrupter_with_publisher::<P>(
         context,
         scheme,
         strategy,
@@ -1005,6 +1007,9 @@ pub fn start_disrupter_with_epoch<P: simplex::Simplex>(
         certificate_network,
         resolver_network,
         None,
+        None,
+        0,
+        publisher,
     );
 }
 
@@ -1071,6 +1076,49 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
     block_relay_tag: Option<u64>,
     view_offset: u64,
 ) -> Handle<()> {
+    start_disrupter_with_publisher::<P>(
+        context,
+        scheme,
+        strategy,
+        required_containers,
+        epoch,
+        vote_network,
+        certificate_network,
+        resolver_network,
+        block_relay,
+        block_relay_tag,
+        view_offset,
+        None,
+    )
+}
+
+/// [`start_disrupter_with_epoch_relay_and_tag`] with the publisher of the
+/// blocks it leads with when it has no block relay
+/// ([`disrupter::Publisher`]).
+#[allow(clippy::too_many_arguments)]
+fn start_disrupter_with_publisher<P: simplex::Simplex>(
+    context: deterministic::Context,
+    scheme: P::Scheme,
+    strategy: &StrategyChoice,
+    required_containers: u64,
+    epoch: Epoch,
+    vote_network: (
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ),
+    certificate_network: (
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ),
+    resolver_network: (
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ),
+    block_relay: Option<Arc<block_relay::Relay<PublicKeyOf<P>>>>,
+    block_relay_tag: Option<u64>,
+    view_offset: u64,
+    publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>>,
+) -> Handle<()> {
     match *strategy {
         StrategyChoice::SmallScope {
             fault_rounds,
@@ -1088,11 +1136,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::AnyScope => {
             let disrupter = Disrupter::new_with_epoch_relay_and_tag(
@@ -1104,11 +1151,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::FutureScope {
             fault_rounds,
@@ -1126,11 +1172,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::HeaderScope {
             fault_rounds,
@@ -1150,11 +1195,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::SplitHeader {
             fault_rounds,
@@ -1172,11 +1216,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
     }
 }

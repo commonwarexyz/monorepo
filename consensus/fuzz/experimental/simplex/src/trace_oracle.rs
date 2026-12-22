@@ -123,37 +123,67 @@ pub(crate) fn run_checked<T>(armed: bool, run: impl FnOnce(Option<&Dispatch>) ->
     output
 }
 
-/// Test-only faults in one honest engine's application, which make its voter
-/// emit a forbidden event in a live run.
+/// Test-only faults in one honest engine, which make its voter emit a
+/// forbidden event, or its node sign what a correct one never signs, in a live
+/// run.
 #[cfg(test)]
 pub(crate) mod plant {
+    use bytes::Bytes;
     use commonware_actor::Feedback;
+    use commonware_codec::{Encode, ReadExt as _};
     use commonware_consensus::{
-        Automaton, CertifiableAutomaton, Handoff, Reporter,
-        simplex::{elector::Config as ElectorConfig, mocks::reporter},
-        types::Round,
+        Automaton, CertifiableAutomaton, Handoff, Reporter, Viewable as _,
+        simplex::{
+            elector::{Config as ElectorConfig, Elector, Mode as _},
+            mocks::reporter,
+            types::{Activity, Notarize, Proposal, Vote},
+        },
+        types::{Attributable as _, Round, View},
     };
     use commonware_consensus_fuzz_core::{HarnessReporter, PublicKeyOf, simplex::Simplex};
+    use commonware_cryptography::{certificate::Roster as _, sha256::Digest as Sha256Digest};
     use commonware_runtime::{Handle, deterministic};
-    use commonware_utils::channel::{fallible::OneshotExt as _, oneshot};
+    use commonware_utils::{
+        channel::{fallible::OneshotExt as _, oneshot},
+        sync::Mutex,
+    };
     use futures::future::Either;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
+        collections::{BTreeMap, BTreeSet},
         future::{Future, Ready, ready},
+        sync::Arc,
     };
 
-    /// The requests the faulty engine's automaton answers with false at once,
-    /// without asking the application.
+    /// What the planted engine does wrong.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Fault {
-        /// Every verification.
+        /// Its automaton answers every verification with false at once.
         Verify,
-        /// Every certification.
+        /// Its automaton answers every certification with false at once.
         Certify,
+        /// Its node accepts a second proposal in a view: after notarizing one
+        /// proposal, it also notarizes each other proposal with the same
+        /// parent that the view's leader sends it. The leader is the one a
+        /// schedule fixed when the elector is built names.
+        AcceptSecond,
     }
+
+    /// Sends an encoded vote from the planted node to every participant.
+    type VoteSender = Box<dyn FnMut(Bytes) + Send>;
 
     thread_local! {
         static PLANTED: Cell<Option<(usize, Fault)>> = const { Cell::new(None) };
+        /// The planted node's vote sender ([`send_with`]), until its
+        /// reporter takes it.
+        static SEND: RefCell<Option<VoteSender>> = const { RefCell::new(None) };
+    }
+
+    /// Gives the planted node of [`Fault::AcceptSecond`] its vote sender,
+    /// which its reporter takes when it is built, so the sender lives no
+    /// longer than the engine.
+    pub(crate) fn send_with(send: impl FnMut(Bytes) + Send + 'static) {
+        SEND.with_borrow_mut(|slot| *slot = Some(Box::new(send)));
     }
 
     /// Plant `fault` in the application of the honest engine at participant
@@ -174,6 +204,7 @@ pub(crate) mod plant {
     impl Drop for Armed {
         fn drop(&mut self) {
             PLANTED.set(self.previous);
+            SEND.with_borrow_mut(|send| *send = None);
         }
     }
 
@@ -184,17 +215,113 @@ pub(crate) mod plant {
             .and_then(|(planted, fault)| (planted == index).then_some(fault))
     }
 
+    /// Watches each activity of the planted node of [`Fault::AcceptSecond`].
+    type Watch<A> = Box<dyn FnMut(&A) + Send>;
+
+    /// A [`Watch`] that the clones of one reporter share.
+    type Acceptor<A> = Arc<Mutex<Watch<A>>>;
+
     /// A reporter whose automaton answers false at once where the planted
-    /// [`Fault`] says and otherwise passes through to `R`'s.
-    #[derive(Clone)]
-    pub(crate) struct Faulty<R>(pub(crate) R);
+    /// [`Fault`] says and otherwise passes through to `R`'s, and whose node
+    /// accepts a second proposal where it says so.
+    pub(crate) struct Faulty<R: Reporter> {
+        pub(crate) inner: R,
+        accept: Option<Acceptor<R::Activity>>,
+    }
+
+    impl<R: Reporter> Clone for Faulty<R> {
+        fn clone(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+                accept: self.accept.clone(),
+            }
+        }
+    }
 
     impl<R: Reporter> Reporter for Faulty<R> {
         type Activity = R::Activity;
 
         fn report(&mut self, activity: Self::Activity) -> Feedback {
-            self.0.report(activity)
+            if let Some(accept) = &self.accept {
+                (accept.lock())(&activity);
+            }
+            self.inner.report(activity)
         }
+    }
+
+    /// The two notarizes of `evidence`, in the order of its encoding.
+    fn conflicting<S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest>>(
+        evidence: &impl Encode,
+    ) -> Option<(Notarize<S, Sha256Digest>, Notarize<S, Sha256Digest>)> {
+        let mut bytes = evidence.encode();
+        let first = Notarize::read(&mut bytes).ok()?;
+        let second = Notarize::read(&mut bytes).ok()?;
+        Some((first, second))
+    }
+
+    /// The acceptor of [`Fault::AcceptSecond`] for a node signing with
+    /// `config`'s scheme: it records the node's own notarize and the proposals
+    /// the leader of each view sends, and signs and sends each such proposal
+    /// that differs from its own and has the same parent, once.
+    fn acceptor<P: Simplex, EC: ElectorConfig<P::Scheme>>(
+        config: &reporter::Config<P::Scheme, EC>,
+    ) -> Watch<Activity<P::Scheme, Sha256Digest>> {
+        let scheme = config.scheme.clone();
+        let me = scheme.me().map(|me| me.index());
+        let elector = config.elector.clone().build(&config.participants);
+        let mut own: BTreeMap<View, Proposal<Sha256Digest>> = BTreeMap::new();
+        let mut offered: BTreeMap<View, Vec<Proposal<Sha256Digest>>> = BTreeMap::new();
+        let mut signed: BTreeSet<(View, Sha256Digest)> = BTreeSet::new();
+        let mut send = SEND.with_borrow_mut(Option::take);
+        Box::new(move |activity| {
+            let leader = |round: Round| {
+                elector.elect(
+                    round,
+                    <EC::Elector as Elector<P::Scheme>>::Mode::input(None),
+                )
+            };
+            let mut notarizes = Vec::new();
+            match activity {
+                Activity::Notarize(vote) => notarizes.push(vote.clone()),
+                Activity::ConflictingNotarize(evidence) => {
+                    if let Some((first, second)) = conflicting::<P::Scheme>(evidence) {
+                        notarizes.push(first);
+                        notarizes.push(second);
+                    }
+                }
+                _ => return,
+            }
+            let mut views = BTreeSet::new();
+            for vote in notarizes {
+                let view = vote.view();
+                if Some(vote.signer()) == me {
+                    own.insert(view, vote.proposal);
+                } else if vote.signer() == leader(vote.proposal.round) {
+                    offered.entry(view).or_default().push(vote.proposal);
+                } else {
+                    continue;
+                }
+                views.insert(view);
+            }
+            for view in views {
+                let (Some(mine), Some(proposals)) = (own.get(&view), offered.get(&view)) else {
+                    continue;
+                };
+                for proposal in proposals {
+                    if proposal.payload == mine.payload
+                        || proposal.parent != mine.parent
+                        || !signed.insert((view, proposal.payload))
+                    {
+                        continue;
+                    }
+                    if let (Some(send), Some(vote)) =
+                        (send.as_mut(), Notarize::sign(&scheme, proposal.clone()))
+                    {
+                        send(Vote::<P::Scheme, Sha256Digest>::Notarize(vote).encode());
+                    }
+                }
+            }
+        })
     }
 
     impl<P, EC, M, R> HarnessReporter<P, EC, M> for Faulty<R>
@@ -205,12 +332,18 @@ pub(crate) mod plant {
     {
         type Automaton = Failing<R::Automaton>;
 
+        // Built while the plant is armed: the engine is spawned for it.
         fn create(
             context: deterministic::Context,
             observer: PublicKeyOf<P>,
             config: reporter::Config<P::Scheme, EC>,
         ) -> Self {
-            Self(R::create(context, observer, config))
+            let accept = matches!(PLANTED.get(), Some((_, Fault::AcceptSecond)))
+                .then(|| Arc::new(Mutex::new(acceptor::<P, EC>(&config))));
+            Self {
+                inner: R::create(context, observer, config),
+                accept,
+            }
         }
 
         // Built while the plant is armed: the engine is spawned for it.
@@ -219,17 +352,17 @@ pub(crate) mod plant {
                 .get()
                 .expect("a faulty engine is spawned for a plant");
             Failing {
-                inner: self.0.automaton(context, application),
+                inner: self.inner.automaton(context, application),
                 fault,
             }
         }
 
         fn new_incarnation(&self, generation: u32) {
-            self.0.new_incarnation(generation);
+            self.inner.new_incarnation(generation);
         }
 
         fn keep_engine(&self, engine: Handle<()>) {
-            self.0.keep_engine(engine);
+            self.inner.keep_engine(engine);
         }
     }
 
@@ -265,7 +398,9 @@ pub(crate) mod plant {
         ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
             match self.fault {
                 Fault::Verify => Either::Left(rejected()),
-                Fault::Certify => Either::Right(self.inner.verify(context, payload)),
+                Fault::Certify | Fault::AcceptSecond => {
+                    Either::Right(self.inner.verify(context, payload))
+                }
             }
         }
     }
@@ -285,7 +420,9 @@ pub(crate) mod plant {
         ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
             match self.fault {
                 Fault::Certify => Either::Left(rejected()),
-                Fault::Verify => Either::Right(self.inner.certify(round, payload)),
+                Fault::Verify | Fault::AcceptSecond => {
+                    Either::Right(self.inner.certify(round, payload))
+                }
             }
         }
     }

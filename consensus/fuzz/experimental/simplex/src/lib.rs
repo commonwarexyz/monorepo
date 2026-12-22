@@ -45,7 +45,7 @@ use commonware_consensus_fuzz_core::{
     NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS,
     TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup,
     TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog, continuation,
-    default_link, degraded_link, fault_log, fuzz_runtime_timeout, gray_failure,
+    default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout, gray_failure,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -1985,6 +1985,13 @@ fn run_standard_once_with<P: simplex::Simplex>(
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
     let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    // And what its Disrupter adds to its strategy.
+    let _disrupter = hook.is_none().then(|| {
+        disrupter::arm(
+            input.runtime_tape(),
+            P::effective_term_length(input.term_length),
+        )
+    });
     let executor = deterministic::Runner::new(runtime_config(
         input.runtime_tape(),
         &input,
@@ -2068,6 +2075,20 @@ fn run_standard_once_with<P: simplex::Simplex>(
         for i in (config.faults as usize)..(config.n as usize) {
             let validator = participants[i].clone();
             let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
+            // A planted fault: this node accepts a second proposal in a view and
+            // sends the extra votes through its own vote sender.
+            #[cfg(test)]
+            if trace_oracle::plant::fault(i) == Some(trace_oracle::plant::Fault::AcceptSecond) {
+                let mut sender = pending.0.clone();
+                trace_oracle::plant::send_with(move |vote| {
+                    let _ = commonware_p2p::Sender::send(
+                        &mut sender,
+                        commonware_p2p::Recipients::All,
+                        vote,
+                        true,
+                    );
+                });
+            }
             // A planted fault: the second honest participant sends the first one a
             // vote that does not decode, so the first one's engine blocks it.
             #[cfg(test)]
@@ -2182,7 +2203,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                         input.handoff,
                         input.reporting,
                     )
-                    .0;
+                    .inner;
                 }
                 continuation::spawn_validator::<
                     P,
@@ -2581,6 +2602,13 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
     let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    // And what its Disrupter adds to its strategy.
+    let _disrupter = hook.is_none().then(|| {
+        disrupter::arm(
+            input.runtime_tape(),
+            P::effective_term_length(input.term_length),
+        )
+    });
     let executor = deterministic::Runner::new(runtime_config(
         input.runtime_tape(),
         &input,
@@ -5555,6 +5583,7 @@ mod tests {
             block_relay::PER_REQUEST_TAG,
             simplex::STALL_TAG,
             sizes::SIZES_TAG,
+            disrupter::PLAN_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
     }
@@ -5595,6 +5624,7 @@ mod tests {
             block_relay::PER_REQUEST_TAG,
             simplex::STALL_TAG,
             sizes::SIZES_TAG,
+            disrupter::PLAN_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
@@ -7986,6 +8016,77 @@ mod tests {
         assert!(
             message.starts_with(&voter_violation("proposal failed verification")),
             "{message}"
+        );
+    }
+
+    /// The Disrupter plan of the planted control below, with quorum joins:
+    /// every view faulty, no strategy messages, both proposals to everyone.
+    fn equivocating_plan(join: bool) -> disrupter::Plan {
+        disrupter::Plan {
+            always_active: true,
+            noise: false,
+            lead: true,
+            receivers: disrupter::Receivers::Both,
+            join,
+        }
+    }
+
+    /// A planted control of the Disrupter's leading: in the views it leads it
+    /// sends every honest node two valid conflicting proposals, and one honest
+    /// node that accepts a second proposal in a view signs both, which the
+    /// Standard family reports.
+    #[test]
+    fn an_honest_node_that_accepts_a_second_proposal_fails_a_standard_run() {
+        use trace_oracle::plant::{Fault, fail};
+        let _plan = disrupter::force(equivocating_plan(false));
+        let _planted = fail(1, Fault::AcceptSecond);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _ = run_standard_once::<simplex::SimplexCertificateMockAttributable>(
+                test_input(SEED, PROPERTY_TEST_CONTAINERS, TermLength::ONE),
+                false,
+                false,
+                false,
+                None,
+                None,
+            );
+        }));
+        let payload = result.expect_err("a correct signer's second notarize must fail the run");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("Invariant violation: fault evidence against correct signers"),
+            "{message}"
+        );
+    }
+
+    /// The same Disrupter, joining quorums too, against honest engines only.
+    #[test]
+    fn an_equivocating_disrupter_smoke() {
+        let _plan = disrupter::force(equivocating_plan(true));
+        let _ = run_standard_once::<simplex::SimplexCertificateMockAttributable>(
+            test_input(SEED, PROPERTY_TEST_CONTAINERS, TermLength::ONE),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+    }
+
+    /// The same Disrupter over terms of five views, where a nullification
+    /// moves honest nodes to the next term.
+    #[test]
+    fn an_equivocating_disrupter_over_stable_terms_smoke() {
+        let _plan = disrupter::force(equivocating_plan(true));
+        let _ = run_standard_once::<simplex::SimplexCertificateMockAttributable>(
+            test_input(SEED, PROPERTY_TEST_CONTAINERS, TermLength::new(NZU32!(5))),
+            false,
+            false,
+            false,
+            None,
+            None,
         );
     }
 

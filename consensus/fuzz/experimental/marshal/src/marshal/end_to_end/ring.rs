@@ -145,6 +145,11 @@ pub(crate) trait StandardWorkload<P: Simplex> {
     /// Whether the run checks safety only, whatever the basic target decided.
     fn safety_only(&self) -> bool;
 
+    /// Whether the honest applications judge the contents of the blocks they
+    /// verify. A leading Disrupter's blocks carry no contents a workload
+    /// knows, so such a run keeps a Disrupter that does not lead.
+    fn judges_contents(&self) -> bool;
+
     /// The end check of the workload. Panics when it fails.
     fn check_end(&self);
 }
@@ -175,6 +180,10 @@ impl<P: Simplex> StandardWorkload<P> for NoWorkload {
     }
 
     fn safety_only(&self) -> bool {
+        false
+    }
+
+    fn judges_contents(&self) -> bool {
         false
     }
 
@@ -845,6 +854,10 @@ impl<P: Simplex> StandardWorkload<P> for RingWorkload {
 
     fn safety_only(&self) -> bool {
         self.safety_only
+    }
+
+    fn judges_contents(&self) -> bool {
+        true
     }
 
     fn check_end(&self) {
@@ -1732,6 +1745,27 @@ mod tests {
 
     fn decode(bytes: &[u8]) -> RingDisrupterInput {
         RingDisrupterInput::arbitrary(&mut Unstructured::new(bytes)).expect("every input decodes")
+    }
+
+    /// A leading Disrupter publishes blocks in the plain standard disrupter
+    /// run, and not in a ring run, whose applications judge block contents.
+    #[test]
+    fn only_runs_that_ignore_block_contents_let_the_disrupter_lead() {
+        assert!(!StandardWorkload::<SimplexCertificateMock>::judges_contents(&NoWorkload));
+        let (size, _) = RingStream::open(vec![0; 8]);
+        let workload = RingWorkload {
+            run: Arc::new(RingRun::new(
+                Ring::first(size),
+                vec![0; 8],
+                Some(MarshalChoice::Deferred),
+                None,
+            )),
+            stamps: None,
+            safety_only: false,
+        };
+        assert!(StandardWorkload::<SimplexCertificateMock>::judges_contents(
+            &workload
+        ));
     }
 
     #[test]

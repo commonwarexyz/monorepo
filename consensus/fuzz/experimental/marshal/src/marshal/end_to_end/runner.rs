@@ -129,6 +129,7 @@ use commonware_consensus_fuzz_core::{
         Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
         tap_reporter,
     },
+    disrupter,
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault},
     gray_failure::GrayController,
@@ -976,12 +977,17 @@ where
     M: TwinsMarshal<P, W::App>,
     W: StandardWorkload<P> + Send + 'static,
 {
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = reach::RunLog::start();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
+    let _disrupter = hook
+        .is_none()
+        .then(|| disrupter::arm(&input.raw_bytes, input.term_length));
     let executor = deterministic::Runner::new(cfg);
 
     let term_length = input.term_length;
@@ -1353,6 +1359,25 @@ where
                     )
                     .await;
                 } else {
+                    // A leading plan publishes the Disrupter's blocks on a
+                    // block-gossip engine of its own, unless the workload
+                    // judges block contents the Disrupter's blocks do not
+                    // carry.
+                    let publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>> =
+                        if disrupter::plan().lead && !workload.judges_contents() {
+                            Some(Arc::new(
+                                block_disrupter::LeadPublisher::<P>::start(
+                                    validator_ctx.child("lead_publisher"),
+                                    &oracle,
+                                    validator,
+                                    genesis_commitment,
+                                    block_contexts.clone(),
+                                )
+                                .await,
+                            ))
+                        } else {
+                            None
+                        };
                     start_disrupter_with_epoch::<P>(
                         validator_ctx.child("disrupter"),
                         scheme,
@@ -1362,6 +1387,7 @@ where
                         vote,
                         certificate,
                         resolver,
+                        publisher,
                     );
                 }
                 continue;
@@ -3098,6 +3124,32 @@ mod tests {
     fn coding_unwalked_height_fails_the_delivery_tie() {
         let _planted = invariants::plant::unlinked_first_height();
         fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
+    }
+
+    /// A Disrupter that leads every view it can, with two conflicting blocks
+    /// to every honest node, and joins quorums, over single-view terms and
+    /// over three-view terms with lookahead, on the deferred and inline
+    /// wrappers (no-panic smoke).
+    #[test]
+    fn a_leading_disrupter_smoke() {
+        let _plan = disrupter::force(disrupter::Plan {
+            always_active: true,
+            noise: false,
+            lead: true,
+            receivers: disrupter::Receivers::Both,
+            join: true,
+        });
+        for input in [smoke_input(vec![0], 6), stage_input(MAX_REQUIRED)] {
+            let _ =
+                run_standard_disrupter::<SimplexCertificateMock>(input.clone(), None, None, None);
+            let _ = run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                MarshalChoice::Inline,
+                input,
+                None,
+                None,
+                None,
+            );
+        }
     }
 
     /// A `Stage` run over multi-view terms with lookahead passes on both stacks.

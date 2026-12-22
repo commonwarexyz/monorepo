@@ -30,6 +30,7 @@
 
 use super::{
     BLOCKS_PER_EPOCH,
+    app::BlockContextRegistry,
     cache_pressure::{Plan, PressureSlot},
     twins::{B, Ctx, PublicKeyOf, SchemeOf, stack::DEQUE_SIZE},
 };
@@ -49,6 +50,7 @@ use commonware_consensus_fuzz_core::{
     byzantine::{self, Counting},
     clog,
     continuation::{MarkedReceiver, Marker},
+    disrupter::Publisher,
     simplex::Simplex,
 };
 use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest as Sha256Digest};
@@ -331,24 +333,13 @@ pub(crate) fn start_with<P: Simplex>(
     stamps: Option<BlockStamps>,
 ) -> Handle<()> {
     let mut vote_sender = Counting::new(vote_sender, ANNOUNCE_ACTOR);
-    let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
-        context.child("broadcast"),
-        commonware_broadcast::buffered::Config {
-            name: byzantine.clone(),
-            mailbox_size: NZUsize!(100),
-            deque_size: 10,
-            priority: false,
-            codec_config: (),
-            peer_provider: oracle.manager(),
-            blocker: oracle.control(byzantine.clone()),
-            strategy: Sequential,
-        },
+    let (gossip, mailbox) = gossip_engine::<P>(
+        &context,
+        oracle,
+        &byzantine,
+        (broadcast_sender, broadcast_receiver),
+        marker,
     );
-    let mailbox: Mailbox<PublicKeyOf<P>, B<P>> = mailbox;
-    let gossip = engine.start((
-        Counting::new(broadcast_sender, GOSSIP_ACTOR),
-        MarkedReceiver::new(broadcast_receiver, marker),
-    ));
 
     let honest: Vec<PublicKeyOf<P>> = participants
         .iter()
@@ -411,6 +402,125 @@ pub(crate) fn start_with<P: Simplex>(
             }
         });
     gossip
+}
+
+/// Starts `byzantine`'s gossip engine on its registered block-gossip channel
+/// and returns the engine's task and mailbox; the engine runs while the
+/// mailbox lives. `marker` is set when the task first polls its receiver.
+fn gossip_engine<P: Simplex>(
+    context: &deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    byzantine: &PublicKeyOf<P>,
+    (broadcast_sender, broadcast_receiver): (
+        Sender<PublicKeyOf<P>, deterministic::Context>,
+        clog::Receiver<PublicKeyOf<P>>,
+    ),
+    marker: Option<Marker>,
+) -> (Handle<()>, Mailbox<PublicKeyOf<P>, B<P>>) {
+    let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
+        context.child("broadcast"),
+        commonware_broadcast::buffered::Config {
+            name: byzantine.clone(),
+            mailbox_size: NZUsize!(100),
+            deque_size: 10,
+            priority: false,
+            codec_config: (),
+            peer_provider: oracle.manager(),
+            blocker: oracle.control(byzantine.clone()),
+            strategy: Sequential,
+        },
+    );
+    let gossip = engine.start((
+        Counting::new(broadcast_sender, GOSSIP_ACTOR),
+        MarkedReceiver::new(broadcast_receiver, marker),
+    ));
+    (gossip, mailbox)
+}
+
+/// Where a leading Disrupter publishes its blocks ([`Publisher`]): each is
+/// built as an honest leader builds it, on the certified parent at the next
+/// height, recorded in the run's block contexts as an honest builder records
+/// its blocks, and gossiped on the Byzantine node's block channel.
+pub(crate) struct LeadPublisher<P: Simplex> {
+    mailbox: Mailbox<PublicKeyOf<P>, B<P>>,
+    genesis: Sha256Digest,
+    block_contexts: BlockContextRegistry<Ctx<P>>,
+}
+
+impl<P: Simplex> LeadPublisher<P> {
+    /// Registers `byzantine`'s block-gossip channel and starts its gossip
+    /// engine, which runs while the publisher lives; `genesis` is the digest
+    /// of the genesis block and `block_contexts` the run's registry of the
+    /// blocks built.
+    pub(crate) async fn start(
+        context: deterministic::Context,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        byzantine: &PublicKeyOf<P>,
+        genesis: Sha256Digest,
+        block_contexts: BlockContextRegistry<Ctx<P>>,
+    ) -> Self {
+        let (broadcast_sender, broadcast_receiver) = oracle
+            .control(byzantine.clone())
+            .register(2, TEST_QUOTA)
+            .await
+            .expect("byzantine block-gossip channel registration failed");
+        let broadcast = (
+            broadcast_sender,
+            clog::wrap(&context, byzantine, broadcast_receiver),
+        );
+        let (_, mailbox) = gossip_engine::<P>(&context, oracle, byzantine, broadcast, None);
+        Self {
+            mailbox,
+            genesis,
+            block_contexts,
+        }
+    }
+}
+
+impl<P: Simplex> Publisher<PublicKeyOf<P>> for LeadPublisher<P> {
+    fn genesis(&self) -> Sha256Digest {
+        self.genesis
+    }
+
+    fn publish(
+        &self,
+        round: Round,
+        leader: &PublicKeyOf<P>,
+        parent: (View, Sha256Digest, u64),
+        seed: u64,
+        recipients: Recipients<PublicKeyOf<P>>,
+    ) -> Option<Sha256Digest> {
+        let block = lead_block::<P>(&self.block_contexts, round, leader.clone(), parent, seed)?;
+        let digest = block.digest();
+        self.mailbox.broadcast(recipients, ready(block));
+        Some(digest)
+    }
+}
+
+/// The block `leader` proposes for `round` on the block of `parent` (its
+/// view, digest and height), at the next height, with timestamp `seed`, its
+/// context recorded in `block_contexts`; `None` when that height would leave
+/// epoch 0.
+fn lead_block<P: Simplex>(
+    block_contexts: &BlockContextRegistry<Ctx<P>>,
+    round: Round,
+    leader: PublicKeyOf<P>,
+    (parent_view, parent, height): (View, Sha256Digest, u64),
+    seed: u64,
+) -> Option<B<P>> {
+    let height = height.checked_add(1)?;
+    // No block above the last height of epoch 0 is accepted.
+    if height >= BLOCKS_PER_EPOCH.get() {
+        return None;
+    }
+    let context = Ctx::<P> {
+        round,
+        leader,
+        parent: (parent_view, parent),
+    };
+    let block = B::<P>::new::<Sha256>(context, parent, Height::new(height), seed);
+    block_contexts.record(block.digest(), block.context.clone());
+    Some(block)
 }
 
 /// The genesis attack of [MarshalBroadcastFault::LateEvict] on `target`, at the
@@ -557,5 +667,117 @@ fn disseminate<P: Simplex>(
         MarshalBroadcastFault::LateEvict => {
             unreachable!("the attack task handles LateEvict before disseminating")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{
+            app::ApplicationChoice, invariants::HeaderMismatchInvariant,
+            twins::stack::MarshalChoice,
+        },
+        *,
+    };
+    use commonware_consensus_fuzz_core::SimplexCertificateMock;
+    use commonware_runtime::Runner as _;
+
+    /// A leading Disrupter's block carries the context, parent and height an
+    /// honest marshal checks, and its seed tells two blocks of one round apart.
+    #[test]
+    fn a_lead_block_builds_on_its_parent_at_the_next_height() {
+        let executor = deterministic::Runner::seeded(7);
+        executor.start(|mut context| async move {
+            let (participants, _) = SimplexCertificateMock::setup(&mut context, b"lead_block", 4);
+            let leader = participants[0].clone();
+            let round = Round::new(Epoch::zero(), View::new(6));
+            let parent = Sha256Digest::from([3u8; 32]);
+            let registry = BlockContextRegistry::default();
+            let block = lead_block::<SimplexCertificateMock>(
+                &registry,
+                round,
+                leader.clone(),
+                (View::new(4), parent, 2),
+                11,
+            )
+            .expect("height 3 is in epoch 0");
+            assert_eq!(block.context.round, round);
+            assert_eq!(block.context.leader, leader);
+            assert_eq!(block.context.parent, (View::new(4), parent));
+            assert_eq!(block.parent, parent);
+            assert_eq!(block.height(), Height::new(3));
+            // Its context is recorded for the header checks.
+            assert_eq!(registry.get(&block.digest()), Some(block.context.clone()));
+            let other = lead_block::<SimplexCertificateMock>(
+                &registry,
+                round,
+                leader.clone(),
+                (View::new(4), parent, 2),
+                12,
+            )
+            .expect("height 3 is in epoch 0");
+            assert_ne!(block.digest(), other.digest());
+            // The last height of epoch 0 is the highest a block can take.
+            let last = BLOCKS_PER_EPOCH.get() - 1;
+            assert!(
+                lead_block::<SimplexCertificateMock>(
+                    &registry,
+                    round,
+                    leader.clone(),
+                    (View::new(4), parent, last - 1),
+                    11
+                )
+                .is_some()
+            );
+            assert!(
+                lead_block::<SimplexCertificateMock>(
+                    &registry,
+                    round,
+                    leader,
+                    (View::new(4), parent, last),
+                    11
+                )
+                .is_none()
+            );
+        });
+    }
+
+    /// A planted control of the header checks on a Disrupter-led block: a
+    /// deferred node that verified the block under a header other than its
+    /// embedded one, and whose certification then fails, fails the run, since
+    /// the published block's context is recorded.
+    #[test]
+    #[should_panic(
+        expected = "marshal invariant violated: certification reused a header-scoped verification \
+                    rejection"
+    )]
+    fn a_mismatched_header_on_a_lead_block_fails_the_header_check() {
+        let executor = deterministic::Runner::seeded(7);
+        executor.start(|mut context| async move {
+            let (participants, _) = SimplexCertificateMock::setup(&mut context, b"lead_header", 4);
+            let registry = BlockContextRegistry::default();
+            let round = Round::new(Epoch::zero(), View::new(6));
+            let parent = Sha256Digest::from([3u8; 32]);
+            let block = lead_block::<SimplexCertificateMock>(
+                &registry,
+                round,
+                participants[0].clone(),
+                (View::new(4), parent, 2),
+                11,
+            )
+            .expect("height 3 is in epoch 0");
+            let invariant = HeaderMismatchInvariant::<SimplexCertificateMock, ()>::new(
+                ApplicationChoice::AlwaysAccept,
+                (),
+                |_, _, _| false,
+                registry,
+                MarshalChoice::Deferred,
+                "test".into(),
+            );
+            let mut header = block.context.clone();
+            header.parent.0 = View::new(5);
+            invariant.record_verify(header, block.digest());
+            invariant.check_certification(round, block.digest(), false);
+        });
     }
 }

@@ -709,6 +709,11 @@ where
     } = input;
     let mut plants = Plants::new(plants);
     let schedule = crate::fault_schedule(&input, false);
+    // What the Disrupter adds to its strategy, drawn per input.
+    let _disrupter = commonware_consensus_fuzz_core::disrupter::arm(
+        input.runtime_tape(),
+        P::effective_term_length(input.term_length),
+    );
     let cfg = bounded_fuzz_runtime_config(input.runtime_tape(), input.required_containers, 0)
         .with_timeout(Some(knobs_runtime_timeout(
             input.required_containers,
