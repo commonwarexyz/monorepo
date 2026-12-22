@@ -4540,8 +4540,8 @@ mod tests {
                 let handshake = SakeSigned::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
                     identity, bound, bound,
                 ));
-                let entry = handshake
-                    .signed_keyed::<ed25519::PublicKey, Blake3>(sake::KeyedVersion::V1);
+                let entry =
+                    handshake.signed_keyed::<ed25519::PublicKey, Blake3>(sake::KeyedVersion::V1);
                 let cfg = Config::local(
                     handshake,
                     b"fanout",
