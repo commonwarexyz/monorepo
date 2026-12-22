@@ -838,7 +838,7 @@ pub mod tests {
             tasks::Tasks,
         },
     };
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, iter, rc::Rc};
 
     impl Idle {
         /// Whether worker `index` is published in the idle set.
@@ -1061,11 +1061,12 @@ pub mod tests {
     }
 
     /// The last return after a steal wakes a parked worker for a backlog the
-    /// steal left in the thief's own run queue, and leaves it parked if the
-    /// steal took a lone runnable.
+    /// steal left in the thief's own run queue, or for a runnable in the global
+    /// queue alone, and leaves it parked if the steal took a lone runnable and
+    /// nothing else is queued.
     #[test]
     fn test_last_return_after_a_steal_wakes_only_for_work() {
-        for (queued, wakes) in [(4, true), (1, false)] {
+        for (queued, global, wakes) in [(4, 0, true), (1, 1, true), (1, 0, false)] {
             let pool = pool(3);
             let set = Tasks::new(1);
             let (mut zero, mut one, two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
@@ -1076,7 +1077,7 @@ pub mod tests {
             // parks and which suppresses the kicks of worker zero's pushes.
             assert!(!thief.search(&mut one));
             assert_eq!(parked.prepare_park(&two), Park::Wait);
-            let tasks: Vec<Task> = (0..queued)
+            let mut tasks: Vec<Task> = (0..queued)
                 .map(|_| {
                     let (task, runnable) = task(&set);
                     pool.enqueue_spawned(&mut zero, runnable);
@@ -1086,9 +1087,19 @@ pub mod tests {
             assert!(!notified(&pool, 2));
 
             // Worker one steals half, or the lone runnable, and worker zero
-            // takes the rest, so only worker one's run queue can hold work.
+            // takes the rest, so no other run queue can hold work.
             assert!(thief.search(&mut one));
             zero.discard();
+
+            // A push into the global queue has stored its length but not yet
+            // woken a worker.
+            for _ in 0..global {
+                let (task, runnable) = task(&set);
+                assert!(thief.queues.global().push(iter::once(runnable)).is_ok());
+                tasks.push(task);
+            }
+            assert!(!notified(&pool, 2));
+
             thief.leave_search();
             assert_eq!(notified(&pool, 2), wakes);
             assert_eq!(pool.idle().search_count(), usize::from(wakes));
