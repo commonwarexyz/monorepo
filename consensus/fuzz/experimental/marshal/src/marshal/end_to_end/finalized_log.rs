@@ -20,7 +20,7 @@ use commonware_consensus::{
         marshal::{
             coding::types::StoredCodedBlock,
             mocks::block::Block as MockBlock,
-            store::{Blocks, Certificates},
+            store::{BlockReader, Blocks, Certificates},
         },
         scheme::CertificateVerifier,
         types::Finalization,
@@ -184,8 +184,11 @@ where
     fn prepare_read_by_digest(
         &self,
         digest: <Self::Block as Digestible>::Digest,
-    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
-    {
+    ) -> Lookup<
+        impl Future<Output = Result<Option<Self::Block>, <Self::Reader as BlockReader>::Error>>
+        + Send
+        + 'static,
+    > {
         self.inner.prepare_read_by_digest(digest)
     }
 

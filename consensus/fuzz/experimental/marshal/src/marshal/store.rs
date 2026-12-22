@@ -29,7 +29,7 @@ use commonware_consensus::{
             },
             resolver::handler::{Annotation, Finalized, Key},
             standard::Standard,
-            store::{Blocks as StoreBlocks, Certificates as StoreCertificates},
+            store::{BlockReader, Blocks as StoreBlocks, Certificates as StoreCertificates},
         },
         types::{Activity, Finalization, Finalize, Proposal},
     },
@@ -213,8 +213,11 @@ impl<T: StoreBlocks> StoreBlocks for PruneLog<T> {
     fn prepare_read_by_digest(
         &self,
         digest: <Self::Block as Digestible>::Digest,
-    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
-    {
+    ) -> Lookup<
+        impl Future<Output = Result<Option<Self::Block>, <Self::Reader as BlockReader>::Error>>
+        + Send
+        + 'static,
+    > {
         self.inner.prepare_read_by_digest(digest)
     }
 
