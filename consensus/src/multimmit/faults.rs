@@ -1,7 +1,7 @@
 //! Multimmit quorum thresholds for the `n >= 5f + 1` fault model.
 
 use commonware_utils::{Faults, N5f1};
-use num_traits::ToPrimitive;
+use core::num::NonZeroU32;
 
 /// Protocol thresholds extending the [`N5f1`] fault model.
 pub trait MultimmitFaults: Faults {
@@ -9,61 +9,41 @@ pub trait MultimmitFaults: Faults {
     /// safe-to-extend tip of a V-QC.
     ///
     /// Any set of this size contains at least one correct participant.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero, negative, or exceeds `u32::MAX`.
-    fn safe_rank(n: impl ToPrimitive) -> u32;
+    fn safe_rank(n: NonZeroU32) -> u32;
 
     /// Compute `2f + 1`, the number of nullify messages in a nullification.
     ///
     /// Any set of this size shares at least one correct participant with every set of `n - f`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero, negative, or exceeds `u32::MAX`.
-    fn nullification_quorum(n: impl ToPrimitive) -> u32;
+    fn nullification_quorum(n: NonZeroU32) -> u32;
 
     /// Compute `3f + 1`, the number of votes that must endorse a position for it to be a
     /// finalized tip of an L-QC.
     ///
     /// Any set of this size contains at least `2f + 1` correct participants.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero, negative, or exceeds `u32::MAX`.
-    fn final_rank(n: impl ToPrimitive) -> u32;
+    fn final_rank(n: NonZeroU32) -> u32;
 
     /// Compute `n - 2f`, the number of DA-votes in a DA-certificate.
     ///
     /// Any two sets of this size share at least `n - 4f >= f + 1` participants, so at least one
     /// correct participant.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero, negative, or exceeds `u32::MAX`.
-    fn da_quorum(n: impl ToPrimitive) -> u32;
+    fn da_quorum(n: NonZeroU32) -> u32;
 }
 
 impl MultimmitFaults for N5f1 {
-    fn safe_rank(n: impl ToPrimitive) -> u32 {
+    fn safe_rank(n: NonZeroU32) -> u32 {
         Self::max_faults(n) + 1
     }
 
-    fn nullification_quorum(n: impl ToPrimitive) -> u32 {
+    fn nullification_quorum(n: NonZeroU32) -> u32 {
         2 * Self::max_faults(n) + 1
     }
 
-    fn final_rank(n: impl ToPrimitive) -> u32 {
+    fn final_rank(n: NonZeroU32) -> u32 {
         3 * Self::max_faults(n) + 1
     }
 
-    fn da_quorum(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        assert!(n > 0, "n must not be zero");
-        n - 2 * Self::max_faults(n)
+    fn da_quorum(n: NonZeroU32) -> u32 {
+        n.get() - 2 * Self::max_faults(n)
     }
 }
 
@@ -71,32 +51,8 @@ impl MultimmitFaults for N5f1 {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
+    use commonware_utils::NZU32;
     use rstest::rstest;
-    use std::panic::{UnwindSafe, catch_unwind};
-
-    #[test]
-    #[should_panic(expected = "n must not be zero")]
-    fn test_bft5f1_nullification_quorum_zero_panics() {
-        N5f1::nullification_quorum(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "n must not be zero")]
-    fn test_bft5f1_safe_rank_zero_panics() {
-        N5f1::safe_rank(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "n must not be zero")]
-    fn test_bft5f1_final_rank_zero_panics() {
-        N5f1::final_rank(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "n must not be zero")]
-    fn test_bft5f1_da_quorum_zero_panics() {
-        N5f1::da_quorum(0);
-    }
 
     #[rstest]
     // n=1 to n=5: f=0
@@ -144,12 +100,16 @@ mod tests {
         #[case] expected_final_rank: u32,
         #[case] expected_da_quorum: u32,
     ) {
-        assert_eq!(N5f1::max_faults(n), expected_f);
-        assert_eq!(N5f1::quorum(n), expected_quorum);
-        assert_eq!(N5f1::nullification_quorum(n), expected_nullification_quorum);
-        assert_eq!(N5f1::safe_rank(n), expected_safe_rank);
-        assert_eq!(N5f1::final_rank(n), expected_final_rank);
-        assert_eq!(N5f1::da_quorum(n), expected_da_quorum);
+        let size = NZU32!(n);
+        assert_eq!(N5f1::max_faults(size), expected_f);
+        assert_eq!(N5f1::quorum(size), expected_quorum);
+        assert_eq!(
+            N5f1::nullification_quorum(size),
+            expected_nullification_quorum
+        );
+        assert_eq!(N5f1::safe_rank(size), expected_safe_rank);
+        assert_eq!(N5f1::final_rank(size), expected_final_rank);
+        assert_eq!(N5f1::da_quorum(size), expected_da_quorum);
 
         // The expected values satisfy each threshold's defining formula.
         assert_eq!(n, expected_f + expected_quorum); // n = f + q
@@ -157,31 +117,6 @@ mod tests {
         assert_eq!(expected_safe_rank, expected_f + 1);
         assert_eq!(expected_final_rank, 3 * expected_f + 1);
         assert_eq!(expected_da_quorum, n - 2 * expected_f);
-    }
-
-    #[test]
-    fn test_generic_integer_types() {
-        // Every helper accepts any primitive integer type.
-        assert_eq!(N5f1::max_faults(10u64), 1);
-        assert_eq!(N5f1::quorum(10usize), 9);
-        assert_eq!(N5f1::nullification_quorum(10i32), 3);
-        assert_eq!(N5f1::safe_rank(10u8), 2);
-        assert_eq!(N5f1::final_rank(10u16), 4);
-        assert_eq!(N5f1::da_quorum(10u64), 8);
-    }
-
-    #[test]
-    fn test_bft5f1_helpers_reject_invalid_integers() {
-        fn assert_panics(f: impl FnOnce() -> u32 + UnwindSafe) {
-            assert!(catch_unwind(f).is_err());
-        }
-
-        assert_panics(|| N5f1::safe_rank(-1i32));
-        assert_panics(|| N5f1::final_rank(-1i32));
-        assert_panics(|| N5f1::da_quorum(-1i32));
-        assert_panics(|| N5f1::safe_rank(u64::MAX));
-        assert_panics(|| N5f1::final_rank(u64::MAX));
-        assert_panics(|| N5f1::da_quorum(u64::MAX));
     }
 
     /// N5f1 quorum relationships must hold for all valid participant counts.
@@ -195,12 +130,13 @@ mod tests {
             .with_search_limit(512)
             .test(|u| {
                 let n = u.int_in_range(6u32..=9_999)?;
-                let f = N5f1::max_faults(n);
-                let safe = N5f1::safe_rank(n);
-                let nullification = N5f1::nullification_quorum(n);
-                let finalized = N5f1::final_rank(n);
-                let da = N5f1::da_quorum(n);
-                let quorum = N5f1::quorum(n);
+                let size = NZU32!(n);
+                let f = N5f1::max_faults(size);
+                let safe = N5f1::safe_rank(size);
+                let nullification = N5f1::nullification_quorum(size);
+                let finalized = N5f1::final_rank(size);
+                let da = N5f1::da_quorum(size);
+                let quorum = N5f1::quorum(size);
 
                 assert_eq!(safe, f + 1);
                 assert_eq!(nullification, 2 * f + 1);

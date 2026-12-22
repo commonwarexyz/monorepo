@@ -8,7 +8,7 @@ use super::{
 use commonware_codec::Encode;
 use commonware_cryptography::{
     Digestible, Hasher as _, Sha256, Signer as _,
-    certificate::{self, Scheme as _},
+    certificate::{self, Attester as _, Signer as _},
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
 };

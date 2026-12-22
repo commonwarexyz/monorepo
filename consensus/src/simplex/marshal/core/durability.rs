@@ -6,6 +6,7 @@
 
 use crate::types::{Height, Round};
 use commonware_runtime::Handle;
+use commonware_storage::Error as StorageError;
 use futures::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered, try_join};
 use std::{collections::BTreeMap, future::Future};
 use tracing::{Instrument as _, debug, info_span};
@@ -58,7 +59,26 @@ pub(super) fn wait(
 /// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
 pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
 
+/// Applies marshal's fatal policy to a write that is only buffered.
+///
+/// A write that fills the buffer waits for an earlier sync of the same file, so it can observe
+/// that the sync was interrupted.
+pub(super) fn written<T>(
+    result: Result<T, impl StorageError>,
+    name: &'static str,
+) -> Result<T, Interrupted> {
+    match result {
+        Ok(store) => Ok(store),
+        Err(err) if err.is_closed_or_aborted() => {
+            debug!(name, "runtime shutdown before write completed");
+            Err(Interrupted)
+        }
+        Err(err) => panic!("failed to write {name}: {err}"),
+    }
+}
+
 /// A storage operation or application acknowledgement was interrupted.
+#[derive(Debug)]
 pub(crate) struct Interrupted;
 
 /// A report is durable only once every write it covers succeeds.
@@ -129,6 +149,11 @@ impl DispatchGate {
     pub(super) fn clear(&mut self) {
         self.unsynced = None;
         self.inflight.clear();
+    }
+
+    /// Returns whether a deferred write still needs a sync to start.
+    pub(super) const fn has_unsynced(&self) -> bool {
+        self.unsynced.is_some()
     }
 
     /// Lowest height whose write may not be durable yet. Dispatch must not

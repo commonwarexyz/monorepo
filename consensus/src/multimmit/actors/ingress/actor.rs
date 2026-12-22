@@ -92,7 +92,7 @@ where
     /// Creates the ingress actor and its control mailbox.
     pub(crate) fn new(context: E, config: Config<P, T, C>) -> (Self, Mailbox) {
         let metrics = ActorMetrics::new(&context);
-        metrics.configure(config.limits, config.codec.participants());
+        metrics.configure(config.limits, config.codec);
         let (sender, receiver) = mailbox::new(context.child("credits"), config.mailbox_size);
         (
             Self {
@@ -236,7 +236,7 @@ where
                 Plane::Certificate,
                 self.critical_strategy.clone(),
             ),
-            lanes: Lanes::new(self.codec.chains(), self.codec.participants(), self.limits),
+            lanes: Lanes::new(self.codec, self.limits),
             participants: Arc::clone(&self.participants),
             next: Plane::Consensus,
             inflight: 0,

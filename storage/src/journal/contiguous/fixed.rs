@@ -157,6 +157,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, Read, ReadExt as _, Viewing};
+use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as RBlob, Buf, Error as RuntimeError, Handle, IoBuf, ReadOptions, SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
@@ -2084,6 +2085,11 @@ impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
     }
 
     /// Read `pos` from storage, for callers that already missed the page cache.
+    ///
+    /// The future is boxed to keep its state out of [Contiguous::read]. A caller holds one of
+    /// those futures per concurrent read, so its size is a cost of every read, including cache
+    /// hits.
+    #[boxed]
     pub(super) async fn read_miss(&self, pos: u64) -> Result<A, Error> {
         let _timer = self.metrics.read_timer();
         let (blob, offset) = self.locate(pos)?;

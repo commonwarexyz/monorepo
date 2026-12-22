@@ -165,8 +165,9 @@ pub(super) fn decode_item<V: Decode>(
     if compressed {
         // Bulk decompression reads one slice, so only a payload split across chunks is copied.
         let len = item_data.remaining();
-        let decompressed = if item_data.chunk().len() == len {
-            let decompressed = decompress(item_data.chunk());
+        let chunk = item_data.chunk();
+        let decompressed = if chunk.len() == len {
+            let decompressed = decompress(chunk);
             item_data.advance(len);
             decompressed?
         } else {
