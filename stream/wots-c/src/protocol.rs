@@ -6,9 +6,10 @@ use commonware_codec::{
 use commonware_cryptography::{
     PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
 };
+use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{
-    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN, Label,
-    PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
+    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, LABEL_LEN, Label, PublicKey,
+    SEED_LEN, Variant, WotsCBlake3W256Balanced,
 };
 use commonware_runtime::{
     Buf, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
@@ -70,25 +71,14 @@ fn max_body_size(max_message_size: u32) -> usize {
     entry_size(max_message_size)
 }
 
-/// Identifies the hash family and chain parameters in the transcript. Multi-byte fields use
-/// little-endian encoding.
-const fn suite_id<V: Variant>() -> [u8; 9] {
+/// Encodes the chain parameters in little-endian order.
+const fn chain_parameters<V: Variant>() -> [u8; 8] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
     assert!(V::L <= u8::MAX as usize);
     let w = (V::W as u16).to_le_bytes();
     let s = V::TARGET_SUM.to_le_bytes();
-    [
-        V::Hash::ID,
-        V::N as u8,
-        w[0],
-        w[1],
-        V::L as u8,
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-    ]
+    [V::N as u8, w[0], w[1], V::L as u8, s[0], s[1], s[2], s[3]]
 }
 
 /// Configuration for a [`WotsC`] upgrader.
@@ -199,10 +189,10 @@ impl<V: Variant> Offer<V> {
         namespace: &[u8],
         dialer: &P,
         listener: &P,
-    ) -> Transcript {
-        // Bind the locally selected suite even when two profiles have the same wire size.
-        let suite = const { suite_id::<V>() };
-        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, suite.as_slice());
+    ) -> Transcript<Blake3> {
+        // Equal-width profiles can still have different target sums.
+        let params = const { chain_parameters::<V>() };
+        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, params.as_slice());
         handshake::commit_syn(
             &mut transcript,
             self.timestamp_ms,
@@ -301,7 +291,7 @@ fn timestamp_within_bound(now_ms: u64, peer_ms: u64, bound: Duration) -> bool {
     now_ms.abs_diff(peer_ms) <= bound.as_millis_u64()
 }
 
-fn derive_direction_namespaces(transcript: &Transcript) -> (Vec<u8>, Vec<u8>) {
+fn derive_direction_namespaces(transcript: &Transcript<Blake3>) -> (Vec<u8>, Vec<u8>) {
     let session = transcript.fork(SESSION_ID_DOMAIN).summarize();
     (
         union(DIR_D2L_PREFIX, session.as_ref()),
@@ -803,7 +793,8 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
         // Taking the verifier closes this half if a pending read is cancelled or fails.
         let mut verifier = self.verifier.take().ok_or(Error::StreamClosed)?;
         if !self.pending.is_empty() {
-            let msg = pop_pending_message(&mut self.pending);
+            // Pending entries came from a packed record, so each one leaves as a copy.
+            let msg = IoBuf::copy_from_slice(pop_pending_message(&mut self.pending).as_ref());
             if self.pending.is_empty() {
                 self.pending = IoBuf::default();
             }
@@ -835,9 +826,11 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
         }
         validate_record_body(body.as_ref(), self.max_message_size)?;
 
-        // Return one message and keep only the unread entries.
-        let msg = pop_pending_message(&mut body);
+        // Return one message and keep only the unread entries. A message alone in its record stays a
+        // view of the frame. A view into a packed record would keep the other messages alive.
+        let mut msg = pop_pending_message(&mut body);
         if !body.is_empty() {
+            msg = IoBuf::copy_from_slice(msg.as_ref());
             self.pending = body;
         }
         self.verifier = Some(verifier);
@@ -848,7 +841,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{Blake3, ed25519};
+    use commonware_cryptography::ed25519;
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
@@ -1701,6 +1694,42 @@ mod tests {
         }
     }
 
+    /// Gives each read its own allocation and shares the last one with the test.
+    struct RecordTap {
+        inner: mocks::Stream,
+        last: IoBuf,
+    }
+
+    impl Stream for RecordTap {
+        async fn recv(&mut self, len: usize) -> Result<IoBufs, RuntimeError> {
+            let read = self.inner.recv(len).await?.coalesce();
+            self.last = IoBuf::copy_from_slice(read.as_ref());
+            Ok(self.last.clone().into())
+        }
+
+        fn peek(&self, max_len: usize) -> &[u8] {
+            self.inner.peek(max_len)
+        }
+    }
+
+    /// Connects a sender to a receiver whose records the test can observe.
+    fn tapped_records() -> (
+        Sender<mocks::Sink, WotsCBlake3W16>,
+        Receiver<RecordTap, WotsCBlake3W16>,
+    ) {
+        let (sink, inner) = mocks::Channel::init();
+        let tap = RecordTap {
+            inner,
+            last: IoBuf::default(),
+        };
+        let chain = ChainSigner::new([5; SEED_LEN], [6; LABEL_LEN]);
+        let verifier = ChainVerifier::new(chain.label(), chain.public_key());
+        (
+            Sender::new(sink, chain, NS.to_vec(), 4096, 4096),
+            Receiver::new(tap, verifier, NS.to_vec(), 4096),
+        )
+    }
+
     #[test]
     fn fanout_preserves_payload_chunks_on_each_stream() {
         deterministic::Runner::seeded(162).start(|_| async move {
@@ -1976,7 +2005,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Drain the empty entry while retaining a view of the first payload.
+            // Drain the empty entry while retaining the first payload.
             let first = l_rx.recv().await.unwrap().coalesce();
             let second = l_rx.recv().await.unwrap().coalesce();
             assert_eq!(first.as_ref(), b"payload");
@@ -1984,9 +2013,104 @@ mod tests {
             drop(second);
 
             // The drained buffer must release the record even when the last entry is empty.
-            // A slice still sharing the first payload's allocation could not become mutable.
+            // An empty slice still holding the record could not become mutable.
             assert!(l_rx.pending.is_empty());
             assert!(mem::take(&mut l_rx.pending).try_into_mut().is_ok());
+        });
+    }
+
+    /// Keeping a small message must not keep the large message packed with it.
+    #[test]
+    fn retained_packed_message_releases_its_record() {
+        // Place the small message first, then last.
+        for position in [0, 1] {
+            deterministic::Runner::seeded(212).start(|_| async move {
+                let (mut tx, mut rx) = tapped_records();
+                let mut batch = vec![IoBuf::from(vec![2; 2048])];
+                batch.insert(position, IoBuf::from(vec![1; 16]));
+                tx.send_many(batch.clone()).await.unwrap();
+
+                // Drain the batch and check that a single read carried both messages.
+                let mut received = Vec::new();
+                for _ in &batch {
+                    received.push(rx.recv().await.unwrap().coalesce());
+                }
+                assert_eq!(received, batch);
+                let record = mem::take(&mut rx.stream.last);
+                assert!(record.len() > 2048 + 16);
+
+                // Keep only the small message.
+                let small = received.swap_remove(position);
+                drop(received);
+                assert!(rx.pending.is_empty());
+
+                // The record becomes mutable only when no other handle shares its allocation.
+                assert!(
+                    record.try_into_mut().is_ok(),
+                    "the small message at position {position} must not hold the record"
+                );
+                assert_eq!(small, batch[position]);
+            });
+        }
+    }
+
+    /// Messages packed in one record arrive in order, each in an allocation of its own.
+    #[test]
+    fn packed_messages_do_not_share_allocations() {
+        deterministic::Runner::seeded(213).start(|_| async move {
+            // Mix sizes and empty entries, and end the record with an empty entry.
+            let (mut tx, mut rx) = tapped_records();
+            let batch = [(1, 16), (2, 0), (3, 2048), (4, 16), (5, 0)]
+                .map(|(byte, len)| IoBuf::from(vec![byte; len]));
+            tx.send_many(batch.clone()).await.unwrap();
+
+            // Hold every message until the end of the test.
+            let mut received = Vec::new();
+            for _ in &batch {
+                received.push(rx.recv().await.unwrap().coalesce());
+            }
+            assert_eq!(received, batch);
+
+            // No message may hold the record.
+            let record = mem::take(&mut rx.stream.last);
+            assert!(record.len() > batch.iter().map(IoBuf::len).sum());
+            assert!(record.try_into_mut().is_ok());
+
+            // No two messages may share a copy of the record either.
+            let owned: Vec<_> = received
+                .into_iter()
+                .map(|message| {
+                    message
+                        .try_into_mut()
+                        .expect("message shares its allocation")
+                })
+                .collect();
+            assert_eq!(owned.len(), batch.len());
+        });
+    }
+
+    /// A message alone in its record is a view of the received bytes.
+    #[test]
+    fn single_message_record_is_not_copied() {
+        deterministic::Runner::seeded(214).start(|_| async move {
+            let (mut tx, mut rx) = tapped_records();
+            let payload = IoBuf::from(vec![7; 1024]);
+
+            // A single send and a batch of one both produce a record with one entry.
+            for batched in [false, true] {
+                if batched {
+                    tx.send_many([payload.clone()]).await.unwrap();
+                } else {
+                    tx.send(payload.clone()).await.unwrap();
+                }
+                let message = rx.recv().await.unwrap().coalesce();
+                assert_eq!(message, payload);
+
+                // The message must be the tail of the record at the same address.
+                let record = rx.stream.last.as_ref();
+                let tail = &record[record.len() - payload.len()..];
+                assert!(ptr::eq(message.as_ref(), tail));
+            }
         });
     }
 

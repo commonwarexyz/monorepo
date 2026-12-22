@@ -17,7 +17,8 @@ use crate::{
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Write,
+    Buf, EncodeSize, Error as CodecError, FixedSize as _, MaxEncodeSize as _, RangeCfg, Read,
+    ReadExt, Write,
 };
 use commonware_cryptography::Digest;
 use core::fmt;
@@ -650,7 +651,7 @@ impl<S: Scheme> Nullify<S> {
         checked_sum(&[
             checked_product(2, MAX_U64_VARINT_SIZE)?,
             max_index_width(codec.participants())?,
-            NullifySignature::<S>::SIZE,
+            NullifySignature::<S>::MAX_ENCODE_SIZE,
         ])
     }
 }

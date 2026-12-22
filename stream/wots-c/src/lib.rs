@@ -27,9 +27,10 @@
 //! ```
 //!
 //! Both peers start a [V1 transcript](commonware_cryptography::handshake::start_transcript)
-//! with the connection namespace, the WOTS+C protocol label and the local suite. The suite
-//! identifies the hash family, `N`, `W`, `L` and target sum. Peers must agree on it in advance.
-//! A peer using a different frame size may wait until the caller's handshake deadline.
+//! with the connection namespace, the WOTS+C protocol label and the chain parameters (`N`,
+//! `W`, `L` and target sum). The transcript uses BLAKE3. Peers agree on the WOTS+C hash
+//! family in advance. Give each supported family a distinct connection namespace. A peer
+//! using a different frame size may wait until the caller's handshake deadline.
 //!
 //! ```text
 //!                     packets appended                signed by
@@ -97,6 +98,17 @@
 //! Each sender hashes the length prefixes and borrowed payload chunks in wire order. It writes the
 //! signature into reserved header space and passes the framing and original chunks to the sink
 //! together. The first connection spends one key and the second spends two, each on its own chain.
+//!
+//! ## Received buffers
+//!
+//! A message returned by [`commonware_stream::Receiver::recv`] never keeps the bytes of another
+//! message alive. The receiver copies each message out of a packed record. A message alone in its
+//! record is a view of the received frame and keeps only the signature and length prefixes with it.
+//!
+//! ```text
+//! one entry       [signature | len A | A]               recv -> view of A
+//! packed entries  [signature | len A | A | len B | B]   recv -> copy of A, then copy of B
+//! ```
 //!
 //! ## Validation and errors
 //!

@@ -18,7 +18,7 @@ use commonware_macros::{test_group, test_traced};
 use commonware_p2p::{
     Manager as _, Provider as _, Receiver as _, Sender as _, simulated::Sender as SimulatedSender,
 };
-use commonware_utils::{ordered::Set, test_rng};
+use commonware_utils::{NZU32, ordered::Set, test_rng};
 
 /// Number of shards splitting the `n=11, f=2` placements. Each holds one singleton and five
 /// unordered pairs.
@@ -810,7 +810,7 @@ async fn run_placement_case(
     seed: u64,
 ) {
     assert!(
-        !byzantine.is_empty() && byzantine.len() <= N5f1::max_faults(participants) as usize,
+        !byzantine.is_empty() && byzantine.len() <= N5f1::max_faults(NZU32!(participants)) as usize,
         "the case must use a nonempty placement within the declared fault budget"
     );
     let mut distinct = byzantine.to_vec();

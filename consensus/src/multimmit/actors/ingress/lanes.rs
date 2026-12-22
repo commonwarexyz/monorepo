@@ -2,7 +2,12 @@
 
 use super::IngressLimits;
 use crate::{
-    multimmit::{machine::IdentifiedArtifact, scheme::Scheme, types::Artifact, wire::Plane},
+    multimmit::{
+        machine::IdentifiedArtifact,
+        scheme::Scheme,
+        types::{Artifact, CodecConfig},
+        wire::Plane,
+    },
     types::{Attributable as _, Participant},
 };
 use commonware_cryptography::Digest;
@@ -201,12 +206,12 @@ pub(super) struct Lanes<P: Array, S: Scheme, D: Digest> {
 }
 
 impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
-    pub(super) fn new(chains: usize, participants: usize, limits: IngressLimits) -> Self {
-        let (peer_items, peer_bytes) = limits.peer_share(participants);
+    pub(super) fn new(codec: CodecConfig, limits: IngressLimits) -> Self {
+        let (peer_items, peer_bytes) = limits.peer_share(codec);
         Self {
             consensus: Lane::new(),
             certificates: Lane::new(),
-            data: (0..chains).map(|_| Lane::new()).collect(),
+            data: (0..codec.chains()).map(|_| Lane::new()).collect(),
             items: 0,
             bytes: 0,
             lane_peak: (0, 0),
@@ -386,7 +391,7 @@ mod tests {
     use crate::{
         multimmit::{
             mocks::{Committee, FnDsa, keys},
-            types::{Artifact, Attestation, ChainId, NoVote},
+            types::{Artifact, Attestation, ChainId, NoVote, PathLimits},
         },
         types::{Epoch, Round, View},
     };
@@ -454,7 +459,8 @@ mod tests {
         const ROUNDS: usize = SERVICE_BOUND * 3;
 
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), limits());
 
         // Buffer one artifact from each of four sources across all three planes.
         let block0 = Artifact::TransactionBlock(
@@ -544,7 +550,8 @@ mod tests {
     #[test]
     fn flush_rotates_the_first_data_chain() {
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), limits());
         let block0 = Artifact::TransactionBlock(
             committee.signed_block(ChainId::new(0), Sha256::hash(&[b"rot zero"])),
         );
@@ -583,7 +590,8 @@ mod tests {
     #[test]
     fn flush_selects_a_single_plane_per_cohort() {
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), limits());
         let novote = Artifact::NoVote(committee.novote(Participant::new(2), View::new(1)));
         let nullification = Artifact::Nullification(committee.nullification(View::new(1)));
         let block = Artifact::TransactionBlock(
@@ -628,7 +636,8 @@ mod tests {
     #[test]
     fn flush_without_budget_selects_no_cohort() {
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), limits());
         lanes
             .push_group(
                 LaneId::Consensus,
@@ -660,7 +669,8 @@ mod tests {
         let committee = committee();
         let mut bounds = limits();
         bounds.lane_items = NonZeroUsize::new(16).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), bounds);
         for signer in 0..6usize {
             let novote =
                 Artifact::NoVote(committee.novote(Participant::from_usize(signer), View::new(1)));
@@ -689,7 +699,8 @@ mod tests {
         let novote = Artifact::NoVote(committee.novote(Participant::new(0), View::new(1)));
         let mut bounds = limits();
         bounds.lane_bytes = NonZeroUsize::new(novote.encoded_len() * 2).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), bounds);
 
         // The lane holds two no-votes by bytes, so each of the two fault domains' shares holds
         // one. A second no-vote from peer 0 exceeds its share, and a third peer finds the lane
@@ -749,7 +760,8 @@ mod tests {
         let correct = Artifact::NoVote(committee.novote(Participant::new(1), View::new(1)));
         let mut bounds = limits();
         bounds.lane_items = NonZeroUsize::new(4).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), bounds);
 
         // A faulty peer replays one no-vote until its two-item share is full.
         lanes
@@ -801,7 +813,8 @@ mod tests {
         let group_bytes = first.encoded_len() + second.encoded_len();
 
         // A pair flushes in order.
-        let mut ordered: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
+        let mut ordered: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), limits());
         ordered
             .push_group(
                 LaneId::Consensus,
@@ -847,7 +860,8 @@ mod tests {
         ];
 
         for (bounds, expected) in cases {
-            let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
+            let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+                Lanes::new(committee.codec(), bounds);
             assert_eq!(
                 lanes.push_group(
                     LaneId::Consensus,
@@ -876,7 +890,8 @@ mod tests {
         // Each of the two fault domains' shares holds exactly one proposal group.
         let mut bounds = limits();
         bounds.lane_bytes = NonZeroUsize::new(group_bytes * 2).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
+            Lanes::new(committee.codec(), bounds);
 
         lanes
             .push_group(
@@ -916,8 +931,8 @@ mod tests {
         bounds.cohort_items = NonZeroUsize::new(4).unwrap();
         bounds.lane_items = NonZeroUsize::new(3).unwrap();
         bounds.lane_bytes = NonZeroUsize::new(4096).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
-            Lanes::new(CHAINS, PEERS, bounds);
+        let codec = CodecConfig::new(PEERS, CHAINS, PathLimits::new(1, 0)).unwrap();
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(codec, bounds);
 
         let mut buffered = 0usize;
 
