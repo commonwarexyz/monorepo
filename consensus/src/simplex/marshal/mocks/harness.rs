@@ -9141,6 +9141,142 @@ pub fn scheme_change<H: TestHarness>() {
     })
 }
 
+/// The anchor request returns the processed position, its backing block, and the finalized block
+/// stored just above a processed block. A block held only by the buffer or stored above a gap is
+/// not a successor.
+pub fn anchor_and_successor_follow_finalized_storage<H: TestHarness>() {
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Hold dispatched blocks so each step controls the processed position.
+        const PREFIX: &str = "anchor-and-successor";
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let genesis = H::commitment(&H::genesis_block(NUM_VALIDATORS as u16));
+        let [(one, one_proof), (two, two_proof)] = finalized_chain::<H, 2>(&schemes);
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let buffer = HeldBlocks::<H>::default();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            Some(buffer.clone()),
+        )
+        .await;
+        let mut mailbox = marshal.mailbox.clone();
+
+        // Nothing is processed before the application acknowledges genesis.
+        assert_eq!(anchor_and_successor::<H>(&mailbox).await, None);
+        acknowledge::<H>(&mailbox, &application, Height::zero()).await;
+        let at_genesis = |successor| Some((Processed::Block(Height::zero()), genesis, successor));
+        assert_eq!(anchor_and_successor::<H>(&mailbox).await, at_genesis(None));
+
+        // Block 2 is stored above a gap at height 1.
+        buffer.insert(two.clone());
+        H::report_finalization(&mut mailbox, two_proof).await;
+        assert!(mailbox.get_block(Height::new(2)).await.is_some());
+        assert_eq!(anchor_and_successor::<H>(&mailbox).await, at_genesis(None));
+
+        // Block 1 is in the buffer but not in finalized storage.
+        buffer.insert(one.clone());
+        assert!(mailbox.get_block(&H::digest(&one)).await.is_some());
+        assert_eq!(anchor_and_successor::<H>(&mailbox).await, at_genesis(None));
+
+        // Finalizing block 1 stores it above genesis.
+        H::report_finalization(&mut mailbox, one_proof).await;
+        assert_eq!(
+            anchor_and_successor::<H>(&mailbox).await,
+            at_genesis(Some(H::commitment(&one)))
+        );
+
+        // The successor moves with the processed position and ends at the last stored block.
+        acknowledge::<H>(&mailbox, &application, Height::new(1)).await;
+        assert_eq!(
+            anchor_and_successor::<H>(&mailbox).await,
+            Some((
+                Processed::Block(Height::new(1)),
+                H::commitment(&one),
+                Some(H::commitment(&two))
+            ))
+        );
+        acknowledge::<H>(&mailbox, &application, Height::new(2)).await;
+        assert_eq!(
+            anchor_and_successor::<H>(&mailbox).await,
+            Some((Processed::Block(Height::new(2)), H::commitment(&two), None))
+        );
+    });
+}
+
+/// A floor installed without its predecessor is itself the anchor, so the anchor request returns
+/// no successor even when the block above the floor is stored.
+pub fn absent_position_has_no_successor<H: TestHarness>() {
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Start at block 2 without block 1, and hold block 2 so the position does not move.
+        const PREFIX: &str = "absent-position-successor";
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [_, (two, two_proof), (three, three_proof)] = finalized_chain::<H, 3>(&schemes);
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let buffer = HeldBlocks::<H>::default();
+        buffer.insert(two.clone());
+        buffer.insert(three);
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            Config {
+                start: Start::Floor(two_proof),
+                ..actor_config::<H>(
+                    PREFIX,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                )
+            },
+            Application::<H::ApplicationBlock>::manual_ack(),
+            Some(buffer),
+        )
+        .await;
+        let mut mailbox = marshal.mailbox.clone();
+
+        // Store block 3 above the floor.
+        H::report_finalization(&mut mailbox, three_proof).await;
+        assert!(mailbox.get_block(Height::new(3)).await.is_some());
+        assert_eq!(
+            anchor_and_successor::<H>(&mailbox).await,
+            Some((Processed::Absent(Height::new(1)), H::commitment(&two), None))
+        );
+    });
+}
+
+/// Requests the anchor and its successor, and names each block by its full commitment.
+async fn anchor_and_successor<H: TestHarness>(
+    mailbox: &Mailbox<S, H::Variant>,
+) -> Option<(Processed, H::Commitment, Option<H::Commitment>)> {
+    let (processed, anchor, successor) = mailbox.get_anchor_and_successor().await?;
+    Some((
+        processed,
+        <H::Variant as Variant>::commitment(&anchor),
+        successor.map(|block| <H::Variant as Variant>::commitment(&block)),
+    ))
+}
+
+/// Acknowledges the block at `height` and waits for marshal to record it as processed.
+async fn acknowledge<H: TestHarness>(
+    mailbox: &Mailbox<S, H::Variant>,
+    application: &Application<H::ApplicationBlock>,
+    height: Height,
+) {
+    assert_eq!(application.acknowledged().await, height);
+    while mailbox.get_processed().await != Some(Processed::Block(height)) {
+        commonware_runtime::utils::reschedule().await;
+    }
+}
+
 /// Starting from `Start::Anchor` stores the anchor as processed without dispatching it, closes
 /// any epoch ending at or below the anchor, skips repairing earlier heights, and delivers from
 /// the next height onward across restarts.

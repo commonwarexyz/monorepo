@@ -42,6 +42,7 @@ impl Sink for Tap {
     }
 }
 
+/// These tests run no CUPS entry, so the cipher only fills the type parameter.
 type Node = SakeSigned<PublicKey, ChaCha20Poly1305, Chains>;
 
 fn exchange(
