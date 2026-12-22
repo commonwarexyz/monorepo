@@ -144,6 +144,16 @@ impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
 /// Register every key on the [Identity](sake::Identity). A signing key for `R` takes
 /// [Signing] in place of a KEM.
 ///
+/// # Cipher
+///
+/// `C` seals CUPS records and never touches signed ones. It is part of the type because it
+/// determines the sender and receiver types, so a node with only signed entries still names
+/// one and never runs it.
+///
+/// `C` has no default. The handshake does not commit the cipher, so two peers of a CUPS entry
+/// that name different ciphers complete it and then fail on the first record. Keep the cipher
+/// of the existing [SakeCups] when moving to this type.
+///
 /// # Panics
 ///
 /// Like [cups::Cups], panics if a caller supplies an own suite that does not pair with the
