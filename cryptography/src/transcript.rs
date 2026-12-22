@@ -8,7 +8,7 @@
 //! constructor, as in `Transcript::<Blake3>::new`. Other built-in hashers include [crate::Sha3_256]
 //! and [crate::Keccak256].
 
-use crate::{Blake3, Signer, Verifier};
+use crate::{Blake3, Digest as _, Signer, Verifier};
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
@@ -22,7 +22,7 @@ use core::num::NonZeroU64;
 use core::{fmt::Display, ops::Deref};
 use ctutils::CtEq;
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A streaming [crate::Hasher] that can link transcripts and derive randomness.
 ///
@@ -53,6 +53,15 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
         parent: &[u8; 32],
         label: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<Self>;
+}
+
+/// Wipes a borrowed secret on drop. Moving the value into an owning guard could leave a copy.
+pub(crate) struct WipeOnDrop<'a, T: Zeroize>(pub(crate) &'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 /// The packet bytes are already hashed. Append the encoded byte count to close the packet.
@@ -317,7 +326,8 @@ impl<H: Hasher> Transcript<H> {
     /// Wipe the parent summary before the fork absorbs its label.
     #[inline(never)]
     fn start_fork(&self) -> Self {
-        Self::derive(StartTag::Fork, &self.parent(), self.version)
+        let parent = WipeOnDrop(&mut self.summarize());
+        Self::derive(StartTag::Fork, parent.0, self.version)
     }
 
     /// Start a branch from the current summary and commit `label` as its first packet.
@@ -344,12 +354,10 @@ impl<H: Hasher> Transcript<H> {
         let length = self
             .version
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(StartTag::Noise as u8, &self.parent().hash, [label, length])
-    }
 
-    /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
-    fn parent(&self) -> Zeroizing<Summary> {
-        Zeroizing::new(self.summarize())
+        // The summary can be key material. Wipe it even if the provider panics.
+        let parent = WipeOnDrop(&mut self.summarize());
+        H::noise(StartTag::Noise as u8, &parent.0.hash, [label, length])
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -407,15 +415,21 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(open.summarize(), closed.summarize());
     /// ```
     pub fn summarize(&self) -> Summary {
-        let hash = if self.pending == 0 {
+        let mut digest = if self.pending == 0 {
             self.hasher.snapshot()
         } else {
             // Frame the open packet on a copy so the caller can keep appending.
-            let mut hasher = Zeroizing::new(self.hasher.clone());
-            flush(&mut *hasher, self.pending, self.version);
-            hasher.snapshot()
+            let hasher = WipeOnDrop(&mut self.hasher.clone());
+            flush(hasher.0, self.pending, self.version);
+            hasher.0.snapshot()
         };
-        Summary { hash: hash.into() }
+        let mut summary = Summary::EMPTY;
+        summary.hash.copy_from_slice(&digest);
+
+        // Fork and noise can use the summary as key material, so clear the digest it came from.
+        digest = H::Digest::EMPTY;
+        zeroize::optimization_barrier(&digest);
+        summary
     }
 
     /// Use a signer to create a signature over this transcript.

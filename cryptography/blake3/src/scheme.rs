@@ -47,15 +47,21 @@ pub struct Blake3 {
     hasher: crate::Hasher,
 }
 
+/// Wipes a borrowed secret on drop. Moving the value into an owning guard could leave a copy.
+struct WipeOnDrop<'a, T: Zeroize>(&'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
         // A read of one whole block fills the guarded buffer directly.
         let mut block = Zeroizing::new([0; crate::BLOCK_LEN]);
-        let mut reader = self.hasher.finalize_xof();
-        reader.fill(&mut *block);
-
-        // The reader holds the last input block. Moving it into a guard could leave a copy.
-        reader.zeroize();
+        let reader = WipeOnDrop(&mut self.hasher.finalize_xof());
+        reader.0.fill(&mut *block);
         Digest(*block.first_chunk().unwrap())
     }
 }
@@ -75,9 +81,11 @@ impl transcript::Hasher for Blake3 {
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        let mut state = Zeroizing::new(Self::derive(tag, parent));
-        state.update(label).update(length);
-        state.hasher.finalize_xof().into_rng()
+        // Build the state that `derive` returns in place. The reader also holds the parent key.
+        let state = WipeOnDrop(&mut crate::Hasher::new_keyed(parent));
+        state.0.update(&[tag]).update(label).update(length);
+        let reader = WipeOnDrop(&mut state.0.finalize_xof());
+        reader.0.clone().into_rng()
     }
 }
 
@@ -153,10 +161,16 @@ impl Hasher for Blake3 {
         self
     }
 
-    fn finalize(mut self) -> (Self, Digest) {
+    fn finalize(self) -> (Self, Digest) {
         let digest = Digest(*self.hasher.finalize().as_bytes());
-        self.hasher.reset();
-        (self, digest)
+
+        // Copy the default state from a constant instead of building it at run time.
+        let fresh = const {
+            Self {
+                hasher: crate::Hasher::new(),
+            }
+        };
+        (fresh, digest)
     }
 }
 
@@ -231,6 +245,7 @@ mod tests {
     fn matches_reference() {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
         test::secret_hasher::<Blake3>();
+        test::finalize_derived::<Blake3>();
         test::hash_strided::<Blake3>();
     }
 

@@ -172,6 +172,7 @@ mod tests {
     fn streaming_and_strided() {
         test::same_digest::<Sha3_256, commonware_cryptography::Sha3_256>();
         test::secret_hasher::<Sha3_256>();
+        test::finalize_derived::<Sha3_256>();
         assert_eq!(Sha3_256::strided_layout(72), strided_layout(72, 2));
         assert_eq!(Sha3_256::strided_pair_layout(72), strided_layout(72, 3));
         test::hash_strided::<Sha3_256>();

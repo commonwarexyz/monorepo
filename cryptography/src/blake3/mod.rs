@@ -132,11 +132,9 @@ impl Hasher for Blake3 {
         self
     }
 
-    fn finalize(mut self) -> (Self, Self::Digest) {
-        let finalized = self.hasher.finalize();
-        self.hasher.reset();
-        let array: [u8; DIGEST_LENGTH] = finalized.into();
-        (self, Self::Digest::from(array))
+    fn finalize(self) -> (Self, Self::Digest) {
+        let digest = self.hasher.finalize().into();
+        (Self::default(), digest)
     }
 }
 

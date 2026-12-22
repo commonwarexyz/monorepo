@@ -580,7 +580,8 @@ commonware_macros::stability_scope!(BETA {
         fn update(&mut self, bytes: &[u8]) -> &mut Self;
 
         /// Consume the hasher, returning a freshly-reset hasher alongside the
-        /// digest of everything written so far.
+        /// digest of everything written so far. The returned hasher is equivalent to
+        /// `Self::default()`, whatever state this one started from.
         fn finalize(self) -> (Self, Self::Digest);
     }
 
@@ -1104,6 +1105,13 @@ mod tests {
         test::secret_hasher::<Blake3>();
         test::secret_hasher::<Sha3_256>();
         test::secret_hasher::<Keccak256>();
+    }
+
+    #[test]
+    fn test_finalize_derived() {
+        test::finalize_derived::<Blake3>();
+        test::finalize_derived::<Sha3_256>();
+        test::finalize_derived::<Keccak256>();
     }
 
     /// Both Keccak padding variants start a fresh message after finalization or zeroization.

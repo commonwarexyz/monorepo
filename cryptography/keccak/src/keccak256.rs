@@ -79,6 +79,7 @@ mod tests {
     fn matches_reference() {
         test::same_digest::<Keccak256, commonware_cryptography::Keccak256>();
         test::secret_hasher::<Keccak256>();
+        test::finalize_derived::<Keccak256>();
         assert_eq!(Keccak256::strided_pair_layout(72), strided_layout(72, 2));
         test::hash_strided::<Keccak256>();
     }

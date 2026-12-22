@@ -7,9 +7,8 @@ use commonware_codec::{
     FixedArray, FixedSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::{Digest, DigestOf, Hasher, Secret, SecretHasher};
-use commonware_cryptography_blake3::Hasher as Blake3Hasher;
+use commonware_cryptography_blake3::{BLOCK_LEN, Hasher as Blake3Hasher};
 use commonware_cryptography_keccak::shake256;
-use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
@@ -243,7 +242,17 @@ impl private::HashSuite for Blake3 {
         for part in parts {
             h.update(part);
         }
-        Zeroizing::new(h.finalize_xof()).fill(out);
+
+        // Whole-block reads write directly into the guarded buffer.
+        let mut reader = h.finalize_xof();
+        let mut block = Zeroizing::new([0; BLOCK_LEN]);
+        for chunk in out.chunks_mut(BLOCK_LEN) {
+            reader.fill(&mut *block);
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+
+        // Moving the reader into a guard could leave a copy of the last input block.
+        reader.zeroize();
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -283,16 +292,19 @@ impl private::HashSuite for Sha256 {
 
     fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
         // All output blocks share the same secret prefix.
-        let mut base = Zeroizing::new(sha256::Hasher::new());
+        let mut base = Zeroizing::new(Self::Hasher::default());
         for part in parts {
             base.update(part);
         }
 
         // Append the little-endian block number before hashing each suffix.
+        let mut h = Zeroizing::new(Self::Hasher::default());
         for (block, chunk) in out.chunks_mut(32).enumerate() {
-            let mut h = base.clone();
+            (*h).clone_from(&base);
             h.update(&(block as u32).to_le_bytes());
-            chunk.copy_from_slice(&h.finalize()[..chunk.len()]);
+            let mut digest = h.snapshot();
+            chunk.copy_from_slice(&digest[..chunk.len()]);
+            digest.zeroize();
         }
     }
 

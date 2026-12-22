@@ -61,7 +61,7 @@ impl<S: Simd> Operation<S> for Layout {
 macro_rules! impl_hasher {
     ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal) => {
         #[doc = concat!("Commonware ", $algorithm, " with independent-message batching.")]
-        #[derive(Debug, Default)]
+        #[derive(Clone, Debug, Default)]
         pub struct $name($module::Hasher);
 
         impl Hasher for $name {
