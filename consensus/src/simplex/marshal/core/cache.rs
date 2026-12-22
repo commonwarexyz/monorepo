@@ -1,3 +1,4 @@
+use super::durability::{Interrupted, written};
 use crate::{
     simplex::{
         marshal::core::{Buffer, Variant},
@@ -310,13 +311,15 @@ where
     ///
     /// If the epoch is less than the minimum cached epoch, then it has already been pruned,
     /// and this will return `None` without running `op`.
+    ///
+    /// An interrupted `op` consumes the archive it wrote to, so it ends the whole cache.
     async fn with_epoch<T, Fut>(
         mut self,
         epoch: Epoch,
         op: impl FnOnce(Cache<R, V, S>) -> Fut,
-    ) -> (Self, Option<T>)
+    ) -> Result<(Self, Option<T>), Interrupted>
     where
-        Fut: Future<Output = (Cache<R, V, S>, T)>,
+        Fut: Future<Output = Result<(Cache<R, V, S>, T), Interrupted>>,
     {
         let cache = if let Some(cache) = self.caches.remove(&epoch) {
             cache
@@ -324,7 +327,7 @@ where
             // If the epoch is less than the epoch floor, then it has already been pruned
             let (floor, ceiling) = self.get_metadata();
             if epoch < floor {
-                return (self, None);
+                return Ok((self, None));
             }
 
             // Update the metadata (metadata-first is safe; init is idempotent)
@@ -336,9 +339,9 @@ where
             self.init_epoch(epoch).await;
             self.caches.remove(&epoch).expect("epoch just initialized")
         };
-        let (cache, out) = op(cache).await;
+        let (cache, out) = op(cache).await?;
         self.caches.insert(epoch, cache);
-        (self, Some(out))
+        Ok((self, Some(out)))
     }
 
     /// Helper to initialize the cache for a given epoch.
@@ -457,7 +460,7 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let view = round.view().get();
         let handle;
         (self, handle) = self
@@ -482,13 +485,12 @@ where
                         .verified_blocks
                         .put_multi_start_sync(view, digest, &stored)
                         .await;
-                    (cache.verified_blocks, handle) =
-                        Self::handle_start_result(result, round, "verified");
+                    (cache.verified_blocks, handle) = written(result, "verified block")?;
                 }
-                (cache, handle)
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
     }
 
     /// Start a write to the height-indexed cache for a fetched block, certified or otherwise.
@@ -504,12 +506,12 @@ where
         height: Height,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, Option<Handle<()>>) {
+    ) -> Result<(Self, Option<Handle<()>>), Interrupted> {
         // Startup checks each epoch from the floor to the ceiling for persisted archives, so an
         // epoch derived from a possibly unchecked height must not raise the ceiling.
         let (_, ceiling) = self.get_metadata();
         if epoch > ceiling {
-            return (self, None);
+            return Ok((self, None));
         }
         let (cache, sync) = self
             .with_epoch(epoch, |mut cache| async move {
@@ -520,22 +522,22 @@ where
                     Err(e) => panic!("failed to check certified block: {e}"),
                 };
                 if exists {
-                    return (cache, None);
+                    return Ok((cache, None));
                 }
 
                 // The actor waits for this write before processing another delivery.
                 let stored: V::StoredBlock = block.clone().into();
-                let sync;
-                (cache.certified_blocks, sync) = cache
+                let result = cache
                     .certified_blocks
                     .put_multi_start_sync(height.get(), digest, &stored)
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to insert certified block: {e}"));
+                    .await;
+                let sync;
+                (cache.certified_blocks, sync) = written(result, "certified block")?;
                 debug!(%height, "started certified block sync");
-                (cache, Some(sync))
+                Ok((cache, Some(sync)))
             })
-            .await;
-        (cache, sync.flatten())
+            .await?;
+        Ok((cache, sync.flatten()))
     }
 
     /// Add a notarized block to the prunable archive and start syncing it.
@@ -544,7 +546,7 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let view = round.view().get();
         let handle;
         (self, handle) = self
@@ -555,12 +557,11 @@ where
                     .put_start_sync(view, digest, &stored)
                     .await;
                 let handle;
-                (cache.notarized_blocks, handle) =
-                    Self::handle_start_result(result, round, "notarized");
-                (cache, handle)
+                (cache.notarized_blocks, handle) = written(result, "notarized block")?;
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
     }
 
     /// Returns a handle covering every write accepted by the round's verified-block
@@ -606,7 +607,7 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         notarization: &Notarization<S, V::Commitment>,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let view = round.view().get();
         let handle;
         (self, handle) = self
@@ -616,12 +617,11 @@ where
                     .put_start_sync(view, digest, notarization)
                     .await;
                 let handle;
-                (cache.notarizations, handle) =
-                    Self::handle_start_result(result, round, "notarization");
-                (cache, handle)
+                (cache.notarizations, handle) = written(result, "notarization")?;
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
     }
 
     /// Wait for the certificate to be durable before returning the cache.
@@ -632,7 +632,10 @@ where
         digest: <V::Block as Digestible>::Digest,
         finalization: &Finalization<S, V::Commitment>,
     ) -> Self {
-        let (cache, sync) = self.start_finalization(round, digest, finalization).await;
+        let (cache, sync) = self
+            .start_finalization(round, digest, finalization)
+            .await
+            .expect("finalization write interrupted");
         sync.await.expect("failed to sync finalization");
         cache
     }
@@ -645,7 +648,7 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         finalization: &Finalization<S, V::Commitment>,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let view = round.view().get();
         let handle;
         (self, handle) = self
@@ -655,12 +658,110 @@ where
                     .put_start_sync(view, digest, finalization)
                     .await;
                 let handle;
-                (cache.finalizations, handle) =
-                    Self::handle_start_result(result, round, "finalization");
-                (cache, handle)
+                (cache.finalizations, handle) = written(result, "finalization")?;
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
+    }
+
+    /// Buffer a notarization. [Self::start_sync_notarizations] makes it durable.
+    pub(super) async fn buffer_notarization(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        notarization: &Notarization<S, V::Commitment>,
+    ) -> Result<Self, Interrupted> {
+        (self, _) = self
+            .with_epoch(round.epoch(), |mut cache| async move {
+                let result = cache
+                    .notarizations
+                    .put(round.view().get(), digest, notarization)
+                    .await;
+                cache.notarizations = written(result, "notarization")?;
+                Ok((cache, ()))
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Buffer a notarized block that the round's verified archive does not hold, in that archive
+    /// if `verified`. [Self::start_sync_verified] or [Self::start_sync_notarized] makes it durable.
+    pub(super) async fn buffer_notarized(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        block: &V::Block,
+        verified: bool,
+    ) -> Result<Self, Interrupted> {
+        let view = round.view().get();
+        (self, _) = self
+            .with_epoch(round.epoch(), |mut cache| async move {
+                let stored: V::StoredBlock = block.clone().into();
+                if verified {
+                    let result = cache.verified_blocks.put_multi(view, digest, &stored).await;
+                    cache.verified_blocks = written(result, "verified block")?;
+                } else {
+                    let result = cache.notarized_blocks.put(view, digest, &stored).await;
+                    cache.notarized_blocks = written(result, "notarized block")?;
+                }
+                Ok((cache, ()))
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Returns a handle covering every notarized block accepted for the round's epoch.
+    pub(super) async fn start_sync_notarized(mut self, round: Round) -> (Self, Handle<()>) {
+        let epoch = round.epoch();
+        let Some(mut cache) = self.caches.remove(&epoch) else {
+            return (self, Handle::ready(Ok(())));
+        };
+        let handle;
+        (cache.notarized_blocks, handle) = Self::handle_start_result(
+            cache.notarized_blocks.start_sync().await,
+            round,
+            "notarized",
+        );
+        self.caches.insert(epoch, cache);
+        (self, handle)
+    }
+
+    /// Buffer a finalization. [Self::start_sync_finalizations] makes it durable.
+    pub(super) async fn buffer_finalization(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        finalization: &Finalization<S, V::Commitment>,
+    ) -> Result<Self, Interrupted> {
+        (self, _) = self
+            .with_epoch(round.epoch(), |mut cache| async move {
+                let result = cache
+                    .finalizations
+                    .put(round.view().get(), digest, finalization)
+                    .await;
+                cache.finalizations = written(result, "finalization")?;
+                Ok((cache, ()))
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Returns a handle covering every finalization accepted for the round's epoch before this
+    /// call. A pruned epoch holds none, so its handle resolves immediately.
+    pub(super) async fn start_sync_finalizations(mut self, round: Round) -> (Self, Handle<()>) {
+        let epoch = round.epoch();
+        let Some(mut cache) = self.caches.remove(&epoch) else {
+            return (self, Handle::ready(Ok(())));
+        };
+        let handle;
+        (cache.finalizations, handle) = Self::handle_start_result(
+            cache.finalizations.start_sync().await,
+            round,
+            "finalization",
+        );
+        self.caches.insert(epoch, cache);
+        (self, handle)
     }
 
     /// Helper to debug cache sync start results.
