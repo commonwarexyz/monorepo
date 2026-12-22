@@ -1168,6 +1168,45 @@ mod tests {
         });
     }
 
+    /// An unpolled task closes supervision before releasing its captures. Once polled,
+    /// its destructor must still be able to use the subtree, including on cancellation.
+    #[rstest]
+    #[case::unpolled(false, false)]
+    #[case::suspended(true, false)]
+    #[case::cancelled(true, true)]
+    fn world_task_drop_order(#[case] polled: bool, #[case] cancel: bool) {
+        struct Probe(Arc<Tree>, Arc<AtomicBool>);
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.1.store(Tree::child(&self.0).1, Ordering::Relaxed);
+            }
+        }
+
+        let tree = Tree::root();
+        let closed = Arc::new(AtomicBool::new(polled));
+        let probe = Probe(tree.clone(), closed.clone());
+        let (task, handle) = Handle::init_world(
+            async move {
+                let _probe = probe;
+                future::pending::<()>().await;
+            },
+            MetricHandle::new(Gauge::default()),
+            tree.clone(),
+        );
+        let mut task = Box::pin(task);
+        if polled {
+            assert!(task.as_mut().now_or_never().is_none());
+        }
+        if cancel {
+            handle.abort();
+            task.as_mut().now_or_never().unwrap().unwrap();
+        }
+        drop(task);
+        assert_eq!(closed.load(Ordering::Relaxed), !polled);
+        assert!(Tree::child(&tree).1);
+    }
+
     /// A task whose supervisor closed before initialization is cancelled before its future can
     /// be polled.
     #[test]

@@ -37,7 +37,8 @@
 //! destruction of the root or an admitted task. This covers synchronous factories,
 //! futures dropped before their first poll, after completion, on cancellation or during
 //! shutdown, and results the runtime cannot deliver. The same rule applies to ordinary,
-//! blocking and dedicated tasks, even if their handles were dropped. An unwind escaping
+//! blocking and dedicated tasks, even if their handles were dropped. If admission
+//! is refused before the factory runs, the caller drops its captures. An unwind escaping
 //! a Commonware worker or its internal jobs also aborts the process.
 //!
 //! In unwind builds, deterministic tests can use `Runner::test` or `Runner::orchestrate`

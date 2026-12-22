@@ -24,6 +24,8 @@
 //! ```
 //!
 //! For a single application, [crate::Runner::start] supplies a [Context] directly.
+//! On normal return the runner drops the completed root before cancelling its
+//! children. A root destructor must not wait for that cancellation.
 //!
 //! # Storage
 //!
@@ -160,8 +162,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
     },
     task::{self, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -618,7 +620,12 @@ impl HostState {
 
         // Close an unused watch even if a revoked context still owns this state.
         let watch = self.watch.lock().take();
-        drop(watch);
+        if let Some(watch) = watch
+            && watch.required
+        {
+            // Restarting a host cannot satisfy an earlier incarnation's expectation.
+            let _ = executor.missing_panic.set((self.ip, watch.message));
+        }
     }
 }
 
@@ -648,8 +655,8 @@ pub struct Executor {
     hosts: Mutex<BTreeMap<IpAddr, HostSlot>>,
     /// Set before teardown so `Drop` hooks cannot create or restart hosts.
     retiring: AtomicBool,
-    /// Required host panics must occur before the controller returns, even across restarts.
-    expected_panics: AtomicUsize,
+    /// First incarnation retired with an unmet expectation.
+    missing_panic: OnceLock<(IpAddr, &'static str)>,
 }
 
 impl Executor {
@@ -950,8 +957,8 @@ impl Runner {
     ///
     /// # Panics
     ///
-    /// Panics on a checkpoint with hosts other than loopback. Use [Self::orchestrate_and_recover]
-    /// to restore those hosts.
+    /// Before starting the run, panics if the checkpoint includes a host other than
+    /// loopback. Use [Self::orchestrate_and_recover] to restore those hosts.
     pub fn start_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
         F: FnOnce(Context) -> Fut,
@@ -1069,7 +1076,7 @@ impl Runner {
             fabric,
             hosts: Mutex::new(hosts),
             retiring: AtomicBool::new(false),
-            expected_panics: AtomicUsize::new(0),
+            missing_panic: OnceLock::new(),
         };
         Arc::new(executor)
     }
@@ -1216,11 +1223,20 @@ impl Runner {
                 result => result,
             });
             let network = Self::finish(&executor, root);
-            let output = result?;
-            if executor.expected_panics.load(Ordering::Relaxed) != 0 {
-                return Err(Failure::Message("expected host panic did not occur"));
+            // A missing expectation explains a stall while awaiting its receiver,
+            // but must never hide an unexpected panic from a task or controller.
+            if let Some(&(ip, message)) = executor.missing_panic.get()
+                && !matches!(result, Err(Failure::Panic(_)))
+            {
+                return Err(Failure::MissingPanic(ip, message));
             }
-            Ok((output, Self::checkpoint(executor, network)))
+            let output = result?;
+            let single = executor.single;
+            match Self::checkpoint(executor, network) {
+                Ok(checkpoint) => Ok((output, checkpoint)),
+                Err(reason) if single => panic!("{reason}"),
+                Err(reason) => Err(Failure::Message(reason)),
+            }
         })
         .unwrap_or_else(|failure| failure.raise())
     }
@@ -1270,7 +1286,10 @@ impl Runner {
         network_checkpoint
     }
 
-    fn checkpoint(executor: Arc<Executor>, network: NetworkCheckpoint) -> Checkpoint {
+    fn checkpoint(
+        executor: Arc<Executor>,
+        network: NetworkCheckpoint,
+    ) -> Result<Checkpoint, &'static str> {
         // A worker claimed before retirement must have finished by the end of cancellation.
         let hosts = take(&mut *executor.hosts.lock())
             .into_iter()
@@ -1283,19 +1302,15 @@ impl Runner {
             })
             .collect();
 
-        // Assert the context doesn't escape the start() function (behavior
-        // is undefined in this case)
-        assert!(
-            Arc::weak_count(&executor) == 0,
-            "executor still has weak references"
-        );
-
-        // Extract the executor from the Arc
-        let executor = Arc::into_inner(executor).expect("executor still has strong references");
+        // A context or controller cannot escape the run.
+        if Arc::weak_count(&executor) != 0 {
+            return Err("executor still has weak references");
+        }
+        let executor = Arc::into_inner(executor).ok_or("executor still has strong references")?;
 
         // Include admitted worker operations and single-host cleanup draws.
         // Detach the digest so surviving handles cannot change the checkpoint.
-        Checkpoint {
+        Ok(Checkpoint {
             cycle: executor.cycle,
             deadline: executor.deadline,
             auditor: executor.auditor.detached_snapshot(),
@@ -1304,7 +1319,7 @@ impl Runner {
             default_storage_fault_cfg: executor.default_storage_fault_cfg,
             hosts,
             network,
-        }
+        })
     }
 }
 
@@ -1347,7 +1362,8 @@ impl Task {
     fn cancel(&self) {
         if let Mode::Work(future) = &self.mode {
             let retired = future.lock().take();
-            drop(retired);
+            // Abort before unwinding the sweep could destroy another task.
+            guard::run(|| drop(retired));
         }
     }
 }
@@ -1692,11 +1708,13 @@ impl Host {
     /// Restarts this host from its durable storage snapshot, crashing it first if running.
     ///
     /// Preserves durable storage, [`FaultConfig`], and DNS mappings while resetting tasks,
-    /// network state, metrics, and shutdown signals.
+    /// network state, metrics, shutdown signals and panic watches.
     ///
     /// # Panics
     ///
-    /// Panics from a task on this host, during its crash or during runtime teardown.
+    /// Panics if called by a task on this host, while another thread is crashing
+    /// the host, or once the runtime starts retiring. A panic escaping a task
+    /// destructor during the crash aborts the process.
     pub fn restart(&self) -> Context {
         let executor = self.executor();
 
@@ -1923,10 +1941,10 @@ impl crate::Spawner for Context {
             let (task, handle): (BoxFuture<'static, std::thread::Result<()>>, _) =
                 if executor.single {
                     let (task, handle) = Handle::init(future, metric, parent);
-                    (Box::pin(guard::task(task).map(Ok)), handle)
+                    (Box::pin(task.map(Ok)), handle)
                 } else {
                     let (task, handle) = Handle::init_world(future, metric, parent);
-                    (Box::pin(guard::task(task)), handle)
+                    (Box::pin(task), handle)
                 };
             executor.register_task(label, Some(host), Mode::Work(Mutex::new(Some(task))));
             handle
