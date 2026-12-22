@@ -80,7 +80,7 @@ use crate::{
     },
 };
 use commonware_formatting::{from_hex, hex};
-use commonware_utils::{NonZeroDuration, Widen, sync::Mutex};
+use commonware_utils::{NonZeroDuration, Widen, channel::oneshot};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
@@ -89,15 +89,15 @@ use open::Shared;
 use pool::Pool;
 use std::{
     fs::{self, File},
-    future::{Future, poll_fn},
+    future::Future,
     io::{Error as IoError, ErrorKind},
     num::NonZeroU32,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Weak},
-    task::{Context, Poll, Waker},
+    sync::Arc,
+    task::{Context, Poll},
 };
 
 pub(crate) mod open;
@@ -125,9 +125,9 @@ pub struct Config {
 /// A blob removal releases the directory turn before closing the file held across unlink.
 /// It returns after that close. Other handles or links can still keep the file's space in use.
 ///
-/// A successful open can help drain a backlog of closes. It releases its turn, closes one
-/// file, then wakes its caller. On descriptor exhaustion a worker can also run a queued close
-/// or wait for an in-progress close during its turn. Retries are bounded because another
+/// After delivering an open and releasing the directory turn, a worker can help drain a
+/// backlog by closing one file. On descriptor exhaustion it can also run a queued close or
+/// wait for an in-progress close during its turn. Retries are bounded because another
 /// caller can take the released descriptor.
 ///
 /// Errors from a durability barrier during content sync, or from the filesystem write of a
@@ -146,47 +146,6 @@ pub struct Storage {
     hold: Arc<Hold>,
     /// The live open of each blob and the debt its dropped handles left behind.
     pending: Arc<Pending>,
-}
-
-/// A directory job's result, published separately from waking its caller.
-///
-/// An open must publish or discard its blob before releasing the turn, or the next
-/// opener could get [Error::BlobAlreadyOpen] for an abandoned blob. The caller's waker
-/// can submit more work, so it must run after release. A oneshot combines both steps.
-struct Reply<T> {
-    /// Published value, taken by the caller on its next poll.
-    result: Option<T>,
-    /// Waker from the caller's most recent pending poll.
-    waker: Option<Waker>,
-}
-
-impl<T> Reply<T> {
-    /// If the caller left, dropping the result here releases an undelivered
-    /// blob before a successor can see the name as already open.
-    fn publish(sender: Weak<Mutex<Self>>, result: T) -> Option<Waker> {
-        let reply = sender.upgrade()?;
-        let mut slot = reply.lock();
-        slot.result = Some(result);
-        slot.waker.take()
-    }
-
-    /// Clone and drop the observer's waker outside the lock. Either callback
-    /// can run arbitrary code, including another storage operation.
-    async fn receive(reply: Arc<Mutex<Self>>) -> T {
-        poll_fn(|cx| {
-            let waker = cx.waker().clone();
-            let mut slot = reply.lock();
-            if let Some(result) = slot.result.take() {
-                return Poll::Ready(result);
-            }
-
-            let old = slot.waker.replace(waker);
-            drop(slot);
-            drop(old);
-            Poll::Pending
-        })
-        .await
-    }
 }
 
 /// Files to reclaim on the current worker once the next directory job can start.
@@ -238,50 +197,37 @@ impl Storage {
         work: impl FnOnce(&Self, &mut Cleanup) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let storage = self.clone();
-        let reply = Arc::new(Mutex::new(Reply {
-            result: None,
-            waker: None,
-        }));
-
-        // Only the caller keeps the result slot alive.
-        let sender = Arc::downgrade(&reply);
+        let (send, receive) = oneshot::channel();
         self.pool.submit_ordered(move |turn| {
             let mut cleanup = Cleanup::default();
             let result = catch_unwind(AssertUnwindSafe(|| work(&storage, &mut cleanup)));
 
-            let waker = if let Some(file) = cleanup.unlinked {
-                // A removal waits for its own close, but a queued successor
-                // can start on another worker while this one frees the blocks.
-                let _guard = storage.pool.reclaiming();
+            if let Some(file) = cleanup.unlinked {
+                // A removal waits for its own close, but the next directory
+                // job can start while this worker frees the blocks.
+                let guard = storage.pool.reclaiming();
                 turn.release();
 
                 #[cfg(test)]
                 storage.pending.before_close();
 
                 drop(file);
-                Reply::publish(sender, result)
-            } else {
-                // The caller may have cancelled an open since admission.
-                let waker = Reply::publish(sender, result);
+                drop(guard);
+                let _ = send.send(result);
+                return;
+            }
 
-                // Waking the opener before each close could let a loop of
-                // sequential opens tie up the whole pool with slow closes.
-                // A caller polled for another reason can still take the result.
-                if let Some((close, _guard)) = cleanup.reclaim {
-                    turn.release();
-                    close();
-                } else {
-                    drop(turn);
-                }
-                waker
-            };
+            // Send before releasing the turn. If the caller cancelled, the
+            // failed send drops the blob here so a retry can open the name.
+            let _ = send.send(result);
 
-            if let Some(waker) = waker {
-                waker.wake();
+            if let Some((close, _guard)) = cleanup.reclaim {
+                turn.release();
+                close();
             }
         })?;
 
-        match Reply::receive(reply).await {
+        match receive.await.map_err(|_| Error::Closed)? {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
         }
@@ -957,7 +903,7 @@ mod tests {
         },
         storage::{Header, Layout, shared, tests::run_storage_tests},
     };
-    use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, channel::oneshot};
+    use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, sync::Mutex};
     use futures::TryStreamExt as _;
     use std::{
         collections::VecDeque,
@@ -977,7 +923,6 @@ mod tests {
             atomic::{AtomicU64, Ordering},
             mpsc,
         },
-        task::Wake,
         thread,
         time::Duration,
     };
@@ -1226,35 +1171,26 @@ mod tests {
         }
     }
 
-    /// Waking a directory caller may immediately submit another operation.
-    /// Check the turn inside the waker, before the worker can return.
+    /// Dropping an open after delivery must release the blob even if the
+    /// caller never polled the result.
     #[test]
-    fn test_directory_notifies_after_releasing_turn() {
-        struct Observer(Arc<Pool>, mpsc::Sender<bool>);
-
-        impl Wake for Observer {
-            fn wake(self: Arc<Self>) {
-                self.1.send(self.0.has_turn()).unwrap();
-            }
-        }
-
+    fn test_drop_unobserved_open_releases_name() {
         let (storage, directory) = single_threaded_storage();
-        iouring::Runner::default().start(|_| async {
-            // Block the only worker until the observer has registered.
+        futures::executor::block_on(async {
+            // Queue the open without letting its first poll take the result.
             let release = storage.pool.pause().await;
-            let (send, receive) = mpsc::channel();
-            let waker = Waker::from(Arc::new(Observer(storage.pool.clone(), send)));
-            let mut open = pin!(storage.open("p", b"x"));
-            assert!(
-                open.as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-
-            // The observer checks the turn synchronously inside wake.
+            let mut open = Box::pin(storage.open("p", b"x"));
+            assert!(futures::poll!(&mut open).is_pending());
             release.send(()).unwrap();
-            assert!(!receive.recv_timeout(Duration::from_secs(10)).unwrap());
-            open.await.unwrap();
+
+            // The channel holds the first blob until the caller drops its receiver.
+            assert!(matches!(
+                storage.open("p", b"x").await,
+                Err(Error::BlobAlreadyOpen(..))
+            ));
+
+            drop(open);
+            storage.open("p", b"x").await.unwrap();
         });
 
         storage.shutdown();
@@ -1350,8 +1286,8 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// An open that helps drain the close queue must release its turn
-    /// before it reclaims a file. Leave a fourth worker free for the scan.
+    /// An opener can scan the directory while its storage worker is still
+    /// reclaiming a file from the close queue.
     #[test]
     fn test_scan_progress_during_open_reclamation() {
         let (storage, directory) = test_storage(NZU32!(4));
@@ -1370,24 +1306,25 @@ mod tests {
             }
         }
 
-        // Start the open without driving it again until the scan has finished.
-        let mut open = Box::pin(storage.open("p", b"x"));
-        let mut cx = Context::from_waker(Waker::noop());
-        let _ = open.as_mut().poll(&mut cx);
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        // A fourth worker can observe the new file while reclamation is paused.
+        // The opener needs its result and a free directory turn. A fourth
+        // worker can run the scan while the other three are closing files.
         let (send, result) = mpsc::channel();
         let other = storage.clone();
-        let scan = thread::spawn(move || {
-            let _ = send.send(futures::executor::block_on(other.scan("p")));
+        let caller = thread::spawn(move || {
+            let names = futures::executor::block_on(async {
+                let (_blob, _) = other.open("p", b"x").await?;
+                other.scan("p").await
+            });
+            let _ = send.send(names);
         });
+
+        // Hold all three closes until the scan finishes or times out.
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
         let names = result.recv_timeout(Duration::from_secs(3));
         drop(releases);
-        scan.join().unwrap();
+        caller.join().unwrap();
         assert_eq!(names.unwrap().unwrap(), [b"x".to_vec()]);
 
-        drop(open);
         storage.shutdown();
         fs::remove_dir_all(directory).unwrap();
     }

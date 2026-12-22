@@ -540,11 +540,6 @@ mod tests {
             Self::start(2, TIMEOUT)
         }
 
-        /// Whether a directory job currently owns the turn.
-        pub(crate) fn has_turn(&self) -> bool {
-            self.0.state.lock().waiting.is_some()
-        }
-
         /// Occupy a worker until the test releases it.
         pub(crate) async fn pause(&self) -> mpsc::Sender<()> {
             let (send, receive) = oneshot::channel();
