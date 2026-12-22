@@ -1541,21 +1541,24 @@ mod tests {
             });
 
             // A stream of foreign spawns gives both workers readings of their
-            // long polls, so their forced looks are paced before the burst.
+            // long polls, so their forced looks are paced before the burst. The
+            // root awaits the producer rather than joining it, so worker zero
+            // polls its requeuer and takes readings meanwhile.
             let warmup = context.child("warmup");
-            let handles = thread::spawn(move || {
-                (0..WARMUP)
+            let (done, finished) = oneshot::channel();
+            let producer = thread::spawn(move || {
+                let handles: Vec<_> = (0..WARMUP)
                     .map(|_| {
                         thread::sleep(Duration::from_micros(500));
                         warmup.child("foreign").spawn(|_| async {})
                     })
-                    .collect::<Vec<_>>()
-            })
-            .join()
-            .unwrap();
-            for handle in handles {
+                    .collect();
+                assert!(done.send(handles).is_ok(), "the root awaits the handles");
+            });
+            for handle in finished.await.unwrap() {
                 handle.await.unwrap();
             }
+            producer.join().unwrap();
 
             thread::spawn(move || {
                 for sender in senders {
