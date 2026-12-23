@@ -680,7 +680,8 @@ impl<C: Cipher, O: Sink> crate::Sender for Sender<C, O> {
         Self::send(self, message).await
     }
 
-    async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
+    /// Every message takes a record of its own, so `_limit` has no effect.
+    async fn send_many<I>(&mut self, messages: I, _limit: u32) -> Result<(), Self::Error>
     where
         I: IntoIterator + Send,
         I::Item: Into<IoBufs> + Send,
