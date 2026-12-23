@@ -3,7 +3,7 @@ use commonware_bridge::{
     APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, CertificateVerifier, INDEXER_NAMESPACE, MAILBOX_SIZE,
     MAX_MESSAGE_SIZE, P2P_SUFFIX, application,
 };
-use commonware_codec::{Decode, DecodeExt};
+use commonware_codec::{Decode, DecodeExt, FixedSize as _};
 use commonware_consensus::{
     simplex::{
         self, Engine, Floor, ForwardPolicy, SkipPolicy, elector::RoundRobin,
@@ -186,10 +186,14 @@ fn main() {
         NZDuration!(Duration::from_secs(5)),
     );
 
-    // Configure the network, sized for consensus messages
+    // Configure the network, sized for consensus and peer discovery messages
     let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
     let payload = simplex::max_payload_size::<Scheme<ed25519::PublicKey, MinSig>, sha256::Digest>(
         participants,
+    );
+    let gossip = authenticated::discovery::min_message_size::<ed25519::PublicKey>(
+        max_peers_per_set,
+        ed25519::Signature::SIZE,
     );
     let p2p_cfg = authenticated::discovery::Config::local(
         upgrader,
@@ -198,7 +202,7 @@ fn main() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         bootstrapper_identities.clone(),
         max_peers_per_set,
-        max_message_size([payload]),
+        max_message_size([payload, gossip]),
         MAILBOX_SIZE,
     );
 

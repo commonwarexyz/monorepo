@@ -273,13 +273,14 @@
 //! configured bootstrappers, but only primary peers have a bit in a set's `BitVec`.
 //!
 //! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
-//! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
-//! selects a random subset of these known records (up to `peer_gossip_max_count`) and sends them
-//! back in a `Payload::Peers` or `Payload::NamedPeers` message. To save bandwidth, peers will only
-//! gossip records for peers that they currently have a connection with. This prevents them from
-//! repeatedly sending records that they cannot verify are still valid. A peer shares its own
-//! record without that condition, signed with the key the set gives it. It shares none for a set
-//! that gives it a key it does not hold, and still shares it for the other sets.
+//! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it selects
+//! a random subset of these known records and sends them back in a `Payload::Peers` or
+//! `Payload::NamedPeers` message. The subset holds at most `peer_gossip_max_count` records and fits
+//! `max_message_size`. To save bandwidth, peers will only gossip records for peers that they
+//! currently have a connection with. This prevents them from repeatedly sending records that they
+//! cannot verify are still valid. A peer shares its own record without that condition, signed with
+//! the key the set gives it. It shares none for a set that gives it a key it does not hold, and
+//! still shares it for the other sets.
 //!
 //! A node signs the same address and startup timestamp under each of its suites. A relay may
 //! learn of a restart under just one suite, for example from a greeting. Even if the address
@@ -560,8 +561,7 @@
 //! //
 //! // In production, use a more conservative configuration like `Config::recommended`.
 //! //
-//! // This limit covers application payloads alone. The network also sizes its frames for the
-//! // peer discovery message bound.
+//! // This limit covers application payloads and peer discovery messages.
 //! const MAX_MESSAGE_SIZE: u32 = 16 * 1_024; // 16KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let p2p_cfg = discovery::Config::local(
@@ -625,7 +625,7 @@ pub use crate::authenticated::{
     max_size,
 };
 pub use actors::tracker::Oracle;
-pub use config::{Bootstrapper, Config};
+pub use config::{Bootstrapper, Config, min_message_size};
 pub use network::Network;
 
 /// Signature formats configured at startup. Each peer set can use any supported format.
@@ -853,6 +853,9 @@ mod tests {
     }
 
     const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
+
+    /// Smallest limit that fits an address record of an Ed25519 peer.
+    const MIN_MESSAGE_SIZE: u32 = 373;
 
     /// Ensure no message rate limiting occurred.
     ///
@@ -1331,24 +1334,22 @@ mod tests {
                 size,
             )
         };
-        for size in [0, limit] {
+        for size in [MIN_MESSAGE_SIZE, limit] {
             deterministic::Runner::default().start(|context| async move {
                 let _ = Network::new(context.child("network"), make_config(size));
             });
         }
     }
 
+    /// Discovery converges at the smallest limit, where a reply holds few of the records its
+    /// sender knows.
     #[test_traced]
-    fn test_discovery_below_max_gossip_size() {
+    fn test_discovery_at_min_message_size() {
         let executor = deterministic::Runner::timed(Duration::from_secs(120));
         executor.start(|context| async move {
-            // The payload limit fits only the public keys the peers send each other and sits below
-            // the gossip message bound, so discovery converges only because frames are sized for
-            // gossip.
-            let max_message_size = u32::try_from(ed25519::PublicKey::SIZE).unwrap();
             run_network(
                 context.child("network"),
-                max_message_size,
+                MIN_MESSAGE_SIZE,
                 3000,
                 25,
                 Mode::One,
@@ -1357,11 +1358,11 @@ mod tests {
         });
     }
 
-    /// A peer never delivers a payload above its own `max_message_size`, even when its frame,
-    /// sized for peer gossip, carries it.
+    /// A peer never delivers a payload above its own `max_message_size`, even when its frame has
+    /// room for it.
     #[test_traced]
     fn test_message_too_large_not_delivered() {
-        const LIMIT: u32 = 64;
+        const LIMIT: u32 = MIN_MESSAGE_SIZE;
         let base_port = 3000;
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|context| async move {
@@ -1374,13 +1375,10 @@ mod tests {
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
 
-            // Peer 1 admits payloads up to a limit whose data frame is smaller than its gossip
-            // message bound, and peer 0 admits larger ones.
+            // Peer 0 admits larger payloads than peer 1.
             let config0 = Config::test(signer0, socket0, Vec::new(), MAX_MESSAGE_SIZE);
             let config1 =
                 Config::test(signer1, socket1, vec![(pk0.clone(), socket0.into())], LIMIT);
-            let data_frame: usize = Widen::widen(LIMIT + MAX_PAYLOAD_OVERHEAD);
-            assert!(data_frame < config1.max_gossip_size(ed25519::Signature::SIZE));
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
             let (mut network1, mut oracle1) =
@@ -1407,8 +1405,8 @@ mod tests {
                 }
             }
 
-            // A payload one byte above peer 1's limit still fits peer 1's frame, but peer 1 never
-            // delivers it.
+            // The frame reserves the widest channel and length, so a payload one byte above peer
+            // 1's limit still fits it. Peer 1 never delivers that payload.
             let payload = vec![2u8; Widen::<usize>::widen(LIMIT) + 1];
             let deadline = context.current() + Duration::from_secs(5);
             while context.current() < deadline {
@@ -1445,7 +1443,7 @@ mod tests {
         // Configure test
         let base_port = 3000;
         let n: usize = 2;
-        let max_message_size: u32 = 64;
+        let max_message_size = MIN_MESSAGE_SIZE;
 
         // Initialize context
         let executor = deterministic::Runner::seeded(0);
@@ -1469,8 +1467,6 @@ mod tests {
                 Vec::new(),
                 max_message_size,
             );
-            let data_frame: usize = Widen::widen(max_message_size + MAX_PAYLOAD_OVERHEAD);
-            assert!(data_frame < config.max_gossip_size(ed25519::Signature::SIZE));
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
@@ -1482,7 +1478,7 @@ mod tests {
             // Wait to connect to all peers, and then send messages to everyone
             network.start();
 
-            // Create a random message above the limit that fits the frame sized for peer gossip
+            // Create a random message above the limit that still fits a frame
             let mut msg = vec![0u8; Widen::<usize>::widen(max_message_size) + 1];
             context.fill_bytes(&mut msg[..]);
 
