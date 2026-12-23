@@ -927,4 +927,73 @@ mod tests {
             aes_rounds(simd);
         }
     }
+
+    struct ZeroUpperLiveOp {
+        w0: [u32; 16],
+        w1: [u32; 16],
+        l0: [u64; 8],
+        l1: [u64; 8],
+        q0: [u32; 4],
+        q1: [u32; 4],
+    }
+
+    impl<S: crate::Simd> crate::Operation<S> for &ZeroUpperLiveOp {
+        type Output = ([u32; 16], [u64; 8], [u32; 4]);
+
+        fn portable(self, _simd: S) -> Self::Output {
+            unreachable!("only executed on X86V4C profiles")
+        }
+
+        #[inline(always)]
+        fn x86_v4c(self, simd: S) -> Self::Output
+        where
+            S: X86V4C,
+        {
+            let vw = simd.u32_rotate_right::<11>(simd.u32_add(
+                simd.u32_load(&self.w0),
+                simd.u32_load(&self.w1),
+            ));
+            let vl = simd.u64_xor(simd.u64_load(&self.l0), simd.u64_load(&self.l1));
+            let vq = simd.u32x4_add(simd.u32x4_load(&self.q0), simd.u32x4_load(&self.q1));
+            simd.zero_upper();
+            let mut out_w = [0u32; 16];
+            let mut out_l = [0u64; 8];
+            let mut out_q = [0u32; 4];
+            simd.u32_store(simd.u32_xor(vw, simd.u32_load(&self.w1)), &mut out_w);
+            simd.u64_store(simd.u64_add(vl, simd.u64_load(&self.l0)), &mut out_l);
+            simd.u32x4_store(simd.u32x4_xor(vq, simd.u32x4_load(&self.q1)), &mut out_q);
+            (out_w, out_l, out_q)
+        }
+    }
+
+    fn zero_upper_fixture() -> ZeroUpperLiveOp {
+        ZeroUpperLiveOp {
+            w0: array::from_fn(|i| 0x1357_9bdfu32.wrapping_mul((i + 1) as u32)),
+            w1: array::from_fn(|i| 0x2468_ace0u32.wrapping_add((i * 17) as u32)),
+            l0: array::from_fn(|i| 0x0123_4567_89ab_cdefu64.rotate_left((i * 7) as u32)),
+            l1: array::from_fn(|i| 0xfedc_ba98_7654_3210u64.wrapping_add(i as u64 * 29)),
+            q0: [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888],
+            q1: [0x9999_aaaa, 0xbbbb_cccc, 0xdddd_eeee, 0xffff_0001],
+        }
+    }
+
+    #[test]
+    fn zero_upper_preserves_live_vectors() {
+        let op = zero_upper_fixture();
+        let (got_w, got_l, got_q) = EmulatedX86V4C.execute(&op);
+        let exp_w: [u32; 16] =
+            array::from_fn(|i| op.w0[i].wrapping_add(op.w1[i]).rotate_right(11) ^ op.w1[i]);
+        let exp_l: [u64; 8] = array::from_fn(|i| (op.l0[i] ^ op.l1[i]).wrapping_add(op.l0[i]));
+        let exp_q: [u32; 4] = array::from_fn(|i| op.q0[i].wrapping_add(op.q1[i]) ^ op.q1[i]);
+        assert_eq!((got_w, got_l, got_q), (exp_w, exp_l, exp_q));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn native_zero_upper_preserves_live_vectors() {
+        if let Some(simd) = NativeX86V4C::new() {
+            let op = zero_upper_fixture();
+            assert_eq!(simd.execute(&op), EmulatedX86V4C.execute(&op));
+        }
+    }
 }

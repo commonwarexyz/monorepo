@@ -112,14 +112,14 @@ impl<S: Simd, const WORDS: usize, const GROUPS: usize> KeyedBlocks<S, WORDS, GRO
 ///
 /// Words `0..15 - PREFIX` are zero, words `15 - PREFIX..15` hold `prefix`, and word 15 varies
 /// per call. All of round zero except the final half-G consuming word 15 is precomputed once.
-pub struct KeyedCounterBlocks<S: Simd, const PREFIX: usize, const GROUPS: usize = 1> {
+pub struct KeyedCounterBlocks<S: Simd, const PREFIX: usize> {
     simd: S,
     key: [S::U32; 8],
     prefix: [S::U32; PREFIX],
     initial: [S::U32; 16],
 }
 
-impl<S: Simd, const PREFIX: usize, const GROUPS: usize> KeyedCounterBlocks<S, PREFIX, GROUPS> {
+impl<S: Simd, const PREFIX: usize> KeyedCounterBlocks<S, PREFIX> {
     /// Prepares the constant key and `PREFIX` message words (`1 <= PREFIX <= 7`).
     #[inline(always)]
     pub fn new(simd: S, key: [S::U32; 8], prefix: [S::U32; PREFIX]) -> Self {
@@ -157,8 +157,12 @@ impl<S: Simd, const PREFIX: usize, const GROUPS: usize> KeyedCounterBlocks<S, PR
 
     /// Returns the first 64 output bytes per message for `GROUPS` vectors of counter words.
     #[inline(always)]
-    pub fn hash(&self, counters: &[S::U32; GROUPS]) -> [[S::U32; 16]; GROUPS] {
-        self.simd.execute(CompressCounter(self, counters))
+    pub fn hash<const GROUPS: usize>(
+        &self,
+        counters: &[S::U32; GROUPS],
+    ) -> [[S::U32; 16]; GROUPS] {
+        self.simd
+            .execute(CompressCounter::<S, PREFIX, GROUPS>(self, counters))
     }
 }
 
@@ -173,7 +177,7 @@ struct CompressPrefix<'a, S: Simd, const W: usize, const G: usize, const OUT: us
 );
 
 struct CompressCounter<'a, S: Simd, const P: usize, const G: usize>(
-    &'a KeyedCounterBlocks<S, P, G>,
+    &'a KeyedCounterBlocks<S, P>,
     &'a [S::U32; G],
 );
 
@@ -434,12 +438,12 @@ mod tests {
         let prefix_words: [u32; P] = array::from_fn(|i| 0x5566_7788u32.wrapping_mul((i + 3) as u32));
         let key_vecs = key_words.map(|w| simd.u32_splat(w));
         let prefix_vecs = prefix_words.map(|w| simd.u32_splat(w));
-        let kernel = KeyedCounterBlocks::<S, P, G>::new(simd, key_vecs, prefix_vecs);
+        let kernel = KeyedCounterBlocks::<S, P>::new(simd, key_vecs, prefix_vecs);
 
         let counters: [[u32; 16]; G] =
             array::from_fn(|g| array::from_fn(|lane| (g * 16 + lane) as u32 + 7));
         let counter_vecs = counters.map(|row| simd.u32_load(&row));
-        let output = kernel.hash(&counter_vecs);
+        let output = kernel.hash::<G>(&counter_vecs);
         let key_bytes: [[u8; 4]; 8] = key_words.map(u32::to_le_bytes);
 
         for g in 0..G {
@@ -483,8 +487,12 @@ mod tests {
             compare::<_, 5, 2>(simd);
             compare::<_, 6, 1>(simd);
             compare::<_, 8, 2>(simd);
+
+            // The ninth suffix word is the first to affect the initial columns.
             compare::<_, 9, 1>(simd);
             compare::<_, 16, 1>(simd);
+            compare_counter::<_, 1, 1>(simd);
+            compare_counter::<_, 3, 0>(simd);
             compare_counter::<_, 3, 1>(simd);
             compare_counter::<_, 3, 2>(simd);
             compare_counter::<_, 5, 1>(simd);
