@@ -1,9 +1,8 @@
 //! Repair signing evidence before Marshal verifies a proof.
 //!
 //! Use [Generic::marshal_preflight] for a native segment. A boundary carries
-//! two proofs that can use different signature suites. Build a check for each
-//! side that uses refreshable keys. If both do, combine [Request::closing_preflight]
-//! and [Request::witness_preflight] with [crate::wots_c::both] and pass the result
+//! two proofs that can use different signature suites. Use [Request::preflight]
+//! if both use refreshable keys, or else the check of the side that does. Pass it
 //! to [Repair::new](crate::wots_c::Repair::new) around the resolver consumer.
 //! Start the resolver with [Engine::new_with_source](commonware_resolver::p2p::Engine::new_with_source).
 
@@ -19,7 +18,7 @@ use crate::{
         types::{Artifact, Lqc, SignedTransactionBlock},
     },
     types::Epoch,
-    wots_c::{Error, Mailbox, Manifest, Preflight, References, RepairCheck},
+    wots_c::{Error, Mailbox, Manifest, Preflight, References, RepairCheck, join},
 };
 use bytes::Bytes;
 use commonware_codec::{Decode, DecodeExt, ReadExt};
@@ -50,6 +49,19 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             refs.attestation(block.attestation())?;
         }
         self.ordinary().catalog().export(&refs)
+    }
+
+    /// Checks what `proof` from `source` needs before it can be verified.
+    fn check_proof<H: Hasher>(
+        &self,
+        mailbox: &Mailbox<P, E, V>,
+        source: &P,
+        proof: Lqc<Scheme<P, E, V>, H::Digest>,
+    ) -> Option<RepairCheck> {
+        self.references::<H>(&Artifact::Lqc(proof))
+            .map_or(Some(RepairCheck::Invalid), |refs| {
+                mailbox.preflight(source, refs)
+            })
     }
 
     /// Builds the resolver check for exact and history-bearing L-QC responses.
@@ -91,7 +103,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                         Lqc::decode_cfg(value.clone(), &codec).ok()?
                     }
                 };
-                mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(lqc)).ok()?)
+                scheme.check_proof::<H>(&mailbox, source, lqc)
             },
         ))
     }
@@ -99,34 +111,23 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
 
 impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
     /// Both sides are fetched by the outgoing epoch, even when the witness
-    /// uses a different committee, geometry or WOTS+C variant.
-    fn proof_preflight<P: PublicKey, E: EpochConfig, V: Variant>(
+    /// uses a different committee, geometry or WOTS+C variant. A pair that does
+    /// not answer the request asks for no manifests.
+    fn preflight_with<P: 'static>(
         &self,
-        scheme: &Generic<Scheme<P, E, V>>,
-        mailbox: &Mailbox<P, E, V>,
-        select: impl Fn(Pair<S, N, H::Digest>) -> Lqc<Scheme<P, E, V>, H::Digest>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<Preflight<P, U64>, Error> {
-        let verifier = scheme.public_for(mailbox)?;
-        let mailbox = mailbox.clone();
+        check: impl Fn(&P, Pair<S, N, H::Digest>) -> Option<RepairCheck> + Send + Sync + 'static,
+    ) -> Preflight<P, U64> {
         let epoch = U64::from(self.current.epoch());
         let answer = self.answer();
-        Ok(Box::new(move |source, key, value| {
+        Box::new(move |source, key, value| {
             if *key != epoch {
                 return None;
             }
-            // A pair that does not answer the request asks for no manifests.
             answer
                 .split(value.clone())
                 .and_then(|(close, witness)| answer.open::<H, S, N>(close, witness))
-                .ok()
-                .and_then(|pair| verifier.references::<H>(&Artifact::Lqc(select(pair))).ok())
-                .map_or(Some(RepairCheck::Invalid), |refs| {
-                    mailbox.preflight(source, refs)
-                })
-        }))
+                .map_or(Some(RepairCheck::Invalid), |pair| check(source, pair))
+        })
     }
 }
 
@@ -136,12 +137,15 @@ impl<H: Hasher, P: PublicKey, E: EpochConfig, V: Variant, N: Suite>
     /// Resolves the closing L-QC's manifests from the boundary supplier.
     ///
     /// Use the outgoing committee's mailbox. If the successor also uses
-    /// refreshable keys, combine this check with [Request::witness_preflight].
+    /// refreshable keys, call [Request::preflight].
     pub fn closing_preflight(
         &self,
         mailbox: &Mailbox<P, E, V>,
     ) -> Result<Preflight<P, U64>, Error> {
-        self.proof_preflight(self.current, mailbox, |(closing, _)| closing)
+        let (scheme, mailbox) = (self.current.public_for(mailbox)?, mailbox.clone());
+        Ok(self.preflight_with(move |source, (closing, _)| {
+            scheme.check_proof::<H>(&mailbox, source, closing)
+        }))
     }
 }
 
@@ -156,7 +160,32 @@ impl<H: Hasher, S: Suite, P: PublicKey, E: EpochConfig, V: Variant>
         &self,
         mailbox: &Mailbox<P, E, V>,
     ) -> Result<Preflight<P, U64>, Error> {
-        self.proof_preflight(&self.next, mailbox, |(_, witness)| witness)
+        let (scheme, mailbox) = (self.next.public_for(mailbox)?, mailbox.clone());
+        Ok(self.preflight_with(move |source, (_, witness)| {
+            scheme.check_proof::<H>(&mailbox, source, witness)
+        }))
+    }
+}
+
+impl<H: Hasher, P: PublicKey, E: EpochConfig, V: Variant, F: EpochConfig, U: Variant>
+    Request<'_, H, Scheme<P, E, V>, Scheme<P, F, U>>
+{
+    /// Resolves the manifests of both sides when both committees use
+    /// refreshable keys, with each committee's own mailbox.
+    pub fn preflight(
+        &self,
+        closing: &Mailbox<P, E, V>,
+        witness: &Mailbox<P, F, U>,
+    ) -> Result<Preflight<P, U64>, Error> {
+        let current = self.current.public_for(closing)?;
+        let next = self.next.public_for(witness)?;
+        let mailboxes = (closing.clone(), witness.clone());
+        Ok(self.preflight_with(move |source, (closing, witness)| {
+            join(
+                current.check_proof::<H>(&mailboxes.0, source, closing),
+                next.check_proof::<H>(&mailboxes.1, source, witness),
+            )
+        }))
     }
 }
 
@@ -190,6 +219,7 @@ mod tests {
                 certificate,
                 source,
                 reader,
+                offline,
                 ..
             } = cold::payment(ctx.child("forests")).await;
             let report =
@@ -293,6 +323,25 @@ mod tests {
             );
             assert!(check(&source, &key, &bytes).is_none());
             assert!(evidence(&source, &artifact).is_none());
+
+            // The last forest arrives right after the verifier misses it. The
+            // attempt still counts as cold, and the next one succeeds.
+            let public = signer.ordinary().catalog();
+            offline.import(voting, manifest.as_ref().clone()).unwrap();
+            let embedded = refs.iter().find(|(_, id)| *id != voting).unwrap().1;
+            let embedded = public.manifest(embedded).unwrap();
+            *offline.late.lock() = Some(embedded.as_ref().clone());
+            let racing = Multimmit::verifier(protocol.parameters(), offline).unwrap();
+            let mut racing = SchemeVerifier::new(ctx.child("racing"), racing, Sequential);
+            assert!(matches!(
+                LqcVerifier::<Sha256, _>::verify(&mut racing, &proof.lqc).await,
+                Err(InvalidLqc::Unresolved)
+            ));
+            assert!(
+                LqcVerifier::<Sha256, _>::verify(&mut racing, &proof.lqc)
+                    .await
+                    .is_ok()
+            );
         });
     }
 }

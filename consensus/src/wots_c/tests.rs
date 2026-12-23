@@ -1091,7 +1091,6 @@ fn check_data_batch(lease: usize) {
         let mut limits = config("hot");
         limits.control_reserve = 14;
         limits.lease = NZUsize!(lease);
-        limits.lease = NZUsize!(lease);
         let (actor, _) = Actor::open(ctx.child("service"), limits, catalog, Sequential)
             .await
             .unwrap();
@@ -1762,32 +1761,19 @@ fn a_response_settles_the_owner_of_a_misattributed_forest() {
 #[test]
 fn paired_repairs_require_both_halves_and_preserve_proven_faults() {
     runner().start(|_| async move {
-        let check = |status| -> Preflight<P, ()> {
-            Box::new(move |_, _, _| {
-                Some(RepairCheck::Pending(Box::pin(std::future::ready(status))))
-            })
+        use RepairStatus::{Invalid, Ready, Unavailable};
+        let half = |status| {
+            Some(RepairCheck::Pending(
+                Box::pin(std::future::ready(status)) as Pending
+            ))
         };
         for (first, second, expected) in [
-            (
-                RepairStatus::Ready,
-                RepairStatus::Ready,
-                RepairStatus::Ready,
-            ),
-            (
-                RepairStatus::Ready,
-                RepairStatus::Unavailable,
-                RepairStatus::Unavailable,
-            ),
-            (
-                RepairStatus::Invalid,
-                RepairStatus::Unavailable,
-                RepairStatus::Invalid,
-            ),
+            (Ready, Ready, Ready),
+            (Ready, Unavailable, Unavailable),
+            (Invalid, Unavailable, Invalid),
         ] {
             for (left, right) in [(first, second), (second, first)] {
-                let combined = both(check(left), check(right));
-                let Some(RepairCheck::Pending(repair)) = combined(&id(3), &(), &Default::default())
-                else {
+                let Some(RepairCheck::Pending(repair)) = join(half(left), half(right)) else {
                     panic!("both halves require repair");
                 };
                 assert_eq!(repair.await, expected);
@@ -1865,18 +1851,11 @@ fn known_wrong_owner_never_triggers_discovery() {
         ));
         let mut wrong = References::default();
         wrong.insert(other, renewed).unwrap();
-        let check = |refs: References| -> Preflight<P, ()> {
-            let inbox = inbox.clone();
-            Box::new(move |peer, _, _| inbox.preflight(peer, refs.clone()))
-        };
-        for (left, right) in [
-            (check(wrong.clone()), check(unknown.clone())),
-            (check(unknown), check(wrong)),
-        ] {
-            let combined = both(left, right);
+        let check = |refs: &References| inbox.preflight(&id(3), refs.clone());
+        for (left, right) in [(&wrong, &unknown), (&unknown, &wrong)] {
             // No future is polled and no discovery credit can be spent.
             assert!(matches!(
-                combined(&id(3), &(), &Default::default()),
+                join(check(left), check(right)),
                 Some(RepairCheck::Invalid)
             ));
         }

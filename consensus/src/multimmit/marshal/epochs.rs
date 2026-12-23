@@ -150,10 +150,11 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         strategy: &T,
     ) -> Result<Proof<H::Digest>, Error> {
         let proof = self.decode(bytes.clone())?;
+        let unverified = Error::unverified::<H, S>(&self.scheme, || Artifact::Lqc(proof.clone()));
         let id = self
             .scheme
             .verify_standalone_lqc::<H>(&mut rng, &proof, strategy)
-            .ok_or_else(|| Error::unverified::<H, S>(&self.scheme, Artifact::Lqc(proof.clone())))?;
+            .ok_or(unverified)?;
         if proof.leader().predecessor() != self.protocol.predecessor() {
             return Err(Error::Conflict);
         }
@@ -208,14 +209,13 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         {
             return Err(Error::Proof);
         }
+        let unverified =
+            Error::unverified::<H, S>(&self.scheme, || Artifact::TransactionBlock(block.clone()));
         if !self
             .scheme
             .verify_transaction_block(&mut rng, &block, strategy)
         {
-            return Err(Error::unverified::<H, S>(
-                &self.scheme,
-                Artifact::TransactionBlock(block),
-            ));
+            return Err(unverified);
         }
         Ok(block.header().clone())
     }

@@ -52,9 +52,8 @@
 //!    Marshal, wrap the resolver consumer in [`Repair`] with a separate
 //!    [`Preflight`]. Otherwise Marshal asks again for a proof it cannot check,
 //!    without blaming the supplier, until the forest arrives some other way.
-//!    Combine both sides of a cross-epoch proof with [`both`]. Resolve an
-//!    object's [`References`] before calling synchronous verification so a
-//!    local miss cannot be mistaken for a bad signature.
+//!    Resolve an object's [`References`] before calling synchronous
+//!    verification so a local miss cannot be mistaken for a bad signature.
 //! 5. Stop the voter before sealing an epoch. Keep the service running through
 //!    any outstanding signing or reopen the writer with [`Actor::start_local`].
 //!    Before retirement, use [`Catalog::export`] to copy each retained object's
@@ -127,8 +126,8 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_storage::Error as StorageError;
 use commonware_utils::NZU32;
-pub use gate::{Gate, References, both};
-pub(crate) use gate::{Parked, Pending};
+pub use gate::{Gate, References};
+pub(crate) use gate::{Parked, Pending, join};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
 use std::num::NonZeroU32;
@@ -179,7 +178,7 @@ pub enum Error {
     /// The refresh service has stopped without a failure.
     #[error("refresh service stopped")]
     Closed,
-    /// Signing state is missing, mismatched, exhausted or corrupted, or its storage failed.
+    /// Signing state is missing, mismatched or corrupted, or its storage failed.
     /// Stop the validator.
     #[error("signing authority unavailable")]
     Fenced,

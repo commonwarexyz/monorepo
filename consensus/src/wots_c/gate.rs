@@ -4,11 +4,9 @@
 //! invalid signature. [`Gate`] wraps a P2P [`Receiver`] to inspect incoming
 //! frames, pass warm or malformed frames straight through, and park cold frames
 //! while requesting their missing manifests from the authenticated sender.
-//! [`Preflight`] provides the same repair boundary for matched resolver replies.
+//! [`super::Preflight`] provides the same repair boundary for matched resolver replies.
 
-use super::{
-    Catalog, Certificate, Error, ForestId, Mailbox, Preflight, RepairCheck, RepairStatus, Signature,
-};
+use super::{Catalog, Certificate, Error, ForestId, Mailbox, RepairCheck, RepairStatus, Signature};
 use commonware_cryptography::{
     PublicKey,
     certificate::{Attestation, Attester},
@@ -18,7 +16,11 @@ use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
 use commonware_utils::{Array, Participant, futures::Pool};
-use futures::{StreamExt as _, TryStreamExt as _, future::BoxFuture, stream};
+use futures::{
+    StreamExt as _, TryStreamExt as _,
+    future::{self, BoxFuture},
+    stream,
+};
 use std::{collections::BTreeMap, fmt, future::pending, num::NonZeroUsize};
 
 /// Forests needed to verify an object, each with the participant that signed under it.
@@ -72,38 +74,27 @@ impl References {
     }
 }
 
-/// Combines two [`Preflight`] callbacks so both halves of a cross-epoch proof repair.
+/// Combines the repairs of two halves that the consumer judges as one proof.
 ///
-/// The consumer judges the pair as one proof. A proven mismatch on either
-/// side takes precedence over missing material on the other.
-pub fn both<P: PublicKey, K: 'static>(
-    left: Preflight<P, K>,
-    right: Preflight<P, K>,
-) -> Preflight<P, K> {
-    Box::new(
-        move |peer, key, bytes| match (left(peer, key, bytes), right(peer, key, bytes)) {
-            (Some(RepairCheck::Invalid), _) | (_, Some(RepairCheck::Invalid)) => {
-                Some(RepairCheck::Invalid)
-            }
-            (Some(RepairCheck::Pending(mut a)), Some(RepairCheck::Pending(mut b))) => {
-                Some(RepairCheck::Pending(Box::pin(async move {
-                    let (first, remaining) = select! {
-                        status = &mut a => (status, b),
-                        status = &mut b => (status, a),
-                    };
-                    match first {
-                        RepairStatus::Invalid => RepairStatus::Invalid,
-                        RepairStatus::Ready => remaining.await,
-                        RepairStatus::Unavailable => match remaining.await {
-                            RepairStatus::Invalid => RepairStatus::Invalid,
-                            _ => RepairStatus::Unavailable,
-                        },
+/// A proven mismatch in either half takes precedence over missing material in the other.
+pub(crate) fn join(left: Option<RepairCheck>, right: Option<RepairCheck>) -> Option<RepairCheck> {
+    match (left, right) {
+        (Some(RepairCheck::Invalid), _) | (_, Some(RepairCheck::Invalid)) => {
+            Some(RepairCheck::Invalid)
+        }
+        (Some(RepairCheck::Pending(left)), Some(RepairCheck::Pending(right))) => {
+            Some(RepairCheck::Pending(Box::pin(async move {
+                match future::join(left, right).await {
+                    (RepairStatus::Invalid, _) | (_, RepairStatus::Invalid) => {
+                        RepairStatus::Invalid
                     }
-                })))
-            }
-            (a, b) => a.or(b),
-        },
-    )
+                    (RepairStatus::Ready, RepairStatus::Ready) => RepairStatus::Ready,
+                    _ => RepairStatus::Unavailable,
+                }
+            })))
+        }
+        (left, right) => left.or(right),
+    }
 }
 
 type Inspect<P> = Box<dyn Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync>;
@@ -154,6 +145,7 @@ impl<P: Array, T: Send + 'static> Parked<P, T> {
     ///
     /// Never resolves while the pool is empty. Cancellation loses no message.
     pub(crate) async fn next(&mut self) -> T {
+        // Polling an empty pool would still wake the task once.
         while !self.pending.is_empty() {
             let (source, message) = self.pending.next_completed().await;
             let count = self.by_peer.get_mut(&source).expect("pending peer");
@@ -252,7 +244,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// first error if any required manifest cannot be obtained.
     pub async fn resolve(&self, source: &P, refs: &References) -> Result<(), Error> {
         stream::iter(refs.iter())
-            .filter(|&(issuer, id)| std::future::ready(!self.catalog.contains(issuer, id)))
             .map(|(issuer, id)| self.ensure(source.clone(), issuer, id))
             .buffer_unordered(self.parallelism)
             .try_for_each(|()| std::future::ready(Ok(())))

@@ -131,7 +131,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     ///
     /// Reads only the signatures. A forest known under another member needs no
     /// repair, and neither does a malformed signature, so verification judges both.
-    fn is_warm<D: Digest>(&self, artifact: &Artifact<Scheme<P, E, V>, D>) -> bool {
+    pub(crate) fn is_warm<D: Digest>(&self, artifact: &Artifact<Scheme<P, E, V>, D>) -> bool {
         let catalog = self.ordinary().catalog();
         let signed = |signature: &Lazy<Signature<E, V>>| {
             signature.get().is_none_or(|sig| catalog.knows(sig.forest))

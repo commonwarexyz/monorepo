@@ -405,8 +405,8 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// Returns whether judging `artifact` needs public material this verifier lacks, such as a
     /// signing forest from an earlier epoch.
     ///
-    /// Ask after a failed verification, before blaming the supplier. Return `false` if the
-    /// artifact is invalid whatever the missing material holds.
+    /// Ask before verifying, since the material can arrive meanwhile. Return `false` if the artifact
+    /// is invalid whatever the missing material holds.
     fn lacks_evidence<H: Hasher>(
         _scheme: &Generic<Self>,
         _artifact: &Artifact<Self, H::Digest>,

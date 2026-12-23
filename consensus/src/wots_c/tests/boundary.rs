@@ -35,7 +35,9 @@ struct Proof<V: Variant> {
     rival: Lqc<Suite<V>, Digest>,
     verifier: Generic<Suite<V>>,
     reader: Mailbox<P, E, V>,
-    forest: ForestId,
+    /// A catalog without a service, and the manifest it lacks.
+    offline: Arc<Catalog<P, E, V>>,
+    manifest: Manifest<E, V>,
 }
 
 pub(super) fn protocol<V: Variant>(epoch: u64, payments: bool) -> EpochProtocol<Digest> {
@@ -162,14 +164,12 @@ async fn proof<V: Variant>(
         panic!("expected one replacement forest")
     };
 
+    let catalog = || {
+        let roster = vec![(id(epoch), registration.clone())];
+        Catalog::new(Protocol::Multimmit, NS, protocol.epoch(), roster).unwrap()
+    };
     let endpoint = |name: &'static str, peer: P| {
-        let local = Catalog::new(
-            Protocol::Multimmit,
-            NS,
-            protocol.epoch(),
-            vec![(id(epoch), registration.clone())],
-        )
-        .unwrap();
+        let local = catalog();
         let context = ctx.child(name);
         async move {
             let (actor, mailbox) = Actor::open(
@@ -195,7 +195,8 @@ async fn proof<V: Variant>(
         rival,
         verifier,
         reader,
-        forest: manifest.id(),
+        offline: catalog(),
+        manifest: manifest.as_ref().clone(),
     }
 }
 
@@ -255,10 +256,7 @@ fn boundary_resolver_repairs_both_epochs_from_the_archive() {
             Suite::<WotsCBlake3W16>::verifier(next.parameters(), witness.reader.catalog().clone())
                 .unwrap();
         let request = Request::<Sha256, _, _>::new(&old, &current, &successor).unwrap();
-        let check = both(
-            request.closing_preflight(&closing.reader).unwrap(),
-            request.witness_preflight(&witness.reader).unwrap(),
-        );
+        let check = request.preflight(&closing.reader, &witness.reader).unwrap();
         // The successor names one close. Another one cannot spend a fetch.
         let pair = |close: &Lqc<M, Digest>| (close.encode(), witness.lqc.encode()).encode();
         let key = U64::new(8);
@@ -315,8 +313,37 @@ fn boundary_resolver_repairs_both_epochs_from_the_archive() {
             .acquire(&mut ctx, "reader", &mut resolver, &request, &Sequential)
             .await
             .unwrap();
-        assert!(closing.reader.catalog().manifest(closing.forest).is_some());
-        assert!(witness.reader.catalog().manifest(witness.forest).is_some());
+        assert!(
+            closing
+                .reader
+                .catalog()
+                .manifest(closing.manifest.id())
+                .is_some()
+        );
+        assert!(
+            witness
+                .reader
+                .catalog()
+                .manifest(witness.manifest.id())
+                .is_some()
+        );
         assert!(oracle.blocked().await.unwrap().is_empty());
+
+        // Each side's forest arrives right after the verifier misses it.
+        let current = M::verifier(old.parameters(), closing.offline.clone()).unwrap();
+        let successor =
+            Suite::<WotsCBlake3W16>::verifier(next.parameters(), witness.offline.clone()).unwrap();
+        let request = Request::<Sha256, _, _>::new(&old, &current, &successor).unwrap();
+        let mut verify = || {
+            let (close, witness) = (closing.lqc.encode(), witness.lqc.encode());
+            request
+                .verify(close, witness, &mut ctx, &Sequential)
+                .map(|_| ())
+        };
+        *closing.offline.late.lock() = Some(closing.manifest.clone());
+        assert_eq!(verify(), Err(TransitionError::Missing));
+        *witness.offline.late.lock() = Some(witness.manifest.clone());
+        assert_eq!(verify(), Err(TransitionError::Missing));
+        assert_eq!(verify(), Ok(()));
     });
 }

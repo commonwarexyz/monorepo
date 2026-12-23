@@ -133,9 +133,10 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
         scheme: &Generic<Self>,
         artifact: &Artifact<Self, H::Digest>,
     ) -> bool {
-        scheme.references::<H>(artifact).is_ok_and(|mut refs| {
-            scheme.ordinary().catalog().classify(&mut refs) == RepairStatus::Unavailable
-        })
+        !scheme.is_warm(artifact)
+            && scheme.references::<H>(artifact).is_ok_and(|mut refs| {
+                scheme.ordinary().catalog().classify(&mut refs) == RepairStatus::Unavailable
+            })
     }
 
     fn reserve(
