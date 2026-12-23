@@ -71,20 +71,6 @@ impl CodecConfig {
         NonZeroUsize::new(self.encoded_bounds::<S, D>()?.max_artifact_bytes())
     }
 
-    /// Returns the largest frame on the data, consensus, or certificate plane, or `None` if the
-    /// encoded bound overflows.
-    ///
-    /// The bound includes the envelope and the parent certificate a proposal may carry.
-    pub fn max_frame_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
-        let bounds = self.encoded_bounds::<S, D>()?;
-        NonZeroUsize::new(
-            bounds
-                .max_data_frame_bytes
-                .max(bounds.max_consensus_frame_bytes)
-                .max(bounds.max_certificate_frame_bytes),
-        )
-    }
-
     /// Returns the largest Marshal proof response, or `None` if the encoded bound overflows.
     ///
     /// The response holds an L-QC and its tip record. The bound excludes resolver framing.
@@ -631,7 +617,6 @@ mod tests {
             None
         );
         assert_eq!(codec.max_artifact_bytes::<FnDsa, Sha256Digest>(), None);
-        assert_eq!(codec.max_frame_bytes::<FnDsa, Sha256Digest>(), None);
         assert_eq!(codec.max_proof_bytes::<FnDsa, Sha256Digest>(), None);
     }
 

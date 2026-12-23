@@ -82,25 +82,16 @@ const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1_024);
 /// A bounded history lets the example measure delivery lag without retaining the entire log.
 const TRACKED_BLOCKS: NonZeroUsize = NZUsize!(1_024);
 
-/// Framing headroom above the largest resolver response in one network message.
-const MESSAGE_ENVELOPE_BYTES: usize = 1_024;
-
 /// Smallest network message bound, whatever the body size.
 const MIN_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// Returns the network message limit, shared by every channel, that fits both the largest
-/// consensus frame and the largest resolver response.
+/// Returns the network message limit, shared by every channel, that fits the largest payload of
+/// the consensus engine and of marshal.
 fn max_message_size(codec: CodecConfig, max_block_size: usize) -> u32 {
-    let frame = codec
-        .max_frame_bytes::<committee::Suite, Digest>()
-        .expect("the largest consensus frame must fit in memory");
-    let response = marshal::response_limits(codec, max_block_size).max_response_bytes;
-    frame
-        .max(response)
-        .get()
-        .checked_add(MESSAGE_ENVELOPE_BYTES)
-        .and_then(|bytes| u32::try_from(bytes.max(MIN_MESSAGE_BYTES)).ok())
-        .expect("network message and framing must fit in the network codec")
+    let engine = multimmit::max_payload_size::<committee::Suite, Digest>(codec)
+        .expect("the largest consensus payload must fit in memory");
+    let marshal = marshal::response_limits(codec, max_block_size).max_payload_size::<Digest>();
+    commonware_p2p::max_message_size([engine, marshal, MIN_MESSAGE_BYTES])
 }
 
 /// How the node reports progress once consensus is running.
@@ -186,7 +177,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
             )
         })
         .collect();
-    let max_block_size = Body::max_block_size(config.tuning.body_size);
+    let max_block_size = Body::max_block_size(committee.codec(), config.tuning.body_size);
     let p2p = discovery::Config::local(
         upgrader,
         P2P_NAMESPACE,
@@ -325,26 +316,27 @@ mod tests {
     #[test]
     fn fifty_producers_can_send_a_proposal_with_fresh_certificates() {
         let codec = CodecConfig::new(50, 50, PathLimits::new(4, 1)).unwrap();
-        let block = Body::max_block_size(1_024);
+        let block = Body::max_block_size(codec, 1_024);
 
         // The proposal and its attached V-QC may each carry 50 DA certificates.
         let limit = max_message_size(codec, block);
         assert!(limit >= 3_482_690);
         let proof = codec.max_proof_bytes::<committee::Suite, Digest>().unwrap();
-        assert!(marshal::response_limits(codec, block).max_response_bytes >= proof);
-        assert!(limit as usize >= proof.get() + MESSAGE_ENVELOPE_BYTES);
+        let limits = marshal::response_limits(codec, block);
+        assert!(limits.max_response_bytes >= proof);
+        assert!(limit as usize >= limits.max_payload_size::<Digest>());
     }
 
     #[test]
     fn network_messages_fit_backfill_responses() {
         let codec = CodecConfig::new(6, 6, PathLimits::new(4, 1)).unwrap();
         assert_eq!(
-            max_message_size(codec, Body::max_block_size(1_024)),
+            max_message_size(codec, Body::max_block_size(codec, 1_024)),
             1_048_576
         );
         assert_eq!(
-            max_message_size(codec, Body::max_block_size(1024 * 1024)),
-            16_779_888
+            max_message_size(codec, Body::max_block_size(codec, 1024 * 1024)),
+            16_778_734
         );
     }
 }

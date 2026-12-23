@@ -62,7 +62,7 @@ impl<S: Scheme, D: Digest> DaCertificate<S, D> {
     }
 
     /// Returns the largest encoding of a data-availability certificate under `codec`.
-    pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
+    pub(in crate::multimmit) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
             TransactionBlockHeader::<D>::max_encode_size(codec)?,
             max_da_certificate_size::<S>(codec)?,
