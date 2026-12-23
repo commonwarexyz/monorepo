@@ -10,6 +10,7 @@ use commonware_cryptography::{
 use commonware_parallel::{Batches, Strategy};
 use commonware_storage::bmt::{self, Builder};
 use commonware_utils::{Cached, MAX_ALLOCATION_BYTES, NZUsize, Widen};
+use counts::Counts;
 use std::{marker::PhantomData, mem::MaybeUninit, ops::Range};
 use thiserror::Error;
 
@@ -64,11 +65,41 @@ fn total_shards(config: &Config) -> Result<u16, Error> {
         .map_err(|_| Error::TooManyTotalShards(total))
 }
 
+mod counts {
+    use super::{Config, Error, total_shards, validate_counts};
+
+    /// The backend must support the split between original and recovery shards.
+    /// The total alone cannot establish this.
+    #[derive(Clone, Copy)]
+    pub(super) struct Counts {
+        total: u16,
+        minimum: u16,
+    }
+
+    impl Counts {
+        pub(super) fn new(config: &Config) -> Result<Self, Error> {
+            let total = total_shards(config)?;
+            let minimum = config.minimum_shards.get();
+            validate_counts(usize::from(minimum), usize::from(total - minimum))?;
+            Ok(Self { total, minimum })
+        }
+
+        pub(super) const fn total(self) -> u16 {
+            self.total
+        }
+
+        pub(super) const fn minimum(self) -> u16 {
+            self.minimum
+        }
+    }
+}
+
 /// Validate the requested shard index, embedded index, proof leaf count, and shard width before
 /// hashing.
 ///
 /// Every codeword has a positive, even shard width. Decode relies on this for checked shards.
-fn check_metadata<D: Digest>(total: u16, index: u16, shard: &Chunk<D>) -> Result<(), Error> {
+fn check_metadata<D: Digest>(counts: Counts, index: u16, shard: &Chunk<D>) -> Result<(), Error> {
+    let total = counts.total();
     if index >= total {
         return Err(Error::InvalidIndex(index));
     }
@@ -88,13 +119,13 @@ fn check_metadata<D: Digest>(total: u16, index: u16, shard: &Chunk<D>) -> Result
 /// Authenticate a shard at its requested position and cache its digest with the commitment.
 /// The digest is evaluated only after the shard metadata is valid.
 fn check_chunk<H: Hasher>(
-    total: u16,
+    counts: Counts,
     commitment: &H::Digest,
     index: u16,
     shard: &Chunk<H::Digest>,
     digest: impl FnOnce() -> H::Digest,
 ) -> Result<CheckedChunk<H>, Error> {
-    check_metadata(total, index, shard)?;
+    check_metadata(counts, index, shard)?;
 
     // Bind the shard digest to its requested position and commitment.
     let digest = digest();
@@ -1040,20 +1071,21 @@ fn decode<'a, H: Hasher, S: Strategy>(
     chunks: impl Iterator<Item = &'a CheckedChunk<H>>,
     strategy: &S,
 ) -> Result<Vec<u8>, Error> {
-    let total = total_shards(config)?;
-    let min = config.minimum_shards.get();
-    let n = total as usize;
-    let k = min as usize;
+    // Reject unsupported shard counts before inspecting inputs or allocating buffers.
+    let counts = Counts::new(config)?;
+    let total = counts.total();
+    let min = counts.minimum();
+    let n = usize::from(total);
+    let k = usize::from(min);
     let m = n - k;
 
-    // Reject unsupported shard counts before allocating any buffer.
-    validate_counts(k, m)?;
+    // The first shard fixes the width for the entire codeword.
     let mut chunks = chunks.peekable();
     let Some(first) = chunks.peek() else {
         return Err(Error::NotEnoughChunks);
     };
 
-    // Process checked chunks
+    // Check the allocation bound before collecting shards.
     let shard_len = first.shard.len();
     if !codeword_fits(n, shard_len) {
         return Err(RsError::InvalidShardSize {
@@ -1346,8 +1378,8 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shard: &Self::Shard,
         strategy: &impl Strategy,
     ) -> Result<Self::CheckedShard, Self::Error> {
-        let total = total_shards(config)?;
-        check_chunk::<H>(total, commitment, index, shard, || {
+        let counts = Counts::new(config)?;
+        check_chunk::<H>(counts, commitment, index, shard, || {
             H::hash_across(&[&shard.shard], strategy)
         })
     }
@@ -1358,7 +1390,8 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shards: &[(u16, &Self::Shard)],
         strategy: &impl Strategy,
     ) -> Vec<Result<Self::CheckedShard, Self::Error>> {
-        let Ok(total) = total_shards(config) else {
+        // Keep one error per request, including when the configuration itself is invalid.
+        let Ok(counts) = Counts::new(config) else {
             return shards
                 .iter()
                 .map(|&(index, shard)| Self::check(config, commitment, index, shard, strategy))
@@ -1369,7 +1402,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // distribute uneven payloads independently.
         let width = shards.first().map_or(0, |(_, shard)| shard.shard.len());
         if shards.iter().any(|&(index, shard)| {
-            shard.shard.len() != width || check_metadata(total, index, shard).is_err()
+            shard.shard.len() != width || check_metadata(counts, index, shard).is_err()
         }) {
             return strategy.map_collect_vec(shards, |&(index, shard)| {
                 Self::check(config, commitment, index, shard, strategy)
@@ -1383,7 +1416,9 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let digests = H::hash_many(&payloads, strategy);
         strategy.map_collect_vec(
             shards.iter().copied().zip(digests),
-            |((index, shard), digest)| check_chunk::<H>(total, commitment, index, shard, || digest),
+            |((index, shard), digest)| {
+                check_chunk::<H>(counts, commitment, index, shard, || digest)
+            },
         )
     }
 
@@ -1810,6 +1845,35 @@ mod tests {
             .map(|result| format!("{result:?}"))
             .collect::<Vec<_>>();
         assert_eq!(batched, scalar);
+        assert!(take_hash_many_calls().is_empty());
+    }
+
+    #[test]
+    fn check_rejects_unsupported_shard_counts_before_hashing() {
+        // The proof covers 49154 leaves in both cases. Rounding 16385 up to 32768
+        // leaves room for only 32768 recovery shards.
+        let supported = counts(49154, 16384);
+        let unsupported = counts(49154, 16385);
+        let (root, shards) = RS::encode(&supported, &b"data"[..], &STRATEGY).unwrap();
+        let requests = [(0, &shards[0]), (1, &shards[1])];
+        RS::check(&supported, &root, 0, &shards[0], &STRATEGY).unwrap();
+
+        // A valid proof cannot make an unsupported configuration usable.
+        reset_hash_many_calls();
+        let scalar = InstrumentedRS::check(&unsupported, &root, 0, &shards[0], &STRATEGY);
+        let batch = InstrumentedRS::check_many(&unsupported, &root, &requests, &STRATEGY);
+        assert!(InstrumentedRS::check_many(&unsupported, &root, &[], &STRATEGY).is_empty());
+        assert_eq!(batch.len(), requests.len());
+        for result in std::iter::once(scalar).chain(batch) {
+            assert!(matches!(
+                result,
+                Err(Error::ReedSolomon(RsError::UnsupportedShardCount {
+                    original_count: 16385,
+                    recovery_count: 32769,
+                }))
+            ));
+        }
+        HASH_INPUTS.with(|inputs| assert!(inputs.borrow().is_empty()));
         assert!(take_hash_many_calls().is_empty());
     }
 
@@ -2890,7 +2954,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mismatched_config_rejected_during_check() {
+    fn test_mismatched_total_rejected_during_check() {
         let config_expected = Config {
             minimum_shards: NZU16!(2),
             extra_shards: NZU16!(2),
@@ -2903,8 +2967,7 @@ mod tests {
         let data = b"leaf_count mismatch proof";
         let (commitment, shards) = RS::encode(&config_actual, data.as_slice(), &STRATEGY).unwrap();
 
-        // A proof generated under a different shard configuration is invalid
-        // for this commitment.
+        // The proof's leaf count must match the requested total.
         let check_result = RS::check(&config_expected, &commitment, 0, &shards[0], &STRATEGY);
         assert!(matches!(check_result, Err(Error::InvalidProof)));
     }
@@ -3470,6 +3533,7 @@ mod tests {
         let m = 8usize;
         let total = u16::try_from(k + m).expect("k + m must fit in u16");
         let min = u16::try_from(k).expect("k must fit in u16");
+        let config = counts(total, min);
         let width = 2 * MIN_STRIPE_BYTES + 2;
         let data = vec![0x5A; k * width - u32::SIZE - 1];
         let canonical_width = canonical_shard_len(data.len(), k);
@@ -3499,12 +3563,7 @@ mod tests {
             let (root, chunks) = build_chunks(&shards);
             let pieces: Vec<_> = chunks[k..2 * k]
                 .iter()
-                .map(|chunk| {
-                    check_chunk::<Sha256>(total, &root, chunk.index, chunk, || {
-                        Sha256::hash(&[chunk.shard.as_ref()])
-                    })
-                    .unwrap()
-                })
+                .map(|chunk| RS::check(&config, &root, chunk.index, chunk, &STRATEGY).unwrap())
                 .collect();
 
             // Establish that RS reconstruction and authentication succeed independently
@@ -3542,7 +3601,7 @@ mod tests {
             }
             let rejected = explore(|strategy| {
                 matches!(
-                    decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), strategy),
+                    decode::<Sha256, _>(&config, &root, pieces.iter(), strategy),
                     Err(Error::Inconsistent)
                 )
             });
@@ -3554,6 +3613,7 @@ mod tests {
     fn test_owned_output_recovery_and_mixed_roundtrip() {
         let total = 12u16;
         let min = 4u16;
+        let config = counts(total, min);
         for width in [
             2 * MIN_STRIPE_BYTES,
             2 * MIN_STRIPE_BYTES + 2,
@@ -3563,23 +3623,19 @@ mod tests {
                 .map(|index| (index ^ (index >> 8)) as u8)
                 .collect();
             let (root, chunks) =
-                encode::<Sha256, _>(&counts(total, min), data.as_slice(), &Sequential).unwrap();
+                encode::<Sha256, _>(&config, data.as_slice(), &Sequential).unwrap();
             assert_eq!(chunks[0].shard.len(), width);
             for selected in [[4usize, 5, 6, 7], [0, 4, 5, 6]] {
                 let pieces: Vec<_> = selected
                     .into_iter()
                     .map(|index| {
                         let chunk = &chunks[index];
-                        check_chunk::<Sha256>(total, &root, chunk.index, chunk, || {
-                            Sha256::hash(&[chunk.shard.as_ref()])
-                        })
-                        .unwrap()
+                        RS::check(&config, &root, chunk.index, chunk, &STRATEGY).unwrap()
                     })
                     .collect();
                 assert_eq!(
                     explore(|strategy| {
-                        decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), strategy)
-                            .unwrap()
+                        decode::<Sha256, _>(&config, &root, pieces.iter(), strategy).unwrap()
                     }),
                     data
                 );
