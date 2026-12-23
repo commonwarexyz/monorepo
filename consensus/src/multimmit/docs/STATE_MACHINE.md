@@ -482,6 +482,14 @@ resolver is gone.
 - **Meta** stores the acknowledged cut, floor, ordinal base, and block retention height of
   each chain in one record.
 
+Proofs cuts, which makes its appended parts durable, once something waits for them. Delivery,
+custody, and callers wait for every L-QC, and delivery waits for every record while an L-QC lacks
+part of its history. A record that comes ahead of its L-QC and the cut entries of earlier ones share
+the next L-QC's cut, so a view costs one. They get their own once there are four, or once no L-QC
+came for two seconds. Until then a crash loses them. The engine reports
+the records its journal holds again when it recovers, and Marshal walks to any other from the next
+L-QC. A lost cut entry leaves an older floor as the newest.
+
 Marshal takes genesis, codec limits, and payment chains from the validated `Protocol`. Metadata
 version 3 stores ordering commitment version 4. It binds the genesis history, epoch parameters
 (including committee size, producer order, path limits, and payments), traversal version, and

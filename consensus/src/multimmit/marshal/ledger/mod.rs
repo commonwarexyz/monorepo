@@ -89,7 +89,8 @@ const PEER_TURN: usize = 8;
 /// How often the owner wakes without other input, to retry fetches and walks.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How long marshal waits for consensus to report a proof before asking peers.
+/// How long marshal waits for consensus to report a proof before asking peers, and before it makes
+/// durable what would share the proof's cut.
 const QUIET: Duration = Duration::from_secs(2);
 
 /// Appends to one log after which a cut starts even while more appends are queued, so a steady
@@ -753,7 +754,9 @@ where
     ///
     /// Appends batch while more are queued. A log cuts once its queue drains, after
     /// [`MAX_UNCUT_APPENDS`] appends, or, for a block stream, when the next output waits only for
-    /// durability. Cuts return before their sync completes, so appends continue meanwhile.
+    /// durability. The proof log cuts only once something waits for what it appended, or when no
+    /// L-QC came for a while. Cuts return before their sync completes, so appends continue
+    /// meanwhile.
     fn drive_storage(&mut self) -> Result<(), Fatal> {
         for stream in Stream::ALL {
             if !self.blocks.idle(stream) {
@@ -787,12 +790,13 @@ where
         }
         if self.proofs.idle() {
             let dirty = self.proofs.dirty();
+            let wanted = self.proofs.wanted() || self.quiet();
             let job = if dirty && self.proofs_uncut >= MAX_UNCUT_APPENDS {
                 self.proofs.start_cut().map_err(Fatal::from)?
             } else {
                 match self.proofs.start_append() {
                     Some(job) => Some(job),
-                    None if dirty => self.proofs.start_cut().map_err(Fatal::from)?,
+                    None if dirty && wanted => self.proofs.start_cut().map_err(Fatal::from)?,
                     None => self.proofs.start_reclaim(),
                 }
             };

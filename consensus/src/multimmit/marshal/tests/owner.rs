@@ -1821,6 +1821,58 @@ fn only_l_qcs_that_prove_more_of_the_order_are_stored() {
     });
 }
 
+/// A record comes ahead of its L-QC, and the L-QC's cut entry once delivery reached its end. All
+/// that a view adds to the proof store shares the cut of one L-QC.
+#[test]
+fn a_view_costs_one_proof_cut() {
+    const VIEWS: usize = 20;
+    const WARM: usize = 4;
+
+    runner(917).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 917, 1).await;
+        harness.limits.proofs_per_segment = NZU64!(1024);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        let syncs = || counter(&context, "storage_syncs_total");
+        let mut before = 0;
+        for view in 0..WARM + VIEWS {
+            if view == WARM {
+                before = syncs();
+            }
+            harness.script.certify([0, 0]);
+            let record = harness.script.views[view].accepted();
+            assert_eq!(mailbox.clone().report(record), Feedback::Ok);
+            harness.settle(Duration::from_millis(20)).await;
+            harness.script.prove_bare(&mailbox, view);
+            harness.settle(Duration::from_millis(20)).await;
+        }
+
+        // A cut syncs the rows and the parts, and the acknowledgement syncs the progress record.
+        assert_eq!((syncs() - before) as usize, 3 * VIEWS);
+        assert_eq!(harness.applications[0].boundaries().len(), WARM + VIEWS);
+    });
+}
+
+/// Records of leaders that nobody proves do not pile up until an L-QC comes.
+#[test]
+fn unproven_records_get_a_cut_of_their_own() {
+    runner(919).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 919, 1).await;
+        harness.start(0).await;
+        harness.settle(Duration::from_millis(20)).await;
+        let mut reporter = harness.mailbox(0);
+        let before = counter(&context, "storage_syncs_total");
+        for durable in [false, true] {
+            for _ in 0..3 {
+                let record = harness.script.extend();
+                let _ = reporter.report(accepted(View::new(1), &record));
+            }
+            harness.settle(Duration::from_millis(20)).await;
+            assert_eq!(counter(&context, "storage_syncs_total") > before, durable);
+        }
+    });
+}
+
 /// Without the resolver nothing can bring a missing proof or block, so Marshal stops.
 #[test]
 fn marshal_stops_quietly_once_the_resolver_is_gone() {

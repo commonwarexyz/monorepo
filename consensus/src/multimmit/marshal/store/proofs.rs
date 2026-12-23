@@ -691,6 +691,12 @@ pub(crate) enum Finished {
 /// tell which of them proves more.
 pub(crate) const LEADER_LQCS: usize = 4;
 
+/// Most records and cut entries that wait for the cut of the next L-QC.
+///
+/// No more than the smallest order window, so cut entries never pause the order without a cut on
+/// its way.
+const MAX_WAITING: u64 = 4;
+
 /// The newest leader with a stored or queued L-QC.
 ///
 /// Its history covers everything older leaders prove, so only an L-QC of a newer leader, or one of
@@ -726,6 +732,8 @@ pub(crate) struct Proofs<E: Context, S: Scheme, D: Digest> {
     pending_cuts: HashSet<(D, u64)>,
     /// The newest leader proven, if any.
     newest: Option<Newest<D>>,
+    /// The position after the last L-QC stored or queued since the store opened.
+    lqc_end: u64,
 }
 
 impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
@@ -792,6 +800,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             record_views: HashMap::new(),
             pending_cuts: HashSet::new(),
             newest,
+            lqc_end: 0,
         })
     }
 
@@ -919,6 +928,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             }
         }
         self.queued.push((row, Part::lqc(proof)));
+        self.lqc_end = self.end();
         true
     }
 
@@ -945,6 +955,18 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
     /// Returns whether appends no started cut covers exist.
     pub(crate) fn dirty(&self) -> bool {
         self.log.dirty()
+    }
+
+    /// Returns whether delivery, custody or a caller may wait for a part no started cut covers.
+    ///
+    /// They wait for every L-QC, and for every record while an L-QC lacks part of its history. A
+    /// record that comes ahead of its L-QC and the cut entries of earlier ones prove nothing new,
+    /// so up to [`MAX_WAITING`] of them share the next L-QC's cut.
+    pub(crate) fn wanted(&self) -> bool {
+        let captured = self.log.captured();
+        self.lqc_end > captured
+            || self.log.next() - captured >= MAX_WAITING
+            || self.index.unconnected().next().is_some()
     }
 
     /// Returns whether no job runs.

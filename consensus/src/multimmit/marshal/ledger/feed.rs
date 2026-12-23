@@ -774,6 +774,12 @@ where
         }
     }
 
+    /// Returns whether consensus has reported no useful proof for [`QUIET`](super::QUIET).
+    pub(super) fn quiet(&self) -> bool {
+        let now = self.context.current();
+        now.duration_since(self.last_proof).unwrap_or_default() >= super::QUIET
+    }
+
     /// Connects missing history and asks peers for a proof when consensus has been quiet.
     pub(super) fn drive_walk(&mut self) {
         let now = self.context.current();
@@ -783,10 +789,9 @@ where
         if self.proof_after.is_some_and(|after| after != history) {
             self.cancel_query();
         }
-        let since = |at| now.duration_since(at).unwrap_or_default();
         if self
             .last_ask
-            .is_some_and(|asked| since(asked) < super::QUIET)
+            .is_some_and(|asked| now.duration_since(asked).unwrap_or_default() < super::QUIET)
         {
             return;
         }
@@ -799,7 +804,7 @@ where
         // A newer proof helps only once the order took everything the stored ones prove. While one
         // does not connect, a newer one would need the same missing records.
         let swept = self.target.as_ref().map(|target| target.id) == self.order.swept();
-        if since(self.last_proof) >= super::QUIET
+        if self.quiet()
             && self.proof_after.is_none()
             && !self.verifying_proof
             && self.order.exhausted()
