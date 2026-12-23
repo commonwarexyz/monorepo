@@ -182,13 +182,17 @@ impl<D: Digest> ProposalPaths<D> {
     }
 }
 
+/// Extension edges cached per chain.
+const CACHED_EDGES: usize = 8;
+
 /// Parent, payload and derived child of a cached extension edge.
 type DerivedEdge<D> = (BlockRef<D>, D, BlockRef<D>);
 
 /// Per-chain cache of derived extension headers within one view.
 ///
 /// Voters usually extend a chain by the same blocks, so each edge is hashed once per view instead
-/// of once per voter.
+/// of once per voter. The first [CACHED_EDGES] edges of a chain are kept, few enough to scan in
+/// less time than a hash takes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EdgeCache<D: Digest> {
     chains: Vec<Vec<DerivedEdge<D>>>,
@@ -232,8 +236,7 @@ impl<D: Digest> EdgeCache<D> {
         )
         .map_err(|_| Error::HeightOverflow)?;
         let child = header.block_ref::<H>();
-        // Distinct edges past the bound are hashed again. A full chain holds 32 KiB with SHA-256.
-        if entries.len() < 256 {
+        if entries.len() < CACHED_EDGES {
             entries.push((parent, payload, child));
         }
         Ok(child)
