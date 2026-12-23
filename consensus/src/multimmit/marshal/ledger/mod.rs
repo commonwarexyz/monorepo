@@ -555,9 +555,10 @@ where
         loop {
             let peers = self.take_peers(PEER_TURN);
             self.drive()?;
+            let fenced = self.fenced();
             let input = select! {
                 event = self.jobs.next_completed() => Input::Event(event),
-                result = self.delivery.acknowledge() => Input::Ack(result),
+                result = self.delivery.acknowledge(fenced) => Input::Ack(result),
                 message = self.mailbox.recv() => Input::Message(message),
                 _ = self.feed.signal.recv() => Input::Feed,
                 delivered = self.deliveries.recv() => Input::Delivered(delivered),
@@ -569,7 +570,7 @@ where
             match input {
                 Input::Event(event) => self.on_event(event)?,
                 Input::Ack(result) => result?,
-                Input::Message(Some(message)) => self.on_message(message),
+                Input::Message(Some(message)) => self.on_message(message)?,
                 Input::Message(None) => return Ok(()),
                 Input::Feed => self.on_feed()?,
                 Input::Delivered(Some(delivered)) => self.on_delivered(delivered),
@@ -600,7 +601,8 @@ where
             taken += 1;
         }
         for _ in 0..TURN {
-            let Some(result) = self.delivery.acknowledge().now_or_never() else {
+            let fenced = self.fenced();
+            let Some(result) = self.delivery.acknowledge(fenced).now_or_never() else {
                 break;
             };
             result?;
@@ -608,7 +610,7 @@ where
         }
         for _ in 0..TURN {
             match self.mailbox.try_recv() {
-                Ok(message) => self.on_message(message),
+                Ok(message) => self.on_message(message)?,
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
             }

@@ -429,12 +429,28 @@ impl<D: Digest> Index<D> {
             .filter_map(|(_, id)| self.lqcs.get(id).map(|entry| (*id, entry)))
     }
 
-    /// Returns the stored cut entries closing output indices at most `at`, newest first.
-    pub(crate) fn cuts_at_most(&self, at: u64) -> impl Iterator<Item = (u64, &CutRow<D>)> {
-        self.cuts
-            .range(..=at)
-            .rev()
-            .flat_map(|(index, rows)| rows.iter().map(move |row| (*index, row)))
+    /// Returns the newest connected cut entry closing an output index at most `at` (and, when
+    /// `max_ordinal` is given, whose history ordinal is at most that bound), along with its output
+    /// index.
+    pub(crate) fn newest_cut(
+        &self,
+        at: u64,
+        max_ordinal: Option<u64>,
+    ) -> Option<(u64, &CutRow<D>)> {
+        self.cuts.range(..=at).rev().find_map(|(index, rows)| {
+            rows.iter()
+                .filter_map(|row| {
+                    let lqc = self.lqc(&row.lqc)?;
+                    let _ = self.record(&row.history)?;
+                    let ordinal = self.ordinal(&row.history)?;
+                    if max_ordinal.is_some_and(|limit| ordinal > limit) {
+                        return None;
+                    }
+                    Some(((ordinal, lqc.view, row.lqc), (*index, row)))
+                })
+                .max_by_key(|(key, _)| *key)
+                .map(|(_, found)| found)
+        })
     }
 
     /// Returns the output index and row of the cut entry of `lqc`.
@@ -1353,10 +1369,7 @@ mod tests {
         assert!(index.record(&chain[1].0).is_some());
         assert!(index.lqc(&old).is_none());
         assert_eq!(index.lqcs_of(&chain[1].0), &[kept]);
-        assert_eq!(
-            index.cuts_at_most(10).map(|(at, _)| at).collect::<Vec<_>>(),
-            vec![5]
-        );
+        assert_eq!(index.newest_cut(10, None).map(|(at, _)| at), Some(5));
 
         // Records keep connecting above the new base.
         assert_eq!(index.tip(), 4);
@@ -1615,7 +1628,7 @@ mod tests {
                     .unwrap();
                     assert!(proofs.index().lqc(&early.id()).is_none());
                 }
-                assert_eq!(proofs.index().cuts_at_most(u64::MAX).count(), 0);
+                assert!(proofs.index().newest_cut(u64::MAX, None).is_none());
             });
         }
     }
@@ -1698,6 +1711,78 @@ mod tests {
             },
         ));
         assert!(index.cut_of(&early).is_none());
+    }
+
+    #[test]
+    fn newest_cut_orders_same_index_entries_by_ordinal_and_view() {
+        let chain = records(base(), 4);
+        let mut index = Index::new(base());
+        store(&mut index, &chain, 0);
+
+        let (v0, v0_entry) = lqc(b"v0", chain[0].0, 1, 10);
+        let (v1, v1_entry) = lqc(b"v1", chain[1].0, 2, 11);
+        let (v2, v2_entry) = lqc(b"v2", chain[2].0, 3, 12);
+        let (v3, v3_entry) = lqc(b"v3", chain[3].0, 4, 13);
+        let (v1_alt, v1_alt_entry) = lqc(b"v1-alt", chain[1].0, 2, 14);
+        for (id, proof) in [
+            (v0, v0_entry),
+            (v1, v1_entry),
+            (v2, v2_entry),
+            (v3, v3_entry),
+            (v1_alt, v1_alt_entry),
+        ] {
+            assert!(index.insert_lqc(id, proof).unwrap());
+        }
+
+        // Index 0 closes ordinal 1; index 1 is shared by ordinals 2, 3, and 4, followed by a
+        // late alternate L-QC for ordinal 2 appended at the end of the bucket.
+        assert!(index.insert_cut(
+            0,
+            CutRow {
+                lqc: v0,
+                history: chain[0].0,
+                stored: stored(20),
+            },
+        ));
+        for (pos, (id, history)) in [
+            (v1, chain[1].0),
+            (v2, chain[2].0),
+            (v3, chain[3].0),
+            (v1_alt, chain[1].0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(index.insert_cut(
+                1,
+                CutRow {
+                    lqc: id,
+                    history,
+                    stored: stored(21 + pos as u64),
+                },
+            ));
+        }
+
+        // Without an ordinal bound, index 1 selects v3 (ordinal 4) even though v1_alt appended last.
+        assert_eq!(
+            index.newest_cut(1, None).map(|(at, row)| (at, row.lqc)),
+            Some((1, v3))
+        );
+        // Bounding by ordinal selects the newest admissible cut within index 1.
+        assert_eq!(
+            index.newest_cut(1, Some(3)).map(|(at, row)| (at, row.lqc)),
+            Some((1, v2))
+        );
+        assert_eq!(
+            index.newest_cut(1, Some(2)).map(|(at, row)| (at, row.lqc)),
+            Some((1, v1.max(v1_alt)))
+        );
+        // When every cut at index 1 exceeds max_ordinal, fall back to index 0.
+        assert_eq!(
+            index.newest_cut(1, Some(1)).map(|(at, row)| (at, row.lqc)),
+            Some((0, v0))
+        );
+        assert!(index.newest_cut(1, Some(0)).is_none());
     }
 
     #[test]

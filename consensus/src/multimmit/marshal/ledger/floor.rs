@@ -7,10 +7,10 @@
 //!
 //! An install is verified before any state changes: the certificate, its record, and the
 //! boundary blocks, each of which must be the ancestor at its height of the tip the L-QC (or its
-//! record) authenticates. It is then fenced: dispatch stops, the progress write in flight
-//! completes, and freshness is checked again against the durable acknowledgement before the
-//! floor's parts and the new progress record are written. Nothing older is deleted until that
-//! record is durable.
+//! record) authenticates. It is then fenced: dispatch and acknowledgements stop, the progress
+//! write in flight completes, and freshness is checked again against the acknowledged output
+//! before the floor's parts and the new progress record are written. Nothing older is deleted
+//! until that record is durable.
 
 use super::{
     Error, Fatal, Ledger, PartKey,
@@ -58,19 +58,6 @@ pub(super) enum Waiter<S: Scheme, D: Digest> {
     },
 }
 
-impl<S: Scheme, D: Digest> Waiter<S, D> {
-    /// Returns whether the waiter's progress record is being written.
-    pub(super) const fn writing(&self) -> bool {
-        matches!(
-            self,
-            Self::Prune {
-                writing: Some(_),
-                ..
-            }
-        )
-    }
-}
-
 /// The operation a progress-record write in flight belongs to.
 ///
 /// One record write runs at a time, and its owner continues when the record is durable.
@@ -115,7 +102,7 @@ impl<S: Scheme, D: Digest> Install<S, D> {
         self.commitment
     }
 
-    /// Returns whether dispatch is fenced.
+    /// Returns whether the install has fenced the order.
     pub(super) const fn fenced(&self) -> bool {
         matches!(
             self.stage,
@@ -183,27 +170,40 @@ where
             .push(super::floor::Waiter::FloorAt { at, reply });
     }
 
+    /// Returns whether an install has fenced the order.
+    ///
+    /// The fence stops feeding, dispatch, acknowledgements and their progress writes. From the
+    /// freshness check behind it until the floor is published or rejected, neither the delivered
+    /// nor the acknowledged output moves.
+    pub(super) fn fenced(&self) -> bool {
+        self.install.as_ref().is_some_and(Install::fenced)
+    }
+
     /// Starts installing `floor`.
-    pub(super) fn install_floor(&mut self, floor: Floor<S, H::Digest>, reply: Reply<()>) {
+    pub(super) fn install_floor(
+        &mut self,
+        floor: Floor<S, H::Digest>,
+        reply: Reply<()>,
+    ) -> Result<(), Fatal> {
         if self.install.is_some() {
             self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
-            return;
+            return Ok(());
         }
         if floor.anchor().leader().predecessor() != self.base.predecessor {
             let _ = reply.send(Err(Error::Rejected("wrong predecessor proof")));
-            return;
+            return Ok(());
         }
         let commitment = floor.history().commitment::<H>();
         if commitment != floor.anchor().leader().history() {
             let _ = reply.send(Err(Error::Rejected(
                 "the record is not the anchor's history",
             )));
-            return;
+            return Ok(());
         }
-        if let Err(reason) = self.fresh(&floor, commitment) {
+        if let Err(reason) = self.fresh(&floor, commitment)? {
             let _ = reply.send(Err(Error::Rejected(reason)));
-            return;
+            return Ok(());
         }
         let id = floor.anchor().id::<H>();
         let lqc = floor.anchor().clone();
@@ -216,48 +216,60 @@ where
             reply,
         });
         self.verify(super::Verify::Floor, id, lqc);
+        Ok(())
     }
 
-    /// Checks that `floor` is newer than the durable floor and not behind the durable
-    /// acknowledgement.
+    /// Checks that `floor` is newer than the durable floor and not behind the acknowledged
+    /// output.
     fn fresh(
         &self,
         floor: &Floor<S, H::Digest>,
         commitment: H::Digest,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Result<(), &'static str>, Fatal> {
         let durable = self.meta.durable();
-        if let Some(current) = durable.floor
-            && let Some(entry) = self.proofs.index().lqc(&current)
-            && floor.anchor().view() <= entry.view
-        {
-            return Err("the floor is not newer than the installed floor");
+        if let Some(current) = durable.floor {
+            let entry = self
+                .proofs
+                .index()
+                .lqc(&current)
+                .ok_or_else(|| Fatal::Safety("the installed floor is not stored"))?;
+            if floor.anchor().view() <= entry.view {
+                return Ok(Err("the floor is not newer than the installed floor"));
+            }
         }
-        let ack = &durable.ack;
-        let index = floor.checked_index(self.codec.chains())?;
+        let ack = self.delivery.acknowledged();
+        let index = match floor.checked_index(self.codec.chains()) {
+            Ok(index) => index,
+            Err(reason) => return Ok(Err(reason)),
+        };
         if index > ack.index() {
             for (ours, theirs) in ack.emitted.iter().zip(floor.emitted()) {
                 if theirs.height() < ours.height()
                     || (theirs.height() == ours.height() && theirs != ours)
                 {
-                    return Err("the floor conflicts with or is behind delivered blocks");
+                    return Ok(Err(
+                        "the floor conflicts with or is behind delivered blocks",
+                    ));
                 }
             }
-            return Ok(());
+            return Ok(Ok(()));
         }
         if index == ack.index() {
-            // Only records that emit nothing may lie between the acknowledgement and the floor,
-            // so the floor's history must descend from the acknowledged one.
+            // Only records that emit nothing may lie between the acknowledgement and the floor.
+            // The floor's history may not be stored locally when peers pruned past it; every
+            // history from the durable base through `ack.history` is connected in `ordinals`, and
+            // any earlier history is excluded by the installed-floor view check above.
             let ordinals = self.proofs.index();
-            if let (Some(ours), Some(theirs)) = (
-                ordinals.ordinal(&ack.history),
-                ordinals.ordinal(&commitment),
-            ) && theirs > ours
+            if let Some(ours) = ordinals.ordinal(&ack.history)
+                && ordinals
+                    .ordinal(&commitment)
+                    .is_none_or(|theirs| theirs > ours)
                 && floor.emitted() == ack.emitted.as_slice()
             {
-                return Ok(());
+                return Ok(Ok(()));
             }
         }
-        Err("the floor is behind the acknowledged output")
+        Ok(Err("the floor is behind the acknowledged output"))
     }
 
     /// Takes a verified floor certificate.
@@ -385,7 +397,7 @@ where
                 }
                 let floor = install.floor.clone();
                 let commitment = install.commitment;
-                if let Err(reason) = self.fresh(&floor, commitment) {
+                if let Err(reason) = self.fresh(&floor, commitment)? {
                     self.reject(reason);
                     return Ok(());
                 }
@@ -432,6 +444,14 @@ where
                     .all(|block| self.base.inherited(block) || self.blocks.durable(*block));
                 if !parts || !bodies || self.writing.is_some() {
                     return Ok(());
+                }
+
+                // Acknowledgements wait behind the fence, so the floor is as fresh as it was when
+                // the fence went up.
+                if self.fresh(&install.floor, install.commitment)?.is_err() {
+                    return Err(Fatal::Safety(
+                        "a fenced floor is behind the acknowledged output",
+                    ));
                 }
                 let durable = self.meta.durable();
                 let retained = self.retained(durable.retained.clone(), install.floor.emitted());
@@ -581,16 +601,16 @@ where
         });
     }
 
-    /// Returns the newest durable floor at or below `at` whose history is connected, with its
-    /// output index.
-    fn newest_floor(&self, at: u64) -> Option<(u64, CertificateId<H::Digest>, H::Digest)> {
-        let index = self.proofs.index();
-        index.cuts_at_most(at).find_map(|(cut, row)| {
-            (index.lqc(&row.lqc).is_some()
-                && index.record(&row.history).is_some()
-                && index.ordinal(&row.history).is_some())
-            .then_some((cut, row.lqc, row.history))
-        })
+    /// Returns the newest durable floor at or below `at` whose history is connected (and, when
+    /// `max_ordinal` is given, whose history ordinal is at most that bound), with its output
+    /// index.
+    fn newest_floor(
+        &self,
+        at: u64,
+        max_ordinal: Option<u64>,
+    ) -> Option<(u64, CertificateId<H::Digest>, H::Digest)> {
+        let (cut, row) = self.proofs.index().newest_cut(at, max_ordinal)?;
+        Some((cut, row.lqc, row.history))
     }
 
     /// Advances one floor or prune request, returning it while it still waits.
@@ -603,7 +623,7 @@ where
                 if reply.is_closed() {
                     return Ok(None);
                 }
-                let Some((index, id, history)) = self.newest_floor(at) else {
+                let Some((index, id, history)) = self.newest_floor(at, None) else {
                     let _ = reply.send(Ok(None));
                     return Ok(None);
                 };
@@ -639,7 +659,17 @@ where
                 }
                 let durable = self.meta.durable().clone();
                 let at = below.min(durable.ack.index());
-                let Some((index, id, history)) = self.newest_floor(at) else {
+
+                // Only records that emit nothing can share the acknowledged output index without
+                // their boundaries being acknowledged yet. Bound candidates by the acknowledged
+                // history's ordinal so pruning keeps unacknowledged empty records while still
+                // advancing to the newest acknowledged floor.
+                let ack_ordinal = self
+                    .proofs
+                    .index()
+                    .ordinal(&durable.ack.history)
+                    .ok_or_else(|| Fatal::Safety("the acknowledged history is not stored"))?;
+                let Some((_, id, history)) = self.newest_floor(at, Some(ack_ordinal)) else {
                     let _ = reply.send(Ok(()));
                     return Ok(None);
                 };
@@ -656,17 +686,6 @@ where
                         writing: None,
                     }));
                 };
-
-                // Only records that emit nothing lie between a floor at the acknowledged index and
-                // the acknowledgement, and their boundaries are not durably acknowledged yet. The
-                // chain from the acknowledgement needs those records, so keep them until delivery
-                // passes them.
-                let index_ordinal = self.proofs.index().ordinal(&history);
-                let ack_ordinal = self.proofs.index().ordinal(&durable.ack.history);
-                if index == durable.ack.index() && index_ordinal > ack_ordinal {
-                    let _ = reply.send(Ok(()));
-                    return Ok(None);
-                }
                 let state = State {
                     epoch: durable.epoch,
                     ordering: durable.ordering,
