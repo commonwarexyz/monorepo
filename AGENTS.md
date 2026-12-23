@@ -29,7 +29,7 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 
 ## Secret wiping invariants
 
-Apply these rules wherever code handles a key, a seed or anything derived from one. Raise any proposed exception with a maintainer.
+Apply these rules wherever code handles a key, a seed or anything derived from one. The entry points that meet them are the ones listed in `cryptography/wiping/src/cases.rs`. Wrap any other entry point in a change made for that purpose. Raise any proposed exception with a maintainer.
 
 - **Secret entry points leave a clean stack.** A secret entry point is a public function that works on a secret, apart from two kinds of call whose docs name the scrub that the caller adds: hooks that a provider implements, such as `SecretHasher::snapshot` and `transcript::Hasher::noise`, and calls that a caller repeats for each piece of data, such as `Transcript::commit`. Wrap the work of an entry point once in `secret::scrubbed` and add it to `cryptography/wiping/src/cases.rs`. A helper that only runs inside a scrubbed call needs no scrub of its own. An entry point that calls another one is still correct but pays for both scrubs, so share an unscrubbed helper where the cost matters. The guarantee covers builds with `opt-level` 1 and above.
 - **Size the scrub above the measured depth.** Use at least 1.35 times the deepest stack use across `opt-level` 1 to 3, every SIMD backend, the MSRV and stable. Measure on both sides of every length that selects another size, with the whole input in one slice and in several. Keep the size close to the minimum, since a short operation can spend more time on the scrub than on its own work.
