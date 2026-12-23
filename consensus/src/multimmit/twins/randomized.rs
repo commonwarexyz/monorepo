@@ -125,7 +125,7 @@ impl DeliveredEvidence {
 /// Decodes the artifacts one frame delivers on `plane`, exactly as an engine reads them.
 ///
 /// Returns nothing for a frame the engine cannot decode. The artifacts are unverified.
-fn decode_frame<S: Scheme>(
+pub(in crate::multimmit) fn decode_frame<S: Scheme>(
     plane: u64,
     bytes: &[u8],
     epoch: Epoch,
@@ -565,6 +565,7 @@ impl<S: Scheme> Agreement<S> {
                 previous, parent,
                 "one producer block must not have conflicting parents"
             );
+            return;
         }
         self.validate_producer_histories(node);
     }
@@ -704,6 +705,14 @@ impl<S: Scheme> Agreement<S> {
     fn validate_producer_histories(&self, node: usize) {
         for (&chain_id, chain) in &self.blocks {
             let known = chain.values().copied().collect::<Vec<_>>();
+
+            // Descent is transitive, so neighbors decide unless a chain jumped or has a gap.
+            if known
+                .windows(2)
+                .all(|pair| self.descends_from(pair[1], pair[0]) == Some(true))
+            {
+                continue;
+            }
             for (index, ancestor) in known.iter().copied().enumerate() {
                 for descendant in known[index + 1..].iter().copied() {
                     if let Some(compatible) = self.compatible_tips(ancestor, descendant) {
@@ -861,17 +870,19 @@ impl<S: Scheme> Agreement<S> {
             .iter()
             .map(|(&view, &leader)| (view, leader))
             .collect::<Vec<_>>();
-        for (index, (ancestor_view, ancestor)) in finalized.iter().copied().enumerate() {
-            for (_, descendant) in finalized[index + 1..].iter().copied() {
-                if let Some(compatible) =
-                    self.leader_descends_from(descendant, ancestor, ancestor_view)
-                {
-                    assert!(
-                        compatible,
-                        "honest nodes must finalize compatible leader histories \
-                         (latest reporter: {node})"
-                    );
-                }
+        // Any path between two finalized leaders passes the views between them, so neighbors
+        // decide for every pair.
+        for pair in finalized.windows(2) {
+            let [(ancestor_view, ancestor), (_, descendant)] = *pair else {
+                unreachable!("windows hold two leaders");
+            };
+            if let Some(compatible) = self.leader_descends_from(descendant, ancestor, ancestor_view)
+            {
+                assert!(
+                    compatible,
+                    "honest nodes must finalize compatible leader histories \
+                     (latest reporter: {node})"
+                );
             }
         }
     }
@@ -882,14 +893,10 @@ impl<S: Scheme> Agreement<S> {
             .iter()
             .map(|(&view, &leader)| (view, leader))
             .collect::<Vec<_>>();
-        finalized
-            .iter()
-            .enumerate()
-            .all(|(index, &(ancestor_view, ancestor))| {
-                finalized[index + 1..].iter().all(|&(_, descendant)| {
-                    self.leader_descends_from(descendant, ancestor, ancestor_view) == Some(true)
-                })
-            })
+        finalized.windows(2).all(|pair| {
+            let (ancestor_view, ancestor) = pair[0];
+            self.leader_descends_from(pair[1].1, ancestor, ancestor_view) == Some(true)
+        })
     }
 
     fn record(
@@ -932,21 +939,37 @@ impl<S: Scheme> Agreement<S> {
                 previous, *fact,
                 "one finality evidence identifier must not have conflicting facts"
             );
+            return;
         }
         self.record_leader(fact.round().view(), fact.leader(), fact.parent());
         self.record(node, fact.round().view(), fact.leader(), fact.blocks());
     }
 }
 
+/// Checks what one engine reports against the reports of the others.
 #[derive(Clone)]
-struct ActivityReporter {
+pub(in crate::multimmit) struct ActivityReporter<S: Scheme = FnDsa> {
     node: usize,
-    agreement: Arc<Mutex<Agreement>>,
+    agreement: Arc<Mutex<Agreement<S>>>,
     codec: CodecConfig,
 }
 
-impl crate::Reporter for ActivityReporter {
-    type Activity = Activity<FnDsa, Sha256Digest>;
+impl<S: Scheme> ActivityReporter<S> {
+    pub(in crate::multimmit) const fn new(
+        node: usize,
+        agreement: Arc<Mutex<Agreement<S>>>,
+        codec: CodecConfig,
+    ) -> Self {
+        Self {
+            node,
+            agreement,
+            codec,
+        }
+    }
+}
+
+impl<S: Scheme> crate::Reporter for ActivityReporter<S> {
+    type Activity = Activity<S, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match activity {
@@ -1030,11 +1053,7 @@ impl Safety {
     }
 
     fn reporter(&self, node: usize) -> ActivityReporter {
-        ActivityReporter {
-            node,
-            agreement: Arc::clone(&self.agreement),
-            codec: self.codec,
-        }
+        ActivityReporter::new(node, Arc::clone(&self.agreement), self.codec)
     }
 
     /// Launches `participant` behind randomized delivery pumps that record its evidence.
