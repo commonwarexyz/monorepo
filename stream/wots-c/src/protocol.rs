@@ -16,7 +16,7 @@ use commonware_runtime::{
 };
 use commonware_stream::{
     Admission, Receiver as StreamReceiver, Sender as StreamSender, Upgrader,
-    utils::codec::{Error as FrameError, recv_frame},
+    utils::codec::{Error as FrameError, frame_prefix, recv_frame, validate_frame_len},
 };
 use commonware_utils::{
     time::{DurationExt as _, SystemTimeExt as _},
@@ -48,13 +48,7 @@ const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_D2L";
 /// Prefix for records from the listener to the dialer.
 const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_L2D";
 
-fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
-    u32::try_from(len)
-        .ok()
-        .filter(|len| *len <= max_message_size)
-        .ok_or(Error::SendTooLarge(len))
-}
-
+/// Largest message that fits in a frame with its signature and the longest entry prefix.
 const fn max_plaintext_size<V: Variant>() -> u32 {
     let overhead = ChainedSignature::<V>::SIZE + MAX_U32_VARINT_SIZE;
     assert!(overhead < u32::MAX as usize);
@@ -540,9 +534,10 @@ fn encode_frame<V: Variant>(
     body_len: usize,
     out: &mut IoBufs,
 ) -> Result<(), Error> {
-    // Allocate just the frame header and the entry lengths.
+    // Allocate just the frame header and the entry lengths. The message limits keep the frame
+    // length within a u32.
     let sig_len = ChainedSignature::<V>::SIZE;
-    let frame_len = UInt((sig_len + body_len) as u32);
+    let frame_len = frame_prefix((sig_len + body_len) as u32);
     let header_len = frame_len.encode_size() + sig_len;
     let prefix_len = body_len - batch.iter().map(IoBufs::len).sum::<usize>();
     let mut framing = IoBufMut::with_capacity(header_len + prefix_len);
@@ -554,7 +549,7 @@ fn encode_frame<V: Variant>(
         count += 1 + message.chunk_count();
     }
 
-    // Three slices cover a length, a P2P channel header and a contiguous payload.
+    // Keep up to three slices on the stack, enough for one message in at most two chunks.
     let mut inline = [&[][..]; 3];
     let mut spill;
     let parts = if count <= inline.len() {

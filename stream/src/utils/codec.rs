@@ -21,12 +21,23 @@ pub enum Error {
     SendTooLarge(usize),
 }
 
-/// Returns `len` as a u32 if it does not exceed `max_message_size`.
-pub(crate) fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
+/// Returns `len` as a u32, or [Error::SendTooLarge] if it exceeds `max_message_size`.
+pub fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
     u32::try_from(len)
         .ok()
         .filter(|len| *len <= max_message_size)
         .ok_or(Error::SendTooLarge(len))
+}
+
+/// Returns the varint length prefix of a frame that carries `len` bytes.
+///
+/// Use it to assemble a frame for [recv_frame] in place. [send_frame] prepends the same prefix.
+///
+/// ```text
+/// frame   [frame_prefix(len) | len bytes]
+/// ```
+pub fn frame_prefix(len: u32) -> impl Encode {
+    UInt(len)
 }
 
 /// Sends data to the sink with a varint length prefix.
@@ -42,7 +53,7 @@ pub async fn send_frame<S: Sink>(
 ) -> Result<(), Error> {
     let mut bufs = bufs.into();
     let len = validate_frame_len(bufs.len(), max_message_size)?;
-    bufs.prepend(IoBuf::from(UInt(len).encode()));
+    bufs.prepend(IoBuf::from(frame_prefix(len).encode()));
     sink.send(bufs).await.map_err(Error::SendFailed)
 }
 
@@ -107,6 +118,7 @@ async fn recv_length<T: Stream>(stream: &mut T) -> Result<(usize, usize), Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::{EncodeSize as _, Write as _};
     use commonware_runtime::{
         BufMut, Error as RuntimeError, IoBufMut, Runner, Spawner, Supervisor as _, deterministic,
         mocks,
@@ -213,6 +225,30 @@ mod tests {
                 assert!(recv_frame(&mut stream, u32::MAX).now_or_never().is_none());
                 let requested: u64 = stream.recv_lengths.iter().map(|&len| len as u64).sum();
                 assert_eq!(requested, u64::from(u32::MAX) + MAX_U32_VARINT_SIZE as u64);
+            });
+        }
+    }
+
+    /// A frame assembled in one buffer matches the bytes from [send_frame] and is received whole.
+    #[test]
+    fn test_frame_prefix() {
+        for len in [0u32, 1, 127, 128, 16_383, 16_384] {
+            deterministic::Runner::default().start(|_| async move {
+                let payload = vec![7; len as usize];
+                let prefix = frame_prefix(len);
+                let mut frame = IoBufMut::with_capacity(prefix.encode_size() + payload.len());
+                prefix.write(&mut frame);
+                frame.put_slice(&payload);
+                let frame = frame.freeze();
+
+                let (mut sink, mut stream) = mocks::Channel::init();
+                sink.send(frame.clone()).await.unwrap();
+                let received = recv_frame(&mut stream, len).await.unwrap();
+                assert_eq!(received.coalesce(), payload.as_slice());
+
+                send_frame(&mut sink, payload, len).await.unwrap();
+                let sent = stream.recv(frame.len()).await.unwrap();
+                assert_eq!(sent.coalesce(), frame);
             });
         }
     }
