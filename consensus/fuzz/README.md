@@ -142,8 +142,8 @@ cargo +nightly fuzz run multimmit_twins --fuzz-dir consensus/fuzz "$crash_file"
   statement again and again, replays old frames, relabels blocks and forges votes. One honest node
   may fall behind meanwhile. Every honest node must keep raising its view, finality floor and
   delivered index, hold a bounded state, and block no honest peer. The first byte selects six
-  validators below 192 and eleven otherwise. Its lowest two bits select the outage: a cut link, a
-  stopped node, a stopped engine or none.
+  validators below 192 and eleven otherwise. Its remainder modulo five selects the outage: a
+  cut link, a stopped node, a stopped engine, a cut while views are only nullified or none.
 - `multimmit_engine_fn_dsa_512` and `multimmit_engine_fn_dsa_1024` run six engines with real
   journals. Up to 16 actions change links, advance time, restart nodes, or interrupt custody
   checks during recovery. Halfway through, all nodes reopen their stores. The high bit of the

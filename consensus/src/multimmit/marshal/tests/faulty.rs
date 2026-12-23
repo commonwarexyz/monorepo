@@ -42,6 +42,12 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Longest time one honest node stays behind.
 const OUTAGE: Duration = Duration::from_secs(10);
 
+/// Link latency between honest nodes.
+const LATENCY: Duration = Duration::from_millis(10);
+
+/// Link latency that brings every proposal after the view's timeout.
+const LATE: Duration = Duration::from_secs(2);
+
 /// How often a run samples its nodes.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -57,6 +63,9 @@ enum Outage {
     Stop,
     /// Its engine stops, so its Marshal follows its peers alone, one history record at a time.
     Engine,
+    /// The others cannot reach it, and hear each proposal too late. Nullifications alone carry them
+    /// past it, until one proposal arrives in time to take all their votes.
+    Nullified,
 }
 
 /// One committee and what its faulty members do.
@@ -154,7 +163,7 @@ impl Run {
             .collect();
         let options = ClusterOptions {
             view_retention: ViewDelta::new(case.retention),
-            latency: Duration::from_millis(10),
+            latency: LATENCY,
             jitter: case.jitter,
             limits: PathLimits::new(2, 1),
             ..ClusterOptions::new(case.seed, participants as u32)
@@ -237,6 +246,31 @@ impl Run {
         }
     }
 
+    /// Sets the latency of every link among `nodes`.
+    async fn delay(&self, nodes: &[usize], latency: Duration) {
+        let link = Link {
+            latency,
+            jitter: self.case.jitter,
+            success_rate: probability!(1.0),
+        };
+        for &from in nodes {
+            for &to in nodes.iter().filter(|to| **to != from) {
+                self.cluster.set_link(from, to, link.clone()).await;
+            }
+        }
+    }
+
+    /// Runs until `node` has opened `views` more views, for at most `limit`.
+    async fn open(&mut self, node: usize, views: u64, limit: Duration) {
+        let start = self.cluster.inspect(node).await.unwrap().view().get();
+        let deadline = self.context.current() + limit;
+        while self.context.current() < deadline
+            && self.cluster.inspect(node).await.unwrap().view().get() <= start + views
+        {
+            self.step().await;
+        }
+    }
+
     /// Lets the nodes run for one sample, publishing new blocks and recording what each holds.
     async fn step(&mut self) {
         self.cluster.refresh();
@@ -315,37 +349,48 @@ impl Run {
     async fn suffer(&mut self, outage: Outage, views: u64) {
         let (victim, others) = self.honest.split_last().unwrap();
         let (victim, others) = (*victim, others.to_vec());
+        let reference = others[0];
         match outage {
-            Outage::Cut => self.cluster.partition(&others, &[victim]).await,
+            Outage::Cut => {
+                self.cluster.partition(&others, &[victim]).await;
+                self.open(reference, views, OUTAGE).await;
+                self.heal().await;
+            }
             Outage::Stop => {
                 self.stop(victim).await;
                 self.harness.crash(victim).await;
-            }
-            Outage::Engine => self.stop(victim).await,
-        }
-        let reference = others[0];
-        let start = self.cluster.inspect(reference).await.unwrap().view().get();
-        let deadline = self.context.current() + OUTAGE;
-        while self.context.current() < deadline
-            && self.cluster.inspect(reference).await.unwrap().view().get() <= start + views
-        {
-            self.step().await;
-        }
-        match outage {
-            Outage::Cut => {
-                self.cluster.heal().await;
-                self.hasten().await;
-            }
-            Outage::Stop => {
+                self.open(reference, views, OUTAGE).await;
                 self.harness.start(victim).await;
                 self.launch(victim).await;
             }
             Outage::Engine => {
+                self.stop(victim).await;
+                self.open(reference, views, OUTAGE).await;
                 let target = self.delivered(reference).min(self.delivered(victim) + 1);
                 self.deliver(&[victim], target).await;
                 self.launch(victim).await;
             }
+            Outage::Nullified => {
+                // The cut waits until every node times out in step.
+                self.delay(&self.honest, LATE).await;
+                self.open(reference, 2, OUTAGE).await;
+                self.cluster.partition(&others, &[victim]).await;
+                self.open(reference, views, 4 * OUTAGE).await;
+
+                // Proposals arrive in time again, so the others all vote and wait for one more.
+                self.delay(&others, LATENCY).await;
+                self.open(reference, 2 * self.case.retention, OUTAGE / 5)
+                    .await;
+                self.heal().await;
+            }
         }
+    }
+
+    /// Restores every link.
+    async fn heal(&mut self) {
+        self.cluster.heal().await;
+        self.delay(&self.honest, LATENCY).await;
+        self.hasten().await;
     }
 
     /// Waits until each of `nodes` has delivered every block through index `target`.
@@ -456,8 +501,9 @@ pub(crate) fn exercise(input: &[u8]) {
     let mut placement = (0..5 * faults + 1).collect::<Vec<_>>();
     schedule.shuffle(&mut placement);
     let jitter = Duration::from_millis(u64::from(schedule.byte() % 6));
-    let outage = [Outage::Cut, Outage::Stop, Outage::Engine]
-        .get(usize::from(flags % 4))
+    let outages = [Outage::Cut, Outage::Stop, Outage::Engine, Outage::Nullified];
+    let outage = outages
+        .get(usize::from(flags % 5))
         .map(|&outage| (outage, u64::from(schedule.byte() % 64)));
     run(Case {
         seed,
@@ -534,6 +580,14 @@ mod tests {
             ..SILENT
         };
         check(&[policy], Some((Outage::Cut, 40)));
+    }
+
+    #[test]
+    fn a_node_stranded_below_nullifications_returns() {
+        for ballot in [Ballot::Silent, Ballot::Abstain] {
+            let policy = Policy { ballot, ..SILENT };
+            check(&[policy], Some((Outage::Nullified, 11)));
+        }
     }
 
     #[test]
