@@ -540,6 +540,65 @@ fn verified_block_signing_reaches_wire_without_application_correlation() {
     });
 }
 
+#[test_traced]
+fn cancel_custody_race_with_queued_completion_recovers_production() {
+    DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
+        let application = MockApplication::builder()
+            .gate_chain(ChainId::new(0))
+            .build();
+        let mut custody = application.gate_verification();
+        let gates = TestGates::default();
+        let mut node = NodeBuilder::new(87, Role::Validator(Participant::new(0)), "custody_race")
+            .attachments(Attachments {
+                application,
+                hooks: TestHooks::default().with_gates(gates.clone()),
+                ..Attachments::default()
+            })
+            .start(&context)
+            .await;
+        let (mut peer_tx, mut peer_data_rx) = node.peer(1, 0).await;
+
+        // Wait until the local producer has built height 1 on chain 0 and paused in custody.
+        custody.wait_started().await;
+
+        // Deliver a certified sibling header at height 1 on chain 0 and hold its non-exposing
+        // persistence append so persistence completion and custody completion land together.
+        let sibling_header = node
+            .committee
+            .transaction_header(ChainId::new(0), Sha256::hash(&[b"certified sibling"]));
+        let sibling_cert = da_certificate(&node.committee, &sibling_header);
+        let mut persist_append = gates.arm_after_append();
+        peer_tx.send(
+            Recipients::One(node.me.clone()),
+            node.envelope(DataMessage::DaCertificate(sibling_cert))
+                .encode(),
+            false,
+        );
+        persist_append.wait_entered().await;
+
+        // CancelCustody must fire immediately when DaCertificateRecorded stages, before
+        // persistence finishes, so custody is cancelled without waiting on the barrier.
+        custody.wait_cancelled().await;
+        persist_append.release();
+
+        // The voter must survive the race, settle the cancellation, and publish height 2
+        // extending the certified sibling rather than stalling or panicking.
+        let next = expect_within(
+            &context,
+            Duration::from_secs(2),
+            next_block(&node, &mut peer_data_rx),
+            "production must resume on the certified sibling after the custody cancellation race",
+        )
+        .await;
+        assert_eq!(next.chain(), ChainId::new(0));
+        assert_eq!(next.height().get(), 2);
+        assert_eq!(next.parent(), sibling_header.block_ref::<Sha256>().digest());
+
+        let inspection = node.inspect().await;
+        assert!(inspection.produced_blocks() >= 1);
+    });
+}
+
 #[test_collect_traces]
 fn panicking_application_task_fails_voter_instead_of_stopping_quietly(traces: TraceStorage) {
     let config = DeterministicConfig::new()

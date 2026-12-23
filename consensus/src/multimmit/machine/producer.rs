@@ -28,6 +28,13 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BuildId(u64);
 
+#[cfg(test)]
+impl BuildId {
+    pub(crate) const fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 impl SequenceId for BuildId {
     fn at(sequence: u64) -> Self {
         Self(sequence)
@@ -285,6 +292,16 @@ pub(crate) enum BuildOutcome {
     Prepared,
 }
 
+/// What a custody completion did to the pipeline.
+pub(crate) enum CustodyOutcome {
+    /// The completion matched neither a prepared build nor a pending custody cancellation.
+    Stale,
+    /// The completion settled a pending custody cancellation that raced ahead of it.
+    SettledCancellation,
+    /// The completion marked the prepared build as durably custodied.
+    Accepted,
+}
+
 /// The local producer's pipeline for its own chain.
 pub(crate) struct ProducerState<D: Digest> {
     /// The chain this node produces.
@@ -441,28 +458,44 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         Ok(BuildOutcome::Prepared)
     }
 
-    /// Accepts custody for the prepared block that requested it, and returns whether that block was
-    /// newly custodied.
+    /// Accepts custody for the prepared block that requested it, or settles a pending custody
+    /// cancellation when the completion raced ahead of `CancelCustody`.
     pub(crate) fn complete_custody(
         &mut self,
         completion: CustodyCompletion<D>,
-    ) -> Result<bool, ChainError> {
-        let Some(prepared) = self.producer.as_mut().and_then(|producer| {
-            producer
-                .prepared
-                .iter_mut()
-                .find(|prepared| prepared.issued == completion.issued)
-        }) else {
-            return Ok(false);
+        generation: Generation,
+    ) -> Result<CustodyOutcome, ChainError> {
+        let Some(producer) = &mut self.producer else {
+            return Ok(CustodyOutcome::Stale);
         };
-        if prepared.header != completion.header {
+        if let Some(prepared) = producer
+            .prepared
+            .iter_mut()
+            .find(|prepared| prepared.issued == completion.issued)
+        {
+            if prepared.header != completion.header {
+                return Err(ChainError::CompletionMismatch);
+            }
+            return match prepared.state {
+                PreparedState::AwaitingCustody => {
+                    prepared.state = PreparedState::Custodied;
+                    Ok(CustodyOutcome::Accepted)
+                }
+                PreparedState::Custodied | PreparedState::Reserved => Ok(CustodyOutcome::Stale),
+            };
+        }
+        if completion.issued.generation() != generation {
+            return Ok(CustodyOutcome::Stale);
+        }
+        let Some(pending_generation) = producer.cancelling_custody.remove(&completion.issued.id())
+        else {
+            return Ok(CustodyOutcome::Stale);
+        };
+        if pending_generation != completion.issued.generation() {
             return Err(ChainError::CompletionMismatch);
         }
-        match prepared.state {
-            PreparedState::AwaitingCustody => prepared.state = PreparedState::Custodied,
-            PreparedState::Custodied | PreparedState::Reserved => return Ok(false),
-        }
-        Ok(true)
+        producer.wake = true;
+        Ok(CustodyOutcome::SettledCancellation)
     }
 
     /// Reconciles one runtime custody cancellation before replacement production resumes.

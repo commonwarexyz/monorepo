@@ -196,6 +196,13 @@ struct QueuedInput<S: Scheme, D: Digest> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct InputTicket(u64);
 
+#[cfg(test)]
+impl InputTicket {
+    pub(crate) const fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 /// One serviced reducer input.
 pub(crate) struct ServicedInput<S: Scheme, D: Digest> {
     /// The serviced input's ticket.

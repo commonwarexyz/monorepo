@@ -944,6 +944,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             artifact,
         };
         capabilities.extend(self.reserve_change(change)?);
+        capabilities.extend(self.chain.take_capabilities());
         self.da_order = DaOrder::ChainFirst;
 
         // A remote or leader-carried certificate can advance the anchor of the chain this node
