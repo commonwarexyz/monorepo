@@ -2,11 +2,15 @@
 
 use crate::{
     Relay, Reporter,
-    multimmit::{scheme::Scheme, types::Activity},
+    multimmit::{
+        scheme::{Generic, Scheme},
+        types::{Activity, Artifact},
+    },
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::Digest;
-use commonware_utils::{Array, sync::Mutex};
+use commonware_cryptography::{Digest, Hasher};
+use commonware_parallel::Sequential;
+use commonware_utils::{Array, sync::Mutex, test_rng};
 use std::{collections::VecDeque, marker::PhantomData, sync::Arc};
 
 struct RelayState<D: Digest> {
@@ -75,9 +79,13 @@ impl<D: Digest, P: Array> Relay for RecordingRelay<D, P> {
     }
 }
 
+/// Returns whether an artifact authenticates.
+type Authenticator<S, D> = Arc<dyn Fn(&Artifact<S, D>) -> bool + Send + Sync>;
+
 struct ReporterState<S: Scheme, D: Digest> {
     feedback: Feedback,
     activities: Vec<Activity<S, D>>,
+    authenticator: Option<Authenticator<S, D>>,
 }
 
 /// Configurable reporter that records every submitted activity.
@@ -100,8 +108,18 @@ impl<S: Scheme, D: Digest> RecordingReporter<S, D> {
             state: Arc::new(Mutex::new(ReporterState {
                 feedback,
                 activities: Vec::new(),
+                authenticator: None,
             })),
         }
+    }
+
+    /// Requires every later [`Activity::ProtocolAccepted`] to carry an artifact that authenticates
+    /// under `verifier`. The report of any other artifact panics.
+    pub fn authenticate<H: Hasher<Digest = D>>(&self, verifier: Generic<S>) {
+        self.state.lock().authenticator = Some(Arc::new(move |artifact| {
+            verifier.verify_artifacts::<_, H, _>(&mut test_rng(), &[artifact], &[&[]], &Sequential)
+                == [true]
+        }));
     }
 
     /// Returns the activities observed so far, in call order.
@@ -147,6 +165,11 @@ impl<S: Scheme, D: Digest> Reporter for RecordingReporter<S, D> {
         // Span tests locate the reporter call by this event.
         tracing::debug!("test reporter received activity");
         let mut state = self.state.lock();
+        if let Some(authenticator) = &state.authenticator
+            && let Activity::ProtocolAccepted { artifact, .. } = &activity
+        {
+            assert!(authenticator(artifact), "{artifact:?} must authenticate");
+        }
         state.activities.push(activity);
         state.feedback
     }

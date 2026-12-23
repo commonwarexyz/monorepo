@@ -26,7 +26,7 @@ use crate::{
         },
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
-    types::{Attributable as _, Height, Participant, View, ViewDelta},
+    types::{Height, Participant, View, ViewDelta},
 };
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
@@ -737,8 +737,7 @@ fn a_lagging_observer_cannot_hide_an_isolation_violation() {
 }
 
 /// Cuts every incoming data-plane link to chain 5's producer while the other chains advance, and
-/// checks that chain 5 finalizes no higher than `ceiling` and no remote DA vote reaches the
-/// producer.
+/// checks that chain 5 finalizes no higher than `ceiling` and that nobody certifies it.
 async fn finality_without_votes_at_the_producer(
     context: &deterministic::Context,
     payments: bool,
@@ -758,13 +757,16 @@ async fn finality_without_votes_at_the_producer(
     let mut cluster = Cluster::<Suite>::new(context, options).await;
     let reporter = RecordingReporter::default();
     let others = (0..6).filter(|node| *node != PRODUCER).collect::<Vec<_>>();
+    cluster
+        .launch(LaunchSpec::new(0).reporter(reporter.clone()))
+        .await;
     for &node in &others {
-        cluster.start_one(node).await;
+        if node != 0 {
+            cluster.start_one(node).await;
+        }
         cluster.block(Plane::Data, node, PRODUCER);
     }
-    cluster
-        .launch(LaunchSpec::new(PRODUCER).reporter(reporter.clone()))
-        .await;
+    cluster.start_one(PRODUCER).await;
     cluster.await_ready(&cluster.all_nodes()).await;
     cluster.produce();
 
@@ -788,18 +790,24 @@ async fn finality_without_votes_at_the_producer(
         control.iter().all(|h| *h > 0),
         "chain 0 must progress at every observer: {control:?}"
     );
-    assert!(!reporter.is_empty());
-    for activity in reporter.activities() {
-        if let Activity::ProtocolAccepted { artifact, .. } = activity
-            && let Artifact::DaVote(vote) = artifact.as_ref()
-        {
-            assert_eq!(
-                vote.signer().get() as usize,
-                PRODUCER,
-                "only the producer's own DA votes must reach it"
-            );
-        }
-    }
+
+    // Observer 0 receives every certificate. Votes travel only to their producer, so a certificate
+    // of chain 5 would mean that some reached it.
+    let certified = reporter
+        .activities()
+        .into_iter()
+        .filter_map(|activity| match activity {
+            Activity::ProtocolAccepted { artifact, .. } => match artifact.as_ref() {
+                Artifact::DaCertificate(certificate) => Some(certificate.header().chain().index()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !certified.is_empty() && !certified.contains(&PRODUCER),
+        "{certified:?}"
+    );
     cluster.observe_finality(&others).await;
 }
 
