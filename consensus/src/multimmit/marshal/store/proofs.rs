@@ -35,7 +35,7 @@ use commonware_codec::{
 use commonware_cryptography::Digest;
 use commonware_storage::{Context, journal::segmented::oversized::Record};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
@@ -307,7 +307,7 @@ pub(crate) struct CutRow<D: Digest> {
 #[error("finalized history forked")]
 pub(crate) struct Fork;
 
-/// The index of stored parts.
+/// The index of durable parts.
 ///
 /// A record is content-addressed but proves nothing: consensus also reports records of leaders
 /// that never became final. An L-QC proves its leader's history record and every ancestor of it.
@@ -653,18 +653,21 @@ pub(crate) type Done<E, S, D> = log::Done<E, Row<D>, Part<S, D>>;
 type PartLog<E, S, D> = Log<E, Row<D>, Part<S, D>>;
 
 /// What finishing a job produced.
-pub(crate) enum Finished<D: Digest> {
-    /// Parts stored.
-    Appended {
-        /// The records they connected, oldest first.
-        connected: Vec<D>,
-        /// The L-QCs they indexed.
-        lqcs: Vec<CertificateId<D>>,
-    },
+pub(crate) enum Finished {
+    /// Parts stored, not yet durable.
+    Appended,
     /// A cut whose durability completes with its end.
     Cut(Durability),
     /// Segments reclaimed.
     Reclaimed,
+}
+
+/// What a durable cut added to the index.
+pub(crate) struct Indexed<D: Digest> {
+    /// The records it connected, oldest first.
+    pub(crate) connected: Vec<D>,
+    /// The L-QCs it covers.
+    pub(crate) lqcs: Vec<CertificateId<D>>,
 }
 
 /// Every proof part marshal holds.
@@ -678,9 +681,11 @@ pub(crate) struct Proofs<E: Context, S: Scheme, D: Digest> {
     closing: Option<CertificateId<D>>,
     /// Parts waiting for the log, with their rows.
     queued: Vec<(Row<D>, Part<S, D>)>,
-    /// Keys of records and L-QCs queued or being appended.
+    /// Rows appended and not yet durable, in log order.
+    uncut: VecDeque<(u64, Row<D>)>,
+    /// Keys of records and L-QCs queued or not yet durable.
     pending: HashSet<D>,
-    /// L-QCs whose cut entries are queued or being appended.
+    /// L-QCs whose cut entries are queued or not yet durable.
     pending_cuts: HashSet<CertificateId<D>>,
 }
 
@@ -734,12 +739,13 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             log,
             closing,
             queued: Vec::new(),
+            uncut: VecDeque::new(),
             pending: HashSet::new(),
             pending_cuts: HashSet::new(),
         })
     }
 
-    /// Returns the index of stored parts.
+    /// Returns the index of durable parts.
     pub(crate) const fn index(&self) -> &Index<D> {
         &self.index
     }
@@ -847,41 +853,52 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
     }
 
     /// Takes back a completed job.
-    pub(crate) fn finish(&mut self, done: Done<E, S, D>) -> Result<Finished<D>, Error> {
-        Ok(match self.log.finish(done) {
+    pub(crate) fn finish(&mut self, done: Done<E, S, D>) -> Finished {
+        match self.log.finish(done) {
             log::Finished::Appended(rows) => {
-                let mut connected = Vec::new();
-                let mut lqcs = Vec::new();
-                for (position, row) in rows {
-                    if row.kind == Kind::Cut {
-                        self.pending_cuts.remove(&CertificateId::new(row.key));
-                    } else {
-                        self.pending.remove(&row.key);
-                    }
-                    match index_row(&mut self.index, position, &row)
-                        .map_err(|_| Error::Inconsistent("finalized history forked"))?
-                    {
-                        Some(newly) => {
-                            if row.kind == Kind::Lqc {
-                                lqcs.push(CertificateId::new(row.key));
-                            }
-                            connected.extend(newly);
-                        }
-
-                        // A row indexed already is a duplicate.
-                        None => self.log.release(position),
-                    }
-                }
-                Finished::Appended { connected, lqcs }
+                self.uncut.extend(rows);
+                Finished::Appended
             }
             log::Finished::Cut(durability) => Finished::Cut(durability),
             log::Finished::Reclaimed => Finished::Reclaimed,
-        })
+        }
     }
 
-    /// Records that the cut ending at `end` is durable.
-    pub(crate) fn mark_durable(&mut self, end: u64) {
+    /// Indexes the parts below `end`, which a cut made durable.
+    ///
+    /// Nothing is indexed earlier. A record connects the ones above it, and delivery acknowledges
+    /// what is connected, so a connection a crash can undo would leave an acknowledgement that the
+    /// recovered index does not reach.
+    pub(crate) fn mark_durable(&mut self, end: u64) -> Result<Indexed<D>, Error> {
         self.log.mark_durable(end);
+        let mut indexed = Indexed {
+            connected: Vec::new(),
+            lqcs: Vec::new(),
+        };
+        let durable = self.log.durable();
+        while let Some((position, row)) =
+            self.uncut.pop_front_if(|(position, _)| *position < durable)
+        {
+            if row.kind == Kind::Cut {
+                self.pending_cuts.remove(&CertificateId::new(row.key));
+            } else {
+                self.pending.remove(&row.key);
+            }
+            match index_row(&mut self.index, position, &row)
+                .map_err(|_| Error::Inconsistent("finalized history forked"))?
+            {
+                Some(newly) => {
+                    if row.kind == Kind::Lqc {
+                        indexed.lqcs.push(CertificateId::new(row.key));
+                    }
+                    indexed.connected.extend(newly);
+                }
+
+                // A row indexed already is a duplicate.
+                None => self.log.release(position),
+            }
+        }
+        Ok(indexed)
     }
 
     /// Moves the base to the connected `base`, the history of the L-QC `floor`, and releases
@@ -1238,24 +1255,19 @@ mod tests {
 
     /// Appends every queued part and cuts it durably, returning the records connected.
     async fn flush(proofs: &mut TestProofs) -> Vec<D> {
-        let mut connected = Vec::new();
         while let Some(job) = proofs.start_append() {
-            let Finished::Appended {
-                connected: more, ..
-            } = proofs.finish(job.run().await.unwrap()).unwrap()
-            else {
+            let Finished::Appended = proofs.finish(job.run().await.unwrap()) else {
                 panic!("the append must return Finished::Appended");
             };
-            connected.extend(more);
         }
-        if let Some(job) = proofs.start_cut().unwrap() {
-            let Finished::Cut(durability) = proofs.finish(job.run().await.unwrap()).unwrap() else {
-                panic!("the cut must return Finished::Cut");
-            };
-            let end = durability.await.unwrap();
-            proofs.mark_durable(end);
-        }
-        connected
+        let Some(job) = proofs.start_cut().unwrap() else {
+            return Vec::new();
+        };
+        let Finished::Cut(durability) = proofs.finish(job.run().await.unwrap()) else {
+            panic!("the cut must return Finished::Cut");
+        };
+        let end = durability.await.unwrap();
+        proofs.mark_durable(end).unwrap().connected
     }
 
     /// Reads the part at `stored`, opening its segment when needed.
@@ -1275,6 +1287,31 @@ mod tests {
             .get(stored.location.0, stored.location.1)
             .await
             .unwrap()
+    }
+
+    /// Delivery acknowledges what is connected, so nothing connects through a part that a crash can
+    /// still lose.
+    #[test]
+    fn a_record_connects_only_once_it_is_durable() {
+        deterministic::Runner::default().start(|context| async move {
+            let chain = records(base(), 3);
+            let mut proofs = TestProofs::open(context, config(), base(), None)
+                .await
+                .unwrap();
+            proofs.insert_lqc(&prove(chain[2].0));
+            for (commitment, record) in [&chain[0], &chain[2]] {
+                proofs.insert_record(*commitment, View::zero(), record.clone());
+            }
+            assert!(flush(&mut proofs).await.is_empty());
+
+            // The record that fills the gap is stored, but its cut has not started.
+            proofs.insert_record(chain[1].0, View::zero(), chain[1].1.clone());
+            let append = proofs.start_append().unwrap();
+            proofs.finish(append.run().await.unwrap());
+            assert!(proofs.known(&chain[1].0));
+            assert_eq!(proofs.index().ordinal(&chain[0].0), None);
+            assert_eq!(flush(&mut proofs).await, commitments(&chain));
+        });
     }
 
     #[test]
@@ -1328,7 +1365,7 @@ mod tests {
             proofs.rebase(chain[1].0, Some(lqc)).unwrap();
             assert!(proofs.index().record(&chain[0].0).is_none());
             if let Some(job) = proofs.start_reclaim() {
-                proofs.finish(job.run().await.unwrap()).unwrap();
+                proofs.finish(job.run().await.unwrap());
             }
             drop(proofs);
             let proofs = TestProofs::open(context.child("third"), config(), chain[1].0, Some(lqc))
