@@ -1,6 +1,6 @@
 use crate::{
     Role,
-    utils::codec::{Error as FrameError, recv_frame, validate_frame_len},
+    utils::codec::{Error as FrameError, frame_prefix, recv_frame, validate_frame_len},
 };
 use commonware_codec::{
     Buf as _, Copying, DecodeExt as _, EncodeSize, FixedSize, ReadExt as _, Write,
@@ -116,11 +116,11 @@ fn encode_frame<K: Keys>(
 ) -> Result<K::Signer, Error> {
     // Allocate just the frame header and the entry lengths.
     let sig_len = K::Signature::SIZE;
-    let frame_len = UInt((sig_len + body_len) as u32);
-    let header_len = frame_len.encode_size() + sig_len;
-    let prefix_len = body_len - batch.iter().map(IoBufs::len).sum::<usize>();
-    let mut framing = IoBufMut::with_capacity(header_len + prefix_len);
-    frame_len.write(&mut framing);
+    let prefix = frame_prefix((sig_len + body_len) as u32);
+    let header_len = prefix.encode_size() + sig_len;
+    let lengths_len = body_len - batch.iter().map(IoBufs::len).sum::<usize>();
+    let mut framing = IoBufMut::with_capacity(header_len + lengths_len);
+    prefix.write(&mut framing);
     framing.put_bytes(0, sig_len);
     let mut count = 0;
     for message in batch.iter() {
@@ -139,10 +139,10 @@ fn encode_frame<K: Keys>(
     };
 
     // Sign the lengths and borrowed chunks in wire order.
-    let mut prefixes = &framing.as_ref()[header_len..];
+    let mut lengths = &framing.as_ref()[header_len..];
     let mut index = 0;
     for message in batch.iter() {
-        (parts[index], prefixes) = prefixes.split_at(UInt(message.len() as u32).encode_size());
+        (parts[index], lengths) = lengths.split_at(UInt(message.len() as u32).encode_size());
         index += 1;
         for i in 0..message.chunk_count() {
             parts[index] = message.chunk_at(i).unwrap();
@@ -150,7 +150,7 @@ fn encode_frame<K: Keys>(
         }
     }
     let (signer, signature) = K::sign(signer, namespace, parts).ok_or(Error::SignFailed)?;
-    let mut slot = &mut framing.as_mut()[frame_len.encode_size()..header_len];
+    let mut slot = &mut framing.as_mut()[prefix.encode_size()..header_len];
     signature.write(&mut slot);
 
     // Keep the first length with the signature and move each payload chunk into the write.
