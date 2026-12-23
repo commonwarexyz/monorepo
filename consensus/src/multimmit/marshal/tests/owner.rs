@@ -2,7 +2,7 @@
 
 use super::harness::*;
 use crate::{
-    Epochable as _, Relay as _, Reporter as _,
+    Epochable as _, Relay as _, Reporter as _, Viewable as _,
     multimmit::{
         actors::util::Completion,
         marshal::{
@@ -2656,6 +2656,200 @@ fn quiet_follower_can_recover_when_servers_pruned_its_starting_history() {
         assert_eq!(
             stream(&harness.applications[2].delivered()),
             numbered(4, &harness.script.ordered()[3..])
+        );
+    });
+}
+
+#[test]
+fn floor_at_and_prune_select_newest_cut_across_empty_records() {
+    runner(303).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 303, 1).await;
+        // View 1 emits 1 block (output index 1); views 2 and 3 emit 0 blocks (still index 1).
+        let v1_id = harness.script.certify([1, 0]).lqc.id::<Sha256>();
+        let v2_id = harness.script.certify([0, 0]).lqc.id::<Sha256>();
+        let v3_id = harness.script.certify([0, 0]).lqc.id::<Sha256>();
+
+        harness.applications[0].hold_boundaries(true);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+
+        // Deliver and acknowledge view 1 (block and boundary), then deliver view 2 with its
+        // boundary held unacknowledged.
+        harness.script.stage(&mailbox, 0).await;
+        harness.script.prove(&mailbox, 0);
+        harness.wait_boundaries(0, 1).await;
+        assert!(harness.applications[0].release_boundary());
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 1)
+            .await;
+
+        harness.script.prove(&mailbox, 1);
+        harness.wait_boundaries(0, 2).await;
+        // Wait until view 2's cut is durable and visible to floor_at.
+        let at = OutputIndex::new(1);
+        loop {
+            if let Some((index, floor)) = mailbox.floor_at(at).await.unwrap()
+                && index == at
+                && floor.anchor().view() == View::new(2)
+            {
+                break;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        }
+
+        // floor_at(1) returns the newest durable cut (view 2), while prune(1) must skip the
+        // unacknowledged empty record and still prune up to acknowledged view 1.
+        let (index, floor) = mailbox.floor_at(at).await.unwrap().expect("floor at 1");
+        assert_eq!(index, at);
+        assert_eq!(floor.anchor().view(), View::new(2));
+        assert_eq!(floor.anchor().id::<Sha256>(), v2_id);
+
+        mailbox.prune(at).await.unwrap();
+        assert_eq!(mailbox.progress().await.unwrap().floor, Some(v1_id));
+
+        // Release view 2's boundary and deliver+acknowledge view 3.
+        assert!(harness.applications[0].release_boundary());
+        harness.script.prove(&mailbox, 2);
+        harness.wait_boundaries(0, 3).await;
+        assert!(harness.applications[0].release_boundary());
+        loop {
+            if let Some((index, floor)) = mailbox.floor_at(at).await.unwrap()
+                && index == at
+                && floor.anchor().view() == View::new(3)
+            {
+                break;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        }
+
+        let (index, floor) = mailbox.floor_at(at).await.unwrap().expect("floor at 1");
+        assert_eq!(index, at);
+        assert_eq!(floor.anchor().view(), View::new(3));
+        assert_eq!(floor.anchor().id::<Sha256>(), v3_id);
+
+        mailbox.prune(at).await.unwrap();
+        assert_eq!(mailbox.progress().await.unwrap().floor, Some(v3_id));
+    });
+}
+
+#[test]
+fn install_floor_accepts_unknown_newer_empty_floor_at_same_index_and_rejects_stale() {
+    runner(304).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 304, 2).await;
+        // View 1 emits 1 block (index 1); views 2 and 3 are empty (still index 1); view 4 emits 1.
+        harness.script.certify([1, 0]);
+        harness.script.certify([0, 0]);
+        harness.script.certify([0, 0]);
+        let v3_id = harness.script.views[2].lqc.id::<Sha256>();
+        harness.script.certify([1, 0]);
+
+        harness.start(0).await;
+        let server = harness.mailbox(0);
+        for view in 0..3 {
+            harness.script.stage(&server, view).await;
+            harness.script.prove(&server, view);
+        }
+        harness.wait_boundaries(0, 3).await;
+        let at = OutputIndex::new(1);
+        let floor_v3 = loop {
+            if let Some((index, floor)) = server.floor_at(at).await.unwrap()
+                && index == at
+                && floor.anchor().id::<Sha256>() == v3_id
+            {
+                break floor;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        };
+        server.prune(at).await.unwrap();
+
+        // Node 1 has acknowledged only view 1 (index 1) and never received views 2 or 3.
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        harness.script.stage(&follower, 0).await;
+        harness.script.prove(&follower, 0);
+        harness.wait_boundaries(1, 1).await;
+        harness
+            .wait_progress(1, |progress| progress.acknowledged == at)
+            .await;
+
+        // Installing the peer's newer empty floor at the same output index succeeds even though
+        // view 3's history is not yet in node 1's index.
+        follower.install_floor(floor_v3.clone()).await.unwrap();
+        assert_eq!(follower.progress().await.unwrap().floor, Some(v3_id));
+
+        // Re-installing the same floor or any older empty/non-empty floor at index 1 is rejected.
+        let boundary = harness.script.tips[1].clone();
+        let floor_v1 = harness.script.views[0].floor(boundary.clone());
+        let floor_v2 = harness.script.views[1].floor(boundary);
+        for stale in [floor_v1, floor_v2, floor_v3] {
+            assert!(matches!(
+                follower.install_floor(stale).await,
+                Err(Error::Rejected(_))
+            ));
+        }
+
+        // Delivery resumes cleanly on view 4 after the installed empty floor.
+        harness.script.stage(&follower, 3).await;
+        harness.script.prove(&follower, 3);
+        harness
+            .wait_progress(1, |progress| progress.acknowledged == OutputIndex::new(2))
+            .await;
+    });
+}
+
+#[test]
+fn cold_cut_prune_is_not_starved_by_concurrent_acknowledgements() {
+    runner(305).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 305, 1).await;
+        harness.limits.proofs_per_segment = NZU64!(3);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+
+        // Deliver and acknowledge 4 views so view 1's cut entry lives in a closed segment.
+        for view in 0..4 {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&mailbox, view).await;
+            harness.script.prove(&mailbox, view);
+        }
+        harness
+            .wait_progress(0, |progress| progress.acknowledged == OutputIndex::new(4))
+            .await;
+        let target = OutputIndex::new(1);
+        let expected_floor = harness.script.views[0].lqc.id::<Sha256>();
+        while mailbox
+            .floor_at(target)
+            .await
+            .unwrap()
+            .is_none_or(|(index, _)| index != target)
+        {
+            harness.settle(Duration::from_millis(10)).await;
+        }
+
+        // Restart so segment 0 (holding view 1's cut entry) is cold on disk, with manual acks.
+        harness.crash(0).await;
+        drop(mailbox);
+        harness.applications[0].set_auto(false);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+
+        // Queue several more views whose acknowledgements we feed continuously while prune runs.
+        for view in 4..10 {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&mailbox, view).await;
+            harness.script.prove(&mailbox, view);
+        }
+        harness.wait_delivered(0, 6).await;
+
+        let mut prune = Box::pin(mailbox.prune(target));
+        assert!(futures::poll!(&mut prune).is_pending());
+        for _ in 0..6 {
+            harness.applications[0].acknowledge_next();
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        prune.await.unwrap();
+        assert_eq!(
+            mailbox.progress().await.unwrap().floor,
+            Some(expected_floor)
         );
     });
 }

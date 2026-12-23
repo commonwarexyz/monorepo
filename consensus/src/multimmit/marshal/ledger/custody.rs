@@ -5,7 +5,7 @@
 //! buffer can supply it, but a subscription never starts a peer fetch. Custody of a staged payment
 //! includes the L-QC its producer hands over with it.
 
-use super::{Error, Event, Ledger, PartKey, hot::Reader, requests::Owner};
+use super::{Error, Event, Fatal, Ledger, PartKey, hot::Reader, requests::Owner};
 use crate::{
     Reporter,
     multimmit::{
@@ -70,7 +70,7 @@ where
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
     /// Takes a public request.
-    pub(super) fn on_message(&mut self, message: Message<H, S, B>) {
+    pub(super) fn on_message(&mut self, message: Message<H, S, B>) -> Result<(), Fatal> {
         match message {
             Message::Stage {
                 block,
@@ -81,14 +81,14 @@ where
                 let size = block.encode_size();
                 if size > self.limits.max_block_bytes.get() {
                     let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
-                    return;
+                    return Ok(());
                 }
                 if let Some(proof) = &named
                     && (proof.lqc().leader().round().epoch() != self.meta.durable().epoch
                         || proof.lqc().leader().predecessor() != self.base.predecessor)
                 {
                     let _ = reply.send(Err(Error::Rejected("wrong predecessor or epoch proof")));
-                    return;
+                    return Ok(());
                 }
                 let secured = self.secured(reference)
                     && named
@@ -99,14 +99,14 @@ where
                 {
                     self.metrics.stage_busy.inc();
                     let _ = reply.send(Err(Error::Busy));
-                    return;
+                    return Ok(());
                 }
                 match self.blocks.insert(Stream::Custody, Arc::clone(&block)) {
                     Inserted::Refused => {
                         let _ = reply.send(Err(Error::Rejected(
                             "the block is of another epoch or chain, or below retention",
                         )));
-                        return;
+                        return Ok(());
                     }
                     Inserted::Queued | Inserted::Known => {}
                 }
@@ -132,13 +132,13 @@ where
             Message::Subscribe { block, reply } => {
                 if !self.blocks.index().admits(block) {
                     let _ = reply.send(Err(Error::Rejected(OUTSIDE_RETENTION)));
-                    return;
+                    return Ok(());
                 }
                 if self.blocks.durable(block)
                     && let Some(body) = self.hot.get(block).cloned()
                 {
                     let _ = reply.send(Ok(body));
-                    return;
+                    return Ok(());
                 }
                 if !self.subscribers.park(block, reply) {
                     self.metrics.waiters_busy.inc();
@@ -156,12 +156,12 @@ where
                     || proof.lqc().leader().predecessor() != self.base.predecessor
                 {
                     let _ = reply.send(Err(Error::Rejected("wrong predecessor or epoch proof")));
-                    return;
+                    return Ok(());
                 }
                 let id = proof.id();
                 let Ok(fact) = SweepFact::try_from(&fact) else {
                     let _ = reply.send(Err(Error::Rejected("invalid closing fact")));
-                    return;
+                    return Ok(());
                 };
                 if self.closing_sync.park(id, reply) {
                     self.accept_proof(proof, Some(Arc::new(fact)));
@@ -178,7 +178,7 @@ where
                 }
             }
             Message::FloorAt { at, reply } => self.floor_at(at, reply),
-            Message::Install { floor, reply } => self.install_floor(floor, reply),
+            Message::Install { floor, reply } => self.install_floor(floor, reply)?,
             Message::Prune { below, reply } => self.prune(below, reply),
             Message::Progress { reply } => {
                 let _ = reply.send(Ok(self.progress()));
@@ -199,6 +199,7 @@ where
                 }
             }
         }
+        Ok(())
     }
 
     /// Returns whether a block is durable, together with the L-QC it names if marshal was given it.
