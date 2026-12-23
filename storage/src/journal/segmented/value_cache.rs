@@ -3,7 +3,8 @@
 //! A [Glob](super::glob::Glob) keeps the values it appends and the values it reads in its cache,
 //! so a later read of one needs no I/O, checksum or decode. On a miss, the journal reads the value
 //! through its write buffer, checks and decodes it, and caches it. Journals of one value type can
-//! share a cache, and with it one capacity.
+//! share a cache, and with it one capacity. A cache holds a bounded number of values, and can also
+//! bound their total size in bytes.
 //!
 //! The cache replaces values with [Clock2Q+](commonware_utils::cache), which favors recently
 //! appended values and limits how much a sequential scan of older values can displace. Pruning or
@@ -11,7 +12,7 @@
 //! all of its values.
 
 use commonware_utils::{
-    cache::{Cache, ExpectedEntry, SlotEntry},
+    cache::{Cache, Evicted, ExpectedEntry, SlotEntry},
     sync::Mutex,
 };
 use std::{
@@ -34,8 +35,23 @@ const REMOVE_BATCH: usize = 1024;
 struct Entry<V> {
     value: V,
 
+    /// The value's encoded size, before any compression.
+    bytes: usize,
+
     /// Whether the value entered after a read missed it, rather than when appended.
     filled: bool,
+}
+
+/// Bounds on what a [ValueCache] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    /// The most values held. The cache allocates bookkeeping for this many when created, and judges
+    /// which values are recent by it, so it should be near the number expected to fit in `bytes`.
+    pub values: NonZeroUsize,
+
+    /// The most bytes of values held, counting each at its encoded size before compression. A
+    /// value larger than this is not cached.
+    pub bytes: NonZeroUsize,
 }
 
 /// Counts of a [ValueCache]'s activity since it was created.
@@ -56,11 +72,14 @@ pub struct Stats {
     /// Values that entered after a read missed them.
     pub filled: u64,
 
-    /// Values replaced to stay within the capacity.
+    /// Values evicted to stay within the capacity.
     pub evictions: u64,
 
     /// Values in the cache now.
     pub entries: usize,
+
+    /// Encoded bytes, before compression, of the values in the cache now.
+    pub bytes: usize,
 }
 
 struct State<V> {
@@ -75,6 +94,9 @@ struct State<V> {
     /// The identity of the next journal to lease from this cache.
     next_id: u64,
 
+    /// The most encoded bytes of values to hold.
+    max_bytes: usize,
+
     /// Counts other than `entries`, which [ValueCache::stats] reads from `values`.
     stats: Stats,
 }
@@ -86,10 +108,42 @@ impl<V> State<V> {
         let mut removed = Vec::new();
         for key in self.keys.extract_if(range, |_| true).take(REMOVE_BATCH) {
             // The cache leaves a removed value in its slot, so take the value first.
-            removed.push(self.values.get_mut(&key).and_then(Option::take));
+            let entry = self.values.get_mut(&key).and_then(Option::take);
+            self.stats.bytes -= entry.as_ref().map_or(0, |entry| entry.bytes);
+            removed.push(entry);
             self.values.remove(&key);
         }
         removed
+    }
+
+    /// Evict values until `bytes` more fit. Returns those evicted, for the caller to drop after it
+    /// releases the lock.
+    fn make_room(&mut self, bytes: usize) -> Vec<Entry<V>> {
+        let mut evicted = Vec::new();
+        while self.max_bytes - self.stats.bytes < bytes {
+            let (Evicted { key, .. }, value) = self
+                .values
+                .evict()
+                .expect("a cache that holds bytes must hold values");
+            let entry = value.take().expect("a cached key must have a value");
+            self.keys.remove(&key);
+            self.stats.bytes -= entry.bytes;
+            self.stats.evictions += 1;
+            evicted.push(entry);
+        }
+        evicted
+    }
+
+    /// Record a new value of `bytes` for `key`. If its slot was taken from another value, `prior`
+    /// is that value's key and `replaced` the value.
+    fn record(&mut self, key: Key, bytes: usize, replaced: Option<&Entry<V>>, prior: Option<Key>) {
+        self.keys.insert(key);
+        self.stats.bytes += bytes;
+        if let Some(evicted) = prior {
+            self.keys.remove(&evicted);
+            self.stats.bytes -= replaced.map_or(0, |entry| entry.bytes);
+            self.stats.evictions += 1;
+        }
     }
 }
 
@@ -128,11 +182,23 @@ impl<V: Clone> ValueCache<V> {
     /// A hit returns a clone of the cached value, made while other users of the cache wait.
     /// Cloning should therefore be cheap and must not use the cache.
     pub fn new(capacity: NonZeroUsize) -> Self {
+        Self::bounded(Capacity {
+            values: capacity,
+            bytes: NonZeroUsize::MAX,
+        })
+    }
+
+    /// Create a cache like [Self::new] that also bounds the bytes of the values it holds.
+    ///
+    /// When values must leave to fit the bytes, those on probation leave first while they are at
+    /// least a tenth of the values held.
+    pub fn bounded(capacity: Capacity) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
-                values: Cache::new(capacity),
+                values: Cache::new(capacity.values),
                 keys: BTreeSet::new(),
                 next_id: 0,
+                max_bytes: capacity.bytes.get(),
                 stats: Stats::default(),
             })),
             clone: V::clone,
@@ -198,91 +264,80 @@ impl<V> Lease<V> {
         Some((self.cache.clone)(&entry.value))
     }
 
-    /// Cache a clone of `value`, just appended in a frame of `size` bytes at `offset` in
-    /// `section`.
-    pub(crate) fn append(&self, section: u64, offset: u64, size: u32, value: &V) {
+    /// Cache a clone of `value`, which encodes to `bytes` bytes and was just appended in a frame of
+    /// `size` bytes at `offset` in `section`.
+    pub(crate) fn append(&self, section: u64, offset: u64, size: u32, bytes: usize, value: &V) {
         let key = (self.id, section, offset, size);
         let entry = Entry {
             value: (self.cache.clone)(value),
+            bytes,
             filled: false,
         };
 
-        // Take the value this one replaces, if any, and drop it after releasing the lock.
-        let replaced = {
+        // Take the values this one displaces, if any, and drop them after releasing the lock.
+        let displaced = {
             let mut state = self.cache.state.lock();
-            let State {
-                values,
-                keys,
-                stats,
-                ..
-            } = &mut *state;
 
-            // A location appended again keeps its place and takes the new value. Moving it to
-            // the main queue could evict another value without dropping it.
-            if let Some(slot) = values.get_mut(&key) {
-                slot.replace(entry)
+            // A location appended again takes the new value.
+            let stale = if state.keys.contains(&key) {
+                state.remove(key..=key)
             } else {
+                Vec::new()
+            };
+            if bytes > state.max_bytes {
+                (stale, Vec::new(), None)
+            } else {
+                let evicted = state.make_room(bytes);
                 let ExpectedEntry {
                     value: slot, prior, ..
-                } = values.get_or_insert_mut_expected_with_prior_key(key, || None);
+                } = state
+                    .values
+                    .get_or_insert_mut_expected_with_prior_key(key, || None);
 
                 // A reused slot holds the value of the entry it last held.
                 let replaced = slot.replace(entry);
-                keys.insert(key);
-                stats.appended += 1;
-
-                // The slot's last entry, if still cached, was evicted to make room.
-                if let Some(evicted) = prior {
-                    keys.remove(&evicted);
-                    stats.evictions += 1;
-                }
-                replaced
+                state.record(key, bytes, replaced.as_ref(), prior);
+                state.stats.appended += 1;
+                (stale, evicted, replaced)
             }
         };
-        drop(replaced);
+        drop(displaced);
     }
 
-    /// Cache a clone of `value`, just read from the frame of `size` bytes at `offset` in
-    /// `section` after a miss.
-    pub(crate) fn fill(&self, section: u64, offset: u64, size: u32, value: &V) {
+    /// Cache a clone of `value`, which encodes to `bytes` bytes and was just read from the frame of
+    /// `size` bytes at `offset` in `section` after a miss.
+    pub(crate) fn fill(&self, section: u64, offset: u64, size: u32, bytes: usize, value: &V) {
         let key = (self.id, section, offset, size);
         let entry = Entry {
             value: (self.cache.clone)(value),
+            bytes,
             filled: true,
         };
 
-        // Take the value this one replaces, if any, and drop it after releasing the lock.
-        let replaced = {
+        // Take the values this one displaces, if any, and drop them after releasing the lock.
+        let displaced = {
             let mut state = self.cache.state.lock();
-            let State {
-                values,
-                keys,
-                stats,
-                ..
-            } = &mut *state;
 
-            // The section was pruned during the read, or another read of this location filled it
-            // first.
-            if section < self.min_section.load(Ordering::Relaxed) || values.contains(&key) {
+            // The section may have been pruned during the read, or another read of this location may
+            // have filled it first.
+            if bytes > state.max_bytes
+                || section < self.min_section.load(Ordering::Relaxed)
+                || state.values.contains(&key)
+            {
                 return;
             }
+            let evicted = state.make_room(bytes);
             let SlotEntry {
                 value: slot, prior, ..
-            } = values.get_or_insert_mut_with_prior_key(key, || None);
+            } = state.values.get_or_insert_mut_with_prior_key(key, || None);
 
             // A reused slot holds the value of the entry it last held.
             let replaced = slot.replace(entry);
-            keys.insert(key);
-            stats.filled += 1;
-
-            // The slot's last entry, if still cached, was evicted to make room.
-            if let Some(evicted) = prior {
-                keys.remove(&evicted);
-                stats.evictions += 1;
-            }
-            replaced
+            state.record(key, bytes, replaced.as_ref(), prior);
+            state.stats.filled += 1;
+            (evicted, replaced)
         };
-        drop(replaced);
+        drop(displaced);
     }
 
     /// Remove this journal's values in the sections of `sections`.
@@ -331,12 +386,15 @@ mod tests {
     /// The frame size of every value these tests cache.
     const SIZE: u32 = 12;
 
+    /// The encoded size of every value these tests cache.
+    const BYTES: usize = 8;
+
     #[test]
     fn test_appended_and_filled_values() {
         let cache = ValueCache::<u64>::new(NZUsize!(4));
         let lease = cache.lease();
-        lease.append(0, 0, SIZE, &10);
-        lease.append(0, 1, SIZE, &11);
+        lease.append(0, 0, SIZE, BYTES, &10);
+        lease.append(0, 1, SIZE, BYTES, &11);
         assert_eq!(lease.get(0, 0, SIZE), Some(10));
 
         // A read of a cached location at another size misses.
@@ -344,11 +402,11 @@ mod tests {
 
         // A miss serves nothing until the value read from the journal fills it.
         assert_eq!(lease.get(0, 2, SIZE), None);
-        lease.fill(0, 2, SIZE, &12);
+        lease.fill(0, 2, SIZE, BYTES, &12);
         assert_eq!(lease.get(0, 2, SIZE), Some(12));
 
         // Appending a location again replaces its value.
-        lease.append(0, 1, SIZE, &21);
+        lease.append(0, 1, SIZE, BYTES, &21);
         assert_eq!(lease.get(0, 1, SIZE), Some(21));
         assert_eq!(
             cache.stats(),
@@ -356,10 +414,11 @@ mod tests {
                 hits: 3,
                 filled_hits: 1,
                 misses: 2,
-                appended: 2,
+                appended: 3,
                 filled: 1,
                 evictions: 0,
                 entries: 3,
+                bytes: 3 * BYTES,
             }
         );
     }
@@ -369,7 +428,7 @@ mod tests {
         let cache = ValueCache::<u64>::new(NZUsize!(4));
         let lease = cache.lease();
         for offset in 0..10 {
-            lease.append(0, offset, SIZE, &offset);
+            lease.append(0, offset, SIZE, BYTES, &offset);
         }
 
         // Appended values never use the probation queue, which takes one of the four slots. Every
@@ -391,13 +450,13 @@ mod tests {
         let cache = ValueCache::<u64>::new(NZUsize!(20));
         let lease = cache.lease();
         for offset in 0..10 {
-            lease.append(0, offset, SIZE, &offset);
+            lease.append(0, offset, SIZE, BYTES, &offset);
         }
 
         // A pass over many old values fills the cache, then replaces only values on probation.
         for offset in 100..200 {
             assert_eq!(lease.get(1, offset, SIZE), None);
-            lease.fill(1, offset, SIZE, &offset);
+            lease.fill(1, offset, SIZE, BYTES, &offset);
         }
         for offset in 0..10 {
             assert_eq!(lease.get(0, offset, SIZE), Some(offset));
@@ -416,11 +475,68 @@ mod tests {
     }
 
     #[test]
+    fn test_bytes_bound_values_of_different_sizes() {
+        let cache = ValueCache::<Arc<u64>>::bounded(Capacity {
+            values: NZUsize!(40),
+            bytes: NZUsize!(100),
+        });
+        let lease = cache.lease();
+        let first = Arc::new(0);
+        lease.append(0, 0, SIZE, 60, &first);
+        lease.append(0, 1, SIZE, 40, &Arc::new(1));
+        assert_eq!((cache.stats().entries, cache.stats().bytes), (2, 100));
+
+        // One large value takes the place of both, which are dropped now.
+        lease.append(0, 2, SIZE, 90, &Arc::new(2));
+        assert_eq!(Arc::strong_count(&first), 1);
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.bytes, stats.evictions), (1, 90, 2));
+
+        // A value larger than the bound displaces nothing.
+        lease.append(0, 3, SIZE, 101, &Arc::new(3));
+        lease.fill(0, 4, SIZE, 101, &Arc::new(4));
+        assert_eq!(lease.get(0, 3, SIZE), None);
+        assert_eq!(lease.get(0, 4, SIZE), None);
+        assert_eq!(lease.get(0, 2, SIZE).as_deref(), Some(&2));
+
+        // Appended again at another encoded size, a location is counted once.
+        lease.append(0, 2, SIZE, 30, &Arc::new(5));
+        assert_eq!((cache.stats().entries, cache.stats().bytes), (1, 30));
+
+        // Removal returns the bytes.
+        lease.remove_section(0);
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.bytes), (0, 0));
+        assert_eq!(cache.state.lock().keys.len(), 0);
+    }
+
+    #[test]
+    fn test_scan_keeps_appended_values_within_bytes() {
+        let cache = ValueCache::<u64>::bounded(Capacity {
+            values: NZUsize!(40),
+            bytes: NZUsize!(20 * BYTES),
+        });
+        let lease = cache.lease();
+        for offset in 0..18 {
+            lease.append(0, offset, SIZE, BYTES, &offset);
+        }
+        for offset in 100..200 {
+            lease.fill(1, offset, SIZE, BYTES, &offset);
+        }
+        for offset in 0..18 {
+            assert_eq!(lease.get(0, offset, SIZE), Some(offset));
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.bytes), (20, 20 * BYTES));
+        assert_eq!(cache.state.lock().keys.len(), 20);
+    }
+
+    #[test]
     fn test_removed_values_are_dropped() {
         let cache = ValueCache::<Arc<u64>>::new(NZUsize!(4));
         let lease = cache.lease();
         let value = Arc::new(7);
-        lease.append(0, 0, SIZE, &value);
+        lease.append(0, 0, SIZE, BYTES, &value);
         assert_eq!(Arc::strong_count(&value), 2);
 
         // Pruning frees the value now, not when its slot is next reused.
@@ -434,9 +550,9 @@ mod tests {
         let cache = ValueCache::<u64>::new(NZUsize!(4 * REMOVE_BATCH));
         let lease = cache.lease();
         let other = cache.lease();
-        other.append(0, 0, SIZE, &1);
+        other.append(0, 0, SIZE, BYTES, &1);
         for offset in 0..3 * REMOVE_BATCH as u64 {
-            lease.append(0, offset, SIZE, &offset);
+            lease.append(0, offset, SIZE, BYTES, &offset);
         }
         assert_eq!(cache.stats().entries, 3 * REMOVE_BATCH + 1);
 
@@ -452,8 +568,8 @@ mod tests {
         let first = cache.lease();
         let second = cache.lease();
         for section in 0..4 {
-            first.append(section, 0, SIZE, &section);
-            second.append(section, 0, SIZE, &(section + 10));
+            first.append(section, 0, SIZE, BYTES, &section);
+            second.append(section, 0, SIZE, BYTES, &(section + 10));
         }
 
         first.prune(2);

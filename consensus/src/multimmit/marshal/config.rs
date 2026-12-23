@@ -3,6 +3,7 @@
 use crate::multimmit::config::Protocol;
 use commonware_cryptography::Digest;
 use commonware_runtime::buffer::paged::CacheRef;
+use commonware_storage::journal::segmented::value_cache::Capacity;
 use commonware_utils::{NZU64, NZUsize};
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -40,12 +41,12 @@ pub struct Limits {
     /// Bytes of history records waiting in the consensus feed. Marshal fails when the backlog
     /// exceeds this bound, since dropping a record would lose a link of the history.
     pub max_record_backlog_bytes: NonZeroUsize,
-    /// Most stored blocks cached in memory once written or read, or `None` to read every stored
-    /// block from storage. These come on top of [`Self::max_hot_bytes`].
-    pub cached_blocks: Option<NonZeroUsize>,
-    /// Most stored proof parts cached in memory once written or read, or `None` to read every
-    /// stored part from storage.
-    pub cached_proofs: Option<NonZeroUsize>,
+    /// Stored blocks cached in memory once written or read, or `None` to read every stored block
+    /// from storage. These come on top of [`Self::max_hot_bytes`].
+    pub cached_blocks: Option<Capacity>,
+    /// Stored proof parts cached in memory once written or read, or `None` to read every stored
+    /// part from storage.
+    pub cached_proofs: Option<Capacity>,
     /// Blocks per storage segment, fixed when the namespace is created.
     pub blocks_per_segment: NonZeroU64,
     /// Proof parts per storage segment, fixed when the namespace is created.
@@ -65,8 +66,14 @@ impl Default for Limits {
 /// Default memory budget passed to [`Limits::within_memory`].
 const DEFAULT_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
 
-/// Most bytes of maximum-size blocks that [`Limits::for_block_bytes`] caches.
-const DEFAULT_CACHED_BYTES: usize = 128 * 1024 * 1024;
+/// Most values that [`Limits::for_block_bytes`] caches of each kind.
+const DEFAULT_CACHED_VALUES: NonZeroUsize = NZUsize!(1024);
+
+/// Most bytes of blocks that [`Limits::for_block_bytes`] caches.
+const DEFAULT_CACHED_BLOCK_BYTES: usize = 128 * 1024 * 1024;
+
+/// Most bytes of proof parts that [`Limits::for_block_bytes`] caches.
+const DEFAULT_CACHED_PROOF_BYTES: usize = 32 * 1024 * 1024;
 
 /// Number of journal writers: the custody and bulk block streams and the proofs log.
 const WRITERS: usize = 3;
@@ -90,8 +97,16 @@ impl Limits {
             max_fetch_bytes: max_block_bytes,
             max_serving: NZUsize!(16),
             max_record_backlog_bytes: max_block_bytes,
-            cached_blocks: NonZeroUsize::new((DEFAULT_CACHED_BYTES / block).min(128)),
-            cached_proofs: None,
+            cached_blocks: Some(Capacity {
+                values: DEFAULT_CACHED_VALUES,
+                bytes: NonZeroUsize::new((128 * block).min(DEFAULT_CACHED_BLOCK_BYTES))
+                    .expect("block cache must be nonzero"),
+            }),
+            cached_proofs: Some(Capacity {
+                values: DEFAULT_CACHED_VALUES,
+                bytes: NonZeroUsize::new((32 * block).min(DEFAULT_CACHED_PROOF_BYTES))
+                    .expect("proof cache must be nonzero"),
+            }),
             blocks_per_segment: NonZeroU64::new(blocks_per_segment)
                 .expect("blocks per segment must be nonzero"),
             proofs_per_segment: NZU64!(1024),
@@ -105,11 +120,11 @@ impl Limits {
     /// most `memory_bytes`, or as close to it as one block per budget allows.
     ///
     /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, cached
-    /// blocks and proof parts, and journal buffers) are taken first. Of the rest, bodies held ahead of delivery and fetches
-    /// in flight take three eighths each, and staged blocks and the record backlog one eighth
-    /// each. Each budget holds at least what one block or one response needs. A budget raised to
-    /// that floor takes it from the others in proportion, so the bound is exceeded only when the
-    /// fixed parts and the floors alone exceed `memory_bytes`.
+    /// blocks and proof parts, and journal buffers) are taken first. Of the rest, bodies held ahead
+    /// of delivery and fetches in flight take three eighths each, and staged blocks and the record
+    /// backlog one eighth each. Each budget holds at least what one block or one response needs. A
+    /// budget raised to that floor takes it from the others in proportion, so the bound is exceeded
+    /// only when the fixed parts and the floors alone exceed `memory_bytes`.
     pub fn within_memory(mut self, memory_bytes: NonZeroUsize) -> Self {
         let block = self.max_block_bytes.get();
         let share = memory_bytes.get().saturating_sub(self.fixed_memory());
@@ -184,13 +199,11 @@ impl Limits {
             .get()
             .saturating_mul(self.max_response_bytes.get());
         let blocks = match self.cached_blocks {
-            Some(blocks) => blocks.get().saturating_mul(self.max_block_bytes.get()),
+            Some(capacity) => capacity.bytes.get(),
             None => 0,
         };
-
-        // A complete proof fits one response, so no part is larger.
         let proofs = match self.cached_proofs {
-            Some(parts) => parts.get().saturating_mul(self.max_response_bytes.get()),
+            Some(capacity) => capacity.bytes.get(),
             None => 0,
         };
         let buffers = self
@@ -318,15 +331,15 @@ mod tests {
     }
 
     #[test]
-    fn default_block_cache_is_bounded_in_blocks_and_bytes() {
-        for (block, cached) in [
-            (64 * 1024, Some(128)),
-            (1024 * 1024, Some(128)),
-            (4 * 1024 * 1024, Some(32)),
-            (256 * 1024 * 1024, None),
+    fn default_caches_scale_with_blocks_up_to_a_bound() {
+        for (block, blocks, proofs) in [
+            (64 << 10, 8 << 20, 2 << 20),
+            (1 << 20, 128 << 20, 32 << 20),
+            (4 << 20, 128 << 20, 32 << 20),
         ] {
             let limits = Limits::for_block_bytes(NonZeroUsize::new(block).unwrap());
-            assert_eq!(limits.cached_blocks.map(NonZeroUsize::get), cached);
+            assert_eq!(limits.cached_blocks.unwrap().bytes.get(), blocks);
+            assert_eq!(limits.cached_proofs.unwrap().bytes.get(), proofs);
         }
     }
 
@@ -334,17 +347,24 @@ mod tests {
     fn cached_values_take_from_the_budgets() {
         let limits = Limits {
             cached_blocks: None,
+            cached_proofs: None,
             ..Limits::for_block_bytes(NZUsize!(1024 * 1024))
         }
         .within_memory(DEFAULT_MEMORY_BYTES);
         let cached = Limits {
-            cached_blocks: Some(NZUsize!(64)),
-            cached_proofs: Some(NZUsize!(4)),
+            cached_blocks: Some(Capacity {
+                values: NZUsize!(64),
+                bytes: NZUsize!(64 << 20),
+            }),
+            cached_proofs: Some(Capacity {
+                values: NZUsize!(4),
+                bytes: NZUsize!(4 << 20),
+            }),
             ..limits
         };
         assert_eq!(
             cached.fixed_memory() - limits.fixed_memory(),
-            64 * limits.max_block_bytes.get() + 4 * limits.max_response_bytes.get()
+            (64 << 20) + (4 << 20)
         );
         let sized = cached.within_memory(DEFAULT_MEMORY_BYTES);
         assert!(sized.memory_bound() <= DEFAULT_MEMORY_BYTES.get());
