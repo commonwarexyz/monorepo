@@ -23,9 +23,10 @@
 //! # Reads
 //!
 //! Values are read through cloneable [`Reader`]s, off the owner. A position is readable once a
-//! cut covering it started. The log holds one snapshot per readable segment it has captured or
-//! opened, opening a segment it does not hold through one [`OpenJob`] at a time, and every
-//! [`Reader`] it hands out pins its segment against reclamation until it is dropped.
+//! cut covering it started. The log holds a snapshot of every segment whose journal is open and of
+//! the [`HELD_SNAPSHOTS`] closed segments read last, so uptime and history do not grow its open
+//! files. It opens a segment it does not hold through one [`OpenJob`] at a time, and every
+//! [`Reader`] it hands out pins its segment against eviction and reclamation until it is dropped.
 
 use super::{Buffers, Error, record::DurableRecord};
 use bytes::BufMut;
@@ -65,6 +66,9 @@ const MARKERS: &str = "markers";
 
 /// Segments removed concurrently by one reclamation.
 const REMOVE_BATCH: usize = 16;
+
+/// Most closed segments kept open for reads. Reopening one costs a read one file open.
+const HELD_SNAPSHOTS: usize = 16;
 
 /// A segment's index and value journals.
 type Journal<E, I, V> = Oversized<E, I, V>;
@@ -206,6 +210,22 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
     /// Reads the value at `(offset, size)`.
     pub(crate) async fn get(&self, offset: u64, size: u32) -> Result<V, Error> {
         Ok(self.snapshot.get(offset, size).await?)
+    }
+}
+
+/// A segment's snapshot the log keeps for reads.
+struct Held<E: Context, V: CodecShared> {
+    snapshot: Snapshot<E, V>,
+    /// Shared with every reader of the segment.
+    pin: Arc<()>,
+    /// When the segment was last read or captured, on the log's use counter.
+    used: u64,
+}
+
+impl<E: Context, V: CodecShared> Held<E, V> {
+    /// Returns whether a reader of the segment lives.
+    fn pinned(&self) -> bool {
+        Arc::strong_count(&self.pin) > 1
     }
 }
 
@@ -512,8 +532,10 @@ pub(crate) struct Log<E: Context, I: Record, V: CodecShared> {
     open_journals: BTreeSet<u64>,
     /// Whether the current segment has appends no cut covers yet.
     current_dirty: bool,
-    /// Snapshots held for reads, each with the pin its readers share.
-    snapshots: BTreeMap<u64, (Snapshot<E, V>, Arc<()>)>,
+    /// Snapshots held for reads.
+    snapshots: BTreeMap<u64, Held<E, V>>,
+    /// Counts uses of the snapshots.
+    uses: u64,
     /// Segments whose values an [`OpenJob`] is opening.
     opening: BTreeSet<u64>,
     /// Live rows per segment.
@@ -590,6 +612,7 @@ where
             open_journals: BTreeSet::new(),
             current_dirty: false,
             snapshots: BTreeMap::new(),
+            uses: 0,
             opening: BTreeSet::new(),
             live: BTreeMap::new(),
             dead: BTreeSet::new(),
@@ -617,7 +640,7 @@ where
                 if count < log.capacity {
                     if count > 0 {
                         let (journal, snapshot) = journal.value_snapshot(0).await?;
-                        log.snapshots.insert(segment, (snapshot, Arc::new(())));
+                        log.hold(segment, snapshot);
                         log.current = Some(journal);
                     } else {
                         log.current = Some(journal);
@@ -852,10 +875,7 @@ where
                 *segment != current
                     && !self.open_journals.contains(segment)
                     && !self.opening.contains(segment)
-                    && self
-                        .snapshots
-                        .get(segment)
-                        .is_none_or(|(_, pin)| Arc::strong_count(pin) == 1)
+                    && !self.snapshots.get(segment).is_some_and(Held::pinned)
             })
             .collect::<Vec<_>>();
         if segments.is_empty() {
@@ -901,10 +921,12 @@ where
             return Access::Uncut;
         }
         let segment = self.segment(position);
-        if let Some((snapshot, pin)) = self.snapshots.get(&segment) {
+        if let Some(held) = self.snapshots.get_mut(&segment) {
+            self.uses += 1;
+            held.used = self.uses;
             return Access::Ready(Reader {
-                snapshot: snapshot.clone(),
-                _pin: Arc::clone(pin),
+                snapshot: held.snapshot.clone(),
+                _pin: Arc::clone(&held.pin),
             });
         }
         debug_assert!(
@@ -930,20 +952,43 @@ where
         self.hold(opened.segment, opened.snapshot);
     }
 
-    /// Drops held snapshots of closed segments no reader uses, so their files close.
-    pub(crate) fn release_snapshots(&mut self) {
-        self.snapshots.retain(|segment, (_, pin)| {
-            self.open_journals.contains(segment) || Arc::strong_count(pin) > 1
-        });
+    /// Holds `snapshot` of `segment`, keeping the pin its earlier readers share, and evicts
+    /// closed segments beyond [`HELD_SNAPSHOTS`].
+    fn hold(&mut self, segment: u64, snapshot: Snapshot<E, V>) {
+        self.uses += 1;
+        let used = self.uses;
+        match self.snapshots.get_mut(&segment) {
+            Some(held) => (held.snapshot, held.used) = (snapshot, used),
+            None => {
+                let pin = Arc::new(());
+                let held = Held {
+                    snapshot,
+                    pin,
+                    used,
+                };
+                self.snapshots.insert(segment, held);
+            }
+        }
+        self.evict(HELD_SNAPSHOTS);
     }
 
-    /// Holds `snapshot` of `segment`, keeping the pin its earlier readers share.
-    fn hold(&mut self, segment: u64, snapshot: Snapshot<E, V>) {
-        match self.snapshots.get_mut(&segment) {
-            Some((held, _)) => *held = snapshot,
-            None => {
-                self.snapshots.insert(segment, (snapshot, Arc::new(())));
-            }
+    /// Drops the least recently used snapshots of closed segments beyond `limit`, except those a
+    /// reader pins, so their files close.
+    fn evict(&mut self, limit: usize) {
+        let mut closed = self
+            .snapshots
+            .iter()
+            .filter(|(segment, _)| !self.open_journals.contains(segment))
+            .map(|(segment, held)| (held.used, *segment, held.pinned()))
+            .collect::<Vec<_>>();
+        let excess = closed.len().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        closed.sort_unstable();
+        let evicted = closed.iter().filter(|(_, _, pinned)| !pinned).take(excess);
+        for (_, segment, _) in evicted {
+            self.snapshots.remove(segment);
         }
     }
 
@@ -1247,7 +1292,6 @@ mod tests {
             drop(pinned);
             assert!(log.start_reclaim().is_none());
             drop(shared);
-            log.release_snapshots();
             let job = log.start_reclaim().unwrap();
             assert_eq!(log.finish_reclaim(job.run().await.unwrap()), vec![1]);
             drop(log);
@@ -1301,7 +1345,6 @@ mod tests {
             log.release(2);
             log.release(3);
             assert_candidates(&log);
-            log.release_snapshots();
             let job = log.start_reclaim().unwrap();
             assert_eq!(log.finish_reclaim(job.run().await.unwrap()), vec![1]);
             assert_candidates(&log);
@@ -1350,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_segment_stays_readable_across_release_snapshots() {
+    fn sealed_segment_stays_readable_across_eviction() {
         deterministic::Runner::default().start(|context| async move {
             let (mut log, _) = open(&context, 2).await;
             let rows = append(&mut log, [10]).await;
@@ -1359,13 +1402,13 @@ mod tests {
             // Filling segment 0 moves its still-open journal into `sealed` and advances `next`
             // into segment 1.
             append(&mut log, [20]).await;
-            log.release_snapshots();
+            log.evict(0);
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
         });
     }
 
     #[test]
-    fn segment_being_filled_stays_readable_across_release_snapshots() {
+    fn segment_being_filled_stays_readable_across_eviction() {
         deterministic::Runner::default().start(|context| async move {
             let (mut log, _) = open(&context, 2).await;
             let rows = append(&mut log, [10]).await;
@@ -1374,7 +1417,7 @@ mod tests {
             // `start_append` advances `next` into segment 1 while `append_job` still holds
             // segment 0's open journal.
             let append_job = log.start_append(vec![(Row::new(20), 20)]);
-            log.release_snapshots();
+            log.evict(0);
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
             let done = append_job.run().await.unwrap();
             log.finish_append(done);
@@ -1382,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn segment_being_cut_stays_readable_across_release_snapshots() {
+    fn segment_being_cut_stays_readable_across_eviction() {
         deterministic::Runner::default().start(|context| async move {
             let (mut log, _) = open(&context, 2).await;
             let rows = append(&mut log, [10]).await;
@@ -1391,24 +1434,54 @@ mod tests {
 
             // `start_cut` takes `sealed` while `cut_job` still holds segment 0's open journal.
             let cut_job = log.start_cut().unwrap().unwrap();
-            log.release_snapshots();
+            log.evict(0);
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
             let started = cut_job.run().await.unwrap();
             let end = log.finish_cut(started).await.unwrap();
             log.mark_durable(end);
 
-            // Once the cut closes segment 0's journal, `release_snapshots` drops its snapshot and
-            // later reads cold-open it cleanly.
-            log.release_snapshots();
+            // Once the cut closes segment 0's journal, its snapshot may be evicted, and later
+            // reads cold-open it cleanly.
+            log.evict(0);
             assert!(!log.snapshots.contains_key(&0));
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
 
             // With its rows released, the closed segment is reclaimed.
             log.release(0);
             log.release(1);
-            log.release_snapshots();
             let job = log.start_reclaim().unwrap();
             assert_eq!(log.finish_reclaim(job.run().await.unwrap()), vec![0]);
+        });
+    }
+
+    #[test]
+    fn history_does_not_grow_the_open_segments() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut log, _) = open(&context, 1).await;
+            let (first, row) = append(&mut log, [0]).await[0];
+            cut(&mut log).await;
+
+            // A reader pins the oldest segment while the log closes many more.
+            let pinned = reader(&mut log, first).await;
+            let mut rows = Vec::new();
+            for key in 1..=3 * HELD_SNAPSHOTS as u64 {
+                rows.extend(append(&mut log, [key]).await);
+                cut(&mut log).await;
+                assert!(log.snapshots.len() <= HELD_SNAPSHOTS + 1);
+            }
+            assert_eq!(pinned.get(row.offset, row.size).await.unwrap(), 0);
+            assert!(log.snapshots.contains_key(&0));
+            drop(pinned);
+
+            // Reading every segment back opens the evicted ones and holds no more of them.
+            for (position, row) in &rows {
+                assert_eq!(read(&mut log, *position, *row).await, row.key);
+                assert!(log.snapshots.len() <= HELD_SNAPSHOTS + 1);
+            }
+
+            // The segments read last stay open.
+            let (last, _) = rows[rows.len() - 1];
+            assert!(matches!(log.access(last), Access::Ready(_)));
         });
     }
 
