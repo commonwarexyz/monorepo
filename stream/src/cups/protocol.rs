@@ -697,7 +697,7 @@ impl<C: Cipher, O: Sink> crate::Sender for Sender<C, O> {
         Self::send(self, message).await
     }
 
-    /// Every message takes a record of its own, so `_limit` has no effect.
+    /// Every message takes a record of its own, so `limit` has no effect.
     async fn send_many<I>(&mut self, messages: I, _limit: u32) -> Result<(), Self::Error>
     where
         I: IntoIterator + Send,

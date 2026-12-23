@@ -420,9 +420,9 @@ commonware_macros::stability_scope!(BETA {
         /// Sends messages in order, preserving each message's boundary.
         ///
         /// A connection's maximum message size is set locally, and the peer's can be lower.
-        /// `_limit` is a message size in bytes the caller knows the peer accepts. Implementations
+        /// `limit` is a message size in bytes the caller knows the peer accepts. Implementations
         /// may pack several messages into one record only if a peer with that maximum accepts the
-        /// record. `_limit` controls packing only. A larger message is still sent in its own
+        /// record. `limit` controls packing only. A larger message is still sent in its own
         /// record if it fits the connection's maximum. Implementations that never pack ignore it.
         ///
         /// An empty batch succeeds without sending data.
