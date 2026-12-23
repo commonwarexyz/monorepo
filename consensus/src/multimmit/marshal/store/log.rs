@@ -13,8 +13,10 @@
 //! - [`Log::start_append`] appends rows to the current segment, opening it first when the
 //!   previous one filled.
 //! - [`Log::start_cut`] flushes every dirty segment and the manifest, closes segments that filled,
-//!   and captures snapshot readers. Positions below the cut become durable when the returned
-//!   [`Durability`] completes. Waiting on it does not hold the log, so appends continue.
+//!   and captures snapshot readers. The returned [`Durability`] completes with the cut's syncs.
+//!   Waiting on it does not hold the log, so appends and later cuts continue. Only the first cut
+//!   after a segment opens syncs the manifest naming it, so positions become durable in cut
+//!   order, whatever order the syncs complete in.
 //! - [`Log::start_reclaim`] removes segments with no live row, after the manifest stops naming
 //!   them.
 //!
@@ -44,7 +46,7 @@ use commonware_storage::{
 use commonware_utils::futures::try_join_all;
 use futures::{FutureExt as _, future::BoxFuture};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
@@ -404,7 +406,8 @@ impl<E: Context, I: Record, V: CodecShared> CutJob<E, I, V> {
     }
 }
 
-/// Completes with the end of a cut once every position below it is durable.
+/// Completes with the end of a cut once the cut's own syncs do. [`Log::mark_durable`] decides
+/// which positions that makes durable.
 pub(crate) type Durability = BoxFuture<'static, Result<u64, Error>>;
 
 /// A reclamation: unnames segments in the manifest, then removes them.
@@ -524,6 +527,8 @@ pub(crate) struct Log<E: Context, I: Record, V: CodecShared> {
     captured: u64,
     /// Positions below this are durable.
     durable: u64,
+    /// The end of every cut past `durable`, ascending, and whether its syncs completed.
+    cuts: VecDeque<(u64, bool)>,
     /// Whether a job holds part of the log.
     busy: bool,
 }
@@ -591,6 +596,7 @@ where
             next: 0,
             captured: 0,
             durable: 0,
+            cuts: VecDeque::new(),
             busy: false,
         };
 
@@ -787,12 +793,7 @@ where
         self.busy = false;
         if let Some((segment, journal, snapshot)) = current {
             self.hold(segment, snapshot);
-            if self.segment(self.next) == segment {
-                self.current = Some(journal);
-            } else {
-                // The segment filled after the cut started, so the next cut closes it.
-                self.sealed.insert(segment, journal);
-            }
+            self.current = Some(journal);
         }
         for (segment, snapshot) in sealed {
             self.open_journals.remove(&segment);
@@ -801,7 +802,9 @@ where
         if let Some(manifest) = manifest {
             self.manifest = Some(manifest);
         }
-        self.captured = self.captured.max(end);
+        debug_assert!(end > self.captured, "a cut must cover a new position");
+        self.captured = end;
+        self.cuts.push_back((end, false));
         async move {
             try_join_all(handles).await?;
             Ok(end)
@@ -809,9 +812,15 @@ where
         .boxed()
     }
 
-    /// Records that a cut ending at `end` is durable.
+    /// Records that the syncs of the cut ending at `end` completed, and advances the durable
+    /// positions through the completed prefix of cuts.
     pub(crate) fn mark_durable(&mut self, end: u64) {
-        self.durable = self.durable.max(end);
+        for (cut, synced) in &mut self.cuts {
+            *synced |= *cut == end;
+        }
+        while let Some((end, _)) = self.cuts.pop_front_if(|(_, synced)| *synced) {
+            self.durable = end;
+        }
     }
 
     /// Marks the row at `position` dead. A segment with no live row may be reclaimed.
@@ -1416,9 +1425,11 @@ mod tests {
             append(&mut log, [3, 4, 5]).await;
             let end = durability.await.unwrap();
             assert_eq!(end, 2);
-            log.mark_durable(end);
-            assert_eq!(log.durable(), 2);
+
+            // A later cut whose syncs complete first makes nothing durable on its own.
             cut(&mut log).await;
+            assert_eq!(log.durable(), 0);
+            log.mark_durable(end);
             assert_eq!(log.durable(), 5);
         });
     }
