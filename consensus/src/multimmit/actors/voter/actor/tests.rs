@@ -159,7 +159,6 @@ fn observed_batches_merge_ready_cohorts_within_pool_bounds() {
             let (batch, remainder) =
                 ObservedBatch::drain(next, &mut receiver, 16, VIEW_COHORT_ITEMS.get());
             assert_eq!(batch.artifacts.len(), items);
-            assert_eq!(batch.cohorts, cohorts);
             assert_eq!(batch.spans.len(), cohorts);
             assert_eq!(remainder.is_some(), has_remainder);
             assert_eq!(
@@ -235,7 +234,6 @@ fn observed_batches_keep_parent_proposal_groups_atomic() {
                 let (batch, remainder) =
                     ObservedBatch::drain(first, &mut receiver, max_items, VIEW_COHORT_ITEMS.get());
                 assert_eq!(batch.artifacts.len(), items);
-                assert_eq!(batch.cohorts, cohorts);
                 assert_eq!(batch.spans.len(), cohorts);
                 assert_eq!(
                     batch.bytes,
@@ -1298,7 +1296,12 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
         let (queries, _queries_rx) =
             mailbox::new_unreliable(context.child("queries"), NonZeroUsize::new(64).unwrap());
         let inbox_context = context.child("inbox");
-        let (voter, inbox) = Mailbox::new(&inbox_context, &context, NonZeroUsize::new(4).unwrap());
+        let (voter, inbox) = Mailbox::new(
+            &inbox_context,
+            &context,
+            NonZeroUsize::new(4).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        );
         let endpoints = voter.clone().into_endpoints();
         let (sender, _receiver) = inert_channel(&committee.identities);
         let hooks = TestHooks::default();
@@ -1563,7 +1566,12 @@ async fn transmitting_driver<S: Fixture>(
     let (resolver, _) = mailbox::new(context.child("resolver"), capacity);
     let (queries, _) = mailbox::new_unreliable(context.child("queries"), capacity);
     let inbox_context = context.child("inbox");
-    let (_, inbox) = Mailbox::new(&inbox_context, context, NonZeroUsize::new(4).unwrap());
+    let (_, inbox) = Mailbox::new(
+        &inbox_context,
+        context,
+        NonZeroUsize::new(4).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+    );
     let metrics_context = context.child("metrics");
     let metrics = Metrics::new(&metrics_context, committee.identities.len());
     let epoch = committee.config.epoch();

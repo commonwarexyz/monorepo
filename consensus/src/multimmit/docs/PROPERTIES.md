@@ -498,6 +498,7 @@ replay before beginning a new generation. See [Resource bounds].
 **Integration tests**
 
 - `multimmit::actors::ingress::tests::stalled_ingress_worker_does_not_block_control`
+- `multimmit::tests::a_small_mailbox_keeps_a_large_committee_live`
 - `multimmit::tests::authenticated_flood_services_engine_control_and_every_da_chain`
 - `multimmit::tests::retained_artifacts_plateau_across_retention_windows`
 - `multimmit::tests::checkpoint_compaction_soak_survives_a_bounded_restart`

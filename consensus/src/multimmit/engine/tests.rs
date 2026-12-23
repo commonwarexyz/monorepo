@@ -1,8 +1,8 @@
 //! Engine configuration derivation, lifecycle, and recovery tests.
 
 use super::{
-    CHECKPOINT_INTERVAL, Config, Engine, Overrides, Planes, Readiness, Running, Stopped,
-    critical_threads, derive_profile, inflight_application,
+    ActorLimits, CHECKPOINT_INTERVAL, Config, Engine, Overrides, Planes, Readiness, Running,
+    Stopped, critical_threads, derive_profile, inflight_application,
 };
 use crate::{
     Epochable as _,
@@ -19,7 +19,7 @@ use crate::{
         },
         storage::{OpenError, Recovered, RecoveryConfig, partitions, recover},
         types::{PathLimits, SignedTransactionBlock, ViewProof},
-        wire::{CertificateMessage, DataMessage, Envelope, EnvelopeConfig},
+        wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
     types::{Height, Participant, View},
 };
@@ -36,6 +36,7 @@ use commonware_runtime::{
     Clock as _, Runner as _, Storage as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     deterministic::{self, Runner as DeterministicRunner},
+    mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs},
     telemetry::metrics::count_running_tasks,
 };
 use commonware_utils::{NZU64, NZUsize, channel::oneshot, test_rng};
@@ -378,6 +379,69 @@ fn ready_reports_an_engine_stopped_before_readiness() {
         running.abort();
         assert!(matches!(running.ready().await, Err(Stopped)));
         assert!(running.inspector().inspect().await.is_none());
+    });
+}
+
+/// Peers may fill every observation credit while the voter waits for storage, however small the
+/// mailboxes are.
+#[test_traced]
+fn traffic_behind_a_slow_startup_does_not_stop_a_small_mailbox() {
+    DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
+        let committee = Committee::<FnDsa>::builder(81, 6).build();
+        let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
+        let planes = register_planes(&oracle, &committee.identities[0]).await;
+        let mut peers = Vec::new();
+        for identity in &committee.identities[1..] {
+            peers.push(register_planes(&oracle, identity).await);
+        }
+        link_all(&oracle, &committee.identities).await;
+        let mut config = config(&committee, 0, "small_mailbox");
+        config.mailbox_size = NonZeroUsize::MIN;
+        let pending = PendingSyncs::default();
+        let delayed = DelayedSyncContext {
+            inner: context.child("small_mailbox"),
+            pending: pending.clone(),
+        };
+        let engine = drive_pending_syncs(&pending, Engine::open(delayed, config))
+            .await
+            .expect("engine must open");
+        let credits = ActorLimits::from_profile::<FnDsa, _>(
+            &profile(&committee, Role::Validator(Participant::new(0))),
+            Overrides::default(),
+        )
+        .observation_credits
+        .get();
+        let mut running = engine.start(planes);
+
+        // Hold the startup barrier while more no-votes arrive than the voter may have queued, each
+        // in its own cohort.
+        for index in 0..2 * credits {
+            let signer = index % peers.len();
+            let view = View::new(1 + (index / peers.len()) as u64);
+            let novote = committee.novote(Participant::from_usize(signer + 1), view);
+            peers[signer].consensus.0.send(
+                Recipients::One(committee.identities[0].clone()),
+                Envelope::new(
+                    committee.config.epoch(),
+                    ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(novote),
+                )
+                .encode(),
+                true,
+            );
+            context.sleep(Duration::from_millis(1)).await;
+        }
+        context.sleep(Duration::from_millis(100)).await;
+        assert!(!pending.lock().is_empty(), "startup must wait for storage");
+
+        drive_pending_syncs(&pending, async {
+            running
+                .ready()
+                .await
+                .expect("queued traffic must not stop the engine");
+            context.sleep(Duration::from_millis(50)).await;
+            assert!(running.inspector().inspect().await.is_some());
+        })
+        .await;
     });
 }
 

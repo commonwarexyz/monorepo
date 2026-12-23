@@ -87,6 +87,7 @@ async fn assert_coalesced(
         &voter_context,
         &context,
         NonZeroUsize::new(cases.len()).unwrap(),
+        NonZeroUsize::new(cases.len()).unwrap(),
     );
     let completions = voter.into_endpoints().completions;
     let first = verifier.next().await.unwrap();
@@ -367,6 +368,7 @@ fn a_panicked_worker_is_fatal() {
         let (voter, _inbox) = voter::Mailbox::<ed25519::PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::MIN,
             NonZeroUsize::MIN,
         );
         let Endpoints { completions, .. } = voter.into_endpoints();

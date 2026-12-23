@@ -72,8 +72,15 @@ where
     pub(crate) recovered: Recovered<E, H, S>,
     /// Bounded execution and retry policy.
     pub(crate) limits: VoterLimits,
-    /// Capacity of each inbound queue.
+    /// Capacity of each inbound queue but the observation queue.
     pub(crate) mailbox_size: NonZeroUsize,
+    /// Artifacts that may await the voter at once.
+    ///
+    /// The queue has one slot per credit, and ingress takes its credits from the queue's endpoint.
+    /// While every credit is in flight, traffic accumulates in the fair ingress lanes, which bound
+    /// its bytes. Credits beyond one verification batch would only move artifacts out of the lanes
+    /// into a queue a single machine step cannot consume.
+    pub(crate) observation_credits: NonZeroUsize,
 }
 
 /// View timeouts between two heartbeats.

@@ -847,7 +847,6 @@ where
         let ObservedBatch {
             artifacts,
             spans,
-            cohorts,
             forwarded_at,
             bytes,
         } = batch;
@@ -861,6 +860,7 @@ where
                 self.activity.observe(participant, now);
             }
         }
+        let consumed = artifacts.len();
         let artifacts = artifacts
             .into_iter()
             .map(|(_, artifact)| artifact)
@@ -870,13 +870,13 @@ where
             "multimmit.voter.observe",
             epoch = self.epoch.get().traced(),
             view = self.telemetry.round_view().get().traced(),
-            cohorts
+            cohorts = spans.len()
         );
         for span in &spans {
             observe.follows_from(span.id());
         }
         observe.in_scope(|| self.observe_network(artifacts, bytes))?;
-        if !self.ingress.consumed(cohorts).accepted() {
+        if !self.ingress.consumed(consumed).accepted() {
             return Err(Fatal::Closed);
         }
         Ok(())

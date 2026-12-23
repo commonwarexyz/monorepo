@@ -323,8 +323,6 @@ pub(crate) struct ObservedBatch<P: Array, S: Scheme, D: Digest> {
     pub(crate) artifacts: Vec<(P, IdentifiedArtifact<S, D>)>,
     /// The span of each merged cohort.
     pub(crate) spans: Vec<Span>,
-    /// The number of merged cohorts.
-    pub(crate) cohorts: usize,
     /// The earliest hand-off among the merged cohorts.
     pub(crate) forwarded_at: SystemTime,
     /// The summed encoded size of every merged artifact, taken at admission.
@@ -353,7 +351,6 @@ impl<P: Array, S: Scheme, D: Digest> ObservedBatch<P, S, D> {
         let mut batch = Self {
             artifacts,
             spans: vec![span],
-            cohorts: 1,
             forwarded_at,
             bytes,
         };
@@ -374,7 +371,6 @@ impl<P: Array, S: Scheme, D: Digest> ObservedBatch<P, S, D> {
             }
             batch.artifacts.extend(next.artifacts);
             batch.spans.push(next.span);
-            batch.cohorts += 1;
             batch.forwarded_at = batch.forwarded_at.min(next.forwarded_at);
             batch.bytes = batch.bytes.saturating_add(next.bytes);
         }

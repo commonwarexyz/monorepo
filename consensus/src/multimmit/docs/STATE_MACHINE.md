@@ -1345,6 +1345,10 @@ rotates among peers, network planes, and data chains. Each decode reserves one m
 frame. Per-plane concurrency is the smallest of the group size, lane item limit, and number
 of full frames the byte budget can hold, with room for at least one.
 
+Between them, the queue from ingress to the voter holds at most one verification batch of
+artifacts, plus one when a proposal brings its parent. Further traffic waits in the lanes, where
+each peer's share bounds its bytes.
+
 Consensus and certificate decodes together use at most the recommended critical worker count
 minus one. Saturation pauses new reads while control messages and completions continue.
 Bounded turns force a yield to the runtime.

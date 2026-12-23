@@ -5,11 +5,11 @@ use commonware_actor::{Feedback, mailbox};
 
 /// Control messages accepted by the ingress actor.
 pub(crate) enum Message {
-    /// Return observation credits after the voter consumes that many cohorts.
+    /// Return observation credits after the voter consumes that many artifacts.
     Consumed(usize),
 }
 
-// The voter returns at most one credit per forwarded cohort, so the observation capacity bounds
+// The voter returns at most one credit per forwarded artifact, so the observation credits bound
 // retention.
 reliable_policy!(impl for Message);
 
@@ -25,8 +25,8 @@ impl Mailbox {
         Self { sender }
     }
 
-    /// Returns observation credits after the voter consumes `cohorts` cohorts.
-    pub(crate) fn consumed(&self, cohorts: usize) -> Feedback {
-        self.sender.enqueue(Message::Consumed(cohorts))
+    /// Returns observation credits after the voter consumes `artifacts` artifacts.
+    pub(crate) fn consumed(&self, artifacts: usize) -> Feedback {
+        self.sender.enqueue(Message::Consumed(artifacts))
     }
 }

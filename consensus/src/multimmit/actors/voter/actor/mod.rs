@@ -351,7 +351,12 @@ impl<T: VoterTypes> Actor<T> {
         let profile = config.recovered.core.machine().profile();
         let chain_count = profile.codec().chains();
         let metrics = Metrics::new(&context, chain_count);
-        let (mailbox, inbox) = Mailbox::new(&context, queues, config.mailbox_size);
+        let (mailbox, inbox) = Mailbox::new(
+            &context,
+            queues,
+            config.mailbox_size,
+            config.observation_credits,
+        );
         (
             Self {
                 context: ContextCell::new(context),

@@ -239,6 +239,8 @@ pub struct ClusterOptions {
     pub payments: bool,
     /// Minimum time each engine waits after entering a view it leads before proposing.
     pub min_view_duration: Option<Duration>,
+    /// Each engine's [`EngineConfig::mailbox_size`].
+    pub mailbox_size: NonZeroUsize,
 }
 
 impl Default for ClusterOptions {
@@ -260,6 +262,7 @@ impl Default for ClusterOptions {
             chain_limits: None,
             payments: false,
             min_view_duration: None,
+            mailbox_size: NonZeroUsize::new(128).unwrap(),
         }
     }
 }
@@ -961,7 +964,7 @@ impl<S: Fixture> Cluster<S> {
             },
             partition_prefix: self.partition_prefix(slot),
             page_cache: page_cache(),
-            mailbox_size: NonZeroUsize::new(128).unwrap(),
+            mailbox_size: self.options.mailbox_size,
         };
         let mut storage_sync_task: Option<Handle<()>> = None;
         let started = if let Some(interval) = self.storage_sync_interval {

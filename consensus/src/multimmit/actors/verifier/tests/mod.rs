@@ -96,13 +96,13 @@ impl Harness {
                     .unwrap(),
                 limits: IngressLimits::from_profile::<FnDsa, _>(&observer_profile(&committee)),
                 mailbox_size: NonZeroUsize::new(16).unwrap(),
-                observation_capacity: NonZeroUsize::new(8).unwrap(),
             },
         );
         let voter_context = context.child("voter");
         let (voter, Inbox { completions, .. }) = voter::Mailbox::<Ed25519PublicKey, _, _>::new(
             &voter_context,
             context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let Endpoints {

@@ -123,14 +123,6 @@ pub(crate) struct Config<P: Array, T, C> {
     pub(crate) limits: IngressLimits,
     /// Control mailbox capacity.
     pub(crate) mailbox_size: NonZeroUsize,
-    /// Maximum observation cohorts awaiting voter consumption.
-    ///
-    /// Ready ingress completions are grouped into bounded cohorts and forwarded as soon as credit
-    /// is free. While every credit is in flight, traffic accumulates in the fair lanes. The voter
-    /// merges queued bulk cohorts up to one verification batch while keeping critical cohorts
-    /// intact, so credits beyond one batch only move artifacts out of the fair lanes into a queue
-    /// a single machine step cannot consume.
-    pub(crate) observation_capacity: NonZeroUsize,
 }
 
 #[cfg(test)]
