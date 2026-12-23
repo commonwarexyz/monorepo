@@ -95,12 +95,3 @@ mod upgrade;
 
 pub use protocol::{Error, Receiver, Sender, max_size};
 pub use upgrade::{Entry, Half, HalfError, Material, SakeSips, Suite};
-
-/// The local role determines which direction each key signs.
-#[derive(Clone, Copy, Debug)]
-enum Role {
-    /// Initiated the connection.
-    Dialer,
-    /// Accepted the connection.
-    Listener,
-}
