@@ -1,7 +1,7 @@
 use super::Variant;
 use crate::simplex::{
     scheme::CertificateVerifier,
-    types::{Finalization, Notarization},
+    types::{Finalization, Notarization, Subject},
 };
 use bytes::Bytes;
 use commonware_cryptography::{Digested, certificate::Scoped};
@@ -38,6 +38,24 @@ where
     pub(super) const fn scoped(&self) -> &Scoped<S> {
         match self {
             Self::Notarized { scoped, .. } | Self::Finalized { scoped, .. } => scoped,
+        }
+    }
+
+    /// Returns the certificate and what it certifies.
+    pub(super) const fn certificate(&self) -> (Subject<'_, V::Commitment>, &S::Certificate) {
+        match self {
+            Self::Notarized { notarization, .. } => (
+                Subject::Notarize {
+                    proposal: &notarization.proposal,
+                },
+                &notarization.certificate,
+            ),
+            Self::Finalized { finalization, .. } => (
+                Subject::Finalize {
+                    proposal: &finalization.proposal,
+                },
+                &finalization.certificate,
+            ),
         }
     }
 

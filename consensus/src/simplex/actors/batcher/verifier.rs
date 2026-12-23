@@ -1,5 +1,6 @@
 use crate::{
     simplex::{
+        actors::offload::try_offload,
         scheme::CertificateVerifier,
         types::{
             Certificate, Finalization, Kind, Notarization, Notarize, Nullification, Proposal,
@@ -17,28 +18,8 @@ use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{non_empty, ordered::Set};
 use rand::rngs::StdRng;
 use rand_core::{CryptoRng, SeedableRng};
-use std::{future::Future, mem, sync::Arc};
-use tracing::{Instrument as _, Span, info_span};
-
-/// Runs a CPU-bound job through [Strategy::try_spawn], entering `span` on the worker thread and
-/// instrumenting the returned future so the offloaded work stays attributed to the caller's trace.
-fn try_offload<P, F, T, E>(
-    len: usize,
-    span: Span,
-    strategy: &P,
-    job: F,
-) -> impl Future<Output = Result<T, E>> + Send
-where
-    P: Strategy,
-    F: FnOnce(P) -> Result<T, E> + Send + 'static,
-    T: Send + 'static,
-    E: Send + 'static,
-{
-    let worker_span = span.clone();
-    strategy
-        .try_spawn(len, move |strategy| worker_span.in_scope(|| job(strategy)))
-        .instrument(span)
-}
+use std::{mem, sync::Arc};
+use tracing::{Span, info_span};
 
 /// The outcome of processing one vote kind.
 pub struct Batch<C> {
