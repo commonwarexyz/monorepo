@@ -1710,7 +1710,7 @@ fn pending_proposal_parent_counts_against_recovery_capacity() {
             constrained,
             machine.live_snapshot_for_test()
         )),
-        SnapshotReason::Bounds
+        SnapshotReason::ArtifactCapacity
     );
 }
 

@@ -76,11 +76,11 @@ hash = "c821ef1907ab671fcad93fb707bd62f0f951a92b3d4d5ad4f84faadecfc383f8"
 
 ["commonware_consensus::multimmit::storage::journal::tests::conformance::JournalRecordFnDsa1024Conformance"]
 n_cases = 128
-hash = "a94fa702e2763e68a1f53b162ff7d36d6e775f73d1168710a330302aacb302d7"
+hash = "219f28c903ce5588648380ac2a95b5227f9e77ef765bfb8ad7b4add1345cc1c5"
 
 ["commonware_consensus::multimmit::storage::journal::tests::conformance::JournalRecordFnDsa512Conformance"]
 n_cases = 128
-hash = "709297e75911fe2ea0798b694ae64393844cf541327fa6a74673c56bb0624d59"
+hash = "8898926182c9c01399cf9b4c788eaa2c21b4c4f5fb48084eca010d0a758cedff"
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<\nSignedTransactionBlock<FnDsa<FnDsa1024>,Sha256Digest>>"]
 n_cases = 128

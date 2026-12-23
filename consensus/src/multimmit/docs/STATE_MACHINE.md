@@ -541,7 +541,7 @@ heights in Meta before deleting obsolete data.
    replay the contiguous suffix. Reject the wrong epoch or profile, noncanonical encodings,
    gaps, conflicting duplicates, invalid retained artifacts, and transitions that violate the
    [invariants](#invariants). Each view advance records its retention floor. Replay uses the
-   writer's floor even if the configured window shrank. The next live exit applies the new one.
+   writer's floor even if the configured window shrank. The new generation applies the new one.
 2. **Identify the required payloads.** Derive a sorted, bounded set of distinct
    `(Context, payload_digest)` pairs from retained producer headers. A certificate alone adds
    no payload. Leader blocks and view proofs stay outside this set. Fresh nodes and observers
@@ -1174,7 +1174,7 @@ peer from creating a growing backlog.
 
 - The normal window covers the current view and up to `W` earlier views, plus a bounded
   distance ahead. Each advance retires obsolete state even if leader finality stalls.
-  Recovery can briefly retain the writer's larger window until the next exit.
+  Recovery retains the writer's larger window only until it starts the new generation.
 - A producer can prepare at most one pipeline window above the higher of the certified and
   finalized heights. Speculative checks consume separate permits. Each vote can extend a
   chain by at most that chain's `e`.

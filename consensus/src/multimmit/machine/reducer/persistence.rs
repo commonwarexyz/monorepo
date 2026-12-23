@@ -109,7 +109,7 @@ impl<S: Scheme, D: Digest> PendingPersistence<S, D> {
         self.job
             .events()
             .iter()
-            .any(|event| matches!(event.change(), Change::GenerationAdvanced(_)))
+            .any(|event| matches!(event.change(), Change::GenerationAdvanced { .. }))
     }
 }
 
@@ -340,7 +340,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ) -> StagedRelease<S, H::Digest> {
         match event.change() {
             // Only the generation acknowledgement can reissue the recovered outbox.
-            Change::GenerationAdvanced(_) => StagedRelease::Urgent,
+            Change::GenerationAdvanced { .. } => StagedRelease::Urgent,
             Change::SignedArtifacts { publication, .. } => {
                 self.pipeline.own_exposure = event.cursor();
                 self.pipeline.defer(DeferredRelease::Outbox(*publication));
@@ -406,7 +406,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // timer for it would push out the deadline the running view already earned.
         let entered = matches!(
             event.change(),
-            Change::ViewAdvanced { .. } | Change::GenerationAdvanced(_)
+            Change::ViewAdvanced { .. } | Change::GenerationAdvanced { .. }
         ) || (matches!(event.change(), Change::FinalityFloorAdvanced { .. })
             && self.durable.state.view != view_before);
         if entered {
@@ -550,7 +550,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     retention.push(Arc::clone(artifact));
                     retirements.extend(retired);
                 }
-                Change::ViewCertificateCreated { .. } => {}
+                Change::GenerationAdvanced { .. } | Change::ViewCertificateCreated { .. } => {}
                 Change::ArtifactForwarded {
                     retired_publications: retired,
                     artifact,
@@ -570,7 +570,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 } => {
                     retirements.extend(retired_publications);
                 }
-                Change::GenerationAdvanced(_) => {}
             }
         }
         retirements.sort_unstable();

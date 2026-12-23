@@ -38,7 +38,7 @@
 //! Replay checks each event against the restored state before applying it, and rejects any mismatch
 //! with a [`ReplayError`]. A [`Change::ViewAdvanced`] carries the retention floor it applied, so
 //! replay reproduces the writer's retirements even when the restoring profile retains fewer views.
-//! The first exit staged after recovery compacts to the restoring profile's floor.
+//! The generation that starts after recovery compacts to the restoring profile's floor.
 
 mod apply;
 mod codec;

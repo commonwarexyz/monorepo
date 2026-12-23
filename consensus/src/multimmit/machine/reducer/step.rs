@@ -691,14 +691,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     /// Offers the leader of every pool whose finality fact changed for history reporting.
+    ///
+    /// Leaders finalized while the machine recovers stay queued until it is live.
     pub(super) fn report_finality_histories(&mut self) {
-        let live = self.lifecycle == Lifecycle::Live;
+        if self.lifecycle != Lifecycle::Live {
+            return;
+        }
         let views = &mut self.views;
-        self.finality.drain_histories(|source| {
-            if live {
-                views.report_history(source);
-            }
-        });
+        self.finality
+            .drain_histories(|source| views.report_history(source));
     }
 
     /// Offers an admitted leader block, or the one an admitted V-QC or L-QC designates, for
@@ -809,6 +810,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Err(StepError::Lifecycle);
         }
 
+        // A lowered view retention takes effect here, before any live work needs the room that the
+        // larger window still occupies.
+        let floor = self.retention_floor().max(self.durable.state.retired_view);
+
         // Every recovered event was replayed from the synced journal, so any recovered signature
         // exposure is acknowledged already.
         self.pipeline.own_exposure = self.durable.state.cursor;
@@ -824,7 +829,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .collect::<Vec<_>>();
         let mut step = Step::new(
             StepStatus::Accepted,
-            self.reserve_change(Change::GenerationAdvanced(generation))?,
+            self.reserve_change(Change::GenerationAdvanced { generation, floor })?,
         );
 
         // State transitions happen at staging, and the acknowledgement releases the recovered

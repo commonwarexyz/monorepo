@@ -77,7 +77,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.check_position(event)?;
         let minted = EffectId::from_cursor(event.cursor());
         match event.change() {
-            Change::GenerationAdvanced(generation) => self.apply_generation_advanced(*generation),
+            Change::GenerationAdvanced { generation, floor } => {
+                self.apply_generation_advanced(*generation, *floor)
+            }
             Change::OutboxQueued { id, effect } => self.apply_outbox_queued(minted, *id, effect),
             Change::SignedArtifacts {
                 sign,
@@ -130,12 +132,25 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    fn apply_generation_advanced(&mut self, generation: Generation) -> Result<(), ReplayError> {
+    /// Starts `generation` and compacts history to `floor`.
+    fn apply_generation_advanced(
+        &mut self,
+        generation: Generation,
+        floor: View,
+    ) -> Result<(), ReplayError> {
         ensure!(
             self.durable.state.generation.next() == Some(generation),
             Generation
         );
+        ensure!(
+            floor >= self.durable.state.retired_view && floor < self.durable.state.view,
+            Retirement
+        );
         self.durable.state.generation = generation;
+        self.retire_publication_obligations(&self.obligations_retired_by_floor(floor))?;
+        if floor > self.durable.state.retired_view {
+            self.compact_view_history(floor)?;
+        }
         Ok(())
     }
 

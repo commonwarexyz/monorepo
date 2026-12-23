@@ -427,6 +427,7 @@ generation before releasing recovered work.
 **Focused tests**
 
 - `multimmit::machine::testing::driver::tests::runner_models_before_and_after_append_crash_cuts`
+- `multimmit::machine::tests::durability::a_full_window_restores_under_a_smaller_retention`
 - `multimmit::machine::testing::world::tests::honest_replicas_keep_compatible_finality_under_replayable_faults`
 - `multimmit::machine::testing::world::tests::restart_at_aggregation_drains_replayed_work`
 

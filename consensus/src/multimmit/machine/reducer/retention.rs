@@ -38,11 +38,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.profile.retention_floor(view)
     }
 
-    /// Returns the retention floor, never below the durably retired view.
-    pub(crate) fn effective_retention_floor(&self) -> View {
-        self.retention_floor().max(self.durable.state.retired_view)
-    }
-
     /// Applies durable transition and consensus signing floors to volatile state.
     pub(crate) fn retire_view_history(&mut self) -> Result<(), ReplayError> {
         let transition_floor = self.durable.state.retired_view;

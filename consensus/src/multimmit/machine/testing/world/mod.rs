@@ -1401,7 +1401,7 @@ impl<'a> World<'a> {
         if job
             .events()
             .iter()
-            .any(|event| matches!(event.change(), Change::GenerationAdvanced(_)))
+            .any(|event| matches!(event.change(), Change::GenerationAdvanced { .. }))
         {
             self.assert_recovery_releases(replica, step.capabilities());
         }
@@ -1560,7 +1560,7 @@ impl<'a> World<'a> {
                         artifacts.iter().map(|artifact| artifact.id::<Sha256>()),
                     );
                 }
-                Change::GenerationAdvanced(_)
+                Change::GenerationAdvanced { .. }
                 | Change::OutboxQueued { .. }
                 | Change::DaCertificateAdvanced { .. }
                 | Change::ArtifactForwarded { .. }
