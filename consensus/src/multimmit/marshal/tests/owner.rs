@@ -251,6 +251,32 @@ fn a_full_hot_cache_answers_a_subscription_with_one_read() {
 }
 
 #[test]
+fn a_backlog_read_from_disk_does_not_hold_up_a_subscription() {
+    const BACKLOG: usize = 40;
+
+    runner(65).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 65, 1).await;
+        let backlog = harness.script.certify([0, BACKLOG]).blocks[1].clone();
+        let later = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+        let size = backlog[BACKLOG - 1].encode_size();
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_hot_bytes = NZUsize!(size);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        mailbox.put_block(Arc::clone(&later)).await.unwrap();
+        harness.script.stage(&mailbox, 0).await;
+
+        // The cache holds one body, so delivery reads every block of the backlog.
+        harness.script.prove(&mailbox, 0);
+        harness.wait_delivered(0, 1).await;
+        let found = mailbox.subscribe_block(later.reference()).await.unwrap();
+        assert_eq!(found, later);
+        assert!(harness.applications[0].delivered().len() < BACKLOG);
+        harness.wait_delivered(0, BACKLOG).await;
+    });
+}
+
+#[test]
 fn the_relay_publishes_what_custody_holds() {
     const BLOCKS: usize = 48;
 
@@ -1182,6 +1208,12 @@ fn a_valid_backlog_carries_the_records_it_must() {
             config(limits).validate::<S>(),
             Err(ConfigError::RecordBacklogTooSmall)
         );
+
+        // Given enough memory, the certificates and records of the epoch fit in it too.
+        let sized = config(Limits::default()).within_memory::<S>(NZUsize!(1 << 30));
+        assert_eq!(sized.validate::<S>(), Ok(()));
+        assert!(sized.limits.memory_bound() < sized.memory_bound::<S>());
+        assert!(sized.memory_bound::<S>() <= 1 << 30);
 
         // The feed takes that many of the largest records.
         let tips = (0..CHAINS as u32)

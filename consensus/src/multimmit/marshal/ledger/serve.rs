@@ -25,7 +25,7 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use commonware_codec::{EncodeSize as _, FixedSize as _};
+use commonware_codec::{EncodeSize as _, FixedSize as _, Write as _};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_cryptography_crc as crc32;
 use commonware_resolver::Resolver;
@@ -177,12 +177,16 @@ where
                 Plan::Park(Awaited::Block(held.stream, held.position))
             });
         }
+
+        // Encode each block as it is read, so the task holds one beside the response.
         Plan::Read(Box::pin(async move {
-            let mut blocks: Vec<Block<H, B>> = Vec::with_capacity(sources.len());
+            let count = sources.len();
+            let mut buf = Vec::with_capacity(count.encode_size() + bytes as usize);
+            count.write(&mut buf);
             for source in sources {
-                blocks.push(source.get().await?);
+                source.get().await?.write(&mut buf);
             }
-            Ok(wire::encode_blocks::<H, B>(&blocks))
+            Ok(buf.into())
         }))
     }
 

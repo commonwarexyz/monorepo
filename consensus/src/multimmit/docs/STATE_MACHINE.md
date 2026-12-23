@@ -452,8 +452,8 @@ and the application's acknowledgements.
 | `CertificateRecorded` | Advance the height through which Marshal may reclaim bodies when pruning. |
 
 The `Mailbox` accepts these reports without blocking consensus. Under pressure it can drop
-placement hints and older proofs. If queued history records exceed their byte budget, Marshal
-panics. Marshal retrieves missing links from other Marshals by commitment.
+placement hints and older proofs. If the history records that are not durable yet exceed their
+byte budget, Marshal panics. Marshal retrieves missing links from other Marshals by commitment.
 
 The correct nodes must therefore report every record of the finalized history between them. A
 node reports a record as soon as it has the leader block that commits to it and that leader's
@@ -1430,16 +1430,50 @@ before the engine builds its actors.
 ### Marshal memory
 
 The ordering window holds `4 * chains * max(maximum proposal depth, 1)` positions.
-Marshal bounds cached bodies, fetch reservations, peer requests, and the feed separately.
-`Limits::within_memory` accounts first for blocks awaiting acknowledgement, responses being
-served, and journal buffers. It divides the remainder among hot bodies, fetches, staged blocks,
-and records awaiting storage.
+Every byte Marshal holds has one owner, one bound, and one event that releases it:
+
+| Held | Bound | Released by |
+| --- | --- | --- |
+| Reported history records | `max_record_backlog_bytes`, at least one full release of the engine | A cut that makes them durable |
+| Reported L-QCs | 16 in the feed, which keeps the newest views, and 16 on their way to storage | A cut that makes them durable |
+| Durable records and finality facts | The newest proven history and the next 32 | Delivery, or their distance from it |
+| Boundaries and the cuts they open | One order window waiting for dispatch and `max_pending_acks` for acknowledgement | Acknowledgement |
+| Certificates being verified, read, or collected for a floor | A fixed number and `max_serving` | The answer |
+| Bodies ahead of delivery or a reply, and those being read | `max_hot_bytes` and one read for a caller | Dispatch or eviction |
+| Staged and fetched blocks | `max_staged_bytes` and `max_fetch_bytes` | Append |
+| Encoded copies of appending blocks | 32 MiB or one block per stream | Append |
+| Delivered blocks | `max_pending_acks` blocks | Acknowledgement |
+| Responses being served | `max_serving` responses and blocks | Reply |
+
+A record is charged from the report on, wherever Marshal holds it, so a proof store that stalls
+stops Marshal instead of growing a queue. What is durable leaves memory unless the order is about
+to use it, and is read back when the order approaches. The relay holds nothing. It publishes a
+block by asking for it by digest, and custody keeps every block the engine may still publish.
+
+Any view quorum forms its own L-QC, so a leader can have any number. All of them prove prefixes
+of one order. Marshal stores one that reaches further than the others, up to four other ends,
+and no more once delivery has passed the leader. Closing leaders share one frozen history, which
+each of their L-QCs proves in full, so they count as one leader.
+
+A node can still fetch any identifier an honest node names:
+
+- A payment names the producer's signing floor, the first L-QC its engine reported in a new view.
+  Marshal stores that one whatever else it holds, unless an installed floor passed it or a
+  stalled store left more views waiting than the feed keeps. A restarted engine reports the L-QCs
+  it retains again, in view order.
+- An opening leader names a closing candidate. The leader and each honest voter stored it through
+  `Closing::recover` before the successor opened.
+- A floor or a caller names an L-QC by identifier. Marshal stores what it installs or fetches.
+
+`Limits::memory_bound` adds these bounds and the journal buffers. `Config::memory_bound` adds the
+certificates and records, whose size follows the committee. `within_memory` takes the fixed costs
+first and divides the remainder among hot bodies, fetches, staged blocks, and undurable records.
 
 Each budget must fit at least one maximum-size block or response. Raising one to its minimum
 reduces the others. The total can exceed the requested budget if the fixed costs and minima
 alone exceed it. Read-ahead and pinning never exceed the number of maximum-size blocks the
 hot cache can hold. Indexes grow with retained records and blocks. The application bounds
-that growth by pruning.
+that growth by pruning, and owns the blocks it queues and the answers it asks for.
 
 ### Conditions for progress
 

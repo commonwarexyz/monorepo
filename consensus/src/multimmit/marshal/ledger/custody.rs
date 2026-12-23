@@ -4,7 +4,7 @@
 //! cut covers it. A subscription resolves when the exact block is held durably. The broadcast
 //! buffer can supply it, but a subscription never starts a peer fetch.
 
-use super::{Error, Event, Fatal, Ledger, PartKey, requests::Owner};
+use super::{Error, Event, Fatal, Ledger, PartKey, hot::Reader, requests::Owner};
 use crate::{
     Reporter,
     multimmit::{
@@ -343,7 +343,7 @@ where
             .copied()
             .filter(|block| {
                 if self.blocks.index().get(*block).is_some() {
-                    !self.reading_bodies.contains(block)
+                    !self.reading_bodies.contains_key(block)
                 } else {
                     !self.buffering.contains_key(block)
                 }
@@ -352,9 +352,7 @@ where
         let mut room = true;
         for block in ready {
             if self.blocks.index().get(block).is_some() {
-                if self.reading_bodies.len() < self.limits.mailbox_size.get() {
-                    self.read_body(block);
-                }
+                self.read_body(block, Reader::Caller);
             } else if !self.asked.claim(&block, Owner::Caller) && room {
                 room = self.make_room(Owner::Caller);
                 if room {
@@ -446,7 +444,7 @@ where
                             let _ = reply.send(Ok(Arc::clone(&body)));
                         }
                     }
-                    None => self.read_body(block),
+                    None => self.read_body(block, Reader::Caller),
                 }
             }
         }
@@ -474,7 +472,7 @@ where
             }
         }
         for block in self.publishing.clone() {
-            self.read_body(block);
+            self.read_body(block, Reader::Caller);
         }
         let (subscribers, blocks) = (&self.subscribers, &self.blocks);
         self.subscribing

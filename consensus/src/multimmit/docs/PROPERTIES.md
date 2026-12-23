@@ -756,6 +756,8 @@ retained row and no active reader needs it. The stores and their manifests recor
 - `multimmit::marshal::store::log::tests::appends_roll_segments_and_survive_reopen`
 - `multimmit::marshal::store::log::tests::uncut_appends_are_not_durable_and_unnamed_segments_reset`
 - `multimmit::marshal::store::log::tests::released_segments_are_reclaimed_unless_pinned`
+- `multimmit::marshal::store::log::tests::a_long_history_reads_its_manifest_back`
+- `multimmit::marshal::tests::owner::acknowledged_custody_survives_any_held_sync`
 - `multimmit::marshal::store::blocks::tests::floors_drop_blocks_and_reclaim_segments`
 - `multimmit::marshal::store::proofs::tests::rebase_drops_older_and_unconnected_parts`
 - `multimmit::marshal::store::meta::tests::writes_replace_the_durable_state`
@@ -781,6 +783,8 @@ Proofs stores.
 - `multimmit::marshal::tests::owner::quiet_follower_can_recover_when_servers_pruned_its_starting_history`
 - `multimmit::marshal::wire::tests::blocks_authenticate_against_the_head`
 - `multimmit::marshal::wire::tests::records_authenticate_newest_first`
+- `multimmit::marshal::wire::tests::a_request_leaves_room_for_the_count_of_a_full_reply`
+- `multimmit::marshal::tests::owner::bridge_holds_every_response_to_one_limit`
 
 **Integration tests**
 
@@ -792,6 +796,9 @@ Proofs stores.
 - `multimmit::marshal::tests::owner::a_replacement_caller_joins_the_running_certificate_verification`
 - `multimmit::marshal::tests::owner::invalid_certificate_retries_follow_the_last_live_caller`
 - `multimmit::marshal::tests::owner::serving_fits_the_longest_encoded_block_and_record_prefix`
+- `multimmit::marshal::tests::owner::nodes_with_different_limits_fetch_from_each_other`
+- `multimmit::marshal::tests::scenarios::a_relabelled_copy_in_the_buffer_answers_the_order_and_subscriptions`
+- `multimmit::marshal::tests::owner::a_proof_that_moves_nothing_leaves_the_query_open`
 - `multimmit::marshal::tests::owner::an_invalid_quiet_proof_preserves_the_immediate_retry`
 - `multimmit::marshal::tests::owner::pruning_replies_cannot_advance_or_reset_the_current_walk`
 - `multimmit::marshal::tests::owner::newer_proofs_keep_the_fetch_and_timer_for_the_same_missing_record`
@@ -852,14 +859,18 @@ Only the contiguous acknowledged prefix advances the cut, one Meta write at a ti
 ### Marshal resource limits
 
 The order window holds `4 * chains * max(maximum proposal depth, 1)` positions. Marshal
-separately limits hot bodies, fetches, peer service, and the consensus feed. It bounds the record
-backlog by bytes.
+separately limits hot bodies, fetches, peer service, and the consensus feed. It bounds the records
+that are not durable by bytes. Delivery that stands still, for a missing record or a slow
+application, leaves what Marshal holds constant while views go on.
 Retained indexes grow with stored blocks and proofs until the application prunes them. Meta
 records the retention floors.
 
 **Focused tests**
 
 - `multimmit::marshal::store::blocks::tests::appends_respect_the_byte_bound_but_always_take_one_block`
+- `multimmit::marshal::store::log::tests::history_does_not_grow_the_open_segments`
+- `multimmit::marshal::ledger::requests::tests::budget_yields_from_the_weakest_claim_up`
+- `multimmit::marshal::ledger::hot::tests::reads_share_the_byte_bound_but_one_always_starts`
 - `multimmit::machine::placement::tests::retained_views_are_bounded`
 - `multimmit::machine::placement::tests::leaders_and_facts_of_one_view_are_bounded`
 
@@ -868,6 +879,16 @@ records the retention floors.
 - `multimmit::marshal::tests::scenarios::crashes_during_catch_up_never_change_the_stream`
 - `multimmit::marshal::tests::owner::a_stalled_append_keeps_its_fetch_credit_until_storage_finishes`
 - `multimmit::marshal::tests::owner::local_custody_returns_the_last_order_fetch_credit`
+- `multimmit::marshal::tests::owner::stalled_delivery_holds_a_constant_amount`
+- `multimmit::marshal::tests::owner::a_stalled_proof_store_holds_the_feed_to_its_budget`
+- `multimmit::marshal::tests::owner::every_valid_backlog_fits_one_full_release`
+- `multimmit::marshal::tests::owner::records_that_emit_nothing_wait_for_acknowledgements`
+- `multimmit::marshal::tests::owner::unacknowledged_outputs_do_not_stop_the_fetches_behind_them`
+- `multimmit::marshal::tests::owner::only_l_qcs_that_prove_something_new_are_stored`
+- `multimmit::marshal::tests::owner::a_flood_of_repeats_leaves_the_first_l_qc_of_every_view_in_the_feed`
+- `multimmit::marshal::tests::owner::the_relay_publishes_what_custody_holds`
+- `multimmit::marshal::tests::owner::only_a_parked_request_opens_a_segment`
+- `multimmit::marshal::tests::scenarios::a_floor_install_takes_back_budget_from_unanswerable_requests`
 
 ### Closing an epoch
 
@@ -925,6 +946,7 @@ participation history. See `epoch/transition.rs` and `marshal/{boundary,handoff,
 **Integration tests**
 
 - `multimmit::marshal::tests::boundary::bootstrap::a_closing_query_verifies_only_the_close_and_returns_before_history_connects`
+- `multimmit::marshal::tests::boundary::bootstrap::reported_closes_are_bounded_and_a_recovered_one_is_served`
 - `multimmit::marshal::tests::boundary::bootstrap::secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_payment`
 - `multimmit::marshal::tests::boundary::offline_validator_catches_up_across_fn_dsa_parameter_changes`
 - `multimmit::marshal::tests::boundary::offline_validator_catches_up_across_fn_dsa_and_ml_dsa`

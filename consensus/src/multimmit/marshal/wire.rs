@@ -206,6 +206,7 @@ where
 pub(crate) type Committed<D> = (D, Arc<TipRecord<D>>);
 
 /// Encodes blocks answering a [`Key::Blocks`] request.
+#[cfg(any(test, feature = "mocks", feature = "fuzz"))]
 pub(crate) fn encode_blocks<H: Hasher, B: Body<H>>(blocks: &[Block<H, B>]) -> Bytes {
     let mut buf = Vec::with_capacity(
         blocks.len().encode_size()

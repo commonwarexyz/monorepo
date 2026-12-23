@@ -63,7 +63,7 @@ const READ_AHEAD: u64 = 8;
 
 /// Openings ahead of the order whose records and facts stay in memory once they are durable, so
 /// an application a few views behind causes no reads.
-const KEEP_AHEAD: u64 = 32;
+pub(super) const KEEP_AHEAD: u64 = 32;
 
 /// Views below the newest reported record for which records no L-QC proves yet stay in memory.
 /// A record usually arrives just before its proof.
