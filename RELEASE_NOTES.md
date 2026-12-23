@@ -12,95 +12,82 @@ To retain a path back to v2026.11.0:
 **Defer incompatible changes:**
 
 - **Simplex voter journal sections:** Set `simplex::Config::views_per_section`
-  to `NZU64!(1)` on every partition that v2026.11.0 may need to reopen,
-  including fresh or empty partitions. Because each epoch opens a new voter
-  partition, an upgraded validator with `views_per_section` above 1 is exposed
-  starting at its first new epoch. Existing nonempty per-view journals keep one
-  section per view regardless of this setting. Never open a partition that has
-  written batched sections (width above 1) with v2026.11.0: the old voter reads
-  section numbers as view numbers when pruning and can delete batched sections
-  that still hold live votes, letting a validator forget past votes and sign
-  conflicting votes on restart. Even one brief start on v2026.11.0 can delete
-  those sections, and returning to v2026.12.0 cannot restore them. Once a
-  partition uses batched sections, keep its width fixed for the life of the
-  partition. A record that maps to a different section causes startup to panic,
-  and lowering `views_per_section` back to 1 does not convert a batched
-  partition ([#6306]).
-- **P2P transport and online suite upgrades:** For SAKE/CUPS connections to
-  v2026.11.0, keep a keyed entry whose peer names encode the original signing
-  public keys. Use the same signing keys, `X25519`, `Blake3`, application
-  namespace, cipher, `sake::KeyedVersion` (`V0` or `V1`), and `cups::Version`
-  (`V0` or `V1`). Build it with `SakeCups::keyed` or wrap `Sake::keyed` with
-  `Cups::entry`. For discovery, keep the original signing public key type as the
-  peer name type while exchanging keyed records, because matching encoded bytes
-  alone is insufficient. Do not use `named` entries, SAKE V2 handshakes, other
-  exchanges or KEMs, or other transcript hashers toward v2026.11.0 peers,
-  because v2026.11.0 rejects them along with named discovery tags. Keep a
-  compatible keyed peer set within `tracked_peer_sets`, keep the same membership
-  and keyed format at every discovery set index shared with v2026.11.0, and put
-  named entries at new indices because a keyed connection can carry a named
-  reply for a named set. Replay required peer sets on restart. Pair any
-  `cups::Version` change with a handshake entry that peers can tell apart, give
-  each distinct SAKE V2 entry its own scheme byte (including when changing
-  exchange or record protocol), and assign a SAKE V2 scheme byte when the only
-  difference between keyed entries would be KEMs with equal-length encapsulation
-  keys ([#6030], [#6177], [#6273], [#6460], [#6517], [#6658], [#6719]).
+  to `NZU64!(1)` on any partition v2026.11.0 may reopen, including fresh or
+  empty ones. Each epoch opens a new voter partition, so a validator with width
+  above 1 is exposed at its first new epoch. Nonempty per-view journals stay at
+  width 1 regardless of this setting. Never open a batched partition (width
+  above 1) with v2026.11.0: the old voter treats section numbers as view numbers
+  when pruning and can delete live votes, letting a validator sign conflicting
+  votes on restart. One brief start on v2026.11.0 is enough, and returning to
+  v2026.12.0 cannot restore deleted sections. Once batched, keep a partition's
+  width fixed for its lifetime (mismatches panic on startup, and lowering the
+  setting back to 1 does not convert it) ([#6306]).
+- **P2P transport and online suite upgrades:** For SAKE/CUPS peers on
+  v2026.11.0, keep a keyed entry (`SakeCups::keyed` or `Sake::keyed` with
+  `Cups::entry`) using the original signing keys, `X25519`, `Blake3`, namespace,
+  cipher, `sake::KeyedVersion::{V0, V1}`, and `cups::Version::{V0, V1}`, with
+  peer names encoding the original signing public keys (and for discovery,
+  keeping the original public key type, since matching bytes alone is
+  insufficient). Do not use `named` entries, SAKE V2, other exchanges or KEMs,
+  or other transcript hashers toward v2026.11.0, which rejects them and named
+  discovery tags. Keep a compatible keyed peer set within `tracked_peer_sets`,
+  keep shared discovery set indices keyed with the same membership, put named
+  entries at new indices, and replay required peer sets on restart. Pair any
+  `cups::Version` change with a distinguishable handshake entry, give each
+  distinct SAKE V2 entry its own scheme byte (including across exchange or
+  record-protocol changes), and use SAKE V2 when keyed entries differ only by
+  equal-length KEM encapsulation keys ([#6030], [#6177], [#6273], [#6460],
+  [#6517], [#6658], [#6719]).
 - **Discovery message limits:** Do not set
-  `discovery::Config::peer_gossip_max_count` to 0 on any v2026.11.0 peer that
-  will talk to v2026.12.0. The field is now `NonZeroUsize` (minimum 1), so a
-  nonempty gossip reply exceeds a v2026.11.0 peer's limit of 0. Use the same
-  `max_message_size` on every node, and include
-  `discovery::min_message_size::<N>(max_peers_per_set, max_signature_size)` in
-  `p2p::max_message_size` alongside application payload bounds, using the
-  largest registered signature and largest configured set capacity. A v2026.11.0
-  peer can still send a full count-limited gossip reply that exceeds that
-  minimum, so ensure its largest encoded reply fits the upgraded peer's
-  `max_message_size + authenticated::MAX_PAYLOAD_OVERHEAD` or lower its
-  `peer_gossip_max_count` while keeping it positive. Keep discovery set sizes,
-  gossip counts, and application payloads within each receiver's limits
-  ([#5972], [#6657]).
-- **Resolver message encodings:** `resolver::p2p` now asks its `Blocker` to
-  block the sender of any undecodable message instead of dropping it. When
-  changing a resolver request or response encoding on an existing channel, ship
-  decode and serve support for both formats first. Switch sends at a coordinated
-  epoch and retain old-format support while older requests remain in flight
-  ([#6302]).
-- **Certificate schemes and rosters:** Keep the certificate scheme, signing
-  keys, roster, and block codecs compatible with v2026.11.0 for every epoch it
-  may read or serve, and defer switching to a scheme it cannot decode or verify.
-  An indexed verifier preserves each era's native encoding ([#6177], [#6273]).
-  In mixed-version epochs, build each Ed25519 roster with `BiMap::from(keys)` so
-  every name is its own signing key and signer indices match v2026.11.0
-  ([#6230]).
+  `discovery::Config::peer_gossip_max_count` to 0 on any v2026.11.0 peer talking
+  to v2026.12.0, because the field is now `NonZeroUsize` and a nonempty reply
+  exceeds the older peer's limit of 0. Use the same `max_message_size` on every
+  node, including `discovery::min_message_size::<N>(max_peers_per_set,
+  max_signature_size)` (for the largest registered signature and set capacity)
+  in `p2p::max_message_size`. Because v2026.11.0 can still send a full
+  count-limited reply larger than that minimum, ensure its largest reply fits
+  v2026.12.0's `max_message_size + authenticated::MAX_PAYLOAD_OVERHEAD` or lower
+  its `peer_gossip_max_count` while keeping it positive, and keep set sizes,
+  gossip counts, and payloads within each receiver's limits ([#5972], [#6657]).
+- **Resolver message encodings:** `resolver::p2p` now blocks senders of
+  undecodable messages via its `Blocker` instead of dropping them. When changing
+  a resolver encoding on an existing channel, deploy dual decode/serve support
+  first, switch sends at a coordinated epoch, and keep old-format support while
+  older requests remain in flight ([#6302]).
+- **Certificate schemes and rosters:** Keep certificate schemes, signing keys,
+  rosters, and block codecs compatible with v2026.11.0 for every epoch it may
+  read or serve (`certificate::indexed` preserves each era's native encoding)
+  ([#6177], [#6273]). In mixed-version epochs, build Ed25519 rosters with
+  `BiMap::from(keys)` so signer indices match v2026.11.0 ([#6230]).
 - **Coded Marshal commitments:** Use digest types whose byte slices match their
   fixed-size encodings while mixing versions or retaining rollback ([#6434]).
-- **QMDB operation codecs:** Full QMDBs now rebuild Merkle digests from stored
-  operation bytes, and key-only replay can skip decoding values. Keep operation
-  codecs able to decode all retained values, including on rollback, and ensure
-  decoded operations re-encode byte for byte ([#6468], [#6495], [#6522]).
+- **QMDB operation codecs:** Full QMDBs rebuild Merkle digests from stored
+  operation bytes and key-only replay can skip value decoding. Keep codecs able
+  to decode all retained values on rollback and re-encode decoded operations
+  byte for byte ([#6468], [#6495], [#6522]).
 
 **Known consequences of rolling back:**
 
 - **Exact live pruning:** Contiguous journals, prunable archives, and ordinals
-  now hide entries below an exact live pruning boundary without removing a
-  partially retained oldest blob. Reopening on either release can expose
-  physically retained entries before that boundary, while authenticated journals
-  reopen at their durable frontier ([#5478], [#6232]).
-- **Marshal recovery and cache pruning:** Rolling back Marshal forfeits the
+  hide entries below an exact live prune boundary without removing a partial
+  oldest blob. Reopening on either release can expose physically retained
+  entries before that cut, while authenticated journals reopen at their durable
+  frontier ([#5478], [#6232]).
+- **Marshal recovery and cache pruning:** Rolling back forfeits the
   durable-finalization delivery gate, stale-floor recovery fixes, bounded
   backfill turns, and combined anchor-successor lookups ([#5834], [#6470],
-  [#6571], [#6638]). Marshal also persists its view-cache prune floor (rounded
-  down to a nonzero section start) under two optional `U64` keys (`0xFB` and
-  `0xFA`) in the existing `{partition_prefix}-application-metadata` partition.
-  v2026.11.0 reads and preserves those keys without applying or advancing them,
-  so voter replay on rollback can rewrite deleted cache sections. Re-upgrading
-  reapplies the last saved cut when that epoch opens and removes recreated
-  sections below it, though any partial section's earlier prefix can reappear.
-  Keep `marshal::Config::prunable_items_per_section` fixed for a partition
-  prefix across versions ([#6653]). An interrupted `marshal::Start::Anchor`
-  startup can also leave a pending anchor height under the optional key `0xFC`,
-  which v2026.11.0 preserves but ignores. Let v2026.12.0 finish one Marshal
-  startup before rolling back so it completes or clears that marker ([#6177]).
+  [#6571], [#6638]). Marshal persists its view-cache prune floor (rounded down
+  to a nonzero section start) under optional `U64` keys `0xFB` and `0xFA` in
+  `{partition_prefix}-application-metadata`. v2026.11.0 preserves these keys
+  without applying or advancing them, so voter replay on rollback can rewrite
+  deleted cache sections. Re-upgrading reapplies the last saved cut for that
+  epoch and removes recreated sections below it, though a partial section's
+  prefix can reappear. Keep `marshal::Config::prunable_items_per_section` fixed
+  for a partition prefix across versions ([#6653]). An interrupted
+  `marshal::Start::Anchor` startup can also leave a pending anchor height under
+  optional key `0xFC`, which v2026.11.0 preserves but ignores: let v2026.12.0
+  complete one Marshal startup before rolling back to finish or clear it
+  ([#6177]).
 
 _With the same application codecs and certificate schemes, runtime V0 and V1
 blob headers, CRC-32C checksums, Marshal archive and cache record layouts (aside
@@ -127,388 +114,335 @@ The following crates and primitives are newly promoted to or introduced at BETA:
   and shared types (with `std` on x86-64 and AArch64) ([#6031], [#6331])
 
 `#[stability]`, `stability_mod!`, and `stability_scope!` add the opt-in `WIP`
-tier and no longer accept numeric levels 0 through 4. Replace numeric levels
-with their named tiers (`ALPHA`, `BETA`, `GAMMA`, `DELTA`, `EPSILON`). Default
-consumer builds exclude `WIP`. Repository builds pass `--cfg
-commonware_stability_WIP` through `.cargo/config.toml`, and examples are now at
-`WIP` and are no longer published ([#5747]). When overriding repository build or
-rustdoc flags, pass a stability cfg (such as `--cfg commonware_stability_WIP`
-for the repository default or `--cfg commonware_stability_ALPHA` for the
-consumer view), or the build fails without a stability cfg ([#5891]).
+tier and no longer accept numeric levels 0 through 4. Use the named tiers
+(`ALPHA`, `BETA`, `GAMMA`, `DELTA`, `EPSILON`). Consumer builds exclude `WIP`,
+repository builds enable it via `.cargo/config.toml`, and examples move to `WIP`
+and are no longer published ([#5747]). When overriding repository `RUSTFLAGS` or
+`RUSTDOCFLAGS`, pass a stability cfg (such as `--cfg commonware_stability_WIP`
+or `--cfg commonware_stability_ALPHA`) or the build fails ([#5891]).
 
 ### Networking and Online Upgrades
 
 Authenticated networking now supports stable peer names, multiple held signers,
-per-peer handshake suites, and online transitions across exchanges and KEMs,
-signature schemes, transcript hashers, and record protocols and versions
-([#6030], [#6177], [#6460], [#6658], [#6659], [#6719]). On `Upgrader` and
-`Handshake`, `PublicKey` is renamed to `Name` and `public_key` is renamed to
-`name`. Both traits add `Suite` and require `pairs(own: &Self::Suite, peer:
-&Self::Suite) -> bool`. `dial` takes the peer suite and an optional own suite
-and returns the selected own suite first. `Upgrader::listen` takes an async
-bouncer returning `Admission<Suite>` and returns the peer name, peer suite, own
-suite, sender, and receiver. `Handshake::listen` uses `Admission<(Suite, T),
-Suite>` and returns the peer name, peer suite, attached value `T`, own suite,
-and `Secret`, while `Handshake::dial` returns the own suite and `Secret`.
+per-peer handshake suites, and online transitions across exchanges, KEMs,
+signature schemes, transcript hashers, and record protocols ([#6030], [#6177],
+[#6460], [#6658], [#6659], [#6719]). On `Upgrader` and `Handshake`, `PublicKey`
+is renamed to `Name` and `public_key` is renamed to `name`. Both add `Suite` and
+require `pairs(own: &Self::Suite, peer: &Self::Suite) -> bool`. `dial` takes
+`(peer_suite, Option<own_suite>)` and returns the selected own suite first
+(`Handshake::dial` returns `(own_suite, Secret)`). `Upgrader::listen` takes an
+async bouncer returning `Admission<Suite>` and returns `(name, peer_suite,
+own_suite, sender, receiver)`, while `Handshake::listen` uses `Admission<(Suite,
+T), Suite>` and returns `(name, peer_suite, T, own_suite, Secret)`.
 `commonware_stream` adds `Entry`, `Peers`, `Admission`, `Secret`, and
-`SakeCupsSuite` (with `AsRef<sake::Suite>`), and `SakeCups<N, C>` now takes the
+`SakeCupsSuite` (implementing `AsRef<sake::Suite>`), and `SakeCups<N, C>` adds
 peer name type `N` ([#6177], [#6460], [#6659]).
 
-`sake::Sake::new(identity, synchrony_bound, max_handshake_age)` replaces the old
+`sake::Sake::new(identity, synchrony_bound, max_handshake_age)` replaces the
 struct literal. `sake::Sake<N, M = Secret>` and `sake::Identity<N, M = Secret>`
 parameterize exchange output material `M`, and
-`Identity::new(name).with::<H>(signer, exchange)` registers each signer under a
-`(PublicKey, Exchange, Hasher)` triple (the default `Secret` accepts only KEMs,
-and only `Sake<N, Secret>` implements `Handshake`). `Sake::keyed` takes a KEM
-and `sake::KeyedVersion::{V0, V1}` to build SAKE V0 or V1 sessions,
-`Sake::named` takes an exchange and a `u8` scheme byte to build SAKE V2
-sessions, and `SakeCups::{keyed, named}` accept only KEMs and add a
-`cups::Version` argument. `Cups::new(handshake)` drops its version argument and
-binds `cups::Version` per entry via `Cups::entry`, while
-`version.header_len::<C>(len)` and `version.record_len::<C>(len)` replace the
-instance methods on `Cups`. `commonware_stream::sake::Error` adds `Unsupported`,
-`UnacceptedScheme`, `UnacceptedKey`, `UnacceptedPair`, and `UnheldKey` ([#6030],
-[#6177], [#6273], [#6460], [#6517], [#6719]).
+`Identity::new(name).with::<H>(signer, exchange)` registers each signer under
+`(PublicKey, Exchange, Hasher)` (the default `Secret` accepts only KEMs, and
+only `Sake<N, Secret>` implements `Handshake`). `Sake::keyed` takes a KEM and
+`KeyedVersion::{V0, V1}` (SAKE V0/V1), `Sake::named` takes an exchange and `u8`
+scheme byte (SAKE V2), and `SakeCups::{keyed, named}` accept only KEMs and add
+`cups::Version`. `Cups::new(handshake)` drops its version argument (bind it per
+entry with `Cups::entry`), and `version.header_len::<C>` and
+`version.record_len::<C>` replace the instance methods on `Cups`.
+`commonware_stream::sake::Error` adds `Unsupported`, `UnacceptedScheme`,
+`UnacceptedKey`, `UnacceptedPair`, and `UnheldKey` ([#6030], [#6177], [#6273],
+[#6460], [#6517], [#6719]).
 
-In low-level `commonware_cryptography::handshake::sake`, the new sealed
-`Exchange` trait covers both KEMs and the new `authentication::Authentication`
-exchange (which takes `authentication::V2(u8)` as its version, yields
-`Session<R>` with a signer, verifier, and public ID, and uses the first
-signature of the dialer's fresh record key as the acknowledgement). Pass
-`Names::new(local, peer)` after the context to `dial_start` and `listen_start`
-(V0 and V1 ignore names, while V2 commits names and the exchange). `Context`,
+In `commonware_cryptography::handshake::sake`, the sealed `Exchange` trait
+covers KEMs and the new `authentication::Authentication` exchange (version
+`authentication::V2(u8)`, yielding `Session<R>` with signer, verifier, and
+public ID, using the first signature of the dialer's fresh record key as the
+acknowledgement). Pass `Names::new(local, peer)` after the context to
+`dial_start` and `listen_start` (V2 commits names and the exchange). `Context`,
 `DialState`, and `ListenState` add `Exchange` and `transcript::Hasher`
 parameters (defaulting to `X25519` and `Blake3`), `Syn` and `SynAck` add the
-exchange, `dial_end` returns `(K::Ack, K::Output<H>)`, and `listen_end` takes
-`K::Ack` and returns `K::Output<H>` ([#6030], [#6177], [#6460], [#6658],
-[#6719]).
+exchange, and `dial_end`/`listen_end` use `K::Ack` and `K::Output<H>` ([#6030],
+[#6177], [#6460], [#6658], [#6719]).
 
-`commonware_stream::sips` adds Signed In-order Plaintext Stream (SIPS), which
-authenticates ordered records while leaving messages in cleartext, and
-`SakeSips<N, C, R>` serves encrypted CUPS through `keyed` and `named` entries
-alongside SIPS through `sips::<P, H>(scheme)` on the same listener (register
-`Authentication::<R>::default()` on the identity for SIPS). Both peers must
-configure the same message limit. `sips::Sender::send_many` packs whole messages
+`commonware_stream::sips` adds Signed In-order Plaintext Stream (SIPS) for
+authenticated cleartext records. `SakeSips<N, C, R>` serves CUPS (`keyed` and
+`named`) alongside SIPS (`sips::<P, H>(scheme)`, registering
+`Authentication::<R>::default()` on the identity) on one listener. Both peers
+must use the same message limit. `sips::Sender::send_many` packs whole messages
 into signed records, and `sips::Receiver::recv` validates each complete record
-before returning a message, copying messages out of packed records and returning
-views for single-message records ([#6659]).
+before yielding messages, copying packed messages and returning views for
+single-message records ([#6659]).
 
 In `commonware_p2p`, `UnlimitedSender`, `LimitedSender`, `CheckedSender`,
-`Receiver`, `Provider`, and `Blocker` replace `PublicKey` with `Name: Array`.
-This also updates `Recipients`, `Message`, `p2p::utils::limited::Connected`,
+`Receiver`, `Provider`, and `Blocker` replace `PublicKey` with `Name: Array`,
+updating `Recipients`, `Message`, `p2p::utils::limited::Connected`,
 `collector::{Originator, Handler, Monitor}`, `consensus::Relay`,
 `marshal::core::Buffer`, `resolver::TargetedResolver`, and
 `resolver::p2p::Config::me`, while `public_key` is renamed to `name` on
 `broadcast::buffered::Config` and `marshal::resolver::p2p::Config`.
-`PeerSetUpdate` keeps `index`, `latest`, and `all`, and both peer lists and
-`Provider::peer_set` now use `TrackedPeers<Set<N>>`. Replace
-`AddressableTrackedPeers<P>` with `TrackedPeers<Map<N, Address>>`. `Manager` and
-`AddressableManager` each add an associated type `Suite` and accept
-`Into<PeerSet<N, S>>` and `Into<AddressedPeerSet<N, S>>`. In
-`authenticated::{lookup, discovery}`, `Oracle<N, S>` carries the suite type,
-`authenticated::Suite` bounds it, and `discovery::Config::bootstrappers` takes
-`(Name, Ingress, Suite)` triples ([#6177]).
+`PeerSetUpdate` keeps `index`, `latest`, and `all`, peer lists and
+`Provider::peer_set` use `TrackedPeers<Set<N>>`, and
+`AddressableTrackedPeers<P>` is replaced by `TrackedPeers<Map<N, Address>>`.
+`Manager` and `AddressableManager` add `type Suite` and take `Into<PeerSet<N,
+S>>` and `Into<AddressedPeerSet<N, S>>`. In `authenticated::{lookup,
+discovery}`, `Oracle<N, S>` carries `S: authenticated::Suite`, and
+`discovery::Config::bootstrappers` takes `(Name, Ingress, Suite)` triples
+([#6177]).
 
-Discovery removes its `Handshake` trait and replaces its `Upgrader` contract
+Discovery removes its own `Handshake` trait, replaces its `Upgrader` contract
 with `commonware_stream::Upgrader<Name: Array> + HasIdentity<Identity:
-Records<...>>`, adding `Records`, `Signatures`, `VerifyKeyed`, and `HasIdentity`
-(`sake::Identity<N, M>` implements `Records` for every suite that implements
-`AsRef<sake::Suite>`, and `SakeSips` implements `HasIdentity`). Discovery keeps
-wire tags Data (0), Greeting (1), BitVec (2), and Peers (3), and adds NamedPeers
-(4) and NamedGreeting (5). Discovery signs its greeting with the connection's
-own suite. Gossip replies forward records for the requested set, signing the
-local record only if the node holds that set's key, and one `SakeSips` can
-switch a discovery network from CUPS to WOTS+C SIPS by tracking a new peer set
-while keeping peer names ([#6177], [#6273], [#6566]).
+Records<...>>`, and adds `Records`, `Signatures`, `VerifyKeyed`, and
+`HasIdentity` (`sake::Identity<N, M>` implements `Records` for every suite with
+`AsRef<sake::Suite>`, and `SakeSips` implements `HasIdentity`). Wire tags keep
+Data (0), Greeting (1), BitVec (2), and Peers (3), adding NamedPeers (4) and
+NamedGreeting (5). Greetings are signed with the connection's own suite, gossip
+replies sign the local record only when the node holds that set's key, and one
+`SakeSips` can move discovery from CUPS to WOTS+C SIPS by tracking a new peer
+set while preserving peer names ([#6177], [#6273], [#6566]).
 
-Dialers prefer pairs from newer tracked peer sets and rotate after failed dials.
-During a local handoff, the router installs the replacement before the tracker
-asks the old link to close. Router membership stays continuous if the
-replacement remains registered until the old link is released, though queued
-messages can still be lost. Authenticated trackers add `replacement_failures`,
-and discovery adds the `named_peers` message label ([#6177], [#6273], [#6517]).
+Dialers prefer newer tracked peer sets and rotate after failed dials. Local
+handoffs install the replacement before asking the old link to close. Router
+membership stays continuous if the replacement remains registered until the old
+link is released, though queued messages can still be lost. Authenticated
+trackers add `replacement_failures`, and discovery adds the `named_peers`
+message label ([#6177], [#6273], [#6517]).
 
-Discovery gossip replies now sample eligible peers without replacement up to
-`peer_gossip_max_count`, then trim the random selection to fit the frame, fixing
-the previous shuffle's truncation bias ([#6155], [#6657]). Discovery no longer
-enlarges the transport frame beyond `max_message_size + 16`:
-`discovery::Network::new` panics unless `max_message_size` is at least the new
+Discovery gossip replies sample eligible peers without replacement up to
+`peer_gossip_max_count` and trim to fit the frame, fixing shuffle truncation
+bias ([#6155], [#6657]). Discovery no longer enlarges frames past
+`max_message_size + 16`, so `discovery::Network::new` panics unless
+`max_message_size` is at least
 `discovery::min_message_size::<N>(max_peers_per_set, max_signature_size)`
-helper, which callers should include in `p2p::max_message_size` ([#6657]).
-`resolver::p2p` now calls its `Blocker` when an inbound message fails to decode
-instead of silently dropping it ([#6302]). `Recipients` gains `AllBut(N)`, and
-`Recipients::union_with` handles exclusions ([#6443]).
+([#6657]). `resolver::p2p` blocks senders of undecodable messages via its
+`Blocker` ([#6302]). `Recipients` adds `AllBut(N)` with exclusion support in
+`union_with` ([#6443]).
 
-`p2p::utils::mux::GlobalSender` drops `LimitedSender` (and therefore `Sender`),
-and `CheckedGlobalSender` drops `CheckedSender`. Call `GlobalSender::check` to
-inspect `recipients` and bind a subchannel with `with_subchannel` to obtain a
-`CheckedSubSender` ([#6517]). `MuxHandle::register` now returns `Error::Closed`
-if the muxer stops before replying and `Error::AlreadyRegistered(channel)` for a
-duplicate, and dropping an old receiver can no longer deregister its replacement
-([#6693]). `p2p::utils::codec::WrappedBackgroundReceiver` gains
-`with_transform`, which `broadcast::buffered` uses to compute message digests on
-its background decode workers ([#6367]). `cups::Sender::send_many` caps its
-initial allocation hint at 64 items ([#6517]).
+`p2p::utils::mux::GlobalSender` drops `LimitedSender` (and `Sender`), and
+`CheckedGlobalSender` drops `CheckedSender`: call `GlobalSender::check` and bind
+a subchannel via `with_subchannel` to get a `CheckedSubSender` ([#6517]).
+`MuxHandle::register` returns `Error::Closed` if the muxer stops before replying
+and `Error::AlreadyRegistered(channel)` on duplicates, and dropping an old
+receiver can no longer deregister its replacement ([#6693]).
+`p2p::utils::codec::WrappedBackgroundReceiver` adds `with_transform` (used by
+`broadcast::buffered` for background digesting) ([#6367]), and
+`cups::Sender::send_many` caps its initial allocation hint at 64 items
+([#6517]).
 
 ### Simplex and Marshal
 
 `commonware_consensus::marshal` moves to
-`commonware_consensus::simplex::marshal`, with no re-export at the old path.
-Partition names, archive layouts, and wire encodings are unchanged by the move
-([#4994]). `commonware_consensus::simplex::types::Attributable` moves to
-`commonware_consensus::types::Attributable`, while `AttributableMap` stays in
+`commonware_consensus::simplex::marshal` (no re-export, same partitions,
+archives, and wire formats) ([#4994]). `simplex::types::Attributable` moves to
+`commonware_consensus::types::Attributable` while `AttributableMap` stays in
 `simplex::types` ([#4991]). `commonware_consensus::aggregation` is removed
-([#6220]). `commonware_utils::N5f1::l_quorum` and `m_quorum` are removed. Call
-`N5f1::quorum(n)` via `Faults` with `n: NonZeroU32` in place of `l_quorum`
+([#6220]). `commonware_utils::N5f1::{l_quorum, m_quorum}` are removed: call
+`N5f1::quorum(n)` via `Faults` with `n: NonZeroU32` instead of `l_quorum`
 ([#4985], [#6456]).
 
 `consensus::Application::SigningScheme` is renamed to `Verifier`. Simplex
-`Scheme<D>` now combines `CertificateVerifier<D>`,
-`certificate::StatefulSigner`, and an epoch-scoped certificate decoder
-(`ScopeCfg<Epoch>`), with stateless `certificate::Signer` implementations
-qualifying through a blanket impl. `simplex::Config` requires `StatefulSigner`,
-`Floor` requires `Verifier`, electors require `Roster`, and `Vote`, `Artifact`,
-`Activity`, `max_payload_size`, `AttributableReporter`, and Marshal activity
-reporters use `Attester` (with `CertificateVerifier` for vote checks).
+`Scheme<D>` combines `CertificateVerifier<D>`, `certificate::StatefulSigner`,
+and `ScopeCfg<Epoch>` (stateless `Signer` types qualify via blanket impl).
+`simplex::Config` requires `StatefulSigner`, `Floor` requires `Verifier`,
+electors require `Roster`, and `Vote`, `Artifact`, `Activity`,
+`max_payload_size`, `AttributableReporter`, and Marshal activity reporters use
+`Attester` (with `CertificateVerifier` for vote checks).
 `Variant::check_payload` moves to `marshal::core::CheckPayload<S>`, and custom
-variants must supply `PayloadConfig` and `payload_config`. Coded Marshal
+variants must provide `PayloadConfig` and `payload_config`. Coded Marshal
 requires the epoch `Roster`, and `scheme_provider` is renamed to
 `verifier_provider` on `marshal::coding::MarshaledConfig` and
 `marshal::coding::shards::Config`. For multi-era storage, pass the provider's
 `certificate_codec_config_unbounded()` to the trusted certificate archive and
 forward certificates through `report_certificate` ([#6177], [#6273], [#6456]).
 
-`simplex::Config` adds required field `views_per_section: NonZeroU64`.
-Consecutive views share journal section `view / views_per_section`, which
-reduces file opens and removals while the voter still syncs each iteration's
-appends before broadcasting. The oldest section can retain up to
-`views_per_section - 1` extra views. Reopening an existing nonempty per-view
-journal detects width 1 automatically and keeps one section per view. For new or
-empty partitions, use 1,024 views per section only when certificates are small
-and rollback to v2026.11.0 is not needed, and use fewer views for larger
-certificates because startup buffers each section's decoded records above the
-replay floor in view order (`replay_buffer` sizes the scan buffer and does not
-cap that memory) ([#6306], [#6673]). Once a partition uses batched sections,
-keep its width fixed for the life of the partition, because reopening validates
-every record against `view / views_per_section` and panics on a mismatch
-([#6306], [#6424]).
+`simplex::Config` adds required `views_per_section: NonZeroU64`, grouping
+consecutive views in section `view / views_per_section` (the voter still syncs
+each iteration before broadcasting, and the oldest section can keep up to
+`views_per_section - 1` extra views). Existing nonempty per-view journals stay
+at width 1 automatically. For fresh partitions when v2026.11.0 rollback is
+unnecessary, 1,024 views per section fits small certificates, while larger
+certificates need fewer views because startup buffers each section's decoded
+records above the replay floor in view order (`replay_buffer` only sizes the
+scan buffer) ([#6306], [#6673]). Once batched, keep width fixed or startup
+panics ([#6306], [#6424]). Reopening a partition with local votes panics unless
+the scheme is the signer at the same participant index, even below the replay
+floor. For stateful counter signers, retention keeps the highest durable signing
+sequence's section until a higher slot is durable, even below the activity floor
+([#6331], [#6456], [#6531]).
 
-Reopening a voter partition that holds local votes panics unless the scheme is
-the signer at the same participant index, even for votes below the replay floor.
-For stateful counter signers, the voter keeps the section holding the highest
-durable signing sequence until a higher slot is durable, so retention can reach
-below the activity floor ([#6331], [#6456], [#6531]). Before skipping a view for
-inactivity, the voter now rechecks whether it holds an uncontradicted proposal,
-so a proposal received while skip budget is exhausted suppresses the skip and
-other timeout reasons take precedence over inactivity ([#6718]).
+Before skipping a view for inactivity, the Simplex voter rechecks for an
+uncontradicted proposal, so a proposal received after skip budget runs out
+suppresses the skip and other timeout reasons take precedence ([#6718]). Voter
+rounds share one `Arc<S>` committee, retain an owned nullify vote only for the
+current view, and drop full historical certificates from memory ([#6410],
+[#6412]). The peer resolver reads historical notarizations and nullifications
+from published voter journal sections via `segmented::variable::Reader` (caching
+only the highest finalization), ignoring pruned entries, stopping quietly on
+`Closed` or `Aborted`, and panicking on genuine storage errors ([#6411],
+[#6478]).
 
-Simplex voter rounds now share one `Arc<S>` committee instead of cloning the
-roster per round, keep an owned signed nullify vote only for the current view,
-and drop full historical certificates from in-memory rounds ([#6410], [#6412]).
-The Simplex peer resolver now serves historical notarizations and nullifications
-from published voter journal sections through `segmented::variable::Reader`
-instead of holding full encoded histories in memory, keeping only the highest
-finalization cached ([#6411]). On read failures from that journal, the resolver
-ignores pruned entries, stops quietly on `Closed` or `Aborted`, and panics on
-genuine storage errors ([#6478]).
-
-All Simplex Marshal variants now emit `Update::Block` only after both the block
-and a covering finalization at or above its height are durable. Queued consensus
+All Simplex Marshal variants emit `Update::Block` only after both the block and
+a covering finalization at or above its height are durable. Queued consensus
 finalization reports share per-epoch round-cache syncs, queued notarizations can
 share flushes per epoch and archive, and deferred finalized writes can share the
 paired archive sync at the end of a mailbox pass, so a mailbox reply no longer
-guarantees a prior report's archive sync has started (`get_processed` may lag,
-and a lookup between queued reports can observe a later finalization) ([#5817],
-[#5834], [#6571]). On restart, Marshal scans stored blocks above both the
-finalized tip and processed height, highest first, and restores the first
-matching cached finalization. Resolver-supplied finalizations are not cached, so
-reissue `hint_finalized` if still needed ([#5834]).
+guarantees a prior report's archive sync has started (`get_processed` may lag
+and lookups between queued reports can observe a later finalization) ([#5817],
+[#5834], [#6571]). On restart, Marshal scans stored blocks above both finalized
+tip and processed height, highest first, and restores the first matching cached
+finalization (resolver-supplied finalizations are not cached, so reissue
+`hint_finalized` if still needed) ([#5834]).
 
 `marshal::Start` adds `Anchor` to start from a locally trusted, already
-processed block without a finalization certificate ([#6177]). Marshal also
-recovers without stalling when a pruned floor's anchor block is overtaken by
-stored evidence. `core::Mailbox` adds `wait_for_floor` (span
-`marshal.mailbox.wait_for_floor`), `try_get_block`, and
-`get_anchor_and_successor` (span `marshal.mailbox.get_anchor_and_successor`),
-which fetches the processed anchor and optional next height in one actor request
-while overflow pruning preserves waiting anchor and floor requests ([#6470],
-[#6638]).
+processed block without a finalization certificate ([#6177]). Marshal recovers
+without stalling when stored evidence overtakes a pruned floor's anchor block.
+`core::Mailbox` adds `wait_for_floor` (span `marshal.mailbox.wait_for_floor`),
+`try_get_block`, and `get_anchor_and_successor` (span
+`marshal.mailbox.get_anchor_and_successor`), fetching the anchor and optional
+successor in one actor request while overflow pruning preserves waiting anchor
+and floor requests ([#6470], [#6638]). Published height hits and actor-forwarded
+peer reads now run concurrently on archive readers (spans
+`marshal.reader.lookup`, `marshal.reader.serve`), while local misses, anchor
+pairs, and pending floors route through the actor and callers must finish or
+cancel reads before reopening archives ([#6358], [#6638]).
 
-Marshal now serves published height hits and actor-forwarded peer reads
-concurrently from archive readers while writes or syncs run, adding spans
-`marshal.reader.lookup` and `marshal.reader.serve`. Local misses, anchor-pair
-lookups, and pending floors still route through the actor, and callers must
-finish or cancel outstanding reads before reopening archives ([#6358], [#6638]).
-Marshal now takes a finite pass over queued mailbox messages and handles up to
+Marshal takes a finite pass over queued mailbox messages and serves up to
 `Config::max_repair` backfill deliveries before the next pass even under
-sustained reports, while incoming peer requests stay lowest priority.
-`marshal::resolver::handler` splits deliveries and peer requests into separate
-queues (each with the configured capacity, with overflow retention on deliveries
-only) and moves the `backoff` counter into separate `deliveries` and `requests`
-child scopes ([#6571]).
+sustained reports, keeping incoming peer requests lowest priority.
+`marshal::resolver::handler` splits deliveries and requests into separate queues
+(each at the configured capacity, overflow retention on deliveries only) and
+moves `backoff` under `deliveries` and `requests` child scopes ([#6571]). Custom
+`Blocks` and `Certificates` stores must add `type Reader` and `reader()`
+(`BlockReader`/`CertificateReader`, `Error: commonware_storage::Error + Send`),
+and `Blocks::Error` and `Certificates::Error` now require
+`commonware_storage::Error + Send + Sync + 'static`, so custom error types must
+implement `is_closed_or_aborted` ([#6358], [#6540], [#6643]).
+`Blocks::prepare_read_by_digest` is optional, and `store::Certificates::Scheme`
+is renamed to `Verifier` ([#6177], [#6358]).
 
-Custom `Blocks` and `Certificates` stores must supply `type Reader` and
-`reader()` implementing `BlockReader` and `CertificateReader`, whose `Error`
-must implement `commonware_storage::Error + Send`. `Blocks::Error` and
-`Certificates::Error` now also require `commonware_storage::Error + Send + Sync
-+ 'static`, so custom store error types must implement `is_closed_or_aborted`
-([#6643]). `Blocks::prepare_read_by_digest` is optional and defaults to an actor
-lookup ([#6358], [#6540]). `store::Certificates::Scheme` is renamed to
-`Verifier` ([#6177]). Once a reader accepts a lookup, Marshal does not retry
-storage read failures, treating `Closed` or `Aborted` as shutdown and panicking
-on genuine storage errors ([#6478], [#6540]). On actor shutdown, Marshal drops
-outstanding actor-owned sync waits, stops a paired archive sync as soon as
-either half is interrupted, and ends quietly when a buffered write waiting on a
-prior flush observes `Closed` or `Aborted` storage while panicking on other
-write failures ([#6434], [#6511], [#6571]).
+Once a reader accepts a lookup, Marshal does not retry storage read failures,
+stopping quietly on `Closed`/`Aborted` and panicking on genuine errors ([#6478],
+[#6540]). On shutdown, Marshal drops actor-owned sync waits, stops paired
+archive syncs when either half is interrupted, and stops quietly if a buffered
+write waiting on a prior flush sees `Closed`/`Aborted` while panicking on other
+write failures ([#6434], [#6511], [#6571]). View-based cache pruning removes
+sections asynchronously (waiting before destroying an epoch) ([#6333]) and
+persists the lowest retained section start across its four view archives, once
+nonzero, in `{partition_prefix}-application-metadata`, reapplying that cut on
+matching-epoch restart (a partial section's prefix can reappear, and
+`prunable_items_per_section` must stay fixed per prefix) ([#6653], [#6710]).
 
-Marshal view-based cache pruning now starts asynchronous section removals
-without blocking the view loop and waits before destroying an epoch ([#6333]).
-Marshal persists the lowest retained section start across its four view
-archives, once it is nonzero, in `{partition_prefix}-application-metadata`,
-reapplies that cut when reopening the matching epoch to hide and finish removing
-earlier sections and skip replay writes below it (a partial section's earlier
-prefix can still reappear), and requires
-`marshal::Config::prunable_items_per_section` to stay fixed for a partition
-prefix ([#6653], [#6710]). Marshal now dispatches earlier finalized blocks while
-a later batch's round-cache sync is pending ([#6394], [#6571]). `Inline`,
-`Deferred`, and coded `Marshaled` can now build on their own locked-in proposal
-before Marshal publishes it ([#5727]). Marshal reuses verified-block cache
-writes for late notarized fetches and certifications ([#6401]) and shares a
-coded block write when notarization arrives before verification queues it
-([#6405]).
+Marshal dispatches earlier finalized blocks while a later batch's round-cache
+sync is pending ([#6394], [#6571]), lets `Inline`, `Deferred`, and coded
+`Marshaled` build on their own locked-in proposal before publication ([#5727]),
+reuses verified-block cache writes for late notarized fetches and certifications
+([#6401]), and shares a coded block write when notarization arrives before
+verification ([#6405]).
 
 Coded Marshal attempts to relay its validated assigned shard to
 `Recipients::AllBut(source)`. With a pending verifier, certification can wait
-for one in-progress decode of the same commitment before requesting the block by
-round. Without a verification task it can still fetch immediately. Verification
-can also wait for an in-progress parent decode before requesting the parent
-([#6443]). `marshal::coding::types::try_coding_config_for_participants(n)`
-returns `None` below four participants (check the returned config with
-`Scheme::supports` for the chosen coder) ([#6703]).
-
-`commonware_consensus::types::coding::Commitment` tuple conversions now encode
-each digest with its fixed-size codec instead of copying the digest byte slices
-([#6434]). `marshal::Config::partition_prefix` docs now state its 199-byte limit
-so derived partition names fit within the 255-byte runtime bound ([#6054]). The
-`Block` docs now require `Digestible::digest` to commit to the block's contents,
-including height and parent, and the `Relay::broadcast` parameter `payload` is
-renamed to `digest` ([#4993]).
+for an in-progress decode of the same commitment before fetching by round, and
+verification can wait for an in-progress parent decode before requesting the
+parent ([#6443]).
+`marshal::coding::types::try_coding_config_for_participants(n)` returns `None`
+below four participants (check a returned config with the chosen coder's
+`Scheme::supports`) ([#6703]). `types::coding::Commitment` tuple conversions
+encode digests via fixed-size codecs ([#6434]), `partition_prefix` docs state
+its 199-byte limit ([#6054]), `Block` docs require `Digestible::digest` to
+commit to the block's contents, including height and parent, and
+`Relay::broadcast` parameter `payload` is renamed to `digest` ([#4993]).
 
 ### Multimmit
 
 `commonware_consensus::multimmit` adds the Multimmit single-epoch consensus
-engine for concurrent producer chains. It exports `config`, `faults`
-(`MultimmitFaults`), `scheme` (including `fn_dsa` and `ml_dsa` suites), `types`,
-and `epoch` handoff. On non-`wasm32` targets, `multimmit` exports
-`Engine::open`, `Planes`, `Running`, `Inspector`, and `marshal` (including
-`boundary`, `epochs`, and `handoff`), while the `mocks` feature enables
-`multimmit::mocks` and `multimmit::test_utils`. `examples/multilog` adds the
-companion unpublished `commonware-multilog` example ([#4995], [#6526]).
-Multimmit's ordinary, DA, and nullify roles require `certificate::Signer`, with
-fixed-size signatures and `Bundler` on the ordinary role ([#4995], [#6456]).
-Vote-certificate assembly skips re-encoding preverified votes ([#6491]).
-
-`commonware_cryptography::certificate` adds `Bundler`, `Term`, and `Claim` for
-verifying and bundling ordered multi-subject attestations across distinct
-signers. `impl_certificate_individual!` implements `Bundler` for the generated
-`Scheme`, with `certificate::individual::Bundle<Self::Signature>` as its bundle
-type ([#4482]).
+engine for concurrent producer chains. It exports `config`,
+`faults::MultimmitFaults`, `scheme` (including `fn_dsa` and `ml_dsa`), `types`,
+and `epoch` handoff. Non-`wasm32` targets add `Engine::open`, `Planes`,
+`Running`, `Inspector`, and `marshal` (with `boundary`, `epochs`, and
+`handoff`), and the `mocks` feature adds `mocks` and `test_utils` there.
+`examples/multilog` is the unpublished companion example ([#4995], [#6526]).
+Ordinary, DA, and nullify roles require `certificate::Signer` (ordinary also
+requires `Bundler` and fixed-size signatures) ([#4995], [#6456]), and
+vote-certificate assembly skips re-encoding preverified votes ([#6491]).
+`commonware_cryptography::certificate` adds `Bundler`, `Term`, and `Claim`, with
+`impl_certificate_individual!` implementing `Bundler` using
+`certificate::individual::Bundle<Self::Signature>` ([#4482]).
 
 ### Cryptography, Post-Quantum, and Coding
 
-Certificate traits in `commonware_cryptography::certificate` replace
-`certificate::Scheme` with separate role traits: `Verifier` (certificate
-verification, dropping `PublicKey`), `Roster: Verifier` (adding `Name: Array`,
-`me`, and `participants`), `Attester: Roster` (adding `Signature`, vote
-verification, assembly, `is_attributable`, and `is_batchable`), `Signer:
-Attester` (stateless `sign`), `StatefulSigner: Attester` (`sign_after` and
-`apply_signature`, with a blanket impl for every `Signer`), and `Bundler:
-Attester`. Unbounded codec sizing moves from `Verifier` to the new
-`UnboundedCodec` trait. `Attester::Signature` drops `FixedSize` and now requires
-`CodecShared<Cfg = ()> + MaxEncodeSize + ReadSize`.
-`Verifier::verify_certificates` now takes a `&[(Subject, &Certificate)]` slice
-and returns a per-item `Vec<bool>` instead of a `NonEmpty` iterator and `bool`,
-and `verify_certificates_bisect` is removed in favor of `certificate::bisect`
-([#4482], [#6177], [#6456]).
+`commonware_cryptography::certificate` replaces `certificate::Scheme` with role
+traits: `Verifier` (dropping `PublicKey`), `Roster: Verifier` (`Name: Array`,
+`me`, `participants`), `Attester: Roster` (`Signature`, vote checks, assembly,
+`is_attributable`, `is_batchable`), `Signer: Attester` (stateless `sign`),
+`StatefulSigner: Attester` (`sign_after`, `apply_signature`, blanket impl for
+`Signer`), and `Bundler: Attester`. Unbounded codec sizing moves to
+`UnboundedCodec`, `Attester::Signature` drops `FixedSize` for `CodecShared<Cfg =
+()> + MaxEncodeSize + ReadSize`, `Verifier::verify_certificates` takes
+`&[(Subject, &Certificate)]` and returns `Vec<bool>`, and
+`verify_certificates_bisect` is replaced by `certificate::bisect` ([#4482],
+[#6177], [#6456]).
 
 `Provider::Scheme` and `scheme(scope)` are renamed to `Verifier` and
-`verifier(scope)`, and `Provider` adds required method
+`verifier(scope)`, and `Provider` adds required
 `certificate_codec_config_unbounded` (`ConstantProvider` requires `S:
-UnboundedCodec`). `Scoped<S>` now bounds `S: Verifier`. `Scoped::scheme` and
-`Scoped::into_scheme` are renamed to `full` and `into_full`, and `Scoped` adds
-`as_full`. `certificate::indexed::Index` and `impl_certificate_indexed!` support
-multi-era certificate verification across upgrades while preserving each era's
-native certificate bytes ([#6177], [#6273]). `simplex::types` adds
-`CertificateActivity` and `Activity::certificate`, and `Notarization`,
-`Nullification`, `Finalization`, and `marshal::Start` accept verification-only
-schemes. For group-key-only BLS12-381 threshold verification (including Simplex
-standard and VRF), replace `Generic::certificate_verifier` and
-`Scheme::certificate_verifier` with `GenericCertificateVerifier::new(namespace,
-identity)` and `CertificateVerifier::new(namespace, identity)` ([#6177]).
+UnboundedCodec`). `Scoped<S>` bounds `S: Verifier`, `Scoped::{scheme,
+into_scheme}` are renamed to `full` and `into_full`, and `Scoped` adds
+`as_full`. `certificate::indexed::Index` and `impl_certificate_indexed!` enable
+multi-era verification while preserving native bytes ([#6177], [#6273]).
+`simplex::types` adds `CertificateActivity` and `Activity::certificate`, and
+`Notarization`, `Nullification`, `Finalization`, and `marshal::Start` accept
+verification-only schemes. For group-key-only BLS12-381 threshold verification
+(including Simplex standard and VRF), replace `Generic::certificate_verifier`
+and `Scheme::certificate_verifier` with `GenericCertificateVerifier::new` and
+`CertificateVerifier::new` ([#6177]).
 
-`commonware_cryptography::certificate::individual` adds the shared per-signature
-scheme `Generic<P, K, N>`, `Certificate<S>`, and `impl_certificate_individual!`
-([#6026]). `ed25519::certificate::Generic` and `secp256r1::certificate::Generic`
-move to `certificate::individual::Generic`. Ed25519's generated `Scheme<N>` now
-takes a `BiMap<N, PublicKey>` instead of a `Set<PublicKey>`, and secp256r1
-widens its `BiMap` name type to `Array`, so member names can differ from signing
-keys ([#6026], [#6230]). `individual::Certificate` now shares its payload behind
-an `Arc` and adds `verify` and `max_encode_size` ([#6217], [#6456]). Replace
-direct `.signers` and `.signatures` field reads with `signers()` and
-`signatures()` and struct literals with `Certificate::new(signers, signatures)`.
-Serialized Ed25519 and secp256r1 certificates keep their wire encoding
-([#6217]). `commonware_cryptography::Signer::sign` now documents that signing
-must be deterministic: repeated calls with the same key, namespace, and message
-must return the same signature bytes ([#6026]).
+`commonware_cryptography::certificate::individual` adds `Generic<P, K, N>`,
+`Certificate<S>`, and `impl_certificate_individual!` ([#6026]). Ed25519 and
+secp256r1 `certificate::Generic` move there, Ed25519's `Scheme<N>` now takes
+`BiMap<N, PublicKey>` instead of `Set<PublicKey>`, and secp256r1 widens its
+`BiMap` name type to `Array` ([#6026], [#6230]). `individual::Certificate`
+shares its payload behind an `Arc`, adds `verify` and `max_encode_size`, and
+replaces `.signers`/`.signatures` and struct literals with `signers()`,
+`signatures()`, and `Certificate::new` while preserving wire encodings ([#6217],
+[#6456]). `commonware_cryptography::Signer::sign` now documents that signing
+must be deterministic ([#6026]).
 
-`commonware_cryptography::Crc32` and `commonware_cryptography::crc32` move to
-the new `commonware-cryptography-crc` crate. It provides SIMD-backed Castagnoli
-CRC-32C (`Crc32`, `Digest`, `checksum`, `checksum_parts`, `extend`) without
-requiring `std`, makes `Crc32::resume` `const`, reuses flushed prefix CRCs
-across paged appends, processes 16 bytes per step on the scalar fallback (also
-used on x86-64 CPUs that lack AVX2 or PCLMULQDQ), and reads near address order
-with prefetching on `X86V4C` for inputs over 65,536 bytes ([#6208], [#6211],
-[#6429], [#6620], [#6624]).
-
-`commonware_cryptography` adds `SecretHasher: Hasher + Zeroize` (with
-nondestructive `snapshot` and default `hash_secret`) for wiping working state
-after hashing secrets, implemented by portable and explicit `Blake3`,
-`Keccak256`, and `Sha3_256` and by `commonware_cryptography_sha2::Sha256`
-([#6550]). `commonware_cryptography::transcript::Transcript` becomes
-`Transcript<H: transcript::Hasher = Blake3>`. The new `transcript::Hasher`
-extends `SecretHasher<Digest: FixedArray<32>> + Clone` and is implemented by
-`Blake3`, `Keccak256`, and `Sha3_256`. `commonware_cryptography` adds
-`Sha3_256`/`CoreSha3_256`, and `transcript::Summary` adds `Zeroize` and
+`commonware_cryptography::{Crc32, crc32}` move to the `no_std`
+`commonware-cryptography-crc` crate (`Crc32`, `Digest`, `checksum`,
+`checksum_parts`, `extend`), making `Crc32::resume` `const`, reusing flushed
+prefix CRCs across paged appends, processing 16 bytes per step on the scalar
+fallback (also used on x86-64 CPUs lacking AVX2 or PCLMULQDQ), and reading near
+address order with prefetching on `X86V4C` above 65,536 bytes ([#6208], [#6211],
+[#6429], [#6620], [#6624]). `commonware_cryptography` adds
+`Sha3_256`/`CoreSha3_256` alongside portable `Blake3`, `Keccak256`, `Sha256`,
+and `Sha512`, plus `SecretHasher: Hasher + Zeroize` for wiping state after
+hashing secrets (`snapshot`, default `hash_secret`, implemented by
+portable/explicit `Blake3`, `Keccak256`, `Sha3_256`, and explicit `Sha256`).
+`transcript::Transcript` becomes `Transcript<H: transcript::Hasher = Blake3>`
+(`transcript::Hasher: SecretHasher<Digest: FixedArray<32>> + Clone` for
+`Blake3`, `Keccak256`, `Sha3_256`), and `transcript::Summary` adds `Zeroize` and
 constant-time equality ([#6331], [#6460], [#6517], [#6550]).
 
-`commonware_cryptography::Hasher` gains defaulted `strided_layout`,
-`strided_pair_layout`, and `hash_strided` with `StridedLayout` for batch-hashing
-equal-length messages in caller-owned slots ([#6383], [#6387], [#6424]).
-`commonware_cryptography::strided` exports `layout` and `hash_bytes`, and
-`commonware_cryptography::hash` exports `LaneKernel`, `find_counter`,
-`run_chains`, `run_lockstep`, and `hash_many_bytes` ([#6331], [#6429]).
-
-Portable hashers stay at `commonware_cryptography::{Blake3, Keccak256, Sha256,
-Sha512}`, joined by the new `Sha3_256`. Explicit SIMD implementations live in
-the new `commonware-cryptography-blake3` (adding `KeyedCounterBlocks`),
+`commonware_cryptography::Hasher` adds defaulted `strided_layout`,
+`strided_pair_layout`, and `hash_strided` with `StridedLayout` ([#6383],
+[#6387], [#6424]). `commonware_cryptography::strided` exports `layout` and
+`hash_bytes`, and `hash` exports `LaneKernel`, `find_counter`, `run_chains`,
+`run_lockstep`, and `hash_many_bytes` ([#6331], [#6429]). Explicit SIMD hashers
+live in `commonware-cryptography-blake3` (adding `KeyedCounterBlocks`),
 `commonware-cryptography-keccak`, and `commonware-cryptography-sha2` (adding
-`sha256::compress_many_x86_v4c_groups` and `sha256::PreparedBlock`) crates and
-share digest types with the parent crate ([#6331], [#6429], [#6461], [#6695]).
-`commonware_cryptography::blake3` exports `Backend` (with required
+`sha256::compress_many_x86_v4c_groups` and `sha256::PreparedBlock`), sharing
+digest types with `commonware_cryptography` ([#6331], [#6429], [#6461],
+[#6695]). `commonware_cryptography::blake3` exports `Backend` (requiring
 `MAX_GATHER_CHUNKS: NonZeroUsize`, `start`, `finish`, `hash_subtree`, and
-`merge`), `hash_across`, and `hash_many`, letting both portable and explicit
-`Blake3` split large messages across workers in mixed batches while preserving
-input order ([#6429], [#6562], [#6712]).
+`merge`), `hash_across`, and `hash_many`, letting `Blake3` split large messages
+across workers in mixed batches in input order ([#6429], [#6562], [#6712]).
 
-This release adds the following post-quantum, symmetric, and coding crates
-alongside Simplex scheme integrations:
+New post-quantum, symmetric, and coding crates (with Simplex integrations):
 
 - `commonware-cryptography-ml-dsa` (platform `MlDsa44`, `MlDsa65`, `MlDsa87` via
-  AWS-LC or RustCrypto, plus SIMD `native` variants) and
-  `simplex::scheme::ml_dsa` ([#6027], [#6090], [#6331], [#6337])
+  AWS-LC or RustCrypto, plus SIMD `native`) and `simplex::scheme::ml_dsa`
+  ([#6027], [#6090], [#6331], [#6337])
 - `commonware-cryptography-ml-kem` (platform `MlKem512`, `MlKem768`, `MlKem1024`
-  via AWS-LC, plus SIMD `native` variants) implementing the new
+  via AWS-LC, plus SIMD `native`) implementing the new
   `commonware_cryptography::Kem` trait ([#6030], [#6031], [#6127], [#6331],
   [#6337])
 - `commonware-cryptography-fn-dsa` (`FnDsa512`, `FnDsa1024`) and
@@ -516,270 +450,233 @@ alongside Simplex scheme integrations:
 - `commonware-cryptography-slh-dsa` (SHA2, SHAKE, and BLAKE3 profiles) and
   `simplex::scheme::slh_dsa` ([#6331])
 - `commonware-cryptography-faest` (FAEST and FAEST-EM, copying `Self::SIZE`
-  bytes when decoding `Signature` so certificates cannot pin larger vote
-  buffers) and `simplex::scheme::faest` ([#6331], [#6567])
+  bytes on `Signature` decode so certificates cannot pin larger vote buffers)
+  and `simplex::scheme::faest` ([#6331], [#6567])
 - `commonware-cryptography-wots-c` (`TreeLayout<ROOTS, HEIGHT>`, `SlotSigner`,
-  `W1024` and `W2048` profiles alongside smaller widths across BLAKE3, SHA-256,
-  and SHA3-256, SIMD salt-search and chain kernels with bounded uniform-length
-  chain scheduling, `EpochCommitment<D>`, `LightClientVerifier`, and
-  `impl_certificate_wots_c!`, where light proofs use addressed `V::N`-byte nodes
-  in each signer's upper path and full digests in the shared validator
-  multiproof and epoch root, and on 16-byte profiles with two or more roots a
-  malicious validator doing about 2^64 work at registration can make a vote that
-  light verifiers accept and full validators reject), `simplex::scheme::wots_c`
-  (counter signing, plus `fallback` with `Policy`, `Prover`, and
-  `LightVerifier`, where peers accept a stateless signature once the signed view
-  exceeds `SLOTS / 2`, so bind the WOTS+C hash family and fallback suite in the
-  application namespace), and `commonware-stream-wots-c` (`Chains<V>`
-  implementing `authentication::Keys` for SIPS, with `ChainKey<V>` as its public
-  key, a fresh chain per direction, and WOTS+C parameters bound into the SAKE V2
-  transcript, so give each WOTS+C hash family a separate V2 entry or connection
-  namespace) ([#6331], [#6456], [#6461], [#6469], [#6531], [#6550], [#6553],
-  [#6568], [#6660], [#6677], [#6678], [#6691], [#6695], [#6713])
-- `commonware-cryptography-aes` (`Aes128`, `Aes192`, `Aes256`, `rijndael`, and
+  profiles through `W1024`/`W2048` across BLAKE3/SHA-256/SHA3-256, SIMD salt and
+  bounded uniform-length chain kernels, `EpochCommitment<D>`,
+  `LightClientVerifier`, `impl_certificate_wots_c!`, with light proofs using
+  addressed `V::N`-byte per-signer upper nodes and full-digest validator
+  multiproofs and epoch roots, noting that on 16-byte profiles with two or more
+  roots about 2^64 work by a malicious validator at registration can make a vote
+  that light verifiers accept and full validators reject) and
+  `simplex::scheme::wots_c` (counter signing and `fallback` with `Policy`,
+  `Prover`, and `LightVerifier`, where peers accept a stateless signature once
+  the signed view exceeds `SLOTS / 2`, so bind hash family and fallback suite in
+  the application namespace) ([#6331], [#6456], [#6461], [#6469], [#6531],
+  [#6550], [#6553], [#6677], [#6678], [#6691], [#6695], [#6713])
+- `commonware-stream-wots-c` (`Chains<V>` implementing `authentication::Keys`
+  for SIPS with `ChainKey<V>` as public key, fresh per-direction chains, and
+  WOTS+C parameters bound in the SAKE V2 transcript, so give each hash family a
+  separate V2 entry or connection namespace) ([#6331], [#6550], [#6568],
+  [#6660])
+- `commonware-cryptography-aes` (`Aes128`, `Aes192`, `Aes256`, `rijndael`,
   `TweakedCtr`) ([#6331])
 - `commonware-coding-reed-solomon` (wire-compatible GF(2^16) SIMD Reed-Solomon
-  `Plan`, `Workspace`, and `ReedSolomon<H>` implementing
-  `commonware_coding::Scheme`, consuming the same checked `Buf::chunk()` slice
-  during `Scheme::encode`) ([#6464], [#6630])
+  `Plan`, `Workspace`, and `ReedSolomon<H>` implementing `coding::Scheme`,
+  reusing the checked `Buf::chunk()` slice in `encode`) ([#6464], [#6630])
 
-Implementations of `commonware_coding::Scheme` must provide required `fn
-supports(config: &Config) -> bool`, with `encode` and `decode` rejecting
-unsupported shard counts ([#6703]). `commonware_coding::ReedSolomon` now rejects
-unsupported original/recovery shard splits in `check` and `check_many` before
-hashing ([#6693]).
-
-`commonware_cryptography_curve25519::signing::VerifyingKey` now checks that
-decoded 32-byte keys decode to a valid curve point during `Read::read_cfg` and
-collection reads instead of deferring validation to signature verification
-([#5844]). `commonware_cryptography::Secret<T>` now stores its value in
-`MaybeUninit` and wipes its slot through a single pointer, including when the
-inner destructor unwinds ([#6023], [#6469]). `commonware_math::algebra` adds
-`HashToField` ([#5759]).
+`commonware_coding::Scheme` adds required `supports(config: &Config) -> bool`
+(`encode` and `decode` must reject unsupported shard counts) ([#6703]), and
+`commonware_coding::ReedSolomon` rejects unsupported original/recovery shard
+splits in `check` and `check_many` before hashing ([#6693]).
+`commonware_cryptography_curve25519::signing::VerifyingKey` now validates curve
+points during `Read::read_cfg` and collection reads ([#5844]).
+`commonware_cryptography::Secret<T>` stores its value in `MaybeUninit` and wipes
+its slot through one pointer even on unwind ([#6023], [#6469]).
+`commonware_math::algebra` adds `HashToField` ([#5759]).
 
 ### QMDB
 
 `qmdb::SnapshotBuild` is renamed to `qmdb::IndexBuild` ([#5839]). `init_cache`
-is removed from `qmdb::any::Config`, `qmdb::current::Config`, and
-`qmdb::store::Config`. Startup index rebuild now sorts retained key records in
-memory and extends parallel rebuild, previously partitioned-only, to
-unpartitioned indexes when `init_concurrency > 1`. Startup can hold every keyed
-record from the floor to the tip in memory ([#6379], [#6424], [#6434]).
-`qmdb::store::Db` and `Batch` now take an index type parameter `I` in place of
-the translator `T`. Use `store::unpartitioned::{Db, Batch, Config}` or
-`store::partitioned::{Db, Batch, Config}`, add `init_concurrency: NonZeroUsize`
-to `store::Config`, and pass a `Spawner` context to `store::Db::init` ([#5650]).
-
-`MerkleizedBatch` in `journal::authenticated` and in Any, Current, Immutable,
-Keyless, and compact QMDB (along with `clearing::bajillion::PayoutBatch`) now
-takes the concrete `Hasher` type `H` instead of the digest type `D`. Remove
-redundant method-level hasher type arguments on `new_batch`, reads, and proof
-methods ([#5926]).
+is removed from `qmdb::{any, current, store}::Config`. Startup index rebuild
+sorts retained key records in memory and extends parallel rebuild to
+unpartitioned indexes when `init_concurrency > 1` (startup can hold all keyed
+records from floor to tip in memory) ([#6379], [#6424], [#6434]).
+`qmdb::store::{Db, Batch}` replace translator `T` with index `I`: use
+`store::{unpartitioned, partitioned}::{Db, Batch, Config}`, add
+`init_concurrency: NonZeroUsize`, and pass a `Spawner` context to `Db::init`
+([#5650]). `MerkleizedBatch` in `journal::authenticated`, Any, Current,
+Immutable, Keyless, and compact QMDB (and `clearing::bajillion::PayoutBatch`)
+now takes `Hasher` `H` instead of digest `D`, dropping redundant method-level
+hasher type arguments ([#5926]).
 
 Any, Current, Immutable, Keyless, and compact databases add consuming `snapshot`
-methods that capture an owned point-in-time read view for concurrent serving and
-proofs while appends and prunes continue ([#4532], [#5971]). Any and Current add
-`prefetch`, `prefetch_child_floor(&batch)`, and ordered `prefetch_neighbors`,
-and Any adds `prefetch_floor(floor, candidates)`, returning `Result<(),
+methods for concurrent reads and proofs while appends and prunes continue
+([#4532], [#5971]). Any and Current add `prefetch`,
+`prefetch_child_floor(&batch)`, and ordered `prefetch_neighbors`, and Any adds
+`prefetch_floor(floor, candidates)`, returning `Result<(),
 commonware_runtime::Error>`, backed by `Contiguous::{prefetch, prefetch_dense}`
-and journal counters `prefetched_pages` and `prefetch_failures` (a truncated
-prefetch logs a warning with `budget` and `skipped_pages`). With `test-traits`,
+and journal counters `prefetched_pages` and `prefetch_failures` (truncated
+prefetches warn with `budget` and `skipped_pages`). With `test-traits`,
 `qmdb::any::traits::DbAny` requires `prefetch` and `prefetch_child_floor`.
-`prefetch` and ordered `prefetch_neighbors` compact full candidate position
-buffers during collection so temporary position memory scales with input key
-count plus distinct locations ([#5216], [#6222], [#6224], [#6479], [#6635],
-[#6707], [#6711]).
+`prefetch` and `prefetch_neighbors` compact candidate position buffers during
+collection so temporary memory scales with input key count plus distinct
+locations ([#5216], [#6222], [#6224], [#6479], [#6635], [#6707], [#6711]).
 
-QMDB index and Merkle startup replay now reads stored encoded bytes directly,
-decoding only operation tags and keys for Any, Current, Immutable, and Store
-while hashing stored operation bytes for Merkle trees and proofs.
-`qmdb::operation` adds `KeyConfig<K>`, required on operation codec configs for
-Any, Current, and Immutable `init` and `sync` ([#6468], [#6495], [#6501]). Store
-writes and deletes now resolve indexed update candidates without decoding old
-values ([#6497]).
+QMDB index and Merkle startup replay reads stored encoded bytes directly,
+decoding only tags and keys for Any, Current, Immutable, and Store while hashing
+stored operation bytes. `qmdb::operation` adds `KeyConfig<K>`, required on
+operation codec configs for Any, Current, and Immutable `init` and `sync`
+([#6468], [#6495], [#6501]). Store writes and deletes resolve indexed candidates
+without decoding old values ([#6497]). QMDB sync reuses verified boundary pins
+and compatible in-flight requests when a trusted target advances strictly on the
+same log, replaying local leaves up to the blob boundary or the target,
+whichever comes first, while advancing local pins in batches of at most
+`Config::apply_batch_size` ([#6459], [#6500], [#6709]). Current prunes its
+grafted tree in place on whole-chunk advances and reuses durable pins within a
+chunk ([#6503]). Ordered partitioned indexes now use B+ trees, replacing the
+`spills` counter with `splits` ([#6380]).
 
-QMDB sync now reuses verified boundary pins and compatible in-flight requests
-when a trusted target advances strictly on the same log. Fixed and variable
-journals replay local leaves up to the current blob boundary or the target,
-whichever comes first, while QMDB advances local pins in batches of at most
-`Config::apply_batch_size` leaves ([#6459], [#6500], [#6709]). Current now
-prunes its grafted tree in place when the whole-chunk boundary advances and
-reuses durable pins for prunes within the same chunk ([#6503]). Ordered
-partitioned indexes now store partitions in B+ trees instead of spill tables,
-replacing the `spills` counter with `splits` ([#6380]).
-
-QMDB batching removes the activity bitmap lock on Current ([#4601]), drops
-duplicate value copies from Any, Current, and Immutable batch diffs ([#5863],
-[#5887], [#5899]), and records each changed key's immediate parent location in
-diffs ([#6392], [#6424]). Speculative reads on Any and Current and bitmap
-changes on Current now resolve in parallel ([#6381], [#6382]), dense ancestor
-searches narrow by key prefix ([#6417]), allocation overhead drops on batch
-paths ([#5851]), and `Update` adds `into_value_and_cached` ([#5904]). Solidity
-Merkle, BMT, and BLS12-381 verifiers reduce verification gas without changing
-external ABI or proof formats ([#6334]).
+QMDB batching removes Current's activity bitmap lock ([#4601]), drops duplicate
+value copies from Any, Current, and Immutable diffs ([#5863], [#5887], [#5899]),
+records each changed key's immediate parent location in diffs ([#6392],
+[#6424]), resolves speculative reads and Current bitmap changes in parallel
+([#6381], [#6382]), narrows dense ancestor searches by key prefix ([#6417]),
+cuts batch allocations ([#5851]), and adds `Update::into_value_and_cached`
+([#5904]). Solidity Merkle, BMT, and BLS12-381 verifiers lower verification gas
+with unchanged ABI and proof formats ([#6334]).
 
 ### Journals, Archives, and Merkle Trees
 
-Fixed and variable contiguous journals, prunable archives, caches, and ordinals
-now enforce the exact requested live pruning boundary immediately on reads and
-puts while physical deletion stays at section or blob granularity. Contiguous
-journal `bounds().start` and `pruning_boundary` now track the live cut while
-`retained` and `prune_target` track physical retention, and `Mutable::prune`
-returns `true` only when whole blobs are removed ([#5478], [#6232]).
-
-Custom implementations of `journal::contiguous::Contiguous` must update three
-breaking changes: `type Item` now requires `commonware_codec::Read`, `read_many`
-and `try_read_many_sync` now take `&[impl Borrow<u64> + Sync]` (which
+Contiguous journals, prunable archives, caches, and ordinals enforce exact live
+pruning boundaries immediately on reads and puts while physical deletion stays
+at blob or section granularity: contiguous `bounds().start` and
+`pruning_boundary` track the live cut, `retained` and `prune_target` track
+physical retention, and `Mutable::prune` returns `true` only when whole blobs
+are removed ([#5478], [#6232]). Custom `journal::contiguous::Contiguous`
+implementations face three breaks: `Item: commonware_codec::Read`,
+`read_many`/`try_read_many_sync` take `&[impl Borrow<u64> + Sync]` (which
 `merkle::Location` now implements), and the trait adds required
 `read_many_encoded` and `replay_encoded` plus defaulted `prefetch` and
 `prefetch_dense` ([#5216], [#5900], [#6224], [#6479], [#6522]).
-`journal::contiguous` adds `Snapshottable`, implemented by fixed and variable
-journals, with owned `Reader` views. `journal::authenticated::Journal::snapshot`
-returns an owned `authenticated::Snapshot` that can also serve proofs ([#4532]).
 
-`journal::segmented::variable::Journal` adds `reader` and `publish` returning a
-cloneable `Reader` that serves published sections while the writer appends
-([#6396]). `journal::segmented::glob` adds `Reader` (`open`, `size`, `get`,
-`get_many`) and `Glob::snapshot`, while `Oversized` adds `append_many`,
-`value_snapshot`, `start_snapshot`, and `sync_markers`, and `journal::Error`
-adds `SectionNotFlushed(u64)`. Glob single and batched appends now preflight
-frame and aggregate size bounds before allocating ([#4861], [#4862], [#4863],
-[#6368], [#6375]).
+`journal::contiguous` adds `Snapshottable` (fixed and variable journals) with
+owned `Reader` views, and `journal::authenticated::Journal::snapshot` returns an
+owned `authenticated::Snapshot` serving proofs ([#4532]).
+`journal::segmented::variable::Journal` adds `reader` and `publish` for
+concurrent reads on published sections ([#6396]) and documents that an `append`
+frame ends at the section's new `size` ([#6708]). `segmented::glob` adds
+`Reader` (`open`, `size`, `get`, `get_many`) and `Glob::snapshot`, `Oversized`
+adds `append_many`, `value_snapshot`, `start_snapshot`, and `sync_markers`,
+`journal::Error` adds `SectionNotFlushed(u64)`, and glob appends preflight size
+bounds before allocating ([#4861], [#4862], [#4863], [#6368], [#6375]).
 
 Prunable and immutable archives add concurrent `Reader` views and
 `archive::Lookup`, and prunable archives add `start_prune`, `wait_for_removals`,
-and `retained_start` (returning the first index of the oldest section pruning
-keeps, resetting to zero on reopen) ([#6333], [#6358], [#6710]).
-`commonware_storage::Error` is a new trait with `is_closed_or_aborted` for
-distinguishing shutdown from storage failures ([#6540]). `Cache` startup now
-decodes the first record in full and indexes later records from their stored
-frame prefixes without decoding values ([#6501], [#6708]).
-`journal::segmented::variable::Journal::append` now documents that the item's
-frame ends at the section's new `size` ([#6708]). `Cache::put_sync` now syncs
-earlier accepted retained writes even when the new index is below the live prune
-floor (while still ignoring the below-floor write), and `Queue::enqueue_bulk`
-with an empty iterator now commits earlier appends so they become durable and
-visible to the reader ([#6625]).
+and `retained_start` (first index of the oldest retained section, resetting to 0
+on reopen) ([#6333], [#6358], [#6710]). `commonware_storage::Error` is a new
+trait with `is_closed_or_aborted` to separate shutdown from storage failures
+([#6540]). `Cache` startup decodes the first record in full and indexes later
+records from stored frame prefixes without decoding values ([#6501], [#6708]).
+`Cache::put_sync` now syncs earlier accepted writes even when the new index is
+below the live prune floor (still ignoring the below-floor write), and
+`Queue::enqueue_bulk` with an empty iterator now commits earlier appends
+([#6625]).
 
-Contiguous journal ranged replay now stops reading at the range's last page via
-`buffer::paged::Replay::seek_to_range` ([#5860]). Unbounded variable contiguous
-recovery rechecks the last retained acknowledged frame unless replay starts in a
-nonempty successor blob, accounts for a mid-blob start when checking capacity,
-keeps an empty successor when remaining positions are full, and bounds initial
-batch reservations against remaining items and compressed sizes ([#5919],
-[#6469], [#6521], [#6693]). Fixed contiguous `read_many` now copies consecutive
-cached positions as one range ([#6107]), compressed journal item decoding
-consumes the same checked `Buf::chunk()` slice ([#6630]), and fixed and variable
-`Contiguous::read` futures box storage-miss state only on a cache miss
-([#6627]). Freezer no longer grows a one-entry table before its entry reaches
-`table_resize_frequency`, counts saturated entries once, increments `resizes`
-only after growing, and uses 64-bit resize offsets ([#6693]).
+Contiguous ranged replay stops at the range's last page via
+`buffer::paged::Replay::seek_to_range` ([#5860]). Unbounded variable recovery
+rechecks the last retained acknowledged frame unless replay starts in a nonempty
+successor blob, accounts for mid-blob starts in capacity checks, keeps an empty
+successor when remaining positions are full, and bounds initial batch
+reservations ([#5919], [#6469], [#6521], [#6693]). Fixed contiguous `read_many`
+copies consecutive cached runs together ([#6107]), compressed journal decoding
+reuses the checked `Buf::chunk()` slice ([#6630]), and `Contiguous::read`
+futures box miss state only on cache misses ([#6627]). Freezer no longer grows a
+one-entry table before reaching `table_resize_frequency`, counts saturated
+entries once, increments `resizes` only after growing, and uses 64-bit resize
+offsets ([#6693]).
 
-Merkleized batches now retain unresolved ancestor changes even after
-intermediate ancestor handles are dropped ([#5963]), and
-`UnmerkleizedBatch::merkleize` records `base.pruning_boundary()` on the returned
-`MerkleizedBatch` so child `update_leaf` calls (and `std` `update_leaf_digest`
-and `update_leaf_batched`) return `Error::ElementPruned` for leaves pruned
-before parent merkleization ([#6556]). `storage::merkle::hasher::Hasher` gains
-defaulted `leaf_layout`, `leaf_digests`, `node_layout`, and `node_digest_many`,
-and Merkle batching and authenticated journal replay group equal-length leaves
-and parents into strided hash batches without changing positions or digests
-([#6383], [#6384], [#6387], [#6424], [#6523]).
-`merkle::verification::ProofStore::range_proof` now returns `ElementPruned` when
-the range needs a shorter nonempty prefix than stored, and docs for
-`Proof::verify_range_inclusion_and_extract_digests` and
-`qmdb::ProofExt::verify_and_extract_digests` now state that the result omits
-prefix and suffix accumulators, even for a single peak ([#6693]). QMDB Merkle
-proof verification reuses one scratch buffer when encoding leaves ([#5903]).
+Merkleized batches retain unresolved ancestor changes after intermediate handles
+drop ([#5963]), and `UnmerkleizedBatch::merkleize` records
+`base.pruning_boundary()` so child `update_leaf` (and `std`
+`update_leaf_digest`, `update_leaf_batched`) return `Error::ElementPruned` for
+leaves pruned before parent merkleization ([#6556]).
+`storage::merkle::hasher::Hasher` adds defaulted `leaf_layout`, `leaf_digests`,
+`node_layout`, and `node_digest_many`, and Merkle batching and authenticated
+journal replay use strided batches without changing digests ([#6383], [#6384],
+[#6387], [#6424], [#6523]). `merkle::verification::ProofStore::range_proof`
+returns `ElementPruned` when the range needs a shorter nonempty prefix than
+stored, docs for `Proof::verify_range_inclusion_and_extract_digests` and
+`qmdb::ProofExt::verify_and_extract_digests` note omitted prefix/suffix
+accumulators even for a single peak ([#6693]), and QMDB proof verification
+reuses one leaf scratch buffer ([#5903]).
 
 ### Runtime and Allocator
 
-`commonware_runtime::iouring` now requires Linux 7.0 or later and replaces the
-external `io-uring` crate with private Linux ABI bindings ([#5850], [#5880]).
-`iouring::RingConfig` (including its `timeout_wheel_tick`, previously 5 ms by
-default) and `Config::{with_ring_config, ring_config}` are removed ([#5532],
-[#5880]). Configure submission ring size and per-ring concurrent storage depth
-separately with `Config::{with_ring_size, ring_size}` and
-`Config::{with_storage_queue_depth, storage_queue_depth}` (both `NonZeroU32`,
-default 1,024), so network operations no longer consume storage queue slots
-([#5880], [#5972]). Blocking tasks now run on a bounded pool of ringless threads
-sharing one runner-wide I/O worker instead of spawning one ring per task,
-configured via `with_max_blocking_threads` (default 512),
-`with_min_blocking_threads` (default 0), and `with_blocking_keep_alive` (default
-10 s) ([#6165]).
+`commonware_runtime::iouring` now requires Linux 7.0+ and replaces the
+`io-uring` crate with private Linux ABI bindings ([#5850], [#5880]).
+`iouring::RingConfig` (including its 5 ms `timeout_wheel_tick`) and
+`Config::{with_ring_config, ring_config}` are removed ([#5532], [#5880]): use
+`Config::{with_ring_size, ring_size}` and `Config::{with_storage_queue_depth,
+storage_queue_depth}` (`NonZeroU32`, default 1,024) so network ops no longer
+consume storage queue slots ([#5880], [#5972]). Blocking tasks share one
+runner-wide I/O worker on a bounded ringless thread pool configured via
+`with_max_blocking_threads` (512), `with_min_blocking_threads` (0), and
+`with_blocking_keep_alive` (10 s) ([#6165]).
 
-Native `io_uring` workers replace `eventfd` wakeups with futex bitset parking
-and slack-free idle timers ([#5598], [#5837], [#5841]). They serve sleeps and
-network deadlines from hierarchical timer wheels with a fixed 1,048,576 ns tick
-and calibrate one idle spinner per runner ([#5532], [#6157]). Workers pass
-`IORING_ENTER_NO_IOWAIT` on network-only waits, suppress successful cancellation
-CQEs, and run `accept4` directly for TCP accepts ([#5836], [#5847], [#5979]).
-Native `io_uring` storage runs `Blob::resize` with asynchronous
-`IORING_OP_FTRUNCATE` and finishes `WriteOptions::SYNC` with one whole-file
-data-sync barrier ([#5676], [#5840]). Workers also catch up deferred ring work
-before polling and guard teardown against reentrant drops ([#5948], [#6272]).
+Native `io_uring` workers switch from `eventfd` to futex bitset parking and
+slack-free idle timers ([#5598], [#5837], [#5841]) and run sleeps and network
+deadlines on fixed 1,048,576 ns hierarchical timer wheels with one calibrated
+idle spinner per runner ([#5532], [#6157]). They pass `IORING_ENTER_NO_IOWAIT`
+on network-only waits, suppress successful cancellation CQEs, and use `accept4`
+directly ([#5836], [#5847], [#5979]). They run `Blob::resize` via async
+`IORING_OP_FTRUNCATE` and finish `WriteOptions::SYNC` with one whole-file
+data-sync barrier ([#5676], [#5840]), catch up deferred ring work before
+polling, and guard teardown against reentrant drops ([#5948], [#6272]).
 
 `commonware_runtime::{Quota, RateLimiter, KeyedRateLimiter}` are now native
-runtime types backed by the runtime clock, removing the `governor` dependency
-and dropping its supertraits from `Clock`. Replace `direct_with_clock` and
-`hashmap_with_clock` with `new(quota, clock)`, pass `&mut self` to `check` and
-`check_key` (which now return `Result<(), SystemTime>`), and use the new
-`until_ready` and `peek_key` methods ([#5821], [#5845]).
+clock-backed types, removing `governor` and its `Clock` supertraits: replace
+`direct_with_clock`/`hashmap_with_clock` with `new(quota, clock)`, pass `&mut
+self` to `check`/`check_key` (returning `Result<(), SystemTime>`), and use
+`until_ready` and `peek_key` ([#5821], [#5845]). `Storage` adds
+`start_remove_many` returning a cloneable `Removal` future (`ready`,
+`submitted`, `peek`) and counter `runtime_storage_removals_submitted_total`
+([#5737]). Tokio storage orders directory ops per partition, batches unlinks
+with deferred descriptor closes and drains them on shutdown ([#5729], [#5730],
+[#6209]), retries the partition directory open during blob removal only on
+`EMFILE` or `ENFILE` when it can free closed descriptors, poisons an open when
+its `WriteOptions::SYNC` write fails, and returns aligned-buffer views for lone
+Linux direct-I/O reads of at least one 4,096-byte page ([#5846], [#6502],
+[#6520]).
 
-`Storage` adds `start_remove_many` returning a cloneable `Removal` future (with
-`ready`, `submitted`, and `peek`) and metered counter
-`runtime_storage_removals_submitted_total` ([#5737]). The Tokio storage backend
-now orders directory operations per partition, batches unlinks with deferred
-descriptor closes on its blocking pool, and drains pending directory work and
-closes on shutdown ([#5729], [#5730], [#6209]). It retries the partition
-directory open during blob removal only on `EMFILE` or `ENFILE` when it can free
-closed descriptors, poisons an open when a `WriteOptions::SYNC` write fails, and
-returns a view of the aligned buffer for lone direct-I/O Linux reads of at least
-one 4,096-byte page ([#5846], [#6502], [#6520]).
+Storage backends unify error classification: invalid or empty partition names
+return `PartitionNameInvalid`, empty blob names and overlong partition (>255
+bytes) or blob (>127 bytes) names return `Error::Io(InvalidInput)`, missing
+removing a missing named blob returns `BlobMissing`, removing or scanning a
+missing partition returns `PartitionMissing`, nonempty reads past EOF return
+`BlobInsufficientLength`, and `io_uring` preserves OS causes and returns
+`Closed` for reads after teardown ([#6017], [#6018], [#6053], [#6054], [#6478]).
+`commonware_runtime::Error` adds `is_closed_or_aborted` ([#6434]). Paged buffers
+retire cached pages when a blob's last handle drops (making `CacheRef::{next_id,
+cache}` private) ([#5477]), add `{Writer, Sealed}::prune`, `Sealed::{warm,
+page_cache, pages_to_warm}`, `Writer::{written, truncate_pages}`,
+`CacheRef::warm_limit`, `WarmError`, `buffer::Write::try_snapshot`, and
+`buffer::Snapshot` ([#4861], [#5216], [#5479], [#6706], [#6707]), use four `u32`
+hint slots per page, batch cold misses, and reject reads over unwritten logical
+bytes ([#5626], [#6017], [#6415]).
 
-Storage backends now unify error classification and bounds checking. Invalid or
-empty partition names return `PartitionNameInvalid`. Empty blob names and
-overlong partition (over 255 bytes) or blob (over 127 bytes) names return
-`Error::Io(InvalidInput)`. Removing a missing named blob returns `BlobMissing`,
-removing or scanning a missing partition returns `PartitionMissing`, and
-nonempty reads past EOF return `BlobInsufficientLength`. `io_uring` preserves
-underlying OS causes and returns `Closed` for reads observed after teardown
-([#6017], [#6018], [#6053], [#6054], [#6478]). `commonware_runtime::Error` adds
-`is_closed_or_aborted` ([#6434]).
-
-Paged buffers now retire a blob's cached pages when its last handle drops,
-making `CacheRef::{next_id, cache}` private ([#5477]). Paged buffers add
-`{Writer, Sealed}::prune`, `Sealed::{warm, page_cache, pages_to_warm}`,
-`Writer::{written, truncate_pages}`, `CacheRef::warm_limit`, `WarmError`,
-`buffer::Write::try_snapshot`, and `buffer::Snapshot` ([#4861], [#5216],
-[#5479], [#6706], [#6707]). They also size hint tables at four `u32` slots per
-page, batch cold page misses on contiguous reads, and reject reads over
-unwritten logical bytes ([#5626], [#6017], [#6415]).
-
-`tokio::Config` adds `with_thread_start_hook`, which runs on Tokio workers,
-blocking threads, dedicated threads, and Rayon workers created through the
-context ([#6395]). Tokio TCP connections now reuse one timeout timer per half
-([#6170]). With OpenTelemetry disabled, `tokio::telemetry::init` no longer drops
-an eligible log message after a disabled `tracing::enabled!` check on the same
-thread ([#6391]).
-
-`commonware-allocator` adds the opt-in `mailloc` module (`mailloc` feature, with
-`Mailloc`, `Region`, `Mapping`, `Heap`, `Config`, `Capacity`, `Commit`, `Purge`,
-`Stats`, `Error`, plus optional `mailloc-allocator-api` and `mailloc-metrics`
-features and an unpublished C ABI preload crate) ([#5898], [#6295], [#6399],
-[#6414], [#6445], [#6457]). Enabling `commonware-runtime/mailloc` exports
-`runtime_allocator_*` metrics when `Mailloc` is the active global allocator
-([#5898], [#6457]).
+`tokio::Config` adds `with_thread_start_hook` (running on Tokio, blocking,
+dedicated, and context-created Rayon threads) ([#6395]). Tokio TCP reuses one
+timeout timer per half ([#6170]), and with OpenTelemetry disabled
+`tokio::telemetry::init` no longer drops eligible logs after a disabled
+`tracing::enabled!` check on the same thread ([#6391]). `commonware-allocator`
+adds opt-in `mailloc` (`mailloc` feature: `Mailloc`, `Region`, `Mapping`,
+`Heap`, `Config`, `Capacity`, `Commit`, `Purge`, `Stats`, `Error`, optional
+`mailloc-allocator-api` and `mailloc-metrics`, and an unpublished C ABI preload
+crate), with `commonware-runtime/mailloc` exporting `runtime_allocator_*`
+metrics when `Mailloc` is the active global allocator ([#5898], [#6295],
+[#6399], [#6414], [#6445], [#6457]).
 
 ### NonZero Configuration Types
 
-Configuration fields, setters, and parameters that require positive values now
-use `NonZeroU8`, `NonZeroU32`, `NonZeroU64`, `NonZeroUsize`, or
-`NonZeroDuration`. `NonZeroDuration::{new, new_panic}` are now `const`, so
-`NZDuration!` works in const contexts ([#5972]).
+Positive-only config fields, setters, and parameters now use `NonZeroU8`,
+`NonZeroU32`, `NonZeroU64`, `NonZeroUsize`, or `NonZeroDuration`
+(`NonZeroDuration::{new, new_panic}` are now `const`, enabling `NZDuration!` in
+const contexts) ([#5972]):
 
 - `commonware_utils`: `modulo` (`NonZeroU64`), `channel::tracked::bounded`
-  (`NonZeroUsize`), and `Faults::{max_faults, quorum}` (`NonZeroU32`, or call
+  (`NonZeroUsize`), and `Faults::{max_faults, quorum}` (`NonZeroU32`, or use
   `ordered::Quorum` on a participant set) ([#6456])
 - `commonware_math`: `ntt::Matrix::as_polynomials` (`NonZeroUsize`)
 - `commonware_consensus`: `simplex::Config::{leader_timeout, timeout_retry}`,
@@ -794,10 +691,9 @@ use `NonZeroU8`, `NonZeroU32`, `NonZeroU64`, `NonZeroUsize`, or
 - `commonware_runtime`: `deterministic::Config::{with_cycle, cycle}`
   (`NonZeroDuration`), `tokio::Config` and `iouring::Config` `worker_threads`
   (`NonZeroUsize`), `connect_timeout` and `read_write_timeout`
-  (`NonZeroDuration`) with setters and accessors, `with_global_queue_interval`
-  (`NonZeroU32`, with getter returning `Option<NonZeroU32>` on Tokio and
-  `NonZeroU32` on `io_uring`), and `tokio::Config` `max_blocking_threads`
-  (`NonZeroUsize`)
+  (`NonZeroDuration`) with setters/accessors, `with_global_queue_interval`
+  (`NonZeroU32`, getter returns `Option<NonZeroU32>` on Tokio and `NonZeroU32`
+  on `io_uring`), and `tokio::Config` `max_blocking_threads` (`NonZeroUsize`)
 - `commonware_storage`: `freezer::Config::{table_resize_frequency,
   table_resize_chunk_size}`,
   `archive::immutable::Config::{freezer_table_resize_frequency,
@@ -809,173 +705,155 @@ use `NonZeroU8`, `NonZeroU32`, `NonZeroU64`, `NonZeroUsize`, or
 
 `commonware_glue::dkg` and the `commonware-dkg` example are removed, while
 `commonware_cryptography::bls12381::dkg` remains ([#6221]). The published
-`commonware-flood` example is also removed ([#5813]).
-
-In `commonware_glue::stateful::db`, `DatabaseSet::{apply, finalize, prune}` now
-consume and return the set. `DatabaseSet` drops `Clone`. `DatabaseSet::Readers`
-now requires `Clone + Send + Sync + 'static`, and the `db::Merkleized` trait
-adds a `Clone` supertrait. `ManagedDb` adds `Snapshot` and `DatabaseSet` adds
-`Snapshots`. Both gain `snapshot` and return snapshots from `finalize`.
-`ManagedDb::new_batch(Reader<Self>)` and
-`DatabaseSet::new_batches(&Self::Readers)` return futures yielding `Result<_,
-Closed>`, and `Reader::read` returns `Result<ReadGuard<'_, T>, Closed>`. Use
-`Single<T>` for a one-database set ([#6358]).
+`commonware-flood` example is also removed ([#5813]). In
+`commonware_glue::stateful::db`, `DatabaseSet::{apply, finalize, prune}` consume
+and return the set, `DatabaseSet` drops `Clone`, `DatabaseSet::Readers` requires
+`Clone + Send + Sync + 'static`, and `db::Merkleized` adds `Clone`. `ManagedDb`
+adds `Snapshot`, `DatabaseSet` adds `Snapshots`, and both add required
+`snapshot` and return snapshots from `finalize`.
+`ManagedDb::new_batch(Reader<Self>)`,
+`DatabaseSet::new_batches(&Self::Readers)`, and `Reader::read` return `Result<_,
+Closed>`. Use `Single<T>` for one-database sets ([#6358]).
 
 `Shared`, `WriteSlot`, `BatchContext`, `AttachableResolver`,
-`AttachableResolverSet`, and `db::p2p::Mailbox::attach_database` are removed,
-and `db::p2p::Mailbox` drops its database type parameter. Remove
-`db::p2p::Config::database`. Create a publisher and subscriber with
-`db::Publisher::new(&context)`, set `stateful::Config::snapshot_publisher`, and
-pass the subscriber or a member from `members()` to
-`db::p2p::Actor::new(context, cfg, subscriber)`.
-`stateful::Mailbox::subscribe_databases` now returns readers ([#6358]).
-`db::p2p::Config` adds `operation_codec_config`. Set it to the same operation
-decoder settings on every peer, using `()` for unit codecs ([#5833]).
-`db::p2p::Actor` now panics on genuine storage read failures while serving
-snapshots and stops quietly on `Closed` or `Aborted` ([#6540]).
+`AttachableResolverSet`, `db::p2p::Mailbox::attach_database`, and
+`db::p2p::Config::database` are removed, and `db::p2p::Mailbox` drops its
+database type parameter. Wire `db::Publisher::new(&context)` into
+`stateful::Config::snapshot_publisher` and pass its subscriber (or a member from
+`members()`) to `db::p2p::Actor::new(context, cfg, subscriber)`.
+`stateful::Mailbox::subscribe_databases` returns readers ([#6358]).
+`db::p2p::Config` adds `operation_codec_config` (match across peers, `()` for
+unit codecs) ([#5833]), and `db::p2p::Actor` panics on genuine snapshot read
+failures while stopping quietly on `Closed` or `Aborted` ([#6540]).
 
-`stateful::Application::SigningScheme` is renamed to `Verifier`. The futures
-returned by `prepare`, `propose`, and `process` now yield `Result<_,
-ExecutionError>`, where `ExecutionError` has variants `Stale`, `Closed`,
-`Invalid(String)`, and `Fatal(BoxedError)`. QMDB batch merkleization now uses
-`db::qmdb::BatchError` as its error type ([#6177], [#6273], [#6358], [#6540]).
-Stateful actors drop outstanding sync waits on shutdown, follow overtaken floor
-anchors in the syncer (reading the anchor and its successor in one
-`get_anchor_and_successor` request and starting from the successor only when its
-commitment matches the selected finalization), and prefetch child floor raises
-alongside processing ([#6222], [#6470], [#6479], [#6511], [#6638], [#6711]).
-`PruneConfig::retained_qmdb_blocks` docs no longer describe `0` as generally
-safe and advise raising it when peers are still fetching operations during
-pruning ([#6459]).
+`stateful::Application::SigningScheme` is renamed to `Verifier`. `prepare`,
+`propose`, and `process` yield `Result<_, ExecutionError>` (`Stale`, `Closed`,
+`Invalid(String)`, `Fatal(BoxedError)`), and QMDB batch merkleization uses
+`db::qmdb::BatchError` ([#6177], [#6273], [#6358], [#6540]). Stateful actors
+drop sync waits on shutdown, follow overtaken floor anchors in the syncer (via
+`get_anchor_and_successor`, starting from the successor only when its commitment
+matches the selected finalization), and prefetch child floor raises alongside
+processing ([#6222], [#6470], [#6479], [#6511], [#6638], [#6711]).
+`PruneConfig::retained_qmdb_blocks` docs no longer call `0` generally safe and
+advise raising it when peers still fetch operations during pruning ([#6459]).
 
-The unpublished `examples/upgrade` example starts with Ed25519 handshake keys,
-X25519, and BLAKE3 on keyed SAKE V0 and CUPS V0, with BLS12-381 certificates,
-moves through named SAKE V2, ML-DSA-65, FN-DSA-512, ML-KEM-768, ML-KEM-1024,
-SHA3-256, and CUPS V1, and finishes at `--wots-c-epoch` (default 18) on SAKE V2
-entry 3 with SLH-DSA-SHA2-128f identities, WOTS+C SIPS signed plaintext streams,
-and per-epoch WOTS+C votes with SLH-DSA fallback after 64 views, checking
-validator counts via `Scheme::supports` and bounding coded blocks via
-`CodingContext::MAX_ENCODE_SIZE` ([#6177], [#6273], [#6460], [#6564], [#6703],
-[#6704]). `examples/estimator` adds fault-derived thresholds (`<a>f+<b>` and
+Unpublished `examples/upgrade` starts on Ed25519, X25519, BLAKE3, keyed SAKE
+V0/CUPS V0, and BLS12-381, moves through named SAKE V2, ML-DSA-65, FN-DSA-512,
+ML-KEM-768/1024, SHA3-256, and CUPS V1, and ends at `--wots-c-epoch` (default
+18) on SAKE V2 entry 3 with SLH-DSA-SHA2-128f identities, WOTS+C SIPS signed
+plaintext streams, and per-epoch WOTS+C votes with SLH-DSA fallback after 64
+views (validating counts via `Scheme::supports` and sizing blocks via
+`CodingContext::MAX_ENCODE_SIZE`) ([#6177], [#6273], [#6460], [#6564], [#6703],
+[#6704]). `examples/estimator` adds fault-derived thresholds (`<a>f+<b>`,
 `n-<a>f` with `resilience=R`), `Threshold::Faults`, `FaultBound`, Multimmit
-scripts, and runtime-driven event delivery ([#4990], [#6320]).
+scripts, and runtime-driven delivery ([#4990], [#6320]).
 
 ### Parallelism, SIMD, Encoding, and Utilities
 
-`commonware_parallel::Strategy::spawn` now uses precise capture (`use<Self, F,
-T>`) so returned futures can outlive the borrow of `&self` ([#4986]).
-`Strategy`, `Batches`, `certificate::Attester`, Simplex certificate builders,
-and BLS `combine_messages` drop `Send` bounds on input iterators consumed
-locally ([#5345], [#6456]). `commonware_parallel::RayonPools` coordinates
-disjoint Linux CPU placement across separate Rayon pools in Tokio and `io_uring`
-runners, preferring separate physical cores and preserving spare threads shared
-by all pools' masks ([#6525], [#6549], [#6551]). `Rayon::spawn` adds a
-caller-thread inline burst budget and single-flight cold seeding, and idle Rayon
-workers skip empty deques during early spin rounds ([#6025], [#6365]).
+`commonware_parallel::Strategy::spawn` uses precise capture (`use<Self, F, T>`)
+so futures outlive `&self` ([#4986]). `Strategy`, `Batches`,
+`certificate::Attester`, Simplex certificate builders, and BLS
+`combine_messages` drop `Send` bounds on locally consumed iterators ([#5345],
+[#6456]). `commonware_parallel::RayonPools` coordinates disjoint Linux CPU
+placement across Rayon pools in Tokio and `io_uring` runners, preferring
+separate physical cores and preserving spare threads shared by all pools' masks
+([#6525], [#6549], [#6551]). `Rayon::spawn` adds an inline burst budget and
+single-flight cold seeding, and idle workers skip empty deques during early
+spins ([#6025], [#6365]).
 
 `commonware_simd` adds `ClMul` as a supertrait of `Neon` and `X86V4C`, moves
-`U16`, `u16_xor`, `u16_shl`, and `u16_shr` from `Neon` to `Simd`, and adds
-required `X86V4C::zero_upper(self)` to clear upper vector state above 128 bits
-without changing live values. It also adds `u16`, `u32`, `u32x4`, `u64`,
-CRC-32C, carry-less multiply, AES, SHA-512, equality, GF affine, and prefetch
-methods across `Simd`, `Neon`, `ArmV9`, and `X86V4C`, and adds
+`U16`, `u16_xor`, `u16_shl`, and `u16_shr` from `Neon` to `Simd`, adds required
+`X86V4C::zero_upper(self)` (clearing upper vector state above 128 bits without
+changing live values), expands `u16`/`u32`/`u32x4`/`u64`, CRC-32C, carry-less
+multiply, AES, SHA-512, equality, GF affine, and prefetch ops, and adds
 `commonware_simd::transpose` ([#6090], [#6127], [#6208], [#6331], [#6380],
 [#6464], [#6695]).
 
-`commonware_codec` adds `FixedArray<const N: usize>` (also implemented by
+`commonware_codec` adds `FixedArray<const N: usize>` (with
 `#[derive(FixedArray)]`) and `ReadSize::peek_size` ([#6456], [#6550]). `Lazy<T>`
-now uses `ReadSize` to read variable-size encodings without extra framing, adds
-`Lazy::encoded` to cache serialized bytes eagerly, and makes `Lazy::new` `const`
-under `std` ([#6366], [#6456]). `commonware_actor::mailbox::Receiver<T: Policy>`
-adds `drain(&mut self) -> Vec<T>`, returning ready messages followed by
-policy-retained overflow in delivery order ([#6571]).
-
-`commonware_utils` adds `NonEmptyBytes` and `NonEmptyBytes!`,
+uses `ReadSize` for unframed variable-size reads, adds `Lazy::encoded`, and
+makes `Lazy::new` `const` under `std` ([#6366], [#6456]).
+`commonware_actor::mailbox::Receiver<T: Policy>` adds `drain(&mut self) ->
+Vec<T>` returning ready messages then policy-retained overflow in delivery order
+([#6571]). `commonware_utils` adds `NonEmptyBytes`/`NonEmptyBytes!`,
 `bplus_tree::BPlusTree`, `radix::Map`, `ordered::BiMap::from(Set)`,
 `bitmap::Atomic::prefetch`, `sync::TracedAsyncRwLock::try_read`, and
-`cache::Cache` slot and eviction helpers (`SlotEntry`, `Evicted`,
-`ExpectedEntry`, `get_or_insert_mut_with_prior_key`,
-`get_or_insert_mut_expected`, `get_or_insert_mut_expected_with_prior_key`,
-`expect`, `expect_returning_evicted`, `is_referenced`, `main_capacity`,
+`cache::Cache` slot/eviction helpers (`SlotEntry`, `Evicted`, `ExpectedEntry`,
+`get_or_insert_mut_with_prior_key`, `get_or_insert_mut_expected`,
+`get_or_insert_mut_expected_with_prior_key`, `expect`,
+`expect_returning_evicted`, `is_referenced`, `main_capacity`,
 `remove_returning_slot`, `key_at`, `remove_at`) ([#5216], [#5477], [#5736],
 [#6222], [#6230], [#6273], [#6358], [#6380], [#6468]).
 
 ### Deployer, Toolchain, and Dependencies
 
 `commonware_deployer::aws` adds `INSTANCE_PROFILE_ENV`
-(`COMMONWARE_DEPLOYER_INSTANCE_PROFILE`) so instances can download S3 artifacts
-with an EC2 instance profile in `us-east-1` instead of presigned URLs. `aws::s3`
-replaces its client, bucket, and presigning free functions (`create_client`,
+(`COMMONWARE_DEPLOYER_INSTANCE_PROFILE`) for EC2 instance-profile S3 downloads
+in `us-east-1`. `aws::s3` replaces its free functions (`create_client`,
 `ensure_bucket_exists`, `object_exists`, `cache_and_presign`, `presign_url`,
 `delete_prefix`, `delete_bucket`, `delete_bucket_and_contents`,
 `upload_instance_files`) with `Access`, `Bucket`, and `Downloads`.
 `aws::ec2::launch_instances` adds `instance_profile: Option<&str>` after
-`key_name`. `aws::Error` adds `BucketRegionMismatch` and
+`key_name`, `aws::Error` adds `BucketRegionMismatch` and
 `InvalidInstanceProfile`, `S3Operation` adds `HeadBucket` and `PutObject`, and
-public IP lookup for SSH ingress now bypasses the HTTP proxy ([#5931]).
-`aws::TRACES_PORT` (4318) is now public, and Node Exporter enables the `ethtool`
-and `qdisc` collectors ([#4989]).
+SSH public-IP lookup bypasses the HTTP proxy ([#5931]). `aws::TRACES_PORT`
+(4318) is public, and Node Exporter enables `ethtool` and `qdisc` ([#4989]).
 
-The workspace removes `governor`, `io-uring`, `crc`, and `crc-fast` from its
-workspace dependencies, updates `aws-lc-rs` to 1.19.0 (with `aws-lc-sys`
-0.47.0), `tokio` to 1.54.2, `curve25519-dalek` to 5.1.0 (fixing
-`RUSTSEC-2026-0620` in its optional AVX-512 backend), and `ecdsa` to 0.17.1
-(replacing yanked 0.17.0, with lockfile updates to `elliptic-curve` 0.14.3 and
-`pin-project-lite` 0.2.19 replacing yanked 0.2.17), and keeps Rust 1.95.0 as its
-minimum supported version ([#5821], [#5850], [#6027], [#6031], [#6208], [#6209],
-[#6569]). Hosted MCP downloads now retry transient transport errors and HTTP
-408, 429, and 5xx responses ([#6338]). Contributor tooling adds `just
-implied-bounds` and `just fuzz_jobs=N fuzz` and fixes `just check-stability -p
-<crate>` ([#6135], [#6198], [#6261]).
+The workspace removes `governor`, `io-uring`, `crc`, and `crc-fast`, updates
+`aws-lc-rs` to 1.19.0 (`aws-lc-sys` 0.47.0), `tokio` to 1.54.2,
+`curve25519-dalek` to 5.1.0 (fixing `RUSTSEC-2026-0620` in its optional AVX-512
+backend), and `ecdsa` to 0.17.1 (replacing yanked 0.17.0, with lockfile updates
+to `elliptic-curve` 0.14.3 and `pin-project-lite` 0.2.19 replacing yanked
+0.2.17), and keeps MSRV 1.95.0 ([#5821], [#5850], [#6027], [#6031], [#6208],
+[#6209], [#6569]). Hosted MCP downloads retry transient transport errors and
+HTTP 408/429/5xx ([#6338]). Tooling adds `just implied-bounds` and `just
+fuzz_jobs=N fuzz` and fixes `just check-stability -p <crate>` ([#6135], [#6198],
+[#6261]).
 
 ### Testing
 
-`commonware_runtime::deterministic` adds multi-host simulation with `World`,
-`Host`, `Runner::{orchestrate, orchestrate_and_recover}`, `Checkpoint::hosts`,
-and `Context::{ip, storage}`. It also adds
-`commonware_runtime::network::simulated` (`bandwidth`, `delivery`, `scheduler`,
-`socket`, with `deterministic::network` re-exports), replaces
-`Context::storage_fault_config` with `deterministic::storage::Oracle`, and
-reorders `deterministic::Blob` wrapper layers ([#6320]).
+`commonware_runtime::deterministic` adds multi-host simulation (`World`, `Host`,
+`Runner::{orchestrate, orchestrate_and_recover}`, `Checkpoint::hosts`,
+`Context::{ip, storage}`) and `runtime::network::simulated` (`bandwidth`,
+`delivery`, `scheduler`, `socket`, re-exported under `deterministic::network`),
+replaces `Context::storage_fault_config` with `deterministic::storage::Oracle`,
+and reorders `deterministic::Blob` wrappers ([#6320]).
 `deterministic::FaultConfig` adds `reorder_rate`, `reopen_flush_rate`,
-`in_call_order`, `reorder`, and `reopen_flush` to model overlapping mutation
-reordering and unsynced bytes across reopen ([#6087]), and deterministic storage
-no longer draws faults for empty reads or for ranges past the largest file
-offset ([#6018], [#6054], [#6705]). `deterministic::Checkpoint` adds
-`fork_storage` under `test-utils` ([#5832]).
-`commonware_p2p::simulated::Network` drops its runtime `Network` bound, `Oracle`
-adds `update_link` and `limit_backlog`, and split simulated senders enforce the
-original checked recipient set ([#6320], [#6517]).
+`in_call_order`, `reorder`, and `reopen_flush` ([#6087]), and deterministic
+storage no longer draws faults for empty reads or ranges past the largest file
+offset ([#6018], [#6054], [#6705]). `Checkpoint` adds `fork_storage` under
+`test-utils` ([#5832]). `commonware_p2p::simulated::Network` drops its runtime
+`Network` bound, `Oracle` adds `update_link` and `limit_backlog`, and split
+senders enforce the original checked recipients ([#6320], [#6517]).
 
 With `commonware-runtime/test-utils`, `runtime::mocks` adds `Gated`, `Gates`,
 `DelayedOpenContext`, `DelayedReadContext`, `DelayedReadBlob`,
 `DeferredRemoves`, `DeferredRemoveContext`, and `RecordingSnapshot::removes`,
 and `runtime::telemetry::metrics` adds `metric_sum` and `histogram_percentile`
 ([#4987], [#5737]). With `commonware-stream/test-utils`, `sake::Suite` and
-`SakeCupsSuite` add signer-free `keyed` and `named` constructors and
-`sips::Suite` adds `keyed`, `named`, and `sips` ([#6177], [#6659], [#6719]).
-`commonware_p2p::utils::mocks` adds `NoopBlocker<N>` under `mocks` ([#4988]).
-`commonware_consensus::twins` extracts the shared twins test framework under
-`mocks` ([#4992]). `commonware_invariants::minifuzz::Builder` adds
-`with_partition` ([#6160]). `commonware_parallel::mocks` adds `worker_cpu_masks`
-on Linux under `test-utils` ([#6525]).
+`SakeCupsSuite` add signer-free `keyed`/`named` constructors and `sips::Suite`
+adds `keyed`, `named`, and `sips` ([#6177], [#6659], [#6719]).
+`commonware_p2p::utils::mocks` adds `NoopBlocker<N>` under `mocks` ([#4988]),
+`commonware_consensus::twins` extracts the shared twins framework under `mocks`
+([#4992]), `commonware_invariants::minifuzz::Builder` adds `with_partition`
+([#6160]), and `commonware_parallel::mocks` adds Linux `worker_cpu_masks` under
+`test-utils` ([#6525]).
 
 `commonware_simd::check_consistent` now returns the scalar result `R` instead of
 `()` ([#6348]), and `commonware_simd` adds `check_dispatch` ([#6352]).
 `commonware_cryptography::certificate::mocks` adds `Bundle` helpers,
-`certificate_signers`, `malformed` (requiring `Attester<Signature: FixedSize>`),
-and `Suite` (requiring `Signer + Bundler` with fixed-size signatures). The new
-`commonware_cryptography::test` module (under `mocks`) provides hasher and
-`secret_hasher` test helpers, `simplex::scheme::wots_c` adds plain and fallback
-fixtures under `mocks`, and `commonware_math::algebra::test_suites` adds
-`fuzz_hash_to_field` ([#4482], [#5759], [#6331], [#6429], [#6456], [#6531],
-[#6550]). `#[test_async]` and `#[test_traced]` avoid adding a duplicate
-`#[test]` on `rstest` functions, and `#[test_traced]` and
-`#[test_collect_traces]` preserve callsite filtering across threads ([#6223],
-[#6235]). New crates add `arbitrary` features where applicable (including
-`ChainKey` in `commonware-stream-wots-c`) and `fuzz` plans for `ml-dsa`,
-`ml-kem`, `crc`, and `mailloc` ([#5898], [#6090], [#6127], [#6208], [#6331],
-[#6464], [#6660]).
+`certificate_signers`, `malformed` (`Attester<Signature: FixedSize>`), and
+`Suite` (`Signer + Bundler` with fixed-size signatures).
+`commonware_cryptography::test` (under `mocks`) adds hasher and `secret_hasher`
+helpers, `simplex::scheme::wots_c` adds plain and fallback fixtures under
+`mocks`, and `commonware_math::algebra::test_suites` adds `fuzz_hash_to_field`
+([#4482], [#5759], [#6331], [#6429], [#6456], [#6531], [#6550]).
+`#[test_async]`/`#[test_traced]` avoid duplicate `#[test]` on `rstest`
+functions, and `#[test_traced]`/`#[test_collect_traces]` preserve callsite
+filtering across threads ([#6223], [#6235]). New crates add `arbitrary` features
+where applicable (including `ChainKey` in `commonware-stream-wots-c`) and `fuzz`
+plans for `ml-dsa`, `ml-kem`, `crc`, and `mailloc` ([#5898], [#6090], [#6127],
+[#6208], [#6331], [#6464], [#6660]).
 
 [#4482]: https://github.com/commonwarexyz/monorepo/pull/4482
 [#4532]: https://github.com/commonwarexyz/monorepo/pull/4532
