@@ -142,7 +142,7 @@ impl Identity {
                 2,
                 cups::Version::V1,
             ),
-            Era::WotsC => Suite::signed::<Chains, Blake3>(self.slh_dsa.clone(), 3),
+            Era::WotsC => Suite::sips::<Chains, Blake3>(self.slh_dsa.clone(), 3),
         }
     }
 }
