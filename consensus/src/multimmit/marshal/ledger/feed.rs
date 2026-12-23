@@ -420,7 +420,7 @@ where
         let unproven = &self.unproven;
         self.records.retain(|commitment, _| {
             if index.record(commitment).is_none() {
-                return proofs.known(commitment);
+                return proofs.known_record(commitment);
             }
             collecting.is_some_and(|(_, history)| history == *commitment)
                 || index
@@ -430,7 +430,7 @@ where
         let ends = &self.ends;
         let used = |id: &CertificateId<H::Digest>, fact: bool| {
             let Some(entry) = index.lqc(id) else {
-                return proofs.known(&id.get());
+                return proofs.known_lqc(id);
             };
             fact && index.ordinal(&entry.history).is_some_and(|ordinal| {
                 near(ordinal) || (ordinal <= queued && ends.needs(id, ordinal))

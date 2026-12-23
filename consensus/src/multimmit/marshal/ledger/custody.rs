@@ -195,7 +195,7 @@ where
     fn secured(&self, block: BlockRef<H::Digest>) -> bool {
         self.blocks.durable_header(block).is_some_and(|header| {
             header.context().reference().is_none_or(|id| {
-                self.proofs.index().lqc(&id).is_some() || !self.proofs.known(&id.get())
+                self.proofs.index().lqc(&id).is_some() || !self.proofs.known_lqc(&id)
             })
         })
     }
@@ -434,7 +434,7 @@ where
         // A newly accepted L-QC may still be queued for its first append, so check `known`.
         let proofs = &self.proofs;
         self.certificate_waiters
-            .finish_local_misses(|id| proofs.known(&id.get()));
+            .finish_local_misses(|id| proofs.known_lqc(&id));
         self.custody
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribers

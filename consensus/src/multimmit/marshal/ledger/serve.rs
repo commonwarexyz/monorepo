@@ -195,7 +195,7 @@ where
         let index = self.proofs.index();
         let Some(newest) = index.record(&before).copied() else {
             // A cut that is not durable yet will index it.
-            if self.proofs.known(&before) {
+            if self.proofs.pending_record(&before) {
                 return Plan::Park(Awaited::Cut);
             }
 

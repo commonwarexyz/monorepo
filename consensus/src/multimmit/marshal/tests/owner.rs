@@ -659,6 +659,42 @@ fn only_a_parked_request_opens_a_segment() {
     });
 }
 
+#[test]
+fn records_request_for_a_durable_lqc_id_is_not_parked() {
+    runner(69).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 69, 1).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        reopened_over(&mut harness, &blocks).await;
+        let mailbox = harness.mailbox(0);
+        harness.script.prove(&mailbox, 0);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 2)
+            .await;
+
+        // With max_serving = 1, asking for Key::Records using a durable L-QC's digest must drop
+        // instead of parking forever and blocking cold block opens.
+        let lqc_id = harness.script.views[0].lqc.id::<Sha256>();
+        let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
+        let bogus = bridge.produce(Key::Records {
+            before: lqc_id.get(),
+            len: NonZeroU16::MIN,
+        });
+        assert!(bogus.await.is_err());
+
+        let cold = bridge
+            .produce(Key::Blocks {
+                head: blocks[0].reference(),
+                len: NonZeroU16::MIN,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            cold,
+            wire::encode_blocks::<Sha256, TestBody>(&blocks[..1])
+        );
+    });
+}
+
 #[rstest::rstest]
 #[case::blocks(|first: &Certified| Key::Blocks {
     head: first.blocks[0][0].reference(),

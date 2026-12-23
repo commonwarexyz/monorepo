@@ -895,7 +895,7 @@ where
                 match fact {
                     Some(fact) => {
                         // Its end is projected on the next drive.
-                        if self.proofs.known(&id.get()) {
+                        if self.proofs.known_lqc(&id) {
                             self.facts.insert(id, fact);
                         }
                     }
@@ -980,7 +980,7 @@ where
         match (key, part) {
             // A part dropped while it was read is not cached again.
             (PartKey::Record(commitment), Part::Record(record)) => {
-                if self.proofs.known(&commitment) {
+                if self.proofs.known_record(&commitment) {
                     self.records.insert(commitment, record);
                 }
             }
@@ -988,7 +988,7 @@ where
                 let proof = part
                     .into_proof(id)
                     .ok_or_else(|| Fatal::Safety("a stored L-QC part is not an L-QC"))?;
-                if self.proofs.known(&id.get()) {
+                if self.proofs.known_lqc(&id) {
                     if self.certificate_waiters.contains_key(&id) {
                         self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                     }
