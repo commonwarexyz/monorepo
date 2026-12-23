@@ -943,7 +943,10 @@ where
         Ok(())
     }
 
-    /// Takes a block into memory and wakes whatever waits for it.
+    /// Takes a block into memory and answers whoever waits for it.
+    ///
+    /// Pinned bodies can leave the cache no room for this one, so no answer may depend on finding
+    /// it there later. A subscription still waits for the cut that makes its block durable.
     fn on_block(&mut self, block: Block<H, B>) {
         let reference = block.reference();
         for key in self.asked.ranges(reference) {
@@ -951,6 +954,11 @@ where
         }
         for waiter in self.waiting.remove(&reference) {
             let _ = waiter.send(Ok(Some(Arc::clone(&block))));
+        }
+        if self.blocks.durable(reference) {
+            for subscriber in self.subscribers.remove(&reference) {
+                let _ = subscriber.send(Ok(Arc::clone(&block)));
+            }
         }
         self.hot.insert(block);
     }
