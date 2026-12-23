@@ -198,6 +198,24 @@ fn history_is_reported_before_the_finality_floor_retires_the_parent() {
     assert!(machine.views.leader_history::<Sha256>(&block).is_err());
 }
 
+/// A verified L-QC parked behind an earlier pending same-owner claim still reports its
+/// reconstructible history while its parent V-QC is held.
+#[test]
+fn parked_verified_lqc_reports_history_before_owner_release() {
+    let (mut machine, _) = start_profile(observer());
+    let parent = view_one_vqc(&machine);
+    admit(&mut machine, Artifact::Vqc(parent.clone()));
+    let (block, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+    let blocker = proposal(&machine, &leader(&machine, 2));
+    let _pending = observe(&mut machine, blocker);
+    let lqc = certificate(&machine, &block);
+    let lqc_job = observe(&mut machine, lqc);
+    let step = machine.verify(&lqc_job, true, Until::CursorAdvance);
+    let activities = step.activities().to_vec();
+    assert!(finalized(&activities).is_empty());
+    assert!(histories(&activities).contains(&key(&block)));
+}
+
 #[test]
 fn history_is_reported_for_a_leader_only_a_vqc_designates() {
     // The V-QC has too few votes to finalize its leader, whose proposal never arrives. Its parent
