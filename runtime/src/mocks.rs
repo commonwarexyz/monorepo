@@ -28,9 +28,12 @@ use std::{
 
 cfg_if::cfg_if! {
     if #[cfg(any(test, feature = "test-utils"))] {
-        use crate::utils::reschedule;
+        use crate::{BLOB_PAGE_SIZE, utils::reschedule};
         use futures::poll;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::{
+            collections::BTreeSet,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
         use tokio::{runtime::Builder, task::coop};
     }
 }
@@ -673,6 +676,10 @@ pub struct RecordingSnapshot {
     pub writes: Vec<WriteOptions>,
     /// Successful removals as `(partition, name)` pairs, in completion order.
     pub removes: Vec<(String, Option<Vec<u8>>)>,
+    /// Partitions of the blobs that served a read or write needing the OS page cache: one that
+    /// does not request `DONT_CACHE`, or a write that does not cover whole pages of
+    /// [BLOB_PAGE_SIZE] bytes.
+    pub os_cached: BTreeSet<String>,
 }
 
 /// Shared observations produced by recording storage wrappers.
@@ -694,18 +701,31 @@ impl Recordings {
         *self.state.lock() = RecordingSnapshot::default();
     }
 
-    fn read(&self, options: ReadOptions) {
-        self.state.lock().reads.push(options);
+    fn read(&self, partition: &str, options: ReadOptions) {
+        let mut state = self.state.lock();
+        state.reads.push(options);
+        if !options.contains(ReadOptions::DONT_CACHE) {
+            state.os_cached.insert(partition.into());
+        }
     }
 
-    fn batch(&self, ranges: usize, options: ReadOptions) {
+    fn batch(&self, partition: &str, ranges: usize, options: ReadOptions) {
         let mut state = self.state.lock();
         state.reads.extend(std::iter::repeat_n(options, ranges));
         state.batches.push(ranges);
+        if !options.contains(ReadOptions::DONT_CACHE) {
+            state.os_cached.insert(partition.into());
+        }
     }
 
-    fn write(&self, options: WriteOptions) {
-        self.state.lock().writes.push(options);
+    fn write(&self, partition: &str, offset: u64, len: usize, options: WriteOptions) {
+        let whole_pages = offset.is_multiple_of(BLOB_PAGE_SIZE.into())
+            && len.is_multiple_of(BLOB_PAGE_SIZE as usize);
+        let mut state = self.state.lock();
+        state.writes.push(options);
+        if !whole_pages || !options.contains(WriteOptions::DONT_CACHE) {
+            state.os_cached.insert(partition.into());
+        }
     }
 
     fn remove(&self, partition: &str, name: Option<&[u8]>) {
@@ -764,6 +784,7 @@ impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
         Ok((
             RecordingBlob {
                 inner,
+                partition: partition.into(),
                 recordings: self.recordings.clone(),
             },
             len,
@@ -787,6 +808,7 @@ impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
 #[cfg(any(test, feature = "test-utils"))]
 pub struct RecordingBlob<B> {
     pub(crate) inner: B,
+    partition: String,
     recordings: Recordings,
 }
 
@@ -799,7 +821,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         bufs: impl Into<IoBufsMut> + Send,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.recordings.read(options);
+        self.recordings.read(&self.partition, options);
         self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
@@ -809,7 +831,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.recordings.read(options);
+        self.recordings.read(&self.partition, options);
         self.inner.read_at(offset, len, options).await
     }
 
@@ -818,7 +840,8 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         ranges: &[(u64, usize)],
         options: ReadOptions,
     ) -> impl futures::Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
-        self.recordings.batch(ranges.len(), options);
+        self.recordings
+            .batch(&self.partition, ranges.len(), options);
         self.inner.read_many(ranges, options)
     }
 
@@ -828,7 +851,9 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
-        self.recordings.write(options);
+        let bufs = bufs.into();
+        self.recordings
+            .write(&self.partition, offset, bufs.len(), options);
         self.inner.write_at(offset, bufs, options).await
     }
 
@@ -2136,6 +2161,7 @@ mod tests {
                     batches: Vec::new(),
                     writes: vec![WriteOptions::DONT_CACHE],
                     removes: Vec::new(),
+                    os_cached: BTreeSet::from(["recording".into()]),
                 }
             );
             recordings.clear();
@@ -2312,6 +2338,7 @@ mod tests {
                 batches: Vec::new(),
                 writes: Vec::new(),
                 removes: Vec::new(),
+                os_cached: BTreeSet::new(),
             }
         );
     }

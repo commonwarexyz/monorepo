@@ -25,7 +25,9 @@
 //! page size chosen.
 //!
 //! Alignment is a performance property, not a correctness requirement: any page size works, but
-//! physical pages that straddle blob-page boundaries amplify cold random reads.
+//! physical pages that straddle blob-page boundaries amplify cold random reads. Every write covers
+//! whole physical pages, so a physical page that spans whole blob pages also lets a runtime write
+//! the blob without the OS page cache.
 //!
 //! Two checksums are stored so that re-writing a partial page cannot destroy the valid checksum
 //! for its last durable contents. Each rewrite covers the whole physical page: the new checksum

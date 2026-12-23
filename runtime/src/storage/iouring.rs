@@ -45,11 +45,13 @@
 //! ## Uncached Reads
 //!
 //! Reads with [crate::ReadOptions::DONT_CACHE] use direct I/O where they can, and other reads are
-//! buffered. The first uncached read of a nonempty range asks the storage pool to open a second,
-//! read-only `O_DIRECT` descriptor on the same file. Concurrent readers share the attempt. On
-//! success, the open keeps the descriptor until it is dropped. The worker that resumes the read
-//! registers it. A batch registers all of its reads together before [crate::Blob::read_many]
-//! yields a result or [crate::Blob::start_read_many] returns its handle.
+//! buffered. An open's first uncached batch, or its second uncached read of a single range, asks the
+//! storage pool to open a second, read-only `O_DIRECT` descriptor on the same file. The first
+//! uncached read of a single range is buffered with the `RWF_DONTCACHE` hint, so checking a blob's
+//! last page at startup does not cost a descriptor. Concurrent readers share the attempt to open
+//! the descriptor. On success, the open keeps the descriptor until it is dropped. The worker that
+//! resumes the read registers it. A batch registers all of its reads together before
+//! [crate::Blob::read_many] yields a result or [crate::Blob::start_read_many] returns its handle.
 //!
 //! A direct read covers its range's superset aligned to 4096 bytes in an exact-size aligned
 //! buffer. [crate::Blob::read_at], [crate::Blob::read_many] and [crate::Blob::start_read_many]
@@ -696,14 +698,15 @@ impl Blob {
             .collect()
     }
 
-    /// Open the direct descriptor on first use for a nonempty uncached read.
+    /// Prepare the direct descriptor for a read of the `len` bytes of a single range.
     ///
-    /// Returns whether this read can use the descriptor. Filesystem rejection or any other failure
-    /// to open the descriptor selects buffered I/O for this read.
-    async fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
-        reads_bytes
+    /// Returns whether this read can use the descriptor. An empty or cached read, the first
+    /// uncached read of an open whose descriptor is not open yet, filesystem rejection, and any
+    /// other failure to open the descriptor select buffered I/O for this read.
+    async fn prepare_direct_read(&self, options: ReadOptions, len: usize) -> bool {
+        len > 0
             && options.contains(ReadOptions::DONT_CACHE)
-            && self.shared.prepare_direct().await
+            && self.shared.prepare_direct_for_one().await
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.
@@ -739,9 +742,9 @@ impl Blob {
     async fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.
-        let direct = self
-            .prepare_direct_read(options, ranges.iter().any(|&(_, len)| len > 0))
-            .await;
+        let direct = options.contains(ReadOptions::DONT_CACHE)
+            && ranges.iter().any(|&(_, len)| len > 0)
+            && self.shared.prepare_direct().await;
         ranges
             .iter()
             .map(|&(offset, len)| self.register(direct, offset, len, options))
@@ -785,7 +788,7 @@ impl crate::Blob for Blob {
         // The registered read's own buffer is returned, so an uncached direct read hands out its
         // aligned buffer narrowed to the range without a copy.
         let offset = self.physical_offset(offset, len)?;
-        let direct = self.prepare_direct_read(options, len > 0).await;
+        let direct = self.prepare_direct_read(options, len).await;
         self.register(direct, offset, len, options).await
     }
 
@@ -812,7 +815,7 @@ impl crate::Blob for Blob {
         // into the caller's buffers. Any other read fills the caller's buffers through the open's
         // file, with the RWF_DONTCACHE hint when uncached.
         let direct = self
-            .prepare_direct_read(options, true)
+            .prepare_direct_read(options, len)
             .await
             .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
             .flatten();
@@ -1184,6 +1187,16 @@ mod tests {
         blob.write_at(0, data.clone(), WriteOptions::default())
             .await
             .unwrap();
+        (blob, data)
+    }
+
+    /// Create a [lifecycle_blob] that has served an uncached read of a single range, so the next
+    /// one asks for the direct descriptor.
+    async fn probed_blob(storage: &Storage, name: &[u8]) -> (Blob, Vec<u8>) {
+        let (blob, data) = lifecycle_blob(storage, name).await;
+        let read = blob.read_at(0, 1, ReadOptions::DONT_CACHE).await.unwrap();
+        assert_eq!(read.coalesce().as_ref(), &data[..1]);
+        assert!(blob.shared.direct_slot_empty());
         (blob, data)
     }
 
@@ -1844,7 +1857,7 @@ mod tests {
     fn test_first_direct_reader_can_cancel() {
         let (storage, directory) = single_threaded_storage();
         iouring::Runner::default().start(|_| async {
-            let (blob, data) = lifecycle_blob(&storage, b"x").await;
+            let (blob, data) = probed_blob(&storage, b"x").await;
             let release = storage.pool.pause().await;
 
             // Every reader must join the same pending descriptor job.
@@ -1878,7 +1891,7 @@ mod tests {
     fn test_direct_reader_cancels_sibling_on_waker_clone() {
         let (storage, directory) = single_threaded_storage();
         iouring::Runner::default().start(|_| async {
-            let (blob, data) = lifecycle_blob(&storage, b"x").await;
+            let (blob, data) = probed_blob(&storage, b"x").await;
             let blob = Arc::new(blob);
             let release = storage.pool.pause().await;
 
@@ -1958,7 +1971,7 @@ mod tests {
     fn test_direct_open_retries_after_permission_failure() {
         let (storage, directory) = create_test_storage();
         iouring::Runner::default().start(|_| async {
-            let (blob, data) = lifecycle_blob(&storage, b"x").await;
+            let (blob, data) = probed_blob(&storage, b"x").await;
             let path = directory.join("partition").join(hex(b"x"));
             let original = fs::metadata(&path).unwrap().permissions();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
@@ -5253,6 +5266,47 @@ mod tests {
 
             // The rejection stays recorded.
             assert!(blob.shared.direct_file().is_none());
+        });
+
+        drop(storage);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Reopening a paged blob, which reads its last page, keeps one descriptor. The next uncached
+    /// read of a single range opens the direct descriptor, as does an open's first batch.
+    #[test]
+    fn test_reopened_paged_blob_keeps_one_descriptor() {
+        const PAGE: u16 = 64;
+        let (storage, directory) = create_test_storage();
+        iouring::Runner::default().start(|_| async {
+            let cache = || CacheRef::new(NZU16!(PAGE), NZUsize!(2));
+            let (blob, size) = storage.open("partition", b"paged").await.unwrap();
+            let writer = Writer::new(blob, size, 1024, cache()).await.unwrap();
+            let (writer, _) = writer.append(&[7; 3 * PAGE as usize]).await.unwrap();
+            drop(writer.sync().await.unwrap());
+
+            for batch in [false, true] {
+                let (blob, size) = storage.open("partition", b"paged").await.unwrap();
+                let blob = Arc::new(blob);
+                let writer = Writer::new(blob.clone(), size, 1024, cache())
+                    .await
+                    .unwrap();
+                assert_eq!(writer.size(), 3 * u64::from(PAGE));
+                assert!(blob.shared.direct_slot_empty());
+
+                let (len, options) = (PAGE as usize, ReadOptions::DONT_CACHE);
+                let read = if batch {
+                    collect_many(&blob, &[(0, len)], options)
+                        .await
+                        .unwrap()
+                        .remove(0)
+                } else {
+                    let read = blob.read_at(0, len, options).await.unwrap();
+                    read.coalesce().as_ref().to_vec()
+                };
+                assert_eq!(read, [7; PAGE as usize]);
+                assert!(blob.shared.direct_file().is_some());
+            }
         });
 
         drop(storage);

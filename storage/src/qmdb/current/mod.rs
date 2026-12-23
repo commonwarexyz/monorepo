@@ -613,16 +613,17 @@ pub mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Runner as _, Supervisor as _,
-        buffer::paged::CacheRef,
+        BLOB_PAGE_SIZE, Runner as _, Supervisor as _,
+        buffer::paged::{self, CacheRef},
         deterministic::{self, Context},
+        mocks::RecordingContext,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, TestRng, bitmap::Readable};
     use core::future::Future;
     use ordered::tests::test_build_small_close_reopen as test_ordered_build_small_close_reopen;
     use rand::Rng;
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         num::{NonZeroU16, NonZeroUsize},
         ops::Range,
         pin::Pin,
@@ -5053,6 +5054,114 @@ pub mod tests {
     #[test_traced("INFO")]
     fn test_current_child_merkleize_on_same_size_fork_is_stale_mmb() {
         child_merkleize_on_same_size_fork_is_stale::<mmb::Family>();
+    }
+
+    /// Run a database through commits, prunes, unclean reopens, and rewinds, then return the
+    /// partitions whose blobs needed the OS page cache.
+    async fn os_cached_partitions<C, Fut>(
+        context: Context,
+        open_db: impl Fn(RecordingContext<Context>, Option<mmr::Location>) -> Fut,
+    ) -> BTreeSet<String>
+    where
+        C: DbAny<Family = mmr::Family, Key = Digest, Value = Digest>,
+        Fut: Future<Output = C>,
+    {
+        let (context, recordings) = RecordingContext::new(context);
+        let keys: Vec<_> = (0..100).map(key).collect();
+        let mut db = open_db(context.child("db"), None).await;
+        for round in 0..8 {
+            // Most commits end partway through a page.
+            for commit in 0..5 {
+                let writes = (0..30).map(|i| (key((round * 30 + i) % 100), Some(val(commit))));
+                db = commit_writes(db, writes).await.unwrap();
+            }
+            let boundary = db.sync_boundary();
+            db = db.prune(boundary).await.unwrap().sync().await.unwrap();
+            let synced = db.bounds().end;
+            db = commit_writes(db, [(key(0), Some(val(round)))])
+                .await
+                .unwrap();
+
+            // Drop operations that were never made durable, so recovery has a tail to repair.
+            db = apply_writes(db, (0..90).map(|i| (key(i), None)))
+                .await
+                .unwrap();
+            drop(db);
+            db = open_db(context.child("reopen"), None).await;
+            db.get_many(&keys).await.unwrap();
+
+            // Rewinding shortens the last page.
+            drop(db);
+            db = open_db(context.child("rewind"), Some(synced)).await;
+            assert_eq!(db.bounds().end, synced);
+            db.get_many(&keys).await.unwrap();
+        }
+        db.destroy().await.unwrap();
+        recordings.snapshot().os_cached
+    }
+
+    /// When a physical page is a multiple of [BLOB_PAGE_SIZE], only a database's metadata needs the
+    /// OS page cache. A journal operation that needed it would end direct I/O for that blob until
+    /// the blob is reopened.
+    #[test_traced("INFO")]
+    fn test_current_journals_bypass_os_page_cache() {
+        const DIRECT_PAGE_SIZE: NonZeroU16 = paged::page_size(BLOB_PAGE_SIZE);
+
+        deterministic::Runner::default().start(|context| async move {
+            let fixed = os_cached_partitions(context.child("fixed"), |context, max_size| {
+                let mut config = fixed_config::<OneCap>("fixed");
+                config.log.items_per_blob = NZU64!(150);
+                config.log.page_cache = CacheRef::new(DIRECT_PAGE_SIZE, NZUsize!(2));
+                async move {
+                    unordered::fixed::Db::<
+                        mmr::Family,
+                        _,
+                        Digest,
+                        Digest,
+                        Sha256,
+                        OneCap,
+                        32,
+                        Sequential,
+                    >::init(context, config, max_size)
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+            let metadata = [
+                "fixed-metadata-partition",
+                "fixed-grafted-metadata-partition",
+                "fixed-partition-prefix-metadata",
+            ];
+            assert_eq!(fixed, metadata.map(String::from).into());
+
+            let variable = os_cached_partitions(context.child("variable"), |context, max_size| {
+                let mut config = variable_config::<OneCap>("variable");
+                config.log.items_per_section = NZU64!(150);
+                config.log.page_cache = CacheRef::new(DIRECT_PAGE_SIZE, NZUsize!(2));
+                async move {
+                    ordered::variable::Db::<
+                        mmr::Family,
+                        _,
+                        Digest,
+                        Digest,
+                        Sha256,
+                        OneCap,
+                        32,
+                        Sequential,
+                    >::init(context, config, max_size)
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+            let metadata = [
+                "variable-metadata-partition",
+                "variable-grafted-metadata-partition",
+                "variable-partition-prefix_offsets-metadata",
+            ];
+            assert_eq!(variable, metadata.map(String::from).into());
+        });
     }
 
     /// Reopening at an ancestor and applying the batches above it again restores the state a held

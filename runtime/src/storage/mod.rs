@@ -15,6 +15,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         path::Path,
     };
 
+    pub(crate) mod direct;
     mod pending;
     pub(crate) use pending::{Generation, Pending, Sender};
     mod tracker;
@@ -24,34 +25,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
 
     cfg_if! {
         if #[cfg(target_os = "linux")] {
-            use once_cell::sync::OnceCell;
             use std::os::fd::AsRawFd;
-
-            /// Return the `O_DIRECT` descriptor memoized in `direct` for `file`, opening it on
-            /// first use.
-            ///
-            /// The descriptor reopens `file` through `/proc/self/fd` read only with `O_DIRECT`, so
-            /// it reaches the same inode after the name is removed or reused. The open blocks the
-            /// caller. When the filesystem rejects direct I/O for this file, `direct` remembers the
-            /// rejection and every call returns `Ok(None)`. Other failures return the error
-            /// and leave `direct` empty so the next call can try again.
-            pub(crate) fn open_direct<'a>(
-                direct: &'a OnceCell<Option<File>>,
-                file: &File,
-            ) -> io::Result<Option<&'a File>> {
-                direct
-                    .get_or_try_init(|| {
-                        match std::fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_DIRECT)
-                            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                        {
-                            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
-                            result => result.map(Some),
-                        }
-                    })
-                    .map(Option::as_ref)
-            }
 
             /// Make what a prior process wrote crash-durable before any storage structure reads by
             /// flushing the whole filesystem containing `dir` with `syncfs(2)`.

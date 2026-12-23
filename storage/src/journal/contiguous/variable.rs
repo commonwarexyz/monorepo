@@ -1552,7 +1552,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
             // Check pages from the front even when frame recovery can seek past them.
             let writer = pending.get(&blob).expect("suspect blob is present");
             let valid = writer
-                .recoverable_prefix_len(0, cfg.replay_buffer, ReadOptions::default())
+                .recoverable_prefix_len(0, cfg.replay_buffer, ReadOptions::DONT_CACHE)
                 .await?;
             let size = writer.size();
             if valid == size {
@@ -1780,7 +1780,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
             let limit = super::blob_end_position(blob, per_blob, ceiling);
             let physical_size = writer.size();
             let (writer, replay) = writer
-                .replay(self.cfg.replay_buffer, ReadOptions::default())
+                .replay(self.cfg.replay_buffer, ReadOptions::DONT_CACHE)
                 .await?;
             self.pending.insert(blob, writer);
             let mut scanner = FrameScanner::<E::Blob, V>::new(
@@ -2439,7 +2439,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         codec_config: &V::Cfg,
         compressed: bool,
     ) -> Result<(PagedRecovery<E::Blob>, BlobScan), Error> {
-        let (writer, replay) = writer.replay(buffer, ReadOptions::default()).await?;
+        let (writer, replay) = writer.replay(buffer, ReadOptions::DONT_CACHE).await?;
         let mut scanner = FrameScanner::<E::Blob, V>::new(replay, codec_config, compressed);
         let mut items = 0u64;
         loop {
@@ -8469,12 +8469,11 @@ mod tests {
             let (metadata_reads, recovery_reads) = reads.split_at(2);
             assert_eq!(metadata_reads, [ReadOptions::DONT_CACHE; 2]);
 
-            // Data-page validation uses the default options so alignment can reuse those pages
-            // during recovery.
+            // The remaining reads validate each blob's last page at open.
             assert!(
                 recovery_reads
                     .iter()
-                    .all(|options| *options == ReadOptions::default())
+                    .all(|options| *options == ReadOptions::DONT_CACHE)
             );
 
             // Init should auto-repair: offsets journal pruned to match data blobs

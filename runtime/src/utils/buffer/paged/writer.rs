@@ -215,26 +215,26 @@ impl<B: Blob> Recovery<B> {
         // The next rewrite of a partial tail page lands its checksum in the other slot. If a torn
         // write left part of a checksum there, a second torn write could complete it over bytes
         // beyond the valid length, so that slot is zeroed before the page can be rewritten.
-        if let Some((_, active, false)) = &partial_page_state {
-            let slot_offset = pages * (page_size + CHECKSUM_SIZE) - CHECKSUM_SIZE
-                + Widen::<u64>::widen(active.slot.other().offset());
+        if let Some((page, active, false)) = &partial_page_state {
             warn!(
                 page = pages - 1,
                 "zeroing checksum slot left by a torn write"
             );
-            sync_state
-                .write_at(
-                    &blob,
-                    slot_offset,
-                    Checksum::slot_bytes(0, 0).to_vec(),
-                    WriteOptions::SYNC | WriteOptions::DONT_CACHE,
-                )
-                .await?;
+            Self::sync_checksum_bytes(
+                &mut sync_state,
+                &blob,
+                (pages - 1) * (page_size + CHECKSUM_SIZE),
+                &mut page.as_ref().to_vec(),
+                active.slot.other().offset(),
+                &Checksum::slot_bytes(0, 0),
+            )
+            .await?;
         }
 
         // Retain a partial page in the tip buffer; complete pages remain backed by the blob.
         let (current_page, partial_page_state, partial_data) = match partial_page_state {
-            Some((partial_page, crc_record, _)) => {
+            Some((page, crc_record, _)) => {
+                let partial_page = page.slice(..usize::from(crc_record.len));
                 (pages - 1, Some(crc_record), Some(partial_page))
             }
             None => (pages, None, None),
@@ -259,11 +259,37 @@ impl<B: Blob> Recovery<B> {
         })
     }
 
-    /// Durably rewrite a committed page to a shorter partial length.
+    /// Durably replace the bytes at `offset` of the checksum footer of `page`, the physical page
+    /// stored at `page_start`.
+    ///
+    /// A torn write of the page with its other bytes unchanged leaves the same contents as a torn
+    /// write of `bytes` alone, and only whole pages can be written without the OS page cache.
+    async fn sync_checksum_bytes(
+        sync_state: &mut SyncState,
+        blob: &Arc<B>,
+        page_start: u64,
+        page: &mut [u8],
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let start = page.len() - CHECKSUM_SIZE as usize + offset;
+        page[start..start + bytes.len()].copy_from_slice(bytes);
+        sync_state
+            .write_at(
+                blob,
+                page_start,
+                page.to_vec(),
+                WriteOptions::SYNC | WriteOptions::DONT_CACHE,
+            )
+            .await
+    }
+
+    /// Durably rewrite `page`, the committed physical page stored at `page_start`, to a shorter
+    /// partial length.
     async fn sync_shrunk_page(
         &mut self,
-        page: u64,
-        page_size: u64,
+        page_start: u64,
+        page: &mut [u8],
         new_len: u16,
         new_crc: u32,
         old_checksum: &ActiveChecksum,
@@ -273,59 +299,47 @@ impl<B: Blob> Recovery<B> {
         // can be disabled. The sequence below therefore lets recovery observe either the old page
         // or the new shorter page, but not a footer where both slots were damaged by
         // one torn write.
-        let physical_page_size = page_size
-            .checked_add(CHECKSUM_SIZE)
-            .ok_or(Error::OffsetOverflow)?;
-        let crc_start = page
-            .checked_mul(physical_page_size)
-            .and_then(|start| start.checked_add(page_size))
-            .ok_or(Error::OffsetOverflow)?;
         let old_slot = old_checksum.slot;
         let new_slot = old_slot.other();
 
         // Stage the new slot with a 0 length and the shrunken page CRC. A crash here can leave the
         // new slot as it was, staged, or torn between the two. None of those raises its length. If
         // it did not exceed the old slot's before, recovery keeps the old length.
-        let new_slot_offset = crc_start
-            .checked_add(new_slot.offset() as u64)
-            .ok_or(Error::OffsetOverflow)?;
-        let staged_slot = Checksum::slot_bytes(0, new_crc);
-        self.sync_state
-            .write_at(
-                &self.blob,
-                new_slot_offset,
-                staged_slot.to_vec(),
-                WriteOptions::SYNC | WriteOptions::DONT_CACHE,
-            )
-            .await?;
+        Self::sync_checksum_bytes(
+            &mut self.sync_state,
+            &self.blob,
+            page_start,
+            page,
+            new_slot.offset(),
+            &Checksum::slot_bytes(0, new_crc),
+        )
+        .await?;
 
         // Publish the new shrunken length. If a crash happens before the old slot is invalidated,
         // both slots may be valid, but recovery still chooses the old longer length.
-        let published_len = Checksum::slot_len_bytes(new_len);
-        self.sync_state
-            .write_at(
-                &self.blob,
-                new_slot_offset,
-                published_len.to_vec(),
-                WriteOptions::SYNC | WriteOptions::DONT_CACHE,
-            )
-            .await?;
+        Self::sync_checksum_bytes(
+            &mut self.sync_state,
+            &self.blob,
+            page_start,
+            page,
+            new_slot.offset(),
+            &Checksum::slot_len_bytes(new_len),
+        )
+        .await?;
 
-        // Clear the old slot entirely. The write stays within the old slot, so it cannot damage
+        // Clear the old slot entirely. Only the old slot changes, so the write cannot damage
         // the already-durable shorter checksum, and zeroing the CRC alongside the length keeps a
         // later torn rewrite of this page from reassembling the retired longer checksum over the
         // pre-shrink bytes still on the page. Once this lands, the shrunken slot wins.
-        let old_slot_offset = crc_start
-            .checked_add(old_slot.offset() as u64)
-            .ok_or(Error::OffsetOverflow)?;
-        self.sync_state
-            .write_at(
-                &self.blob,
-                old_slot_offset,
-                Checksum::slot_bytes(0, 0).to_vec(),
-                WriteOptions::SYNC | WriteOptions::DONT_CACHE,
-            )
-            .await?;
+        Self::sync_checksum_bytes(
+            &mut self.sync_state,
+            &self.blob,
+            page_start,
+            page,
+            old_slot.offset(),
+            &Checksum::slot_bytes(0, 0),
+        )
+        .await?;
 
         Ok(ActiveChecksum::new(new_slot, new_len, new_crc))
     }
@@ -400,13 +414,14 @@ impl<B: Blob> Recovery<B> {
 
         // The retained prefix becomes the authoritative tip buffer, so this
         // page need not remain in the OS page cache.
-        let (page_data, old_checksum) = super::get_page_with_checksum_from_blob(
-            &self.blob,
-            full_pages,
-            page_size,
-            ReadOptions::DONT_CACHE,
-        )
-        .await?;
+        let (page_start, len) = super::physical_page(full_pages, page_size)?;
+        let page = self
+            .blob
+            .read_at(page_start, len, ReadOptions::DONT_CACHE)
+            .await?
+            .coalesce()
+            .freeze();
+        let (page_data, old_checksum) = super::validate_physical_page(page.clone())?;
 
         // Ensure the validated data covers what we need.
         if (page_data.len() as u64) < partial_bytes {
@@ -418,8 +433,8 @@ impl<B: Blob> Recovery<B> {
 
         let final_record = self
             .sync_shrunk_page(
-                full_pages,
-                page_size,
+                page_start,
+                &mut page.as_ref().to_vec(),
                 partial_bytes as u16,
                 Crc32::checksum(new_data),
                 &old_checksum,
@@ -488,9 +503,9 @@ impl<B: Blob> Writer<B> {
     /// A tuple of `(partial_page, page_count, invalid_data_found)`:
     ///
     /// - `partial_page`: If the last valid page is partial (contains fewer than `page_size` logical
-    ///   bytes), returns `Some((data, checksum, inert))` containing the logical data, its active
-    ///   checksum, and whether the page's other checksum slot is zeroed or covers a prefix of that
-    ///   data. Returns `None` if the last valid page is full or if no valid pages exist.
+    ///   bytes), returns `Some((page, checksum, inert))` containing the physical page, its active
+    ///   checksum, and whether the page's other checksum slot is zeroed or covers a prefix of its
+    ///   logical data. Returns `None` if the last valid page is full or if no valid pages exist.
     ///
     /// - `page_count`: The number of pages in the blob up to and including the last valid page
     ///   found (whether or not it's partial). Note that it's possible earlier pages may be invalid
@@ -514,13 +529,12 @@ impl<B: Blob> Writer<B> {
 
         while last_page_end != 0 {
             // Read the last page and parse its CRC record.
-            // A valid full page remains disk-authoritative and may be read again after startup.
             let page_start = last_page_end - physical_page_size;
             let buf = blob
                 .read_at(
                     page_start,
                     physical_page_size as usize,
-                    ReadOptions::default(),
+                    ReadOptions::DONT_CACHE,
                 )
                 .await?
                 .coalesce()
@@ -533,9 +547,8 @@ impl<B: Blob> Writer<B> {
                     if len != page_size {
                         // The page is partial (logical data doesn't fill the page).
                         let inert = Checksum::other_slot_is_inert(buf.as_ref(), &checksum);
-                        let logical_bytes = buf.slice(..len as usize);
                         return Ok((
-                            Some((logical_bytes, checksum, inert)),
+                            Some((buf, checksum, inert)),
                             last_page_end / physical_page_size,
                             invalid_data_found,
                         ));
@@ -850,7 +863,8 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     ///
     /// Large appends fill the current tip to a page boundary, write complete pages directly to the
     /// blob, and leave only a sub-page suffix in the write buffer. This avoids copying full-page
-    /// payloads while preserving the invariant that the buffer starts at `current_page`.
+    /// payloads into the write buffer while preserving the invariant that the buffer starts at
+    /// `current_page`.
     pub async fn append_owned(mut self, buf: IoBuf) -> Result<(Self, u64), Error> {
         let page_size: usize = self.lease.cache_ref().page_size().widen();
         let offset = self.buffer.size();
@@ -1847,18 +1861,12 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Reopening also validates the disk-authoritative tail with the default options.
+            // Reopening also validates the tail without caching it.
             recordings.clear();
             let _recovered = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
-            let reads = recordings.snapshot().reads;
-            assert!(!reads.is_empty());
-            assert!(
-                reads
-                    .iter()
-                    .all(|options| *options == ReadOptions::default())
-            );
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE]);
         });
     }
 
@@ -6363,7 +6371,7 @@ mod tests {
                 .open("test_partition", b"torn_shrink")
                 .await
                 .unwrap();
-            let blob = PartialWriteBlob::new(blob, 3, CHECKSUM_SLOT_LEN_SIZE);
+            let blob = PartialWriteBlob::keeping(blob, 3, first_slot_len.clone());
             let failed_write_len = blob.failed_write_len();
             let writer = Recovery::open(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
@@ -6372,7 +6380,7 @@ mod tests {
                 writer.truncate(50).await.is_err(),
                 "the torn retirement must fail"
             );
-            assert_eq!(failed_write_len.load(Ordering::SeqCst), CHECKSUM_SLOT_SIZE);
+            assert_eq!(failed_write_len.load(Ordering::SeqCst), physical_page_size);
 
             // Recovery selects the shorter checksum.
             let (blob, size) = context
@@ -6572,7 +6580,8 @@ mod tests {
                 .open("test_partition", b"same_page_shrink_interrupted")
                 .await
                 .unwrap();
-            let faulty_blob = PartialWriteBlob::new(blob, 1, 3);
+            let first_slot: usize = PAGE_SIZE.widen();
+            let faulty_blob = PartialWriteBlob::keeping(blob, 1, first_slot..first_slot + 3);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
             let append = Recovery::open(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
@@ -6584,7 +6593,10 @@ mod tests {
                 "phase-1 partial write should fail"
             );
             assert_eq!(write_count.load(Ordering::SeqCst), 1);
-            assert_eq!(failed_write_len.load(Ordering::SeqCst), CHECKSUM_SLOT_SIZE);
+            assert_eq!(
+                failed_write_len.load(Ordering::SeqCst),
+                first_slot + Checksum::SIZE
+            );
 
             // The untouched authoritative slot must recover all 50 durable bytes.
             let (blob, size) = context
@@ -6629,7 +6641,8 @@ mod tests {
                 .open("test_partition", b"same_page_shrink_len_stage")
                 .await
                 .unwrap();
-            let faulty_blob = PartialWriteBlob::new(blob, 2, 1);
+            let first_slot: usize = LARGE_PAGE_SIZE.widen();
+            let faulty_blob = PartialWriteBlob::keeping(blob, 2, first_slot..first_slot + 1);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
             let append = Recovery::open(faulty_blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
@@ -6641,7 +6654,10 @@ mod tests {
                 "length-stage partial write should fail"
             );
             assert_eq!(write_count.load(Ordering::SeqCst), 2);
-            assert_eq!(failed_write_len.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                failed_write_len.load(Ordering::SeqCst),
+                first_slot + Checksum::SIZE
+            );
 
             // The torn new length must leave the original 300-byte slot authoritative.
             let (blob, size) = context
@@ -6670,7 +6686,9 @@ mod tests {
                 .await
                 .unwrap();
             let blob = Arc::new(blob);
-            let faulty_blob = PartialWriteBlob::new(blob.clone(), 4, 3);
+            let first_slot: usize = PAGE_SIZE.widen();
+            let faulty_blob =
+                PartialWriteBlob::keeping(blob.clone(), 4, first_slot..first_slot + 3);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
             let mut append = Recovery::open(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
@@ -6702,7 +6720,10 @@ mod tests {
                 "phase-1 partial write should fail"
             );
             assert_eq!(write_count.load(Ordering::SeqCst), 4);
-            assert_eq!(failed_write_len.load(Ordering::SeqCst), CHECKSUM_SLOT_SIZE);
+            assert_eq!(
+                failed_write_len.load(Ordering::SeqCst),
+                first_slot + Checksum::SIZE
+            );
 
             // Recovery must use the older validated slot after the failed shrink.
             drop(blob);
@@ -6783,7 +6804,9 @@ mod tests {
                 .open("test_partition", b"full_page_to_partial_interrupted")
                 .await
                 .unwrap();
-            let faulty_blob = PartialWriteBlob::new(blob, 1, 3);
+            let first_slot: usize = PAGE_SIZE.widen();
+            let second_slot = first_slot + CHECKSUM_SLOT_SIZE;
+            let faulty_blob = PartialWriteBlob::keeping(blob, 1, second_slot..second_slot + 3);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
             let append = Recovery::open(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
@@ -6795,7 +6818,10 @@ mod tests {
                 "phase-1 partial write should fail"
             );
             assert_eq!(write_count.load(Ordering::SeqCst), 1);
-            assert_eq!(failed_write_len.load(Ordering::SeqCst), CHECKSUM_SLOT_SIZE);
+            assert_eq!(
+                failed_write_len.load(Ordering::SeqCst),
+                first_slot + Checksum::SIZE
+            );
 
             // Recovery must retain the two full pages left by the completed resize.
             let (blob, size) = context
@@ -6852,7 +6878,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let faulty_blob = PartialWriteBlob::new(blob, 3, 1);
+            let first_slot: usize = LARGE_PAGE_SIZE.widen();
+            let second_slot = first_slot + CHECKSUM_SLOT_SIZE;
+            let faulty_blob = PartialWriteBlob::keeping(blob, 3, second_slot..second_slot + 1);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
             let append = Recovery::open(faulty_blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
@@ -6864,7 +6892,10 @@ mod tests {
                 "old-slot length invalidation should fail"
             );
             assert_eq!(write_count.load(Ordering::SeqCst), 3);
-            assert_eq!(failed_write_len.load(Ordering::SeqCst), CHECKSUM_SLOT_SIZE);
+            assert_eq!(
+                failed_write_len.load(Ordering::SeqCst),
+                first_slot + Checksum::SIZE
+            );
 
             // Recovery must select the durable shorter slot despite the torn invalidation.
             let (blob, size) = context

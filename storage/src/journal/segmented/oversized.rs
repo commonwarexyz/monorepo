@@ -4007,7 +4007,7 @@ mod tests {
             assert_eq!((section, position, entry.id), (1, 0, 1));
             let reads = recordings.snapshot().reads;
             let (opened, replayed) = reads.split_at(1);
-            assert_eq!(opened, [ReadOptions::default()]);
+            assert_eq!(opened, [ReadOptions::DONT_CACHE]);
             assert!(
                 !replayed.is_empty(),
                 "the replay must read the evicted page"
