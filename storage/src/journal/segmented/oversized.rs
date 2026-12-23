@@ -123,8 +123,8 @@ pub struct Config<C, V> {
     /// Codec configuration for values.
     pub codec_config: C,
 
-    /// The cache the journal keeps the values it appends and reads in, or `None` to read every value
-    /// from storage. Either way, the journal asks the OS not to keep values in its page cache.
+    /// The cache the journal keeps the values it appends and reads in, or `None` to read every
+    /// value from storage. Either way, the journal asks the OS not to keep values in its page cache.
     pub value_cache: Option<ValueCache<V>>,
 }
 

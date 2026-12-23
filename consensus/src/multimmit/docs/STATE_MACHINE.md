@@ -1231,8 +1231,8 @@ before the engine builds its actors.
 The ordering window holds `4 * chains * max(maximum proposal depth, 1)` positions.
 Marshal bounds cached bodies, fetch reservations, peer requests, and the feed separately.
 `Limits::within_memory` accounts first for blocks awaiting acknowledgement, responses being
-served, and journal buffers. It divides the remainder among hot bodies, fetches, staged blocks,
-and records awaiting storage.
+served, cached stored blocks and proof parts, and journal buffers. It divides the remainder among
+hot bodies, fetches, staged blocks, and records awaiting storage.
 
 Each budget must fit at least one maximum-size block or response. Raising one to its minimum
 reduces the others. The total can exceed the requested budget if the fixed costs and minima

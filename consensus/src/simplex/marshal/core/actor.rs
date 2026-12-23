@@ -26,7 +26,7 @@ use crate::{
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
 };
-use bytes::{Buf as _, Bytes};
+use bytes::Bytes;
 use commonware_actor::mailbox;
 use commonware_codec::{Copying, Decode, Encode, Read};
 use commonware_cryptography::{
@@ -96,18 +96,17 @@ type ConfigFor<P, ES, T, V> = Config<
     <V as Variant>::Commitment,
 >;
 
-/// Decode a certificate from the front of `value`, leaving the rest of `value` after it.
+/// Decode a certificate from the front of `value`, leaving a copy of the rest in `value`.
 ///
-/// The certificate holds copies of the bytes it keeps rather than views of `value`, so caching
-/// it does not keep alive the block delivered with it.
+/// The certificate and the block that follows it keep no view of the delivery, so caching either
+/// does not keep the other alive.
 fn read_certificate<C: Read>(
     value: &mut Bytes,
     cfg: &C::Cfg,
 ) -> Result<C, commonware_codec::Error> {
     let mut certificate = Copying(value.as_ref());
     let decoded = C::read_cfg(&mut certificate, cfg)?;
-    let consumed = value.len() - certificate.0.len();
-    value.advance(consumed);
+    *value = Bytes::copy_from_slice(certificate.0);
     Ok(decoded)
 }
 
@@ -3498,12 +3497,12 @@ mod tests {
         assert!(!delivery.is_unique());
         drop(shared);
 
-        // A certificate decoded by `read_certificate` keeps none of it, and the block follows.
+        // Neither the certificate that `read_certificate` decodes nor the block bytes after it
+        // keep the delivery.
         let mut value = delivery.clone();
         let certificate: Lazy<u64> = read_certificate(&mut value, &()).unwrap();
         assert_eq!(certificate.get(), Some(&7));
         assert_eq!(value.as_ref(), [0xAB; 1024]);
-        drop(value);
         assert!(delivery.is_unique());
     }
 }

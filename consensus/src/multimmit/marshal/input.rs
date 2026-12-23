@@ -18,7 +18,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
-use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
+use commonware_codec::{Copying, Decode as _, Encode as _, EncodeSize as _};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::{Consumer, Delivery, Outcome, p2p::Producer};
 use commonware_runtime::{
@@ -389,7 +389,9 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
                 Err(_) => Err(verdict),
             },
             Key::Proofs { after } => {
-                match wire::Proof::<S, H::Digest>::decode_cfg(value, &self.codec) {
+                // The certificate and record are stored apart, so neither may keep the response.
+                match wire::Proof::<S, H::Digest>::decode_cfg(Copying(value.as_ref()), &self.codec)
+                {
                     Ok(proof) => {
                         if proof.record.commitment::<H>() != proof.lqc.leader().history() {
                             return Err(verdict);
