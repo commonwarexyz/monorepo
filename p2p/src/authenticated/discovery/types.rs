@@ -1141,6 +1141,7 @@ mod tests {
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
     use commonware_math::algebra::Random;
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Clock, IoBuf, Runner, deterministic};
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader as _,
@@ -2079,6 +2080,7 @@ mod tests {
                         .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 );
                 Cups::new(handshake)
             };
@@ -2256,6 +2258,7 @@ mod tests {
                         .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 );
                 Cups::new(handshake)
             };
@@ -2377,6 +2380,7 @@ mod tests {
                     .with::<Blake3>(ml_dsa.clone(), X25519),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
+                Sequential,
             );
             let handshake: MultiUpgrader = Cups::new(handshake);
             let verifier =
@@ -2505,6 +2509,7 @@ mod tests {
                     Identity::new(name).with::<Blake3>(key.clone(), X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 ))
             };
             let record = Myself {
@@ -2573,6 +2578,7 @@ mod tests {
                     Identity::new(key.public_key()).with::<Blake3>(key, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 ))
             };
             let record = Myself {

@@ -403,6 +403,7 @@
 //! # Example
 //!
 //! ```rust
+//! use commonware_parallel::Sequential;
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
 //! use commonware_cryptography::{
 //!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
@@ -448,6 +449,7 @@
 //!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
+//!         Sequential,
 //!     ),
 //! );
 //!
@@ -546,6 +548,7 @@ mod tests {
         Blake3, ChaCha20Poly1305, Signer, ed25519, handshake::sake::authentication::Authentication,
     };
     use commonware_macros::{select, test_group, test_traced};
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
         Stream, Supervisor as _, deterministic,
@@ -4541,7 +4544,7 @@ mod tests {
                 let identity = sake::Identity::new(key.public_key())
                     .with::<Blake3>(key, Authentication::<Chains>::default());
                 let handshake = SakeSips::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
-                    identity, bound, bound,
+                    identity, bound, bound, Sequential,
                 ));
                 let entry = handshake.sips::<ed25519::PublicKey, Blake3>(1);
                 let cfg = Config::local(

@@ -23,9 +23,18 @@ use commonware_cryptography_keccak::{Keccak256 as NativeKeccak256, Sha3_256 as N
 use commonware_cryptography_ml_dsa as ml_dsa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use commonware_cryptography_ml_kem::MlKem768;
-use commonware_runtime::{Error as RuntimeError, Runner as _, deterministic, mocks};
+use commonware_math::algebra::Random;
+use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
+use commonware_runtime::{
+    Error as RuntimeError, Runner as _, Supervisor as _, deterministic, mocks, tokio,
+};
+use commonware_utils::{NZUsize, sync::Mutex, test_rng};
+use futures::join;
 use rstest::rstest;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread::{self, ThreadId},
+};
 
 const SYNCHRONY_BOUND: Duration = Duration::from_secs(1);
 const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(1);
@@ -72,6 +81,7 @@ fn multi(name: Name, peer: u64, kinds: &[TestKind]) -> Sake<Name> {
         multi_identity(name, peer, kinds),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
+        Sequential,
     )
 }
 
@@ -126,7 +136,12 @@ fn endpoint<H: Hasher>(
     // Both peers use Ed25519 over X25519 and the same registry entry.
     let signer = ed25519::PrivateKey::from_seed(local);
     let identity = Identity::new(signer.public_key()).with::<H>(signer, X25519);
-    let transport = SakeCups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
+    let transport = SakeCups::new(Sake::new(
+        identity,
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+        Sequential,
+    ));
 
     // Only the V2 entry carries the peer's key.
     let suite = keyed_version.map_or_else(
@@ -184,6 +199,7 @@ fn test_suite_selects_transcript_hasher() {
         identity,
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
+        Sequential,
     ));
     let record = cups::Version::V1;
     let old = listener
@@ -672,7 +688,7 @@ impl Mode<Secret> for Counting {
     fn dial(
         &self,
         rng: &mut dyn CryptoRng,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
     ) -> (IoBuf, DialEnd<Secret>) {
         self.inner.dial(rng, session, key)
@@ -681,7 +697,7 @@ impl Mode<Secret> for Counting {
     fn listen(
         &self,
         rng: &mut dyn CryptoRng,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
     ) -> Result<(ListenEnd<Secret>, IoBuf), Error> {
@@ -797,6 +813,7 @@ fn holding(name: Name, peers: &[u64]) -> Sake<Name> {
         held_identity(name, peers),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
+        Sequential,
     )
 }
 
@@ -1098,7 +1115,7 @@ fn test_key_hash<H: Hasher>(#[case] _hasher: PhantomData<H>) {
 
     // Register the same key as a held signer and as a peer under a named entry.
     let identity: Identity<_> = Identity::new(0u64).with::<H>(signer, X25519);
-    let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+    let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE, Sequential);
     let suite = sake.named::<_, _, H>(X25519, 7).suite(&key);
     let mode = sake.identity().default_signer(&suite.id).unwrap();
     assert_eq!(mode.key().hash, expected);
@@ -1382,7 +1399,7 @@ fn test_dial_panics_on_an_own_suite_that_does_not_pair(#[case] suite: Suite, #[c
         let (_peer_sink, mut stream) = mocks::Channel::init();
         let identity = multi_identity(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1])
             .with::<Blake3>(ed25519::PrivateKey::from_seed(10), X25519);
-        let _ = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
+        let _ = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE, Sequential)
             .dial(
                 context,
                 b"sake",
@@ -1548,6 +1565,7 @@ fn stock<N>(name: N, peer: u64) -> Sake<N> {
         Identity::new(name).with::<Blake3>(ed25519::PrivateKey::from_seed(peer), X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
+        Sequential,
     )
 }
 
@@ -1692,6 +1710,7 @@ fn test_a_peer_is_keyed_per_configuration() {
             Identity::new(name(signer(0).public_key())).with::<Blake3>(signer(0), X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
+            Sequential,
         )
     };
 
@@ -1705,6 +1724,7 @@ fn test_a_peer_is_keyed_per_configuration() {
         Identity::new(name(signer(1).public_key())).with::<Blake3>(signer(1), X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
+        Sequential,
     );
     let (dialed, listened) = handshake(
         dialer(),
@@ -1740,6 +1760,7 @@ fn test_a_peer_is_keyed_per_configuration() {
                 .with::<Blake3>(signer(1), X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
+            Sequential,
         )
     };
     let v2_suite = Suite::named::<_, _, Blake3>(signer(0).public_key(), X25519, 0);
@@ -1761,6 +1782,7 @@ fn test_a_peer_is_keyed_per_configuration() {
             Identity::new(std_a.public_key()).with::<Blake3>(std_a, X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
+            Sequential,
         ),
         std_b.public_key(),
         v1_standard.clone(),
@@ -1768,6 +1790,7 @@ fn test_a_peer_is_keyed_per_configuration() {
             Identity::new(std_b.public_key()).with::<Blake3>(std_b, X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
+            Sequential,
         ),
         vec![v1_standard],
     );
@@ -1910,6 +1933,7 @@ fn test_listener_rejects_a_suite_it_does_not_accept(
 mod ml_kem_tests {
     use super::*;
     use commonware_codec::varint::UInt;
+    use commonware_parallel::Sequential;
 
     /// Returns the handshake of `peer` under `name` with an X25519 and a `kem` configuration
     /// for its Ed25519 key.
@@ -1920,6 +1944,7 @@ mod ml_kem_tests {
                 .with::<Blake3>(ed25519::PrivateKey::from_seed(peer), kem),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
+            Sequential,
         )
     }
 
@@ -2448,4 +2473,151 @@ fn test_listen_panics_on_an_unpaired_admission(#[case] peer: Suite, #[case] own:
             )
             .await;
     });
+}
+
+/// Schemes whose signatures cost differently must not share estimates. Keys of one configuration
+/// do.
+#[test]
+fn test_each_configuration_forks_the_strategy() {
+    let signer = ed25519::PrivateKey::from_seed;
+    let identity: Identity<_> = Identity::new(label(0))
+        .with::<Blake3>(signer(0), X25519)
+        .with::<Sha3_256>(signer(0), X25519)
+        .with::<Blake3>(signer(1), X25519);
+    let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE, Sequential);
+    let forks: Vec<_> = sake.strategies.iter().map(|(types, _)| *types).collect();
+    let blake3 = Id::of::<ed25519::PublicKey, X25519, Blake3>();
+    let sha3 = Id::of::<ed25519::PublicKey, X25519, Sha3_256>();
+    assert_eq!(forks, [blake3.types, sha3.types]);
+}
+
+/// Signs slowly with an Ed25519 key and records the threads that sign. A pool may run a job that
+/// is cheaper than its hand-off on the calling thread.
+#[derive(Clone)]
+struct Slow {
+    key: ed25519::PrivateKey,
+    threads: Arc<Mutex<Vec<ThreadId>>>,
+}
+
+impl Random for Slow {
+    fn random(rng: impl CryptoRng) -> Self {
+        Self {
+            key: ed25519::PrivateKey::random(rng),
+            threads: Arc::default(),
+        }
+    }
+}
+
+impl Signer for Slow {
+    type PublicKey = ed25519::PublicKey;
+    type Signature = ed25519::Signature;
+
+    fn public_key(&self) -> Self::PublicKey {
+        self.key.public_key()
+    }
+
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> Self::Signature {
+        self.threads.lock().push(thread::current().id());
+        thread::sleep(Duration::from_millis(20));
+        self.key.sign(namespace, message)
+    }
+}
+
+/// Refuses `stale` offers, then completes a handshake. Returns whether each side signed on the
+/// task's own thread.
+fn signs_on_task(version: KeyedVersion, stale: usize, strategy: impl Strategy) -> [bool; 2] {
+    tokio::Runner::default().start(|context| async move {
+        let signers = [0, 1].map(Slow::from_seed);
+        let [dialer, listener] = signers.clone().map(|signer| {
+            let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, X25519);
+            Sake::new(
+                identity,
+                SYNCHRONY_BOUND,
+                MAX_HANDSHAKE_AGE,
+                strategy.clone(),
+            )
+        });
+        let suite = dialer
+            .keyed::<ed25519::PublicKey, _, Blake3>(X25519, version)
+            .suite(&());
+
+        // The listener refuses an offer from the distant past before it signs anything.
+        for _ in 0..stale {
+            let offer = Context::<_, _, X25519, Blake3>::new(
+                b"strategy",
+                0,
+                0..1,
+                signers[0].key.clone(),
+                listener.name(),
+                version.into(),
+            );
+            let (_, syn) = dial_start(test_rng(), offer, Names::new(b"", b""));
+            let (mut sink, mut stream) = mocks::Channel::init();
+            let (mut reply, _replies) = mocks::Channel::init();
+            send_claim(&mut sink, &dialer.name(), None).await.unwrap();
+            let size = Syn::<ed25519::Signature, X25519>::SIZE;
+            send_frame(&mut sink, syn.encode(), frame_size(size))
+                .await
+                .unwrap();
+            let accepted = suite.clone();
+            let refused = listener
+                .clone()
+                .listen(
+                    context.child("stale"),
+                    b"strategy",
+                    |_| async { Admission::from(vec![(accepted, ())]) },
+                    &mut stream,
+                    &mut reply,
+                )
+                .await;
+            assert!(matches!(
+                refused,
+                Err(Error::HandshakeError(HandshakeError::InvalidTimestamp(..)))
+            ));
+        }
+
+        // Complete one handshake between the same peers.
+        let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();
+        let (mut listener_sink, mut dialer_stream) = mocks::Channel::init();
+        let (peer, accepted) = (listener.name(), suite.clone());
+        let (dialed, listened) = join!(
+            dialer.dial(
+                context.child("dialer"),
+                b"strategy",
+                peer,
+                suite,
+                None,
+                &mut dialer_stream,
+                &mut dialer_sink,
+            ),
+            listener.listen(
+                context.child("listener"),
+                b"strategy",
+                |_| async { Admission::from(vec![(accepted, ())]) },
+                &mut listener_stream,
+                &mut listener_sink,
+            ),
+        );
+        dialed.unwrap();
+        listened.unwrap();
+
+        // Each side signs once per handshake.
+        signers.map(|signer| {
+            let threads = signer.threads.lock();
+            assert_eq!(threads.len(), 1);
+            threads[0] == thread::current().id()
+        })
+    })
+}
+
+/// A slow signature must not hold the thread that runs other tasks, even after offers that the
+/// listener refuses cheaply.
+#[rstest]
+fn test_signing_runs_on_the_strategy(
+    #[values(KeyedVersion::V0, KeyedVersion::V1)] version: KeyedVersion,
+    #[values(0, 2, 20)] stale: usize,
+) {
+    let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+    assert_eq!(signs_on_task(version, stale, pool), [false, false]);
+    assert_eq!(signs_on_task(version, stale, Sequential), [true, true]);
 }

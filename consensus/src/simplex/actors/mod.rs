@@ -1,3 +1,4 @@
+mod offload;
 mod span;
 
 pub mod batcher;

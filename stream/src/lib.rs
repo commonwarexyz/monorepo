@@ -17,6 +17,7 @@ commonware_macros::stability_scope!(ALPHA {
 commonware_macros::stability_scope!(BETA {
     use commonware_codec::CodecFixedShared;
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Hasher};
+    use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
@@ -51,6 +52,7 @@ commonware_macros::stability_scope!(BETA {
     ///
     /// ```
     /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Keccak256, Signer as _, ed25519};
+    /// use commonware_parallel::Sequential;
     /// use commonware_stream::{SakeCups, cups, sake};
     /// use std::time::Duration;
     ///
@@ -59,7 +61,7 @@ commonware_macros::stability_scope!(BETA {
     ///     .with::<Blake3>(signer.clone(), sake::X25519)
     ///     .with::<Keccak256>(signer, sake::X25519);
     /// let transport: SakeCups<_, ChaCha20Poly1305> = SakeCups::new(
-    ///     sake::Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10)),
+    ///     sake::Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10), Sequential),
     /// );
     /// let first: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
     ///     transport.named(sake::X25519, 1, cups::Version::V1);
@@ -67,7 +69,7 @@ commonware_macros::stability_scope!(BETA {
     ///     sake::X25519, 2, cups::Version::V1,
     /// );
     /// ```
-    pub type SakeCups<N, C> = cups::Cups<sake::Sake<N>, C>;
+    pub type SakeCups<N, C, S = Sequential> = cups::Cups<sake::Sake<N, Secret, S>, C>;
 
     /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
     /// and the SAKE and CUPS versions to run with it.
@@ -101,7 +103,7 @@ commonware_macros::stability_scope!(BETA {
         }
     }
 
-    impl<N: CodecFixedShared + Clone + 'static, C: Cipher> SakeCups<N, C> {
+    impl<N: CodecFixedShared + Clone + 'static, C: Cipher, S: Strategy> SakeCups<N, C, S> {
         /// Creates a [named](sake::Named) SAKE V2 entry with transcript hasher `H` and
         /// record version `cups`.
         ///
@@ -157,6 +159,7 @@ commonware_macros::stability_scope!(BETA {
     ///
     /// ```
     /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
+    /// use commonware_parallel::Sequential;
     /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
     /// use std::time::Duration;
     ///
@@ -167,6 +170,7 @@ commonware_macros::stability_scope!(BETA {
     ///         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
     ///         Duration::from_secs(5),
     ///         Duration::from_secs(10),
+    ///         Sequential,
     ///     ),
     /// );
     ///

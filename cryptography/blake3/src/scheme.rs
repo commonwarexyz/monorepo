@@ -12,6 +12,7 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
+use core::num::NonZeroUsize;
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -101,6 +102,9 @@ impl XofReader for crate::OutputReader {
 }
 
 impl blake3::Backend for Blake3 {
+    // The widest kernel reduces two full vectors of chunks in one pass.
+    const MAX_GATHER_CHUNKS: NonZeroUsize = NonZeroUsize::new(2 * crate::simd::MAX_LANES).unwrap();
+
     fn start(offset: u64) -> Self {
         let mut state = Self::default();
         state.hasher.set_input_offset(offset);

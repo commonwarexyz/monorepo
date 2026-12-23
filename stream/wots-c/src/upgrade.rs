@@ -15,6 +15,7 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{ChainedSignature, WotsCBlake3W16};
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Error as RuntimeError, IoBufs, Runner as _, Sink, Stream as _, Supervisor as _,
     deterministic, mocks,
@@ -50,7 +51,7 @@ where
 {
     let identity = Identity::new(key(index)).with::<Blake3>(PrivateKey::from_seed(index), X25519);
     let bound = Duration::from_secs(10);
-    Sake::new(keys(identity), bound, bound)
+    Sake::new(keys(identity), bound, bound, Sequential)
 }
 
 /// Returns a node that also holds the `signing` keys for SIPS.

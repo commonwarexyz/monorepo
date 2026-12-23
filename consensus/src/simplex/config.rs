@@ -206,6 +206,9 @@ where
     pub track_historical_votes: bool,
 
     /// Strategy for parallel operations.
+    ///
+    /// The engine takes its own [`fork`](Strategy::fork), so engines whose schemes differ in cost
+    /// can be given the same strategy.
     pub strategy: T,
 
     /// Journal partition for this node and epoch. Give each listener its own partition too.

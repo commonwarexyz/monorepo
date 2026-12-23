@@ -33,10 +33,12 @@ use commonware_cryptography::{
 use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_p2p::Provider as _;
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic, mocks};
+use commonware_runtime::{
+    Clock as _, Handle, Runner as _, Strategizer as _, Supervisor as _, deterministic, mocks,
+};
 use commonware_stream::{Admission, Receiver as _, Sender as _, Upgrader as _, cups, sake};
 use commonware_stream_wots_c::Chains;
-use commonware_utils::{NZU64, channel::oneshot, test_rng};
+use commonware_utils::{NZU64, NZUsize, channel::oneshot, test_rng};
 use rstest::rstest;
 use std::{
     collections::BTreeSet,
@@ -239,6 +241,7 @@ impl World {
             network,
             listen,
             connections: self.connections.clone(),
+            compute_threads: NZUsize!(1),
             pause,
         };
         let (handle, started) = validator::start(context, config);
@@ -547,7 +550,7 @@ fn link_requires_traffic_in_both_directions() {
         let network = world.network(named);
         let node = |index| {
             Observed::new(
-                Keys::from_seed(index).handshake(),
+                Keys::from_seed(index).handshake(world.context.strategy(NZUsize!(1))),
                 &network,
                 world.connections.clone(),
             )
@@ -671,7 +674,7 @@ fn wots_c_requires_the_admitted_identity_pair() {
         let network = world.network(named);
         let node = |i| {
             Observed::new(
-                Keys::from_seed(i).handshake(),
+                Keys::from_seed(i).handshake(world.context.strategy(NZUsize!(1))),
                 &network,
                 world.connections.clone(),
             )

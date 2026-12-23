@@ -5,10 +5,10 @@
 //!
 //! # Prefetching
 //!
-//! Each call to [`Contiguous::prefetch`] has a page budget of half the page cache's Main capacity
-//! (rounded down, with a minimum of one page). Frame and offset pages share that budget. Frames
-//! whose offsets are already available go first. The journal skips ranges that exceed the budget
-//! and logs a warning if it skips pages.
+//! Each call to [`Contiguous::prefetch`] has a page budget that the page cache sets (see
+//! [`CacheRef::warm_limit`](commonware_runtime::buffer::paged::CacheRef::warm_limit)). Frame and
+//! offset pages share that budget. Frames whose offsets are already available go first. The
+//! journal skips ranges that exceed the budget and logs a warning if it skips pages.
 //!
 //! # Durability
 //!
@@ -2907,6 +2907,14 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// appended to the journal will be at this position.
     pub fn size(&self) -> u64 {
         self.0.size()
+    }
+
+    /// Return the exclusive end of the positions one replay handle covers from `position`,
+    /// whether or not they are written yet. A replay across it prepares another handle.
+    pub(crate) fn replay_boundary(&self, position: u64) -> u64 {
+        let items_per_blob = self.0.items_per_blob.get();
+        let blob = super::position_to_blob(position, items_per_blob);
+        super::blob_end_position(blob, items_per_blob, u64::MAX)
     }
 
     /// Prune items at positions strictly less than `min_position`.
