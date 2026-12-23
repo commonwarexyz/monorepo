@@ -123,6 +123,7 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 /// ```
 pub mod committees {
     use super::{Bls, Epoch, FnDsa, MlDsa};
+    use crate::wots;
     use commonware_cryptography::impl_certificate_indexed;
 
     impl_certificate_indexed!(
@@ -131,6 +132,7 @@ pub mod committees {
         MlDsa => MlDsa,
         FnDsa => FnDsa,
         Rekeyed => FnDsa,
+        WotsC => wots::Scheme,
     );
 }
 
@@ -142,6 +144,7 @@ pub mod committees {
 ///   MlDsa       ML-DSA-65            ML-DSA-65
 ///   FnDsa       FN-DSA-512           first FN-DSA-512 keys
 ///   Rekeyed     FN-DSA-512           second FN-DSA-512 keys
+///   WotsC       WOTS+C               per-epoch roots and SLH-DSA fallback keys
 /// ```
 ///
 /// The epoch of a certificate selects its committee ([Era::committee]). The bytes of the
@@ -152,14 +155,14 @@ pub use committees::{Certificate, Kind as Committee, Verifier};
 /// Cryptography of an epoch.
 ///
 /// ```text
-///                   Classical     MlDsa         FnDsa         Rekeyed       MlKem1024
-///   handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)
-///   key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024
-///   handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
-///   records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1
-///   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
-///   committee       Classical     MlDsa         FnDsa         Rekeyed       Rekeyed
-///   dissemination   Standard      Coding        Coding        Coding        Coding
+///                   Classical    MlDsa        FnDsa        Rekeyed      MlKem1024    WotsC
+///   handshake       SAKE V0      SAKE V2 (0)  SAKE V2 (1)  SAKE V2 (1)  SAKE V2 (2)  SAKE V2 (3)
+///   key exchange    X25519       ML-KEM-768   ML-KEM-768   ML-KEM-768   ML-KEM-1024  WOTS+C keys
+///   handshake key   Ed25519      ML-DSA-65    FN-DSA-512   FN-DSA-512'  FN-DSA-512'  SLH-DSA
+///   records         CUPS V0      CUPS V1      CUPS V1      CUPS V1      CUPS V1      SIPS
+///   certificates    BLS12-381    ML-DSA-65    FN-DSA-512   FN-DSA-512'  FN-DSA-512'  WOTS+C
+///   committee       Classical    MlDsa        FnDsa        Rekeyed      Rekeyed      WotsC
+///   dissemination   Standard     Coding       Coding       Coding       Coding       Coding
 /// ```
 ///
 /// `FN-DSA-512'` is the second FN-DSA-512 key of each node. `Rekeyed` changes the keys and keeps
@@ -176,16 +179,19 @@ pub enum Era {
     Rekeyed,
     /// The keys and certificates of [Self::Rekeyed] with handshakes over ML-KEM-1024.
     MlKem1024,
+    /// SLH-DSA identities and WOTS+C for records and consensus votes.
+    WotsC,
 }
 
 impl Era {
     /// Every era, in the order the network runs them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Classical,
         Self::MlDsa,
         Self::FnDsa,
         Self::Rekeyed,
         Self::MlKem1024,
+        Self::WotsC,
     ];
 
     /// Returns the era that follows this one, or `None` for the last.
@@ -195,7 +201,8 @@ impl Era {
             Self::MlDsa => Some(Self::FnDsa),
             Self::FnDsa => Some(Self::Rekeyed),
             Self::Rekeyed => Some(Self::MlKem1024),
-            Self::MlKem1024 => None,
+            Self::MlKem1024 => Some(Self::WotsC),
+            Self::WotsC => None,
         }
     }
 
@@ -206,6 +213,7 @@ impl Era {
             Self::MlDsa => Committee::MlDsa,
             Self::FnDsa => Committee::FnDsa,
             Self::Rekeyed | Self::MlKem1024 => Committee::Rekeyed,
+            Self::WotsC => Committee::WotsC,
         }
     }
 
@@ -213,7 +221,9 @@ impl Era {
     pub const fn dissemination(self) -> Dissemination {
         match self {
             Self::Classical => Dissemination::Standard,
-            Self::MlDsa | Self::FnDsa | Self::Rekeyed | Self::MlKem1024 => Dissemination::Coding,
+            Self::MlDsa | Self::FnDsa | Self::Rekeyed | Self::MlKem1024 | Self::WotsC => {
+                Dissemination::Coding
+            }
         }
     }
 
@@ -225,6 +235,7 @@ impl Era {
             Self::FnDsa => 2,
             Self::Rekeyed => 3,
             Self::MlKem1024 => 4,
+            Self::WotsC => 5,
         }
     }
 
@@ -236,6 +247,7 @@ impl Era {
             2 => Some(Self::FnDsa),
             3 => Some(Self::Rekeyed),
             4 => Some(Self::MlKem1024),
+            5 => Some(Self::WotsC),
             _ => None,
         }
     }
@@ -256,13 +268,13 @@ pub enum Dissemination {
     Coding,
 }
 
-/// Supplies marshal with the verifier of each epoch: one constant provider for each
-/// [Committee], selected by the committee the schedule names for the epoch.
+/// The schedule selects one verifier per epoch. Only WOTS+C needs fresh roots each epoch.
 pub type Provider = committees::Provider<
     ConstantProvider<Bls, Epoch>,
     ConstantProvider<MlDsa, Epoch>,
     ConstantProvider<FnDsa, Epoch>,
     ConstantProvider<FnDsa, Epoch>,
+    crate::wots::Committees,
 >;
 
 /// Erasure coding scheme used by `marshal::coding` epochs.
@@ -535,12 +547,14 @@ mod tests {
                 Committee::FnDsa,
                 Committee::Rekeyed,
                 Committee::Rekeyed,
+                Committee::WotsC,
             ]
         );
         assert_eq!(
             Era::ALL.map(Era::dissemination),
             [
                 Dissemination::Standard,
+                Dissemination::Coding,
                 Dissemination::Coding,
                 Dissemination::Coding,
                 Dissemination::Coding,
