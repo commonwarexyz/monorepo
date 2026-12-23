@@ -90,56 +90,45 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
 #[derive(Clone)]
 pub(super) struct Verifier<C: Fixture>(Generic<C>, VerificationGate);
 
-type VerificationRelease = oneshot::Receiver<Result<(), InvalidLqc>>;
+/// A paused certificate and the verdict that releases it.
+type Paused = (CertificateId<D>, oneshot::Receiver<Result<(), InvalidLqc>>);
 
-/// The L-QC a pause holds, any when `None`, and the verdict that releases it.
-type Pause = (Option<CertificateId<D>>, VerificationRelease);
-
-/// Lets a test pause the next L-QC verification and count the verifications started.
+/// Lets a test pause the next verification of one L-QC and count the verifications started.
+///
+/// Marshal also verifies proofs a test did not ask for, such as the answer to its own request after
+/// a quiet period, so a test names the L-QC it pauses and counts.
 #[derive(Clone, Default)]
 pub(super) struct VerificationGate {
-    next: Arc<Mutex<Option<Pause>>>,
+    paused: Arc<Mutex<Option<Paused>>>,
     started: Arc<Mutex<HashMap<CertificateId<D>, usize>>>,
 }
 
 impl VerificationGate {
-    /// Pauses the next verification until the returned sender delivers its verdict.
-    #[cfg(test)]
-    pub(super) fn pause(&self) -> oneshot::Sender<Result<(), InvalidLqc>> {
-        self.arm(None)
-    }
-
-    /// Pauses the next verification of `id` until the returned sender delivers its verdict.
-    pub(super) fn pause_for(
-        &self,
-        id: CertificateId<D>,
-    ) -> oneshot::Sender<Result<(), InvalidLqc>> {
-        self.arm(Some(id))
-    }
-
-    fn arm(&self, id: Option<CertificateId<D>>) -> oneshot::Sender<Result<(), InvalidLqc>> {
+    /// Pauses the next verification of certificate `id` until the returned sender delivers its
+    /// verdict.
+    pub(super) fn pause(&self, id: CertificateId<D>) -> oneshot::Sender<Result<(), InvalidLqc>> {
         let (sender, receiver) = oneshot::channel();
-        *self.next.lock() = Some((id, receiver));
+        *self.paused.lock() = Some((id, receiver));
         sender
     }
 
-    /// Returns how many verifications have started.
+    /// Returns how many verifications of certificate `id` have started.
+    pub(super) fn started(&self, id: CertificateId<D>) -> usize {
+        self.started.lock().get(&id).copied().unwrap_or(0)
+    }
+
+    /// Returns how many verifications of any L-QC have started.
     #[cfg(test)]
-    pub(super) fn started(&self) -> usize {
+    pub(super) fn total(&self) -> usize {
         self.started.lock().values().sum()
     }
 
-    /// Returns how many verifications of `id` have started.
-    pub(super) fn started_for(&self, id: &CertificateId<D>) -> usize {
-        self.started.lock().get(id).copied().unwrap_or(0)
-    }
-
     /// Counts a verification of `id` and takes the pause armed for it.
-    fn start(&self, id: CertificateId<D>) -> Option<VerificationRelease> {
+    fn start(&self, id: CertificateId<D>) -> Option<oneshot::Receiver<Result<(), InvalidLqc>>> {
         *self.started.lock().entry(id).or_default() += 1;
-        self.next
+        self.paused
             .lock()
-            .take_if(|(paused, _)| paused.is_none_or(|paused| paused == id))
+            .take_if(|(paused, _)| *paused == id)
             .map(|(_, release)| release)
     }
 }
@@ -1122,12 +1111,12 @@ mod tests {
     fn a_pause_for_a_certificate_holds_only_its_verification() {
         let (id, other) = ids();
         let gate = VerificationGate::default();
-        let _release = gate.pause_for(id);
+        let _release = gate.pause(id);
         assert!(gate.start(other).is_none());
         assert!(gate.start(id).is_some());
         assert!(gate.start(id).is_none());
-        assert_eq!((gate.started_for(&id), gate.started_for(&other)), (2, 1));
-        assert_eq!(gate.started(), 3);
+        assert_eq!((gate.started(id), gate.started(other)), (2, 1));
+        assert_eq!(gate.total(), 3);
     }
 
     #[test]

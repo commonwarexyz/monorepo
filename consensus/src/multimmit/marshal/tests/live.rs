@@ -92,10 +92,10 @@ async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
     let expected = &harness.script.views[view].lqc;
     let id = expected.id::<Sha256>();
     let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
-    let release = gate.pause_for(id);
+    let release = gate.pause(id);
     let mut first = Box::pin(mailbox.fetch_certificate(id));
     assert!(futures::poll!(&mut first).is_pending());
-    while gate.started_for(&id) == 0 {
+    while gate.started(id) == 0 {
         harness.settle(Duration::from_millis(5)).await;
     }
     drop(first);
@@ -105,7 +105,7 @@ async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
     let mut replacement = Box::pin(mailbox.fetch_certificate(id));
     assert!(futures::poll!(&mut replacement).is_pending());
     mailbox.progress().await.unwrap();
-    assert_eq!(gate.started_for(&id), 1);
+    assert_eq!(gate.started(id), 1);
     if invalid {
         harness.start(2).await;
         seed_holder(harness, 2).await;
@@ -114,7 +114,7 @@ async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
         .send(if invalid { Err(Rejected) } else { Ok(()) })
         .unwrap();
     assert_eq!(replacement.await.unwrap(), harness.script.views[view].lqc);
-    assert_eq!(gate.started_for(&id), 1 + usize::from(invalid));
+    assert_eq!(gate.started(id), 1 + usize::from(invalid));
 }
 
 /// Stages and proves every view on `node`, then waits until it delivers the whole script.
@@ -250,6 +250,13 @@ pub(crate) fn exercise(input: &[u8]) {
                 harness.script.views[0].ordered().len()
             }
             Some(view) => {
+                // Consensus reports nothing yet, so a long enough wait makes marshal ask peers for a
+                // newer proof while the certificate fetch runs.
+                if flags & 16 != 0 {
+                    harness
+                        .settle(Duration::from_millis(8 * u64::from(schedule.byte())))
+                        .await;
+                }
                 resolve(&mut harness, view, flags & 8 != 0, schedule.byte()).await;
                 harness.refuse_proofs(1, None);
                 0
@@ -317,15 +324,12 @@ fn an_unresolved_proof_never_blocks_its_only_supplier() {
         }
         seed_holder(&harness, 0).await;
         let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
-        gate.pause().send(Err(Unresolved)).unwrap();
         let expected = Arc::clone(&harness.script.views[0].lqc);
-        let fetched = harness
-            .mailbox(1)
-            .fetch_certificate(expected.id::<Sha256>())
-            .await
-            .unwrap();
+        let id = expected.id::<Sha256>();
+        gate.pause(id).send(Err(Unresolved)).unwrap();
+        let fetched = harness.mailbox(1).fetch_certificate(id).await.unwrap();
         assert_eq!(fetched, expected);
-        assert!(gate.started() > 1);
+        assert!(gate.started(id) > 1);
         assert!(harness.blocked().await.is_empty());
     });
 }
@@ -337,6 +341,9 @@ fn live_schedules_cover_retry_install_and_interrupted_append() {
         &[11, 1, 2, 3],
         &[7, 3, 0, 2, 1],
         &[0xc0, 1, 0],
+        // A quiet-period proof is verified while the requested certificate is.
+        &[24, 230, 0],
+        &[17, 230, 0],
     ] {
         exercise(seed);
     }
@@ -362,17 +369,17 @@ fn a_refused_proof_of_the_target_leaves_its_fetch_counts_exact() {
         // carries the first view's L-QC. The refused proof neither starts a verification nor
         // takes the pause armed for the fetch.
         let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
-        let release = gate.pause_for(id);
+        let release = gate.pause(id);
         harness.settle(Duration::from_secs(3)).await;
         assert!(harness.refused_proofs(1) > 0);
-        assert_eq!(gate.started_for(&id), 0);
+        assert_eq!(gate.started(id), 0);
 
         // The fetch takes the pause. While it is held, peers keep offering the refused proof,
         // and a replacement caller joins the running verification instead of fetching again.
         let mailbox = harness.mailbox(1);
         let mut first = Box::pin(mailbox.fetch_certificate(id));
         assert!(futures::poll!(&mut first).is_pending());
-        while gate.started_for(&id) == 0 {
+        while gate.started(id) == 0 {
             harness.settle(Duration::from_millis(5)).await;
         }
         drop(first);
@@ -382,12 +389,12 @@ fn a_refused_proof_of_the_target_leaves_its_fetch_counts_exact() {
         assert!(futures::poll!(&mut replacement).is_pending());
         harness.settle(Duration::from_millis(500)).await;
         assert!(harness.refused_proofs(1) > refused);
-        assert_eq!(gate.started_for(&id), 1);
+        assert_eq!(gate.started(id), 1);
 
         release.send(Ok(())).unwrap();
         assert_eq!(replacement.await.unwrap(), expected);
         harness.settle(Duration::from_millis(500)).await;
-        assert_eq!(gate.started_for(&id), 1);
+        assert_eq!(gate.started(id), 1);
     });
 }
 
