@@ -75,7 +75,7 @@ mod store;
 #[cfg(any(test, feature = "fuzz"))]
 mod tests;
 #[cfg(feature = "fuzz")]
-pub(crate) use tests::{delivery, live};
+pub(crate) use tests::{delivery, faulty, live};
 mod types;
 mod verifier;
 mod wire;

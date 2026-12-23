@@ -164,6 +164,7 @@ floor. Assembly can produce an L-QC later.
 
 **Integration tests**
 
+- `multimmit::marshal::tests::faulty::tests::a_vote_shown_only_in_v_qcs_stops_no_finality`
 - `multimmit::tests::finality_keeps_pace_with_production`
 - `multimmit::twins::scripted::twin_halves_equivocate_without_extra_weight`
 - `multimmit::twins::scripted::well_disseminated_block_survives_byzantine_leader_censorship`
@@ -527,6 +528,9 @@ replay before beginning a new generation. See [Resource bounds].
 - `multimmit::tests::checkpoint_compaction_soak_survives_a_bounded_restart`
 - `multimmit::tests::seed_swept_jittered_cluster_stays_live`
 - `multimmit::actors::voter::tests::recovery::repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded`
+- `multimmit::marshal::tests::faulty::tests::copies_of_one_statement_stop_no_view`
+- `multimmit::marshal::tests::faulty::tests::votes_for_unknown_leaders_and_replays_stop_no_view`
+- `multimmit::marshal::tests::faulty::tests::two_faulty_validators_stop_nothing_together`
 
 ### Retirement
 
@@ -582,6 +586,8 @@ their highest durable one. Request and retry state is volatile.
 - `multimmit::tests::a_nullified_gap_does_not_strand_the_committee`
 - `multimmit::tests::validators_that_skipped_views_still_prove_the_run_before_them`
 - `multimmit::tests::a_validator_away_past_retention_restores_finality`
+- `multimmit::marshal::tests::faulty::tests::an_abstaining_validator_lets_a_stranded_node_return`
+- `multimmit::marshal::tests::faulty::tests::forged_answers_let_a_restarted_node_return`
 - `multimmit::tests::resolver_recovers_exact_view_proof_after_rearmed_restart`
 - `multimmit::tests::a_validator_recovers_the_certificate_of_a_placed_payment_tip`
 - `multimmit::tests::validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstrap`
@@ -855,6 +861,8 @@ Only the contiguous acknowledged prefix advances the cut, one Meta write at a ti
 
 **Integration tests**
 
+- `multimmit::marshal::tests::faulty::tests::relabelled_blocks_stop_no_delivery`
+- `multimmit::marshal::tests::faulty::tests::stale_answers_let_a_marshal_follow_without_its_engine`
 - `multimmit::marshal::tests::scenarios::a_restart_redelivers_only_after_the_durable_acknowledgement`
 - `multimmit::marshal::tests::delivery::split_validator_delivery_replays_only_unacknowledged_indices`
 - `multimmit::marshal::tests::scenarios::crashes_during_catch_up_never_change_the_stream`
@@ -1053,6 +1061,19 @@ the node had received by then, including proofs it fetched through the resolver.
 An input can finish without exposing a conflict. A separate test checks that the observer
 blocks a proven signer exactly once. These checks cover [P-ACCT-1], the consensus part of
 [P-CONS-1], [P-TIPS-1], [P-LEAD-1], [P-LIVE-1], and Lemma 6.
+
+### `multimmit_faulty`
+
+The largest faulty minority follows drawn policies until the run ends, so no check relies on
+those validators stopping. Every honest node must keep raising its view, its finality floor, the
+view it holds an L-QC for and its delivered index, including a node that fell behind. The peak of
+each count in the engine's inspection may not grow with the length of the run, and Marshal must
+stay within its limits. After the producers stop, every node delivers every block they built.
+
+The mock suite signs, so nothing here tests a signature scheme. The faulty validator can issue any
+number of valid signatures for one statement. It never proposes a leader block or produces a
+transaction block. `multimmit_twins` covers both. These checks cover [P-CONS-1], [P-BND-1],
+[P-RES-1], [P-MDEL-1], and [P-MBOUND-1].
 
 ### Machine and engine recovery
 

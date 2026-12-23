@@ -11,7 +11,10 @@ use crate::{
         },
         mocks::{
             Committee, Fixture, FnDsa,
-            cluster::{BOUNDED_QUOTA, link_all, start_network},
+            cluster::{
+                BOUNDED_QUOTA, MARSHAL_BROADCAST_CHANNEL, MARSHAL_RESOLVER_CHANNEL, link_all,
+                start_network,
+            },
         },
         scheme::Generic,
         types::{
@@ -55,11 +58,6 @@ pub(super) const CHAINS: usize = 2;
 
 /// Participants of every scripted committee.
 pub(super) const PARTICIPANTS: u32 = 6;
-
-// Marshal's resolver and broadcast channels. Consensus owns the four lower channels when both
-// share a network.
-const RESOLVER_CHANNEL: u64 = 4;
-const BROADCAST_CHANNEL: u64 = 5;
 
 // Wait helpers poll every `WAIT_STEP` and panic after `WAIT_STEPS` polls.
 const WAIT_STEPS: usize = 4_000;
@@ -422,7 +420,6 @@ impl<C: Fixture> Consumer for Receiving<C> {
 pub(super) struct Node<C: Fixture> {
     pub(super) mailbox: TestMailbox<C>,
     pub(super) bridge: Bridge<Sha256, C, TestBody>,
-    #[cfg(test)]
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
     #[cfg(test)]
     pub(super) relay: crate::multimmit::marshal::Relay<D, ed25519::PublicKey>,
@@ -907,11 +904,11 @@ impl<C: Fixture> Harness<C> {
         let identity = self.identities[index].clone();
         let control = self.oracle.control(identity.clone());
         let resolver_network = control
-            .register(RESOLVER_CHANNEL, BOUNDED_QUOTA)
+            .register(MARSHAL_RESOLVER_CHANNEL, BOUNDED_QUOTA)
             .await
             .unwrap();
         let broadcast_network = control
-            .register(BROADCAST_CHANNEL, BOUNDED_QUOTA)
+            .register(MARSHAL_BROADCAST_CHANNEL, BOUNDED_QUOTA)
             .await
             .unwrap();
         let (broadcast_engine, buffer) = buffered::Engine::new(
@@ -998,7 +995,6 @@ impl<C: Fixture> Harness<C> {
             #[cfg(test)]
             reads,
             mailbox,
-            #[cfg(test)]
             buffer,
             #[cfg(test)]
             relay,
@@ -1147,7 +1143,6 @@ impl<C: Fixture> Harness<C> {
     }
 
     /// Broadcasts `block` from node `index` to every peer.
-    #[cfg(test)]
     pub(super) fn broadcast(&self, index: usize, block: &Arc<TestBlock>) {
         use commonware_broadcast::Broadcaster as _;
         let buffer = self.nodes[index]
