@@ -1226,6 +1226,12 @@ fn a_member_cannot_outgrow_its_generations() {
                 Err(Error::Exhausted)
             ));
         }
+        // An impossible reservation must not burn the two remaining control keys.
+        assert_eq!(session.issuer.reserve(2, true).await.unwrap().len(), 2);
+        assert!(matches!(
+            session.issuer.reserve(1, true).await,
+            Err(Error::Exhausted)
+        ));
         assert!(service.now_or_never().is_none());
     });
 }
@@ -2014,7 +2020,7 @@ fn end_service(end: fn(&deterministic::Context)) -> (Error, Result<(), commonwar
         .unwrap();
         let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
         let service = actor.start_local();
-        let mut keys = std::pin::pin!(session.issuer.reserve(usize::MAX, false));
+        let mut keys = std::pin::pin!(session.issuer.reserve(E::SLOTS, false));
         assert!(futures::poll!(&mut keys).is_pending());
         end(&ctx);
         let Err(error) = keys.await else {
@@ -2077,5 +2083,251 @@ fn start_local_serves_installed_manifests_and_rejects_missing() {
         mailbox.install(manifest).await.unwrap();
         mailbox.ensure(a, Participant::new(0), id).await.unwrap();
         assert!(catalog.contains(Participant::new(0), id));
+    });
+}
+
+#[test]
+fn prepare_worker_panic_fences_signers_instead_of_closing() {
+    #[derive(Clone, Debug)]
+    struct PanickingStrategy;
+
+    impl commonware_parallel::Strategy for PanickingStrategy {
+        fn spawn<F, T>(
+            &self,
+            _len: usize,
+            _f: F,
+        ) -> impl core::future::Future<Output = T> + Send + 'static + use<F, T>
+        where
+            F: FnOnce(Self) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            async move { panic!("injected prepare panic") }
+        }
+
+        fn run<R, SEQ, PAR>(&self, _len: usize, _serial: SEQ, _parallel: PAR) -> R
+        where
+            R: Send,
+            SEQ: FnOnce() -> R + Send,
+            PAR: FnOnce() -> R + Send,
+        {
+            panic!("injected prepare panic")
+        }
+
+        fn try_run<R, E, SEQ, PAR>(&self, _len: usize, _serial: SEQ, _parallel: PAR) -> Result<R, E>
+        where
+            R: Send,
+            E: Send,
+            SEQ: FnOnce() -> Result<R, E> + Send,
+            PAR: FnOnce() -> Result<R, E> + Send,
+        {
+            panic!("injected prepare panic")
+        }
+
+        fn fold_init<I, INIT, T, R, ID, F, RD>(
+            &self,
+            _iter: I,
+            _init: INIT,
+            _identity: ID,
+            _fold_op: F,
+            _reduce_op: RD,
+        ) -> R
+        where
+            I: IntoIterator<Item: Send>,
+            INIT: Fn() -> T + Send + Sync,
+            T: Send,
+            R: Send,
+            ID: Fn() -> R + Send + Sync,
+            F: Fn(R, &mut T, I::Item) -> R + Send + Sync,
+            RD: Fn(R, R) -> R + Send + Sync,
+        {
+            panic!("injected prepare panic")
+        }
+
+        fn try_fold<I, R, E, ID, F, RD>(
+            &self,
+            _iter: I,
+            _identity: ID,
+            _fold_op: F,
+            _reduce_op: RD,
+        ) -> Result<R, E>
+        where
+            I: IntoIterator<Item: Send>,
+            R: Send,
+            E: Send,
+            ID: Fn() -> R + Send + Sync,
+            F: Fn(R, I::Item) -> Result<R, E> + Send + Sync,
+            RD: Fn(R, R) -> R + Send + Sync,
+        {
+            panic!("injected prepare panic")
+        }
+
+        fn join<A, B, RA, RB>(&self, _a: A, _b: B) -> (RA, RB)
+        where
+            A: FnOnce() -> RA + Send,
+            B: FnOnce() -> RB + Send,
+            RA: Send,
+            RB: Send,
+        {
+            panic!("injected prepare panic")
+        }
+
+        fn sort_by<T, C>(&self, _slice: &mut [T], _compare: C)
+        where
+            T: Send,
+            C: Fn(&T, &T) -> core::cmp::Ordering + Send + Sync,
+        {
+            panic!("injected prepare panic")
+        }
+    }
+
+    let config = deterministic::Config::new()
+        .with_timeout(Some(Duration::from_secs(10)))
+        .with_catch_panics(true);
+    deterministic::Runner::new(config).start(|mut ctx| async move {
+        let authority = Authority::from_seed(92);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(id(1), initial.registration(&authority))];
+        let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster).unwrap();
+        let (actor, _) = Actor::open(
+            ctx.child("service"),
+            self::config("worker_panic"),
+            catalog,
+            PanickingStrategy,
+        )
+        .await
+        .unwrap();
+        let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
+        let service = actor.start_local();
+        let Err(err) = session.issuer.reserve(E::SLOTS, false).await else {
+            panic!("panicking prepare worker must fail reservation");
+        };
+        assert!(matches!(err, Error::Fenced));
+        assert!(matches!(
+            service.await,
+            Err(commonware_runtime::Error::Exited)
+        ));
+    });
+}
+
+#[test]
+fn lacks_evidence_and_preflights_reject_subquorum_or_short_bitmap_certificates() {
+    runner().start(|mut ctx| async move {
+        let peers: Vec<_> = (1..=4).map(id).collect();
+        let mut roster = Vec::new();
+        let mut initial_signer = None;
+        for (i, peer) in peers.iter().enumerate() {
+            let key = Authority::from_seed(100 + i as u64);
+            let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+            roster.push((peer.clone(), initial.registration(&key)));
+            if i == 0 {
+                initial_signer = Some((key, initial));
+            }
+        }
+        let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
+        let verifier = S::verifier(Arc::clone(&catalog)).unwrap();
+        let (actor, mailbox) = Actor::open(
+            ctx.child("actor"),
+            config("shape"),
+            Arc::clone(&catalog),
+            Sequential,
+        )
+        .await
+        .unwrap();
+        let (key, initial) = initial_signer.unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let _service = actor.start_local();
+        let signer = S::signer(session).unwrap();
+        let proposal = consensus_simplex::types::Proposal::new(
+            Round::new(EPOCH, View::new(1)),
+            View::zero(),
+            Digest([7; 32]),
+        );
+        let mut sig = commonware_cryptography::certificate::Signer::sign(
+            &signer,
+            Subject::Notarize {
+                proposal: &proposal,
+            },
+        )
+        .unwrap()
+        .signature
+        .get()
+        .unwrap()
+        .clone();
+        // Point at an unknown forest so missing-evidence checks are exercised.
+        sig.forest = Digest([99; 32]);
+
+        // 1-of-4 is below N3f1 quorum (3) even with a full-width bitmap.
+        let subquorum = Certificate::new(
+            Signers::new(4, [Participant::new(0)]).unwrap(),
+            vec![sig.clone().into()],
+        );
+        assert!(!verifier.lacks_evidence(&subquorum));
+        assert_eq!(
+            crate::repair::refusal(&verifier, &subquorum),
+            Outcome::Invalid
+        );
+
+        // Short 3-bit bitmap carrying 3 signatures still fails exact committee width (4).
+        let short_bitmap = Certificate::new(
+            Signers::new(
+                3,
+                [
+                    Participant::new(0),
+                    Participant::new(1),
+                    Participant::new(2),
+                ],
+            )
+            .unwrap(),
+            vec![sig.clone().into(), sig.clone().into(), sig.into()],
+        );
+        assert!(!verifier.lacks_evidence(&short_bitmap));
+        assert_eq!(
+            crate::repair::refusal(&verifier, &short_bitmap),
+            Outcome::Invalid
+        );
+
+        let marshal_check = S::marshal::<Digest>(mailbox.clone());
+        let key = handler::Key::Notarized {
+            round: proposal.round,
+        };
+        for bad in [subquorum, short_bitmap] {
+            let bytes = consensus_simplex::types::Finalization::<S, Digest> {
+                proposal: proposal.clone(),
+                certificate: bad,
+            }
+            .encode();
+            assert!(marshal_check(&peers[0], &key, &bytes).is_none());
+        }
+    });
+}
+
+#[test]
+fn repair_with_timeout_returns_unresolved_without_waiting_for_slow_repair() {
+    runner().start(|ctx| async move {
+        let (handler::Receiver { mut deliveries, .. }, consumer) =
+            handler::init(ctx.child("marshal"), NZUsize!(4));
+        let check: Preflight<P, handler::Key<Digest>> =
+            Box::new(|_, _, _| Some(RepairCheck::Pending(Box::pin(std::future::pending()))));
+        let mut repair = Repair::new(ctx.child("repair"), consumer, check)
+            .with_timeout(Duration::from_millis(50));
+        let delivery = Delivery {
+            key: handler::Key::Notarized {
+                round: Round::new(EPOCH, View::new(1)),
+            },
+            subscribers: non_empty_vec![(
+                handler::Annotation::Notarization {
+                    round: Round::new(EPOCH, View::new(1)),
+                },
+                tracing::Span::none()
+            )],
+        };
+        let start = ctx.current();
+        let outcome = repair
+            .deliver(delivery, (id(1), bytes::Bytes::from_static(b"cold")))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Unresolved);
+        assert!(ctx.current().duration_since(start).unwrap() >= Duration::from_millis(50));
+        assert!(deliveries.try_recv().is_err());
     });
 }

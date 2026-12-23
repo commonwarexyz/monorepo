@@ -28,12 +28,7 @@ use commonware_cryptography_wots_c::{
     consensus::{EpochConfig, VoteSignature, refresh},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{
-    Faults, Participant, Widen,
-    iter::NonEmpty,
-    ordered::{Quorum, Set},
-    sync::Mutex,
-};
+use commonware_utils::{Faults, Participant, Widen, iter::NonEmpty, ordered::Set, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{fmt, sync::Arc};
 
@@ -221,16 +216,19 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         matches!(self.signing, Signing::Reserved(_))
     }
 
+    /// Returns whether `cert` matches this role's committee width, signature
+    /// count and quorum threshold.
+    pub(crate) fn valid_certificate_shape(&self, cert: &Certificate<E, V>) -> bool {
+        super::gate::valid_certificate_shape::<R::Faults, _, _, _>(self.participants(), cert)
+    }
+
     fn stage_certificate<'a, D: Digest>(
         &self,
         subject: &R::Subject<'_, D>,
         cert: &'a Certificate<E, V>,
         items: &mut Vec<VerifyItem<'a, E, V>>,
     ) -> bool {
-        if cert.signers().len() != self.participants().len()
-            || cert.signers().count() != cert.signatures().len()
-            || cert.signatures().len() < self.participants().quorum::<R::Faults>() as usize
-        {
+        if !self.valid_certificate_shape(cert) {
             return false;
         }
         let start = items.len();
@@ -322,7 +320,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Verifier for Scheme<P, E
 
     fn lacks_evidence(&self, certificate: &Self::Certificate) -> bool {
         let mut refs = References::default();
-        refs.certificate(certificate).is_ok()
+        self.valid_certificate_shape(certificate)
+            && refs.certificate(certificate).is_ok()
             && self.catalog.classify(&mut refs) == RepairStatus::Unavailable
     }
 

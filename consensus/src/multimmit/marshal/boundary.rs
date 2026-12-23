@@ -443,9 +443,25 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
         strategy: &impl Strategy,
     ) -> Result<Boundary<H, S>, TransitionError> {
         let (closing, proof) = self.answer().open::<H, S, N>(close, witness.clone())?;
-        let closing = self.closing(closing, rng, strategy)?;
         let unverified =
             TransitionError::unverified::<H, N>(&self.next, || Artifact::Lqc(proof.clone()));
+        let closing = match self.closing(closing, rng, strategy) {
+            Ok(closing) => closing,
+            Err(TransitionError::Missing) => {
+                // A proven mismatch in the witness takes precedence over missing
+                // closing material so faulty suppliers remain attributable.
+                if unverified == TransitionError::Proof
+                    && self
+                        .next
+                        .verify_standalone_lqc::<H>(rng, &proof, strategy)
+                        .is_none()
+                {
+                    return Err(TransitionError::Proof);
+                }
+                return Err(TransitionError::Missing);
+            }
+            Err(err) => return Err(err),
+        };
         self.next
             .verify_standalone_lqc::<H>(rng, &proof, strategy)
             .ok_or(unverified)?;

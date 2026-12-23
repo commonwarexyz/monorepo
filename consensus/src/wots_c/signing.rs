@@ -69,7 +69,7 @@ impl<E: EpochConfig, V: Variant> Registration<E, V> {
                     .shared(true)
                     .spawn(move |mut rng| async move { Initial::generate(&mut rng, &strategy) })
                     .await
-                    .map_err(|_| Error::Closed)?;
+                    .map_err(handle_error)?;
                 let registration = initial.registration(authority);
                 let record = Private::Registered(initial.seed, registration.clone());
                 store.put_sync(Unit, record).await?;
@@ -133,7 +133,7 @@ async fn restore<C: Context + Spawner, E: EpochConfig, V: Variant>(
         .shared(true)
         .spawn(move |_| async move { seed.expose(|s| Tree::resume(*s, roots, next)) })
         .await
-        .map_err(|_| Error::Closed)?
+        .map_err(handle_error)?
         .ok_or(Error::Fenced)
 }
 
@@ -169,9 +169,25 @@ impl<E: EpochConfig, V: Variant> Active<E, V> {
         self.end.min(self.limit(control)).min(self.tree.prepared())
     }
 
+    /// Upper bound on slots eligible for `control` remaining across the active
+    /// forest and every unspent successor generation.
+    const fn max_remaining(&self, control: bool) -> usize {
+        let limit = self.limit(control);
+        let current = limit.saturating_sub(self.tree.next());
+        current.saturating_add((self.successors as usize).saturating_mul(limit))
+    }
+
     /// Returns whether no slot can become available again this epoch.
     const fn is_spent(&self, control: bool) -> bool {
         self.successors == 0 && self.tree.next() >= self.limit(control)
+    }
+}
+
+fn handle_error(err: commonware_runtime::Error) -> Error {
+    if err.is_closed_or_aborted() {
+        Error::Closed
+    } else {
+        Error::Fenced
     }
 }
 
@@ -189,10 +205,23 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         &self,
         count: usize,
         control: bool,
+        store: impl FnMut(Key<E, V>),
+    ) -> Result<usize, Error> {
+        self.take_inner(count, control, false, store)
+    }
+
+    fn take_inner(
+        &self,
+        count: usize,
+        control: bool,
+        check_capacity: bool,
         mut store: impl FnMut(Key<E, V>),
     ) -> Result<usize, Error> {
         let mut active = self.active.lock();
         active.check_running(&self.refill)?;
+        if check_capacity && count > active.max_remaining(control) {
+            return Err(Error::Exhausted);
+        }
         let end = active.available_end(control);
         let remaining = end.saturating_sub(active.tree.next());
         let granted = count.min(remaining);
@@ -239,7 +268,7 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         let mut progress = self.progress.clone();
         let mut keys = Vec::with_capacity(count.min(E::SLOTS));
         while keys.len() < count {
-            if self.take(count - keys.len(), control, |key| keys.push(key))? == 0 {
+            if self.take_inner(count - keys.len(), control, true, |key| keys.push(key))? == 0 {
                 if self.active.lock().is_spent(control) {
                     return Err(Error::Exhausted);
                 }
@@ -580,7 +609,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
             }
             let build = self.prepare(context.child("prepare"), strategy.clone(), successor);
             let mut publishing = pin!(async {
-                let Some(prepared) = build.await.map_err(|_| Error::Closed)?? else {
+                let Some(prepared) = build.await.map_err(handle_error)?? else {
                     return pending().await;
                 };
                 prepared.publish(&publisher).await

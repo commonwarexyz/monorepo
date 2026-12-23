@@ -60,7 +60,7 @@ pub trait Repairable: Consumer<Value = Bytes> {
 commonware_macros::stability_scope!(ALPHA {
     use commonware_macros::select;
     use commonware_utils::channel::fallible::OneshotExt as _;
-    use std::sync::Arc;
+    use std::{future::pending, sync::Arc, time::Duration};
 
     /// A resolver consumer that fetches missing manifests from the peer that
     /// supplied a proof. The inner consumer still owns the validity decision.
@@ -70,6 +70,7 @@ commonware_macros::stability_scope!(ALPHA {
     pub struct Repair<E, N, C: Repairable> {
         inner: C,
         shared: Arc<(E, Preflight<N, C::Key>)>,
+        timeout: Option<Duration>,
     }
 
     impl<E, N, C: Repairable> Clone for Repair<E, N, C> {
@@ -77,6 +78,7 @@ commonware_macros::stability_scope!(ALPHA {
             Self {
                 inner: self.inner.clone(),
                 shared: self.shared.clone(),
+                timeout: self.timeout,
             }
         }
     }
@@ -87,13 +89,22 @@ commonware_macros::stability_scope!(ALPHA {
             Self {
                 inner,
                 shared: Arc::new((context, check)),
+                timeout: None,
             }
+        }
+
+        /// Bounds how long one supplier's manifest repair can hold an in-flight
+        /// resolver key before returning [`Outcome::Unresolved`] so another peer
+        /// can be tried.
+        pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = Some(timeout);
+            self
         }
     }
 
     impl<E, N, C> Consumer for Repair<E, N, C>
     where
-        E: Spawner,
+        E: Clock + Spawner,
         N: Array,
         C: Repairable<Outcome = Outcome>,
     {
@@ -113,9 +124,20 @@ commonware_macros::stability_scope!(ALPHA {
             };
             let mut inner = self.inner.clone();
             let (mut reply, result) = oneshot::channel();
-            context.child("repair").spawn(move |_| async move {
+            let timeout = self.timeout;
+            context.child("repair").spawn(move |context| async move {
+                let timed_out = async {
+                    match timeout {
+                        Some(limit) => context.sleep(limit).await,
+                        None => pending().await,
+                    }
+                };
                 select! {
                     _ = reply.closed() => return,
+                    _ = timed_out => {
+                        reply.send_lossy(Outcome::Unresolved);
+                        return;
+                    },
                     repaired = ready => {
                         if repaired == RepairStatus::Unavailable {
                             reply.send_lossy(Outcome::Unresolved);
@@ -174,7 +196,8 @@ where
         commonware_stability_RESERVED
     )))]
     if let Some(check) = check {
-        let consumer = Repair::new(context.child("manifests"), config.consumer, check);
+        let consumer = Repair::new(context.child("manifests"), config.consumer, check)
+            .with_timeout(config.fetch_timeout.get());
         let (engine, mailbox) = p2p::Engine::new_with_source(
             context,
             p2p::Config {
