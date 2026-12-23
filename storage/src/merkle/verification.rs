@@ -27,7 +27,7 @@ use core::ops::Range;
 pub struct ProofStore<F: Family, D> {
     digests: AHashMap<Position<F>, D>,
     size: Position<F>,
-    /// The fold prefix accumulator from the original proof, if any peaks preceded the proven range.
+    /// The original proof's accumulator for peaks folded before the proven range.
     fold_acc: Option<D>,
     /// Number of peaks that were folded into `fold_acc`.
     num_fold_peaks: usize,
@@ -213,15 +213,13 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
 
     /// Return a multi proof for the elements at the given strictly ascending locations.
     ///
-    /// Since multi-proofs require individual node digests (not fold accumulators), callers must
-    /// supply any peak digests that the source proof did not preserve individually:
+    /// A multi-proof needs individual node digests. Supply the digests of any required peaks
+    /// that the source proof folded into accumulators.
     ///
-    /// - **Fold prefix peaks**: peaks entirely before the original range's start location. These
-    ///   are needed whenever the original range did not start at location 0.
-    /// - **Backward-fold suffix peaks**: for `BackwardFold` proofs, the active peaks after the
-    ///   original range are folded into a single synthetic accumulator. The individual digests
-    ///   are not in the source proof and must be supplied by the caller (see
-    ///   [`ProofStore::suffix_peak_positions`]).
+    /// - `ForwardFold` folds all peaks before the original range into the prefix accumulator.
+    /// - `BackwardFold` folds only inactive peaks before the range into the prefix accumulator.
+    ///   It also folds active peaks after the range into the suffix accumulator. See
+    ///   [`ProofStore::suffix_peak_positions`].
     ///
     /// The returned proof uses the position-keyed multi-proof layout, which keeps peaks explicit
     /// rather than collapsing them into accumulators.
