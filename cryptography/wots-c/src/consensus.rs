@@ -3160,7 +3160,8 @@ mod tests {
     use super::*;
     use crate::{
         LABEL_LEN, WotsCBlake3_192, WotsCBlake3_256, WotsCBlake3W16, WotsCBlake3W256,
-        WotsCBlake3W512, WotsCSha3W16, WotsCSha256W16, WotsCSha256W256, WotsCSha256W512,
+        WotsCBlake3W512, WotsCBlake3W1024, WotsCBlake3W2048, WotsCSha3W16, WotsCSha256W16,
+        WotsCSha256W256, WotsCSha256W512,
     };
     use bytes::Bytes;
     use commonware_codec::{Decode as _, Encode as _};
@@ -3423,6 +3424,8 @@ mod tests {
 
     #[test_group("slow")]
     #[rstest]
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>)]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
     fn full_lifecycle_sliding_and_certificates_w512<V: Variant>(#[case] _v: PhantomData<V>) {
@@ -3592,6 +3595,8 @@ mod tests {
             LABEL_LEN + 65_536
         );
         assert_eq!(VoteSignature::<WotsCBlake3W512, Keys>::SIZE, 324);
+        assert_eq!(VoteSignature::<WotsCBlake3W1024, Keys>::SIZE, 292);
+        assert_eq!(VoteSignature::<WotsCBlake3W2048, Keys>::SIZE, 276);
         assert_eq!(VoteSignature::<WotsCBlake3W256, Keys>::SIZE, 356);
         assert_eq!(
             VoteSignature::<WotsCBlake3W512, TreeLayout<256, 9>>::SIZE,
@@ -4382,6 +4387,10 @@ mod tests {
         type Epoch2p4Roots2 = TreeLayout<2, 3>;
 
         commonware_conformance::conformance_tests! {
+            CodecConformance<VoteSignature<WotsCBlake3W2048, Epoch2p4Roots2>> => 64,
+            CodecConformance<Certificate<WotsCBlake3W2048, Epoch2p4Roots2>> => 64,
+            CodecConformance<VoteSignature<WotsCBlake3W1024, Epoch2p4Roots2>> => 64,
+            CodecConformance<Certificate<WotsCBlake3W1024, Epoch2p4Roots2>> => 64,
             CodecConformance<EpochRoots<WotsCBlake3W512, Epoch2p4Roots2>> => 64,
             CodecConformance<EpochRegistration<ed25519::PublicKey, WotsCBlake3W512, Epoch2p4Roots2>> => 64,
             CodecConformance<VoteSignature<WotsCBlake3W512, Epoch2p4Roots2>> => 64,

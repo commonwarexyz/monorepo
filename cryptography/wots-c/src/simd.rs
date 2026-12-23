@@ -37,8 +37,9 @@ pub struct ChainJob {
     pub(crate) steps: u32,
 }
 
-/// Writes the digits from low to high and returns their sum. W512 rejects a digest if either of its
-/// two high bits is set.
+/// Writes the digits from low to high and returns their sum. Profiles whose digits do not fill
+/// 128 bits reject a digest if any spare high bit is set (top 2 bits for W512, top 8 bits for
+/// W1024, top 7 bits for W2048).
 #[inline]
 pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16]) -> Option<u32> {
     let mut sum = 0u32;
@@ -79,6 +80,59 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
             out[i] = d as u16;
             sum += d;
         }
+    } else if w == 1024 {
+        debug_assert_eq!(n, 16);
+        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
+        if (w3 >> 24) != 0 {
+            return None;
+        }
+        let raw = [
+            w0 & 0x3ff,
+            (w0 >> 10) & 0x3ff,
+            (w0 >> 20) & 0x3ff,
+            ((w0 >> 30) | (w1 << 2)) & 0x3ff,
+            (w1 >> 8) & 0x3ff,
+            (w1 >> 18) & 0x3ff,
+            ((w1 >> 28) | (w2 << 4)) & 0x3ff,
+            (w2 >> 6) & 0x3ff,
+            (w2 >> 16) & 0x3ff,
+            ((w2 >> 26) | (w3 << 6)) & 0x3ff,
+            (w3 >> 4) & 0x3ff,
+            (w3 >> 14) & 0x3ff,
+        ];
+        for (i, d) in raw.into_iter().enumerate() {
+            out[i] = d as u16;
+            sum += d;
+        }
+    } else if w == 2048 {
+        debug_assert_eq!(n, 16);
+        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
+        if (w3 >> 25) != 0 {
+            return None;
+        }
+        let raw = [
+            w0 & 0x7ff,
+            (w0 >> 11) & 0x7ff,
+            ((w0 >> 22) | (w1 << 10)) & 0x7ff,
+            (w1 >> 1) & 0x7ff,
+            (w1 >> 12) & 0x7ff,
+            ((w1 >> 23) | (w2 << 9)) & 0x7ff,
+            (w2 >> 2) & 0x7ff,
+            (w2 >> 13) & 0x7ff,
+            ((w2 >> 24) | (w3 << 8)) & 0x7ff,
+            (w3 >> 3) & 0x7ff,
+            (w3 >> 14) & 0x7ff,
+        ];
+        for (i, d) in raw.into_iter().enumerate() {
+            out[i] = d as u16;
+            sum += d;
+        }
     } else {
         for (i, &b) in digest[..n].iter().enumerate() {
             let d = u16::from(b);
@@ -90,7 +144,8 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
 }
 
 /// Returns zero in a lane exactly when its digit sum matches and all required high bits are zero.
-/// The largest supported digit sum is `32 * 255`, so the result fits in 16 bits.
+/// The largest supported digit sum is `11 * 2,047 = 22,517` and spare high bits occupy at most
+/// 8 bits, so the result always fits in 16 bits.
 #[inline(always)]
 fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U32) -> S::U32 {
     if w == 512 {
@@ -132,6 +187,75 @@ fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U3
         );
         let top2 = simd.u32_shr::<30>(words[3]);
         return simd.u32_or(simd.u32_xor(sum, target_v), top2);
+    }
+    if w == 1024 {
+        // Twelve ten-bit digits occupy the low 120 bits. Include all eight spare bits in the
+        // rejection test.
+        let m10 = simd.u32_splat(0x3FF);
+        let d0 = simd.u32_and(words[0], m10);
+        let d1 = simd.u32_and(simd.u32_shr::<10>(words[0]), m10);
+        let d2 = simd.u32_and(simd.u32_shr::<20>(words[0]), m10);
+        let d3 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<30>(words[0]), simd.u32_shl::<2>(words[1])),
+            m10,
+        );
+        let d4 = simd.u32_and(simd.u32_shr::<8>(words[1]), m10);
+        let d5 = simd.u32_and(simd.u32_shr::<18>(words[1]), m10);
+        let d6 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<28>(words[1]), simd.u32_shl::<4>(words[2])),
+            m10,
+        );
+        let d7 = simd.u32_and(simd.u32_shr::<6>(words[2]), m10);
+        let d8 = simd.u32_and(simd.u32_shr::<16>(words[2]), m10);
+        let d9 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<26>(words[2]), simd.u32_shl::<6>(words[3])),
+            m10,
+        );
+        let d10 = simd.u32_and(simd.u32_shr::<4>(words[3]), m10);
+        let d11 = simd.u32_and(simd.u32_shr::<14>(words[3]), m10);
+        let sum = simd.u32_add(
+            simd.u32_add(
+                simd.u32_add(simd.u32_add(d0, d1), simd.u32_add(d2, d3)),
+                simd.u32_add(simd.u32_add(d4, d5), simd.u32_add(d6, d7)),
+            ),
+            simd.u32_add(simd.u32_add(d8, d9), simd.u32_add(d10, d11)),
+        );
+        let top8 = simd.u32_shr::<24>(words[3]);
+        return simd.u32_or(simd.u32_xor(sum, target_v), top8);
+    }
+    if w == 2048 {
+        // Eleven eleven-bit digits occupy the low 121 bits. Include all seven spare bits in the
+        // rejection test.
+        let m11 = simd.u32_splat(0x7FF);
+        let d0 = simd.u32_and(words[0], m11);
+        let d1 = simd.u32_and(simd.u32_shr::<11>(words[0]), m11);
+        let d2 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<22>(words[0]), simd.u32_shl::<10>(words[1])),
+            m11,
+        );
+        let d3 = simd.u32_and(simd.u32_shr::<1>(words[1]), m11);
+        let d4 = simd.u32_and(simd.u32_shr::<12>(words[1]), m11);
+        let d5 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<23>(words[1]), simd.u32_shl::<9>(words[2])),
+            m11,
+        );
+        let d6 = simd.u32_and(simd.u32_shr::<2>(words[2]), m11);
+        let d7 = simd.u32_and(simd.u32_shr::<13>(words[2]), m11);
+        let d8 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<24>(words[2]), simd.u32_shl::<8>(words[3])),
+            m11,
+        );
+        let d9 = simd.u32_and(simd.u32_shr::<3>(words[3]), m11);
+        let d10 = simd.u32_and(simd.u32_shr::<14>(words[3]), m11);
+        let sum = simd.u32_add(
+            simd.u32_add(
+                simd.u32_add(simd.u32_add(d0, d1), simd.u32_add(d2, d3)),
+                simd.u32_add(simd.u32_add(d4, d5), simd.u32_add(d6, d7)),
+            ),
+            simd.u32_add(simd.u32_add(d8, d9), d10),
+        );
+        let top7 = simd.u32_shr::<25>(words[3]);
+        return simd.u32_or(simd.u32_xor(sum, target_v), top7);
     }
     let mask_ff = simd.u32_splat(0x00FF_00FF);
     let mask_ffff = simd.u32_splat(0x0000_FFFF);
@@ -3264,6 +3388,104 @@ mod tests {
     }
 
     #[test]
+    fn simd_digit_diff_checks_every_bit_for_large_w() {
+        // Pack digits from low to high into 16 little-endian bytes with all spare high bits zero.
+        fn pack_digits(bits: usize, digits: &[u16]) -> [u8; 16] {
+            let mut value = 0u128;
+            for (i, &d) in digits.iter().enumerate() {
+                assert!(u32::from(d) < (1u32 << bits));
+                value |= u128::from(d) << (i * bits);
+            }
+            value.to_le_bytes()
+        }
+
+        struct CheckDiff {
+            digest: [u8; 16],
+            w: usize,
+            target_sum: u32,
+        }
+        impl<S: Simd> Operation<S> for &CheckDiff {
+            type Output = (u32, u8);
+            fn portable(self, simd: S) -> Self::Output {
+                let words = [
+                    simd.u32_splat(u32::from_le_bytes(self.digest[0..4].try_into().unwrap())),
+                    simd.u32_splat(u32::from_le_bytes(self.digest[4..8].try_into().unwrap())),
+                    simd.u32_splat(u32::from_le_bytes(self.digest[8..12].try_into().unwrap())),
+                    simd.u32_splat(u32::from_le_bytes(self.digest[12..16].try_into().unwrap())),
+                ];
+                let target = simd.u32_splat(self.target_sum);
+                let hi_ff = simd.u32_splat(0xFFFF_FF00);
+                let zero = simd.u8_splat(0);
+                let diff = simd_digit_diff(simd, &words, self.w, target);
+                let mask = simd_u16_zero_mask(simd, diff, hi_ff, zero);
+                let mut diff_lanes = [0u32; MAX_U32_LANES];
+                simd.u32_store(diff, &mut diff_lanes);
+                let mut mask_lanes = [0u8; MAX_U32_LANES * 4];
+                simd.u8_store(mask, &mut mask_lanes);
+                (diff_lanes[0], mask_lanes[0])
+            }
+        }
+
+        // Exercise word-straddling digits and every spare top bit for W512, W1024, and W2048.
+        let cases: [(usize, usize, u32, &[u16]); 3] = [
+            (
+                512,
+                9,
+                4900,
+                &[511, 511, 511, 511, 511, 511, 511, 511, 511, 301, 0, 0, 0, 0],
+            ),
+            (
+                1024,
+                10,
+                7200,
+                &[1023, 1023, 1023, 1023, 1023, 1023, 1023, 39, 0, 0, 0, 0],
+            ),
+            (
+                2048,
+                11,
+                13_300,
+                &[2047, 2047, 2047, 2047, 2047, 2047, 1018, 0, 0, 0, 0],
+            ),
+        ];
+
+        for (w, bits, target_sum, expected_digits) in cases {
+            let digest = pack_digits(bits, expected_digits);
+            let mut decoded = [0u16; MAX_L];
+            assert_eq!(
+                extract_digits(&digest, 16, w, &mut decoded),
+                Some(target_sum)
+            );
+            assert_eq!(&decoded[..expected_digits.len()], expected_digits);
+            assert_eq!(
+                check_dispatch(&CheckDiff {
+                    digest,
+                    w,
+                    target_sum,
+                }),
+                (0, 0xFF)
+            );
+
+            // Flipping any bit in the 128-bit digest must reject both in scalar and SIMD checks.
+            for bit in 0..128 {
+                let mut mutated = digest;
+                mutated[bit / 8] ^= 1 << (bit % 8);
+                assert_ne!(
+                    extract_digits(&mutated, 16, w, &mut decoded),
+                    Some(target_sum),
+                    "w={w} bit={bit} must not stay admissible"
+                );
+                let (diff, mask) = check_dispatch(&CheckDiff {
+                    digest: mutated,
+                    w,
+                    target_sum,
+                });
+                assert_ne!(diff, 0, "w={w} bit={bit} simd_digit_diff must be non-zero");
+                assert_eq!(mask, 0, "w={w} bit={bit} simd_u16_zero_mask must reject");
+            }
+        }
+    }
+
+    #[test]
     fn minifuzz_wots_c_chains() {
         minifuzz::Builder::default()
             .with_seed(0)
@@ -3271,7 +3493,11 @@ mod tests {
             .test(|u| {
                 // Expand a short fuzz input into a full batch, including the heap schedule.
                 let n = *u.choose(&[16usize, 24, 32])?;
-                let w = if n == 16 { 512 } else { 256 };
+                let w = if n == 16 {
+                    *u.choose(&[16u32, 256, 512, 1024, 2048])?
+                } else {
+                    256
+                };
                 let count = u.int_in_range(0usize..=132)?;
                 let same_key: bool = u.arbitrary()?;
                 let mut rng = TestRng::new(u.arbitrary()?);

@@ -80,17 +80,17 @@ pub trait HashFamily:
 
 /// WOTS+C security and parameter profile.
 ///
-/// Sealed to [W512], [W256], [W256Balanced], [W16], [W256_192], and [W256_256].
+/// Sealed to [W2048], [W1024], [W512], [W256], [W256Balanced], [W16], [W256_192], and [W256_256].
 pub trait Parameters:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedParams
 {
     /// Node and hash output width in bytes (`16`, `24`, or `32`).
     const N: usize;
 
-    /// Winternitz parameter (`16`, `256`, or `512`).
+    /// Winternitz parameter (`16`, `256`, `512`, `1024`, or `2048`).
     const W: usize;
 
-    /// Number of hash chains (`14`, `16`, `24`, or `32`).
+    /// Number of hash chains (`11`, `12`, `14`, `16`, `24`, or `32`).
     const L: usize;
 
     /// Fixed target sum `S` of all `L` message digits.
@@ -118,7 +118,8 @@ pub trait Variant:
     /// Hasher selected by the [HashFamily].
     type Hasher: SecretHasher<Digest = Self::Digest>;
 
-    /// Parameter profile ([W512], [W256], [W256Balanced], [W16], [W256_192], or [W256_256]).
+    /// Parameter profile ([W2048], [W1024], [W512], [W256], [W256Balanced], [W16], [W256_192],
+    /// or [W256_256]).
     type Params: Parameters;
 
     /// Node and hash output width in bytes.
@@ -337,6 +338,40 @@ impl HashFamily for Sha3 {
     type Hasher = commonware_cryptography_keccak::Sha3_256;
 }
 
+/// Eleven chains with 16-byte nodes give a 192-byte signature. The low 121 bits encode eleven
+/// eleven-bit digits. The top seven bits must be zero. The target sum of 13,300 leaves exactly
+/// 9,217 verification steps.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct W2048;
+
+impl private::SealedParams for W2048 {}
+impl Parameters for W2048 {
+    const N: usize = 16;
+    const W: usize = 2048;
+    const L: usize = 11;
+    const TARGET_SUM: u32 = 13_300;
+    type PublicKey = FixedBytes<16>;
+    type Signature = FixedBytes<192>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
+}
+
+/// Twelve chains with 16-byte nodes give a 208-byte signature. The low 120 bits encode twelve
+/// ten-bit digits. The top eight bits must be zero. The target sum of 7,200 leaves exactly 5,076
+/// verification steps.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct W1024;
+
+impl private::SealedParams for W1024 {}
+impl Parameters for W1024 {
+    const N: usize = 16;
+    const W: usize = 1024;
+    const L: usize = 12;
+    const TARGET_SUM: u32 = 7_200;
+    type PublicKey = FixedBytes<16>;
+    type Signature = FixedBytes<208>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
+}
+
 /// Fourteen chains with 16-byte nodes give a 240-byte signature. The low 126 bits encode fourteen
 /// nine-bit digits. The top two bits must be zero. The target sum of 4,900 leaves exactly 2,254
 /// verification steps.
@@ -450,6 +485,12 @@ impl<H: HashFamily, P: Parameters> Variant for WotsC<H, P> {
     type ChainedSignature = P::ChainedSignature;
 }
 
+/// BLAKE3 with the `W2048` profile.
+pub type WotsCBlake3W2048 = WotsC<Blake3, W2048>;
+
+/// BLAKE3 with the `W1024` profile.
+pub type WotsCBlake3W1024 = WotsC<Blake3, W1024>;
+
 /// BLAKE3 with the `W512` profile.
 pub type WotsCBlake3W512 = WotsC<Blake3, W512>;
 
@@ -468,6 +509,12 @@ pub type WotsCBlake3_192 = WotsC<Blake3, W256_192>;
 /// BLAKE3 with the `W256_256` profile.
 pub type WotsCBlake3_256 = WotsC<Blake3, W256_256>;
 
+/// SHA-256 with the `W2048` profile.
+pub type WotsCSha256W2048 = WotsC<Sha256, W2048>;
+
+/// SHA-256 with the `W1024` profile.
+pub type WotsCSha256W1024 = WotsC<Sha256, W1024>;
+
 /// SHA-256 with the `W512` profile.
 pub type WotsCSha256W512 = WotsC<Sha256, W512>;
 
@@ -485,6 +532,12 @@ pub type WotsCSha256_192 = WotsC<Sha256, W256_192>;
 
 /// SHA-256 with the `W256_256` profile.
 pub type WotsCSha256_256 = WotsC<Sha256, W256_256>;
+
+/// SHA3-256 with the `W2048` profile.
+pub type WotsCSha3W2048 = WotsC<Sha3, W2048>;
+
+/// SHA3-256 with the `W1024` profile.
+pub type WotsCSha3W1024 = WotsC<Sha3, W1024>;
 
 /// SHA3-256 with the `W512` profile.
 pub type WotsCSha3W512 = WotsC<Sha3, W512>;
@@ -529,7 +582,7 @@ fn derive_chain_starts<V: Variant>(
     }
 }
 
-/// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 512`).
+/// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 2048`).
 #[inline(always)]
 const fn chain_tweak(chain: usize, pos: u32) -> u32 {
     ((chain as u32) << 16) | pos
@@ -1684,6 +1737,18 @@ macro_rules! impl_fixed_array {
 }
 
 impl_fixed_array!(
+    PublicKey<WotsCBlake3W2048>,
+    Signature<WotsCBlake3W2048>,
+    PublicKey<WotsCBlake3W1024>,
+    Signature<WotsCBlake3W1024>,
+    PublicKey<WotsCSha256W2048>,
+    Signature<WotsCSha256W2048>,
+    PublicKey<WotsCSha256W1024>,
+    Signature<WotsCSha256W1024>,
+    PublicKey<WotsCSha3W2048>,
+    Signature<WotsCSha3W2048>,
+    PublicKey<WotsCSha3W1024>,
+    Signature<WotsCSha3W1024>,
     PublicKey<WotsCBlake3W512>,
     Signature<WotsCBlake3W512>,
     PublicKey<WotsCSha256W512>,
@@ -1743,6 +1808,8 @@ mod tests {
     const MSG: &[u8] = b"hello post-quantum world";
 
     #[rstest]
+    #[case::w2048(PhantomData::<WotsCBlake3W2048>)]
+    #[case::w1024(PhantomData::<WotsCBlake3W1024>)]
     #[case::w512(PhantomData::<WotsCBlake3W512>)]
     #[case::w256(PhantomData::<WotsCBlake3W256>)]
     #[case::w16(PhantomData::<WotsCBlake3W16>)]
@@ -1768,6 +1835,10 @@ mod tests {
     }
 
     #[rstest]
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>)]
+    #[case::sha256_w2048(PhantomData::<WotsCSha256W2048>)]
+    #[case::sha256_w1024(PhantomData::<WotsCSha256W1024>)]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
     #[case::sha3_w512(PhantomData::<WotsCSha3W512>)]
@@ -1813,6 +1884,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>, None)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>, None)]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>, None)]
     #[case::sha256_w512(
         PhantomData::<WotsCSha256W512>,
@@ -1879,6 +1952,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>)]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
     #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>)]
@@ -2036,6 +2111,12 @@ mod tests {
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
+            CodecConformance<PublicKey<WotsCBlake3W2048>> => 64,
+            CodecConformance<Signature<WotsCBlake3W2048>> => 64,
+            CodecConformance<ChainedSignature<WotsCBlake3W2048>> => 64,
+            CodecConformance<PublicKey<WotsCBlake3W1024>> => 64,
+            CodecConformance<Signature<WotsCBlake3W1024>> => 64,
+            CodecConformance<ChainedSignature<WotsCBlake3W1024>> => 64,
             CodecConformance<PublicKey<WotsCBlake3W512>> => 64,
             CodecConformance<Signature<WotsCBlake3W512>> => 64,
             CodecConformance<ChainedSignature<WotsCBlake3W512>> => 64,
