@@ -478,8 +478,13 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`OpenError::Config`] before touching storage when the configuration is invalid,
-    /// and another [`OpenError`] when durable state cannot be opened or recovered.
+    /// Returns [`OpenError::Config`] before touching storage when a static check of the
+    /// configuration fails, and another [`OpenError`] when durable state cannot be opened or
+    /// recovered.
+    ///
+    /// A finite or successor epoch binds the partition to its signing authority right after the
+    /// static checks. Any later error can leave that record behind. A retry with the same protocol
+    /// finds it again.
     pub async fn open(
         context: E,
         config: Config<H, S, A, R, F, T, C, B>,
