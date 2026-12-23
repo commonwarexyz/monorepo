@@ -537,11 +537,14 @@ received bodies until the append finishes. Ordering, floor installation, and wai
 keep demand active. Marshal repeats unanswered requests after five seconds.
 
 Custody, subscriptions, block lookups, and certificate lookups each limit distinct targets and
-duplicate replies separately. A full allowance returns `Busy`. While delivery is idle, an
-explicit block fetch can borrow the last credit. Ordering or floor installation can reclaim it
-without dropping the caller. Placement hints leave room for one maximum-size block. Proof and
-history requests need no block credit. A local subscription can use custody or the broadcast
-buffer without starting a peer fetch.
+duplicate replies separately. A full allowance returns `Busy`. A local subscription can use
+custody or the broadcast buffer without starting a peer fetch.
+
+Peers never answer requests for blocks they pruned, so the fetch budget belongs to whoever can
+still use it. A floor installation takes budget back from the order, the order from callers of
+the mailbox, and a caller from placement hints. The loser keeps its demand and asks again once
+there is room. An applied floor withdraws everything the old order asked for. Proof and history
+requests need no block credit.
 
 The owner's event loop favors local inputs. Each iteration also serves up to eight peer
 responses and eight requests before driving the machines. A request for data in a segment

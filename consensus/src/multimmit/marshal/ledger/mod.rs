@@ -70,8 +70,9 @@ use commonware_utils::{
 };
 use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
+use requests::Owner;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -177,11 +178,11 @@ pub(super) type End<D> = (CertificateId<D>, D, Vec<Height>);
 
 type CertificateWaiters<S, D> = Waiters<CertificateId<D>, Option<Arc<Lqc<S, D>>>>;
 
-/// The range a broadcast lookup should fetch on a miss.
+/// The range a broadcast lookup should fetch on a miss, and for whom.
 #[derive(Clone, Copy)]
 pub(super) struct Probe {
     low: Height,
-    speculative: bool,
+    owner: Owner,
 }
 
 /// A completed job.
@@ -202,7 +203,10 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     ),
     Fact(CertificateId<H::Digest>, Option<Arc<SweepFact<H::Digest>>>),
     Verified(Verify<H::Digest>, Result<Proven<S, H::Digest>, Outcome>),
-    Buffered(BlockRef<H::Digest>, Option<Probe>, Option<Block<H, B>>),
+    /// A broadcast lookup for a wanted block finished.
+    Probed(BlockRef<H::Digest>, Option<Block<H, B>>),
+    /// A broadcast subscription for a subscribed block finished.
+    Buffered(BlockRef<H::Digest>, Option<Block<H, B>>),
     OpenedBlocks(Stream, Result<Opened<E, Block<H, B>>, StoreError>),
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Canceled,
@@ -314,12 +318,11 @@ where
     subscribers: Waiters<BlockRef<H::Digest>, Block<H, B>>,
     /// Lookups and fetches waiting for their blocks.
     waiting: Waiters<BlockRef<H::Digest>, Option<Block<H, B>>>,
-    /// Requests borrowing idle fetch capacity for the public mailbox.
-    public_fetches: BTreeSet<Key<H::Digest>>,
     /// Exact lookups being checked. A replacement caller joins the same verification.
     verifying_lqcs: HashSet<CertificateId<H::Digest>>,
-    /// Blocks looked up in the broadcast buffer.
-    buffering: HashSet<BlockRef<H::Digest>>,
+    /// Wanted blocks being looked up in the broadcast buffer, each with one block of fetch budget
+    /// set aside.
+    buffering: HashMap<BlockRef<H::Digest>, Probe>,
     /// Broadcast-buffer subscriptions. Dropping one cancels it, once its last subscriber leaves
     /// or the block is held.
     subscribing: HashMap<BlockRef<H::Digest>, custody::Subscription>,
@@ -461,9 +464,8 @@ where
             custody: Waiters::new(limits.mailbox_size.get()),
             subscribers: Waiters::new(limits.mailbox_size.get()),
             waiting: Waiters::new(limits.mailbox_size.get()),
-            public_fetches: BTreeSet::new(),
             verifying_lqcs: HashSet::new(),
-            buffering: HashSet::new(),
+            buffering: HashMap::new(),
             subscribing: HashMap::new(),
             buffer_closed: false,
             serving: 0,
@@ -591,10 +593,11 @@ where
 
     /// Advances every machine as far as its inputs allow.
     fn drive(&mut self) -> Result<(), Fatal> {
+        // An install goes first, so budget that one of its blocks returns pays for the next one.
+        self.drive_floors()?;
         self.drive_feed()?;
         self.drive_order()?;
         self.drive_dispatch()?;
-        self.drive_floors()?;
         self.drive_acquire();
         self.drive_walk();
         self.reassert();
@@ -821,7 +824,8 @@ where
                 }
             }
             Event::Verified(verify, verified) => self.on_verified(verify, verified),
-            Event::Buffered(reference, low, block) => self.on_buffered(reference, low, block),
+            Event::Probed(reference, block) => self.on_probed(reference, block),
+            Event::Buffered(reference, block) => self.on_buffered(reference, block),
             Event::OpenedBlocks(stream, opened) => {
                 self.blocks
                     .finish_open(stream, opened.map_err(Fatal::from)?);

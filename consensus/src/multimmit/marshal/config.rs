@@ -31,8 +31,9 @@ pub struct Limits {
     pub max_response_bytes: NonZeroUsize,
     /// Bytes of block bodies kept in memory ahead of delivery.
     pub max_hot_bytes: NonZeroUsize,
-    /// Bytes reserved for peer and broadcast lookups plus queued and running bulk appends.
-    /// Must fit a maximum response so an empty budget always permits progress.
+    /// Bytes reserved for peer and broadcast lookups plus queued and running bulk appends. Must
+    /// fit one maximum block, so an empty budget always permits progress. A request never asks
+    /// for more blocks than the budget holds.
     pub max_fetch_bytes: NonZeroUsize,
     /// Most peer requests served at once. An independent allowance of the same size
     /// limits concurrent verification of certificates fetched through the mailbox.
@@ -209,8 +210,8 @@ pub enum ConfigError {
     /// Custody cannot stage one maximum-size block.
     #[error("the staging budget cannot carry one maximum-size block")]
     StagingTooSmall,
-    /// Fetches cannot carry one maximum-size response.
-    #[error("the fetch budget cannot carry one maximum-size response")]
+    /// Fetches cannot carry one maximum-size block.
+    #[error("the fetch budget cannot carry one maximum-size block")]
     FetchTooSmall,
 }
 
@@ -256,7 +257,7 @@ impl<D: Digest, C> Config<D, C> {
         if limits.max_staged_bytes < limits.max_block_bytes {
             return Err(ConfigError::StagingTooSmall);
         }
-        if limits.max_fetch_bytes < limits.max_response_bytes {
+        if limits.max_fetch_bytes < limits.max_block_bytes {
             return Err(ConfigError::FetchTooSmall);
         }
         Ok(())
