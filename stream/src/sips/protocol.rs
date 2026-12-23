@@ -1,5 +1,7 @@
-use super::Role;
-use crate::utils::codec::{Error as FrameError, recv_frame, validate_frame_len};
+use crate::{
+    Role,
+    utils::codec::{Error as FrameError, recv_frame, validate_frame_len},
+};
 use commonware_codec::{
     Buf as _, Copying, DecodeExt as _, EncodeSize, FixedSize, ReadExt as _, Write,
     varint::{MAX_U32_VARINT_SIZE, UInt},

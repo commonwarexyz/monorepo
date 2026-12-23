@@ -1,8 +1,5 @@
-use super::{
-    Role,
-    protocol::{self, max_size, split},
-};
-use crate::{Admission, Receiver, SakeCups, Secret, Sender, Upgrader, cups, sake};
+use super::protocol::{self, max_size, split};
+use crate::{Admission, Receiver, Role, SakeCups, Secret, Sender, Upgrader, cups, sake};
 use commonware_codec::CodecFixedShared;
 use commonware_cryptography::{
     Cipher, Kem, PublicKey,
@@ -242,12 +239,7 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys> SakeSips<N, C, R
     ) {
         match (records, material) {
             (Records::Cups(version), Material::Cups(secret)) => {
-                let (l2d, d2l) = SakeCups::<N, C>::ciphers(secret, version);
-                let (send, recv) = match role {
-                    Role::Dialer => (d2l, l2d),
-                    Role::Listener => (l2d, d2l),
-                };
-                let (tx, rx) = SakeCups::<N, C>::split(version, send, recv, stream, sink, limit);
+                let (tx, rx) = SakeCups::<N, C>::split(secret, version, role, stream, sink, limit);
                 (Half::Cups(tx), Half::Cups(rx))
             }
             (Records::Sips, Material::Sips(session)) => {
