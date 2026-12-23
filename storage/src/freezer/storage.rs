@@ -935,16 +935,15 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
 
     /// Resize the table by doubling its size and split each entry into two.
     async fn start_resize(&mut self) -> Result<(), Error> {
-        self.resizes.inc();
-
-        // Double the table size (if not already at the max size)
+        // A table at the size limit cannot start another resize.
         let old_size = self.table_size;
         let Some(new_size) = old_size.checked_mul(2) else {
             return Ok(());
         };
-        self.table.resize(Self::table_offset(new_size)).await?;
 
-        // Start the resize
+        // Allocate the new half before tracking the resize.
+        self.table.resize(Self::table_offset(new_size)).await?;
+        self.resizes.inc();
         self.resize_progress = Some(0);
         debug!(old = old_size, new = new_size, "table resize started");
 
@@ -1012,7 +1011,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         let old_write = self
             .table
             .write_at(read_offset, writes.clone(), WriteOptions::default());
-        let new_offset = (old_size as usize * Entry::FULL_SIZE) as u64 + read_offset;
+        let new_offset = Self::table_offset(old_size) + read_offset;
         let new_write = self
             .table
             .write_at(new_offset, writes, WriteOptions::default());
@@ -1325,6 +1324,24 @@ mod tests {
             assert_eq!(freezer.resizable(), 1);
             let (freezer, _) = freezer.sync().await.unwrap();
             assert_eq!(freezer.table_size(), 2);
+        });
+    }
+
+    #[test]
+    fn sync_at_maximum_table_size_does_not_count_a_resize() {
+        deterministic::Runner::default().start(|context| async move {
+            // Only the size and eligible count enter the decision. A table at the limit
+            // needs no bucket I/O, so keep the backing blob small.
+            let mut freezer = TestFreezer::init(context, resize_config(1), None)
+                .await
+                .unwrap();
+            freezer.0.table_size = 1 << 31;
+            freezer.0.resizable = 1 << 30;
+
+            // Half the buckets qualify, but the table cannot grow again.
+            let (freezer, _) = freezer.sync().await.unwrap();
+            assert_eq!(freezer.resizing(), None);
+            assert_eq!(freezer.0.resizes.get(), 0);
         });
     }
 
