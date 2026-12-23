@@ -587,19 +587,38 @@ commonware_macros::stability_scope!(BETA {
     /// A streaming hasher that can erase its state and all buffered input.
     ///
     /// [`Zeroize::zeroize`] must clear both, even after a partial block.
+    ///
+    /// [`Self::hash_secret`] also clears the stack that it used. Wrap other uses of a secret state in
+    /// [`secret::scrubbed`].
     pub trait SecretHasher: Hasher + Zeroize {
         /// Returns the current digest without changing the running state.
         /// Implementations must wipe any temporary hashers used for the snapshot.
         fn snapshot(&self) -> Self::Digest;
 
-        /// Computes the same digest as [`Hasher::hash`] and wipes the working
-        /// state on return or unwind. The caller owns the input and output.
+        /// Returns the stack that a secret operation may use if it absorbs `len` bytes and takes a
+        /// snapshot.
+        ///
+        /// The default covers every hasher of this workspace. A hasher that uses less can return a
+        /// smaller size, because clearing the stack is a large part of the cost of a short hash.
+        fn stack(_len: usize) -> secret::Stack {
+            secret::Stack::bytes::<{ 48 << 10 }>()
+        }
+
+        /// Computes the same digest as [`Hasher::hash`], and clears the working state and the stack
+        /// that it used on return or unwind. The caller owns the input and output.
+        ///
+        /// [`Hasher::hash`] is faster and clears nothing, so use it for public data.
         fn hash_secret(parts: &[&[u8]]) -> Self::Digest {
-            let mut state = zeroize::Zeroizing::new(Self::default());
-            for part in parts {
-                state.update(part);
-            }
-            state.snapshot()
+            let len = parts
+                .iter()
+                .fold(0, |len: usize, part| len.saturating_add(part.len()));
+            secret::scrubbed(Self::stack(len), || {
+                let mut state = zeroize::Zeroizing::new(Self::default());
+                for part in parts {
+                    state.update(part);
+                }
+                state.snapshot()
+            })
         }
     }
 

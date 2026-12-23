@@ -27,6 +27,17 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
+## Secret wiping invariants
+
+Apply these rules wherever code handles a key, a seed or anything derived from one. Raise any proposed exception with a maintainer.
+
+- **Secret calls leave a clean stack.** Wrap the work of every secret entry point in `secret::scrubbed` and add the entry point to `cryptography/wiping/src/cases.rs`. CI fails if a byte that depends on the secret remains on the stack after the call, including copies made by the compiler. The guarantee covers builds with `opt-level` 1 and above.
+- **Size the scrub above the measured depth.** Use at least 1.35 times the deepest stack use across `opt-level` 1 to 3, every SIMD backend, the MSRV and stable. CI fails if less than a quarter of the scrub is spare. Keep the size close to the minimum, since a short operation can spend more time on the scrub than on its own work.
+- **State that outlives a call is wiped on drop.** This covers keys, hasher state, transcripts, output readers and heap buffers. Allocate a heap buffer at its final size, because growing it can leave a copy behind.
+- **Do not move secrets out of reach of a wipe.** Capture them by reference in the closure passed to `scrubbed`. Wipe an output in the place where the call returned it, because a move leaves a copy with the caller.
+- **Keep wiping out of kernels and public paths.** Do not add wiping or a secret mode inside a kernel, and do not add either to an operation on public data. Hashing for Merkle trees must cost the same as it would without this section.
+- **Measure the cost in wall time.** Processors clear memory with instructions that take one step for many bytes, so instruction counts do not show what a scrub costs.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).

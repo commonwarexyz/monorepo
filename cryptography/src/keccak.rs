@@ -3,6 +3,7 @@
 use crate::{
     Hasher, Secret, SecretHasher,
     keccak256::{Digest as KeccakDigest, Keccak256},
+    secret::Stack,
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
 };
@@ -85,6 +86,10 @@ macro_rules! impl_variant {
         }
 
         impl SecretHasher for $hasher {
+            fn stack(_: usize) -> Stack {
+                Stack::bytes::<{ 5 << 10 }>()
+            }
+
             fn snapshot(&self) -> Self::Digest {
                 let state = WipeOnDrop(&mut self.0.clone());
                 $digest(state.0.finalize_reset().into())
@@ -92,6 +97,10 @@ macro_rules! impl_variant {
         }
 
         impl transcript::Hasher for $hasher {
+            fn derive_stack(_: usize) -> Stack {
+                Stack::bytes::<{ 7 << 10 }>()
+            }
+
             fn noise(
                 tag: u8,
                 parent: &[u8; 32],
