@@ -83,10 +83,10 @@
 //!
 //! In the implementation of this crate, the three operations also zeroize the buffers that hold
 //! hashes of seeds, the polynomials of the secret, of the noise, and of their products, the
-//! message, and the ciphertext that decapsulation encrypts to compare. A kernel does not clear the
-//! copies that it works on, such as a Keccak state while it permutes it or the coefficients that
-//! it packs. Temporaries that the compiler spills on the stack and values left in vector registers
-//! are not cleared either.
+//! message, and the ciphertext that decapsulation encrypts to compare. A kernel works on a Keccak
+//! state in registers or in the buffer that holds it. Where it gathers states that may be secret
+//! into another buffer, it clears that buffer. Temporaries that the compiler spills on the stack and
+//! values left in vector registers are not cleared.
 //!
 //! # Example
 //! ```rust

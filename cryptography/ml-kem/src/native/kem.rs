@@ -186,7 +186,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 
     // Split `G(d || k)` into the seed `rho` of the matrix and the seed `sigma` of `s` and `e`.
     let mut seeds = Zeroizing::new([0; 2 * SEED]);
-    simd.execute(Sha3 {
+    simd.execute(Sha3::<_, true> {
         parts: &[d, &[K as u8]],
         output: &mut seeds,
     });
@@ -196,7 +196,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     // `e`.
     let mut key = Expanded::zero();
     let mut secrets = [const { [Poly::ZERO; K] }; 2];
-    stream::run(
+    stream::run::<S, true>(
         simd,
         matrix(rho, &mut key.a).chain(noise(sigma, 0, P::ETA1, secrets.as_flattened_mut())),
     );
@@ -221,7 +221,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     public_rho.copy_from_slice(rho);
     #[cfg(test)]
     key.rho.copy_from_slice(rho);
-    simd.execute(Sha3 {
+    simd.execute(Sha3::<_, false> {
         parts: &[ek],
         output: &mut key.h,
     });
@@ -249,7 +249,7 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
     let mut y = [Poly::ZERO; K];
     let mut e = [Poly::ZERO; MAX_K + 1];
     let e = &mut e[..K + 1];
-    stream::run(
+    stream::run::<S, true>(
         simd,
         alongside
             .into_iter()
@@ -294,11 +294,12 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
     mu.zeroize();
 }
 
-/// Encapsulates a shared secret to the encapsulation key `ek` from the seed `m`, writes the
-/// ciphertext to `ct`, and returns the secret (`ML-KEM.Encaps_internal`, FIPS 203, Algorithm 17).
+/// Encapsulates a shared secret to the encapsulation key `ek` from the seed `m`, and writes the
+/// ciphertext to `ct` and the secret to `shared` (`ML-KEM.Encaps_internal`, FIPS 203,
+/// Algorithm 17).
 ///
-/// Returns `None` if a coefficient of `ek` is not below `q`, the modulus check that FIPS 203
-/// requires of an encapsulation key (Section 7.2).
+/// Returns `None` and writes neither if a coefficient of `ek` is not below `q`, the modulus check
+/// that FIPS 203 requires of an encapsulation key (Section 7.2).
 ///
 /// # Panics
 ///
@@ -309,7 +310,8 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
     ek: &[u8],
     m: &[u8; SEED],
     ct: &mut [u8],
-) -> Option<Zeroizing<[u8; SEED]>> {
+    shared: &mut [u8; SEED],
+) -> Option<()> {
     const { assert!(K == P::K && K <= MAX_K) };
     assert_eq!(ek.len(), P::ENCAPSULATION_KEY);
     assert_eq!(ct.len(), P::CIPHERTEXT);
@@ -326,27 +328,28 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
     // Hash the key in the same permutations that expand the matrix from its `rho`.
     let mut a = [const { [Poly::ZERO; K] }; K];
     let mut h = [0; SEED];
-    stream::run(
+    stream::run::<S, false>(
         simd,
         core::iter::once(Stream::sha3_256(ek, &[], &mut h)).chain(matrix(rho, &mut a)),
     );
 
     // The hash of the message and of the key gives the secret and the seed of the randomness.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
-    simd.execute(Sha3 {
+    simd.execute(Sha3::<_, true> {
         parts: &[m, &h],
         output: &mut hashes,
     });
     let (secret, r) = halves(&hashes);
     encrypt::<S, P, K>(simd, &a, &t, m, r, ct, None);
-    Some(Zeroizing::new(*secret))
+    shared.copy_from_slice(secret);
+    Some(())
 }
 
 /// Decapsulates the ciphertext `ct` (`ML-KEM.Decaps_internal`, FIPS 203, Algorithm 18).
 ///
-/// Returns the secret that the sender encapsulated or, if no encapsulation to this key gives
-/// `ct`, a secret that depends on `ct` and on the seed `z` of the key. The time taken does not
-/// depend on which of the two it returns.
+/// Writes to `shared` the secret that the sender encapsulated or, if no encapsulation to this key
+/// gives `ct`, a secret that depends on `ct` and on the seed `z` of the key. The time taken does
+/// not depend on which of the two it writes.
 ///
 /// # Panics
 ///
@@ -355,7 +358,8 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     simd: S,
     DecapsulationKey(key): &DecapsulationKey<K>,
     ct: &[u8],
-) -> Zeroizing<[u8; SEED]> {
+    shared: &mut [u8; SEED],
+) {
     const { assert!(K == P::K && K <= MAX_K) };
     assert_eq!(ct.len(), P::CIPHERTEXT);
 
@@ -388,7 +392,7 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     // Encrypt the message again, as the sender of `ct` would have. Hash `z` and `ct` into the
     // secret of a rejected ciphertext in the same permutations that expand `r`.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
-    simd.execute(Sha3 {
+    simd.execute(Sha3::<_, true> {
         parts: &[m.as_slice(), &key.h],
         output: &mut hashes,
     });
@@ -405,19 +409,17 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
         Some(Stream::shake256(&key.z, ct, &mut rejection)),
     );
 
-    // Return the secret of the sender if the two ciphertexts agree, and the secret of a rejected
+    // Write the secret of the sender if the two ciphertexts agree, and the secret of a rejected
     // ciphertext if not. Neither the comparison nor the choice branches on a secret.
     let accept = equal(ct, &expected[..ct.len()]);
-    let mut output = Zeroizing::new([0; SEED]);
-    for ((output, secret), rejection) in output.iter_mut().zip(secret).zip(&*rejection) {
-        *output = u8::conditional_select(rejection, secret, accept);
+    for ((shared, secret), rejection) in shared.iter_mut().zip(secret).zip(&*rejection) {
+        *shared = u8::conditional_select(rejection, secret, accept);
     }
 
     // Zeroize the second ciphertext, which the decrypted message determines. The compiler stores
     // the zeros as whole vectors, and the barrier makes it keep the store.
     expected = [0; MAX_CIPHERTEXT];
     zeroize::optimization_barrier(&expected);
-    output
 }
 
 #[cfg(test)]
@@ -475,7 +477,7 @@ impl<const K: usize> DecapsulationKey<K> {
 
         // Reconstruct the two derived parts of the expansion.
         ntt::twist(simd, &key.s, &mut key.s_twisted);
-        stream::run(simd, matrix(&key.rho, &mut key.a));
+        stream::run::<S, false>(simd, matrix(&key.rho, &mut key.a));
         Self(key)
     }
 }
@@ -571,16 +573,18 @@ pub mod fuzz {
             let mut ek = vec![0; P::ENCAPSULATION_KEY];
             let key = generate::<S, P, K>(simd, &self.key_seed, &mut ek);
             let mut ct = vec![0; P::CIPHERTEXT];
-            let sent = encapsulate::<S, P, K>(simd, &ek, &self.m, &mut ct)
+            let [mut sent, mut received, mut rejected] = [[0; SEED]; 3];
+            encapsulate::<S, P, K>(simd, &ek, &self.m, &mut ct, &mut sent)
                 .expect("a generated key must pass the modulus check");
-            let received = decapsulate::<S, P, K>(simd, &key, &ct);
-            let rejected = decapsulate::<S, P, K>(simd, &key, &flipped(&ct, self.flip));
+            decapsulate::<S, P, K>(simd, &key, &ct, &mut received);
+            let flipped = flipped(&ct, self.flip);
+            decapsulate::<S, P, K>(simd, &key, &flipped, &mut rejected);
             Outcome {
                 ek,
                 ct,
-                sent: *sent,
-                received: *received,
-                rejected: *rejected,
+                sent,
+                received,
+                rejected,
             }
         }
     }
@@ -631,17 +635,20 @@ pub mod fuzz {
             let mut ek = vec![0; P::ENCAPSULATION_KEY];
             let key = generate::<_, P, K>(simd, &key_seed, &mut ek);
             let mut ct = vec![0; P::CIPHERTEXT];
-            let sent = encapsulate::<_, P, K>(simd, &ek, &[2; SEED], &mut ct)
+            let [mut sent, mut received] = [[0; SEED]; 2];
+            encapsulate::<_, P, K>(simd, &ek, &[2; SEED], &mut ct, &mut sent)
                 .expect("a generated key must pass the modulus check");
-            assert_eq!(decapsulate::<_, P, K>(simd, &key, &ct), sent);
+            decapsulate::<_, P, K>(simd, &key, &ct, &mut received);
+            assert_eq!(received, sent);
             let total = 8 * ct.len();
             let chunk = total.div_ceil(4);
             let start = quarter * chunk;
             let end = (start + chunk).min(total);
             for flip in start..end {
                 let flipped = flipped(&ct, flip);
+                decapsulate::<_, P, K>(simd, &key, &flipped, &mut received);
                 assert_eq!(
-                    *decapsulate::<_, P, K>(simd, &key, &flipped),
+                    received,
                     reference_rejection(&key_seed[SEED..], &flipped),
                     "bit {flip}"
                 );

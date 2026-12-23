@@ -1,5 +1,5 @@
 #[cfg(not(feature = "std"))]
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
@@ -83,7 +83,8 @@ pub struct PrivateKey<V: Variant> {
 
 /// Keys expanded from one seed.
 struct Keys<V: Variant> {
-    seed: Secret<[u8; SEED_LENGTH]>,
+    /// Kept in its own allocation, so that moving the keys does not copy it.
+    seed: Box<Secret<[u8; SEED_LENGTH]>>,
     /// FIPS 204 private key `sk` as the backend holds it, zeroized on drop.
     signing_key: <V::Backend as Backend<V>>::SigningKey,
     public_key: PublicKey<V>,
@@ -97,7 +98,7 @@ impl<V: Variant> PrivateKey<V> {
             .expect("the backend must derive a public key of the size of its parameter set");
         Self {
             keys: Arc::new(Keys {
-                seed: Secret::new(*seed),
+                seed: Box::new(Secret::new(*seed)),
                 signing_key,
                 public_key,
             }),

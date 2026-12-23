@@ -39,9 +39,9 @@ impl PermuteStreams<'_> {
 
     /// Writes back the vectors that [Self::load] returned for the states from `first` on.
     #[inline(always)]
-    fn store<S: Simd>(&mut self, simd: S, first: usize, a: [S::U64; WORDS]) {
+    fn store<S: Simd>(&mut self, simd: S, first: usize, a: &[S::U64; WORDS]) {
         for (lanes, vector) in self.state.iter_mut().zip(a) {
-            simd.u64_store(vector, &mut lanes[first..]);
+            simd.u64_store(*vector, &mut lanes[first..]);
         }
     }
 
@@ -69,7 +69,7 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
         for first in (0..self.streams).step_by(S::U64_LANES) {
             let mut a = self.load(simd, first);
             keccak::permute_many(simd, &mut a);
-            self.store(simd, first, a);
+            self.store(simd, first, &a);
         }
     }
 
@@ -99,7 +99,12 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
             2 => {
                 let mut pair = self.load(simd, first);
                 keccak::permute_many(simd, &mut pair);
-                self.store(simd, first, pair);
+                self.store(simd, first, &pair);
+
+                // The kernel runs out of line, so the pair is a copy in memory. Only private
+                // vectors and masks reach it, since the matrix has its own Armv9 kernel.
+                pair = [simd.u64_splat(0); WORDS];
+                zeroize::optimization_barrier(&pair);
             }
             _ => {}
         }
@@ -110,7 +115,8 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
 ///
 /// Each input is a prefix that every stream shares, followed by two bytes of its own. ML-DSA
 /// expands each polynomial from such an input: a seed, and the index of the polynomial. The state
-/// is zeroized on drop, since some seeds are secret.
+/// is zeroized on drop, since some seeds are secret. A batch with a secret seed absorbs it with
+/// [Batch::absorb], so that the state never moves.
 pub struct Batch<const RATE: usize> {
     /// `state[i][j]` is word `i` of the state of stream `j`.
     state: [[u64; STREAMS]; WORDS],
@@ -128,24 +134,37 @@ impl<const RATE: usize> Drop for Batch<RATE> {
 impl<const RATE: usize> ZeroizeOnDrop for Batch<RATE> {}
 
 impl<const RATE: usize> Batch<RATE> {
-    /// Absorbs `prefix` followed by `suffixes[j]` as the whole input of stream `j`.
+    /// Returns a batch with no streams.
+    pub const fn empty() -> Self {
+        const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
+        Self {
+            state: [[0; STREAMS]; WORDS],
+            streams: 0,
+        }
+    }
+
+    /// Returns a batch that has absorbed public inputs with [Self::absorb].
+    pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
+        let mut batch = Self::empty();
+        batch.absorb(prefix, suffixes);
+        batch
+    }
+
+    /// Absorbs `prefix` followed by `suffixes[j]` as the whole input of stream `j` of an
+    /// [empty](Self::empty) batch.
     ///
     /// # Panics
     ///
     /// Panics if there are more than [STREAMS] suffixes or if an input does not fit in one block
     /// with its padding.
-    pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
+    pub fn absorb(&mut self, prefix: &[u8], suffixes: &[[u8; 2]]) {
         assert!(suffixes.len() <= STREAMS);
-        const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
         assert!(prefix.len() + 2 < RATE);
 
         // Broadcast the shared prefix directly into the batch. The private
         // seeds and matrix seed all occupy whole words.
-        let mut batch = Self {
-            state: [[0; STREAMS]; WORDS],
-            streams: suffixes.len(),
-        };
-        let state = &mut batch.state;
+        self.streams = suffixes.len();
+        let state = &mut self.state;
         let (words, tail) = prefix.as_chunks::<8>();
         for (row, bytes) in state.iter_mut().zip(words) {
             row.fill(u64::from_le_bytes(*bytes));
@@ -170,7 +189,6 @@ impl<const RATE: usize> Batch<RATE> {
         for word in &mut state[RATE / 8 - 1] {
             *word |= 1 << 63;
         }
-        batch
     }
 
     /// Writes the next `RATE` bytes of the output of stream `j` to

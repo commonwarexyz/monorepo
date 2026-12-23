@@ -40,7 +40,6 @@ pub trait Variant:
 
 pub(super) mod private {
     use super::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH};
-    use commonware_cryptography::Secret;
     use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 203 for the parameter set `V`.
@@ -54,21 +53,23 @@ pub(super) mod private {
         /// encapsulation key to `ek` and returns the decapsulation key.
         fn generate(seed: &[u8; KEY_SEED_LENGTH], ek: &mut [u8]) -> Self::DecapsulationKey;
 
-        /// Encapsulates a shared secret to `ek` from the seed `m` with `ML-KEM.Encaps_internal`
-        /// and writes the ciphertext to `ct`. Returns `None` if `ek` fails the modulus check of
-        /// FIPS 203.
+        /// Encapsulates a shared secret to `ek` from the seed `m` with `ML-KEM.Encaps_internal`,
+        /// and writes the ciphertext to `ct` and the secret to `shared`. Returns `None` if `ek`
+        /// fails the modulus check of FIPS 203.
         fn encapsulate(
             ek: &[u8],
             seed: &[u8; ENCAPSULATION_SEED_LENGTH],
             ct: &mut [u8],
-        ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
+            shared: &mut [u8; SHARED_SECRET_LENGTH],
+        ) -> Option<()>;
 
-        /// Decapsulates `ct` with `ML-KEM.Decaps_internal`. Returns `None` if the implementation
-        /// rejects the key or the ciphertext.
+        /// Decapsulates `ct` with `ML-KEM.Decaps_internal` and writes the secret to `shared`.
+        /// Returns `None` if the implementation rejects the key or the ciphertext.
         fn decapsulate(
             dk: Self::DecapsulationKey,
             ct: &[u8],
-        ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
+            shared: &mut [u8; SHARED_SECRET_LENGTH],
+        ) -> Option<()>;
 
         /// Decodes the FIPS 203 decapsulation key `dk`, without the hash check of FIPS 203
         /// (Section 7.3).
@@ -118,10 +119,11 @@ fn encapsulate_from_seed<V: Variant>(
     seed: &[u8; ENCAPSULATION_SEED_LENGTH],
 ) -> Option<(Ciphertext<V>, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
     let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-    let shared = V::Backend::encapsulate(ek.as_ref(), seed, &mut ct)?;
+    let mut shared = Zeroizing::new([0u8; SHARED_SECRET_LENGTH]);
+    V::Backend::encapsulate(ek.as_ref(), seed, &mut ct, &mut shared)?;
     let ct =
         Ciphertext::<V>::decode(ct).expect("a ciphertext of the parameter set's size must decode");
-    Some((ct, shared))
+    Some((ct, Secret::new(*shared)))
 }
 
 macro_rules! impl_kem {
@@ -153,10 +155,13 @@ macro_rules! impl_kem {
                 dk: DecapsulationKey<$variant>,
                 ct: &Ciphertext<$variant>,
             ) -> Option<Secret<Self::SharedSecret>> {
+                let mut shared = Zeroizing::new([0u8; SHARED_SECRET_LENGTH]);
                 <<$variant as private::Sealed>::Backend as Backend<$variant>>::decapsulate(
                     dk.0,
                     ct.as_ref(),
-                )
+                    &mut shared,
+                )?;
+                Some(Secret::new(*shared))
             }
         }
     };
@@ -346,6 +351,25 @@ mod tests {
         secret.expose(|secret| *secret)
     }
 
+    /// Encapsulates to `ek` on the implementation of `V` and returns the secret.
+    fn encapsulate<V: Variant>(
+        ek: &[u8],
+        m: &[u8; ENCAPSULATION_SEED_LENGTH],
+        ct: &mut [u8],
+    ) -> Option<[u8; SHARED_SECRET_LENGTH]> {
+        let mut shared = [0; SHARED_SECRET_LENGTH];
+        V::Backend::encapsulate(ek, m, ct, &mut shared).map(|()| shared)
+    }
+
+    /// Decapsulates `ct` on the implementation of `V` and returns the secret.
+    fn decapsulate<V: Variant>(
+        dk: <V::Backend as Backend<V>>::DecapsulationKey,
+        ct: &[u8],
+    ) -> Option<[u8; SHARED_SECRET_LENGTH]> {
+        let mut shared = [0; SHARED_SECRET_LENGTH];
+        V::Backend::decapsulate(dk, ct, &mut shared).map(|()| shared)
+    }
+
     /// Returns a number below `bound` read from `draws`.
     fn index(draws: &mut impl XofReader, bound: usize) -> usize {
         let mut bytes = [0u8; 8];
@@ -403,11 +427,11 @@ mod tests {
         let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
         let dk = V::Backend::generate(&key_seed, &mut ek);
         let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-        let shared = V::Backend::encapsulate(&ek, &m, &mut ct).unwrap();
+        let shared = encapsulate::<V>(&ek, &m, &mut ct).unwrap();
         assert_eq!(first.0, V::Backend::encode(&dk));
         assert_eq!(first.1.as_ref(), ek);
         assert_eq!(first.2.as_ref(), ct);
-        assert_eq!(first.3, exposed(shared));
+        assert_eq!(first.3, shared);
     }
 
     /// Checks that encapsulation rejects a key whose coefficients are not reduced modulo q, as
@@ -441,14 +465,14 @@ mod tests {
             // Encapsulation yields the expected ciphertext and secret.
             let m = m.try_into().unwrap();
             let mut ct = vec![0u8; c.len()];
-            let sent = V::Backend::encapsulate(&ek, &m, &mut ct);
+            let sent = encapsulate::<V>(&ek, &m, &mut ct);
             assert_eq!(ct, c);
-            assert_eq!(exposed(sent.unwrap()).as_slice(), k);
+            assert_eq!(sent.unwrap().as_slice(), k);
 
             // Decapsulation recovers the secret.
             let dk = V::Backend::decode(&dk);
-            let received = V::Backend::decapsulate(dk, &ct);
-            assert_eq!(exposed(received.unwrap()).as_slice(), k);
+            let received = decapsulate::<V>(dk, &ct);
+            assert_eq!(received.unwrap().as_slice(), k);
         }
     }
 
@@ -459,8 +483,8 @@ mod tests {
         for line in V::ANSWERS.decapsulate.lines() {
             let [dk, c, k] = fields(line);
             let dk = V::Backend::decode(&dk);
-            let shared = V::Backend::decapsulate(dk, &c);
-            assert_eq!(exposed(shared.unwrap()).as_slice(), k);
+            let shared = decapsulate::<V>(dk, &c);
+            assert_eq!(shared.unwrap().as_slice(), k);
         }
     }
 
@@ -492,7 +516,7 @@ mod tests {
 
             // Encapsulation.
             let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-            let sent = exposed(V::Backend::encapsulate(&ek, &m, &mut ct).unwrap());
+            let sent = encapsulate::<V>(&ek, &m, &mut ct).unwrap();
             transcript.extend_from_slice(&ct);
             transcript.extend_from_slice(&sent);
 
@@ -505,7 +529,7 @@ mod tests {
             draws.read(&mut random);
             for (ct, valid) in [(&ct, true), (&flipped, false), (&random, false)] {
                 let key = V::Backend::decode(&dk);
-                let received = exposed(V::Backend::decapsulate(key, ct).unwrap());
+                let received = decapsulate::<V>(key, ct).unwrap();
                 assert_eq!(received == sent, valid);
                 transcript.extend_from_slice(&received);
             }
@@ -519,11 +543,11 @@ mod tests {
                     ek[position / 8] &= !(1 << (position % 8));
                     ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
                 }
-                let outcome = V::Backend::encapsulate(&ek, &m, &mut ct);
+                let outcome = encapsulate::<V>(&ek, &m, &mut ct);
                 assert_eq!(outcome.is_some(), accepted);
                 if let Some(shared) = outcome {
                     transcript.extend_from_slice(&ct);
-                    transcript.extend_from_slice(&exposed(shared));
+                    transcript.extend_from_slice(&shared);
                 }
             }
         }
@@ -637,12 +661,12 @@ mod tests {
         let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
         let dk = V::Backend::generate(&[1; KEY_SEED_LENGTH], &mut ek);
         let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-        V::Backend::encapsulate(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
+        encapsulate::<V>(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
         let mut bytes = V::Backend::encode(&dk);
-        assert!(V::Backend::decapsulate(dk, &ct).is_some());
+        assert!(decapsulate::<V>(dk, &ct).is_some());
         let hash = bytes.len() - 64;
         bytes[hash] ^= 1;
         let dk = V::Backend::decode(&bytes);
-        assert!(V::Backend::decapsulate(dk, &ct).is_none());
+        assert!(decapsulate::<V>(dk, &ct).is_none());
     }
 }
