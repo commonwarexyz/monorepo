@@ -493,20 +493,14 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Drives certificate assembly for `view`, finishing a scan already in progress for another
     /// view first.
+    ///
+    /// Each call issues at most one job. The caller checks that one more job fits before each.
     pub(crate) fn drive_view_certificates<H: Hasher<Digest = D>>(
         &mut self,
         generation: Generation,
         view: View,
-        job_slots: usize,
         budget: usize,
     ) -> Result<CertificateDrive, ViewError> {
-        if job_slots == 0 || budget == 0 {
-            return Ok(if job_slots == 0 {
-                Drive::done(0, ())
-            } else {
-                Drive::yielded(0, ())
-            });
-        }
         let mut processed = 0;
 
         // A scan already in progress for another view finishes first. Discarding it would let
@@ -517,8 +511,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 self.certificate_scan = Some(other);
                 return Ok(Drive::yielded(processed, ()));
             }
-            self.finish_certificate_scan::<H>(generation, other)?;
-            if processed >= budget {
+            let issued = self.finish_certificate_scan::<H>(generation, other)?;
+            if issued || processed >= budget {
                 return Ok(Drive::yielded(processed, ()));
             }
         }
@@ -867,12 +861,14 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         ScanStep::Advanced(CertificateScanPhase::SelectNullifications(phase))
     }
 
+    /// Issues the job a completed `scan` selects and returns whether it issued one.
     fn finish_certificate_scan<H: Hasher<Digest = D>>(
         &mut self,
         generation: Generation,
         scan: CertificateScan<S, D>,
-    ) -> Result<(), ViewError> {
+    ) -> Result<bool, ViewError> {
         let view = scan.view;
+        let before = self.certificate_jobs.len();
         let mut rescan = false;
         match self.select_prepared(scan) {
             Some(PreparedCertificate::Vqc(prepared)) => {
@@ -939,7 +935,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if rescan {
             self.refresh_view(view);
         }
-        Ok(())
+        Ok(self.certificate_jobs.len() > before)
     }
 
     /// Returns the certificate a completed scan may assemble next. It is the earliest candidate
