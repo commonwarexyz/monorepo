@@ -589,7 +589,7 @@ commonware_macros::stability_scope!(BETA {
     /// [`Zeroize::zeroize`] must clear both, even after a partial block.
     ///
     /// [`Self::hash_secret`] also clears the stack that it used. Wrap other uses of a secret state in
-    /// [`secret::scrubbed`].
+    /// [`secret::scrubbed`] with the size that [`Self::stack`] returns.
     pub trait SecretHasher: Hasher + Zeroize {
         /// Returns the current digest without changing the running state.
         /// Implementations must wipe any temporary hashers used for the snapshot.
@@ -598,8 +598,12 @@ commonware_macros::stability_scope!(BETA {
         /// Returns the stack that a secret operation may use if it absorbs `len` bytes and takes a
         /// snapshot.
         ///
-        /// The default covers every hasher of this workspace. A hasher that uses less can return a
-        /// smaller size, because clearing the stack is a large part of the cost of a short hash.
+        /// `len` is the total. The size must cover every way to split it into updates of at most
+        /// 1 MiB, starting from any state. It must not shrink as `len` grows.
+        ///
+        /// The default covers every hasher of this workspace. A hasher that uses more must return
+        /// more. A hasher that uses less can return a smaller size, because clearing the stack is a
+        /// large part of the cost of a short hash.
         fn stack(_len: usize) -> secret::Stack {
             secret::Stack::bytes::<{ 48 << 10 }>()
         }
@@ -614,8 +618,8 @@ commonware_macros::stability_scope!(BETA {
                 .fold(0, |len: usize, part| len.saturating_add(part.len()));
             secret::scrubbed(Self::stack(len), || {
                 let mut state = zeroize::Zeroizing::new(Self::default());
-                for part in parts {
-                    state.update(part);
+                for piece in parts.iter().flat_map(|part| part.chunks(secret::MAX_UPDATE)) {
+                    state.update(piece);
                 }
                 state.snapshot()
             })

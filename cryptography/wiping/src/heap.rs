@@ -4,9 +4,14 @@
 
 use crate::{
     cases,
-    scan::{Secret, Setup, differing, read},
+    scan::{PASSES, Secret, Setup, differing, read},
+    wrap::{OwnsHeap, Wrap},
 };
-use commonware_cryptography::transcript::{self, Transcript, Version};
+use commonware_cryptography::{
+    Blake3,
+    blake3::XofReader,
+    transcript::{self, Transcript, Version},
+};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -14,7 +19,7 @@ use std::{
     mem::MaybeUninit,
     ptr, thread,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Bytes that the log of one run can hold.
 const CAPACITY: usize = 8 << 20;
@@ -95,7 +100,7 @@ static RECORDER: Recorder = Recorder;
 
 /// Returns how many bytes of freed blocks depend on the secret, over the whole life of a case.
 fn residue(setup: &Setup) -> usize {
-    let freed = differing(|secret| {
+    differing(PASSES, |secret| {
         let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
         let start = buffer.as_mut_ptr() as usize;
         let len = thread::scope(|scope| {
@@ -119,8 +124,8 @@ fn residue(setup: &Setup) -> usize {
         });
         assert!(len <= CAPACITY, "the log needs {len} bytes");
         read(start, len).unwrap()
-    });
-    freed.0.len()
+    })
+    .len()
 }
 
 /// Holds the outputs of a transcript on the heap.
@@ -140,7 +145,7 @@ fn outputs<H: transcript::Hasher>() -> Setup {
 fn freed_blocks_hold_no_secret() {
     let mut cases: Vec<_> = cases::all()
         .into_iter()
-        .map(|case| (format!("{} {}", case.hasher, case.call), case.setup))
+        .map(|case| (format!("{} {}", case.hasher, case.call), case.scrubbed))
         .collect();
     macro_rules! outputs {
         ($($hasher:ty),* $(,)?) => {
@@ -175,6 +180,50 @@ fn check_finds_a_freed_copy() {
         })
     });
     assert!(residue(&setup) >= size_of::<Secret>());
+}
+
+/// Dropping a transcript must clear memory that its hasher owns.
+#[test]
+fn transcript_clears_the_heap_memory_of_its_hasher() {
+    let setup: Setup = Box::new(|secret| {
+        let mut transcript = Some(Transcript::<Wrap<Blake3, OwnsHeap>>::new(
+            b"wiping",
+            Version::V1,
+        ));
+        transcript.as_mut().unwrap().append(&secret[..]);
+        Box::new(move || {
+            black_box(&mut transcript);
+            transcript = None;
+        })
+    });
+    assert_eq!(residue(&setup), 0);
+}
+
+/// A BLAKE3 reader that keeps its key on the heap and clears it only in [Zeroize::zeroize].
+struct HeapReader(Vec<u8>);
+
+impl Zeroize for HeapReader {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl XofReader for HeapReader {
+    fn fill(&mut self, dest: &mut [u8]) {
+        dest.fill(self.0[0]);
+    }
+}
+
+#[test]
+fn noise_reader_clears_its_heap_memory() {
+    let setup: Setup = Box::new(|secret| {
+        let mut noise = Some(HeapReader(secret.to_vec()).into_rng());
+        Box::new(move || {
+            black_box(&mut noise);
+            noise = None;
+        })
+    });
+    assert_eq!(residue(&setup), 0);
 }
 
 /// Growing a vector leaves its first block behind, even if the vector is cleared at the end.

@@ -17,16 +17,26 @@ use core::{
     mem::MaybeUninit,
 };
 use ctutils::CtEq;
-use zeroize::{ZeroizeOnDrop, optimization_barrier, zeroize_stack};
+use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier, zeroize_stack};
+
+/// Wipes a borrowed value on drop. Moving the value into a guard would leave a copy behind.
+pub(crate) struct WipeOnDrop<'a, T: Zeroize>(pub(crate) &'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 // Wipe the storage even if the inner destructor unwinds.
-struct WipeOnDrop<T>(*mut T);
+struct WipeStorage<T>(*mut T);
 
-impl<T> Drop for WipeOnDrop<T> {
+impl<T> Drop for WipeStorage<T> {
     fn drop(&mut self) {
-        // SAFETY: The guard drops before the enclosing Secret releases its storage.
-        // Only this pointer accesses the slot after the value is moved or dropped.
-        // Padding and unused buffer bytes may be uninitialized.
+        // SAFETY: The guard drops before the enclosing Secret releases its storage, so the pointer
+        // is valid for a write of `size_of::<T>()` bytes. Only this pointer accesses the slot after
+        // the value is moved or dropped. The slot is then read as [MaybeUninit], which any bytes
+        // satisfy.
         unsafe {
             self.0.write_bytes(0, 1);
             optimization_barrier(&*self.0.cast::<MaybeUninit<T>>());
@@ -34,14 +44,31 @@ impl<T> Drop for WipeOnDrop<T> {
     }
 }
 
+/// Largest update that a secret operation passes to a hasher.
+///
+/// Some hashers recurse once for every doubling of an update. The limit bounds the stack that they
+/// use for a message of any length.
+pub(crate) const MAX_UPDATE: usize = 1 << 20;
+
 /// The amount of stack that a secret operation may use.
-#[derive(Clone, Copy, Debug)]
-pub struct Stack(fn());
+#[derive(Clone, Copy)]
+pub struct Stack {
+    size: usize,
+    clear: fn(),
+}
 
 impl Stack {
     /// Covers operations that use less than `N` bytes of stack.
     pub const fn bytes<const N: usize>() -> Self {
-        Self(zeroize_stack::<N>)
+        Self {
+            size: N,
+            clear: zeroize_stack::<N>,
+        }
+    }
+
+    /// Returns the number of bytes that a scrub clears.
+    pub const fn size(self) -> usize {
+        self.size
     }
 }
 
@@ -51,11 +78,7 @@ struct ScrubOnDrop(Stack);
 impl Drop for ScrubOnDrop {
     #[inline(always)]
     fn drop(&mut self) {
-        #[cfg(any(test, feature = "mocks"))]
-        if mocks::skips_scrub() {
-            return;
-        }
-        (self.0.0)();
+        (self.0.clear)();
     }
 }
 
@@ -76,6 +99,9 @@ impl Drop for ScrubOnDrop {
 /// `stack` must cover the deepest frame of `operation` on every SIMD backend, or the bytes below it
 /// remain. Unoptimized builds use far more stack, so this holds for `opt-level` 1 and above.
 ///
+/// The caller needs `stack` bytes of free stack, even if the operation uses less. The scrub
+/// overflows the stack of a thread that has less left, which aborts the process.
+///
 /// Capture secrets by reference, because a moved capture leaves a copy with the caller. Return the
 /// result directly for the same reason. Write a secret of a few words to a place that the caller
 /// wipes, because the compiler can save such a result in the frame of the caller during the scrub.
@@ -89,38 +115,6 @@ pub fn scrubbed<R>(stack: Stack, operation: impl FnOnce() -> R) -> R {
 
     let _scrub = ScrubOnDrop(stack);
     run(operation)
-}
-
-/// Lets a test see what a scrub has to clear.
-///
-/// Never use this outside tests, because it turns off a security guarantee. Enable the `mocks`
-/// feature only for dev-dependencies.
-#[cfg(any(test, feature = "mocks"))]
-pub mod mocks {
-    use core::cell::Cell;
-
-    std::thread_local! {
-        static SKIP: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Returns whether [without_scrub] is running on this thread.
-    pub(super) fn skips_scrub() -> bool {
-        SKIP.get()
-    }
-
-    /// Runs `operation` while [scrubbed](super::scrubbed) leaves the stack of this thread as it is.
-    pub fn without_scrub<R>(operation: impl FnOnce() -> R) -> R {
-        struct Restore(bool);
-
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                SKIP.set(self.0);
-            }
-        }
-
-        let _restore = Restore(SKIP.replace(true));
-        operation()
-    }
 }
 
 /// A secret that redacts formatted output and wipes its storage on drop.
@@ -175,7 +169,7 @@ impl<T> Secret<T> {
     /// Moving the secret before this call or the returned value afterwards may leave copies.
     #[inline]
     pub fn expose_unwrap(mut self) -> T {
-        let slot = WipeOnDrop(self.0.as_mut_ptr());
+        let slot = WipeStorage(self.0.as_mut_ptr());
         // SAFETY: Read the initialized value once, then wipe through the same pointer.
         let value = unsafe { slot.0.read() };
         drop(slot);
@@ -188,7 +182,7 @@ impl<T> Secret<T> {
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let slot = WipeOnDrop(self.0.as_mut_ptr());
+        let slot = WipeStorage(self.0.as_mut_ptr());
         // SAFETY: Drop the initialized value once, then wipe through the same pointer.
         unsafe { slot.0.drop_in_place() };
     }
