@@ -7,28 +7,32 @@ use crate::{
     multimmit::{
         config::{Profile, Protocol, Role, Tuning},
         epoch::{
-            Candidate, PriorParticipation,
-            fixtures::{leader, quorum},
-            tests::{close, configure, payment_committee},
+            Candidate, PriorParticipation, Selected,
+            fixtures::{leader, quorum, vote_body},
+            tests::{close, configure, empty_report, payment_committee},
         },
         machine::{
             capability::{Capability, TimerCommand},
-            durability::{DurableJob, SignRequest, Snapshot},
+            durability::{
+                Change, DomainEvent, DurableJob, SignRequest, SigningCompletion, Snapshot,
+            },
             input::{Input, Step, StepError},
             reducer::machine::Machine,
             testing::{EffectExt as _, VerifyJobExt as _},
         },
         mocks::{Committee, FnDsa, keys},
         types::{
-            Anchor, Artifact, ChainId, ChainProposal, Context, LeaderBlock, TipRecord,
-            genesis_history,
+            Anchor, Artifact, ChainId, ChainProposal, Context, DigestedLeader, LeaderBlock,
+            TipRecord, ViewMessage, Vqc, genesis_history,
         },
     },
     types::{Height, Participant, Round, View},
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_parallel::Sequential;
+use commonware_utils::test_rng;
 use rstest::rstest;
-use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
+use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc, time::Duration};
 
 type Job = DurableJob<FnDsa, Digest>;
 type TestArtifact = Artifact<FnDsa, Digest>;
@@ -119,6 +123,31 @@ fn drive(
     }
 }
 
+/// Polls until `machine` journals the forwarding of a certificate and returns the events of that
+/// batch through it.
+fn through_forwarding(
+    machine: &mut TestMachine,
+    step: Step<FnDsa, Digest>,
+) -> Vec<DomainEvent<FnDsa, Digest>> {
+    let mut effects = step.into_capabilities();
+    for _ in 0..64 {
+        for effect in &effects {
+            let Capability::Journal(directive) = effect else {
+                continue;
+            };
+            let events = directive.job.events();
+            if let Some(end) = events
+                .iter()
+                .position(|event| matches!(event.change(), Change::ArtifactForwarded { .. }))
+            {
+                return events[..=end].to_vec();
+            }
+        }
+        effects = machine.poll(NonZeroUsize::MIN).unwrap().into_capabilities();
+    }
+    panic!("the machine must forward its certificate");
+}
+
 fn start(profile: Profile<Digest>) -> TestMachine {
     let mut machine = Machine::<Sha256, FnDsa>::new(profile);
     let started = machine.step(Input::Start).unwrap();
@@ -144,6 +173,20 @@ fn admit(machine: &mut TestMachine, artifact: TestArtifact) -> Result<Vec<Job>, 
     drive(machine, step, false, |_| false)
 }
 
+/// Returns the V-QC that three votes for `c`'s leader of `view` and two novotes form.
+fn split_vqc(c: &Committee<FnDsa>, view: View) -> Vqc<FnDsa, Digest> {
+    let block = leader(c, view.get());
+    let report = c.codec().closing(view).then(|| empty_report(c));
+    let body = vote_body(c, DigestedLeader::new::<Sha256>(&block), report.as_ref());
+    let messages = (0..3)
+        .map(|i| ViewMessage::Vote(c.signers[i].sign_vote(body.clone()).unwrap()))
+        .chain((3..5).map(|i| ViewMessage::NoVote(c.novote(Participant::new(i), view))))
+        .collect::<Vec<_>>();
+    c.verifier
+        .assemble_vqc::<_, Sha256, _>(&mut test_rng(), block, &messages, &Sequential)
+        .unwrap()
+}
+
 /// Returns the views `jobs` sign votes in.
 fn votes(jobs: &[Job]) -> Vec<u64> {
     jobs.iter()
@@ -152,6 +195,14 @@ fn votes(jobs: &[Job]) -> Vec<u64> {
             _ => None,
         })
         .collect()
+}
+
+/// Returns the proposal `jobs` sign, with its job.
+fn proposal(jobs: &[Job]) -> Option<(Job, LeaderBlock<FnDsa, Digest>)> {
+    jobs.iter().find_map(|job| match job.request().sign_one() {
+        Some(SignRequest::LeaderBlock(request)) => Some((job.clone(), request.block().clone())),
+        _ => None,
+    })
 }
 
 /// The committee selects `short` in view 1, and the view-2 leader anchors the payment chain at a
@@ -225,4 +276,134 @@ fn an_opener_votes_for_leaders_that_carry_certificates(
     let signed = c.signers[5].sign_leader_block(closing).unwrap();
     let jobs = admit(&mut machine, Artifact::LeaderBlock(signed)).unwrap();
     assert_eq!(votes(&jobs), [5]);
+}
+
+/// What the opening engine had stored when it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    /// The V-QC on the loser is forwarded. The vote for its leader and the exit that follow it
+    /// were lost.
+    Forwarded,
+    /// The view was left, and this node leads the next one without a proposal.
+    Exited,
+    /// The proposal above the loser is reserved and unsigned.
+    Reserved,
+    /// The proposal above the loser is signed, and this node has not voted for it.
+    Signed,
+}
+
+/// View `parent` ends in a V-QC on the losing candidate, and this node leads the next view. It
+/// stops while opening and returns with the winner adopted. It keeps running, signs only the
+/// choices it had reserved, and makes no new one on the loser. Views from 5 on are closing.
+#[rstest]
+fn an_adopted_engine_makes_no_new_choice_on_the_losing_predecessor(
+    #[values(
+        Stopped::Forwarded,
+        Stopped::Exited,
+        Stopped::Reserved,
+        Stopped::Signed
+    )]
+    stopped: Stopped,
+    #[values(3, 4, 5)] parent: u64,
+) {
+    let me = Participant::new((parent as u32 + 1) % 6);
+    let parent = View::new(parent);
+    let tuning = || Tuning {
+        min_view_duration: Some(Duration::from_millis(80)),
+        ..Tuning::default()
+    };
+    let mut rivals = Rivals::new();
+    rivals.follow(true);
+    let c = &rivals.committee;
+    let mut machine = start(profile(c.config.clone(), me, tuning()));
+    for view in 1..parent.get() {
+        let exit = c.nullification(View::new(view));
+        let jobs = admit(&mut machine, Artifact::Nullification(exit)).unwrap();
+        assert!(votes(&jobs).is_empty());
+    }
+
+    let before = machine.checkpoint_cut().unwrap();
+    let job = observe(&mut machine, Artifact::Vqc(split_vqc(c, parent)));
+    let step = machine.step(Input::Verified(job.all_valid())).unwrap();
+    let forwarded = stopped == Stopped::Forwarded;
+    let pace = matches!(stopped, Stopped::Reserved | Stopped::Signed);
+    let jobs = if forwarded {
+        let events = through_forwarding(&mut machine, step);
+        machine = Machine::restore(machine.profile().clone(), before).unwrap();
+        for event in events {
+            machine.replay(event).unwrap();
+        }
+        Vec::new()
+    } else {
+        drive(&mut machine, step, pace, |_| false).unwrap()
+    };
+    assert_eq!(machine.view() <= parent, forwarded);
+    assert!(machine.durable.state.vqc_forwarded(parent));
+
+    // Leaving the view reserved a vote for the V-QC's leader. It stays this node's choice.
+    let reserved_votes = votes(&jobs);
+    assert_eq!(reserved_votes.is_empty(), forwarded);
+    let reserved = proposal(&jobs);
+    assert_eq!(reserved.is_some(), pace);
+    let sign = |machine: &mut TestMachine, (job, block): (Job, LeaderBlock<_, _>)| {
+        assert_eq!(block.predecessor(), Some(rivals.long.id()));
+        let signed = c.signers[usize::from(me)].sign_leader_block(block).unwrap();
+        machine.step(Input::SigningCompleted(SigningCompletion::new(
+            job.issued(),
+            vec![Arc::new(Artifact::LeaderBlock(signed))],
+        )))
+    };
+    if stopped == Stopped::Signed {
+        let step = sign(&mut machine, reserved.unwrap()).unwrap();
+        let jobs = drive(&mut machine, step, false, |machine| {
+            let mut local = machine.durable.state.local.values();
+            local.any(|artifact| matches!(artifact.as_ref(), Artifact::LeaderBlock(_)))
+        })
+        .unwrap();
+        assert!(votes(&jobs).is_empty());
+    }
+
+    // The committee selects the other candidate.
+    let checkpoint = machine.checkpoint_cut().unwrap();
+    let mut winners = Rivals::new();
+    winners.follow(false);
+    let witness = quorum(
+        &winners.committee,
+        leader(&winners.committee, 7),
+        &vec![empty_report(&winners.committee); 5],
+    );
+    let selected = Selected::verify::<Sha256, _>(
+        &winners.committee.config,
+        &winners.committee.verifier,
+        &witness,
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    let adopted = winners.committee.config.clone().adopt(&selected).unwrap();
+    assert_eq!(adopted.predecessor(), Some(rivals.short.id()));
+    let (mut machine, jobs) = recover(checkpoint, profile(adopted, me, tuning())).unwrap();
+    assert_eq!(votes(&jobs), reserved_votes);
+    assert_eq!(machine.view(), parent.next());
+
+    // Only a reservation still owes its signature, and its slot stays used.
+    let reissued = proposal(&jobs);
+    assert_eq!(reissued.is_some(), stopped == Stopped::Reserved);
+    if let Some(reissued) = reissued {
+        let step = sign(&mut machine, reissued).unwrap();
+        let jobs = drive(&mut machine, step, true, |_| false).unwrap();
+        assert!(votes(&jobs).is_empty());
+        assert!(proposal(&jobs).is_none());
+    }
+
+    // The leader equivocated, so the same view has a V-QC on the winner. An unused slot proposes on
+    // that one, although this node left the view through the other.
+    let jobs = admit(
+        &mut machine,
+        Artifact::Vqc(split_vqc(&winners.committee, parent)),
+    )
+    .unwrap();
+    let unused = matches!(stopped, Stopped::Forwarded | Stopped::Exited);
+    let proposed = proposal(&jobs).map(|(_, block)| block.predecessor());
+    assert_eq!(proposed, unused.then(|| Some(rivals.short.id())));
 }
