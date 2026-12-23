@@ -553,3 +553,6 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         ) -> impl Future<Output = bool> + Send;
     }
 });
+stability_scope!(ALPHA {
+    pub mod aggregation;
+});
