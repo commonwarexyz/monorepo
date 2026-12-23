@@ -14,9 +14,12 @@
 //! - [`Key::Lqc`]: the L-QC with exactly that identifier.
 
 use super::store::blocks::Block;
-use crate::multimmit::types::{
-    ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
-    artifact_digest,
+use crate::{
+    multimmit::types::{
+        ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
+        artifact_digest,
+    },
+    types::View,
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
@@ -64,6 +67,14 @@ pub enum Key<D: Digest> {
         /// The certificate's identifier.
         id: CertificateId<D>,
     },
+}
+
+impl<D: Digest> Key<D> {
+    /// Returns whether an L-QC of `view` can answer this key. A request for proofs that names no
+    /// history wants an L-QC that closes the epoch.
+    pub(super) fn admits(&self, view: View, codec: CodecConfig) -> bool {
+        !matches!(self, Self::Proofs { after: None }) || codec.closing(view)
+    }
 }
 
 impl<D: Digest> Write for Key<D> {

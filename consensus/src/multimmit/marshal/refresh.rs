@@ -12,7 +12,7 @@ use super::{
     wire::{Key, Proof, lqc_id},
 };
 use crate::{
-    Epochable,
+    Epochable, Viewable as _,
     multimmit::{
         epoch::Sealed,
         scheme::{Generic, Scheme as Suite, wots_c::Scheme},
@@ -79,7 +79,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                         let proof =
                             Proof::<Scheme<P, E, V>, H::Digest>::decode_cfg(value.clone(), &codec)
                                 .ok()?;
-                        if !proof.matches_history::<H>() {
+                        if !proof.matches_history::<H>() || !key.admits(proof.lqc.view(), codec) {
                             return None;
                         }
                         Arc::unwrap_or_clone(proof.lqc)
@@ -204,7 +204,13 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let reserved = Multimmit::reserve(&signer, 1, true).unwrap().await.unwrap();
+            let reserved = Multimmit::reserve(&signer, 2, true).unwrap().await.unwrap();
+            let early = quorum_for(
+                std::slice::from_ref(&reserved),
+                &signer,
+                leader_for(&protocol, 1),
+                &[],
+            );
             let lqc = quorum_for(&[reserved], &signer, leader_for(&protocol, 5), &[reports]);
             let refs = verifier
                 .references::<Sha256>(&Artifact::Lqc(lqc.clone()))
@@ -214,15 +220,6 @@ mod tests {
                 refs.iter()
                     .all(|(issuer, id)| !reader.catalog().contains(issuer, id))
             );
-
-            // The closing vote's own forest is not enough. Ingress must also
-            // see the certificate inside its report.
-            let evidence = verifier.repairs::<Sha256>(&reader).0;
-            let artifact = Artifact::Lqc(lqc.clone());
-            let voting = lqc.bundle().signatures()[0].get().unwrap().forest;
-            let manifest = signer.ordinary().catalog().manifest(voting).unwrap();
-            reader.install((*manifest).clone()).await.unwrap();
-            assert!(evidence(&source, &artifact).is_some());
 
             let genesis = protocol.genesis();
             let record =
@@ -253,6 +250,24 @@ mod tests {
                 LqcVerifier::<Sha256, _>::verify(&mut marshal, &proof.lqc).await,
                 Err(InvalidLqc::Unresolved)
             ));
+
+            // A request for the close repairs nothing else.
+            let early = Proof {
+                lqc: Arc::new(early),
+                record: proof.record.clone(),
+            }
+            .encode();
+            assert!(check(&source, &key, &early).is_none());
+            assert!(check(&source, &Key::Proofs { after: Some(proof.lqc.leader().history()) }, &early).is_some());
+
+            // The closing vote's own forest is not enough. Ingress must also
+            // see the certificate inside its report.
+            let evidence = verifier.repairs::<Sha256>(&reader).0;
+            let artifact = Artifact::Lqc(proof.lqc.as_ref().clone());
+            let voting = proof.lqc.bundle().signatures()[0].get().unwrap().forest;
+            let manifest = signer.ordinary().catalog().manifest(voting).unwrap();
+            reader.install((*manifest).clone()).await.unwrap();
+            assert!(evidence(&source, &artifact).is_some());
             let bytes = proof.encode();
             let Some(RepairCheck::Pending(repair)) = check(&source, &key, &bytes) else {
                 panic!("the embedded certificate must be cold");
