@@ -1391,6 +1391,9 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
                 break;
             }
         }
+        if complete {
+            cluster.wait_proven(&honest, Duration::from_secs(60)).await;
+        }
         let blocked = cluster.blocked_peers().await;
         let blocked = blocked
             .iter()

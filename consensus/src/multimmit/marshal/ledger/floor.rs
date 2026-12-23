@@ -392,10 +392,11 @@ where
                 {
                     self.accept_proof(proof, fact);
                 }
-                if self
-                    .proofs
-                    .insert_record(commitment, Arc::new(floor.history().clone()))
-                {
+                if self.proofs.insert_record(
+                    commitment,
+                    floor.anchor().view(),
+                    Arc::new(floor.history().clone()),
+                ) {
                     self.metrics.records.inc();
                 }
                 self.proofs.insert_cut(commitment, cut);

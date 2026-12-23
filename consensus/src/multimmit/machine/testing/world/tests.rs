@@ -87,7 +87,6 @@ fn proven_cannot_expose_a_vote_before_its_barrier() {
     let report = Activity::Proven {
         proof: LqcProof::new(id, Arc::new(Artifact::Lqc(lqc))).unwrap(),
         fact,
-        records: Arc::from([]),
     };
 
     // The vote's covering barrier ends past the acknowledged cursor, so the report must panic.

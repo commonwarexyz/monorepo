@@ -26,7 +26,7 @@ use crate::{
             genesis_history,
         },
     },
-    types::Height,
+    types::{Height, View},
 };
 use commonware_broadcast::buffered;
 use commonware_cryptography::{Digest, Hasher};
@@ -257,7 +257,7 @@ where
     if base.predecessor.is_some() && state.floor.is_none() {
         let opening = TipRecord::at_tips(history, base.inherited.clone())
             .expect("inherited tips must be in validated chain order");
-        proofs.insert_record(opening.commitment::<H>(), Arc::new(opening));
+        proofs.insert_record(opening.commitment::<H>(), View::zero(), Arc::new(opening));
     }
 
     let (sender, mailbox) = mpsc::channel(limits.mailbox_size.get());

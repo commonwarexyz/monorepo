@@ -32,13 +32,13 @@ use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_macros::{select, test_group, test_traced};
-use commonware_p2p::{Receiver as _, Recipients, Sender as _};
+use commonware_p2p::{Receiver as _, Recipients, Sender as _, simulated::Link};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Metrics as _, Quota, Runner as _, Spawner as _, Supervisor as _,
     deterministic::{self, Config as DeterministicConfig, Runner as DeterministicRunner},
 };
-use commonware_utils::test_rng;
+use commonware_utils::{probability, test_rng};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
@@ -670,6 +670,49 @@ fn n11_f2_finalizes_under_partition_and_heal() {
         cluster.heal().await;
         cluster.wait_finalized_all(2, Duration::from_secs(60)).await;
         cluster.observe_finality(&cluster.all_nodes()).await;
+    });
+}
+
+/// Validator 0 withholds its votes but forwards V-QCs that carry them. Its links are fast, so
+/// each V-QC reaches the others before their own votes do. Their proofs still keep up with their
+/// views, because they use the votes they hold.
+#[test_traced]
+fn a_withheld_vote_cannot_stop_proven_finality() {
+    deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+        let mut cluster = Cluster::<Suite>::new(&context, ClusterOptions::new(83, 6)).await;
+        cluster.start_all().await;
+        let honest = [1, 2, 3, 4, 5];
+        let slow = Link {
+            latency: Duration::from_millis(40),
+            jitter: Duration::ZERO,
+            success_rate: probability!(1.0),
+        };
+        for from in honest {
+            cluster.block(Plane::Consensus, 0, from);
+            for to in honest {
+                if from != to {
+                    cluster.set_link(from, to, slow.clone()).await;
+                }
+            }
+        }
+        cluster
+            .wait_view(&honest, View::new(10), Duration::from_secs(10))
+            .await;
+
+        // Validator 0's own views end without a leader. Every other view is proven as soon as the
+        // slow votes arrive.
+        for _ in 0..50 {
+            context.sleep(Duration::from_millis(100)).await;
+            for node in honest {
+                let inspection = cluster.inspect(node).await.unwrap();
+                let floor = inspection.finality_floor();
+                assert!(
+                    inspection.view().get() - floor.get() <= 4,
+                    "node {node} in view {} must have proven more than view {floor}",
+                    inspection.view(),
+                );
+            }
+        }
     });
 }
 

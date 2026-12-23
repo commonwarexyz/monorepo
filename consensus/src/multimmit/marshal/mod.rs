@@ -20,8 +20,9 @@
 //!
 //! # What authorizes delivery
 //!
-//! Consensus reports verified L-QCs and the available history records placed since its last
-//! report. Marshal follows the records from the delivered cut to the strongest connected,
+//! Consensus reports verified L-QCs and the history record of every leader it can reconstruct.
+//! Only a verified L-QC, whose leader's history leads back to a record, makes it part of that
+//! history. Marshal follows the records from the delivered cut to the strongest connected,
 //! durable L-QC's leader history. It then applies that certificate's final sweep.
 //!
 //! Placement reports can prompt a fetch. Delivery requires a durable proof, the block body,
