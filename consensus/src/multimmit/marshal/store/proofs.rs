@@ -547,7 +547,7 @@ impl<D: Digest> Index<D> {
     /// A connected base keeps its ordinal. A base that is not connected starts above every
     /// ordinal used so far.
     fn rebase(&mut self, base: D, floor_view: Option<View>) -> Result<Vec<u64>, Fork> {
-        self.first = self.ordinal(&base).unwrap_or(self.tip() + 1);
+        self.first = self.ordinal(&base).unwrap_or_else(|| self.tip() + 1);
         self.base = base;
         self.chain.clear();
         self.ordinals = HashMap::from([(base, self.first)]);

@@ -228,7 +228,7 @@ where
     let query = K::from_raw(raw_hex(&args.key)?)?;
     let keys = keys::<K>(args)?;
     let length = <E::Value as FixtureBytes>::SIZE
-        .or(args.value_length.map(usize::from))
+        .or_else(|| args.value_length.map(usize::from))
         .ok_or("variable values require --value-length")?;
     let value = <E::Value as FixtureBytes>::from_raw(
         leaf(args.tree.seed, args.tree.location)

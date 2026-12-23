@@ -199,7 +199,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     /// base and a validator DA-votes above the certified anchor. A chain outside the epoch takes
     /// the largest window of any chain.
     pub(super) fn pipeline_window(&self, chain: ChainId) -> u64 {
-        let limits = self.limits.get(chain).unwrap_or(self.limits.max());
+        let limits = self.limits.get(chain).unwrap_or_else(|| self.limits.max());
         u64::from(limits.pipeline_window())
     }
 

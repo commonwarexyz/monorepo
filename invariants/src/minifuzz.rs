@@ -77,7 +77,7 @@ impl std::fmt::Display for Error {
 fn try_catch<T>(f: impl FnOnce() -> T + UnwindSafe) -> Result<T, Error> {
     catch_unwind(f).map_err(|e| {
         e.downcast_ref::<String>()
-            .map(|s| Error::String(s.to_string()))
+            .map(|s| Error::String(s.clone()))
             .or_else(|| {
                 e.downcast_ref::<&'static str>()
                     .map(|s| Error::String((*s).to_string()))

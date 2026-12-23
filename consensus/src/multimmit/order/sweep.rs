@@ -316,7 +316,7 @@ impl<D: Digest> FinalSweep<D> {
             .maxima()
             .into_iter()
             .zip(&passes.base)
-            .map(|(maximum, base)| maximum.unwrap_or(Height::new(*base)))
+            .map(|(maximum, base)| maximum.unwrap_or_else(|| Height::new(*base)))
             .collect();
         Ok(PlacedSweep { heights, halt })
     }

@@ -758,7 +758,7 @@ mod tests {
     fn test_mutate() {
         let mut v = non_empty_vec![3, 1, 2, 1];
         v.mutate(|vec| {
-            vec.sort();
+            vec.sort_unstable();
             vec.dedup();
         });
         assert_eq!(&*v, &[1, 2, 3]);
@@ -791,7 +791,7 @@ mod tests {
         let mut v = non_empty_vec![3, 1, 2];
 
         // Mutable slice methods via DerefMut
-        v.sort();
+        v.sort_unstable();
         assert_eq!(&*v, &[1, 2, 3]);
 
         v.reverse();

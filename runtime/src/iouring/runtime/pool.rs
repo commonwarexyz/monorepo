@@ -1396,7 +1396,7 @@ mod tests {
 
                         for sleep in sleeps {
                             sleep.await;
-                            first.get_or_insert(polls.load(Ordering::Relaxed));
+                            first.get_or_insert_with(|| polls.load(Ordering::Relaxed));
                         }
 
                         (first.unwrap(), polls.load(Ordering::Relaxed))
@@ -1528,7 +1528,7 @@ mod tests {
                                 Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
                             ));
 
-                            first.get_or_insert(polls.load(Ordering::Relaxed));
+                            first.get_or_insert_with(|| polls.load(Ordering::Relaxed));
                         }
 
                         (first.unwrap(), polls.load(Ordering::Relaxed))

@@ -210,7 +210,7 @@ impl<D: Digest> TransactionBlockHeader<D> {
         let (epoch, chain) = self
             .context
             .origin()
-            .unwrap_or((self.epoch(), self.chain()));
+            .unwrap_or_else(|| (self.epoch(), self.chain()));
         epoch.get().write(buf);
         chain.get().write(buf);
         let reference = self.context.reference();

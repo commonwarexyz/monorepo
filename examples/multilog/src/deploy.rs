@@ -289,10 +289,12 @@ impl Deploy {
 
     fn deployer_config(&self) -> aws::Config {
         let gp3 = self.storage_class == DEFAULT_STORAGE_CLASS;
-        let storage_iops = self.storage_iops.or(gp3.then_some(DEFAULT_STORAGE_IOPS));
+        let storage_iops = self
+            .storage_iops
+            .or_else(|| gp3.then_some(DEFAULT_STORAGE_IOPS));
         let storage_throughput = self
             .storage_throughput
-            .or(gp3.then_some(DEFAULT_STORAGE_THROUGHPUT));
+            .or_else(|| gp3.then_some(DEFAULT_STORAGE_THROUGHPUT));
         let instances = (0..self.nodes)
             .map(|index| aws::InstanceConfig {
                 name: index.to_string(),

@@ -3058,7 +3058,7 @@ impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
         self.0
             .blobs
             .prune_target(min_position, self.0.items_per_blob.get())
-            .map_or(self.0.offsets.retained_start(), |(_, start)| start)
+            .map_or_else(|| self.0.offsets.retained_start(), |(_, start)| start)
     }
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
@@ -4310,7 +4310,10 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(journal.bounds(), 0..13);
-                assert_eq!(syncs.starts(), *baseline.get_or_insert(syncs.starts()));
+                assert_eq!(
+                    syncs.starts(),
+                    *baseline.get_or_insert_with(|| syncs.starts())
+                );
                 drop(journal);
             }
         });

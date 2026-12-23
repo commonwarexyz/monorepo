@@ -324,7 +324,7 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
             since.push(
                 source
                     .and_then(|old| protocol.producer_since(old))
-                    .unwrap_or(successor.epoch()),
+                    .unwrap_or_else(|| successor.epoch()),
             );
         }
         let next = successor.successor_verifier(&since);

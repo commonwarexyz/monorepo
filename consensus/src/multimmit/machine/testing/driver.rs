@@ -510,7 +510,7 @@ impl<H: Hasher, S: Scheme> Driver<H, S> {
     fn journal_cursor(&self) -> Cursor {
         self.journal
             .last()
-            .map_or(self.checkpoint.cursor(), DomainEvent::cursor)
+            .map_or_else(|| self.checkpoint.cursor(), DomainEvent::cursor)
     }
 
     fn record_effects(&mut self, effects: &[Capability<S, H::Digest>]) {

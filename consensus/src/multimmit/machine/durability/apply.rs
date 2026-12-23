@@ -311,7 +311,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
 
             // Most reservations touch one chain. Only allocate for additional chains.
-            if *first.get_or_insert(header.chain()) != header.chain() {
+            if *first.get_or_insert_with(|| header.chain()) != header.chain() {
                 others.insert(header.chain());
             }
         }

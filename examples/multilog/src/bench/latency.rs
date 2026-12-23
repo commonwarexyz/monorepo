@@ -542,7 +542,7 @@ impl ProposalLatency {
             oldest
                 .entry(start.block.chain())
                 .and_modify(|height| *height = (*height).min(start.block.height()))
-                .or_insert(start.block.height());
+                .or_insert_with(|| start.block.height());
         }
         if oldest.is_empty() {
             return BTreeSet::new();
