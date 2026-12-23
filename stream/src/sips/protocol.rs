@@ -128,7 +128,7 @@ fn encode_frame<K: Keys>(
         count += 1 + message.chunk_count();
     }
 
-    // Three slices cover a length, a P2P channel header and a contiguous payload.
+    // Avoid an allocation for one message of up to two chunks.
     let mut inline = [&[][..]; 3];
     let mut spill;
     let parts = if count <= inline.len() {
