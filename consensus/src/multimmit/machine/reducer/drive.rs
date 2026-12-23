@@ -102,10 +102,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         outputs: Vec<FinalityOutput<S, H::Digest>>,
     ) -> Result<(), StepError> {
         for output in outputs {
-            self.report_certificate_history(
-                &output.certificate,
-                output.validated.as_ref().map(|v| v.leader),
-            );
             self.apply_finality(output.observation, output.certificate, output.validated)?;
         }
         Ok(())

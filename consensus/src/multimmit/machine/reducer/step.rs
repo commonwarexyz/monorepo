@@ -701,8 +701,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         });
     }
 
-    /// Offers an admitted leader block, or the one an admitted V-QC designates, for history
-    /// reporting, reusing the digest its provisions carry.
+    /// Offers an admitted leader block, or the one an admitted V-QC or L-QC designates, for
+    /// history reporting, reusing the digest its provisions carry.
     pub(super) fn report_leader_history(
         &mut self,
         artifact: &Artifact<S, H::Digest>,
@@ -711,30 +711,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let block = match artifact {
             Artifact::LeaderBlock(block) => block.block(),
             Artifact::Vqc(certificate) => certificate.leader(),
+            Artifact::Lqc(certificate) => certificate.leader(),
             _ => return,
         };
-        if let Some(leader) = leader_digest(provisions) {
-            self.report_history(LeaderHistory::new(block, leader));
-        }
-    }
-
-    /// Offers the leader of a verified L-QC for history reporting.
-    ///
-    /// `leader` is the leader digest when verification already derived it.
-    pub(super) fn report_certificate_history(
-        &mut self,
-        certificate: &Artifact<S, H::Digest>,
-        leader: Option<H::Digest>,
-    ) {
-        let Artifact::Lqc(certificate) = certificate else {
-            return;
-        };
-        if self.lifecycle != Lifecycle::Live {
-            return;
-        }
-        let block = certificate.leader();
-        let leader = leader.unwrap_or_else(|| block.digest::<H>());
-        self.views.report_history(LeaderHistory::new(block, leader));
+        let leader = leader_digest(provisions).unwrap_or_else(|| block.digest::<H>());
+        self.report_history(LeaderHistory::new(block, leader));
     }
 
     /// Places every history record, then direct finality, then each certificate's own projection,
