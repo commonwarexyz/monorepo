@@ -858,7 +858,9 @@ pub(super) fn failure<T>(run: impl FnOnce() -> T) -> String {
         .expect("the run must fail");
     let message = payload
         .downcast_ref::<String>()
-        .expect("an invariant fails with a formatted message");
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect("a panic must carry a string message");
     message
         .strip_prefix("assertion `left == right` failed: ")
         .unwrap_or(message)
@@ -869,6 +871,26 @@ pub(super) fn failure<T>(run: impl FnOnce() -> T) -> String {
 mod tests {
     use super::*;
     use commonware_runtime::Runner as _;
+
+    #[test]
+    fn failure_reads_literal_and_formatted_panics() {
+        assert_eq!(failure(|| panic!("literal failure")), "literal failure");
+        let detail = "formatted failure";
+        assert_eq!(failure(|| panic!("{detail}")), detail);
+        assert!(failure(|| assert_eq!(1, 2, "control failed")).starts_with("control failed"));
+    }
+
+    #[test]
+    #[should_panic(expected = "the run must fail")]
+    fn failure_rejects_a_successful_run() {
+        failure(|| ());
+    }
+
+    #[test]
+    #[should_panic(expected = "a panic must carry a string message")]
+    fn failure_rejects_a_non_string_panic() {
+        failure(|| panic::panic_any(7_u8));
+    }
 
     /// A progress wait returns as soon as its condition holds, read every
     /// [`PROGRESS_POLL`], and a stalled one at its fallback, never later.

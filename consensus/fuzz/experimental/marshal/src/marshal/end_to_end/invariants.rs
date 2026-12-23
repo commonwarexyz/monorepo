@@ -1039,7 +1039,7 @@ impl<R> FinalizationTap<R> {
 impl<R, S, D> Reporter for FinalizationTap<R>
 where
     R: Reporter<Activity = Activity<S, D>>,
-    S: commonware_cryptography::certificate::Scheme,
+    S: commonware_cryptography::certificate::Attester,
     D: ConsensusParentDigest,
 {
     type Activity = R::Activity;
