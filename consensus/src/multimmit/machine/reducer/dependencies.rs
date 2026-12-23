@@ -392,6 +392,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         };
         let entry = &self.store.artifacts[&id];
         if matches!(entry.state, ArtifactState::Ready)
+            && !self.finality.pins_vqc(id)
             && matches!(
                 entry.artifact.as_ref(),
                 Artifact::Vqc(_) | Artifact::Nullification(_)
