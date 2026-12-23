@@ -13,7 +13,7 @@ use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // Two independent vectors share each round. Armv9 also runs one scalar compression.
 struct Layout(usize);
@@ -49,20 +49,34 @@ pub struct Blake3 {
     hasher: crate::Hasher,
 }
 
+/// Wipes a borrowed secret on drop. Moving the value into an owning guard could leave a copy.
+struct WipeOnDrop<'a, T: Zeroize>(&'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(*self.hasher.finalize().as_bytes())
+        Digest(*self.hasher.snapshot().as_bytes())
     }
 }
 
 impl transcript::Hasher for Blake3 {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
-        let mut state = Self {
-            hasher: crate::Hasher::new_keyed(parent),
-        };
-        state.update(&[tag]);
-        state
+        Self {
+            hasher: crate::Hasher::new_keyed_with(parent, tag),
+        }
+    }
+
+    fn fork(tag: u8, parent: &[u8; 32], [label, length]: [&[u8]; 2]) -> Self {
+        // The clone becomes the return value and the guard wipes the original.
+        let state = WipeOnDrop(&mut Self::derive(tag, parent));
+        state.0.update(label).update(length);
+        state.0.clone()
     }
 
     fn noise(
@@ -70,9 +84,11 @@ impl transcript::Hasher for Blake3 {
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        let mut state = Zeroizing::new(Self::derive(tag, parent));
-        state.update(label).update(length);
-        state.hasher.finalize_xof().into_rng()
+        // The reader holds the parent key as well.
+        let state = WipeOnDrop(&mut Self::derive(tag, parent));
+        state.0.update(label).update(length);
+        let reader = WipeOnDrop(&mut state.0.hasher.finalize_xof());
+        reader.0.clone().into_rng()
     }
 }
 
@@ -167,10 +183,16 @@ impl Hasher for Blake3 {
         self
     }
 
-    fn finalize(mut self) -> (Self, Digest) {
+    fn finalize(self) -> (Self, Digest) {
         let digest = Digest(*self.hasher.finalize().as_bytes());
-        self.hasher.reset();
-        (self, digest)
+
+        // Copy the default state from a constant instead of building it at run time.
+        let fresh = const {
+            Self {
+                hasher: crate::Hasher::new(),
+            }
+        };
+        (fresh, digest)
     }
 }
 
@@ -245,6 +267,7 @@ mod tests {
     fn matches_reference() {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
         test::secret_hasher::<Blake3>();
+        test::finalize_derived::<Blake3>();
         test::hash_strided::<Blake3>();
     }
 

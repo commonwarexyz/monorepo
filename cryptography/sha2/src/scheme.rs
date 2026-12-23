@@ -7,7 +7,7 @@ use commonware_cryptography::{
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// The SIMD backend determines which equal-length batches can share the compression work.
 enum Layout {
@@ -61,7 +61,7 @@ impl<S: Simd> Operation<S> for Layout {
 macro_rules! impl_hasher {
     ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal) => {
         #[doc = concat!("Commonware ", $algorithm, " with independent-message batching.")]
-        #[derive(Debug, Default)]
+        #[derive(Clone, Debug, Default)]
         pub struct $name($module::Hasher);
 
         impl Hasher for $name {
@@ -138,8 +138,16 @@ impl Zeroize for Sha256 {
 
 impl SecretHasher for Sha256 {
     fn snapshot(&self) -> Self::Digest {
-        let mut tail = Zeroizing::new([[0; 64]; 2]);
-        Digest(self.0.finalize_in(&mut tail))
+        let mut state = [0; 8];
+        let mut tail = [[0; 64]; 2];
+        let digest = Digest(self.0.finalize_in(&mut state, &mut tail));
+
+        // Assigning whole values clears them with vector stores instead of a loop over bytes.
+        state = [0; 8];
+        tail = [[0; 64]; 2];
+        zeroize::optimization_barrier(&state);
+        zeroize::optimization_barrier(&tail);
+        digest
     }
 }
 

@@ -14,7 +14,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const RATE: usize = SHAKE256;
 
 /// Original Keccak appends the first padding bit without the SHA-3 domain bits.
-const KECCAK_SUFFIX: u8 = 0x01;
+pub(crate) const KECCAK_SUFFIX: u8 = 0x01;
 
 /// Incremental SHA3-256 or Keccak-256. The state is cleared on drop.
 #[derive(Clone, Default)]
@@ -64,11 +64,41 @@ impl Hasher {
 
     fn finish(&self, suffix: u8) -> [u8; 32] {
         let mut out = [0; 32];
-        self.0
-            .clone()
-            .digest(suffix, &mut out, |a| dispatch(Permute(a)));
+        self.finish_in(suffix, &mut out);
         out
     }
+
+    #[inline(always)]
+    fn finish_in(&self, suffix: u8, out: &mut [u8; 32]) {
+        self.0.clone().digest(suffix, out, |a| dispatch(Permute(a)));
+    }
+
+    /// Returns the digest for `suffix` and clears the buffer that received it.
+    pub(crate) fn snapshot(&self, suffix: u8) -> [u8; 32] {
+        let mut out = [0; 32];
+        self.finish_in(suffix, &mut out);
+        let digest = out;
+        out = [0; 32];
+        zeroize::optimization_barrier(&out);
+        digest
+    }
+}
+
+/// Starts a transcript state from the tag, parent summary and first packet.
+pub(super) fn derive(tag: u8, parent: &[u8; 32], packet: &[&[u8]]) -> Hasher {
+    // Absorb both fields in one update.
+    let mut input = [tag; 33];
+    input[1..].copy_from_slice(parent);
+    let hasher = &mut Hasher::new();
+    hasher.update(&input);
+    input = [0; 33];
+    zeroize::optimization_barrier(&input);
+    for part in packet {
+        hasher.update(part);
+    }
+
+    // The clone becomes the return value and the original is wiped on drop. A move would skip that.
+    hasher.clone()
 }
 
 pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
@@ -76,7 +106,7 @@ pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
     for part in parts {
         shake.update(part);
     }
-    Noise(shake.finish())
+    Noise(shake.reader())
 }
 
 #[derive(ZeroizeOnDrop)]

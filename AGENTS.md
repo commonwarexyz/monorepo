@@ -27,6 +27,16 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
+## Secret wiping invariants
+
+Apply these rules wherever code handles key material or other secrets. Raise any proposed exception with a maintainer.
+
+- **Wipe the memory your code owns.** Clear named buffers and working state that hold a secret, such as keys, seeds, hasher state, output readers and derived digests, once they are no longer needed. This includes copies your code makes. Use a guard when the code can unwind before the wipe.
+- **Do not copy a secret in order to wipe it.** Moving a named value into a guard, as in `Zeroizing::new(value)`, or into a function that wipes it clears only the destination and can leave the original behind. Build the value where it will live and guard a borrow, or wipe it in place. When a function returns a secret by value, guard the result directly.
+- **Registers and compiler copies are out of scope.** Do not chase words the compiler spills, copies it makes or memory a third-party crate uses internally. Do not scrub stack frames. State what remains uncleared in the docs that make the promise. This does not apply to a barrier that keeps code constant-time.
+- **Wipe secret state only.** Do not add wiping to operations on public data. Do not reduce what the compiler leaves behind by changing a kernel, shared helper or any other path that non-secret callers run. Propose that separately as a performance change with a benchmark.
+- **A wipe has a cost.** Wipe each buffer once and measure what the wipe adds to the operation it protects.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).

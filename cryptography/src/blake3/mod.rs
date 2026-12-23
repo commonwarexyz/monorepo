@@ -63,6 +63,12 @@ pub type CoreBlake3 = blake3::Hasher;
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
 /// BLAKE3 hasher.
+///
+/// This type does not yet meet the wiping requirements of [crate::SecretHasher] and
+/// [crate::transcript::Hasher]. A snapshot leaves copies of the key or chaining value and the last
+/// input block in memory. Deriving noise and starting a forked or resumed transcript leave copies
+/// of the derived state, which is keyed with the parent summary.
+/// `commonware_cryptography_blake3::Blake3` computes the same digests and wipes these buffers.
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,
@@ -140,11 +146,9 @@ impl Hasher for Blake3 {
         self
     }
 
-    fn finalize(mut self) -> (Self, Self::Digest) {
-        let finalized = self.hasher.finalize();
-        self.hasher.reset();
-        let array: [u8; DIGEST_LENGTH] = finalized.into();
-        (self, Self::Digest::from(array))
+    fn finalize(self) -> (Self, Self::Digest) {
+        let digest = self.hasher.finalize().into();
+        (Self::default(), digest)
     }
 }
 

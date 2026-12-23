@@ -14,7 +14,10 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::sha3_256::{LANES, strided_layout};
+use crate::{
+    sha3_256::{LANES, strided_layout},
+    sponge::SHA3_SUFFIX,
+};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
@@ -32,11 +35,19 @@ pub struct Sha3_256(crate::Hasher);
 
 impl SecretHasher for Sha3_256 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(self.0.finalize())
+        Digest(self.0.snapshot(SHA3_SUFFIX))
     }
 }
 
 impl transcript::Hasher for Sha3_256 {
+    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+        Self(crate::sha3_256::derive(tag, parent, &[]))
+    }
+
+    fn fork(tag: u8, parent: &[u8; 32], label: [&[u8]; 2]) -> Self {
+        Self(crate::sha3_256::derive(tag, parent, &label))
+    }
+
     fn noise(
         tag: u8,
         parent: &[u8; 32],
@@ -172,6 +183,7 @@ mod tests {
     fn streaming_and_strided() {
         test::same_digest::<Sha3_256, commonware_cryptography::Sha3_256>();
         test::secret_hasher::<Sha3_256>();
+        test::finalize_derived::<Sha3_256>();
         assert_eq!(Sha3_256::strided_layout(72), strided_layout(72, 2));
         assert_eq!(Sha3_256::strided_pair_layout(72), strided_layout(72, 3));
         test::hash_strided::<Sha3_256>();

@@ -1,6 +1,6 @@
 //! Shared checks for implementations of [Hasher].
 
-use crate::{Digest as _, Hasher, SecretHasher, StridedLayout};
+use crate::{Digest as _, Hasher, SecretHasher, StridedLayout, transcript};
 use commonware_codec::{DecodeExt, FixedSize};
 use commonware_parallel::mocks::explore;
 
@@ -51,6 +51,14 @@ pub fn secret_hasher<H: SecretHasher>() {
         assert_eq!(state.snapshot(), expected);
         state.zeroize();
     }
+}
+
+/// Check that finalizing a derived state returns a hasher that behaves like a new one.
+pub fn finalize_derived<H: transcript::Hasher>() {
+    let (mut state, _) = H::derive(1, &[0x42; 32]).finalize();
+    assert_eq!(state.snapshot(), H::hash(&[]));
+    state.update(b"fresh");
+    assert_eq!(state.finalize().1, H::hash(&[b"fresh"]));
 }
 
 /// Check the advertised dimensions even when scalar hashing would give the same digests.

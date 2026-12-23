@@ -8,20 +8,34 @@ use crate::{
     },
     simd::{fill_xof_blocks, hash_slice_single_dispatch},
 };
-use commonware_simd::dispatch;
+use commonware_simd::{Neon, Operation, Simd, dispatch};
 use zeroize::Zeroize;
 
 /// Maximum Merkle tree depth for a 2^64-byte input (54 chaining values).
 pub(crate) const MAX_STACK_DEPTH: usize = 54;
 
 /// The last compression input. A root can produce any output block by varying its counter.
-#[derive(Clone, Zeroize)]
+#[derive(Clone)]
 pub(crate) struct Output {
     pub input_cv: [u32; 8],
     pub block: [u8; BLOCK_LEN],
     pub block_len: u8,
     pub counter: u64,
     pub flags: u32,
+}
+
+impl Zeroize for Output {
+    fn zeroize(&mut self) {
+        // Assigning whole arrays clears them with vector stores instead of a loop over bytes.
+        *self = Self {
+            input_cv: [0; 8],
+            block: [0; BLOCK_LEN],
+            block_len: 0,
+            counter: 0,
+            flags: 0,
+        };
+        zeroize::optimization_barrier(self);
+    }
 }
 
 impl Output {
@@ -37,19 +51,39 @@ impl Output {
         le_bytes_from_words_32(&words)
     }
 
+    /// Replaces this node with the parent of `left` and this node.
+    ///
+    /// The parent reuses the storage, so callers have a single node to clear.
+    #[inline]
+    pub(crate) fn merge_left(&mut self, left: &[u8; 32], key: &[u32; 8], flags: u32) {
+        let right = self.chaining_value();
+        self.input_cv = *key;
+        self.block[..32].copy_from_slice(left);
+        self.block[32..].copy_from_slice(&right);
+        self.block_len = BLOCK_LEN as u8;
+        self.counter = 0;
+        self.flags = flags | PARENT;
+    }
+
     #[inline]
     pub(crate) fn root_hash_bytes(&self) -> [u8; 32] {
-        debug_assert_eq!(self.counter, 0);
         let mut out = [0u8; 64];
+        self.root_block(&mut out);
+        out[..32].try_into().unwrap()
+    }
+
+    /// Writes the first output block, which starts with the digest.
+    #[inline]
+    pub(crate) fn root_block(&self, out: &mut [u8; 64]) {
+        debug_assert_eq!(self.counter, 0);
         fill_xof_blocks(
             &self.input_cv,
             &self.block,
             self.block_len as u32,
             self.flags,
             0,
-            &mut out,
+            out,
         );
-        out[..32].try_into().unwrap()
     }
 
     pub(crate) fn root_output_bytes(
@@ -127,23 +161,52 @@ impl Output {
     }
 }
 
-#[inline]
-pub(crate) fn parent_output(
-    left_cv: &[u8; 32],
-    right_cv: &[u8; 32],
-    key: &[u32; 8],
+/// Overwrites the first of two child chaining values with their parent.
+struct MergeOp<'a> {
+    key: &'a [u32; 8],
+    children: &'a mut [u8; BLOCK_LEN],
     flags: u32,
-) -> Output {
-    let mut block = [0u8; 64];
-    block[0..32].copy_from_slice(left_cv);
-    block[32..64].copy_from_slice(right_cv);
-    Output {
-        input_cv: *key,
-        block,
-        block_len: 64,
-        counter: 0,
-        flags: flags | PARENT,
+}
+
+impl MergeOp<'_> {
+    #[inline(always)]
+    const fn compress(&self) -> CompressBlockOp<'_> {
+        CompressBlockOp {
+            key: self.key,
+            block: self.children,
+            block_len: BLOCK_LEN as u32,
+            flags: self.flags | PARENT,
+        }
     }
+}
+
+impl<S: Simd> Operation<S> for MergeOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let parent = self.compress().portable(simd);
+        self.children[..32].copy_from_slice(&parent);
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        let parent = self.compress().neon(simd);
+        self.children[..32].copy_from_slice(&parent);
+    }
+}
+
+/// Overwrites the first of two child chaining values with their parent.
+#[inline]
+pub(crate) fn merge_in_place(children: &mut [u8; BLOCK_LEN], key: &[u32; 8], flags: u32) {
+    dispatch(MergeOp {
+        key,
+        children,
+        flags,
+    });
 }
 
 #[inline]
@@ -165,10 +228,11 @@ pub(crate) fn parent_cv(
 }
 
 /// Incremental state for a single 1024-byte chunk.
-#[derive(Clone, Zeroize)]
+#[derive(Clone)]
 pub(crate) struct ChunkState {
     pub cv: [u32; 8],
     pub chunk_counter: u64,
+    /// Bytes past `buf_len` are zero, as the padding of the last block requires.
     pub buf: [u8; BLOCK_LEN],
     pub buf_len: u8,
     pub blocks_compressed: u8,
@@ -247,17 +311,28 @@ impl ChunkState {
     }
 
     #[inline]
-    pub(crate) fn output(&self) -> Output {
-        let mut block = [0u8; BLOCK_LEN];
-        let len = usize::from(self.buf_len);
-        block[..len].copy_from_slice(&self.buf[..len]);
+    pub(crate) const fn output(&self) -> Output {
         Output {
             input_cv: self.cv,
-            block,
+            block: self.buf,
             block_len: self.buf_len,
             counter: self.chunk_counter,
             flags: self.flags | self.start_flag() | CHUNK_END,
         }
+    }
+
+    /// Returns the chaining value of this chunk when it is not the root.
+    #[inline]
+    pub(crate) fn chaining_value(&self) -> [u8; 32] {
+        // Compress from the borrowed state. An [Output] would hold a copy of the last block.
+        let words = compress_cv_scalar(
+            &self.cv,
+            &self.buf,
+            self.chunk_counter,
+            self.buf_len as u32,
+            self.flags | self.start_flag() | CHUNK_END,
+        );
+        le_bytes_from_words_32(&words)
     }
 }
 
@@ -268,17 +343,20 @@ pub(crate) fn compress_subtree_non_root(
     input: &[u8],
     base_counter: u64,
     flags: u32,
-) -> [u8; 32] {
+    out: &mut [u8; 32],
+) {
     #[cfg(test)]
     crate::tests::record(crate::tests::Kernel::Subtree(base_counter, input.len()));
 
-    hash_slice_single_dispatch(key, input, base_counter, flags, false)
+    hash_slice_single_dispatch(key, input, base_counter, flags, false, out);
 }
 
 /// Hashes a complete message in one dispatch.
 #[inline]
 pub(crate) fn hash_one_shot(key: &[u32; 8], input: &[u8], flags: u32) -> [u8; 32] {
-    hash_slice_single_dispatch(key, input, 0, flags, true)
+    let mut out = [0; 32];
+    hash_slice_single_dispatch(key, input, 0, flags, true, &mut out);
+    out
 }
 
 /// Packs at most 128 input bytes into one or two compression blocks.

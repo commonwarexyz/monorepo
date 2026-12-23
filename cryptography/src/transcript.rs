@@ -8,7 +8,7 @@
 //! constructor, as in `Transcript::<Blake3>::new`. Other built-in hashers include [crate::Sha3_256]
 //! and [crate::Keccak256].
 
-use crate::{Blake3, Signer, Verifier};
+use crate::{Blake3, Digest as _, Signer, Verifier};
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
@@ -22,7 +22,7 @@ use core::num::NonZeroU64;
 use core::{fmt::Display, ops::Deref};
 use ctutils::CtEq;
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A streaming [crate::Hasher] that can link transcripts and derive randomness.
 ///
@@ -31,7 +31,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
-/// Implementations must wipe temporary hashers after deriving noise.
+/// Implementations must wipe every copy of a derived state except the one they return, including
+/// the hashers and readers behind [Self::noise]. The provided [Self::derive] and [Self::fork]
+/// return a local without wiping it, so a hasher that meets this contract overrides both.
 pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///
@@ -40,6 +42,17 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         let mut hasher = Self::default();
         hasher.update(&[tag]).update(parent);
+        hasher
+    }
+
+    /// Start a derived state that has absorbed its first packet. The label slices hold the
+    /// payload and its encoded length, in that order.
+    ///
+    /// The result must equal [Self::derive] followed by an update with each label slice. An
+    /// override that holds secrets must leave no copy of the state other than the returned one.
+    fn fork(tag: u8, parent: &[u8; 32], [label, length]: [&[u8]; 2]) -> Self {
+        let mut hasher = Self::derive(tag, parent);
+        hasher.update(label).update(length);
         hasher
     }
 
@@ -53,6 +66,15 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
         parent: &[u8; 32],
         label: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<Self>;
+}
+
+/// Wipes a borrowed secret on drop. Moving the value into an owning guard could leave a copy.
+struct WipeOnDrop<'a, T: Zeroize>(&'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 /// The packet bytes are already hashed. Append the encoded byte count to close the packet.
@@ -241,13 +263,8 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(summary, resumed.summarize());
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, &summary, version)
-    }
-
-    /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
-    fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
         Self {
-            hasher: H::derive(tag as u8, &summary.hash),
+            hasher: H::derive(StartTag::Resume as u8, &summary.hash),
             pending: 0,
             version,
         }
@@ -314,10 +331,15 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
-    /// Wipe the parent summary before the fork absorbs its label.
+    /// Build the fork directly in the return value. Inlined next to the guard on `parent`, the
+    /// state would be built in a temporary and copied out.
     #[inline(never)]
-    fn start_fork(&self) -> Self {
-        Self::derive(StartTag::Fork, &self.parent(), self.version)
+    fn start_fork(parent: &Summary, label: [&[u8]; 2], version: Version) -> Self {
+        Self {
+            hasher: H::fork(StartTag::Fork as u8, &parent.hash, label),
+            pending: 0,
+            version,
+        }
     }
 
     /// Start a branch from the current summary and commit `label` as its first packet.
@@ -330,9 +352,14 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = self.start_fork();
-        out.commit(label);
-        out
+        let mut buf = [0; MAX_U64_VARINT_SIZE];
+        let length = self
+            .version
+            .encode_length(Widen::widen(label.len()), &mut buf);
+
+        // The summary can be key material. Wipe it even if the provider panics.
+        let parent = WipeOnDrop(&mut self.summarize());
+        Self::start_fork(parent.0, [label, length], self.version)
     }
 
     /// Derive a deterministic byte stream from the current history and label.
@@ -344,12 +371,10 @@ impl<H: Hasher> Transcript<H> {
         let length = self
             .version
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(StartTag::Noise as u8, &self.parent().hash, [label, length])
-    }
 
-    /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
-    fn parent(&self) -> Zeroizing<Summary> {
-        Zeroizing::new(self.summarize())
+        // The summary can be key material. Wipe it even if the provider panics.
+        let parent = WipeOnDrop(&mut self.summarize());
+        H::noise(StartTag::Noise as u8, &parent.0.hash, [label, length])
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -407,15 +432,21 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(open.summarize(), closed.summarize());
     /// ```
     pub fn summarize(&self) -> Summary {
-        let hash = if self.pending == 0 {
+        let mut digest = if self.pending == 0 {
             self.hasher.snapshot()
         } else {
             // Frame the open packet on a copy so the caller can keep appending.
-            let mut hasher = Zeroizing::new(self.hasher.clone());
-            flush(&mut *hasher, self.pending, self.version);
-            hasher.snapshot()
+            let hasher = WipeOnDrop(&mut self.hasher.clone());
+            flush(hasher.0, self.pending, self.version);
+            hasher.0.snapshot()
         };
-        Summary { hash: hash.into() }
+        let mut summary = Summary::EMPTY;
+        summary.hash.copy_from_slice(&digest);
+
+        // Fork and noise can use the summary as key material, so clear the digest it came from.
+        digest = H::Digest::EMPTY;
+        zeroize::optimization_barrier(&digest);
+        summary
     }
 
     /// Use a signer to create a signature over this transcript.
