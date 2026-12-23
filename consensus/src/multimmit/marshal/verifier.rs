@@ -78,17 +78,15 @@ where
         let mut rng = self.context.child("verify");
         let proof = proof.clone();
         self.strategy.spawn(1, move |_| {
-            if scheme
-                .verify_standalone_lqc::<H>(&mut rng, &proof, &strategy)
-                .is_some()
-            {
-                return Ok(());
-            }
-            Err(if S::lacks_evidence::<H>(&scheme, &Artifact::Lqc(proof)) {
+            let unverified = if scheme.lacks_evidence::<H>(|| Artifact::Lqc(proof.clone())) {
                 InvalidLqc::Unresolved
             } else {
                 InvalidLqc::Rejected
-            })
+            };
+            scheme
+                .verify_standalone_lqc::<H>(&mut rng, &proof, &strategy)
+                .map(|_| ())
+                .ok_or(unverified)
         })
     }
 

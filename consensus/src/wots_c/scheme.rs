@@ -20,7 +20,7 @@ use commonware_cryptography::{
     Digest, PublicKey,
     certificate::{
         self, AssemblyError, Attestation, Attester, Bundler, Claim, Membership, Namespace, Roster,
-        Signer, Signers, Subject, Term, UnboundedCodec, Verification, Verifier,
+        Signer, Subject, Term, UnboundedCodec, Verification, Verifier,
     },
 };
 use commonware_cryptography_wots_c::{
@@ -67,16 +67,16 @@ pub trait Role: Clone + fmt::Debug + Send + Sync + 'static {
 /// Dropping a reservation before all keys are consumed burns the remaining
 /// slots permanently.
 pub(crate) struct Reservation<E: EpochConfig, V: Variant> {
-    issuer: Arc<Issuer<E, V>>,
+    owner: Participant,
     keys: Mutex<Vec<Key<E, V>>>,
 }
 
 impl<E: EpochConfig, V: Variant> Reservation<E, V> {
-    fn new(issuer: Arc<Issuer<E, V>>, mut keys: Vec<Key<E, V>>) -> Arc<Self> {
+    fn new(owner: Participant, mut keys: Vec<Key<E, V>>) -> Arc<Self> {
         // Reverse so `pop` hands out keys in their original allocation order.
         keys.reverse();
         Arc::new(Self {
-            issuer,
+            owner,
             keys: Mutex::new(keys),
         })
     }
@@ -96,11 +96,11 @@ enum Signing<E: EpochConfig, V: Variant> {
 }
 
 impl<E: EpochConfig, V: Variant> Signing<E, V> {
-    fn issuer(&self) -> Option<&Issuer<E, V>> {
+    fn owner(&self) -> Option<Participant> {
         match self {
             Self::Verifier => None,
-            Self::Direct(issuer) => Some(issuer),
-            Self::Reserved(batch) => Some(&batch.issuer),
+            Self::Direct(issuer) => Some(issuer.owner),
+            Self::Reserved(batch) => Some(batch.owner),
         }
     }
 }
@@ -171,7 +171,15 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
             return Err(Error::Config);
         };
         let keys = issuer.reserve(count, control).await?;
-        Ok(Reservation::new(Arc::clone(issuer), keys))
+        Ok(Reservation::new(issuer.owner, keys))
+    }
+
+    /// Returns whether the signer can ever issue `count` more control signatures.
+    pub(crate) fn can_reserve(&self, count: usize) -> bool {
+        match &self.signing {
+            Signing::Direct(issuer) => issuer.can_reserve(count),
+            _ => false,
+        }
     }
 
     /// Makes subsequent [`Signer::sign`] calls consume keys exclusively from
@@ -342,9 +350,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Roster for Scheme<P, E, 
     }
 
     fn me(&self) -> Option<Membership> {
-        self.signing
-            .issuer()
-            .map(|issuer| Membership::Signer(issuer.owner))
+        self.signing.owner().map(Membership::Signer)
     }
 }
 
@@ -364,7 +370,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Signer for Scheme<P, E, 
         let (signer, (forest, key)) = match &self.signing {
             Signing::Verifier => return None,
             Signing::Direct(issuer) => (issuer.owner, issuer.take_one().ok()??),
-            Signing::Reserved(batch) => (batch.issuer.owner, batch.take()?),
+            Signing::Reserved(batch) => (batch.owner, batch.take()?),
         };
         let identity = self.participants().get(signer.into())?;
         let digest = refresh::digest::<V, E>(
@@ -469,33 +475,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Attester for Scheme<P, E
         attestations: NonEmpty<I>,
         _strategy: &impl Strategy,
     ) -> Result<Self::Certificate, AssemblyError> {
-        let mut entries = Vec::new();
-        for attestation in attestations {
-            if usize::from(attestation.signer) >= self.participants().len() {
-                return Err(AssemblyError::UnknownSigner(attestation.signer));
-            }
-            let sig = attestation
-                .signature
-                .get()
-                .cloned()
-                .ok_or(AssemblyError::MalformedSignature(attestation.signer))?;
-            entries.push((attestation.signer, sig.into()));
-            if entries.len() > self.participants().len() {
-                break;
-            }
-        }
-        entries.sort_unstable_by_key(|entry| entry.0);
-        let signers =
-            Signers::try_from((self.participants(), entries.iter().map(|entry| entry.0)))?;
-        let required = self.participants().quorum::<R::Faults>();
-        if entries.len() < required as usize {
-            return Err(AssemblyError::InsufficientAttestations(
-                required,
-                entries.len() as u32,
-            ));
-        }
-        let signatures = entries.into_iter().map(|entry| entry.1).collect();
-        Ok(Certificate::new(signers, signatures))
+        Certificate::assemble::<R::Faults, _, _, _>(self.participants(), attestations)
     }
 
     fn is_batchable() -> bool {

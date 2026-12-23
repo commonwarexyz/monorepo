@@ -1,9 +1,9 @@
 //! Certificates with a signer bitmap and one signature per set bit.
 
-use super::Bundle;
+use super::{Bundle, bundle::collect_signatures};
 use crate::{
     PublicKey, Signature,
-    certificate::{Signers, Subject},
+    certificate::{AssemblyError, Attestation, Attester, Signers, Subject},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{sync::Arc, vec::Vec};
@@ -11,7 +11,8 @@ use bytes::BufMut;
 use commonware_codec::{Buf, CodecFixed, EncodeSize, Error, Read, Write, types::lazy::Lazy};
 use commonware_utils::{
     Faults, Widen,
-    ordered::{BiMap, Set},
+    iter::NonEmpty,
+    ordered::{BiMap, Quorum as _, Set},
 };
 use core::{fmt, num::NonZeroU32};
 #[cfg(feature = "std")]
@@ -61,6 +62,34 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Certificate<S> {
     /// Pairs signatures with signers in the order of [`Signers::iter`].
     pub fn new(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
         Self::from_bundle(signers, Bundle::new(signatures))
+    }
+
+    /// Assembles a quorum of distinct `participants` in signer index order, without verifying
+    /// their signatures.
+    pub fn assemble<F, P, T, I>(
+        participants: &Set<P>,
+        attestations: NonEmpty<I>,
+    ) -> Result<Self, AssemblyError>
+    where
+        F: Faults,
+        P: Ord,
+        T: Attester<Signature = S>,
+        I: Iterator<Item = Attestation<T>>,
+    {
+        // Require a quorum of distinct signers before sorting.
+        let (signers, mut entries) =
+            collect_signatures(participants, attestations, |signer, signature| {
+                (signer, signature)
+            })?;
+        let signers = signers.require(participants.quorum::<F>())?;
+
+        // The bitmap determines the order of signatures in the bundle.
+        entries.sort_unstable_by_key(|(signer, _)| *signer);
+        let signatures = entries
+            .into_iter()
+            .map(|(_, signature)| Lazy::from(signature))
+            .collect();
+        Ok(Self::new(signers, signatures))
     }
 
     fn from_bundle(signers: Signers, bundle: Bundle<S>) -> Self {

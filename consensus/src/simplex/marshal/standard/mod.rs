@@ -120,7 +120,7 @@ mod tests {
         types::{
             Epoch, EpochInfo, Epocher, FixedEpocher, Height, Round, TermLength, View, ViewDelta,
         },
-        wots_c::{Protocol, References, tests::cold},
+        wots_c::{Protocol, tests::cold},
     };
     use bytes::{BufMut, Bytes};
     use commonware_actor::Feedback;
@@ -12454,10 +12454,7 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|context| async move {
             let cold::Peers {
-                source,
-                session,
-                reader,
-                ..
+                session, reader, ..
             } = cold::setup(context.child("forests"), Protocol::Simplex).await;
             let epoch = cold::EPOCH;
             let signer = cold::Simplex::signer(session).unwrap();
@@ -12522,9 +12519,15 @@ mod tests {
                 verdict
             };
             assert_eq!(deliver().await.unwrap(), Outcome::Unresolved);
-            let mut refs = References::default();
-            refs.certificate(&notarization.certificate).unwrap();
-            reader.resolve(&source, &refs).await.unwrap();
+
+            // The verdict stands even if the forest arrives right after the miss.
+            let forest = notarization.certificate.signatures()[0]
+                .get()
+                .unwrap()
+                .forest;
+            let manifest = signer.catalog().manifest(forest).unwrap();
+            *reader.catalog().late.lock() = Some(manifest.as_ref().clone());
+            assert_eq!(deliver().await.unwrap(), Outcome::Unresolved);
             assert_eq!(
                 deliver().await.unwrap(),
                 Outcome::Resolved(Resolution::Complete)

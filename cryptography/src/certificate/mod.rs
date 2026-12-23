@@ -321,9 +321,9 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 
     /// Returns whether judging `certificate` needs public material this verifier lacks.
     ///
-    /// Ask after a failed verification, before blaming the supplier. Return `false` if the
-    /// certificate is invalid whatever the missing material holds. A verifier that wraps another
-    /// forwards it.
+    /// Ask before verifying, since the material can arrive meanwhile. If the attempt then fails,
+    /// do not blame the supplier. Return `false` if the certificate is invalid whatever the
+    /// missing material holds. A verifier that wraps another forwards it.
     #[commonware_macros::stability(ALPHA)]
     fn lacks_evidence(&self, _certificate: &Self::Certificate) -> bool {
         false

@@ -16,7 +16,7 @@ use crate::{
     multimmit::{
         config::{EpochState, Profile, Protocol, Role, Tuning},
         machine::{Cursor, ProducedCarry, Snapshot},
-        scheme::{Generic, OrdinarySignature, Scheme},
+        scheme::{Error as SchemeError, Generic, OrdinarySignature, Scheme},
         storage::{OpenError, load_final_snapshot, valid_partition_prefix},
         types::{ChainId, TransactionBlockHeader},
     },
@@ -415,7 +415,8 @@ fn check_export_size<S: Scheme, D: Digest>(
 ///
 /// With refreshable WOTS+C keys, keep the signing service running until sealing completes.
 /// If the service stops first, sealing returns [`OpenError::Signing`]. Reopen the service with
-/// [`crate::wots_c::Actor::start_local`] and retry. Export
+/// [`crate::wots_c::Actor::start_local`] and retry. A signer that has spent every key of the epoch
+/// cannot complete a lost signature. Sealing then returns the same error before fencing. Export
 /// the [manifests](crate::multimmit::scheme::Generic::sealed_manifests) named by the carried
 /// blocks while their origin catalogs are still available.
 ///
@@ -600,6 +601,12 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         return Err(OpenError::SignerRequired);
     }
     check_export_size::<S, _>(&sealed, &missing, me, limits)?;
+
+    // A fenced partition never reopens for live signing, so do not fence it to wait for keys that
+    // cannot come.
+    if !missing.is_empty() && !S::can_reserve(scheme, missing.len()) {
+        return Err(OpenError::Signing(SchemeError::Exhausted));
+    }
 
     // Phase 1: permanently fence the old partition before completing any lost producer signature.
     let store = if !missing.is_empty() && fenced_cursor.is_none() {

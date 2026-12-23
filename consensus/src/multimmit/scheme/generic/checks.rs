@@ -12,8 +12,8 @@ use crate::{
             BundleOf, DaSubject, NullifySubject, OrdinarySubject, RoleDigest, Scheme, Verified,
         },
         types::{
-            Anchor, DaCertificate, DaVote, Lqc, NoVote, Nullification, Nullify, SignedLeaderBlock,
-            SignedTransactionBlock, Vote, Vqc,
+            Anchor, Artifact, DaCertificate, DaVote, Lqc, NoVote, Nullification, Nullify,
+            SignedLeaderBlock, SignedTransactionBlock, Vote, Vqc,
         },
     },
     types::Attributable as _,
@@ -435,6 +435,17 @@ impl<S: Scheme> Generic<S> {
         let votes = self.authenticated_lqc_votes::<H>(rng, certificate, strategy)?;
         self.check_tally_reports::<H>(rng, &votes, strategy)
             .then(|| certificate.id::<H>())
+    }
+
+    /// Returns whether `artifact` could fail verification only for lack of public material.
+    ///
+    /// Ask before verifying, since the material can arrive during the attempt. Suites that never
+    /// need any do not build the artifact.
+    pub(crate) fn lacks_evidence<H: Hasher>(
+        &self,
+        artifact: impl FnOnce() -> Artifact<S, H::Digest>,
+    ) -> bool {
+        S::Ordinary::requires_external_evidence() && S::lacks_evidence::<H>(self, &artifact())
     }
 
     /// Authenticates an L-QC's exact signer transcripts once and returns its expanded votes.

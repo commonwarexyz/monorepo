@@ -8,7 +8,7 @@ use crate::{
             SignRequest,
         },
         mocks::{MockApplication, keys},
-        scheme::{Generic, Scheme, wots_c as refreshed},
+        scheme::{Error as SchemeError, Generic, Scheme, wots_c as refreshed},
         storage::{JournalConfig, SafetyJournal, partitions},
         types::Artifact,
     },
@@ -27,7 +27,7 @@ use commonware_runtime::{
     mocks::{RecordingContext, WriteFaultContext, WriteFaults},
 };
 use commonware_storage::metadata::{self, Metadata};
-use commonware_utils::sequence::Unit;
+use commonware_utils::{NZU32, sequence::Unit};
 use std::num::NonZeroUsize;
 
 fn page_cache() -> CacheRef {
@@ -1626,6 +1626,17 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
 
 #[test]
 fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
+    offline_seal(false);
+}
+
+/// A signer without keys cannot complete the lost signature. Sealing says so instead of fencing
+/// the partition and waiting forever.
+#[test]
+fn offline_seal_reports_exhausted_keys_before_fencing() {
+    offline_seal(true);
+}
+
+fn offline_seal(exhausted: bool) {
     type Suite = refreshed::Scheme<ed25519::PublicKey, TreeLayout<2, 3>>;
     deterministic::Runner::default().start(|mut ctx| async move {
         let owner = Participant::new(0);
@@ -1650,10 +1661,11 @@ fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
         let identity = ed25519::PrivateKey::from_seed(17).public_key();
         let roster = vec![(identity, initial.registration(&key))];
         let inventory = || {
-            Catalog::new(
+            Catalog::with_generations(
                 ForestProtocol::Multimmit,
                 b"seal",
                 protocol.epoch(),
+                NZU32!(1),
                 roster.clone(),
             )
             .unwrap()
@@ -1680,7 +1692,8 @@ fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
         let _task = actor.start_local();
         // Lose every reserved key in the initial generation. The fenced
         // operation must use an offline replacement to sign the missing block.
-        drop(Suite::reserve(&signer, 16, true).unwrap().await.unwrap());
+        let spent = if exhausted { 32 } else { 16 };
+        drop(Suite::reserve(&signer, spent, true).unwrap().await.unwrap());
         seal::bind::<_, Sha256, _>(
             ctx.child("bind"),
             "offline",
@@ -1709,8 +1722,27 @@ fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
             None,
             owner,
         )
-        .await
-        .unwrap();
+        .await;
+        if exhausted {
+            assert!(matches!(
+                seal,
+                Err(OpenError::Signing(SchemeError::Exhausted))
+            ));
+            let limits = default_limits();
+            assert!(
+                seal::bind::<_, Sha256, _>(
+                    ctx.child("unfenced"),
+                    "offline",
+                    protocol,
+                    &signer,
+                    limits
+                )
+                .await
+                .is_ok()
+            );
+            return;
+        }
+        let seal = seal.unwrap();
         let proof = seal.signed_blocks().next().unwrap().clone();
         let public = Suite::verifier(protocol.parameters(), forests).unwrap();
         let evidence = public.sealed_manifests(&seal).unwrap();

@@ -50,12 +50,14 @@ pub enum Error {
 }
 
 impl Error {
-    /// Explains why `artifact` failed verification under `scheme`.
+    /// Returns the error to report if `artifact` fails verification under `scheme`.
+    ///
+    /// Decide before verifying, as [Generic::lacks_evidence] requires.
     pub(crate) fn unverified<H: Hasher, S: Scheme>(
         scheme: &Generic<S>,
-        artifact: Artifact<S, H::Digest>,
+        artifact: impl FnOnce() -> Artifact<S, H::Digest>,
     ) -> Self {
-        if S::lacks_evidence::<H>(scheme, &artifact) {
+        if scheme.lacks_evidence::<H>(artifact) {
             Self::Missing
         } else {
             Self::Proof
@@ -231,9 +233,10 @@ impl<D: Digest> Candidate<D> {
             return Err(Error::Configuration);
         }
         let checkpoint = Checkpoint::from_active(protocol, scheme)?.digest::<H>();
+        let unverified = Error::unverified::<H, S>(scheme, || Artifact::Lqc(proof.clone()));
         let votes = scheme
             .authenticated_lqc_votes::<H>(rng, proof, strategy)
-            .ok_or_else(|| Error::unverified::<H, S>(scheme, Artifact::Lqc(proof.clone())))?;
+            .ok_or_else(|| unverified.clone())?;
         let id = proof.id::<H>();
 
         // Each proposal anchors its chain's frozen tip at or above the genesis tip. The frozen
@@ -302,7 +305,7 @@ impl<D: Digest> Candidate<D> {
                         embedded.insert(block, cert.header().parent_ref());
                     }
                 })
-                .ok_or_else(|| Error::unverified::<H, S>(scheme, Artifact::Lqc(proof.clone())))?;
+                .ok_or_else(|| unverified.clone())?;
         }
 
         // A height qualifies once n - 3f reports cover it.
@@ -542,9 +545,10 @@ impl<D: Digest> Selected<D> {
             return Err(Error::Missing);
         };
         let (candidate, genesis) = opening.prepared.get(&id).ok_or(Error::Missing)?;
+        let unverified = Error::unverified::<H, S>(scheme, || Artifact::Lqc(proof.clone()));
         scheme
             .verify_standalone_lqc::<H>(rng, proof, strategy)
-            .ok_or_else(|| Error::unverified::<H, S>(scheme, Artifact::Lqc(proof.clone())))?;
+            .ok_or(unverified)?;
         let identities = scheme
             .participants()
             .iter()

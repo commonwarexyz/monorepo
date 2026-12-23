@@ -1091,7 +1091,6 @@ fn check_data_batch(lease: usize) {
         let mut limits = config("hot");
         limits.control_reserve = 14;
         limits.lease = NZUsize!(lease);
-        limits.lease = NZUsize!(lease);
         let (actor, _) = Actor::open(ctx.child("service"), limits, catalog, Sequential)
             .await
             .unwrap();
@@ -1134,6 +1133,54 @@ fn check_data_batch(lease: usize) {
 }
 
 #[test]
+fn restarts_skip_slots_but_keep_the_prepared_forest() {
+    let key = || Authority::from_seed(23);
+    let initial = Initial::<E>::generate(&mut TestRng::new(23), &Sequential);
+    let roster = vec![(id(1), initial.registration(&key()))];
+    let mut initial = Some(initial);
+    let mut checkpoint = None;
+    let mut standby = None;
+    let mut spent = BTreeSet::new();
+    // The epoch has one replacement forest, so a restart must not use it up.
+    for (first, count) in [(0, 3), (8, 3), (0, E::SLOTS)] {
+        let runner = checkpoint
+            .take()
+            .map_or_else(runner, deterministic::Runner::from);
+        let (roster, initial) = (roster.clone(), initial.take());
+        let ((prepared, keys), state) = runner.start_and_recover(|ctx| async move {
+            let limit = NZU32!(1);
+            let catalog =
+                Catalog::with_generations(Protocol::Multimmit, NS, EPOCH, limit, roster).unwrap();
+            let open = Actor::open(
+                ctx.child("open"),
+                config("loop"),
+                catalog.clone(),
+                Sequential,
+            );
+            let (actor, _) = open.await.unwrap();
+            let (actor, session) = actor.signer(key(), initial).await.unwrap();
+            actor.start_local();
+            // Three of four prepaid slots pass the low watermark, which syncs
+            // another lease. The crash then skips five slots.
+            let keys = session.issuer.reserve(count, true).await.unwrap();
+            ctx.sleep(Duration::from_secs(1)).await;
+            let prepared = catalog.replacements();
+            let sign = |(id, key): signing::Key<E, _>| (id, key.sign(&[9; 32].into()).slot);
+            (prepared, keys.into_iter().map(sign).collect::<Vec<_>>())
+        });
+        checkpoint = Some(state);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(*standby.get_or_insert(prepared[0]), prepared[0]);
+        assert_eq!(keys[0].1, first);
+        for key in keys {
+            assert!(spent.insert(key));
+        }
+    }
+    let replaced = spent.iter().filter(|(id, _)| Some(*id) == standby);
+    assert_eq!(replaced.count(), E::SLOTS);
+}
+
+#[test]
 fn a_member_cannot_outgrow_its_generations() {
     runner().start(|mut ctx| async move {
         let key = Authority::from_seed(19);
@@ -1172,7 +1219,9 @@ fn a_member_cannot_outgrow_its_generations() {
                 .len(),
             2
         );
+        assert!(session.issuer.can_reserve(2) && !session.issuer.can_reserve(3));
         assert_eq!(session.issuer.reserve(2, true).await.unwrap().len(), 2);
+        assert!(!session.issuer.can_reserve(1));
         for control in [false, true] {
             select! {
                 _ = session.issuer.reserve(1, control) => panic!("issued a third generation"),
@@ -1762,32 +1811,19 @@ fn a_response_settles_the_owner_of_a_misattributed_forest() {
 #[test]
 fn paired_repairs_require_both_halves_and_preserve_proven_faults() {
     runner().start(|_| async move {
-        let check = |status| -> Preflight<P, ()> {
-            Box::new(move |_, _, _| {
-                Some(RepairCheck::Pending(Box::pin(std::future::ready(status))))
-            })
+        use RepairStatus::{Invalid, Ready, Unavailable};
+        let half = |status| {
+            Some(RepairCheck::Pending(
+                Box::pin(std::future::ready(status)) as Pending
+            ))
         };
         for (first, second, expected) in [
-            (
-                RepairStatus::Ready,
-                RepairStatus::Ready,
-                RepairStatus::Ready,
-            ),
-            (
-                RepairStatus::Ready,
-                RepairStatus::Unavailable,
-                RepairStatus::Unavailable,
-            ),
-            (
-                RepairStatus::Invalid,
-                RepairStatus::Unavailable,
-                RepairStatus::Invalid,
-            ),
+            (Ready, Ready, Ready),
+            (Ready, Unavailable, Unavailable),
+            (Invalid, Unavailable, Invalid),
         ] {
             for (left, right) in [(first, second), (second, first)] {
-                let combined = both(check(left), check(right));
-                let Some(RepairCheck::Pending(repair)) = combined(&id(3), &(), &Default::default())
-                else {
+                let Some(RepairCheck::Pending(repair)) = join(half(left), half(right)) else {
                     panic!("both halves require repair");
                 };
                 assert_eq!(repair.await, expected);
@@ -1865,18 +1901,11 @@ fn known_wrong_owner_never_triggers_discovery() {
         ));
         let mut wrong = References::default();
         wrong.insert(other, renewed).unwrap();
-        let check = |refs: References| -> Preflight<P, ()> {
-            let inbox = inbox.clone();
-            Box::new(move |peer, _, _| inbox.preflight(peer, refs.clone()))
-        };
-        for (left, right) in [
-            (check(wrong.clone()), check(unknown.clone())),
-            (check(unknown), check(wrong)),
-        ] {
-            let combined = both(left, right);
+        let check = |refs: &References| inbox.preflight(&id(3), refs.clone());
+        for (left, right) in [(&wrong, &unknown), (&unknown, &wrong)] {
             // No future is polled and no discovery credit can be spent.
             assert!(matches!(
-                combined(&id(3), &(), &Default::default()),
+                join(check(left), check(right)),
                 Some(RepairCheck::Invalid)
             ));
         }

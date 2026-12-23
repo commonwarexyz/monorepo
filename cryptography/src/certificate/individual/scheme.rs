@@ -1,6 +1,6 @@
 //! Signing and verification for schemes that retain individual signatures.
 
-use super::{Bundle, Certificate, bundle::collect_signatures};
+use super::{Bundle, Certificate};
 use crate::{
     BatchEntry, BatchVerifier, Digest, Signer, Verifier as _,
     certificate::{
@@ -11,12 +11,12 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
 use bytes::Bytes;
-use commonware_codec::{Read, types::lazy::Lazy};
+use commonware_codec::Read;
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Array, Faults, Participant,
     iter::NonEmpty,
-    ordered::{BiMap, Quorum, Set},
+    ordered::{BiMap, Set},
 };
 use core::fmt;
 use rand_core::CryptoRng;
@@ -183,22 +183,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Attester<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
-        // Require a quorum of distinct signers before sorting.
-        let participants = self.participants();
-        let (signers, mut entries) =
-            collect_signatures(participants, attestations, |signer, signature| {
-                (signer, signature)
-            })?;
-        let signers = signers.require(participants.quorum::<S::Faults>())?;
-
-        // The bitmap determines the order of signatures in the bundle.
-        entries.sort_unstable_by_key(|(signer, _)| *signer);
-        let signatures = entries
-            .into_iter()
-            .map(|(_, signature)| Lazy::from(signature))
-            .collect();
-
-        Ok(Certificate::new(signers, signatures))
+        Certificate::assemble::<S::Faults, _, _, _>(self.participants(), attestations)
     }
 
     /// Checks the quorum required by `S` and verifies each signature individually.

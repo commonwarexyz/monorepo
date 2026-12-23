@@ -109,6 +109,9 @@ pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(crate) namespace: Vec<u8>,
     pub(super) generations: NonZeroU32,
     manifests: Mutex<Inventory<E, V>>,
+    /// Becomes visible right after a verification misses its forest.
+    #[cfg(test)]
+    pub(crate) late: Mutex<Option<Manifest<E, V>>>,
 }
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
@@ -185,6 +188,8 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
                 live: false,
                 proofs: BTreeMap::new(),
             }),
+            #[cfg(test)]
+            late: Mutex::new(None),
         }))
     }
 
@@ -217,6 +222,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         self.manifests.lock().proofs.get(&id).cloned()
     }
 
+    #[cfg(test)]
+    pub(super) fn replacements(&self) -> Vec<ForestId> {
+        self.manifests.lock().proofs.keys().copied().collect()
+    }
+
     /// Returns whether verification roots for `(signer, id)` are currently installed.
     pub fn contains(&self, signer: Participant, id: ForestId) -> bool {
         self.check_reference(signer, id).is_ok()
@@ -224,7 +234,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
 
     /// Returns whether `id` needs no repair, whichever member issued it.
     pub(crate) fn knows(&self, id: ForestId) -> bool {
-        self.manifests.lock().proofs.contains_key(&id) || self.registered.contains(&id)
+        self.registered.contains(&id) || self.manifests.lock().proofs.contains_key(&id)
     }
 
     /// Only an unknown forest can be repaired. A forest already bound to a
@@ -265,7 +275,14 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         signer: Participant,
         id: ForestId,
     ) -> Option<(u32, Arc<Roots<E, V>>)> {
-        let replacement = self.replacement(signer, id).ok()?;
+        let replacement = self.replacement(signer, id).ok();
+        #[cfg(test)]
+        if replacement.is_none()
+            && let Some(late) = self.late.lock().take()
+        {
+            self.insert(late.id(), Arc::new(late));
+        }
+        let replacement = replacement?;
         Some(replacement.map_or_else(
             || (0, Arc::clone(&self.keys[usize::from(signer)].roots)),
             |proof| (proof.serial, Arc::clone(&proof.roots)),

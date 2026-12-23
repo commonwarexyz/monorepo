@@ -16,6 +16,8 @@ pub(crate) struct Peers {
     pub(crate) observer: P,
     pub(crate) session: Session<P, E>,
     pub(crate) reader: Mailbox<P, E>,
+    /// Another reader's catalog, with neither service nor manifests.
+    pub(crate) offline: Arc<Catalog<P, E>>,
 }
 
 pub(crate) async fn setup(mut ctx: Context, protocol: Protocol) -> Peers {
@@ -48,6 +50,7 @@ pub(crate) async fn setup(mut ctx: Context, protocol: Protocol) -> Peers {
         observer,
         session,
         reader,
+        offline: catalog(),
     }
 }
 
@@ -60,6 +63,7 @@ pub(crate) struct Payment {
     pub(crate) source: P,
     pub(crate) observer: P,
     pub(crate) reader: Mailbox<P, E>,
+    pub(crate) offline: Arc<Catalog<P, E>>,
 }
 
 pub(crate) async fn payment(mut ctx: Context) -> Payment {
@@ -69,6 +73,7 @@ pub(crate) async fn payment(mut ctx: Context) -> Payment {
         observer,
         session,
         reader,
+        offline,
     } = setup(ctx.child("network"), Protocol::Multimmit).await;
     let protocol = super::boundary::protocol::<DefaultVariant>(EPOCH.get(), true);
     let signer = M::signer(protocol.parameters(), session).unwrap();
@@ -95,5 +100,6 @@ pub(crate) async fn payment(mut ctx: Context) -> Payment {
         source,
         observer,
         reader,
+        offline,
     }
 }

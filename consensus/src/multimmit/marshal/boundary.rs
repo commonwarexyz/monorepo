@@ -444,9 +444,11 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
     ) -> Result<Boundary<H, S>, TransitionError> {
         let (closing, proof) = self.answer().open::<H, S, N>(close, witness.clone())?;
         let closing = self.closing(closing, rng, strategy)?;
+        let unverified =
+            TransitionError::unverified::<H, N>(&self.next, || Artifact::Lqc(proof.clone()));
         self.next
             .verify_standalone_lqc::<H>(rng, &proof, strategy)
-            .ok_or_else(|| TransitionError::unverified::<H, N>(&self.next, Artifact::Lqc(proof)))?;
+            .ok_or(unverified)?;
         Ok(Boundary { closing, witness })
     }
 

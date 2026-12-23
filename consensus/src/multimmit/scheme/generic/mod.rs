@@ -103,6 +103,9 @@ pub enum Error {
     /// The service that issues one-time signing keys stopped.
     #[error("signing service stopped")]
     Stopped,
+    /// The epoch's one-time signing keys are spent.
+    #[error("no signing keys left in this epoch")]
+    Exhausted,
 }
 
 /// The outcome of an optimistic data-availability assembly that did not produce a certificate.

@@ -1445,6 +1445,7 @@ mod tests {
                 observer,
                 session,
                 reader,
+                ..
             } = cold::setup(ctx.child("forests"), Protocol::Simplex).await;
             let epoch = reader.catalog().epoch;
             let view = View::new(1);

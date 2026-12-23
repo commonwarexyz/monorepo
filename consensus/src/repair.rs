@@ -130,12 +130,13 @@ commonware_macros::stability_scope!(ALPHA {
     }
 });
 
-/// Judges a response whose certificate failed verification.
+/// Returns the verdict on a response if its certificate fails verification.
 ///
 /// Without the material to check it, the supplier may be honest. The resolver
-/// then asks again instead of blocking the peer.
+/// then asks again instead of blocking the peer. Decide before verifying, since
+/// the material can arrive during the attempt.
 #[cfg_attr(commonware_stability_BETA, expect(unused_variables))]
-pub(crate) fn refuse<S: Verifier>(scheme: &S, certificate: &S::Certificate) -> Outcome {
+pub(crate) fn refusal<S: Verifier>(scheme: &S, certificate: &S::Certificate) -> Outcome {
     #[cfg(not(any(
         commonware_stability_BETA,
         commonware_stability_GAMMA,

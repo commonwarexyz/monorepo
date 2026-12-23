@@ -52,9 +52,8 @@
 //!    Marshal, wrap the resolver consumer in [`Repair`] with a separate
 //!    [`Preflight`]. Otherwise Marshal asks again for a proof it cannot check,
 //!    without blaming the supplier, until the forest arrives some other way.
-//!    Combine both sides of a cross-epoch proof with [`both`]. Resolve an
-//!    object's [`References`] before calling synchronous verification so a
-//!    local miss cannot be mistaken for a bad signature.
+//!    Resolve an object's [`References`] before calling synchronous
+//!    verification so a local miss cannot be mistaken for a bad signature.
 //! 5. Stop the voter before sealing an epoch. Keep the service running through
 //!    any outstanding signing or reopen the writer with [`Actor::start_local`].
 //!    Before retirement, use [`Catalog::export`] to copy each retained object's
@@ -77,9 +76,10 @@
 //! can issue [`GENERATIONS`] replacements by default, or the number given to
 //! [`Catalog::with_generations`]. At the Multimmit defaults, a member that uses
 //! all 128 adds 35 MB to every node. An honest member adds one manifest per
-//! spent forest and one per restart, so size the limit as the epoch's
-//! signatures divided by the data slots of a forest, plus the restarts to
-//! survive. A member that reaches the limit stops signing until the next epoch.
+//! spent forest. Size the limit as the epoch's signatures, plus the slots
+//! skipped by the restarts to survive, divided by the data slots of a forest.
+//! A member that spends its last forest stops signing until the next epoch and
+//! cannot seal a producer block whose signature it lost.
 //!
 //! Only a member that signs two manifests with one serial can exceed the limit.
 //! Its peers block it. Suppliers can still relay its other forests, so
@@ -89,10 +89,12 @@
 //! artifacts name and the receiver lacks, so keep the burst near the committee
 //! size and lengthen the interval instead.
 //!
-//! Each restart skips up to one [lease](Config::lease) of unused slots and
-//! discards any prepared standby. Near exhaustion, data signing may wait for
-//! a complete forest build. Size [`Config::control_reserve`] for view traffic
-//! during preparation. Sustained signing requires preparation to keep up.
+//! A restart skips at most one [lease](Config::lease) of unused slots plus the
+//! quarter of a lease that is left when the next one syncs, and never more than
+//! the rest of the forest. It rebuilds the prepared standby from its stored
+//! secret. Near exhaustion, data signing may wait for a complete forest build.
+//! Size [`Config::control_reserve`] for view traffic during preparation.
+//! Sustained signing requires preparation to keep up.
 //!
 //! # Trust and custody
 //!
@@ -127,8 +129,8 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_storage::Error as StorageError;
 use commonware_utils::NZU32;
-pub use gate::{Gate, References, both};
-pub(crate) use gate::{Parked, Pending};
+pub use gate::{Gate, References};
+pub(crate) use gate::{Parked, Pending, join};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
 use std::num::NonZeroU32;
@@ -179,7 +181,7 @@ pub enum Error {
     /// The refresh service has stopped without a failure.
     #[error("refresh service stopped")]
     Closed,
-    /// Signing state is missing, mismatched, exhausted or corrupted, or its storage failed.
+    /// Signing state is missing, mismatched or corrupted, or its storage failed.
     /// Stop the validator.
     #[error("signing authority unavailable")]
     Fenced,
