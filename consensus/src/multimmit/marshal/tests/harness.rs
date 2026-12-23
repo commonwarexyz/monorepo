@@ -929,8 +929,9 @@ impl<C: Fixture> Harness<C> {
         );
         let mut protocol = self.script.committee.config.clone();
         if self.ordinary[index] {
-            let parameters =
-                Arc::unwrap_or_clone(Arc::clone(protocol.parameters())).with_payments(false);
+            let parameters = Arc::unwrap_or_clone(Arc::clone(protocol.parameters()))
+                .with_payments(false)
+                .unwrap();
             protocol = Protocol::from_parameters(Arc::new(parameters), protocol.genesis().clone())
                 .unwrap();
         }

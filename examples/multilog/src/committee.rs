@@ -77,7 +77,8 @@ impl Committee {
             limits,
         )
         .expect("validated committee configuration must form valid parameters")
-        .with_payments(PAYMENTS);
+        .with_payments(PAYMENTS)
+        .expect("the epoch has no closing view");
         let config = Protocol::from_parameters(Arc::new(parameters), genesis)
             .expect("validated committee configuration must form a valid protocol");
 

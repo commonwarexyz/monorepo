@@ -972,8 +972,9 @@ mod tests {
                     (PathLimits::new(0, 0).with_pipeline_window(8).unwrap(), true),
                 ] {
                     let base = protocol_with_limits(participants, limits);
-                    let parameters =
-                        Arc::unwrap_or_clone(Arc::clone(base.parameters())).with_payments(payments);
+                    let parameters = Arc::unwrap_or_clone(Arc::clone(base.parameters()))
+                        .with_payments(payments)
+                        .unwrap();
                     let protocol =
                         Protocol::from_parameters(Arc::new(parameters), base.genesis().clone())
                             .unwrap();
