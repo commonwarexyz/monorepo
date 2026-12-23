@@ -421,6 +421,13 @@ jobs:
             qemu: neoverse-n1
             cpu-features: "neon aes pmull crc sha2"
             simd-backend: scalar
+          # Secret operations use the most stack at opt-level 1. Their scrubs must cover it.
+          - os: ubuntu-latest
+            package: commonware-cryptography-wiping
+            flags: "--release --config profile.release.opt-level=1"
+          - os: ubuntu-26.04-arm
+            package: commonware-cryptography-wiping
+            flags: "--release --config profile.release.opt-level=1"
           # Test each package with a std feature without std, one package at a time.
           - os: ubuntu-latest
             package: all

@@ -145,7 +145,7 @@ fn outputs<H: transcript::Hasher>() -> Setup {
 fn freed_blocks_hold_no_secret() {
     let mut cases: Vec<_> = cases::all()
         .into_iter()
-        .map(|case| (format!("{} {}", case.hasher, case.call), case.scrubbed))
+        .map(|case| (format!("{} {}", case.subject, case.call), case.scrubbed))
         .collect();
     macro_rules! outputs {
         ($($hasher:ty),* $(,)?) => {

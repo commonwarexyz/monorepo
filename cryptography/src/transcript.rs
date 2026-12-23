@@ -10,7 +10,7 @@
 
 use crate::{
     Blake3, Secret, Signer, Verifier,
-    secret::{MAX_UPDATE, Stack, WipeOnDrop, scrubbed},
+    secret::{Stack, WipeOnDrop, scrubbed, updates},
 };
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
@@ -41,8 +41,9 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
     /// absorbing a secret parent, the hasher must clear the partial state on unwind.
     ///
-    /// This must not use more stack than [SecretHasher::stack](crate::SecretHasher::stack) covers
-    /// for absorbing both.
+    /// This leaves the stack as it is. Call it inside [scrubbed] with the size that
+    /// [SecretHasher::stack](crate::SecretHasher::stack) returns for the 33 bytes of both, which it
+    /// must not exceed.
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         let mut hasher = Self::default();
         hasher.update(&[tag]).update(parent);
@@ -54,6 +55,9 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     ///
     /// The stream must be unpredictable for a secret, random parent summary. Integer
     /// draws consume the next four or eight bytes in little-endian order.
+    ///
+    /// Implementations must split the label with [updates]. This leaves the stack as it is. Call it
+    /// inside [scrubbed] with the size that [Self::label_stack] returns.
     fn noise(
         tag: u8,
         parent: &[u8; 32],
@@ -62,9 +66,9 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
 
     /// Returns the stack that a fork or a noise stream with a label of `len` bytes may use.
     ///
-    /// The size must also cover the summary of the parent, whose open packet may end at any point.
-    /// The default covers every hasher of this workspace, and a hasher that uses more must return
-    /// more.
+    /// The size must also cover the summary of the parent, whose open packet may end at any point,
+    /// and a read of any length from the stream. The default covers every hasher of this workspace,
+    /// and a hasher that uses more must return more.
     fn label_stack(_len: usize) -> Stack {
         Stack::bytes::<{ 48 << 10 }>()
     }
@@ -216,9 +220,13 @@ impl Version {
 /// - [Transcript::commit] and [Transcript::append]
 /// - reads from the stream that [Transcript::noise] returns
 ///
-/// To commit a secret packet of `len` bytes, wrap the call in [scrubbed] with
-/// [SecretHasher::stack(len)](crate::SecretHasher::stack). Append a packet of more than 1 MiB in
-/// pieces of at most 1 MiB, which is the largest update that this size covers.
+/// To commit a secret packet of `len` bytes, wrap the call in [scrubbed]. Pass
+/// [SecretHasher::stack](crate::SecretHasher::stack) the length plus [MAX_U64_VARINT_SIZE], because
+/// a packet also absorbs its length. Append a packet of more than
+/// [MAX_UPDATE](crate::secret::MAX_UPDATE) bytes in pieces of at most that size.
+///
+/// To read a secret from a noise stream, wrap the read in [scrubbed] with [Hasher::label_stack] of
+/// 0, which covers a read of any length.
 pub struct Transcript<H: Hasher = Blake3> {
     /// The padding of a returned hasher can hold bytes of an earlier frame. [Secret] clears it.
     hasher: Secret<H>,
@@ -304,7 +312,7 @@ impl<H: Hasher> Transcript<H> {
 
     /// Commits a packet for a caller that clears the stack, in updates of a bounded size.
     fn commit_pieces(&mut self, data: &[u8]) {
-        for piece in data.chunks(MAX_UPDATE) {
+        for piece in updates(&[data]) {
             self.append(piece);
         }
         self.flush();

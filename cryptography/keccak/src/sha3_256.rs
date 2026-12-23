@@ -4,7 +4,11 @@ use crate::{
     Permute, SHAKE256, Sha3, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
-use commonware_cryptography::{StridedLayout, secret::Stack, strided};
+use commonware_cryptography::{
+    StridedLayout,
+    secret::{Stack, updates},
+    strided,
+};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::{convert::Infallible, fmt};
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
@@ -88,7 +92,7 @@ impl Hasher {
 
 pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
     let mut shake = Shake::<SHAKE256>::new();
-    for part in parts {
+    for part in updates(parts) {
         shake.update(part);
     }
     Noise(shake.finish())

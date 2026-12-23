@@ -3,7 +3,7 @@
 use crate::{
     Hasher, Secret, SecretHasher,
     keccak256::{Digest as KeccakDigest, Keccak256},
-    secret::Stack,
+    secret::{Stack, updates},
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
 };
@@ -38,7 +38,8 @@ fn wipe<H: CoreProxy<Core: Default>>(hasher: &mut H) {
     zeroize::optimization_barrier(hasher);
 }
 
-// Borrow the working state so installing the guard does not move a second copy.
+// Borrow the working state so installing the guard does not move a second copy. The shared guard in
+// [crate::secret] needs [Zeroize], which these types implement only with the feature above.
 struct WipeOnDrop<'a, H: CoreProxy<Core: Default>>(&'a mut H);
 
 impl<H: CoreProxy<Core: Default>> Drop for WipeOnDrop<'_, H> {
@@ -109,8 +110,9 @@ macro_rules! impl_variant {
                 let shake = WipeOnDrop(&mut Shake256::default());
                 shake.0.update(&[tag]);
                 shake.0.update(parent);
-                shake.0.update(label);
-                shake.0.update(length);
+                for piece in updates(&[label, length]) {
+                    shake.0.update(piece);
+                }
                 Noise(Secret::new(shake.0.finalize_xof_reset()))
             }
         }

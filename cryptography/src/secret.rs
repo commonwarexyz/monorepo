@@ -20,7 +20,7 @@ use ctutils::CtEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier, zeroize_stack};
 
 /// Wipes a borrowed value on drop. Moving the value into a guard would leave a copy behind.
-pub(crate) struct WipeOnDrop<'a, T: Zeroize>(pub(crate) &'a mut T);
+pub struct WipeOnDrop<'a, T: Zeroize>(pub &'a mut T);
 
 impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
     fn drop(&mut self) {
@@ -44,11 +44,17 @@ impl<T> Drop for WipeStorage<T> {
     }
 }
 
-/// Largest update that a secret operation passes to a hasher.
+/// Largest update that a secret operation may pass to a hasher. Use [updates] to apply it.
 ///
 /// Some hashers recurse once for every doubling of an update. The limit bounds the stack that they
 /// use for a message of any length.
-pub(crate) const MAX_UPDATE: usize = 1 << 20;
+pub const MAX_UPDATE: usize = 1 << 20;
+
+/// Splits the parts of a secret message into updates of at most [MAX_UPDATE] bytes.
+#[inline]
+pub fn updates<'a>(parts: &[&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
+    parts.iter().flat_map(|part| part.chunks(MAX_UPDATE))
+}
 
 /// The amount of stack that a secret operation may use.
 #[derive(Clone, Copy)]
@@ -79,6 +85,10 @@ impl Drop for ScrubOnDrop {
     #[inline(always)]
     fn drop(&mut self) {
         (self.0.clear)();
+
+        // Without a use of the guard after the clear, the compiler can release the frame of the
+        // caller first and jump to the clear. It would then start higher and miss the lowest bytes.
+        optimization_barrier(&self.0.size);
     }
 }
 
