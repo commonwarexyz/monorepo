@@ -891,73 +891,79 @@ fn vqc_constituents_preserve_finality_observation_order() {
     assert_eq!(run(false), (Position::new(1), Position::new(1)));
 }
 
+/// A V-QC carries signer 0's vote, whose raw message never arrives. The L-QC takes the votes the
+/// pool holds, wherever the certificate lands among them.
 #[test]
-fn aggregate_vote_witnesses_freeze_the_exact_finality_quorum() {
-    let limits = ResourceLimits::new(
-        NonZeroUsize::new(16 * 1024).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        2,
-        NonZeroUsize::new(64).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
-    );
-    let profile = Harness::observer()
-        .participants(6)
-        .resources(limits)
-        .profile();
-    let (mut machine, _) = start_profile(profile);
-    let proposed = leader(&machine, 2);
-    let signed = observe(
-        &mut machine,
-        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
-    );
-    machine.verify(&signed, true, Until::CursorAdvance);
+fn a_withheld_vote_cannot_block_the_lqc() {
+    for before in 0..=5 {
+        let (mut machine, _) = Harness::observer().participants(6).start();
+        let proposed = leader(&machine, 1);
+        let votes = (0..6)
+            .map(|signer| view_vote(&machine, &proposed, signer))
+            .collect::<Vec<_>>();
+        let messages = votes[..5]
+            .iter()
+            .cloned()
+            .map(ViewMessage::Vote)
+            .collect::<Vec<_>>();
+        let certificate = Artifact::Vqc(vqc(&machine, proposed, &messages));
+        let mut artifacts = votes[1..]
+            .iter()
+            .cloned()
+            .map(Artifact::Vote)
+            .collect::<Vec<_>>();
+        artifacts.insert(before, certificate);
 
-    // The V-QC and its five vote witnesses are observed before a sixth vote. The sixth vote and
-    // the V-QC verify first.
-    let votes = (0..5)
+        let mut jobs = Vec::new();
+        for artifact in artifacts {
+            let pending = observe(&mut machine, artifact);
+            let step = machine.verify(&pending, true, Until::CursorAdvance);
+            jobs.extend(machine.drain_persisting(step).aggregate_lqc());
+        }
+        let [job] = &jobs[..] else {
+            panic!("one L-QC must be assembled: {before} {jobs:?}");
+        };
+        assert!(
+            job.votes()
+                .map(Attributable::signer)
+                .eq((1..6).map(Participant::new))
+        );
+    }
+}
+
+/// The first raw vote waits for its verdict and holds back the votes behind it. The raw copies of
+/// votes a V-QC already carried must still count for the L-QC.
+#[test]
+fn a_raw_vote_joins_its_certificate_copy_while_an_earlier_vote_is_pending() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let proposed = leader(&machine, 1);
+    let votes = (0..6)
         .map(|signer| view_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
-    let messages = votes
+    let messages = votes[..5]
         .iter()
         .cloned()
         .map(ViewMessage::Vote)
         .collect::<Vec<_>>();
-    let certificate = Artifact::Vqc(vqc(&machine, proposed.clone(), &messages));
-    let certificate = observe(&mut machine, certificate);
-    let witnesses = votes
-        .iter()
-        .cloned()
-        .map(|vote| observe(&mut machine, Artifact::Vote(vote)))
-        .collect::<Vec<_>>();
-    let extra = Artifact::Vote(view_vote(&machine, &proposed, 5));
-    let extra = observe(&mut machine, extra);
-    machine.verify(&extra, true, Until::CursorAdvance);
-    machine.verify(&certificate, true, Until::CursorAdvance);
-    assert_eq!(machine.inspect().pools()[0].votes(), 6);
-
-    // The witnesses then complete, and the L-QC aggregate holds exactly the V-QC's five voters.
-    let mut aggregate = None;
-    for witness in witnesses {
-        let completed = machine.verify(&witness, true, Until::CursorAdvance);
-        let effects = machine.drain_persisting(completed);
-        aggregate = aggregate.or_else(|| {
-            effects.into_iter().find_map(|effect| match effect {
-                Capability::Crypto(CryptoJob::AggregateLqc(job)) => Some(job),
-                _ => None,
-            })
-        });
+    let certificate = Artifact::Vqc(vqc(&machine, proposed, &messages));
+    let last = observe(&mut machine, Artifact::Vote(votes[5].clone()));
+    let mut jobs = Vec::new();
+    let raw = votes[1..5].iter().cloned().map(Artifact::Vote);
+    for artifact in std::iter::once(certificate).chain(raw) {
+        let pending = observe(&mut machine, artifact);
+        let step = machine.verify(&pending, true, Until::CursorAdvance);
+        jobs.extend(machine.drain_persisting(step).aggregate_lqc());
     }
-    let aggregate = aggregate.expect("the exact witnessed quorum must schedule L-QC assembly");
-    assert_eq!(
-        aggregate
-            .votes()
+    assert!(jobs.is_empty());
+    let step = machine.verify(&last, true, Until::CursorAdvance);
+    jobs.extend(machine.drain_persisting(step).aggregate_lqc());
+    let [job] = &jobs[..] else {
+        panic!("one L-QC must be assembled: {jobs:?}");
+    };
+    assert!(
+        job.votes()
             .map(Attributable::signer)
-            .collect::<Vec<_>>(),
-        (0..5).map(Participant::new).collect::<Vec<_>>()
+            .eq((1..6).map(Participant::new))
     );
 }
 
