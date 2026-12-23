@@ -58,7 +58,6 @@ fn config<T, C>(
     strategy: T,
     critical_strategy: C,
     mailbox_size: NonZeroUsize,
-    observation_capacity: NonZeroUsize,
 ) -> Config<Ed25519PublicKey, T, C> {
     Config {
         epoch: committee.config.epoch(),
@@ -72,7 +71,6 @@ fn config<T, C>(
             .unwrap(),
         limits,
         mailbox_size,
-        observation_capacity,
     }
 }
 
@@ -208,7 +206,7 @@ impl ReadyHarness {
         consensus: ReadyReceiver,
         certificates: ReadyReceiver,
     ) -> Self {
-        Self::start_with_observation_capacity(
+        Self::start_with_credits(
             context,
             committee,
             limits,
@@ -219,14 +217,14 @@ impl ReadyHarness {
         )
     }
 
-    fn start_with_observation_capacity(
+    fn start_with_credits(
         context: &DeterministicContext,
         committee: &Committee<FnDsa>,
         limits: IngressLimits,
         data: ReadyReceiver,
         consensus: ReadyReceiver,
         certificates: ReadyReceiver,
-        observation_capacity: NonZeroUsize,
+        credits: NonZeroUsize,
     ) -> Self {
         let (actor, mailbox): (TestActor<Sequential, Sequential>, _) = Actor::new(
             context.child("batcher"),
@@ -236,12 +234,11 @@ impl ReadyHarness {
                 Sequential,
                 Sequential,
                 NonZeroUsize::new(16).unwrap(),
-                observation_capacity,
             ),
         );
         let voter_context = context.child("voter");
         let (voter, Inbox { observations, .. }) =
-            voter::Mailbox::new(&voter_context, context, observation_capacity);
+            voter::Mailbox::new(&voter_context, context, credits, credits);
         let (verifier, verifier_mailbox) = verifier(context, committee, Sequential, Sequential);
         let endpoints = voter.into_endpoints();
         actor.start(
@@ -278,11 +275,15 @@ fn stalled_ingress_worker_does_not_block_control() {
                 strategy.clone(),
                 strategy.clone(),
                 NonZeroUsize::new(4).unwrap(),
-                NonZeroUsize::MIN,
             ),
         );
         let voter_context = context.child("voter");
-        let (voter, _inbox) = voter::Mailbox::new(&voter_context, &context, NonZeroUsize::MIN);
+        let (voter, _inbox) = voter::Mailbox::new(
+            &voter_context,
+            &context,
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+        );
         let Endpoints {
             observations,
             completions,
@@ -312,7 +313,7 @@ fn stalled_ingress_worker_does_not_block_control() {
         // Let the actor take the frame and hand its decode to the stalled pool.
         context.sleep(Duration::from_millis(1)).await;
 
-        // One credit more than the cohorts in flight is fatal, so servicing it stops the actor.
+        // One credit more than the artifacts in flight is fatal, so servicing it stops the actor.
         assert!(mailbox.consumed(1).accepted());
         expect_within(
             &context,
@@ -353,7 +354,7 @@ fn saturated_observation_handoff_preserves_admitted_certificate() {
                 Envelope::new(epoch, CertificateMessage::Vqc(certificate.clone())).encode(),
             )],
         );
-        let mut harness = ReadyHarness::start_with_observation_capacity(
+        let mut harness = ReadyHarness::start_with_credits(
             &context,
             &committee,
             ingress_limits,
@@ -426,7 +427,7 @@ fn byzantine_replay_saturation_preserves_correct_peer_service() {
             .map(|_| (committee.identities[1].clone(), replay.clone()))
             .chain([(committee.identities[2].clone(), correct)])
             .collect();
-        let mut harness = ReadyHarness::start_with_observation_capacity(
+        let mut harness = ReadyHarness::start_with_credits(
             &context,
             &committee,
             ingress_limits,
@@ -505,12 +506,15 @@ impl Harness {
                 Sequential,
                 Sequential,
                 NonZeroUsize::new(16).unwrap(),
-                NonZeroUsize::new(8).unwrap(),
             ),
         );
         let voter_context = context.child("voter");
-        let (voter, Inbox { observations, .. }) =
-            voter::Mailbox::new(&voter_context, context, NonZeroUsize::new(8).unwrap());
+        let (voter, Inbox { observations, .. }) = voter::Mailbox::new(
+            &voter_context,
+            context,
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+        );
         let (verifier, verifier_mailbox) = verifier(context, &committee, Sequential, Sequential);
         let endpoints = voter.into_endpoints();
         actor.start(
@@ -899,34 +903,36 @@ fn ingress_batches_into_full_cohorts_while_credit_is_held() {
                 )
             })
             .collect::<Vec<_>>();
-        let mut harness = ReadyHarness::start_with_observation_capacity(
+        let mut harness = ReadyHarness::start_with_credits(
             &context,
             &committee,
             ingress_limits,
             ReadyReceiver::new(Vec::new()),
             ReadyReceiver::new(consensus),
             ReadyReceiver::new(Vec::new()),
-            NonZeroUsize::new(1).unwrap(),
+            ingress_limits.view_cohort_items,
         );
 
-        let first = harness
-            .observations
-            .recv()
-            .await
-            .expect("ingress must keep running");
-        assert_eq!(
-            first.artifacts.len(),
-            1,
-            "the first arrival must flush alone"
-        );
+        // The first arrivals take the credit one by one or together.
+        let credits = ingress_limits.view_cohort_items.get();
+        let mut held = 0;
+        while held < credits {
+            let cohort = harness
+                .observations
+                .recv()
+                .await
+                .expect("ingress must keep running");
+            held += cohort.artifacts.len();
+        }
+        assert_eq!(held, credits);
 
-        // Every later arrival lands while the single credit is held, so it batches in the lanes.
+        // Every later arrival lands while the credit is held, so it batches in the lanes.
         context.sleep(Duration::from_secs(1)).await;
         assert!(
             harness.observations.try_recv().is_err(),
             "a cohort must not be forwarded without credit"
         );
-        assert!(harness.mailbox.consumed(1).accepted());
+        assert!(harness.mailbox.consumed(credits).accepted());
         let batched = harness
             .observations
             .recv()
@@ -1201,10 +1207,9 @@ fn saturated_observation_handoff_preserves_bounded_ingress() {
             "ingress must keep decoding while the observation handoff is full: {metrics}"
         );
 
-        // Returning one credit forwards another cohort.
+        // Returning a cohort's credit forwards another one.
         let first = harness.observations.recv().await.unwrap();
-        assert!(!first.artifacts.is_empty());
-        assert!(harness.mailbox.consumed(1).accepted());
+        assert!(harness.mailbox.consumed(first.artifacts.len()).accepted());
         let next = harness.observations.recv().await.unwrap();
         assert!(!next.artifacts.is_empty());
     });

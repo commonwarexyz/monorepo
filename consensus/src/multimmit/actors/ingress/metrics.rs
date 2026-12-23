@@ -21,8 +21,8 @@ pub(super) struct Metrics {
     pub(super) buffered_items: Depth,
     /// Encoded bytes buffered across all lanes.
     pub(super) buffered_bytes: Depth,
-    /// Observation cohorts forwarded to the voter and not yet consumed.
-    pub(super) inflight_cohorts: BudgetMetrics,
+    /// Artifacts forwarded to the voter and not yet consumed.
+    pub(super) inflight_items: BudgetMetrics,
     /// Item bound of one lane.
     lane_items: Gauge,
     /// Byte bound of one lane.
@@ -84,10 +84,10 @@ impl Metrics {
                 "buffered_bytes",
                 "encoded bytes across all ingress lanes",
             ),
-            inflight_cohorts: BudgetMetrics::new(
+            inflight_items: BudgetMetrics::new(
                 context,
-                "inflight_cohorts",
-                "observation cohorts awaiting credit",
+                "inflight_items",
+                "artifacts forwarded to the voter and not yet consumed",
             ),
             lane_items: context.gauge("lane_item_capacity", "artifacts per lane"),
             lane_bytes: context.gauge("lane_byte_capacity", "encoded bytes per lane"),

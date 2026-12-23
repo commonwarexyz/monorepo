@@ -72,8 +72,9 @@ impl<D: Digest> UnreliablePolicy for Query<D> {
 
 /// One bounded cohort of untrusted observations.
 ///
-/// The ingress actor bounds these with explicit credits and stops admitting network traffic before
-/// the queue can saturate, so an admitted artifact is not lost.
+/// The ingress actor spends one credit per artifact until the voter takes the cohort. The queue has
+/// [`Observations::credits`] slots and no cohort is empty, so it never rejects one sent while
+/// credit remains.
 pub(crate) struct Observed<P: Array, S: Scheme, D: Digest> {
     /// Decoded, identified artifacts in observation order, each with its authenticated source.
     pub(crate) artifacts: Vec<(P, IdentifiedArtifact<S, D>)>,
@@ -91,7 +92,7 @@ impl<P: Array, S: Scheme, D: Digest> UnreliablePolicy for Observed<P, S, D> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_: &mut Self::Overflow, _: Self) -> bool {
-        // Untrusted ingress is rejected under backpressure so it never buffers without bound.
+        // Every credited cohort has a slot, so only a sender without credit is rejected.
         false
     }
 }
@@ -186,18 +187,25 @@ impl<S: Scheme, D: Digest> Resolutions<S, D> {
 /// The ingress actor's endpoint into the voter.
 pub(crate) struct Observations<P: Array, S: Scheme, D: Digest> {
     sender: mailbox::UnreliableSender<Observed<P, S, D>>,
+    credits: NonZeroUsize,
 }
 
 impl<P: Array, S: Scheme, D: Digest> Clone for Observations<P, S, D> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            credits: self.credits,
         }
     }
 }
 
 impl<P: Array, S: Scheme, D: Digest> Observations<P, S, D> {
-    /// Offers one observation cohort. The voter rejects it when the queue is full.
+    /// Returns how many artifacts may await the voter at once.
+    pub(crate) const fn credits(&self) -> NonZeroUsize {
+        self.credits
+    }
+
+    /// Offers one observation cohort. The voter rejects one sent beyond its [`Self::credits`].
     pub(crate) fn observed(&self, observed: Observed<P, S, D>) -> Unreliable<Feedback> {
         self.sender.enqueue(observed)
     }
@@ -224,17 +232,19 @@ impl<S: Scheme, D: Digest> Completions<S, D> {
 }
 
 impl<P: Array, S: Scheme, D: Digest> Mailbox<P, S, D> {
-    /// Creates the voter's four inbound queues, each bounded by `capacity`.
+    /// Creates the voter's four inbound queues.
     ///
+    /// The observation queue has one slot per credit, and `capacity` bounds each other queue.
     /// `queues` labels the observation and completion queues, and `context` labels the others.
     pub(crate) fn new<E: Metrics>(
         context: &E,
         queues: &E,
         capacity: NonZeroUsize,
+        credits: NonZeroUsize,
     ) -> (Self, Inbox<P, S, D>) {
         let (resolutions, resolution_receiver) = mailbox::new(context.child("mailbox"), capacity);
         let (observations, observation_receiver) =
-            mailbox::new_unreliable(queues.child("observations"), capacity);
+            mailbox::new_unreliable(queues.child("observations"), credits);
         let (completions, completion_receiver) =
             mailbox::new(queues.child("completions"), capacity);
         let (queries, query_receiver) = mailbox::new_unreliable(context.child("queries"), capacity);
@@ -245,6 +255,7 @@ impl<P: Array, S: Scheme, D: Digest> Mailbox<P, S, D> {
                 },
                 observations: Observations {
                     sender: observations,
+                    credits,
                 },
                 completions: Completions {
                     sender: completions,
@@ -330,6 +341,7 @@ mod tests {
             let (_mailbox, _inbox) = Mailbox::<ed25519::PublicKey, FnDsa, Sha256Digest>::new(
                 &voter_context,
                 &engine,
+                NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
             );
             let encoded = context.encode();

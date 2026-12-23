@@ -34,7 +34,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{Array, ordered::Set};
 use rand_core::CryptoRng;
-use std::{marker::PhantomData, ops::ControlFlow, sync::Arc};
+use std::{marker::PhantomData, num::NonZeroUsize, ops::ControlFlow, sync::Arc};
 use tracing::{debug, debug_span, error};
 
 /// Why the ingress actor stopped before shutdown.
@@ -42,7 +42,7 @@ use tracing::{debug, debug_span, error};
 pub(super) enum Fatal {
     #[error("ingress worker panicked")]
     WorkerPanicked,
-    #[error("received more observation credits than cohorts in flight")]
+    #[error("received more observation credits than artifacts in flight")]
     ExcessCredits,
     #[error("voter observation path failed")]
     ObservationPath,
@@ -74,7 +74,6 @@ where
     codec: CodecConfig,
     bounds: EncodedBounds,
     limits: IngressLimits,
-    observation_capacity: usize,
     mailbox: mailbox::Receiver<Message>,
     pub(super) metrics: ActorMetrics,
     /// Set when the scheme resolves signing evidence from its peers.
@@ -106,7 +105,6 @@ where
                 codec: config.codec,
                 bounds: config.bounds,
                 limits: config.limits,
-                observation_capacity: config.observation_capacity.get(),
                 mailbox: receiver,
                 metrics,
                 evidence: None,
@@ -158,7 +156,7 @@ where
     ) where
         E: CryptoRng,
     {
-        let mut ingress = self.ingress(data, consensus, certificates);
+        let mut ingress = self.ingress(data, consensus, certificates, observations.credits());
         match self
             .serve(&mut ingress, &mut verifier, &completions, &observations)
             .await
@@ -198,7 +196,7 @@ where
             Some(event) = verifier.next() else break => verifier.handle(event, completions)?,
             Some(message) = self.mailbox.recv() else break => {
                 match message {
-                    Message::Consumed(cohorts) => ingress.consume(cohorts)?,
+                    Message::Consumed(artifacts) => ingress.consume(artifacts)?,
                 }
             },
             Some(first) = ingress.recv() else break => {
@@ -213,18 +211,20 @@ where
                 ingress.flush(self.context.as_ref(), observations, &self.metrics)?;
                 self.metrics.buffered_items.observe(ingress.lanes.items());
                 self.metrics.buffered_bytes.observe(ingress.lanes.bytes());
-                self.metrics.inflight_cohorts.observe(ingress.inflight, ingress.capacity);
+                self.metrics.inflight_items.observe(ingress.inflight, ingress.capacity);
             },
         }
         Ok(())
     }
 
-    /// Builds the running state over the three plane receivers.
+    /// Builds the running state over the three plane receivers, with `credits` for the voter's
+    /// observation queue.
     pub(super) fn ingress<DR, CR, RR>(
         &self,
         data: DR,
         consensus: CR,
         certificates: RR,
+        credits: NonZeroUsize,
     ) -> Ingress<E, H, P, S, T, C, DR, CR, RR>
     where
         DR: Receiver<Name = P>,
@@ -243,7 +243,7 @@ where
             participants: Arc::clone(&self.participants),
             next: Plane::Consensus,
             inflight: 0,
-            capacity: self.observation_capacity,
+            capacity: credits.get(),
             cohort_items: self.limits.cohort_items.get(),
             critical_jobs: crate::multimmit::critical_threads(self.codec.participants()).get() - 1,
         }
@@ -314,9 +314,9 @@ where
     pub(super) participants: Arc<Set<P>>,
     /// The plane scanned first for the next ready completion.
     pub(super) next: Plane,
-    /// Cohorts forwarded to the voter and not yet consumed.
+    /// Artifacts forwarded to the voter and not yet consumed.
     pub(super) inflight: usize,
-    /// Maximum cohorts awaiting voter consumption.
+    /// Artifacts that may await the voter.
     pub(super) capacity: usize,
     /// Target artifacts in one data-plane cohort.
     pub(super) cohort_items: usize,
@@ -482,11 +482,11 @@ where
         }
     }
 
-    /// Returns observation credits after the voter consumes `cohorts` cohorts.
-    pub(super) fn consume(&mut self, cohorts: usize) -> Result<(), Fatal> {
+    /// Returns observation credits after the voter consumes `artifacts` artifacts.
+    pub(super) fn consume(&mut self, artifacts: usize) -> Result<(), Fatal> {
         self.inflight = self
             .inflight
-            .checked_sub(cohorts)
+            .checked_sub(artifacts)
             .ok_or(Fatal::ExcessCredits)?;
         Ok(())
     }
@@ -494,18 +494,20 @@ where
     /// Forwards buffered cohorts while the voter has observation credit.
     ///
     /// Each cohort holds one plane's artifacts, and planes take turns, so one flush can forward
-    /// several cohorts before credit runs out.
+    /// several cohorts before credit runs out. A proposal and its parent stay together, so the last
+    /// cohort can exceed the credit by one artifact.
     pub(super) fn flush(
         &mut self,
         clock: &impl Clock,
         voter: &Observations<P, S, H::Digest>,
         metrics: &ActorMetrics,
     ) -> Result<(), Fatal> {
-        while self.inflight < self.capacity && self.lanes.items() > 0 {
-            let Some(Cohort { plane, selected }) = self.lanes.flush(self.cohort_items) else {
+        while self.inflight < self.capacity {
+            let budget = self.cohort_items.min(self.capacity - self.inflight);
+            let Some(Cohort { plane, selected }) = self.lanes.flush(budget) else {
                 break;
             };
-            let items = selected.len() as u64;
+            let items = selected.len();
             let span = debug_span!("multimmit.batcher.observe", items);
             let now = clock.current();
 
@@ -537,8 +539,8 @@ where
                     return Err(Fatal::ObservationPath);
                 }
                 Unreliable::Outcome(Feedback::Ok) => {
-                    self.inflight += 1;
-                    metrics.forwarded.inc_by(items);
+                    self.inflight += items;
+                    metrics.forwarded.inc_by(items as u64);
                 }
             }
         }

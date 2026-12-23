@@ -74,7 +74,6 @@ fn ingress_actor<H: Hasher<Digest = <Sha256 as Hasher>::Digest>, T: Strategy>(
                 ..IngressLimits::TEST
             },
             mailbox_size: NonZeroUsize::new(4).unwrap(),
-            observation_capacity: NonZeroUsize::MIN,
         },
     )
     .0
@@ -86,6 +85,7 @@ fn idle_ingress(actor: &IngressActor) -> TestIngress {
         RawReceiver::default(),
         RawReceiver::default(),
         RawReceiver::default(),
+        NonZeroUsize::new(2).unwrap(),
     )
 }
 
@@ -158,23 +158,28 @@ fn ready_ingress_batches_before_flush_without_waiting() {
             );
             assert_eq!(context.current(), now);
 
-            // Each flush forwards at most two artifacts and then waits for its credit.
+            // Each flush forwards at most two artifacts and then waits for their credit.
             let voter_context = context.child("voter");
             let (
                 voter,
                 Inbox {
                     mut observations, ..
                 },
-            ) = voter::Mailbox::new(&voter_context, &context, NonZeroUsize::MIN);
+            ) = voter::Mailbox::new(
+                &voter_context,
+                &context,
+                NonZeroUsize::MIN,
+                NonZeroUsize::new(2).unwrap(),
+            );
             let voter = voter.into_endpoints().observations;
             let mut forwarded = 0;
             let mut bytes = 0;
             while ingress.lanes.items() > 0 {
                 ingress.flush(&context, &voter, &actor.metrics).unwrap();
-                assert_eq!(ingress.inflight, 1);
                 let cohort = observations
                     .try_recv()
                     .expect("ready ingress must flush while credit remains");
+                assert_eq!(ingress.inflight, cohort.artifacts.len());
                 assert_eq!(cohort.artifacts.len(), (admitted - forwarded).min(2));
                 assert_eq!(cohort.plane, Plane::Consensus);
                 forwarded += cohort.artifacts.len();
@@ -185,14 +190,14 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                     "no further cohort must be forwarded while the credit is held"
                 );
                 assert_eq!(ingress.lanes.items(), admitted - forwarded);
-                ingress.consume(1).unwrap();
+                ingress.consume(cohort.artifacts.len()).unwrap();
             }
             assert_eq!(forwarded, admitted);
             assert_eq!(bytes, expected_bytes);
             assert_eq!(context.current(), now);
             assert!(
                 ingress.consume(1).is_err(),
-                "a credit beyond the cohorts in flight must be fatal"
+                "a credit beyond the artifacts in flight must be fatal"
             );
         });
     }
@@ -508,7 +513,7 @@ fn cold_groups_wait_outside_the_decode_slots() {
             };
             Some(async move { supplied.await.unwrap() }.boxed())
         }));
-        let mut ingress = actor.ingress(data, consensus, open(Vec::new()));
+        let mut ingress = actor.ingress(data, consensus, open(Vec::new()), NonZeroUsize::MIN);
         let settle = |ingress: &mut Ingress<_, _, _, _, _, _, _, _, _>| {
             while let Some(arrival) = ingress.recv().now_or_never() {
                 ingress
@@ -597,7 +602,6 @@ fn frame_credit_limits_data_and_reserves_a_critical_worker() {
             pool.clone(),
             pool,
             NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
         );
         config.limits.cohort_items = NonZeroUsize::new(8).unwrap();
         config.limits.lane_bytes =
@@ -615,7 +619,7 @@ fn frame_credit_limits_data_and_reserves_a_critical_worker() {
                     .collect(),
             )
         };
-        let mut ingress = actor.ingress(raw(), raw(), raw());
+        let mut ingress = actor.ingress(raw(), raw(), raw(), NonZeroUsize::MIN);
 
         // Whichever plane is scanned first, the data plane holds two frames and the critical
         // planes share one job, leaving a critical worker free.

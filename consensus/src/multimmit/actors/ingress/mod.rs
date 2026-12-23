@@ -15,8 +15,8 @@
 //!
 //! While the voter has observation credit, ingress forwards one batch (cohort) at a time. Each
 //! cohort contains one plane's traffic. Planes take turns, as do producer chains within the data
-//! plane. The voter returns one credit per cohort it consumes. Without credit, traffic waits in
-//! the lanes.
+//! plane. The voter returns one credit per artifact it consumes, and at most one verification batch
+//! awaits it. Without credit, traffic waits in the lanes.
 //!
 //! The ingress loop serves the [`verifier`](super::verifier) ahead of incoming traffic. The
 //! machine decides which artifacts to admit. Ingress never blocks a peer because an undecodable

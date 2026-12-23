@@ -210,6 +210,7 @@ fn resolver_responses_are_prioritized() {
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(
             voter.into_endpoints().resolutions,
@@ -357,6 +358,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                 &voter_context,
                 &context,
                 NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(8).unwrap(),
             );
             let task = actor.start(voter.into_endpoints().resolutions, network);
 
@@ -481,6 +483,7 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
             let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
                 &voter_context,
                 &context,
+                NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
             );
             let task = actor.start(voter.into_endpoints().resolutions, network);
@@ -615,6 +618,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, network);
 
@@ -741,6 +745,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
         ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
@@ -1200,6 +1205,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
 
@@ -1290,6 +1296,7 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
         let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
@@ -1384,6 +1391,7 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
         let (voter, mut inbox) = VoterMailbox::<Ed25519PublicKey, _, _>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         actor.start(voter.into_endpoints().resolutions, channel);

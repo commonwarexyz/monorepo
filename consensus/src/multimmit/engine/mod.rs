@@ -123,7 +123,9 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// unchanged when reopening this partition, because changing it is a destructive
     /// storage-format change that can truncate the journal during recovery.
     pub page_cache: CacheRef,
-    /// Mailbox capacity for every actor.
+    /// Capacity of each actor mailbox whose depth no protocol bound fixes.
+    ///
+    /// A small mailbox may delay work but never stops the engine.
     pub mailbox_size: NonZeroUsize,
 }
 
@@ -254,8 +256,8 @@ impl Default for Overrides {
 pub(crate) struct ActorLimits {
     /// Buffering bounds of the ingress actor.
     pub(crate) ingress: IngressLimits,
-    /// Observation cohorts the ingress actor may queue for the voter.
-    pub(crate) observation_capacity: NonZeroUsize,
+    /// Artifacts the ingress actor may queue for the voter.
+    pub(crate) observation_credits: NonZeroUsize,
     /// How long the resolver waits for a view proof before requesting it again.
     pub(crate) fetch_timeout: NonZeroDuration,
     /// Retry, heartbeat, and checkpoint policy of the voter.
@@ -273,7 +275,7 @@ impl ActorLimits {
         let resources = profile.resources();
         Self {
             ingress: IngressLimits::from_profile::<S, D>(profile),
-            observation_capacity: NonZeroUsize::new(resources.max_verification_batch())
+            observation_credits: NonZeroUsize::new(resources.max_verification_batch())
                 .expect("verification batch must be non-zero"),
             // A view proof that does not arrive within one view is requested again.
             fetch_timeout: NonZeroDuration::new(profile.tuning().view_timeout)
@@ -350,7 +352,6 @@ where
                 .expect("validated profile must have encoded protocol bounds"),
             limits: limits.ingress,
             mailbox_size: config.mailbox_size,
-            observation_capacity: limits.observation_capacity,
         },
     );
     let (verifier, verifier_mailbox) = verifier::Verifier::new(
@@ -389,6 +390,7 @@ where
             recovered,
             limits: limits.voter,
             mailbox_size: config.mailbox_size,
+            observation_credits: limits.observation_credits,
         },
     );
     let voter = match limits.journal_capacity {
