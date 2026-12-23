@@ -949,8 +949,8 @@ mod tests {
     use commonware_runtime::{
         Runner, Supervisor as _, deterministic,
         mocks::{
-            DelayedSyncContext, PendingSyncs, RecordingContext, WriteFaultContext, WriteFaults,
-            fail_pending_syncs, release_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, PendingSyncs, RecordingContext,
+            WriteFaultContext, WriteFaults, fail_pending_syncs, release_pending_syncs,
         },
     };
     use commonware_utils::{NZUsize, probability};
@@ -1923,6 +1923,48 @@ mod tests {
                 glob.get(1, offset, size).await,
                 Err(Error::AlreadyPrunedToSection(2))
             ));
+        });
+    }
+
+    /// A read that misses the cache before its section is released, and finishes after, does not
+    /// cache its value.
+    #[test_traced]
+    fn test_value_cache_release_during_read() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                value_cache: None,
+                ..test_cfg()
+            };
+            let glob: Glob<_, [u8; 64]> =
+                init_glob(context.child("seed"), cfg.clone()).await.unwrap();
+            let (glob, offset, size) = glob.append(1, &[1; 64]).await.unwrap();
+            drop(glob.sync_all().await.unwrap());
+
+            // Reopen with an empty cache, so the read must reach storage.
+            let pending = Gates::default();
+            let context = DelayedReadContext {
+                inner: context.child("reopen"),
+                pending: pending.clone(),
+            };
+            let cache = ValueCache::new(NZUsize!(16));
+            let cfg = Config {
+                value_cache: Some(cache.clone()),
+                ..cfg
+            };
+            let glob: Glob<_, [u8; 64]> = init_glob(context, cfg).await.unwrap();
+            let reader = glob.capture(1).unwrap();
+            let gate = pending.arm();
+            let (value, _) = futures::join!(reader.get(offset, size), async {
+                gate.blocked.await.unwrap();
+                assert_eq!(cache.stats().misses, 1);
+                let mut batch = Vec::new();
+                let glob = glob.release(2, &mut batch).await.unwrap();
+                gate.release.send(()).unwrap();
+                glob
+            });
+            assert_eq!(value.unwrap(), [1; 64]);
+            let stats = cache.stats();
+            assert_eq!((stats.entries, stats.filled), (0, 0));
         });
     }
 

@@ -1,6 +1,5 @@
 //! Benchmark for reading values back shortly after they were written, through the archive and the
-//! reader it hands out, with a value cache that holds all of them and with one that holds a single
-//! value.
+//! reader it hands out, with a value cache that holds all of them and with none.
 
 use super::utils::prunable_config;
 use commonware_bench::Inputs;

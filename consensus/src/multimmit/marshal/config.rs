@@ -106,11 +106,11 @@ impl Limits {
     /// most `memory_bytes`, or as close to it as one block per budget allows.
     ///
     /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, cached
-    /// blocks and proof parts, and journal buffers) are taken first. Of the rest, bodies held ahead of delivery and fetches
-    /// in flight take three eighths each, and staged blocks and the record backlog one eighth
-    /// each. Each budget holds at least what one block or one response needs. A budget raised to
-    /// that floor takes it from the others in proportion, so the bound is exceeded only when the
-    /// fixed parts and the floors alone exceed `memory_bytes`.
+    /// blocks and proof parts, and journal buffers) are taken first. Of the rest, bodies held ahead
+    /// of delivery and fetches in flight take three eighths each, and staged blocks and the record
+    /// backlog one eighth each. Each budget holds at least what one block or one response needs. A
+    /// budget raised to that floor takes it from the others in proportion, so the bound is exceeded
+    /// only when the fixed parts and the floors alone exceed `memory_bytes`.
     pub fn within_memory(mut self, memory_bytes: NonZeroUsize) -> Self {
         let block = self.max_block_bytes.get();
         let share = memory_bytes.get().saturating_sub(self.fixed_memory());
