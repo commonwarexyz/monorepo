@@ -20,6 +20,7 @@ use commonware_cryptography::{
     Blake3, Digest, Digested, Digestible, Hasher, Keccak256, Sha256, Sha512, StridedLayout,
     hash::hash_many_bytes, strided,
 };
+use commonware_cryptography_fuzz::hasher::{check_layout, check_strided};
 use commonware_math::algebra::Random;
 use commonware_parallel::{Sequential, Strategy as _};
 use commonware_runtime::iobuf::EncodeExt as _;
@@ -40,8 +41,6 @@ const MAX_MESSAGES: usize = 20;
 /// Messages hashed through a kernel are shorter, so a whole batch fits in the stream.
 const MAX_KERNEL_MESSAGE: usize = 32;
 const MAX_KERNEL_LANES: usize = 16;
-/// The widest group a hasher's layout may report.
-const MAX_GROUP: usize = 16;
 
 /// Bytes the operation is drawn from: the largest operation, a digest check, takes under 700.
 /// A longer input is cut to this length.
@@ -165,93 +164,6 @@ impl<'a> Arbitrary<'a> for FuzzInput {
         let op = Unstructured::new(&stream).arbitrary()?;
         Ok(Self { op })
     }
-}
-
-fn check_layout(layout: StridedLayout, len: usize) {
-    assert!(
-        layout.stride() >= len,
-        "a layout's stride is shorter than its messages"
-    );
-    assert!(layout.min_width() <= layout.width());
-    assert!(
-        layout
-            .width()
-            .get()
-            .checked_mul(layout.stride())
-            .is_some_and(|size| size <= isize::MAX as usize),
-        "a layout's group does not fit in a slice"
-    );
-}
-
-fn check_strided<H: Hasher, const BYTES: usize>(
-    len: usize,
-    scratch: usize,
-    slots: usize,
-    preferred: bool,
-    seed: &[u8],
-) where
-    H::Digest: From<[u8; BYTES]>,
-{
-    let layout = H::strided_layout(len);
-    if let Some(layout) = layout {
-        check_layout(layout, len);
-    }
-    if let Some(layout) = H::strided_pair_layout(len) {
-        check_layout(layout, len);
-    }
-    let stride = match layout {
-        Some(layout) if preferred => layout.stride(),
-        _ => len + scratch,
-    };
-
-    let mut buffer = vec![0u8; slots * stride];
-    FuzzRng::new(seed.to_vec()).fill_bytes(&mut buffer);
-    let messages: Vec<Vec<u8>> = (0..slots)
-        .map(|i| buffer[i * stride..][..len].to_vec())
-        .collect();
-    let original = buffer.clone();
-    let mut out = vec![H::Digest::EMPTY; slots];
-    H::hash_strided(&mut buffer, stride, len, &mut out);
-    for (i, message) in messages.iter().enumerate() {
-        assert_eq!(
-            out[i],
-            H::hash(&[message]),
-            "slot {i} of {slots} has a wrong digest"
-        );
-        assert_eq!(
-            &buffer[i * stride..][..len],
-            message,
-            "slot {i} message changed"
-        );
-    }
-
-    // A byte-array kernel receives the slot messages in order, in groups the layout allows,
-    // and the messages it does not receive are hashed one at a time.
-    let mut next = 0;
-    let mut bytes_out = vec![H::Digest::EMPTY; slots];
-    strided::hash_bytes::<H, MAX_GROUP, BYTES>(
-        &original,
-        stride,
-        len,
-        &mut bytes_out,
-        |inputs, dst| {
-            let layout = layout.expect("a kernel call without a layout");
-            assert_eq!(inputs.len(), dst.len());
-            assert!(inputs.len() <= layout.width().get());
-            assert!(inputs.len() >= layout.min_width().get());
-            for (input, dst) in inputs.iter().zip(dst.iter_mut()) {
-                assert_eq!(
-                    *input,
-                    messages[next].as_slice(),
-                    "a kernel input is out of order"
-                );
-                next += 1;
-                let digest = H::hash(&[input]);
-                dst.copy_from_slice(digest.as_ref());
-            }
-        },
-    );
-    assert_eq!(bytes_out, out);
 }
 
 fn check_strided_layout(len: usize, width: usize, minimum: usize) {
