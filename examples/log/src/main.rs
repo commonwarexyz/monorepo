@@ -149,6 +149,7 @@ fn main() {
         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ));
     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
         upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);

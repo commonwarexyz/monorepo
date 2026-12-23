@@ -1042,6 +1042,7 @@ mod tests {
                 Config as _, Elector, Random, RandomVersion, RoundRobin, RoundRobinElector,
                 Scheduled,
             },
+            marshal::mocks::strategy::GatedStrategy,
             mocks::{
                 scheme as scheme_mocks,
                 twins::{self, Elector as TwinsElector},
@@ -5392,6 +5393,7 @@ mod tests {
             application_actor.set_stall_proposals(true);
             application_actor.start();
 
+            let strategy = GatedStrategy::new(context.child("strategy"));
             let cfg = config::Config {
                 scheme: schemes[0].clone(),
                 elector,
@@ -5399,7 +5401,7 @@ mod tests {
                 automaton: application.clone(),
                 relay: application,
                 reporter,
-                strategy: Sequential,
+                strategy: strategy.clone(),
                 partition: me.to_string(),
                 mailbox_size: NZUsize!(1),
                 epoch,
@@ -5422,6 +5424,7 @@ mod tests {
                 track_historical_votes: false,
             };
             let engine = Engine::new(context.child("engine"), cfg);
+            assert_eq!(strategy.forks(), 1, "the engine must fork its strategy");
             engine.start(pending, recovered, resolver);
 
             while latest < View::new(3) {

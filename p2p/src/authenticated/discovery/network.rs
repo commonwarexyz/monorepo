@@ -341,6 +341,7 @@ mod tests {
         Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey, Signature},
     };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{
         Entry as _, SakeCupsSuite, cups,
@@ -377,6 +378,7 @@ mod tests {
                 identity,
                 Duration::from_secs(5),
                 Duration::from_secs(10),
+                Sequential,
             ));
             let entry = upgrader.keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
