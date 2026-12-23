@@ -354,6 +354,12 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Attester>
 ///   attestations across subjects.
 /// - [`Self::Da`] forms certificates at `n - 2f` ([`Available`]), and [`Self::Nullify`] at
 ///   `2f + 1`.
+///
+/// # Encoding
+///
+/// Signatures, certificates and bundles must decode from their canonical encoding only. Artifact
+/// identifiers hash the received bytes, so a second accepted encoding would give one artifact two
+/// identifiers.
 pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The name identifying each participant in the roster.
     type Name: Array;

@@ -678,7 +678,8 @@ pub(crate) mod fuzz {
     use crate::{
         multimmit::{
             fuzz::ByteSchedule,
-            mocks::{Committee, FnDsa},
+            mocks::{Committee, Fixture, FnDsa, MlDsa},
+            scheme::Scheme,
             types::{ChainId, CodecConfig, PathLimits},
         },
         types::{Epoch, Participant, View},
@@ -694,11 +695,12 @@ pub(crate) mod fuzz {
     // Random bytes rarely form a valid epoch, nested counts, and signatures, so each case also
     // mutates a valid frame of one message family.
     thread_local! {
-        static FRAMES: Vec<Bytes> = signed_frames();
+        static FN_DSA: Vec<Bytes> = signed_frames::<FnDsa>();
+        static ML_DSA: Vec<Bytes> = signed_frames::<MlDsa>();
     }
 
-    fn signed_frames() -> Vec<Bytes> {
-        let committee = Committee::<FnDsa>::builder(7, 6)
+    fn signed_frames<S: Fixture>() -> Vec<Bytes> {
+        let committee = Committee::<S>::builder(7, 6)
             .producers(vec![Participant::new(0), Participant::new(1)])
             .limits(PathLimits::new(2, 1))
             .build();
@@ -745,40 +747,48 @@ pub(crate) mod fuzz {
             epoch: Epoch::new(7),
             payload: CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap(),
         };
-        decode(input, &config);
+        FN_DSA.with(|frames| exercise_suite::<FnDsa>(input, frames, &config));
+        ML_DSA.with(|frames| exercise_suite::<MlDsa>(input, frames, &config));
+    }
+
+    /// Decodes `input` and a mutation of one of the valid `frames` under `S`.
+    fn exercise_suite<S: Scheme>(
+        input: &[u8],
+        frames: &[Bytes],
+        config: &EnvelopeConfig<CodecConfig>,
+    ) {
+        decode::<S>(input, config);
 
         // Flip a bit in, truncate, or extend a valid frame. An unmodified frame must decode.
-        FRAMES.with(|frames| {
-            let mut schedule = ByteSchedule::cycling(input);
-            let template = &frames[schedule.index() % frames.len()];
-            let mut bytes = template.to_vec();
-            let operation = schedule.byte() % 4;
-            let at = usize::from(schedule.word()) % bytes.len();
-            match operation {
-                0 => bytes[at] ^= 1 << (schedule.byte() % 8),
-                1 => bytes.truncate(at),
-                2 => bytes.extend_from_slice(&schedule.take::<4>()),
-                _ => {}
-            }
-            let accepted = decode(&bytes, &config);
-            if operation == 3 {
-                assert!(accepted);
-            }
+        let mut schedule = ByteSchedule::cycling(input);
+        let template = &frames[schedule.index() % frames.len()];
+        let mut bytes = template.to_vec();
+        let operation = schedule.byte() % 4;
+        let at = usize::from(schedule.word()) % bytes.len();
+        match operation {
+            0 => bytes[at] ^= 1 << (schedule.byte() % 8),
+            1 => bytes.truncate(at),
+            2 => bytes.extend_from_slice(&schedule.take::<4>()),
+            _ => {}
+        }
+        let accepted = decode::<S>(&bytes, config);
+        if operation == 3 {
+            assert!(accepted);
+        }
 
-            // A bound one byte below the frame rejects it.
-            let tight = EnvelopeConfig {
-                max_frame_bytes: bytes.len().saturating_sub(1),
-                ..config
-            };
-            assert!(!decode(&bytes, &tight));
-        });
+        // A bound one byte below the frame rejects it.
+        let tight = EnvelopeConfig {
+            max_frame_bytes: bytes.len().saturating_sub(1),
+            ..config.clone()
+        };
+        assert!(!decode::<S>(&bytes, &tight));
     }
 
     /// Returns whether any plane accepts `input`.
-    fn decode(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool {
-        roundtrip::<DataMessage<FnDsa, Sha256Digest>>(input, config)
-            | roundtrip::<ConsensusMessage<FnDsa, Sha256Digest>>(input, config)
-            | roundtrip::<CertificateMessage<FnDsa, Sha256Digest>>(input, config)
+    fn decode<S: Scheme>(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool {
+        roundtrip::<DataMessage<S, Sha256Digest>>(input, config)
+            | roundtrip::<ConsensusMessage<S, Sha256Digest>>(input, config)
+            | roundtrip::<CertificateMessage<S, Sha256Digest>>(input, config)
     }
 
     /// Returns whether `input` decodes as an `M` envelope. An accepted envelope must re-encode to
@@ -796,8 +806,18 @@ pub(crate) mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::exercise;
+        use super::*;
+        use crate::{
+            multimmit::{
+                epoch::fixtures::{leader_for, quorum_for, vote_body_for},
+                types::DigestedLeader,
+            },
+            types::Round,
+            wots_c::tests::cold,
+        };
         use commonware_invariants::minifuzz;
+        use commonware_parallel::Sequential;
+        use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 
         #[test]
         fn accepted_frames_reencode_canonically() {
@@ -806,6 +826,77 @@ pub(crate) mod fuzz {
                 .test(|u| {
                     let len = u.int_in_range(0usize..=1023)?;
                     exercise(u.bytes(len)?);
+                    Ok(())
+                });
+        }
+
+        #[test]
+        fn accepted_refreshable_frames_reencode_canonically() {
+            // Artifact IDs hash the received bytes, so no other encoding may decode.
+            let (frames, config) = deterministic::Runner::default().start(|mut ctx| async move {
+                let cold::Payment {
+                    protocol,
+                    signer,
+                    certificate,
+                    ..
+                } = cold::payment(ctx.child("forests")).await;
+                let codec = protocol.codec_config();
+                let round = Round::new(cold::EPOCH, View::new(1));
+                let reserved = cold::Multimmit::reserve(&signer, 8, true)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let header = certificate.header().clone();
+                let leader = leader_for(&protocol, 1);
+                let body = vote_body_for(codec, DigestedLeader::new::<Sha256>(&leader), None);
+                let nullify = reserved.sign_nullify(round).unwrap();
+                let nullification = signer
+                    .assemble_nullification(&mut ctx, std::slice::from_ref(&nullify), &Sequential)
+                    .unwrap();
+                let lqc = quorum_for(
+                    std::slice::from_ref(&reserved),
+                    &signer,
+                    leader.clone(),
+                    &[],
+                );
+                let vqc = lqc.derive_vqc(codec).unwrap();
+                let data = [
+                    DataMessage::Block(reserved.sign_transaction_block(header.clone()).unwrap()),
+                    DataMessage::DaVote(reserved.sign_da_vote(header).unwrap()),
+                    DataMessage::DaCertificate(certificate),
+                ];
+                let consensus = [
+                    ConsensusMessage::Proposal {
+                        parent: Some(Box::new(vqc.clone())),
+                        block: Box::new(reserved.sign_leader_block(leader).unwrap()),
+                    },
+                    ConsensusMessage::Vote(reserved.sign_vote(body).unwrap()),
+                    ConsensusMessage::NoVote(reserved.sign_novote(round).unwrap()),
+                    ConsensusMessage::Nullify(nullify),
+                ];
+                let certificates = [
+                    CertificateMessage::Nullification(nullification),
+                    CertificateMessage::Vqc(vqc),
+                    CertificateMessage::Lqc(lqc),
+                ];
+                let frames: Vec<_> = data
+                    .map(|m| Envelope::new(cold::EPOCH, m).encode())
+                    .into_iter()
+                    .chain(consensus.map(|m| Envelope::new(cold::EPOCH, m).encode()))
+                    .chain(certificates.map(|m| Envelope::new(cold::EPOCH, m).encode()))
+                    .collect();
+                let config = EnvelopeConfig {
+                    max_frame_bytes: MAX_FRAME_BYTES,
+                    epoch: cold::EPOCH,
+                    payload: codec,
+                };
+                (frames, config)
+            });
+            minifuzz::Builder::default()
+                .with_search_limit(256)
+                .test(|u| {
+                    let len = u.int_in_range(0usize..=1023)?;
+                    exercise_suite::<cold::Multimmit>(u.bytes(len)?, &frames, &config);
                     Ok(())
                 });
         }
