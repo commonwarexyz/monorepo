@@ -4478,6 +4478,35 @@ mod tests {
         });
     }
 
+    #[rstest::rstest]
+    #[case::inspection(10)]
+    #[case::alignment(9)]
+    fn recovery_scans_request_dont_cache(#[case] items_per_section: u64) {
+        deterministic::Runner::default().start(|context| async move {
+            // Nine 9-byte frames span five full pages and a byte of the partial tail.
+            // Inspection rechecks the last frame unless the blob is full, in which
+            // case alignment scans it after finding the empty successor.
+            let cfg = initialization_cfg("recovery-read-options", items_per_section);
+            let journal = Journal::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            let (journal, _) = journal.append_many(Many::Flat(&[1u64; 9])).await.unwrap();
+            drop(journal.sync().await.unwrap());
+
+            let (recording, recordings) = RecordingContext::new(context.child("reopen"));
+            let journal = Journal::<_, u64>::init(recording, cfg).await.unwrap();
+            assert_eq!(journal.bounds(), 0..9);
+            let snapshot = recordings.snapshot();
+            assert!(!snapshot.batches.is_empty());
+            assert!(
+                snapshot
+                    .reads
+                    .iter()
+                    .all(|options| options.contains(ReadOptions::DONT_CACHE))
+            );
+        });
+    }
+
     #[test]
     fn test_initialization_decodes_each_recovery_frame_once() {
         for (stored, cap, watermark, expected) in [

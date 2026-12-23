@@ -216,7 +216,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
                     physical_size,
                     page_size,
                     Self::CHUNK_SIZE,
-                    ReadOptions::default(),
+                    ReadOptions::DONT_CACHE,
                 )
                 .await
                 .map_err(|err| Self::boundary_error(candidate, physical_size, err))?;
@@ -251,7 +251,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             page_size,
             size - Self::CHUNK_SIZE_U64,
             Self::CHUNK_SIZE,
-            ReadOptions::default(),
+            ReadOptions::DONT_CACHE,
         )
         .await
         .map_err(|err| Self::boundary_error(section, size, err))?;
@@ -553,7 +553,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
             && end < blob.size()
         {
             end = blob
-                .recoverable_prefix_len_at_most(0, end, replay_buffer, ReadOptions::default())
+                .recoverable_prefix_len_at_most(0, end, replay_buffer, ReadOptions::DONT_CACHE)
                 .await?;
         }
 
@@ -561,7 +561,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         manager = manager
             .truncate_pending(section, end - end % Self::CHUNK_SIZE as u64)
             .await?;
-        let mut recovery = Recovery::new(replay_buffer, ReadOptions::default());
+        let mut recovery = Recovery::new(replay_buffer, ReadOptions::DONT_CACHE);
         recovery.begin(manager).await?;
         while let Some(item) = recovery.next().await {
             item?;
@@ -1277,7 +1277,7 @@ mod tests {
             manager = manager.truncate_pending_section(section, end).await?;
 
             // Drain replay before publishing the append-only writers.
-            let mut recovery = Recovery::new(replay_buffer, ReadOptions::default());
+            let mut recovery = Recovery::new(replay_buffer, ReadOptions::DONT_CACHE);
             recovery.begin(manager).await?;
             Ok(drain(recovery).await?.0)
         }
