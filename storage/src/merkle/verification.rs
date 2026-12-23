@@ -117,9 +117,9 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
 
     /// Return a range proof for the nodes corresponding to the given location range.
     ///
-    /// The sub-range's fold prefix accumulator is derived from the stored fold accumulator
-    /// (covering the original proof's fold prefix peaks) plus any additional peaks that are
-    /// individually available in the store (original range peaks now preceding the sub-range).
+    /// The stored fold accumulator can be extended with individually available peaks.
+    /// A shorter nonempty prefix requires peaks that were folded together and returns
+    /// [Error::ElementPruned]. An empty prefix needs no accumulator.
     pub fn range_proof<H: Hasher<F, Digest = D>>(
         &self,
         hasher: &H,
@@ -129,11 +129,16 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
         let bp = Blueprint::new(leaves, self.inactive_peaks, self.bagging, range)?;
 
         let mut digests: Vec<D> = Vec::new();
-        if !bp.fold_prefix.is_empty() {
-            // Start from the stored fold accumulator (which does not include the leaf count).
+        if let Some(first) = bp.fold_prefix.first() {
+            // The accumulator covers all stored prefix peaks and cannot be split.
+            let additional = bp
+                .fold_prefix
+                .get(self.num_fold_peaks..)
+                .ok_or(Error::ElementPruned(first.pos))?;
+
+            // Extend the stored fold without including the leaf count.
             let mut acc = self.fold_acc;
-            // Fold in peaks beyond those already covered by the stored accumulator.
-            for sub in bp.fold_prefix.iter().skip(self.num_fold_peaks) {
+            for sub in additional {
                 match self.digests.get(&sub.pos) {
                     Some(d) => {
                         acc = Some(acc.map_or(*d, |a| hasher.fold(&a, d)));
@@ -502,6 +507,22 @@ mod tests {
                 );
             }
         }
+
+        // Proving the last leaf folds the first two peaks together. The first peak
+        // alone is unavailable, but a proof covering both needs no prefix digest.
+        let last = Location::new(48);
+        let proof = mmr.range_proof(&hasher, last..mmr.leaves(), 0).unwrap();
+        let store = ProofStore::new(&hasher, &proof, last, &elements[48..], &root).unwrap();
+        for end in [48, 49] {
+            assert!(matches!(
+                store.range_proof(&hasher, Location::new(32)..Location::new(end)),
+                Err(Error::ElementPruned(_))
+            ));
+        }
+        let all = store
+            .range_proof(&hasher, Location::new(0)..mmr.leaves())
+            .unwrap();
+        assert!(all.verify_range_inclusion(&hasher, Location::new(0), &elements, &root));
     }
 
     #[test_traced]
@@ -656,10 +677,14 @@ mod tests {
                 }
             }
 
-            // Sub-ranges into the inactive prefix are unrecoverable: those peaks were folded
-            // into the prefix accumulator and individual digests are not retained.
+            // Neither a leaf's siblings nor the first inactive peak alone can be
+            // recovered from the two folded peaks.
             assert!(matches!(
                 proof_store.range_proof(&hasher, MmbLocation::new(0)..MmbLocation::new(1)),
+                Err(Error::ElementPruned(_))
+            ));
+            assert!(matches!(
+                proof_store.range_proof(&hasher, MmbLocation::new(64)..mmb.leaves()),
                 Err(Error::ElementPruned(_))
             ));
         });
