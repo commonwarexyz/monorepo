@@ -148,36 +148,38 @@ pub enum Payload<N: Array, G = RawSignature> {
     NamedGreeting(NamedInfo<N>),
 }
 
-/// Returns an upper bound on the encoded size of any [Payload::Greeting], [Payload::BitVec],
-/// [Payload::Peers], [Payload::NamedPeers], or [Payload::NamedGreeting] that [Payload::read_cfg]
-/// admits under `max_bit_vec` and `max_peers`, with signatures of the upgrader of at most
-/// `max_signature_size` encoded bytes.
-///
-/// Gossip shares its stream with application data, so the stream's frame limit must admit this
-/// size.
+/// Bytes of a [Payload::Peers] or [Payload::NamedPeers] message besides its records. Reserves the
+/// set index and the record count at their types' maximum widths.
+const PEERS_OVERHEAD: usize = u8::SIZE + MAX_U64_VARINT_SIZE + MAX_U32_VARINT_SIZE;
+
+/// Returns the smallest frame that holds any greeting, any [Payload::BitVec] of at most
+/// `max_bit_vec` bits, and any one record in a [Payload::Peers] or [Payload::NamedPeers], with
+/// signatures of at most `max_signature_size` encoded bytes.
 ///
 /// # Panics
 ///
-/// Panics if the bound overflows a `usize`.
-pub fn max_gossip_size<N: Array>(
-    max_bit_vec: u64,
-    max_peers: usize,
-    max_signature_size: usize,
-) -> usize {
-    let named_info = NamedInfo::<N>::max_encode_size(max_signature_size);
+/// Panics if the size overflows a `usize`.
+pub fn min_frame_size<N: Array>(max_bit_vec: u64, max_signature_size: usize) -> usize {
+    let record = NamedInfo::<N>::max_encode_size(max_signature_size)
+        .checked_add(PEERS_OVERHEAD)
+        .expect("record size overflow");
     let bit_vec = BitMap::max_encode_size(max_bit_vec)
-        .checked_add(MAX_U64_VARINT_SIZE)
+        .checked_add(u8::SIZE + MAX_U64_VARINT_SIZE)
         .expect("bit vector size overflow");
-    let named_peers = max_peers
-        .checked_mul(named_info)
-        .and_then(|size| size.checked_add(MAX_U64_VARINT_SIZE))
-        .and_then(|size| size.checked_add(MAX_U32_VARINT_SIZE))
-        .expect("peers size overflow");
-    named_info
-        .max(bit_vec)
-        .max(named_peers)
-        .checked_add(u8::SIZE)
-        .expect("gossip size overflow")
+    record.max(bit_vec)
+}
+
+/// Returns how many leading `records` fit together in one [Payload::Peers] or
+/// [Payload::NamedPeers] of at most `max_frame_size` bytes.
+pub fn count_fitting<N: Array>(records: &[Signed<N>], max_frame_size: usize) -> usize {
+    let mut size = PEERS_OVERHEAD;
+    records
+        .iter()
+        .take_while(|record| {
+            size = size.saturating_add(record.encode_size());
+            size <= max_frame_size
+        })
+        .count()
 }
 
 impl<N: Array, G: EncodeSize> EncodeSize for Payload<N, G> {
@@ -530,6 +532,15 @@ pub enum Signed<N: Array> {
 
     /// Named record carrying its scheme byte and length-prefixed signature.
     Named(NamedInfo<N>),
+}
+
+impl<N: Array> EncodeSize for Signed<N> {
+    fn encode_size(&self) -> usize {
+        match self {
+            Self::Keyed(info) => info.encode_size(),
+            Self::Named(info) => info.encode_size(),
+        }
+    }
 }
 
 impl<N: Array> Signed<N> {
@@ -1556,7 +1567,7 @@ mod tests {
     }
 
     #[test]
-    fn test_max_gossip_size_bounds_payloads() {
+    fn test_min_frame_size_bounds_payloads() {
         let mut rng = test_rng();
         let signer = PrivateKey::random(&mut rng);
 
@@ -1585,8 +1596,8 @@ mod tests {
             Info::<PublicKey>::max_encode_size(Signature::SIZE)
         );
 
-        let (max_bit_vec, max_peers) = (1_000, 32);
-        let bound = max_gossip_size::<PublicKey>(max_bit_vec, max_peers, Signature::SIZE);
+        let max_bit_vec = 1_000;
+        let bound = min_frame_size::<PublicKey>(max_bit_vec, Signature::SIZE);
         let greeting = Payload::Greeting(info.clone());
         let bit_vec = Payload::<PublicKey>::BitVec(BitVec {
             index: u64::MAX,
@@ -1609,10 +1620,10 @@ mod tests {
             NamedInfo::<PublicKey>::max_encode_size(Signature::SIZE)
         );
         let named_greeting = Payload::<PublicKey>::NamedGreeting(named_info.clone());
-        let peers = Payload::<PublicKey>::Peers(vec![info; max_peers]);
+        let peers = Payload::<PublicKey>::Peers(vec![info]);
         let named_peers = Payload::<PublicKey>::NamedPeers(NamedPeers {
             index: u64::MAX,
-            named: vec![named_info; max_peers],
+            named: vec![named_info],
         });
         assert!(greeting.encode_size() <= bound);
         assert!(named_greeting.encode_size() <= bound);
@@ -1620,24 +1631,22 @@ mod tests {
         assert!(peers.encode_size() <= bound);
         assert!(named_peers.encode_size() <= bound);
 
-        // The peer-list bound reserves the set index, the count prefix, and each record's
-        // length prefixes at their types' maximum widths.
-        let named_count_slack = MAX_U32_VARINT_SIZE - max_peers.encode_size();
+        // The bound reserves the set index, the count prefix, and the record's length prefixes at
+        // their types' maximum widths.
+        let named_count_slack = MAX_U32_VARINT_SIZE - 1usize.encode_size();
         assert_eq!(
             bound,
-            named_peers.encode_size()
-                + named_count_slack
-                + max_peers * (ingress_slack + sig_len_slack)
+            named_peers.encode_size() + named_count_slack + ingress_slack + sig_len_slack
         );
 
-        // Without peer gossip, the largest bit vector determines the bound exactly.
+        // A large enough bit vector determines the bound exactly.
         let max_bit_vec = 100_000;
         let bit_vec = Payload::<PublicKey, Signature>::BitVec(BitVec {
             index: u64::MAX,
             bits: BitMap::ones(max_bit_vec),
         });
         assert_eq!(
-            max_gossip_size::<PublicKey>(max_bit_vec, 0, Signature::SIZE),
+            min_frame_size::<PublicKey>(max_bit_vec, Signature::SIZE),
             bit_vec.encode_size()
         );
     }
@@ -2024,11 +2033,30 @@ mod tests {
         NamedInfo::<PublicKey>::max_encode_size(usize::MAX);
     }
 
-    /// Checks that a gossip bound too large for a `usize` panics instead of wrapping.
-    #[test]
-    #[should_panic(expected = "peers size overflow")]
-    fn test_gossip_bound_overflow_panics() {
-        max_gossip_size::<PublicKey>(0, usize::MAX, Signature::SIZE);
+    /// Records fit until the next one would push the encoded message over the frame.
+    #[rstest::rstest]
+    #[case::keyed(false)]
+    #[case::named(true)]
+    fn test_count_fitting(#[case] named: bool) {
+        let signer = PrivateKey::from_seed(0);
+        let sign = |namespace: &[u8], message: &[u8]| signer.sign(namespace, message);
+        let socket = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let name = signer.public_key();
+        let record = if named {
+            Signed::Named(NamedInfo::sign(name, NAMESPACE, socket, 1, 0, sign))
+        } else {
+            Signed::Keyed(Info::sign(name, NAMESPACE, socket, 1, sign))
+        };
+        let records = vec![record.clone(); 4];
+
+        // Reserve the widest message header, then add records one at a time.
+        assert_eq!(count_fitting(&records, 0), 0);
+        for count in 1..=4 {
+            let size = PEERS_OVERHEAD + count * record.encode_size();
+            assert_eq!(count_fitting(&records, size - 1), count - 1);
+            assert_eq!(count_fitting(&records, size), count);
+        }
+        assert_eq!(count_fitting(&records, usize::MAX), 4);
     }
 
     /// Checks that a `NamedPeers` message decodes statelessly, that its named ML-DSA-65 record

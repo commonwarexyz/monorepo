@@ -2541,6 +2541,7 @@ dependencies = [
  "chrono",
  "clap",
  "commonware-actor",
+ "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
