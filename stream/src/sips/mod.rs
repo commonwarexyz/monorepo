@@ -64,9 +64,9 @@
 //!
 //! ## Received buffers
 //!
-//! A message returned by [Receiver::recv](crate::Receiver::recv) never keeps the bytes of another
-//! message alive. The receiver copies each message out of a packed record. A message alone in its
-//! record is a view of the received frame and keeps only the signature and length prefixes with it.
+//! A message returned by [Receiver::recv](crate::Receiver::recv) never keeps another message of its
+//! record alive. The receiver copies each message out of a packed record. A message alone in its
+//! record is a view of the buffer the transport returned.
 //!
 //! ```text
 //! one entry       [signature | len A | A]               recv -> view of A
