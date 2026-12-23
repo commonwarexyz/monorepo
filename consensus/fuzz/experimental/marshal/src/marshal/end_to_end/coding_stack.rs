@@ -149,6 +149,10 @@ impl<C: commonware_coding::Scheme> commonware_coding::Scheme for ObservedCoding<
     type CheckedShard = C::CheckedShard;
     type Error = C::Error;
 
+    fn supports(config: &commonware_coding::Config) -> bool {
+        C::supports(config)
+    }
+
     fn max_shard_size(config: &commonware_coding::Config, data: usize) -> usize {
         C::max_shard_size(config, data)
     }

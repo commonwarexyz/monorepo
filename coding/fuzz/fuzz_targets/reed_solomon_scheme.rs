@@ -232,6 +232,10 @@ impl Scheme for Inherited {
     type CheckedShard = Checked;
     type Error = Error;
 
+    fn supports(config: &Config) -> bool {
+        RS::supports(config)
+    }
+
     fn max_shard_size(config: &Config, data: usize) -> usize {
         RS::max_shard_size(config, data)
     }
@@ -421,6 +425,8 @@ fn check_rejected(config: &Config, shard: &Shard, checked: &[Checked], strategy:
         usize::from(config.extra_shards.get()),
     );
     let items = [(0, shard)];
+    assert!(!RS::supports(config));
+    assert!(!Inherited::supports(config));
     if u16::try_from(total).is_err() {
         assert!(matches!(
             RS::encode(config, [].as_slice(), strategy),
@@ -445,9 +451,9 @@ fn check_rejected(config: &Config, shard: &Shard, checked: &[Checked], strategy:
             minimum,
             extra
         ));
-        // The shard's proof is for another total.
+        // The counts are rejected before the shard is read.
         for result in check_all(config, &Digest::from([0; 32]), &items, strategy) {
-            assert!(matches!(result, Err(Error::InvalidProof)));
+            assert!(unsupported(result, minimum, extra));
         }
     }
 }
@@ -469,6 +475,9 @@ fn run(run: Run, strategy: &impl Strategy) {
     let minimum = config.minimum_shards.get();
     let extra = config.extra_shards.get();
     let total = minimum + extra;
+    assert!(supported(usize::from(minimum), usize::from(extra)));
+    assert!(RS::supports(&config));
+    assert!(Inherited::supports(&config));
     let data = match shape {
         Shape::Narrow => data,
         Shape::Wide => pattern(WIDE_SHARD * usize::from(minimum) - 4, fill),
@@ -644,6 +653,8 @@ fn run(run: Run, strategy: &impl Strategy) {
     {
         check_rejected(&wild, &shards[0], &checked, strategy);
     } else {
+        assert!(RS::supports(&wild));
+        assert!(Inherited::supports(&wild));
         RS::max_shard_size(&wild, data.len());
         let result = RS::check(&wild, &commitment, 0, &shards[0], strategy);
         if wild_total == u32::from(total) {

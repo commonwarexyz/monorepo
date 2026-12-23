@@ -7,7 +7,8 @@ use std::{borrow::Borrow, cmp::Ordering, num::NonZeroUsize};
 /// application runs on a subchannel of a [`Muxer`](crate::utils::mux::Muxer) it created, pass that
 /// size through [`prefixed`](crate::utils::mux::prefixed). Every peer on a network must use the
 /// same limit, since a peer disconnects any peer that sends it a larger payload. A discovery
-/// network sizes its frames for peer discovery gossip on its own, so gossip needs no entry.
+/// network also sends peer addresses, so add
+/// [`min_message_size`](crate::authenticated::discovery::min_message_size).
 ///
 /// # Panics
 ///

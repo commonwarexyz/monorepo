@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-codec"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-codec-macros"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-formatting"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-macros",
  "const-hex",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-macros"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-macros-impl",
  "tokio",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-macros-impl"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -475,14 +475,14 @@ dependencies = [
 
 [[package]]
 name = "commonware-simd"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-macros",
 ]
 
 [[package]]
 name = "commonware-utils"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "ahash",
  "bytes",

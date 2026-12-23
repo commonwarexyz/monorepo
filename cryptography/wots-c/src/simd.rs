@@ -7,7 +7,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lockstep};
-use commonware_cryptography_blake3::KeyedBlocks;
+use commonware_cryptography_blake3::{KeyedBlocks, KeyedCounterBlocks};
 use commonware_cryptography_keccak as keccak;
 use commonware_cryptography_sha2::sha256;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
@@ -24,6 +24,17 @@ const MAX_U32_LANES: usize = 16;
 /// Maximum `u64` lane count across all `commonware-simd` backends.
 const MAX_U64_LANES: usize = 8;
 
+/// Consecutive lane offsets `0..MAX_U32_LANES` added to base counters in SIMD salt grinds.
+const LANE_OFFSETS: [u32; MAX_U32_LANES] = {
+    let mut offsets = [0; MAX_U32_LANES];
+    let mut i = 0;
+    while i < MAX_U32_LANES {
+        offsets[i] = i as u32;
+        i += 1;
+    }
+    offsets
+};
+
 /// One chain advancement job for cross-chain or cross-signature SIMD batching.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChainJob {
@@ -37,8 +48,9 @@ pub struct ChainJob {
     pub(crate) steps: u32,
 }
 
-/// Writes the digits from low to high and returns their sum. W512 rejects a digest if either of its
-/// two high bits is set.
+/// Writes the digits from low to high and returns their sum. Profiles whose digits do not fill
+/// 128 bits reject a digest if any spare high bit is set (top 2 bits for W512, top 8 bits for
+/// W1024, top 7 bits for W2048).
 #[inline]
 pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16]) -> Option<u32> {
     let mut sum = 0u32;
@@ -79,6 +91,59 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
             out[i] = d as u16;
             sum += d;
         }
+    } else if w == 1024 {
+        debug_assert_eq!(n, 16);
+        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
+        if (w3 >> 24) != 0 {
+            return None;
+        }
+        let raw = [
+            w0 & 0x3ff,
+            (w0 >> 10) & 0x3ff,
+            (w0 >> 20) & 0x3ff,
+            ((w0 >> 30) | (w1 << 2)) & 0x3ff,
+            (w1 >> 8) & 0x3ff,
+            (w1 >> 18) & 0x3ff,
+            ((w1 >> 28) | (w2 << 4)) & 0x3ff,
+            (w2 >> 6) & 0x3ff,
+            (w2 >> 16) & 0x3ff,
+            ((w2 >> 26) | (w3 << 6)) & 0x3ff,
+            (w3 >> 4) & 0x3ff,
+            (w3 >> 14) & 0x3ff,
+        ];
+        for (i, d) in raw.into_iter().enumerate() {
+            out[i] = d as u16;
+            sum += d;
+        }
+    } else if w == 2048 {
+        debug_assert_eq!(n, 16);
+        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
+        if (w3 >> 25) != 0 {
+            return None;
+        }
+        let raw = [
+            w0 & 0x7ff,
+            (w0 >> 11) & 0x7ff,
+            ((w0 >> 22) | (w1 << 10)) & 0x7ff,
+            (w1 >> 1) & 0x7ff,
+            (w1 >> 12) & 0x7ff,
+            ((w1 >> 23) | (w2 << 9)) & 0x7ff,
+            (w2 >> 2) & 0x7ff,
+            (w2 >> 13) & 0x7ff,
+            ((w2 >> 24) | (w3 << 8)) & 0x7ff,
+            (w3 >> 3) & 0x7ff,
+            (w3 >> 14) & 0x7ff,
+        ];
+        for (i, d) in raw.into_iter().enumerate() {
+            out[i] = d as u16;
+            sum += d;
+        }
     } else {
         for (i, &b) in digest[..n].iter().enumerate() {
             let d = u16::from(b);
@@ -90,48 +155,98 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
 }
 
 /// Returns zero in a lane exactly when its digit sum matches and all required high bits are zero.
-/// The largest supported digit sum is `32 * 255`, so the result fits in 16 bits.
+/// The largest supported digit sum is `11 * 2,047 = 22,517` and spare high bits occupy at most
+/// 8 bits, so the result always fits in 16 bits.
 #[inline(always)]
 fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U32) -> S::U32 {
     if w == 512 {
-        // Fourteen nine-bit digits occupy the low 126 bits. Include both spare bits in the
+        // Fourteen nine-bit digits occupy bits 0..126. Pack two digits per word at bits 0..9
+        // and 18..27 (max low sum 3,994 < 2^18, max high sum 3,160 < 2^14) and sum straddling
+        // pieces directly since their bit positions are disjoint.
+        let m_pair = simd.u32_splat(0x07FC_01FF);
+        let t0 = simd.u32_and(words[0], m_pair);
+        let t1 = simd.u32_and(simd.u32_shr::<9>(words[0]), m_pair);
+        let t2 = simd.u32_and(simd.u32_shl::<5>(words[1]), simd.u32_splat(0x07FC_01E0));
+        let t3 = simd.u32_and(simd.u32_shr::<4>(words[1]), m_pair);
+        let t4 = simd.u32_shr::<31>(words[1]);
+        let t5 = simd.u32_and(simd.u32_shl::<1>(words[2]), simd.u32_splat(0x07FC_01FE));
+        let t6 = simd.u32_and(simd.u32_shr::<8>(words[2]), m_pair);
+        let t7 = simd.u32_and(simd.u32_shl::<6>(words[3]), simd.u32_splat(0x07FC_01C0));
+        let t8 = simd.u32_and(simd.u32_shr::<3>(words[3]), m_pair);
+        let acc = simd.u32_add(
+            simd.u32_add(
+                simd.u32_add(simd.u32_add(t0, t1), simd.u32_add(t2, t3)),
+                simd.u32_add(simd.u32_add(t4, t5), simd.u32_add(t6, t7)),
+            ),
+            t8,
+        );
+        let sum = simd.u32_add(
+            simd.u32_and(acc, simd.u32_splat(0x0003_FFFF)),
+            simd.u32_shr::<18>(acc),
+        );
+        let top2 = simd.u32_shr::<30>(words[3]);
+        return simd.u32_or(simd.u32_xor(sum, target_v), top2);
+    }
+    if w == 1024 {
+        // Twelve ten-bit digits occupy bits 0..120. Pack pairs at bits 0..10 and 20..30
+        // (max low sum 9,126 < 2^20, max high sum 3,150 < 2^12) and sum straddling pieces directly.
+        let t0 = simd.u32_and(words[0], simd.u32_splat(0x3FF0_03FF));
+        let t1 = simd.u32_and(simd.u32_shr::<10>(words[0]), simd.u32_splat(0x0030_03FF));
+        let t2 = simd.u32_and(simd.u32_shl::<2>(words[1]), simd.u32_splat(0x3FF0_03FC));
+        let t3 = simd.u32_and(simd.u32_shr::<8>(words[1]), simd.u32_splat(0x00F0_03FF));
+        let t4 = simd.u32_and(simd.u32_shl::<4>(words[2]), simd.u32_splat(0x3FF0_03F0));
+        let t5 = simd.u32_and(simd.u32_shr::<6>(words[2]), simd.u32_splat(0x03F0_03FF));
+        let t6 = simd.u32_and(simd.u32_shl::<6>(words[3]), simd.u32_splat(0x0000_03C0));
+        let m10 = simd.u32_splat(0x0000_03FF);
+        let t7 = simd.u32_and(simd.u32_shr::<4>(words[3]), m10);
+        let t8 = simd.u32_and(simd.u32_shr::<14>(words[3]), m10);
+        let acc = simd.u32_add(
+            simd.u32_add(
+                simd.u32_add(simd.u32_add(t0, t1), simd.u32_add(t2, t3)),
+                simd.u32_add(simd.u32_add(t4, t5), simd.u32_add(t6, t7)),
+            ),
+            t8,
+        );
+        let sum = simd.u32_add(
+            simd.u32_and(acc, simd.u32_splat(0x000F_FFFF)),
+            simd.u32_shr::<20>(acc),
+        );
+        let top8 = simd.u32_shr::<24>(words[3]);
+        return simd.u32_or(simd.u32_xor(sum, target_v), top8);
+    }
+    if w == 2048 {
+        // Eleven eleven-bit digits occupy the low 121 bits. Include all seven spare bits in the
         // rejection test.
-        let m9 = simd.u32_splat(0x1FF);
-        let d0 = simd.u32_and(words[0], m9);
-        let d1 = simd.u32_and(simd.u32_shr::<9>(words[0]), m9);
-        let d2 = simd.u32_and(simd.u32_shr::<18>(words[0]), m9);
-        let d3 = simd.u32_and(
-            simd.u32_or(simd.u32_shr::<27>(words[0]), simd.u32_shl::<5>(words[1])),
-            m9,
+        let m11 = simd.u32_splat(0x7FF);
+        let d0 = simd.u32_and(words[0], m11);
+        let d1 = simd.u32_and(simd.u32_shr::<11>(words[0]), m11);
+        let d2 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<22>(words[0]), simd.u32_shl::<10>(words[1])),
+            m11,
         );
-        let d4 = simd.u32_and(simd.u32_shr::<4>(words[1]), m9);
-        let d5 = simd.u32_and(simd.u32_shr::<13>(words[1]), m9);
-        let d6 = simd.u32_and(simd.u32_shr::<22>(words[1]), m9);
-        let d7 = simd.u32_and(
-            simd.u32_or(simd.u32_shr::<31>(words[1]), simd.u32_shl::<1>(words[2])),
-            m9,
+        let d3 = simd.u32_and(simd.u32_shr::<1>(words[1]), m11);
+        let d4 = simd.u32_and(simd.u32_shr::<12>(words[1]), m11);
+        let d5 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<23>(words[1]), simd.u32_shl::<9>(words[2])),
+            m11,
         );
-        let d8 = simd.u32_and(simd.u32_shr::<8>(words[2]), m9);
-        let d9 = simd.u32_and(simd.u32_shr::<17>(words[2]), m9);
-        let d10 = simd.u32_and(
-            simd.u32_or(simd.u32_shr::<26>(words[2]), simd.u32_shl::<6>(words[3])),
-            m9,
+        let d6 = simd.u32_and(simd.u32_shr::<2>(words[2]), m11);
+        let d7 = simd.u32_and(simd.u32_shr::<13>(words[2]), m11);
+        let d8 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<24>(words[2]), simd.u32_shl::<8>(words[3])),
+            m11,
         );
-        let d11 = simd.u32_and(simd.u32_shr::<3>(words[3]), m9);
-        let d12 = simd.u32_and(simd.u32_shr::<12>(words[3]), m9);
-        let d13 = simd.u32_and(simd.u32_shr::<21>(words[3]), m9);
+        let d9 = simd.u32_and(simd.u32_shr::<3>(words[3]), m11);
+        let d10 = simd.u32_and(simd.u32_shr::<14>(words[3]), m11);
         let sum = simd.u32_add(
             simd.u32_add(
                 simd.u32_add(simd.u32_add(d0, d1), simd.u32_add(d2, d3)),
                 simd.u32_add(simd.u32_add(d4, d5), simd.u32_add(d6, d7)),
             ),
-            simd.u32_add(
-                simd.u32_add(simd.u32_add(d8, d9), simd.u32_add(d10, d11)),
-                simd.u32_add(d12, d13),
-            ),
+            simd.u32_add(simd.u32_add(d8, d9), d10),
         );
-        let top2 = simd.u32_shr::<30>(words[3]);
-        return simd.u32_or(simd.u32_xor(sum, target_v), top2);
+        let top7 = simd.u32_shr::<25>(words[3]);
+        return simd.u32_or(simd.u32_xor(sum, target_v), top7);
     }
     let mask_ff = simd.u32_splat(0x00FF_00FF);
     let mask_ffff = simd.u32_splat(0x0000_FFFF);
@@ -158,12 +273,17 @@ fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U3
     simd.u32_xor(sum, target_v)
 }
 
-/// Folds both bytes of each 16-bit difference into one byte. Only a zero difference leaves a zero
-/// byte after the other three bytes are set to `0xff`.
+/// Folds both bytes of each 16-bit difference into byte 0 so `u8_eq(..., 0)` checks `diff == 0`.
 #[inline(always)]
 fn simd_u16_zero_mask<S: Simd>(simd: S, diff: S::U32, hi_ff: S::U32, zero_u8: S::U8) -> S::U8 {
     let folded = simd.u32_or(simd.u32_or(diff, simd.u32_shr::<8>(diff)), hi_ff);
     simd.u8_eq(simd.u32_as_u8(folded), zero_u8)
+}
+
+#[inline(always)]
+fn simd_any_u8_zero<S: Simd>(simd: S, value: S::U32, hi_ff: S::U32, zero_u8: S::U8) -> bool {
+    let folded = simd.u32_or(value, hi_ff);
+    simd.u8_any(simd.u8_eq(simd.u32_as_u8(folded), zero_u8))
 }
 
 /// Fixed inputs to the salt search. The final four salt bytes hold the winning counter.
@@ -188,6 +308,7 @@ impl Grind<'_> {
         let words = self.n / 4;
         let target = simd.u32_splat(self.target_sum);
         let hi_ff = simd.u32_splat(0xFFFF_FF00);
+        let one = simd.u32_splat(1);
         let zero = simd.u8_splat(0);
         let stride = WORDS / SLOTS;
 
@@ -199,12 +320,33 @@ impl Grind<'_> {
             |first, count| {
                 let out = hash(first, count);
                 let mut any = zero;
-                let mut diffs = [simd.u32_splat(0); SLOTS];
-                for (slot, dst) in diffs.iter_mut().enumerate() {
-                    let start = slot * stride;
-                    let diff = simd_digit_diff(simd, &out[start..start + words], self.w, target);
-                    any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
-                    *dst = diff;
+                let mut diffs = [one; SLOTS];
+                if SLOTS > 1 && self.n == 16 && (self.w == 1024 || self.w == 2048) {
+                    // Reject slots with no lane meeting the top zero-bit filter before unpacking
+                    // digits.
+                    for (slot, dst) in diffs.iter_mut().enumerate() {
+                        let start = slot * stride;
+                        let top = if self.w == 1024 {
+                            simd.u32_shr::<24>(out[start + 3])
+                        } else {
+                            simd.u32_shr::<25>(out[start + 3])
+                        };
+                        if !simd_any_u8_zero(simd, top, hi_ff, zero) {
+                            continue;
+                        }
+                        let diff =
+                            simd_digit_diff(simd, &out[start..start + words], self.w, target);
+                        any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
+                        *dst = diff;
+                    }
+                } else {
+                    for (slot, dst) in diffs.iter_mut().enumerate() {
+                        let start = slot * stride;
+                        let diff =
+                            simd_digit_diff(simd, &out[start..start + words], self.w, target);
+                        any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
+                        *dst = diff;
+                    }
                 }
                 if !simd.u8_any(any) {
                     return None;
@@ -247,43 +389,131 @@ impl Grind<'_> {
     ///     n = 24/32  0 1          2 3
     /// ```
     #[inline(always)]
-    fn blake3<S: Simd, const SLOTS: usize, const WORDS: usize>(
+    fn blake3<S: Simd, const SLOTS: usize, const PREFIX: usize>(
         &self,
         simd: S,
     ) -> (u32, [u8; MAX_N]) {
-        const LANE_OFFSETS: [u32; MAX_U32_LANES] = {
-            let mut offsets = [0; MAX_U32_LANES];
-            let mut i = 0;
-            while i < MAX_U32_LANES {
-                offsets[i] = i as u32;
-                i += 1;
-            }
-            offsets
-        };
-
-        // The salt occupies the end of the keyed block. Only its last word varies.
+        // The salt occupies the end of the keyed block. Only word 15 varies.
         let zero = simd.u32_splat(0);
         let mut key = [zero; 8];
         for (word, bytes) in key.iter_mut().zip(self.base_key.as_chunks::<4>().0) {
             *word = simd.u32_splat(u32::from_le_bytes(*bytes));
         }
-        let kernel = KeyedBlocks::<S, WORDS>::new(simd, [key]);
-        let mut tail = [zero; WORDS];
-        for (word, bytes) in tail.iter_mut().zip(self.salt_prefix.as_chunks::<4>().0) {
+        let mut prefix = [zero; PREFIX];
+        for (word, bytes) in prefix.iter_mut().zip(self.salt_prefix.as_chunks::<4>().0) {
             *word = simd.u32_splat(u32::from_le_bytes(*bytes));
         }
-
-        // One block number identifies all candidate slots in a lane.
         let offsets = simd.u32_load(&LANE_OFFSETS);
+
+        // Interleave two independent compression groups on NEON/Armv9 (8 blocks = 32 digests)
+        // for 16-byte nodes. AVX-512 16-byte grinds use Blake3GrindOp::x86_v4c_16 directly.
+        if SLOTS == 4 && PREFIX == 3 && S::U32_LANES == 4 {
+            return self.blake3_x2::<S, PREFIX>(simd, key, prefix, offsets);
+        }
+
+        let kernel = KeyedCounterBlocks::<S, PREFIX>::new(simd, key, prefix);
         self.search::<S, SLOTS, 16>(
             simd,
             S::U32_LANES * SLOTS,
             #[inline(always)]
             |first, _| {
-                tail[WORDS - 1] = simd.u32_add(simd.u32_splat(first / SLOTS as u32), offsets);
-                kernel.hash(&[tail])[0]
+                let ctr = simd.u32_add(simd.u32_splat(first / SLOTS as u32), offsets);
+                kernel.hash::<1>(&[ctr])[0]
             },
         )
+    }
+
+    #[inline(always)]
+    fn blake3_x2<S: Simd, const PREFIX: usize>(
+        &self,
+        simd: S,
+        key: [S::U32; 8],
+        prefix: [S::U32; PREFIX],
+        offsets: S::U32,
+    ) -> (u32, [u8; MAX_N]) {
+        const SLOTS: usize = 4;
+        let kernel = KeyedCounterBlocks::<S, PREFIX>::new(simd, key, prefix);
+        let target = simd.u32_splat(self.target_sum);
+        let hi_ff = simd.u32_splat(0xFFFF_FF00);
+        let one = simd.u32_splat(1);
+        let zero = simd.u8_splat(0);
+        let group_step = simd.u32_splat(S::U32_LANES as u32);
+        let group_candidates = S::U32_LANES * SLOTS;
+
+        find_counter(
+            0..=u32::MAX,
+            2 * group_candidates,
+            #[inline(always)]
+            |first, _| {
+                let c0 = simd.u32_add(simd.u32_splat(first / SLOTS as u32), offsets);
+                let c1 = simd.u32_add(c0, group_step);
+                let outs = kernel.hash(&[c0, c1]);
+                let mut any = zero;
+                let mut diffs = [[one; SLOTS]; 2];
+                if self.w == 1024 || self.w == 2048 {
+                    for g in 0..2 {
+                        for (slot, dst) in diffs[g].iter_mut().enumerate() {
+                            let start = slot * 4;
+                            let top = if self.w == 1024 {
+                                simd.u32_shr::<24>(outs[g][start + 3])
+                            } else {
+                                simd.u32_shr::<25>(outs[g][start + 3])
+                            };
+                            if !simd_any_u8_zero(simd, top, hi_ff, zero) {
+                                continue;
+                            }
+                            let diff =
+                                simd_digit_diff(simd, &outs[g][start..start + 4], self.w, target);
+                            any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
+                            *dst = diff;
+                        }
+                    }
+                } else {
+                    for g in 0..2 {
+                        for (slot, dst) in diffs[g].iter_mut().enumerate() {
+                            let start = slot * 4;
+                            let diff =
+                                simd_digit_diff(simd, &outs[g][start..start + 4], self.w, target);
+                            any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
+                            *dst = diff;
+                        }
+                    }
+                }
+                if !simd.u8_any(any) {
+                    return None;
+                }
+                let mut rows = [[[0u32; MAX_U32_LANES]; SLOTS]; 2];
+                for g in 0..2 {
+                    for (row, diff) in rows[g].iter_mut().zip(diffs[g]) {
+                        simd.u32_store(diff, row);
+                    }
+                }
+                Some((rows, outs))
+            },
+            #[inline(always)]
+            |(diffs, outs), offset| {
+                let g = offset / group_candidates;
+                let rem = offset % group_candidates;
+                let lane = rem / SLOTS;
+                let slot = rem % SLOTS;
+                if diffs[g][slot][lane] != 0 {
+                    return None;
+                }
+                let mut digest = [0; MAX_N];
+                let mut row = [0; MAX_U32_LANES];
+                for (dst, &word) in digest[..16]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&outs[g][slot * 4..])
+                {
+                    simd.u32_store(word, &mut row);
+                    *dst = row[lane].to_le_bytes();
+                }
+                Some(digest)
+            },
+        )
+        .expect("WOTS+C salt counter exhausted")
     }
 
     /// The salt, SHA-256 padding and bit length follow a full block holding the base key.
@@ -305,15 +535,122 @@ impl Grind<'_> {
 
 pub(crate) struct Blake3GrindOp<'a>(pub(crate) Grind<'a>);
 
+impl Blake3GrindOp<'_> {
+    /// AVX-512 2x16-lane BLAKE3 counter grind using native `u32_eq_mask` directly.
+    #[inline(always)]
+    fn x86_v4c_16<S: X86V4C>(self, simd: S) -> (u32, [u8; MAX_N]) {
+        const { assert!(S::U32_LANES == 16) };
+        const SLOTS: usize = 4;
+        let op = self.0;
+        let zero = simd.u32_splat(0);
+        let mut key = [zero; 8];
+        for (word, bytes) in key.iter_mut().zip(op.base_key.as_chunks::<4>().0) {
+            *word = simd.u32_splat(u32::from_le_bytes(*bytes));
+        }
+        let mut prefix = [zero; 3];
+        for (word, bytes) in prefix.iter_mut().zip(op.salt_prefix.as_chunks::<4>().0) {
+            *word = simd.u32_splat(u32::from_le_bytes(*bytes));
+        }
+        let offsets = simd.u32_load(&LANE_OFFSETS);
+        let kernel = KeyedCounterBlocks::<S, 3>::new(simd, key, prefix);
+        let target = simd.u32_splat(op.target_sum);
+        let group_step = simd.u32_splat(16);
+        let group_candidates = 16 * SLOTS;
+
+        find_counter(
+            0..=u32::MAX,
+            2 * group_candidates,
+            #[inline(always)]
+            |first, _| {
+                let c0 = simd.u32_add(simd.u32_splat(first / SLOTS as u32), offsets);
+                let c1 = simd.u32_add(c0, group_step);
+                let outs = kernel.hash(&[c0, c1]);
+                let mut masks = [[0u16; SLOTS]; 2];
+                let mut any = 0u16;
+                if op.w == 1024 || op.w == 2048 {
+                    for g in 0..2 {
+                        for (slot, dst) in masks[g].iter_mut().enumerate() {
+                            let start = slot * 4;
+                            let top = if op.w == 1024 {
+                                simd.u32_shr::<24>(outs[g][start + 3])
+                            } else {
+                                simd.u32_shr::<25>(outs[g][start + 3])
+                            };
+                            if simd.u32_eq_mask(top, zero) == 0 {
+                                continue;
+                            }
+                            let diff =
+                                simd_digit_diff(simd, &outs[g][start..start + 4], op.w, target);
+                            let m = simd.u32_eq_mask(diff, zero);
+                            *dst = m;
+                            any |= m;
+                        }
+                    }
+                } else {
+                    for g in 0..2 {
+                        for (slot, dst) in masks[g].iter_mut().enumerate() {
+                            let start = slot * 4;
+                            let diff =
+                                simd_digit_diff(simd, &outs[g][start..start + 4], op.w, target);
+                            let m = simd.u32_eq_mask(diff, zero);
+                            *dst = m;
+                            any |= m;
+                        }
+                    }
+                }
+                if any == 0 {
+                    return None;
+                }
+                Some((masks, outs))
+            },
+            #[inline(always)]
+            |(masks, outs), offset| {
+                let g = offset / group_candidates;
+                let rem = offset % group_candidates;
+                let lane = rem / SLOTS;
+                let slot = rem % SLOTS;
+                if ((masks[g][slot] >> lane) & 1) == 0 {
+                    return None;
+                }
+                let mut digest = [0; MAX_N];
+                let mut row = [0; MAX_U32_LANES];
+                for (dst, &word) in digest[..16]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&outs[g][slot * 4..])
+                {
+                    simd.u32_store(word, &mut row);
+                    *dst = row[lane].to_le_bytes();
+                }
+                Some(digest)
+            },
+        )
+        .expect("WOTS+C salt counter exhausted")
+    }
+}
+
 impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
     type Output = (u32, [u8; MAX_N]);
 
     #[inline(always)]
+    fn x86_v4c(self, simd: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        if self.0.n == 16 {
+            self.x86_v4c_16(simd)
+        } else {
+            self.portable(simd)
+        }
+    }
+
+    #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
         match self.0.n {
-            16 => self.0.blake3::<S, 4, 4>(simd),
-            24 => self.0.blake3::<S, 2, 6>(simd),
-            32 => self.0.blake3::<S, 2, 8>(simd),
+            16 => self.0.blake3::<S, 4, 3>(simd),
+            24 => self.0.blake3::<S, 2, 5>(simd),
+            32 => self.0.blake3::<S, 2, 7>(simd),
             _ => unreachable!("unsupported WOTS+C node length"),
         }
     }
@@ -337,13 +674,39 @@ struct WordGroup<S: Simd> {
     remaining: S::U32,
 }
 
+struct SwapBytes<S: Simd>(S::U32);
+
+impl<S: Simd> Operation<S> for SwapBytes<S> {
+    type Output = S::U32;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> S::U32 {
+        simd.u32_select(
+            simd.u32_splat(0xff00_ff00),
+            simd.u32_rotate_right::<8>(self.0),
+            simd.u32_rotate_right::<24>(self.0),
+        )
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> S::U32
+    where
+        S: X86V4C,
+    {
+        swap_bytes_x86_v4c(simd, self.0)
+    }
+}
+
 #[inline(always)]
 fn swap_bytes<S: Simd>(simd: S, word: S::U32) -> S::U32 {
-    simd.u32_select(
-        simd.u32_splat(0xff00_ff00),
-        simd.u32_rotate_right::<8>(word),
-        simd.u32_rotate_right::<24>(word),
-    )
+    simd.execute(SwapBytes(word))
+}
+
+#[inline(always)]
+fn swap_bytes_x86_v4c<S: X86V4C>(simd: S, word: S::U32) -> S::U32 {
+    const MASK: [[u8; 16]; 4] = [[3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]; 4];
+    let indices = simd.u8_load(MASK.as_flattened());
+    simd.u8_as_u32(simd.u8_shuffle128(simd.u32_as_u8(word), indices))
 }
 
 /// Split a row into columns of one little-endian word per job.
@@ -541,11 +904,11 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
-        // Two independent groups can share the same AVX-512 instruction schedule.
+        // Two independent groups can share the same AVX-512 or NEON instruction schedule.
         let lanes = S::U32_LANES;
         let mut rest = self.jobs;
         let mut base = 0;
-        if lanes == 16 && self.n == 16 {
+        if (lanes == 16 || lanes == 4) && self.n == 16 {
             while rest.len() >= 2 * lanes {
                 let (pair, tail) = rest.split_at_mut(2 * lanes);
                 let (a, b) = pair.split_at_mut(lanes);
@@ -581,18 +944,21 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 //   lane 1   B B B | C C
 //                  ^ refill
 //
+// Chains of equal length need no ordering. They run in groups that keep every lane busy.
+//
 // A gear runs at one SIMD width. Once the queue empties, `min_live` estimates how
 // many busy lanes it needs to beat the next narrower gear.
 
-/// Maximum simultaneous SIMD lanes driven by one gear kernel (2x16 AVX-512 BLAKE3).
+/// Maximum simultaneous SIMD lanes driven by one gear kernel (2x16 AVX-512 BLAKE3 or SHA-256).
 const MAX_GEAR_LANES: usize = 2 * MAX_U32_LANES;
 
 /// Job count kept on the stack for the LPT index list before falling back to heap allocation.
 const STACK_SCHEDULE_JOBS: usize = 128;
 
-/// Full groups for both the power-of-two widths and the three Armv9 SHA3 lanes.
-pub(crate) const KEYGEN_BATCH_CHAINS: usize = 3 * MAX_GEAR_LANES;
-const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
+/// Jobs per group when every job takes the same number of steps. The count is a multiple of both
+/// the power-of-two widths and the three Armv9 SHA3 lanes.
+const UNIFORM_GROUP_JOBS: usize = 3 * MAX_GEAR_LANES;
+const _: () = assert!(UNIFORM_GROUP_JOBS <= STACK_SCHEDULE_JOBS);
 
 /// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
@@ -603,8 +969,11 @@ const BLAKE3_X8_MIN_LIVE: usize = 6;
 /// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
 const BLAKE3_X32_MIN_LIVE: usize = 22;
 
+/// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 SHA-256 (`ceil(16 * t32 / t16)`).
+const SHA256_X32_MIN_LIVE: usize = 22;
+
 /// Marginal-cost crossover for 16-lane AVX-512 vs 2-lane SHA-NI SHA-256 (`ceil(2 * t16 / t2)`).
-const SHA256_X16_MIN_LIVE: usize = 12;
+const SHA256_X16_MIN_LIVE: usize = 8;
 
 /// Marginal-cost crossover for 4-lane vs 2-lane NEON SHA-256.
 const SHA256_NEON4_MIN_LIVE: usize = 3;
@@ -612,7 +981,7 @@ const SHA256_NEON4_MIN_LIVE: usize = 3;
 /// Multi-lane SIMD kernel driven by [run_gear_lpt] in lockstep bursts.
 ///
 /// Every caller job must satisfy `start_pos + steps <= u32::MAX` (WOTS+C packs chain index < 32
-/// and position < 512 into `start_pos`).
+/// and position < 2048 into `start_pos`).
 trait GearKernel {
     /// Number of lanes stepped in parallel, between 1 and [MAX_GEAR_LANES].
     fn lanes(&self) -> usize;
@@ -767,27 +1136,38 @@ fn run_gear_lpt<K: GearKernel>(
     remaining_out
 }
 
-/// Executes `run` with a stack-allocated LPT index slice for up to [STACK_SCHEDULE_JOBS] jobs.
+/// Executes `run` on groups of jobs with an LPT index slice for each. Jobs with mixed step counts
+/// form one group so that short jobs can fill gaps left by long ones.
+///
+/// The index slice lives on the stack for up to [STACK_SCHEDULE_JOBS] jobs. Groups of equal-length
+/// jobs always fit.
 #[inline(always)]
 fn with_lpt_schedule(
     jobs: &mut [ChainJob],
-    run: impl FnOnce(&mut [ChainJob], &mut [usize], usize),
+    mut run: impl FnMut(&mut [ChainJob], &mut [usize], usize),
 ) {
-    if jobs.is_empty() {
+    let Some((first, rest)) = jobs.split_first() else {
         return;
-    }
-    let mut stack_buf;
-    let mut heap_buf;
-    let active: &mut [usize] = if jobs.len() <= STACK_SCHEDULE_JOBS {
-        stack_buf = [0usize; STACK_SCHEDULE_JOBS];
-        &mut stack_buf[..jobs.len()]
-    } else {
-        heap_buf = vec![0usize; jobs.len()];
-        &mut heap_buf
     };
-    let n_active = init_lpt_order(jobs, active);
-    if n_active > 0 {
-        run(jobs, active, n_active);
+    let group = if rest.iter().all(|job| job.steps == first.steps) {
+        UNIFORM_GROUP_JOBS
+    } else {
+        jobs.len()
+    };
+    for jobs in jobs.chunks_mut(group) {
+        let mut stack_buf;
+        let mut heap_buf;
+        let active: &mut [usize] = if jobs.len() <= STACK_SCHEDULE_JOBS {
+            stack_buf = [0usize; STACK_SCHEDULE_JOBS];
+            &mut stack_buf[..jobs.len()]
+        } else {
+            heap_buf = vec![0usize; jobs.len()];
+            &mut heap_buf
+        };
+        let n_active = init_lpt_order(jobs, active);
+        if n_active > 0 {
+            run(jobs, active, n_active);
+        }
     }
 }
 
@@ -1208,13 +1588,16 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
         S: Neon,
     {
         // Interleave four streams with the same initial chaining value.
-        let op = self.0;
         let mid = sha256_key_midstate(
             simd,
-            op.base_key,
+            self.0.base_key,
             #[inline(always)]
             |mid, blocks| sha256::compress_neon(simd, mid, blocks),
         );
+        if self.0.n == 16 {
+            return self.neon_16(simd, mid);
+        }
+        let op = self.0;
         let mut blocks = [op.sha256_block(); 4];
 
         // The four counter bytes are little-endian inside a big-endian SHA-256 word.
@@ -1235,13 +1618,7 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
                 }
                 let states = sha256::compress_neon(simd, &[mid; 4], input);
 
-                // Transpose each half of the state into one candidate per lane.
-                //
-                //     SHA states          Digit input
-                //     A0 B0 C0 D0         A0 A1 A2 A3
-                //     A1 B1 C1 D1    ->   B0 B1 B2 B3
-                //     A2 B2 C2 D2         C0 C1 C2 C3
-                //     A3 B3 C3 D3         D0 D1 D2 D3
+                // Transpose the state halves into one candidate per lane.
                 let mut out = [simd.u32_splat(0); 8];
                 for half in 0..2 {
                     let [a, b, c, d] = [
@@ -1283,15 +1660,200 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
     where
         S: X86V4C,
     {
-        self.run_words(
-            simd,
-            #[inline(always)]
-            |state, block| sha256::compress_many_x86_v4c(simd, state, block),
-        )
+        match self.0.n {
+            16 => self.run_x86_v4c::<S, 4, 3>(simd),
+            24 => self.run_x86_v4c::<S, 6, 5>(simd),
+            32 => self.run_x86_v4c::<S, 8, 7>(simd),
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
     }
 }
 
 impl Sha256GrindOp<'_> {
+    /// Four-stream NEON grind for 16-byte nodes. Keeps only the three shared constant block
+    /// quarters in registers and skips transposing words 0..3 when W1024/W2048 top bits miss.
+    #[inline(always)]
+    fn neon_16<S: Neon>(self, simd: S, mid: Sha256State<S>) -> (u32, [u8; MAX_N]) {
+        const { assert!(S::U32_LANES == 4) };
+        let op = self.0;
+        let base = op.sha256_block();
+        let w1 = simd.u32x4_load(&base[4..8]);
+        let w2 = simd.u32x4_load(&base[8..12]);
+        let w3 = simd.u32x4_load(&base[12..16]);
+        let mut q0 = [[base[0], base[1], base[2], 0]; 4];
+        let target = simd.u32_splat(op.target_sum);
+        let zero = simd.u32_splat(0);
+
+        find_counter(
+            0..=u32::MAX,
+            4,
+            #[inline(always)]
+            |first, _| {
+                let mut input = [[w1; 4]; 4];
+                for lane in 0..4 {
+                    q0[lane][3] = first.wrapping_add(lane as u32).swap_bytes();
+                    input[lane] = [simd.u32x4_load(&q0[lane]), w1, w2, w3];
+                }
+                let states = sha256::compress_neon(simd, &[mid; 4], input);
+
+                // Transpose word D first so W1024/W2048 can skip the remaining three words and
+                // digit sum on ~98%/97% of batches.
+                let [a, b, c, d] = [states[0][0], states[1][0], states[2][0], states[3][0]];
+                let ab_hi = simd.u32x4_zip_hi(a, b);
+                let cd_hi = simd.u32x4_zip_hi(c, d);
+                let d_vec = simd.u32x4_zip64_hi(ab_hi, cd_hi);
+                if op.w == 1024 || op.w == 2048 {
+                    let mask = if op.w == 1024 { 0xFFu32 } else { 0xFEu32 };
+                    let mut d_words = [0u32; 4];
+                    simd.u32x4_store(d_vec, &mut d_words);
+                    if (d_words[0] & mask) != 0
+                        && (d_words[1] & mask) != 0
+                        && (d_words[2] & mask) != 0
+                        && (d_words[3] & mask) != 0
+                    {
+                        return None;
+                    }
+                }
+
+                let ab_lo = simd.u32x4_zip_lo(a, b);
+                let cd_lo = simd.u32x4_zip_lo(c, d);
+                let words_be = [
+                    simd.u32x4_zip64_lo(ab_lo, cd_lo),
+                    simd.u32x4_zip64_hi(ab_lo, cd_lo),
+                    simd.u32x4_zip64_lo(ab_hi, cd_hi),
+                    d_vec,
+                ];
+                let mut out = [zero; 4];
+                for (dst, word) in out.iter_mut().zip(words_be) {
+                    let mut bytes = [0u8; 16];
+                    simd.u32x4_store_be(word, &mut bytes);
+                    *dst = simd.u32_load_le(&bytes);
+                }
+                let diff = simd_digit_diff(simd, &out, op.w, target);
+                let eq = simd.u32_eq(diff, zero);
+                if !simd.u8_any(simd.u32_as_u8(eq)) {
+                    return None;
+                }
+                let mut rows = [0u32; MAX_U32_LANES];
+                simd.u32_store(diff, &mut rows);
+                Some((rows, out))
+            },
+            #[inline(always)]
+            |(diffs, out), lane| {
+                if diffs[lane] != 0 {
+                    return None;
+                }
+                let mut digest = [0u8; MAX_N];
+                let mut row = [0u32; MAX_U32_LANES];
+                for (dst, &word) in digest[..16].as_chunks_mut::<4>().0.iter_mut().zip(out) {
+                    simd.u32_store(word, &mut row);
+                    *dst = row[lane].to_le_bytes();
+                }
+                Some(digest)
+            },
+        )
+        .expect("WOTS+C salt counter exhausted")
+    }
+
+    /// Two-group 32-lane AVX-512 grind with precomputed leading rounds, compile-time zero
+    /// padding words, and big-endian top-bit prefiltering for W1024/W2048.
+    #[inline(always)]
+    fn run_x86_v4c<S: X86V4C, const WORDS: usize, const SKIP: usize>(
+        self,
+        simd: S,
+    ) -> (u32, [u8; MAX_N]) {
+        const { assert!(S::U32_LANES == 16) };
+        let op = self.0;
+        let mut key_block = [0u32; 16];
+        for (word, bytes) in key_block.iter_mut().zip(op.base_key.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        let mid_scalar = sha256::compress_scalar(sha256::IV, key_block);
+        let mut prefix_scalar = [0u32; SKIP];
+        for (dst, bytes) in prefix_scalar
+            .iter_mut()
+            .zip(op.salt_prefix.as_chunks::<4>().0)
+        {
+            *dst = u32::from_be_bytes(*bytes);
+        }
+        let prepared = sha256::PreparedBlock::<S, SKIP>::new(simd, mid_scalar, prefix_scalar);
+
+        let zero = simd.u32_splat(0);
+        let pad = simd.u32_splat(0x8000_0000);
+        let bit_len = simd.u32_splat(((64 + WORDS * 4) * 8) as u32);
+        let offsets = simd.u32_load(&LANE_OFFSETS);
+        let group_step = simd.u32_splat(16);
+        let target = simd.u32_splat(op.target_sum);
+
+        find_counter(
+            0..=u32::MAX,
+            32,
+            #[inline(always)]
+            |first, _| {
+                let mut b0 = [zero; 16];
+                let mut b1 = [zero; 16];
+                let c0 = simd.u32_add(simd.u32_splat(first), offsets);
+                let c1 = simd.u32_add(c0, group_step);
+                b0[SKIP] = swap_bytes_x86_v4c(simd, c0);
+                b1[SKIP] = swap_bytes_x86_v4c(simd, c1);
+                b0[WORDS] = pad;
+                b1[WORDS] = pad;
+                b0[15] = bit_len;
+                b1[15] = bit_len;
+
+                let mut states = prepared.compress::<2>([b0, b1]);
+                let mut masks = [0u16; 2];
+                if WORDS == 4 && (op.w == 1024 || op.w == 2048) {
+                    // In big-endian word 3, digest byte 15 sits in the low 8 bits.
+                    let top_mask = simd.u32_splat(if op.w == 1024 { 0xFF } else { 0xFE });
+                    for g in 0..2 {
+                        if simd.u32_eq_mask(simd.u32_and(states[g][3], top_mask), zero) == 0 {
+                            continue;
+                        }
+                        for word in &mut states[g][..WORDS] {
+                            *word = swap_bytes_x86_v4c(simd, *word);
+                        }
+                        let diff = simd_digit_diff(simd, &states[g][..WORDS], op.w, target);
+                        masks[g] = simd.u32_eq_mask(diff, zero);
+                    }
+                } else {
+                    for g in 0..2 {
+                        for word in &mut states[g][..WORDS] {
+                            *word = swap_bytes_x86_v4c(simd, *word);
+                        }
+                        let diff = simd_digit_diff(simd, &states[g][..WORDS], op.w, target);
+                        masks[g] = simd.u32_eq_mask(diff, zero);
+                    }
+                }
+                if (masks[0] | masks[1]) == 0 {
+                    return None;
+                }
+                Some((masks, states))
+            },
+            #[inline(always)]
+            |(masks, states), offset| {
+                let g = offset / 16;
+                let lane = offset % 16;
+                if ((masks[g] >> lane) & 1) == 0 {
+                    return None;
+                }
+                let mut digest = [0u8; MAX_N];
+                let mut row = [0u32; MAX_U32_LANES];
+                for (dst, &word) in digest[..WORDS * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&states[g][..WORDS])
+                {
+                    simd.u32_store(word, &mut row);
+                    *dst = row[lane].to_le_bytes();
+                }
+                Some(digest)
+            },
+        )
+        .expect("WOTS+C salt counter exhausted")
+    }
+
     #[inline(always)]
     fn run_words<S: Simd>(
         self,
@@ -1315,21 +1877,20 @@ impl Sha256GrindOp<'_> {
             *dst = simd.u32_splat(w);
         }
 
-        // Load a consecutive counter in each active lane.
+        let offsets = simd.u32_load(&LANE_OFFSETS);
+        let words = op.n / 4;
+
+        // Add consecutive lane offsets in SIMD and byte-swap only the active digest words.
         op.search::<S, 1, 8>(
             simd,
             S::U32_LANES,
             #[inline(always)]
-            |first, count| {
-                let mut counters = [0; MAX_U32_LANES];
-                for (lane, slot) in counters[..count].iter_mut().enumerate() {
-                    *slot = (first + lane as u32).swap_bytes();
-                }
-                block[op.n / 4 - 1] = simd.u32_load(&counters);
+            |first, _| {
+                let ctr = simd.u32_add(simd.u32_splat(first), offsets);
+                block[words - 1] = swap_bytes(simd, ctr);
 
-                // Reverse the bytes in each SHA-256 word for the little-endian digit layout.
                 let mut state = compress(&mid, block);
-                for word in &mut state {
+                for word in &mut state[..words] {
                     *word = swap_bytes(simd, *word);
                 }
                 state
@@ -1394,6 +1955,7 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
                 self,
                 #[inline(always)]
                 |key| {
+                    simd.zero_upper();
                     sha256_key_midstate(
                         simd,
                         key,
@@ -1402,37 +1964,128 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
                     )
                 },
                 #[inline(always)]
-                |mids, blocks| sha256::compress_sha_ni(simd, mids, blocks),
+                |mids, blocks| {
+                    // run_chains may call Sha256Streams::load on refills between steps (which
+                    // compares and copies 32-byte keys with wide ops), so each step is its own
+                    // SHA-NI burst.
+                    simd.zero_upper();
+                    sha256::compress_sha_ni(simd, mids, blocks)
+                },
             );
         } else {
-            self.run_words(
-                simd,
-                #[inline(always)]
-                |state, block| sha256::compress_many_x86_v4c(simd, state, block),
-            );
+            match self.n {
+                16 => self.run_x86_v4c::<S, 4>(simd),
+                24 => self.run_x86_v4c::<S, 6>(simd),
+                32 => self.run_x86_v4c::<S, 8>(simd),
+                _ => unreachable!("unsupported WOTS+C node length"),
+            }
         }
     }
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        self.run_words(
-            simd,
-            #[inline(always)]
-            |state, block| sha256::compress_many(simd, state, block),
-        );
+        match self.n {
+            16 => self.run_words::<S, 4>(
+                simd,
+                #[inline(always)]
+                |state, block| sha256::compress_many(simd, state, block),
+            ),
+            24 => self.run_words::<S, 6>(
+                simd,
+                #[inline(always)]
+                |state, block| sha256::compress_many(simd, state, block),
+            ),
+            32 => self.run_words::<S, 8>(
+                simd,
+                #[inline(always)]
+                |state, block| sha256::compress_many(simd, state, block),
+            ),
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
     }
 }
 
 impl Sha256ChainsOp<'_> {
     #[inline(always)]
-    fn run_words<S: Simd>(
+    fn run_x86_v4c<S: X86V4C, const WORDS: usize>(mut self, simd: S) {
+        let zero = simd.u32_splat(0);
+        let pad = simd.u32_splat(0x8000_0000);
+        let bit_len = simd.u32_splat(((64 + WORDS * 4 + 4) * 8) as u32);
+        let mut iv = [zero; 8];
+        for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
+            *dst = simd.u32_splat(w);
+        }
+        let ivs = [iv, iv];
+        let mut offset = 0;
+        let mut rem = self.jobs;
+        while rem.len() >= SHA256_X32_MIN_LIVE {
+            let take = rem.len().min(2 * S::U32_LANES);
+            let (chunk, rest) = rem.split_at_mut(take);
+            let (left, right) = chunk.split_at_mut(S::U32_LANES);
+            word_chains::<_, 2, true, _>(
+                simd,
+                [left, right],
+                WORDS,
+                #[inline(always)]
+                |keys| {
+                    let mut blocks = [[zero; 16]; 2];
+                    blocks[0][..8].copy_from_slice(&keys[0]);
+                    blocks[1][..8].copy_from_slice(&keys[1]);
+                    sha256::compress_many_x86_v4c_groups::<S, 2>(simd, &ivs, blocks)
+                },
+                #[inline(always)]
+                |mids, groups| {
+                    let mut blocks = [[zero; 16]; 2];
+                    for g in 0..2 {
+                        blocks[g][..WORDS].copy_from_slice(&groups[g].nodes[..WORDS]);
+                        blocks[g][WORDS] = swap_bytes_x86_v4c(simd, groups[g].position);
+                        blocks[g][WORDS + 1] = pad;
+                        blocks[g][15] = bit_len;
+                    }
+                    sha256::compress_many_x86_v4c_groups::<S, 2>(simd, mids, blocks)
+                },
+                table_writer(simd, &mut self.table, offset),
+            );
+            offset += take;
+            rem = rest;
+        }
+        for jobs in rem.chunks_mut(S::U32_LANES) {
+            let len = jobs.len();
+            word_chains::<_, 1, true, _>(
+                simd,
+                [jobs],
+                WORDS,
+                #[inline(always)]
+                |[key]| {
+                    let mut block = [zero; 16];
+                    block[..8].copy_from_slice(&key);
+                    sha256::compress_many_x86_v4c(simd, &iv, block)
+                },
+                #[inline(always)]
+                |mid, [group]| {
+                    let mut block = [zero; 16];
+                    block[..WORDS].copy_from_slice(&group.nodes[..WORDS]);
+                    block[WORDS] = swap_bytes_x86_v4c(simd, group.position);
+                    block[WORDS + 1] = pad;
+                    block[15] = bit_len;
+                    [sha256::compress_many_x86_v4c(simd, mid, block)]
+                },
+                table_writer(simd, &mut self.table, offset),
+            );
+            offset += len;
+        }
+    }
+
+    #[inline(always)]
+    fn run_words<S: Simd, const WORDS: usize>(
         mut self,
         simd: S,
         compress: impl Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8],
     ) {
         // The first block contains the key. The second ends in a position and SHA-256 padding.
-        let words = self.n / 4;
         let zero = simd.u32_splat(0);
+        let pad = simd.u32_splat(0x8000_0000);
+        let bit_len = simd.u32_splat(((64 + WORDS * 4 + 4) * 8) as u32);
         let mut iv = [zero; 8];
         for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
             *dst = simd.u32_splat(w);
@@ -1441,7 +2094,7 @@ impl Sha256ChainsOp<'_> {
             word_chains::<_, 1, true, _>(
                 simd,
                 [jobs],
-                words,
+                WORDS,
                 #[inline(always)]
                 |[key]| {
                     let mut block = [zero; 16];
@@ -1451,10 +2104,10 @@ impl Sha256ChainsOp<'_> {
                 #[inline(always)]
                 |mid, [group]| {
                     let mut block = [zero; 16];
-                    block[..words].copy_from_slice(&group.nodes[..words]);
-                    block[words] = swap_bytes(simd, group.position);
-                    block[words + 1] = simd.u32_splat(0x8000_0000);
-                    block[15] = simd.u32_splat((64 + self.n as u32 + 4) * 8);
+                    block[..WORDS].copy_from_slice(&group.nodes[..WORDS]);
+                    block[WORDS] = swap_bytes(simd, group.position);
+                    block[WORDS + 1] = pad;
+                    block[15] = bit_len;
                     [compress(mid, block)]
                 },
                 table_writer(simd, &mut self.table, i * S::U32_LANES),
@@ -1502,43 +2155,49 @@ impl<T: Copy> Sha256MidCache<T> {
     }
 }
 
-/// Word-parallel SHA-256 uses 16 lanes on AVX-512, eight on AVX2 and two on scalar.
-struct Sha256WordGear<S: Simd, C> {
+/// Word-parallel SHA-256 across `GROUPS` SIMD groups (32 or 16 lanes on AVX-512, eight on AVX2,
+/// and two on scalar).
+struct Sha256WordGear<'c, S: Simd, const WORDS: usize, const GROUPS: usize, C> {
     simd: S,
-    n: usize,
     compress: C,
-    mid_cache: Sha256MidCache<[u32; 8]>,
-    mids: [[u32; MAX_U32_LANES]; 8],
-    nodes: [[u32; MAX_U32_LANES]; 8],
-    pos: [u32; MAX_U32_LANES],
+    mid_cache: &'c mut Sha256MidCache<[u32; 8]>,
+    mids: [[[u32; MAX_U32_LANES]; 8]; GROUPS],
+    nodes: [[[u32; MAX_U32_LANES]; WORDS]; GROUPS],
+    pos: [[u32; MAX_U32_LANES]; GROUPS],
 }
 
-impl<S: Simd, C: Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8]> Sha256WordGear<S, C> {
+impl<'c, S: Simd, const WORDS: usize, const GROUPS: usize, C>
+    Sha256WordGear<'c, S, WORDS, GROUPS, C>
+where
+    C: Fn(&[[S::U32; 8]; GROUPS], [[S::U32; 16]; GROUPS]) -> [[S::U32; 8]; GROUPS],
+{
     #[inline(always)]
-    const fn new(simd: S, n: usize, compress: C) -> Self {
+    const fn new(simd: S, mid_cache: &'c mut Sha256MidCache<[u32; 8]>, compress: C) -> Self {
         Self {
             simd,
-            n,
             compress,
-            mid_cache: Sha256MidCache::new([0; 8]),
-            mids: [[0; MAX_U32_LANES]; 8],
-            nodes: [[0; MAX_U32_LANES]; 8],
-            pos: [0; MAX_U32_LANES],
+            mid_cache,
+            mids: [[[0; MAX_U32_LANES]; 8]; GROUPS],
+            nodes: [[[0; MAX_U32_LANES]; WORDS]; GROUPS],
+            pos: [[0; MAX_U32_LANES]; GROUPS],
         }
     }
 }
 
-impl<S: Simd, C> GearKernel for Sha256WordGear<S, C>
+impl<S: Simd, const WORDS: usize, const GROUPS: usize, C> GearKernel
+    for Sha256WordGear<'_, S, WORDS, GROUPS, C>
 where
-    C: Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8],
+    C: Fn(&[[S::U32; 8]; GROUPS], [[S::U32; 16]; GROUPS]) -> [[S::U32; 8]; GROUPS],
 {
     #[inline(always)]
     fn lanes(&self) -> usize {
-        S::U32_LANES
+        GROUPS * S::U32_LANES
     }
 
     #[inline(always)]
     fn load(&mut self, lane: usize, job: &ChainJob) {
+        let g = lane / S::U32_LANES;
+        let l = lane % S::U32_LANES;
         // The public tweak fills the first half of a zero-padded key block.
         let mid = self.mid_cache.get_or_compute(
             &job.key,
@@ -1553,76 +2212,82 @@ where
         );
 
         // A later cache eviction must leave the active lane's midstate intact.
-        for (row, word) in self.mids.iter_mut().zip(mid) {
-            row[lane] = word;
+        for (row, word) in self.mids[g].iter_mut().zip(mid) {
+            row[l] = word;
         }
-        let words = self.n / 4;
-        for (row, &bytes) in self.nodes[..words]
-            .iter_mut()
-            .zip(job.val.as_chunks::<4>().0)
-        {
-            row[lane] = u32::from_be_bytes(bytes);
+        for (row, &bytes) in self.nodes[g].iter_mut().zip(job.val.as_chunks::<4>().0) {
+            row[l] = u32::from_be_bytes(bytes);
         }
-        self.pos[lane] = job.start_pos;
+        self.pos[g][l] = job.start_pos;
     }
 
     #[inline(always)]
     fn step_n(&mut self, steps: u32) {
         let simd = self.simd;
-        let words = self.n / 4;
         let zero = simd.u32_splat(0);
         let one = simd.u32_splat(1);
         let pad = simd.u32_splat(0x8000_0000);
-        let bit_len = simd.u32_splat(((64 + self.n + 4) * 8) as u32);
+        let bit_len = simd.u32_splat(((64 + WORDS * 4 + 4) * 8) as u32);
 
-        let mut mid = [zero; 8];
-        for (dst, row) in mid.iter_mut().zip(&self.mids) {
-            *dst = simd.u32_load(row);
+        let mut mids = [[zero; 8]; GROUPS];
+        let mut nodes = [[zero; WORDS]; GROUPS];
+        let mut pos = [zero; GROUPS];
+        for g in 0..GROUPS {
+            for (dst, row) in mids[g].iter_mut().zip(&self.mids[g]) {
+                *dst = simd.u32_load(row);
+            }
+            for (dst, row) in nodes[g].iter_mut().zip(&self.nodes[g]) {
+                *dst = simd.u32_load(row);
+            }
+            pos[g] = simd.u32_load(&self.pos[g]);
         }
-        let mut nodes = [zero; 8];
-        for (dst, row) in nodes[..words].iter_mut().zip(&self.nodes[..words]) {
-            *dst = simd.u32_load(row);
-        }
-        let mut pos = simd.u32_load(&self.pos);
 
         for _ in 0..steps {
-            let mut block = [zero; 16];
-            block[..words].copy_from_slice(&nodes[..words]);
-            block[words] = swap_bytes(simd, pos);
-            block[words + 1] = pad;
-            block[15] = bit_len;
-            let out = (self.compress)(&mid, block);
-            nodes[..words].copy_from_slice(&out[..words]);
-            pos = simd.u32_add(pos, one);
+            let mut blocks = [[zero; 16]; GROUPS];
+            for g in 0..GROUPS {
+                blocks[g][..WORDS].copy_from_slice(&nodes[g]);
+                blocks[g][WORDS] = swap_bytes(simd, pos[g]);
+                blocks[g][WORDS + 1] = pad;
+                blocks[g][15] = bit_len;
+            }
+            let out = (self.compress)(&mids, blocks);
+            for g in 0..GROUPS {
+                nodes[g].copy_from_slice(&out[g][..WORDS]);
+                pos[g] = simd.u32_add(pos[g], one);
+            }
         }
 
-        for (row, &word) in self.nodes[..words].iter_mut().zip(&nodes[..words]) {
-            simd.u32_store(word, row);
+        for g in 0..GROUPS {
+            for (row, &word) in self.nodes[g].iter_mut().zip(&nodes[g]) {
+                simd.u32_store(word, row);
+            }
+            simd.u32_store(pos[g], &mut self.pos[g]);
         }
-        simd.u32_store(pos, &mut self.pos);
-        nodes.fill(zero);
+        nodes.fill([zero; WORDS]);
         zeroize::optimization_barrier(&nodes);
     }
 
     #[inline(always)]
     fn save(&self, lane: usize, job: &mut ChainJob) {
-        let words = self.n / 4;
-        for w in 0..words {
-            job.val[w * 4..w * 4 + 4].copy_from_slice(&self.nodes[w][lane].to_be_bytes());
+        let g = lane / S::U32_LANES;
+        let l = lane % S::U32_LANES;
+        for w in 0..WORDS {
+            job.val[w * 4..w * 4 + 4].copy_from_slice(&self.nodes[g][w][l].to_be_bytes());
         }
-        job.start_pos = self.pos[lane];
+        job.start_pos = self.pos[g][l];
     }
 
     #[inline(always)]
     fn clear(&mut self) {
-        self.nodes.as_flattened_mut().zeroize();
+        self.nodes.as_flattened_mut().as_flattened_mut().zeroize();
     }
 }
 
 /// Persistent-lane hardware-SHA stream gear (1/2 streams on SHA-NI, 1/2/4 streams on NEON).
-struct Sha256StreamGear<'c, S: Simd, const L: usize, K, C> {
+struct Sha256StreamGear<'c, S: Simd, const L: usize, B, K, C> {
     simd: S,
     n: usize,
+    before_burst: B,
     key_midstate: K,
     compress: C,
     mid_cache: &'c mut Sha256MidCache<Sha256State<S>>,
@@ -1631,8 +2296,9 @@ struct Sha256StreamGear<'c, S: Simd, const L: usize, K, C> {
     pos: [u32; L],
 }
 
-impl<'c, S: Simd, const L: usize, K, C> Sha256StreamGear<'c, S, L, K, C>
+impl<'c, S: Simd, const L: usize, B, K, C> Sha256StreamGear<'c, S, L, B, K, C>
 where
+    B: Fn(),
     K: Fn(&[u8; 32]) -> Sha256State<S>,
     C: Fn(&[Sha256State<S>; L], [Sha256Block<S>; L]) -> [Sha256State<S>; L],
 {
@@ -1641,6 +2307,7 @@ where
         simd: S,
         n: usize,
         mid_cache: &'c mut Sha256MidCache<Sha256State<S>>,
+        before_burst: B,
         key_midstate: K,
         compress: C,
     ) -> Self {
@@ -1651,6 +2318,7 @@ where
         Self {
             simd,
             n,
+            before_burst,
             key_midstate,
             compress,
             mid_cache,
@@ -1661,8 +2329,9 @@ where
     }
 }
 
-impl<S: Simd, const L: usize, K, C> GearKernel for Sha256StreamGear<'_, S, L, K, C>
+impl<S: Simd, const L: usize, B, K, C> GearKernel for Sha256StreamGear<'_, S, L, B, K, C>
 where
+    B: Fn(),
     K: Fn(&[u8; 32]) -> Sha256State<S>,
     C: Fn(&[Sha256State<S>; L], [Sha256Block<S>; L]) -> [Sha256State<S>; L],
 {
@@ -1691,6 +2360,7 @@ where
     fn step_n(&mut self, steps: u32) {
         let simd = self.simd;
         let zero = simd.u32x4_load(&[0; 4]);
+        (self.before_burst)();
         if self.n == 16 {
             // Keep the 16-byte node and fixed padding words in registers across the entire burst.
             let mut input = [[zero; 4]; L];
@@ -1773,10 +2443,12 @@ fn run_sha256_neon_gear<S: Neon, const L: usize>(
     n_active: usize,
     min_live: usize,
 ) -> usize {
-    let mut gear = Sha256StreamGear::<S, L, _, _>::new(
+    let mut gear = Sha256StreamGear::<S, L, _, _, _>::new(
         simd,
         n,
         mid_cache,
+        #[inline(always)]
+        || {},
         #[inline(always)]
         |key| {
             sha256_key_midstate(
@@ -1802,12 +2474,15 @@ fn run_sha256_shani_gear<S: X86V4C, const L: usize>(
     n_active: usize,
     min_live: usize,
 ) -> usize {
-    let mut gear = Sha256StreamGear::<S, L, _, _>::new(
+    let mut gear = Sha256StreamGear::<S, L, _, _, _>::new(
         simd,
         n,
         mid_cache,
         #[inline(always)]
+        || simd.zero_upper(),
+        #[inline(always)]
         |key| {
+            simd.zero_upper();
             sha256_key_midstate(
                 simd,
                 key,
@@ -1821,9 +2496,8 @@ fn run_sha256_shani_gear<S: X86V4C, const L: usize>(
     run_gear_lpt(&mut gear, jobs, active, n_active, min_live)
 }
 
-/// Runs word-parallel SHA-256 and returns the jobs left for [Sha256NarrowGearOp].
-/// Separate dispatches let the compiler clear the upper vector registers between
-/// AVX-512 and SHA-NI.
+/// Runs 32-lane and 16-lane AVX-512 (or portable word-parallel) SHA-256 and returns the jobs
+/// left for [Sha256NarrowGearOp].
 struct Sha256WideGearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -1848,28 +2522,69 @@ impl<S: Simd> Operation<S> for Sha256WideGearOp<'_> {
     where
         S: X86V4C,
     {
-        let mut gear = Sha256WordGear::new(
-            simd,
-            self.n,
-            #[inline(always)]
-            |state, block| sha256::compress_many_x86_v4c(simd, state, block),
-        );
-        run_gear_lpt(
-            &mut gear,
-            self.jobs,
-            self.active,
-            self.n_active,
-            SHA256_X16_MIN_LIVE,
-        )
+        match self.n {
+            16 => self.run_x86_v4c::<S, 4>(simd),
+            24 => self.run_x86_v4c::<S, 6>(simd),
+            32 => self.run_x86_v4c::<S, 8>(simd),
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
     }
 
     #[inline(always)]
     fn portable(self, simd: S) -> usize {
-        let mut gear = Sha256WordGear::new(
+        match self.n {
+            16 => self.run_portable::<S, 4>(simd),
+            24 => self.run_portable::<S, 6>(simd),
+            32 => self.run_portable::<S, 8>(simd),
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+}
+
+impl Sha256WideGearOp<'_> {
+    #[inline(always)]
+    fn run_x86_v4c<S: X86V4C, const WORDS: usize>(self, simd: S) -> usize {
+        if self.n_active < SHA256_X16_MIN_LIVE {
+            return self.n_active;
+        }
+        let mut mid_cache = Sha256MidCache::new([0; 8]);
+        let n = if self.n_active >= SHA256_X32_MIN_LIVE {
+            let mut wide = Sha256WordGear::<S, WORDS, 2, _>::new(
+                simd,
+                &mut mid_cache,
+                #[inline(always)]
+                |mids, blocks| sha256::compress_many_x86_v4c_groups::<S, 2>(simd, mids, blocks),
+            );
+            run_gear_lpt(
+                &mut wide,
+                self.jobs,
+                self.active,
+                self.n_active,
+                SHA256_X32_MIN_LIVE,
+            )
+        } else {
+            self.n_active
+        };
+        if n < SHA256_X16_MIN_LIVE {
+            return n;
+        }
+        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
             simd,
-            self.n,
+            &mut mid_cache,
             #[inline(always)]
-            |state, block| sha256::compress_many(simd, state, block),
+            |mids, blocks| sha256::compress_many_x86_v4c_groups::<S, 1>(simd, mids, blocks),
+        );
+        run_gear_lpt(&mut gear, self.jobs, self.active, n, SHA256_X16_MIN_LIVE)
+    }
+
+    #[inline(always)]
+    fn run_portable<S: Simd, const WORDS: usize>(self, simd: S) -> usize {
+        let mut mid_cache = Sha256MidCache::new([0; 8]);
+        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
+            simd,
+            &mut mid_cache,
+            #[inline(always)]
+            |mids, blocks| [sha256::compress_many(simd, &mids[0], blocks[0])],
         );
         run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1)
     }
@@ -1957,11 +2672,24 @@ impl<S: Simd> Operation<S> for Sha256NarrowGearOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        let mut gear = Sha256WordGear::new(
+        match self.n {
+            16 => self.run_portable::<S, 4>(simd),
+            24 => self.run_portable::<S, 6>(simd),
+            32 => self.run_portable::<S, 8>(simd),
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+}
+
+impl Sha256NarrowGearOp<'_> {
+    #[inline(always)]
+    fn run_portable<S: Simd, const WORDS: usize>(self, simd: S) {
+        let mut mid_cache = Sha256MidCache::new([0; 8]);
+        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
             simd,
-            self.n,
+            &mut mid_cache,
             #[inline(always)]
-            |state, block| sha256::compress_many(simd, state, block),
+            |mids, blocks| [sha256::compress_many(simd, &mids[0], blocks[0])],
         );
         run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
     }
@@ -2054,45 +2782,56 @@ impl Sha3Block {
 pub(crate) struct Sha3GrindOp<'a>(pub(crate) Grind<'a>);
 
 impl Sha3GrindOp<'_> {
+    /// Packs the constant SHA3-256 salt block words and returns `(words, ctr_word_idx)`.
     #[inline(always)]
-    fn run<S: Simd>(
-        self,
-        simd: S,
-        lanes: usize,
-        permute: impl Fn(&Sha3Block) -> [Sha3Words; 4],
-    ) -> (u32, [u8; MAX_N]) {
-        // The counter occupies the top half of the last salt word.
-        let op = self.0;
+    fn base_words(&self) -> ([u64; SHA3_RATE / 8], usize) {
+        let op = &self.0;
         let in_len = 32 + op.n;
         let mut base = [0u8; SHA3_RATE];
         base[..32].copy_from_slice(op.base_key);
         base[32..in_len - 4].copy_from_slice(&op.salt_prefix[..op.n - 4]);
         base[in_len] = 0x06;
         base[SHA3_RATE - 1] = 0x80;
-        let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
-        for (row, bytes) in block.0.iter_mut().zip(base.as_chunks::<8>().0) {
-            row.fill(u64::from_le_bytes(*bytes));
+        let mut words = [0u64; SHA3_RATE / 8];
+        for (dst, bytes) in words.iter_mut().zip(base.as_chunks::<8>().0) {
+            *dst = u64::from_le_bytes(*bytes);
         }
-        let ctr_word = in_len / 8 - 1;
-        let low = block.0[ctr_word][0];
+        (words, in_len / 8 - 1)
+    }
 
-        // A final partial batch can occur with three Armv9 streams.
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> (u32, [u8; MAX_N]) {
+        // The counter occupies the top half of the last salt word.
+        let (base_words, ctr_word) = self.base_words();
+        let op = self.0;
+        let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
+        for (row, &word) in block.0.iter_mut().zip(&base_words) {
+            row.fill(word);
+        }
+        let low = base_words[ctr_word];
+        let digest_words = op.n / 8;
+
         op.search::<S, 1, 8>(
             simd,
-            lanes,
+            S::U64_LANES,
             #[inline(always)]
             |first, count| {
                 for (lane, slot) in block.0[ctr_word][..count].iter_mut().enumerate() {
                     *slot = low | (u64::from(first + lane as u32) << 32);
                 }
-                let digest = permute(&block);
+                let digest = block.permute_portable(simd);
 
-                // Split each Keccak word into consecutive low and high digit words.
+                // Split only the active Keccak words into consecutive low and high digit words.
                 let mut out = [simd.u32_splat(0); 8];
-                for (pair, row) in out.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+                for (pair, row) in out
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&digest[..digest_words])
+                {
                     let mut lo = [0; MAX_U32_LANES];
                     let mut hi = [0; MAX_U32_LANES];
-                    for (lane, word) in row.into_iter().enumerate() {
+                    for (lane, &word) in row[..S::U64_LANES].iter().enumerate() {
                         lo[lane] = word as u32;
                         hi[lane] = (word >> 32) as u32;
                     }
@@ -2110,12 +2849,89 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
-        self.run(
-            simd,
+        self.run(simd)
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        const { assert!(S::U64_LANES == 8 && S::U32_LANES == 16) };
+        // Keep the constant absorbed words in registers and check W1024/W2048 top bits on u64
+        // before unpacking to u32.
+        const LANE_OFFSETS_64: [u64; MAX_U64_LANES] = [0, 1, 2, 3, 4, 5, 6, 7];
+        const UNPACK_LO: [u32; MAX_U32_LANES] = [0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0];
+        const UNPACK_HI: [u32; MAX_U32_LANES] = [1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let (base_words, ctr_word) = self.base_words();
+        let op = self.0;
+        let zero64 = simd.u64_splat(0);
+        let zero32 = simd.u32_splat(0);
+        let mut base_v = [zero64; keccak::WORDS];
+        for (dst, &w) in base_v.iter_mut().zip(&base_words) {
+            *dst = simd.u64_splat(w);
+        }
+        let low = simd.u64_splat(base_words[ctr_word]);
+        let offsets = simd.u64_load(&LANE_OFFSETS_64);
+        let idx_lo = simd.u32_load(&UNPACK_LO);
+        let idx_hi = simd.u32_load(&UNPACK_HI);
+        let target = simd.u32_splat(op.target_sum);
+        let words32 = op.n / 4;
+        let words64 = op.n / 8;
+
+        find_counter(
+            0..=u32::MAX,
             S::U64_LANES,
             #[inline(always)]
-            |block| block.permute_portable(simd),
+            |first, _| {
+                let mut state = base_v;
+                let ctrs = simd.u64_add(simd.u64_splat(u64::from(first)), offsets);
+                state[ctr_word] = simd.u64_or(low, simd.u64_shl::<32>(ctrs));
+                keccak::permute_many(simd, &mut state);
+
+                // For 16-byte W1024/W2048, reject batches with zero top-bit hits directly in u64.
+                if op.n == 16 && op.w == 1024 {
+                    if simd.u64_eq_mask(simd.u64_shr::<56>(state[1]), zero64) == 0 {
+                        return None;
+                    }
+                } else if op.n == 16
+                    && op.w == 2048
+                    && simd.u64_eq_mask(simd.u64_shr::<57>(state[1]), zero64) == 0
+                {
+                    return None;
+                }
+
+                let mut out32 = [zero32; 8];
+                for i in 0..words64 {
+                    let raw = simd.u64_as_u32(state[i]);
+                    out32[2 * i] = simd.u32_permute(raw, idx_lo);
+                    out32[2 * i + 1] = simd.u32_permute(raw, idx_hi);
+                }
+                let diff = simd_digit_diff(simd, &out32[..words32], op.w, target);
+                let mask = simd.u32_eq_mask(diff, zero32) & 0x00FF;
+                if mask == 0 {
+                    return None;
+                }
+                let mut out64 = [[0u64; MAX_U64_LANES]; 4];
+                for i in 0..words64 {
+                    simd.u64_store(state[i], &mut out64[i]);
+                }
+                Some((mask, out64))
+            },
+            #[inline(always)]
+            |(mask, out64), offset| {
+                if ((mask >> offset) & 1) == 0 {
+                    return None;
+                }
+                let mut digest = [0u8; MAX_N];
+                for (dst, row) in digest[..op.n].as_chunks_mut::<8>().0.iter_mut().zip(out64) {
+                    *dst = row[offset].to_le_bytes();
+                }
+                Some(digest)
+            },
         )
+        .expect("WOTS+C salt counter exhausted")
     }
 
     #[inline(always)]
@@ -2123,12 +2939,93 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
     where
         S: ArmV9,
     {
-        self.run(
-            simd,
-            S::U64_LANES + 1,
+        const { assert!(S::U64_LANES == 2 && S::U32_LANES == 4) };
+        // Keep constant absorbed words in vector and scalar registers across the grind loop.
+        let (base_words, ctr_word) = self.base_words();
+        let op = self.0;
+        let zero64 = simd.u64_splat(0);
+        let zero32 = simd.u32_splat(0);
+        let mut base_v = [zero64; keccak::WORDS];
+        let mut base_s = [0u64; keccak::WORDS];
+        for (i, &w) in base_words.iter().enumerate() {
+            base_v[i] = simd.u64_splat(w);
+            base_s[i] = w;
+        }
+        let low_s = base_words[ctr_word];
+        let low_v = simd.u64_splat(low_s);
+        let offsets = simd.u64_load(&[0, 1]);
+        let lane_mask = simd.u32_load(&[u32::MAX, u32::MAX, u32::MAX, 0]);
+        let target = simd.u32_splat(op.target_sum);
+        let words64 = op.n / 8;
+        let words32 = op.n / 4;
+
+        find_counter(
+            0..=u32::MAX,
+            3,
             #[inline(always)]
-            |block| block.permute_arm_v9(simd),
+            |first, _| {
+                let mut state = base_v;
+                let mut extra = base_s;
+                let ctrs_v = simd.u64_add(simd.u64_splat(u64::from(first)), offsets);
+                state[ctr_word] = simd.u64_or(low_v, simd.u64_shl::<32>(ctrs_v));
+                extra[ctr_word] = low_s | (u64::from(first.wrapping_add(2)) << 32);
+                keccak::permute_hybrid(simd, &mut state, &mut extra);
+
+                // For 16-byte W1024/W2048, reject batches with zero top-bit hits before unpacking.
+                if op.n == 16 && op.w == 1024 {
+                    let s1_0 = simd.u64_extract::<0>(state[1]);
+                    let s1_1 = simd.u64_extract::<1>(state[1]);
+                    if (s1_0 >> 56) != 0 && (s1_1 >> 56) != 0 && (extra[1] >> 56) != 0 {
+                        return None;
+                    }
+                } else if op.n == 16 && op.w == 2048 {
+                    let s1_0 = simd.u64_extract::<0>(state[1]);
+                    let s1_1 = simd.u64_extract::<1>(state[1]);
+                    if (s1_0 >> 57) != 0 && (s1_1 >> 57) != 0 && (extra[1] >> 57) != 0 {
+                        return None;
+                    }
+                }
+
+                // Pack all 3 lanes into 4-lane U32 vectors and run SIMD digit sum check.
+                let mut out32 = [zero32; 8];
+                let mut out64 = [[0u64; 3]; 4];
+                for i in 0..words64 {
+                    let mut pair = [0u64; 2];
+                    simd.u64_store(state[i], &mut pair);
+                    let w0 = pair[0];
+                    let w1 = pair[1];
+                    let w2 = extra[i];
+                    out64[i] = [w0, w1, w2];
+                    out32[2 * i] = simd.u32_load(&[w0 as u32, w1 as u32, w2 as u32, 0]);
+                    out32[2 * i + 1] = simd.u32_load(&[
+                        (w0 >> 32) as u32,
+                        (w1 >> 32) as u32,
+                        (w2 >> 32) as u32,
+                        0,
+                    ]);
+                }
+                let diff = simd_digit_diff(simd, &out32[..words32], op.w, target);
+                let eq = simd.u32_and(simd.u32_eq(diff, zero32), lane_mask);
+                if !simd.u8_any(simd.u32_as_u8(eq)) {
+                    return None;
+                }
+                let mut hits = [0u32; MAX_U32_LANES];
+                simd.u32_store(eq, &mut hits);
+                Some((hits, out64))
+            },
+            #[inline(always)]
+            |(hits, out64), offset| {
+                if hits[offset] == 0 {
+                    return None;
+                }
+                let mut digest = [0u8; MAX_N];
+                for (dst, row) in digest[..op.n].as_chunks_mut::<8>().0.iter_mut().zip(out64) {
+                    *dst = row[offset].to_le_bytes();
+                }
+                Some(digest)
+            },
         )
+        .expect("WOTS+C salt counter exhausted")
     }
 }
 
@@ -2354,19 +3251,62 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
 
     #[inline(always)]
     fn step_n(&mut self, steps: u32) {
-        let lanes = S::U64_LANES + 1;
-        for _ in 0..steps {
-            for lane in 0..lanes {
-                self.block.0[4 + WORDS][lane] = u64::from(self.pos[lane]) | (0x06 << 32);
-            }
-            let digest = self.block.permute_arm_v9(self.simd);
-            for (row, word) in self.block.0[4..4 + WORDS].iter_mut().zip(&digest) {
-                row[..lanes].copy_from_slice(&word[..lanes]);
-            }
-            for p in &mut self.pos[..lanes] {
-                *p += 1;
-            }
+        let simd = self.simd;
+        let extra_lane = S::U64_LANES;
+        let zero = simd.u64_splat(0);
+        let one = simd.u64_splat(1);
+        let last_pad = simd.u64_splat(1u64 << 63);
+
+        // Keep keys, nodes and positions in vector and scalar registers across the burst.
+        let mut keys_v = [zero; 4];
+        let mut keys_s = [0u64; 4];
+        for i in 0..4 {
+            keys_v[i] = simd.u64_load(&self.block.0[i]);
+            keys_s[i] = self.block.0[i][extra_lane];
         }
+        let mut nodes_v = [zero; WORDS];
+        let mut nodes_s = [0u64; WORDS];
+        for i in 0..WORDS {
+            nodes_v[i] = simd.u64_load(&self.block.0[4 + i]);
+            nodes_s[i] = self.block.0[4 + i][extra_lane];
+        }
+        let mut pos_arr = [0u64; MAX_U64_LANES];
+        for lane in 0..extra_lane {
+            pos_arr[lane] = u64::from(self.pos[lane]) | (0x06 << 32);
+        }
+        let mut pos_v = simd.u64_load(&pos_arr);
+        let mut pos_s = u64::from(self.pos[extra_lane]) | (0x06 << 32);
+
+        for _ in 0..steps {
+            let mut state = [zero; keccak::WORDS];
+            let mut extra = [0u64; keccak::WORDS];
+            state[..4].copy_from_slice(&keys_v);
+            state[4..4 + WORDS].copy_from_slice(&nodes_v);
+            state[4 + WORDS] = pos_v;
+            state[16] = last_pad;
+            extra[..4].copy_from_slice(&keys_s);
+            extra[4..4 + WORDS].copy_from_slice(&nodes_s);
+            extra[4 + WORDS] = pos_s;
+            extra[16] = 1u64 << 63;
+            keccak::permute_hybrid(simd, &mut state, &mut extra);
+            nodes_v.copy_from_slice(&state[..WORDS]);
+            nodes_s.copy_from_slice(&extra[..WORDS]);
+            pos_v = simd.u64_add(pos_v, one);
+            pos_s += 1;
+        }
+
+        for i in 0..WORDS {
+            simd.u64_store(nodes_v[i], &mut self.block.0[4 + i]);
+            self.block.0[4 + i][extra_lane] = nodes_s[i];
+        }
+        simd.u64_store(pos_v, &mut pos_arr);
+        for lane in 0..extra_lane {
+            self.pos[lane] = pos_arr[lane] as u32;
+        }
+        self.pos[extra_lane] = pos_s as u32;
+        nodes_v.fill(zero);
+        nodes_s.zeroize();
+        zeroize::optimization_barrier(&nodes_v);
     }
 
     #[inline(always)]
@@ -2749,6 +3689,27 @@ mod tests {
             }
         }
 
+        // Fixed prefixes keep W1024 and W2048 grinds short while reaching a second full 128-lane
+        // batch after an all-miss group. For W2048, the winner has byte 15 == 1 and no lane in its
+        // prefilter group has byte 15 == 0, so a broken 8-bit prefilter fails here.
+        for (w, s, prefix_word, expected) in [
+            (1024usize, 7200u32, 29937u32, 197u32),
+            (2048, 13300, 22771, 210),
+        ] {
+            let mut grind_prefix = salt_prefix;
+            grind_prefix[..4].copy_from_slice(&prefix_word.to_le_bytes());
+            let counter = RunGrind {
+                base_key: &base_key,
+                salt_prefix: &grind_prefix,
+                n: 16,
+                w,
+                target_sum: s,
+                kind: 0,
+            }
+            .check_first_match();
+            assert_eq!(counter, expected);
+        }
+
         // Exercise one full pair of 16-lane groups and a second batch with three trailing jobs.
         for count in [32usize, 35usize] {
             let init = make_jobs(count, 16, true);
@@ -2967,6 +3928,121 @@ mod tests {
                 assert_eq!(counter, 37);
             }
         }
+
+        // Fixed prefixes keep W1024 and W2048 grinds short while reaching a second 32-lane batch
+        // after an all-miss group. For W2048, the winner has byte 15 == 1 and no lane in its
+        // prefilter group has byte 15 == 0, so a broken 8-bit prefilter fails here.
+        for (w, s, prefix_word, expected) in [
+            (1024usize, 7200u32, 59714u32, 57u32),
+            (2048, 13300, 190600, 86),
+        ] {
+            let mut grind_prefix = salt_prefix;
+            grind_prefix[..4].copy_from_slice(&prefix_word.to_le_bytes());
+            let counter = RunGrind {
+                base_key: &base_key,
+                salt_prefix: &grind_prefix,
+                n: 16,
+                w,
+                target_sum: s,
+                kind: 1,
+            }
+            .check_first_match();
+            assert_eq!(counter, expected);
+        }
+
+        // Exercise the 32-lane AVX-512 SHA-256 table path with partial right groups (24), one full
+        // pair (32), and a trailing group (35) for equal-length batches.
+        for count in [24usize, 32, 35] {
+            for same_key in [true, false] {
+                let mut jobs = make_jobs(count, 16, same_key);
+                for j in &mut jobs {
+                    j.start_pos = 0;
+                    j.steps = 5;
+                }
+                let (got_vals, _) = check_dispatch(&RunSha256Chains {
+                    jobs: &jobs,
+                    n: 16,
+                    with_table: true,
+                });
+                let mut simd_jobs = jobs.clone();
+                sha256_run_chains(&mut simd_jobs, 16, None);
+                for ((orig, got_api), got_emul) in jobs.iter().zip(&simd_jobs).zip(&got_vals) {
+                    let mut cur = orig.val;
+                    let mut next = [0u8; MAX_N];
+                    for step in 0..orig.steps {
+                        sha256_chain_step_scalar(
+                            &orig.key,
+                            &cur,
+                            orig.start_pos + step,
+                            16,
+                            &mut next,
+                        );
+                        cur = next;
+                    }
+                    assert_eq!(&got_api.val[..16], &cur[..16]);
+                    assert_eq!(&got_emul[..16], &cur[..16]);
+                }
+            }
+        }
+
+        // Mixed-length tables must agree with scalar through each job's last step. Word-parallel
+        // paths repeat the final node in later rows while SHA-NI/NEON stream paths leave them zero.
+        struct RunMixedSha256Table<'a>(&'a [ChainJob]);
+        impl<S: Simd> Operation<S> for &RunMixedSha256Table<'_> {
+            type Output = Vec<[u8; MAX_N]>;
+            fn portable(self, simd: S) -> Self::Output {
+                let mut jobs = self.0.to_vec();
+                let max_steps = jobs.iter().map(|j| j.steps as usize).max().unwrap_or(0);
+                let total = jobs.len();
+                let mut tbl = vec![0u32; (max_steps + 1) * 4 * total];
+                simd.execute(Sha256ChainsOp {
+                    jobs: &mut jobs,
+                    n: 16,
+                    table: Some((&mut tbl[..], total)),
+                });
+                for (idx, orig) in self.0.iter().enumerate() {
+                    let mut cur = orig.val;
+                    let mut next = [0u8; MAX_N];
+                    for step in 0..=max_steps {
+                        let mut got = [0u8; 16];
+                        for w in 0..4 {
+                            let word = tbl[(step * 4 + w) * total + idx];
+                            got[w * 4..w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                        if step <= orig.steps as usize {
+                            assert_eq!(got, &cur[..16]);
+                            if step < orig.steps as usize {
+                                sha256_chain_step_scalar(
+                                    &orig.key,
+                                    &cur,
+                                    orig.start_pos + step as u32,
+                                    16,
+                                    &mut next,
+                                );
+                                cur = next;
+                            }
+                        } else {
+                            assert!(got == [0u8; 16] || got == cur[..16]);
+                        }
+                    }
+                }
+                jobs.into_iter().map(|j| j.val).collect()
+            }
+        }
+        for (count, same_key) in [(24usize, true), (32, true), (35, false)] {
+            let mut jobs = make_jobs(count, 16, same_key);
+            for (i, job) in jobs.iter_mut().enumerate() {
+                job.steps = (i % 6) as u32;
+            }
+            // Confirm the batch stays above the AVX-512 density gate so X86V4C uses 32-lane tables.
+            let total_steps: u64 = jobs.iter().map(|j| u64::from(j.steps)).sum();
+            let wide_steps: u64 = jobs
+                .chunks(16)
+                .map(|g| g.iter().map(|j| u64::from(j.steps)).max().unwrap_or(0))
+                .sum();
+            assert!(total_steps * 2 >= wide_steps * 11);
+            check_dispatch(&RunMixedSha256Table(&jobs));
+        }
     }
 
     #[test]
@@ -3032,6 +4108,27 @@ mod tests {
             if w == 512 {
                 assert_eq!(counter, 71);
             }
+        }
+
+        // Fixed prefixes keep W1024 and W2048 grinds short while reaching past the widest 8-lane
+        // batch after an all-miss group. For W2048, the winner has byte 15 == 1 and no lane in its
+        // 8-lane or 3-stream prefilter group has byte 15 == 0, so a broken 8-bit prefilter fails.
+        for (w, s, prefix_word, expected) in [
+            (1024usize, 7200u32, 18248u32, 34u32),
+            (2048, 13300, 68282, 38),
+        ] {
+            let mut grind_prefix = salt_prefix;
+            grind_prefix[..4].copy_from_slice(&prefix_word.to_le_bytes());
+            let counter = RunGrind {
+                base_key: &base_key,
+                salt_prefix: &grind_prefix,
+                n: 16,
+                w,
+                target_sum: s,
+                kind: 2,
+            }
+            .check_first_match();
+            assert_eq!(counter, expected);
         }
     }
 
@@ -3207,6 +4304,35 @@ mod tests {
         check_gear_schedulers(&init, 16);
     }
 
+    /// Equal-length jobs run in full groups. Mixed jobs stay together to share lanes.
+    #[test]
+    fn schedule_groups() {
+        let groups = |jobs: &mut [ChainJob]| {
+            let mut sizes = Vec::new();
+            with_lpt_schedule(jobs, |jobs, active, n_active| {
+                assert_eq!((active.len(), n_active), (jobs.len(), jobs.len()));
+                sizes.push(jobs.len());
+            });
+            sizes
+        };
+
+        // The last group holds the remainder.
+        let mut jobs = make_jobs(2 * UNIFORM_GROUP_JOBS + 8, 16, false);
+        for job in &mut jobs {
+            job.steps = 5;
+        }
+        assert_eq!(
+            groups(&mut jobs),
+            [UNIFORM_GROUP_JOBS, UNIFORM_GROUP_JOBS, 8]
+        );
+        check_gear_schedulers(&jobs, 16);
+
+        // One longer job puts the whole list in a single schedule.
+        jobs[0].steps = 6;
+        assert_eq!(groups(&mut jobs), [jobs.len()]);
+        check_gear_schedulers(&jobs, 16);
+    }
+
     #[test]
     fn sha256_width_handoffs() {
         // W256Balanced verification starts at the signed digit of each chain.
@@ -3261,6 +4387,188 @@ mod tests {
 
         // Run the complete dispatch paths and compare each final node and position.
         check_gear_schedulers(&init, 16);
+
+        // 24 jobs cross both AVX-512 crossovers (32-lane -> 16-lane -> SHA-NI):
+        //   [2x40, 14x24, 8x8] --32x (8 steps)--> [2x32, 14x16] --16x (16 steps)--> [2x16]
+        // Skipping the 32-lane gear would let the 16-lane gear run 8+16+8 steps and leave [8, 8].
+        let mut init24 = make_jobs(24, 16, false);
+        for (i, job) in init24.iter_mut().enumerate() {
+            job.steps = if i < 2 {
+                40
+            } else if i < 16 {
+                24
+            } else {
+                8
+            };
+            job.start_pos = ((i as u32) << 16) | (255 - job.steps);
+        }
+
+        // Drive the 32-lane and 16-lane gears directly to inspect the intermediate handoff.
+        {
+            let mut jobs = init24.clone();
+            let mut active = [0; 24];
+            let count = init_lpt_order(&jobs, &mut active);
+            let mut mid_cache = Sha256MidCache::new([0; 8]);
+            let mut wide = Sha256WordGear::<EmulatedX86V4C, 4, 2, _>::new(
+                EmulatedX86V4C,
+                &mut mid_cache,
+                |mids, blocks| {
+                    sha256::compress_many_x86_v4c_groups::<EmulatedX86V4C, 2>(
+                        EmulatedX86V4C,
+                        mids,
+                        blocks,
+                    )
+                },
+            );
+            let rem32 = run_gear_lpt(
+                &mut wide,
+                &mut jobs,
+                &mut active,
+                count,
+                SHA256_X32_MIN_LIVE,
+            );
+            assert_eq!(rem32, 16);
+            assert_eq!([jobs[active[0]].steps, jobs[active[1]].steps], [32, 32]);
+            for &idx in &active[2..rem32] {
+                assert_eq!(jobs[idx].steps, 16);
+            }
+
+            let mut gear16 = Sha256WordGear::<EmulatedX86V4C, 4, 1, _>::new(
+                EmulatedX86V4C,
+                &mut mid_cache,
+                |mids, blocks| {
+                    sha256::compress_many_x86_v4c_groups::<EmulatedX86V4C, 1>(
+                        EmulatedX86V4C,
+                        mids,
+                        blocks,
+                    )
+                },
+            );
+            let rem16 = run_gear_lpt(
+                &mut gear16,
+                &mut jobs,
+                &mut active,
+                rem32,
+                SHA256_X16_MIN_LIVE,
+            );
+            assert_eq!(rem16, 2);
+            assert_eq!([jobs[active[0]].steps, jobs[active[1]].steps], [16, 16]);
+        }
+
+        // Also assert through Sha256WideGearOp to verify production width selection wires 32-lane.
+        {
+            let mut jobs = init24.clone();
+            let mut active = [0; 24];
+            let count = init_lpt_order(&jobs, &mut active);
+            let rem = EmulatedX86V4C.execute(Sha256WideGearOp {
+                jobs: &mut jobs,
+                active: &mut active,
+                n_active: count,
+                n: 16,
+            });
+            assert_eq!(rem, 2);
+            assert_eq!([jobs[active[0]].steps, jobs[active[1]].steps], [16, 16]);
+        }
+
+        check_gear_schedulers(&init24, 16);
+    }
+
+    #[test]
+    fn simd_digit_diff_checks_every_bit_for_large_w() {
+        // Pack digits from low to high into 16 little-endian bytes with all spare high bits zero.
+        fn pack_digits(bits: usize, digits: &[u16]) -> [u8; 16] {
+            let mut value = 0u128;
+            for (i, &d) in digits.iter().enumerate() {
+                assert!(u32::from(d) < (1u32 << bits));
+                value |= u128::from(d) << (i * bits);
+            }
+            value.to_le_bytes()
+        }
+
+        struct CheckDiff {
+            digest: [u8; 16],
+            w: usize,
+            target_sum: u32,
+        }
+        impl<S: Simd> Operation<S> for &CheckDiff {
+            type Output = (u32, u8);
+            fn portable(self, simd: S) -> Self::Output {
+                let words = [
+                    simd.u32_splat(u32::from_le_bytes(self.digest[0..4].try_into().unwrap())),
+                    simd.u32_splat(u32::from_le_bytes(self.digest[4..8].try_into().unwrap())),
+                    simd.u32_splat(u32::from_le_bytes(self.digest[8..12].try_into().unwrap())),
+                    simd.u32_splat(u32::from_le_bytes(self.digest[12..16].try_into().unwrap())),
+                ];
+                let target = simd.u32_splat(self.target_sum);
+                let hi_ff = simd.u32_splat(0xFFFF_FF00);
+                let zero = simd.u8_splat(0);
+                let diff = simd_digit_diff(simd, &words, self.w, target);
+                let mask = simd_u16_zero_mask(simd, diff, hi_ff, zero);
+                let mut diff_lanes = [0u32; MAX_U32_LANES];
+                simd.u32_store(diff, &mut diff_lanes);
+                let mut mask_lanes = [0u8; MAX_U32_LANES * 4];
+                simd.u8_store(mask, &mut mask_lanes);
+                (diff_lanes[0], mask_lanes[0])
+            }
+        }
+
+        // Exercise word-straddling digits and every spare top bit for W512, W1024, and W2048.
+        let cases: [(usize, usize, u32, &[u16]); 3] = [
+            (
+                512,
+                9,
+                4900,
+                &[511, 511, 511, 511, 511, 511, 511, 511, 511, 301, 0, 0, 0, 0],
+            ),
+            (
+                1024,
+                10,
+                7200,
+                &[1023, 1023, 1023, 1023, 1023, 1023, 1023, 39, 0, 0, 0, 0],
+            ),
+            (
+                2048,
+                11,
+                13_300,
+                &[2047, 2047, 2047, 2047, 2047, 2047, 1018, 0, 0, 0, 0],
+            ),
+        ];
+
+        for (w, bits, target_sum, expected_digits) in cases {
+            let digest = pack_digits(bits, expected_digits);
+            let mut decoded = [0u16; MAX_L];
+            assert_eq!(
+                extract_digits(&digest, 16, w, &mut decoded),
+                Some(target_sum)
+            );
+            assert_eq!(&decoded[..expected_digits.len()], expected_digits);
+            assert_eq!(
+                check_dispatch(&CheckDiff {
+                    digest,
+                    w,
+                    target_sum,
+                }),
+                (0, 0xFF)
+            );
+
+            // Flipping any bit in the 128-bit digest must reject both in scalar and SIMD checks.
+            for bit in 0..128 {
+                let mut mutated = digest;
+                mutated[bit / 8] ^= 1 << (bit % 8);
+                assert_ne!(
+                    extract_digits(&mutated, 16, w, &mut decoded),
+                    Some(target_sum),
+                    "w={w} bit={bit} must not stay admissible"
+                );
+                let (diff, mask) = check_dispatch(&CheckDiff {
+                    digest: mutated,
+                    w,
+                    target_sum,
+                });
+                assert_ne!(diff, 0, "w={w} bit={bit} simd_digit_diff must be non-zero");
+                assert_eq!(mask, 0, "w={w} bit={bit} simd_u16_zero_mask must reject");
+            }
+        }
     }
 
     #[test]
@@ -3271,7 +4579,11 @@ mod tests {
             .test(|u| {
                 // Expand a short fuzz input into a full batch, including the heap schedule.
                 let n = *u.choose(&[16usize, 24, 32])?;
-                let w = if n == 16 { 512 } else { 256 };
+                let w = if n == 16 {
+                    *u.choose(&[16u32, 256, 512, 1024, 2048])?
+                } else {
+                    256
+                };
                 let count = u.int_in_range(0usize..=132)?;
                 let same_key: bool = u.arbitrary()?;
                 let mut rng = TestRng::new(u.arbitrary()?);
@@ -3285,7 +4597,7 @@ mod tests {
                     }
                     let mut val = [0u8; MAX_N];
                     rng.fill_bytes(&mut val[..n]);
-                    let steps = rng.next_u32() % 33;
+                    let steps = rng.next_u32() % w.min(33);
                     let pos = rng.next_u32() % (w - steps);
                     jobs.push(ChainJob {
                         key,

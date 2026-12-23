@@ -15,6 +15,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_cryptography::{
     Blake3, ChaCha20Poly1305, Signer as _, ed25519, secp256r1::standard as secp256r1,
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Runner as _, Sink as _, Spawner as _, Stream as _, Supervisor as _, deterministic,
     mocks,
@@ -360,7 +361,12 @@ fn upgrader(owner: Owner, name: Name, held: Held) -> Handshake {
             identity = identity.with::<Blake3>(secp256r1_signer(owner, index), X25519);
         }
     }
-    Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
+    Cups::new(Sake::new(
+        identity,
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+        Sequential,
+    ))
 }
 
 /// Makes the suites peer sets register: the entries of a handshake that holds every

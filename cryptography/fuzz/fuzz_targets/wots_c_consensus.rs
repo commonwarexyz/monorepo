@@ -670,7 +670,7 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     zero_count[..4].fill(0);
     assert!(EpochCommitment::<V::Digest>::decode(Copying(zero_count.as_slice())).is_err());
     assert!(light.verify_proof(subject, &cert, &proof, &strategy));
-    let proof = CertificateProof::<ed25519::PublicKey, V::Digest, Epoch>::decode_cfg(
+    let proof = CertificateProof::<ed25519::PublicKey, V, Epoch>::decode_cfg(
         proof.encode(),
         &light.proof_codec_config(),
     )
@@ -707,8 +707,8 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
             let current = &corrupted.proof.signers[0];
             let mut path = current.roots_path().to_vec();
             let mut bytes = path[0].as_ref().to_vec();
-            bytes[usize::from(input.edit_index) % V::Digest::SIZE] ^= input.mask;
-            path[0] = V::Digest::decode(Copying(bytes.as_slice())).unwrap();
+            bytes[usize::from(input.edit_index) % PublicKey::<V>::SIZE] ^= input.mask;
+            path[0] = PublicKey::<V>::decode(Copying(bytes.as_slice())).unwrap();
             corrupted.proof.signers[0] =
                 SignerProof::new(current.identity.clone(), current.label, path).unwrap();
         }
@@ -949,10 +949,7 @@ where
             assert!(light.verify_proof(subject, &cert, &proof, &Sequential));
             match input.codec {
                 4 => {
-                    check_arbitrary::<SignerProof<ed25519::PublicKey, V::Digest, Epoch>>(
-                        &(),
-                        input,
-                    );
+                    check_arbitrary::<SignerProof<ed25519::PublicKey, V, Epoch>>(&(), input);
                     if let Some(signer) = probe(&proof.signers[0], &(), input) {
                         let mut changed = proof.clone();
                         changed.signers[0] = signer;
@@ -963,7 +960,7 @@ where
                     }
                 }
                 5 => {
-                    check_arbitrary::<CertificateProof<ed25519::PublicKey, V::Digest, Epoch>>(
+                    check_arbitrary::<CertificateProof<ed25519::PublicKey, V, Epoch>>(
                         &MAX_ARBITRARY_PARTICIPANTS,
                         input,
                     );

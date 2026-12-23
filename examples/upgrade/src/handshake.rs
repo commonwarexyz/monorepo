@@ -20,8 +20,26 @@ mod traffic;
 
 #[cfg(test)]
 use traffic::ObservedReceiver;
+
+/// Logs WOTS+C traffic after the stream authenticates each record.
 #[cfg(not(test))]
-type ObservedReceiver<R> = R;
+pub struct ObservedReceiver<R> {
+    inner: R,
+    wots_peer: Option<PublicKey>,
+}
+
+#[cfg(not(test))]
+impl<R: commonware_stream::Receiver> commonware_stream::Receiver for ObservedReceiver<R> {
+    type Error = R::Error;
+
+    async fn recv(&mut self) -> Result<commonware_runtime::IoBufs, Self::Error> {
+        let message = self.inner.recv().await?;
+        if let Some(peer) = &self.wots_peer {
+            tracing::debug!(%peer, bytes = message.len(), "received WOTS+C message");
+        }
+        Ok(message)
+    }
+}
 
 /// The latest handshake between two nodes: the node that completed it, its peer, and the suite
 /// of the peer it ran under.
@@ -194,6 +212,11 @@ impl Observed {
         };
         #[cfg(test)]
         let receiver = self.connections.observe(receiver, &completed, own, &suite);
+        #[cfg(not(test))]
+        let receiver = ObservedReceiver {
+            inner: receiver,
+            wots_peer: (completed.era == Some(Era::WotsC)).then(|| completed.peer.clone()),
+        };
         self.connections.record(completed, suite);
         receiver
     }

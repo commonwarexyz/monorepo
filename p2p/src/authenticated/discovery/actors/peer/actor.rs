@@ -367,6 +367,7 @@ mod tests {
         ed25519::{PrivateKey, PublicKey, Signature as Ed25519Signature},
     };
     use commonware_macros::select;
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks, reschedule,
         telemetry::metrics::MetricsExt as _,
@@ -1269,6 +1270,7 @@ mod tests {
             Identity::new(name).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(10),
             Duration::from_secs(10),
+            Sequential,
         );
         let remote = Timeout::new(
             Cups::<_, ChaCha20Poly1305>::new(remote),
