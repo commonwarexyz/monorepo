@@ -125,7 +125,8 @@ fn main() {
     let Command::Validator(args) = cli.command;
     assert!(
         u16::try_from(args.validators).is_ok_and(config::supports_validators),
-        "validators must be at least 4 and fit the Reed-Solomon coder of the coding marshal"
+        "the coding marshal does not support {} validators",
+        args.validators
     );
     assert!(
         args.index < args.validators + args.observers,

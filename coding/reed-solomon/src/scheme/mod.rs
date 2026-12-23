@@ -120,6 +120,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
     type CheckedShard = CheckedShard<H>;
     type Error = Error;
 
+    fn supports(config: &Config) -> bool {
+        counts(config).is_ok()
+    }
+
     /// Bounds the serialized shard, including its index and longest possible proof.
     ///
     /// # Panics

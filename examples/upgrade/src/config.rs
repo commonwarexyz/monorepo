@@ -9,12 +9,13 @@
 //!                    --> Plan::peer_sets --> Network::peer_set for each registered era
 //! ```
 
+use crate::types::CodingScheme;
 pub use crate::types::{Dissemination, Era};
+use commonware_coding::Scheme as _;
 use commonware_consensus::{
-    simplex::{marshal::coding::types::coding_config_for_participants, scheme},
+    simplex::{marshal::coding::types::try_coding_config_for_participants, scheme},
     types::{Epoch, FixedEpocher},
 };
-use commonware_cryptography::reed_solomon::Encoder;
 use commonware_cryptography_fn_dsa::{self as fn_dsa, FnDsa512};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
@@ -122,17 +123,9 @@ pub const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
 pub const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 
 /// Returns whether the coding marshal can erasure code blocks for `validators` voters.
-///
-/// Coding needs at least four voters, and the Reed-Solomon coder bounds the shard counts.
 pub fn supports_validators(validators: u16) -> bool {
-    if validators < 4 {
-        return false;
-    }
-    let coding = coding_config_for_participants(validators);
-    Encoder::supports(
-        usize::from(coding.minimum_shards.get()),
-        usize::from(coding.extra_shards.get()),
-    )
+    try_coding_config_for_participants(validators)
+        .is_some_and(|config| CodingScheme::supports(&config))
 }
 
 /// When the network changes its cryptography. Every node must hold the same plan.
@@ -377,13 +370,12 @@ mod tests {
         })
     }
 
-    /// Checks that the validator count stays within what the coding marshal supports.
+    /// Checks that a committee must be large enough for the coding marshal and small enough for
+    /// the coding scheme.
     #[test]
-    fn validators_fit_the_coder() {
-        assert!(!supports_validators(3));
+    fn supported_validators() {
+        assert!(!supports_validators(0));
         assert!(supports_validators(4));
-        assert!(supports_validators(49_153));
-        assert!(!supports_validators(49_154));
         assert!(!supports_validators(u16::MAX));
     }
 

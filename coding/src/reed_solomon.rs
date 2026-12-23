@@ -1319,6 +1319,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
     type CheckedShard = CheckedChunk<H>;
     type Error = Error;
 
+    fn supports(config: &Config) -> bool {
+        Counts::new(config).is_ok()
+    }
+
     /// Returns an upper bound on the encoded size of any chunk [`Scheme::encode`] produces under
     /// `config` from at most `data` bytes.
     ///
@@ -3360,6 +3364,31 @@ mod tests {
             )
             .is_err()
         )
+    }
+
+    /// `supports` accepts exactly the shard counts that `encode` and `decode` accept.
+    #[rstest]
+    #[case::smallest(1, 1, true)]
+    // With 16385 original shards, the backend supports at most 32768 recovery shards.
+    #[case::most_recovery(16385, 32768, true)]
+    #[case::beyond_backend(16385, 32769, false)]
+    // The backend supports these counts, but their total exceeds `u16::MAX`.
+    #[case::beyond_total(4096, 61440, false)]
+    #[case::largest(u16::MAX, u16::MAX, false)]
+    fn test_supports(#[case] min: u16, #[case] extra: u16, #[case] supported: bool) {
+        let config = Config {
+            minimum_shards: NZU16!(min),
+            extra_shards: NZU16!(extra),
+        };
+        assert_eq!(RS::supports(&config), supported);
+        assert_eq!(
+            RS::encode(&config, [].as_slice(), &STRATEGY).is_ok(),
+            supported
+        );
+
+        // Decoding checks the counts before it looks for shards.
+        let decoded = RS::decode(&config, &Sha256Digest::EMPTY, [].iter(), &STRATEGY);
+        assert_eq!(matches!(decoded, Err(Error::NotEnoughChunks)), supported);
     }
 
     #[test]
