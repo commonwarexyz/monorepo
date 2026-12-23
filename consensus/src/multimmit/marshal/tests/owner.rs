@@ -6,24 +6,27 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Bridge, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
+            Bridge, Config, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
+            config::MIN_BACKLOG_RECORDS,
             input::{Feed, Message},
             wire,
         },
-        types::genesis_history,
+        types::{BlockRef, ChainId, TipRecord, genesis_history},
     },
-    types::View,
+    types::{Height, View},
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _, deterministic,
+    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    buffer::paged::CacheRef,
+    deterministic,
     mocks::{PendingSyncs, drive_pending_syncs, release_pending_syncs},
     telemetry::metrics::metric_sum,
 };
-use commonware_utils::{NZU64, NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
+use commonware_utils::{NZU16, NZU64, NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
 use futures::FutureExt as _;
 use std::{
     num::NonZeroU16,
@@ -1112,6 +1115,45 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
 }
 
 #[test]
+fn a_valid_backlog_carries_the_records_it_must() {
+    runner(43).start(|context| async move {
+        let script = Script::new(43);
+        let config = |limits| {
+            let cache = CacheRef::new(NZU16!(1024), NZUsize!(1));
+            let protocol = &script.committee.config;
+            Config::<D, ()>::new(protocol, "marshal".into(), cache, ()).with_limits(limits)
+        };
+
+        // Small blocks leave the smallest budgets.
+        let limits = Limits::for_block_bytes(NZUsize!(512)).within_memory(NZUsize!(1));
+        assert_eq!(
+            config(limits).validate::<S>(),
+            Err(ConfigError::ResponseTooSmall)
+        );
+        let sized = config(limits).within_memory::<S>(NZUsize!(1));
+        assert_eq!(sized.validate::<S>(), Ok(()));
+        let mut limits = sized.limits;
+        let budget = limits.max_record_backlog_bytes.get();
+        limits.max_record_backlog_bytes = NZUsize!(budget - 1);
+        assert_eq!(
+            config(limits).validate::<S>(),
+            Err(ConfigError::RecordBacklogTooSmall)
+        );
+
+        // The feed takes that many of the largest records.
+        let tips = (0..CHAINS as u32)
+            .map(|chain| BlockRef::new(ChainId::new(chain), Height::new(u64::MAX), D::EMPTY))
+            .collect();
+        let record = Arc::new(TipRecord::at_tips(D::EMPTY, tips).unwrap());
+        let feed = Feed::<S, D>::new(&context, CHAINS, budget);
+        for view in 1..=MIN_BACKLOG_RECORDS as u64 {
+            let report = accepted(View::new(view), &record);
+            assert_eq!(feed.lane.report(report), Feedback::Ok);
+        }
+    });
+}
+
+#[test]
 fn closing_the_feed_releases_queued_records_while_reporters_survive() {
     runner(42).start(|context| async move {
         let mut script = Script::new(42);
@@ -1134,15 +1176,21 @@ fn closing_the_feed_releases_queued_records_while_reporters_survive() {
 }
 
 #[test]
-fn an_oversized_record_panics_and_closes_the_reporter() {
+fn a_full_record_backlog_panics_and_closes_the_reporter() {
     let cause = panic_cause(|| {
         runner(46).start(|context| async move {
             let mut harness = Harness::new(context, 46, 1).await;
-            harness.limits.max_record_backlog_bytes = NZUsize!(1);
+            let largest = TipRecord::<D>::max_encode_size(harness.script.codec()).unwrap();
+            let budget = MIN_BACKLOG_RECORDS * largest;
+            harness.limits.max_record_backlog_bytes = NZUsize!(budget);
             harness.start(0).await;
             let mut mailbox = harness.mailbox(0);
             let view = harness.script.certify([1, 0]);
-            assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
+            let mut held = 0;
+            while mailbox.report(view.accepted()) == Feedback::Ok {
+                held += view.history.encode_size();
+            }
+            assert!(held <= budget && held + view.history.encode_size() > budget);
             assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
             let _ = (&mut harness.nodes[0].as_mut().unwrap().marshal).await;
         });

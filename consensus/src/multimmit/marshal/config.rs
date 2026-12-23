@@ -46,7 +46,8 @@ pub struct Limits {
     /// limits concurrent verification of certificates fetched through the mailbox.
     pub max_serving: NonZeroUsize,
     /// Bytes of history records waiting in the consensus feed. Marshal fails when the backlog
-    /// exceeds this bound, since dropping a record would lose a link of the history.
+    /// exceeds this bound, since dropping a record would lose a link of the history. Must fit 512
+    /// records, so one slow append cannot stop marshal.
     pub max_record_backlog_bytes: NonZeroUsize,
     /// Blocks per storage segment, fixed when the namespace is created.
     pub blocks_per_segment: NonZeroU64,
@@ -69,6 +70,10 @@ const DEFAULT_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
 
 /// Number of journal writers: the custody and bulk block streams and the proofs log.
 const WRITERS: usize = 3;
+
+/// History records the backlog must carry at least, about one per view. A smaller backlog could
+/// fill during one slow append and stop marshal.
+pub(super) const MIN_BACKLOG_RECORDS: usize = 512;
 
 impl Limits {
     /// Returns the default bounds for blocks of at most `max_block_bytes`, sized by
@@ -107,13 +112,20 @@ impl Limits {
     /// each. Each budget holds at least what one block or one response needs. A budget raised to
     /// that floor takes it from the others in proportion, so the bound is exceeded only when the
     /// fixed parts and the floors alone exceed `memory_bytes`.
-    pub fn within_memory(mut self, memory_bytes: NonZeroUsize) -> Self {
+    pub fn within_memory(self, memory_bytes: NonZeroUsize) -> Self {
+        self.sized(memory_bytes, 0)
+    }
+
+    /// Sizes the memory budgets as [`Self::within_memory`] does, with a record backlog of at
+    /// least `backlog` bytes.
+    fn sized(mut self, memory_bytes: NonZeroUsize, backlog: usize) -> Self {
         let block = self.max_block_bytes.get();
         let share = memory_bytes.get().saturating_sub(self.fixed_memory());
 
         // Budgets in order: hot bodies, fetches, staged blocks and the record backlog.
         let weights = [3, 3, 1, 1];
-        let floors = [block, self.max_response_bytes.get(), block, block];
+        let response = self.max_response_bytes.get();
+        let floors = [block, response, block, block.max(backlog)];
         let mut sizes = floors;
         let mut floored = [false; 4];
 
@@ -204,6 +216,11 @@ impl Limits {
     }
 }
 
+/// Returns the smallest record backlog an epoch may run with, or `None` when it overflows.
+fn min_backlog_bytes<D: Digest>(codec: CodecConfig) -> Option<usize> {
+    TipRecord::<D>::max_encode_size(codec)?.checked_mul(MIN_BACKLOG_RECORDS)
+}
+
 /// Configuration of one marshal instance (one epoch).
 pub struct Config<D: Digest, C> {
     /// Validated epoch definition shared with consensus.
@@ -235,6 +252,9 @@ pub enum ConfigError {
     /// Fetches cannot carry one maximum-size block.
     #[error("the fetch budget cannot carry one maximum-size block")]
     FetchTooSmall,
+    /// The record backlog cannot carry the history records of 512 views.
+    #[error("the record backlog cannot carry the history records of 512 views")]
+    RecordBacklogTooSmall,
 }
 
 impl<D: Digest, C> Config<D, C> {
@@ -257,6 +277,19 @@ impl<D: Digest, C> Config<D, C> {
     /// Replaces the resource bounds.
     pub const fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Raises the response limit to what the epoch's committee needs with the signature suite
+    /// `S`, then sizes the memory budgets as [`Limits::within_memory`] does, with a record
+    /// backlog that validates.
+    pub fn within_memory<S: Scheme>(mut self, memory_bytes: NonZeroUsize) -> Self {
+        let codec = self.protocol.codec_config();
+        if let Some(proof) = codec.max_proof_bytes::<S, D>() {
+            self.limits.max_response_bytes = self.limits.max_response_bytes.max(proof);
+        }
+        let backlog = min_backlog_bytes::<D>(codec).unwrap_or(usize::MAX);
+        self.limits = self.limits.sized(memory_bytes, backlog);
         self
     }
 
@@ -285,6 +318,10 @@ impl<D: Digest, C> Config<D, C> {
         }
         if limits.max_fetch_bytes < limits.max_block_bytes {
             return Err(ConfigError::FetchTooSmall);
+        }
+        let backlog = min_backlog_bytes::<D>(self.protocol.codec_config());
+        if backlog.is_none_or(|bytes| limits.max_record_backlog_bytes.get() < bytes) {
+            return Err(ConfigError::RecordBacklogTooSmall);
         }
         Ok(())
     }
