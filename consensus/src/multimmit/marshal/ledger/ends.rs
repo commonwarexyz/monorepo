@@ -220,18 +220,17 @@ impl<D: Digest> Ends<D> {
         }
 
         // A restart can resume exactly at this endpoint. Record it only if the index and
-        // every chain height still match and the cut has not already been recorded.
+        // every chain height still match.
         let close = (through.index() == view.delivered_index()
             && view.stands_at(through.emitted())
-            && exact
-            && view.index.cut_of(&id).is_none())
-        .then(|| Closed {
-            history: entry.history,
-            entry: CutEntry {
-                lqc: id,
-                boundary: view.delivered.to_vec(),
-            },
-        });
+            && exact)
+            .then(|| Closed {
+                history: entry.history,
+                entry: CutEntry {
+                    lqc: id,
+                    boundary: view.delivered.to_vec(),
+                },
+            });
         Projected::Settled(close)
     }
 
@@ -243,7 +242,7 @@ impl<D: Digest> Ends<D> {
         // Forget the ends delivery has passed, since it never stands at them again.
         self.waiting = self.waiting.split_off(&index);
         ends.into_iter()
-            .filter(|(lqc, _, emitted)| view.stands_at(emitted) && view.index.cut_of(lqc).is_none())
+            .filter(|(_, _, emitted)| view.stands_at(emitted))
             .map(|(lqc, history, _)| Closed {
                 history,
                 entry: CutEntry {

@@ -263,16 +263,12 @@ where
         true
     }
 
-    /// Queues the ends of newly indexed L-QCs whose history the order already opened.
+    /// Queues the ends of newly indexed L-QCs whose history the order already opened, and cancels
+    /// the walk once its target is connected.
     pub(super) fn on_indexed(&mut self, lqcs: &[CertificateId<H::Digest>]) {
         self.ends.indexed(lqcs, self.proofs.index());
-    }
-
-    /// Cancels the walk once its target connects to the stored chain.
-    pub(super) fn on_connected(&mut self, connected: &[H::Digest]) {
         if let Some(walk) = &self.walk
-            && (self.proofs.index().ordinal(&walk.target).is_some()
-                || connected.contains(&walk.target))
+            && self.proofs.index().ordinal(&walk.target).is_some()
         {
             self.cancel_walk();
         }
@@ -450,8 +446,11 @@ where
     }
 
     /// Feeds the order toward `target`, opening no record past an ordinal whose L-QCs' ends
-    /// are not all projected.
+    /// are not all projected, and none while a window of cut entries waits to become durable.
     fn feed_toward(&mut self, target: &Target<H::Digest>) -> Feed {
+        if self.proofs.pending_cuts() >= self.order.capacity() {
+            return Feed::Ahead;
+        }
         let proofs = &self.proofs;
         let records = &self.records;
         let ends = &self.ends;

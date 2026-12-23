@@ -22,6 +22,7 @@ pub(crate) struct Metrics {
     pub(crate) held_lqcs: Depth,
     /// Finality facts held in memory.
     pub(crate) held_facts: Depth,
+    pub(crate) held_cuts: Depth,
     /// Outstanding resolver requests.
     pub(crate) inflight_requests: Depth,
     /// Replies awaiting completion across all public request classes.
@@ -114,6 +115,11 @@ impl Metrics {
             held_records: Depth::new(context, "held_records", "history records in memory"),
             held_lqcs: Depth::new(context, "held_lqcs", "L-QCs in memory"),
             held_facts: Depth::new(context, "held_facts", "L-QC finality facts in memory"),
+            held_cuts: Depth::new(
+                context,
+                "held_cuts",
+                "cuts opened and not acknowledged, and cut entries not durable",
+            ),
             inflight_requests: Depth::new(
                 context,
                 "inflight_requests",
