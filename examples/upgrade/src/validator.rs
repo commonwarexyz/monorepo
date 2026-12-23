@@ -37,7 +37,7 @@ use commonware_p2p::{
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, Handle, Metrics, Network as RNetwork, Resolver, Spawner, Storage,
+    Clock, Handle, Metrics, Network as RNetwork, Resolver, Storage, Strategizer,
     buffer::paged::CacheRef,
 };
 use commonware_storage::{archive::prunable, translator::TwoCap};
@@ -48,7 +48,7 @@ use commonware_utils::{
 };
 use futures::{FutureExt as _, future::Shared};
 use rand_core::CryptoRng;
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 use tracing::{info, warn};
 
 /// What one node runs with.
@@ -64,6 +64,10 @@ pub struct Config {
 
     /// Log that receives every handshake the node completes.
     pub connections: Connections,
+
+    /// Threads in the pool that every actor of the node runs its heavy work on. With one, that work
+    /// runs on the task that needs it.
+    pub compute_threads: NonZeroUsize,
 
     #[cfg(test)]
     pub(crate) pause: Option<(crate::tests::Cut, oneshot::Sender<()>)>,
@@ -89,7 +93,7 @@ pub struct Started {
 /// Stopping the task stops every actor of the node.
 pub fn start<E>(context: E, config: Config) -> (Handle<()>, oneshot::Receiver<Started>)
 where
-    E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
+    E: Strategizer + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
 {
     let (started, receiver) = oneshot::channel();
     let handle = context.spawn(move |context| run(context, config, started));
@@ -159,13 +163,14 @@ fn archive_config<C>(
 #[boxed]
 async fn run<E>(context: E, config: Config, started: oneshot::Sender<Started>)
 where
-    E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
+    E: Strategizer + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
 {
     let Config {
         keys,
         network,
         listen,
         connections,
+        compute_threads,
         #[cfg(test)]
         pause,
     } = config;
@@ -177,7 +182,8 @@ where
     // Start the network. It holds the keys and registry entries of every era from the start,
     // and the tracked peer sets select the ones each connection runs.
     let participants = u32::try_from(network.validators.len()).expect("validators must fit in u32");
-    let handshake = keys.handshake();
+    let strategy = context.strategy(compute_threads);
+    let handshake = keys.handshake(strategy.clone());
     let entries = Entries::new(&handshake);
     let mut p2p_config = lookup::Config::local(
         Observed::new(handshake, &network, connections),
@@ -232,7 +238,7 @@ where
             codec_config: (),
             peer_provider: oracle.clone(),
             blocker: oracle.clone(),
-            strategy: Sequential,
+            strategy: strategy.clone(),
         },
     );
     let broadcast_handle = broadcast_engine.start(broadcast_network);
@@ -260,7 +266,7 @@ where
             verifier_provider: coding_provider.clone(),
             blocker: oracle.clone(),
             block_codec_config: (),
-            strategy: Sequential,
+            strategy: strategy.clone(),
             mailbox_size: MAILBOX_SIZE,
             peer_buffer_size: NZUsize!(16),
             records: NZUsize!(16),
@@ -308,7 +314,7 @@ where
             block_codec_config: (),
             max_repair: NZUsize!(10),
             max_pending_acks: NZUsize!(1),
-            strategy: Sequential,
+            strategy: strategy.clone(),
         },
     )
     .await;
@@ -335,6 +341,7 @@ where
             standard_application,
             #[cfg(test)]
             pause,
+            strategy: strategy.clone(),
             page_cache: page_cache.clone(),
             partition_prefix: partition_prefix.clone(),
         },
@@ -384,7 +391,7 @@ where
                 block_codec_config: (),
                 max_repair: NZUsize!(10),
                 max_pending_acks: NZUsize!(1),
-                strategy: Sequential,
+                strategy: strategy.clone(),
             },
         )
         .await;
@@ -397,7 +404,7 @@ where
                 marshal: coding_marshal.clone(),
                 shards: shards_mailbox.clone(),
                 verifier_provider: coding_provider,
-                strategy: Sequential,
+                strategy,
                 epocher,
             },
         );

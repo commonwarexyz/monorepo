@@ -223,6 +223,11 @@ An epoch is 40 blocks. The five upgrades start at epochs 2, 6, 10, 14 and 18. Us
 `--ml-kem-1024-epoch` and `--wots-c-epoch` to change the schedule. Use the same
 values on every node.
 
+Each node runs its heavy work on a pool of two threads, such as checking signatures and rebuilding
+blocks from shards. Use `--compute-threads` to change it. The pool learns how long each kind of work
+takes, and the signature schemes differ in cost. Each consensus engine therefore learns on its own,
+and so does each handshake configuration.
+
 With the default schedule, start the observer before the validators enter epoch 13.
 It follows the chain without voting and syncs every block from genesis.
 
