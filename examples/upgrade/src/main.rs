@@ -83,6 +83,11 @@ struct Validator {
     #[arg(long, default_value = "14")]
     ml_kem_1024_epoch: NonZeroU64,
 
+    /// First epoch with SLH-DSA identities, WOTS+C votes and SIPS records.
+    /// It must exceed `ml_kem_1024_epoch`.
+    #[arg(long, default_value = "18")]
+    wots_c_epoch: NonZeroU64,
+
     /// Directory that holds the storage of every node.
     #[arg(long, default_value = "./data")]
     storage_dir: PathBuf,
@@ -107,6 +112,7 @@ impl Validator {
                 self.fn_dsa_epoch.get(),
                 self.rekeyed_epoch.get(),
                 self.ml_kem_1024_epoch.get(),
+                self.wots_c_epoch.get(),
             ],
         );
         validator::Config {

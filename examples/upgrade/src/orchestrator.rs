@@ -356,6 +356,7 @@ where
                     warn!(%height, "standard boundary unavailable");
                     return;
                 };
+                self.schemes.wots_c.set_boundary(block.digest());
                 let anchor = self
                     .network
                     .coding_anchor(block.digest(), height, block.inner().timestamp)
@@ -646,6 +647,22 @@ where
                     floor,
                     self.schemes.rekeyed.clone(),
                     Certificate::Rekeyed,
+                    application.clone(),
+                    channels,
+                )
+                .await
+            }
+            (Committee::WotsC, Some((floor, application))) => {
+                self.engine::<Blake3, _, _, _, _>(
+                    epoch,
+                    floor,
+                    self.schemes
+                        .wots_c
+                        .scheme(epoch)
+                        .expect("WOTS+C epochs follow the coding handoff")
+                        .as_ref()
+                        .clone(),
+                    Certificate::WotsC,
                     application.clone(),
                     channels,
                 )

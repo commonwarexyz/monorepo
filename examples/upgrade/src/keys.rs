@@ -20,15 +20,18 @@ use commonware_cryptography::{
     },
     certificate::{ConstantProvider, indexed},
     ed25519,
+    handshake::sake::authentication::Authentication,
 };
 use commonware_cryptography_ml_kem::MlKem1024;
+use commonware_cryptography_slh_dsa::{self as slh_dsa, SlhDsaSha2_128f};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
 use commonware_stream::{
-    Entry as _, SakeCups, SakeCupsSuite,
-    cups::{self, Cups},
+    Entry as _, SakeSips, cups,
     sake::{self, Sake},
+    sips,
 };
+use commonware_stream_wots_c::Chains;
 use commonware_utils::{
     TryFromIterator as _,
     ordered::{BiMap, Map},
@@ -39,11 +42,17 @@ use std::{hash::Hash, net::SocketAddr, sync::Arc};
 /// BLS12-381 key a validator signs classical certificates with.
 pub type BlsPublicKey = <MinSig as Variant>::Public;
 
-/// How to connect to one peer: the key it must hold, and the handshake and record to run.
-pub type Suite = SakeCupsSuite;
+/// SLH-DSA-SHA2-128f identity that authenticates the WOTS+C chain keys in SAKE.
+pub type SlhPublicKey = slh_dsa::PublicKey<SlhDsaSha2_128f>;
 
-/// Upgrader that connects to each peer under the [Suite] a peer set registers for it.
-pub type Handshake = SakeCups<PublicKey, ChaCha20Poly1305>;
+/// Signing key for the SLH-DSA stream identity and the consensus fallback.
+pub type SlhPrivateKey = slh_dsa::PrivateKey<SlhDsaSha2_128f>;
+
+/// Credentials one peer set assigns to a node.
+pub type Suite = sips::Suite;
+
+/// Transport that serves the entries of all six eras.
+pub type Handshake = SakeSips<PublicKey, ChaCha20Poly1305, Chains>;
 
 /// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
 const ML_DSA_SCHEME: u8 = 0;
@@ -54,7 +63,10 @@ const FN_DSA_SCHEME: u8 = 1;
 /// SAKE V2 scheme byte of the FN-DSA-512 and ML-KEM-1024 entry.
 const ML_KEM_1024_SCHEME: u8 = 2;
 
-/// Private keys of one node. It holds all of them from the start.
+/// SAKE V2 scheme byte of the SLH-DSA and WOTS+C entry.
+const WOTS_C_SCHEME: u8 = 3;
+
+/// Long-term keys of one node. WOTS+C vote keys are derived separately for each epoch.
 ///
 /// ```text
 ///   key           names the node   handshake            certificates
@@ -63,6 +75,7 @@ const ML_KEM_1024_SCHEME: u8 = 2;
 ///   ML-DSA-65     -                MlDsa                MlDsa
 ///   FN-DSA-512    -                FnDsa                FnDsa
 ///   FN-DSA-512'   -                Rekeyed, MlKem1024   Rekeyed, MlKem1024
+///   SLH-DSA       -                WotsC                WotsC fallback
 /// ```
 #[derive(Clone)]
 pub struct Keys {
@@ -80,22 +93,26 @@ pub struct Keys {
 
     /// FN-DSA-512 key of [Era::Rekeyed] and [Era::MlKem1024].
     pub rekeyed: FnDsaPrivateKey,
+
+    /// SLH-DSA identity for [Era::WotsC].
+    pub slh_dsa: SlhPrivateKey,
 }
 
 impl Keys {
-    /// Derives the five keys of a node from `seed`.
+    /// Derives the keys of a node from `seed`.
     ///
     /// # Warning
     ///
     /// Anyone who knows the seed knows the keys. Use this only in examples and tests.
     pub fn from_seed(seed: u64) -> Self {
-        let mut fn_dsa = StdRng::seed_from_u64(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
         Self {
             identity: ed25519::PrivateKey::from_seed(seed),
             bls: Private::random(StdRng::seed_from_u64(seed)),
             ml_dsa: MlDsaPrivateKey::from_seed(seed),
-            fn_dsa: FnDsaPrivateKey::random(&mut fn_dsa),
-            rekeyed: FnDsaPrivateKey::random(&mut fn_dsa),
+            fn_dsa: FnDsaPrivateKey::random(&mut rng),
+            rekeyed: FnDsaPrivateKey::random(&mut rng),
+            slh_dsa: SlhPrivateKey::random(&mut rng),
         }
     }
 
@@ -107,11 +124,11 @@ impl Keys {
             ml_dsa: self.ml_dsa.public_key(),
             fn_dsa: self.fn_dsa.public_key(),
             rekeyed: self.rekeyed.public_key(),
+            slh_dsa: self.slh_dsa.public_key(),
         }
     }
 
-    /// Registers each handshake key with the KEM and transcript hasher of every entry that
-    /// uses the key ([Entries]).
+    /// Registers all SAKE credentials under the same peer name.
     ///
     /// ```text
     ///   key           key exchange              transcript   entry (scheme byte)
@@ -119,15 +136,18 @@ impl Keys {
     ///   ML-DSA-65     ML-KEM-768                SHA3-256     SAKE V2 (0)
     ///   FN-DSA-512    ML-KEM-768                SHA3-256     SAKE V2 (1)
     ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SHA3-256     SAKE V2 (1), SAKE V2 (2)
+    ///   SLH-DSA       WOTS+C chain keys         BLAKE3       SAKE V2 (3)
     /// ```
     pub fn handshake(&self) -> Handshake {
+        // Register both FN-DSA keys before peers begin rotating.
         let identity = sake::Identity::new(self.identity.public_key())
             .with::<Blake3>(self.identity.clone(), sake::X25519)
             .with::<Sha3_256>(self.ml_dsa.clone(), KEM)
             .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), KEM)
-            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
-        Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
+            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024)
+            .with::<Blake3>(self.slh_dsa.clone(), Authentication::<Chains>::default());
+        Handshake::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
     }
 }
 
@@ -148,27 +168,32 @@ pub struct Identity {
 
     /// FN-DSA-512 key of [Era::Rekeyed] and [Era::MlKem1024].
     pub rekeyed: FnDsaPublicKey,
+
+    /// SLH-DSA identity for [Era::WotsC].
+    pub slh_dsa: SlhPublicKey,
 }
 
 /// Each peer set registers its members under one entry. The entry fixes the public key type,
 /// key exchange, transcript hasher and record protocol for every connection in the set.
 ///
 /// ```text
-///   entry         SAKE    key type     KEM           transcript   CUPS   eras
-///   classical     V0      Ed25519      X25519        BLAKE3       V0     Classical
-///   ml_dsa        V2(0)   ML-DSA-65    ML-KEM-768    SHA3-256     V1     MlDsa
-///   fn_dsa        V2(1)   FN-DSA-512   ML-KEM-768    SHA3-256     V1     FnDsa, Rekeyed
-///   ml_kem_1024   V2(2)   FN-DSA-512   ML-KEM-1024   SHA3-256     V1     MlKem1024
+///   entry         scheme  key type     exchange      transcript   records   eras
+///   classical     -       Ed25519      X25519        BLAKE3       CUPS V0   Classical
+///   ml_dsa        0       ML-DSA-65    ML-KEM-768    SHA3-256     CUPS V1   MlDsa
+///   fn_dsa        1       FN-DSA-512   ML-KEM-768    SHA3-256     CUPS V1   FnDsa, Rekeyed
+///   ml_kem_1024   2       FN-DSA-512   ML-KEM-1024   SHA3-256     CUPS V1   MlKem1024
+///   wots_c        3       SLH-DSA      WOTS+C keys   BLAKE3       SIPS      WotsC
 /// ```
 ///
 /// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
 /// under the entry of [Era::FnDsa], and [Era::MlKem1024] moves those keys to a new entry.
 #[derive(Clone, Debug)]
 pub struct Entries {
-    classical: cups::Entry<sake::Keyed<PublicKey, sake::X25519>>,
-    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
-    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
-    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
+    classical: sips::Entry<sake::Keyed<PublicKey, sake::X25519>>,
+    ml_dsa: sips::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
+    fn_dsa: sips::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
+    ml_kem_1024: sips::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
+    wots_c: sips::Entry<sake::Named<SlhPublicKey, Authentication<Chains>, Blake3>>,
 }
 
 impl Entries {
@@ -183,11 +208,11 @@ impl Entries {
             ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
             fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
             ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
+            wots_c: handshake.sips(WOTS_C_SCHEME),
         }
     }
 
-    /// Returns the suite that peers connect to the node with `identity` under in `era`. The
-    /// suites of the five eras differ: each era changes the key or the entry of the era before.
+    /// Returns the suite that authenticates `identity` in `era`.
     pub fn suite(&self, identity: &Identity, era: Era) -> Suite {
         match era {
             Era::Classical => self.classical.suite(&()),
@@ -195,6 +220,7 @@ impl Entries {
             Era::FnDsa => self.fn_dsa.suite(&identity.fn_dsa),
             Era::Rekeyed => self.fn_dsa.suite(&identity.rekeyed),
             Era::MlKem1024 => self.ml_kem_1024.suite(&identity.rekeyed),
+            Era::WotsC => self.wots_c.suite(&identity.slh_dsa),
         }
     }
 }
@@ -223,6 +249,38 @@ pub struct Schemes {
 
     /// Scheme of [Committee::Rekeyed], over the second FN-DSA-512 key of each validator.
     pub rekeyed: FnDsa,
+
+    /// Per-epoch signing trees for [Committee::WotsC].
+    pub wots_c: crate::wots::Committees,
+}
+
+impl Schemes {
+    /// Returns the provider marshal and the shard engine verify certificates and resolve local
+    /// committee membership with. `schedule` names the committee of each epoch the node has
+    /// entered, and the provider serves the verifier of that committee:
+    ///
+    /// ```text
+    ///   certificate of epoch e --> schedule[e] --> Committee --> scheme and keys
+    ///
+    ///   e in FnDsa               Committee::FnDsa     FN-DSA-512 over the first keys
+    ///   e in Rekeyed, MlKem1024  Committee::Rekeyed   FN-DSA-512 over the second keys
+    ///   e in WotsC               Committee::WotsC     WOTS+C under the roots for e
+    /// ```
+    ///
+    /// The two FN-DSA committees share one certificate encoding. A certificate decodes as the
+    /// committee of its epoch and verifies only under the keys of that committee, so a
+    /// certificate of [Era::FnDsa] stays valid after the keys change, and the first keys sign
+    /// nothing in a later epoch.
+    pub fn provider(&self, schedule: indexed::Index<Epoch, Committee>) -> Provider {
+        committees::Provider::new(
+            schedule,
+            ConstantProvider::new(self.classical.clone()),
+            ConstantProvider::new(self.ml_dsa.clone()),
+            ConstantProvider::new(self.fn_dsa.clone()),
+            ConstantProvider::new(self.rekeyed.clone()),
+            self.wots_c.clone(),
+        )
+    }
 }
 
 /// Everything the nodes of one network agree on.
@@ -306,6 +364,10 @@ impl Network {
                 .ml_kem_1024
                 .peers(self.map(|peer| (address(peer), peer.identity.rekeyed.clone())))
                 .into(),
+            Era::WotsC => entries
+                .wots_c
+                .peers(self.map(|peer| (address(peer), peer.identity.slh_dsa.clone())))
+                .into(),
         }
     }
 
@@ -344,33 +406,12 @@ impl Network {
                 .unwrap_or_else(|| FnDsa::verifier(NAMESPACE, fn_dsa)),
             rekeyed: FnDsa::signer(NAMESPACE, rekeyed.clone(), keys.rekeyed.clone())
                 .unwrap_or_else(|| FnDsa::verifier(NAMESPACE, rekeyed)),
+            wots_c: crate::wots::Committees::new(
+                self.participants(|identity| identity.slh_dsa.clone()),
+                keys.identity.public_key(),
+                keys.slh_dsa.clone(),
+            ),
         }
-    }
-
-    /// Returns the provider marshal and the shard engine verify certificates and resolve local
-    /// committee membership with. `schedule` names the committee of each epoch the node has
-    /// entered, and the provider serves the verifier of that committee:
-    ///
-    /// ```text
-    ///   certificate of epoch e --> schedule[e] --> Committee --> scheme and keys
-    ///
-    ///   e in FnDsa               Committee::FnDsa     FN-DSA-512 over the first keys
-    ///   e in Rekeyed, MlKem1024  Committee::Rekeyed   FN-DSA-512 over the second keys
-    /// ```
-    ///
-    /// The two FN-DSA committees share one certificate encoding. A certificate decodes as the
-    /// committee of its epoch and verifies only under the keys of that committee, so a
-    /// certificate of [Era::FnDsa] stays valid after the keys change, and the first keys sign
-    /// nothing in a later epoch.
-    pub fn provider(&self, keys: &Keys, schedule: indexed::Index<Epoch, Committee>) -> Provider {
-        let schemes = self.schemes(keys);
-        committees::Provider::new(
-            schedule,
-            ConstantProvider::new(schemes.classical),
-            ConstantProvider::new(schemes.ml_dsa),
-            ConstantProvider::new(schemes.fn_dsa),
-            ConstantProvider::new(schemes.rekeyed),
-        )
     }
 
     /// Returns the local anchor the coding marshal installs at `height` for the boundary block
@@ -411,7 +452,10 @@ impl Network {
 mod tests {
     use super::*;
     use crate::handshake::{Completed, Connections, Observed, Role};
-    use commonware_cryptography::{Committable as _, Digest as _, certificate::Roster as _};
+    use commonware_cryptography::{
+        Committable as _, Digest as _,
+        certificate::{Provider as _, Roster as _},
+    };
     use commonware_p2p::{
         AddressableManager as _, Receiver as _, Recipients, Sender as _, authenticated::lookup,
     };
@@ -424,7 +468,7 @@ mod tests {
 
     /// Returns a network of three validators and one observer, derived from seeds 0 to 3.
     fn network() -> Network {
-        let plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+        let plan = Plan::new(NZU64!(10), [2, 5, 7, 9, 11]);
         Network::from_seeds(plan, 3, 1, |seed| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
         })
@@ -448,6 +492,30 @@ mod tests {
         assert!(observer.rekeyed.me().is_none());
     }
 
+    #[test]
+    fn wots_c_signer_follows_the_key_registered_for_its_name() {
+        let mut network = network();
+        let epoch = network.plan.start(Era::WotsC);
+        let signer = |network: &Network, keys: &Keys| {
+            let committees = network.schemes(keys).wots_c;
+            committees.set_boundary(Digest::EMPTY);
+            let scheme = committees.verifier(epoch).unwrap();
+            scheme.me().and_then(|member| member.signer())
+        };
+
+        // A key held by another node cannot sign for this validator.
+        let mut keys = Keys::from_seed(0);
+        let original = signer(&network, &keys).unwrap();
+        keys.slh_dsa = Keys::from_seed(1).slh_dsa;
+        assert!(signer(&network, &keys).is_none());
+
+        // Rotate the key without changing the validator's name or position.
+        keys.slh_dsa = Keys::from_seed(4).slh_dsa;
+        assert!(signer(&network, &keys).is_none());
+        network.validators[0].identity.slh_dsa = keys.slh_dsa.public_key();
+        assert_eq!(signer(&network, &keys), Some(original));
+    }
+
     /// Checks that the two FN-DSA keys of a node differ, so [Era::Rekeyed] changes the key of
     /// every node.
     #[test]
@@ -457,7 +525,7 @@ mod tests {
         }
     }
 
-    /// Checks that the five suites of a node differ, that each maps back to its era, that
+    /// Checks that the suites of a node differ, that each maps back to its era, that
     /// [Era::Rekeyed] keeps the scheme byte of [Era::FnDsa] and [Era::MlKem1024] takes a new
     /// one, and that the peer set of every era names every node under its suite of that era.
     #[test]
@@ -475,8 +543,8 @@ mod tests {
                     Some(Era::ALL[index])
                 );
             }
-            let bytes = suites.map(|suite| suite.handshake().scheme());
-            assert_eq!(bytes, [None, Some(0), Some(1), Some(1), Some(2)]);
+            let bytes = suites.map(|suite| suite.scheme());
+            assert_eq!(bytes, [None, Some(0), Some(1), Some(1), Some(2), Some(3)]);
         }
         for era in Era::ALL {
             let peers = network.peer_set(era, &entries).into_inner();
@@ -495,7 +563,7 @@ mod tests {
     #[test]
     fn coding_anchor_ignores_validator_order() {
         deterministic::Runner::default().start(|_| async move {
-            let plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+            let plan = Plan::new(NZU64!(10), [2, 5, 7, 9, 11]);
             let network = Network::from_seeds(plan, 4, 0, |seed| {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
             });

@@ -111,6 +111,10 @@ fn max_message_size(participants: u32) -> u32 {
         prefixed(simplex::max_payload_size::<FnDsa, CodingCommitment>(
             participants,
         )),
+        prefixed(simplex::max_payload_size::<
+            crate::wots::Scheme,
+            CodingCommitment,
+        >(participants)),
         marshal::max_payload_size::<Standard<Block>, Verifier>(participants, &()),
         marshal::max_payload_size::<CodingVariant, Verifier>(participants, &()),
     ])
@@ -234,7 +238,8 @@ where
     let broadcast_handle = broadcast_engine.start(broadcast_network);
 
     // Start the coding marshal's resolver and erasure-coded shard engine.
-    let coding_provider = network.provider(&keys, epochs.coding_schedule());
+    let schemes = network.schemes(&keys);
+    let coding_provider = schemes.provider(epochs.coding_schedule());
     let coding_resolver = marshal_resolver::init(
         context.child("coding_resolver"),
         marshal_resolver::Config {
@@ -265,7 +270,7 @@ where
     let shards_handle = shards_engine.start(shards_network);
 
     // Open the standard marshal archives and initialize the actor from height-zero genesis.
-    let standard_provider = network.provider(&keys, epochs.standard_schedule());
+    let standard_provider = schemes.provider(epochs.standard_schedule());
     let std_finalizations = prunable::Archive::init(
         context.child("finalizations_by_height"),
         archive_config(
@@ -321,7 +326,7 @@ where
     let (orchestrator_actor, standard_orchestrator, coding_orchestrator) = orchestrator::Actor::new(
         context.child("orchestrator"),
         orchestrator::Config {
-            schemes: network.schemes(&keys),
+            schemes,
             network,
             epochs,
             oracle,
