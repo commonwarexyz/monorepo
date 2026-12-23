@@ -134,6 +134,15 @@ commonware_macros::stability_scope!(BETA {
         }
     }
 
+    /// The local role determines which direction each key protects.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Role {
+        /// Initiated the connection.
+        Dialer,
+        /// Accepted the connection.
+        Listener,
+    }
+
     /// One entry in the application's protocol registry.
     ///
     /// A peer set registers all of its peers under one entry, and gives each peer one
