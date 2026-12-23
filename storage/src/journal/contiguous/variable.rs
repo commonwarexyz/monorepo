@@ -2909,6 +2909,14 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
         self.0.size()
     }
 
+    /// Return the exclusive end of the positions one replay handle covers from `position`,
+    /// whether or not they are written yet. A replay across it prepares another handle.
+    pub(crate) fn replay_boundary(&self, position: u64) -> u64 {
+        let items_per_blob = self.0.items_per_blob.get();
+        let blob = super::position_to_blob(position, items_per_blob);
+        super::blob_end_position(blob, items_per_blob, u64::MAX)
+    }
+
     /// Prune items at positions strictly less than `min_position`.
     ///
     /// Returns `true` if any blobs were removed, `false` otherwise.
