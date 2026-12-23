@@ -1041,6 +1041,15 @@ impl<'a> World<'a> {
             "{}: replay must end at the exact appended cut",
             coordinate()
         );
+
+        // Staging and replay are one transition function, so once the journal holds every event
+        // the machine applied, it recovers the state the machine reached.
+        let live = runner.machine().live_snapshot_for_test();
+        assert!(
+            live.cursor() != snapshot.cursor() || live == snapshot,
+            "{}: replay must recover the live state",
+            coordinate()
+        );
         assert!(
             state.driver.acknowledged_cursor <= state.driver.appended_cursor,
             "{}: acknowledgement must not pass the durable journal cut",

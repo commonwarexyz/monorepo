@@ -747,6 +747,25 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
         }
 
+        // A V-QC that durable state holds stays a proposal parent whether or not it is cached. One
+        // derived from an L-QC has no cache entry, so only the view state can answer for it.
+        if self.lifecycle == Lifecycle::Live {
+            let state = &self.durable.state;
+            let held = state
+                .local
+                .values()
+                .chain(&state.proposal_anchor)
+                .chain(state.forwarded_vqcs.values())
+                .filter(|artifact| matches!(artifact.as_ref(), Artifact::Vqc(_)));
+            for artifact in held {
+                let id = artifact.id::<H>();
+                assert!(
+                    self.views.holds_parent(&id.certificate()),
+                    "durable V-QC {id:?} must be a retained parent"
+                );
+            }
+        }
+
         // The finality pool tiers hold slots only for pools in use.
         self.finality.assert_capacity();
         for (id, entry) in &self.store.artifacts {
