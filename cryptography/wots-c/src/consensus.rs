@@ -1951,23 +1951,23 @@ fn hash_super_root<V: Variant, E: EpochConfig>(
     ])
 }
 
-/// Builds a complete binary Merkle tree in heap layout over `m` leaves. A single leaf is its own
-/// root.
+/// Builds a validator's addressed binary Merkle tree over its registered `roots`.
+/// A single root is its own commitment.
 ///
 /// ```text
 ///   index     0       1 .. m      m .. 2*m
-///            unused   parents      leaves
+///            unused   parents      roots
 ///   root = nodes[1]
 /// ```
-fn build_merkle_tree<T: Clone>(
-    leaves: &[T],
-    default: T,
-    combine: impl Fn(u8, u32, &T, &T) -> T,
-) -> Vec<T> {
-    let m = leaves.len();
+fn build_roots_tree<V: Variant>(
+    participant_idx: u32,
+    label: &Label,
+    roots: &[PublicKey<V>],
+) -> Vec<PublicKey<V>> {
+    let m = roots.len();
     debug_assert!(m.is_power_of_two());
-    let mut nodes = vec![default; 2 * m];
-    nodes[m..].clone_from_slice(leaves);
+    let mut nodes = vec![PublicKey::zero(); 2 * m];
+    nodes[m..].clone_from_slice(roots);
     let depth = m.trailing_zeros() as usize;
 
     // A node at index k has children 2*k and 2*k + 1, so each level can be built in place.
@@ -1976,37 +1976,48 @@ fn build_merkle_tree<T: Clone>(
         let start = count;
         for idx in 0..count {
             let k = start + idx;
-            nodes[k] = combine(h as u8, idx as u32, &nodes[2 * k], &nodes[2 * k + 1]);
+            let parent = hash_root_node::<V>(
+                participant_idx,
+                label,
+                h as u8,
+                idx as u32,
+                nodes[2 * k].as_ref(),
+                nodes[2 * k + 1].as_ref(),
+            );
+            nodes[k] = PublicKey::decode(Copying(&parent[..V::N]))
+                .expect("a root tree node must have the public key width");
         }
     }
     nodes
 }
 
-/// Builds a validator's addressed binary Merkle tree over its registered `roots`.
-fn build_roots_tree<V: Variant>(
-    participant_idx: u32,
-    label: &Label,
-    roots: &[PublicKey<V>],
-) -> Vec<PublicKey<V>> {
-    build_merkle_tree(roots, PublicKey::zero(), |h, idx, left, right| {
-        let parent = hash_root_node::<V>(
-            participant_idx,
-            label,
-            h,
-            idx,
-            left.as_ref(),
-            right.as_ref(),
-        );
-        PublicKey::decode(Copying(&parent[..V::N]))
-            .expect("a root tree node must have the public key width")
-    })
-}
-
-/// Builds the committee's binary Merkle tree over `m` validator leaves.
+/// Builds the committee's binary Merkle tree over `m` validator leaves. A single leaf is its own
+/// root.
+///
+/// ```text
+///   index     0       1 .. m      m .. 2*m
+///            unused   parents      leaves
+///   root = nodes[1]
+/// ```
 fn build_validator_tree<H: Hasher>(leaves: &[H::Digest]) -> Vec<H::Digest> {
-    build_merkle_tree(leaves, H::Digest::EMPTY, |h, idx, left, right| {
-        hash_super_node::<H>(h, idx, left, right)
-    })
+    let m = leaves.len();
+    debug_assert!(m.is_power_of_two());
+    let mut nodes = vec![H::Digest::EMPTY; 2 * m];
+    nodes[m..].copy_from_slice(leaves);
+    let depth = m.trailing_zeros() as usize;
+
+    // A node at index k has children 2*k and 2*k + 1, so each level can be built in place.
+    for h in 1..=depth {
+        let count = m >> h;
+        let start = count;
+        for idx in 0..count {
+            let k = start + idx;
+            let left = nodes[2 * k];
+            let right = nodes[2 * k + 1];
+            nodes[k] = hash_super_node::<H>(h as u8, idx as u32, &left, &right);
+        }
+    }
+    nodes
 }
 
 fn extract_single_proof<T: Clone>(tree: &[T], leaf_idx: usize) -> Vec<T> {
