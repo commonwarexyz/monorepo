@@ -48,7 +48,7 @@ use commonware_utils::futures::try_join_all;
 use futures::{FutureExt as _, future::BoxFuture};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     sync::Arc,
 };
 
@@ -86,8 +86,6 @@ pub(crate) struct Config<C> {
     pub(crate) codec: C,
     /// Positions in each segment. It is fixed when the log is created.
     pub(crate) segment_capacity: NonZeroU64,
-    /// Most segments the manifest may name.
-    pub(crate) max_segments: NonZeroUsize,
 }
 
 /// The segments a log retains.
@@ -114,16 +112,18 @@ impl EncodeSize for Manifest {
 }
 
 impl Read for Manifest {
-    /// Most segments the manifest may name.
-    type Cfg = usize;
+    type Cfg = ();
 
-    fn read_cfg(buf: &mut impl Buf, max_segments: &usize) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let version = u8::read(buf)?;
         if version != MANIFEST_VERSION {
             return Err(CodecError::InvalidEnum(version));
         }
         let capacity = u64::read(buf)?;
-        let segments = Vec::<u64>::read_cfg(buf, &(RangeCfg::from(0..=*max_segments), ()))?;
+
+        // Cuts name every segment they retain. The record is local and checksummed, so a bound
+        // here could only refuse what a cut acknowledged.
+        let segments = Vec::<u64>::read_cfg(buf, &(RangeCfg::from(..), ()))?;
         if segments.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(CodecError::Invalid(
                 "consensus::multimmit::marshal::Manifest",
@@ -573,15 +573,10 @@ where
             buffers,
             codec,
             segment_capacity,
-            max_segments,
         } = config;
-        let mut manifest = DurableRecord::init(
-            context.child("manifest"),
-            format!("{prefix}_manifest"),
-            max_segments.get(),
-            None,
-        )
-        .await?;
+        let mut manifest =
+            DurableRecord::init(context.child("manifest"), format!("{prefix}_manifest"), ())
+                .await?;
         let named = match manifest.get()?.cloned() {
             Some(named) => named,
             None => {
@@ -1052,7 +1047,7 @@ where
 mod tests {
     use super::*;
     use bytes::BufMut;
-    use commonware_codec::FixedSize;
+    use commonware_codec::{DecodeExt as _, Encode as _, FixedSize};
     use commonware_runtime::{
         Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
@@ -1125,7 +1120,6 @@ mod tests {
             },
             codec: (),
             segment_capacity: NZU64!(capacity),
-            max_segments: NZUsize!(1024),
         }
     }
 
@@ -1455,6 +1449,15 @@ mod tests {
     }
 
     #[test]
+    fn a_long_history_reads_its_manifest_back() {
+        let manifest = Manifest {
+            capacity: 1,
+            segments: (0..=1 << 20).collect(),
+        };
+        assert_eq!(Manifest::decode(manifest.encode()).unwrap(), manifest);
+    }
+
+    #[test]
     fn history_does_not_grow_the_open_segments() {
         deterministic::Runner::default().start(|context| async move {
             let (mut log, _) = open(&context, 1).await;
@@ -1511,7 +1514,7 @@ mod tests {
     mod conformance {
         use super::*;
         use arbitrary::{Arbitrary, Unstructured};
-        use commonware_codec::{Decode as _, Encode as _, conformance::generate_value};
+        use commonware_codec::conformance::generate_value;
         use commonware_conformance::Conformance;
 
         impl<'a> Arbitrary<'a> for Manifest {
@@ -1536,10 +1539,7 @@ mod tests {
             async fn commit(seed: u64) -> Vec<u8> {
                 let manifest = generate_value::<Manifest>(seed);
                 let encoded = manifest.encode();
-                assert_eq!(
-                    Manifest::decode_cfg(encoded.clone(), &manifest.segments.len()).unwrap(),
-                    manifest
-                );
+                assert_eq!(Manifest::decode(encoded.clone()).unwrap(), manifest);
                 encoded.to_vec()
             }
         }

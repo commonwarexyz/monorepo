@@ -96,7 +96,6 @@ impl<H: Hasher, S: Scheme, N: Scheme> Request<'_, H, S, N> {
             context,
             format!("{prefix}_opening_{}", self.next.epoch().get()),
             codec,
-            None,
         )
         .await?;
         match record.get()? {

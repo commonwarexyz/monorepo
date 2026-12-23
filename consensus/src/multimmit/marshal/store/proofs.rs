@@ -36,7 +36,7 @@ use commonware_cryptography::Digest;
 use commonware_storage::{Context, journal::segmented::oversized::Record};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     sync::Arc,
 };
 
@@ -639,8 +639,6 @@ pub(crate) struct Config {
     pub(crate) codec: CodecConfig,
     /// Parts in each segment. It is fixed when the store is created.
     pub(crate) segment_capacity: NonZeroU64,
-    /// Most segments retained.
-    pub(crate) max_segments: NonZeroUsize,
 }
 
 /// A storage job of the proofs log.
@@ -708,7 +706,6 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
                 buffers: config.buffers,
                 codec: config.codec,
                 segment_capacity: config.segment_capacity,
-                max_segments: config.max_segments,
             },
         )
         .await?;
@@ -1268,7 +1265,6 @@ mod tests {
             },
             codec: committee().codec(),
             segment_capacity: NZU64!(2),
-            max_segments: NZUsize!(1024),
         }
     }
 

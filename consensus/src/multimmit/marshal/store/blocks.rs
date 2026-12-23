@@ -28,7 +28,7 @@ use commonware_cryptography_crc as crc32;
 use commonware_storage::{Context, journal::segmented::oversized::Record};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     sync::Arc,
 };
 
@@ -259,8 +259,6 @@ pub(crate) struct Config<C> {
     pub(crate) epoch: Epoch,
     /// Blocks in each segment. It is fixed when the stores are created.
     pub(crate) segment_capacity: NonZeroU64,
-    /// Most segments each stream retains.
-    pub(crate) max_segments: NonZeroUsize,
 }
 
 /// The outcome of inserting a block.
@@ -320,7 +318,6 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
                     buffers: config.buffers.clone(),
                     codec: config.body_codec.clone(),
                     segment_capacity: config.segment_capacity,
-                    max_segments: config.max_segments,
                 },
             )
         };
@@ -589,7 +586,6 @@ mod tests {
             body_codec: (),
             epoch: EPOCH,
             segment_capacity: NZU64!(2),
-            max_segments: NZUsize!(1024),
         }
     }
 
