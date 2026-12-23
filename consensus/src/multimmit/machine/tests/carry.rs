@@ -1202,6 +1202,10 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         dirty,
     );
     assert_eq!(
+        snapshot_reason(dirty_snap.validate::<Sha256>(&opening_profile)),
+        SnapshotReason::OpeningState
+    );
+    assert_eq!(
         snapshot_reason(dirty_snap.rebase_opening::<Sha256>(&adopted_profile)),
         SnapshotReason::OpeningState
     );

@@ -2077,6 +2077,23 @@ fn snapshot_rejects_local_artifacts_the_role_cannot_construct() {
 }
 
 #[test]
+fn restart_rejects_a_snapshot_of_another_epoch_or_role() {
+    let (profile, machine) = observer_fixture();
+    let epoch = profile.protocol().epoch();
+    let state = machine.durable.state;
+    for (epoch, role) in [
+        (epoch.next(), Role::Observer),
+        (epoch, Role::Validator(Participant::new(0))),
+    ] {
+        let snapshot = Snapshot::new(epoch, role, state.clone());
+        assert!(matches!(
+            Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot),
+            Err(ReplayError::Context)
+        ));
+    }
+}
+
+#[test]
 fn snapshot_rejects_certified_tips_without_their_certificate() {
     let (profile, machine) = observer_fixture();
     let mut state = machine.durable.state;

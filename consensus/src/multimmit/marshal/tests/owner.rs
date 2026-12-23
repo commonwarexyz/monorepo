@@ -20,8 +20,9 @@ use crate::{
     },
     types::{Height, View},
 };
+use bytes::Bytes;
 use commonware_actor::Feedback;
-use commonware_codec::EncodeSize as _;
+use commonware_codec::{Encode as _, EncodeSize as _};
 use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
@@ -901,6 +902,55 @@ fn bridge_holds_every_response_to_one_limit() {
                 assert_eq!(response.await.unwrap(), Outcome::Invalid);
             }
         }
+    });
+}
+
+/// The bridge blames a peer only for bytes that no honest answer to the key can hold. An answer
+/// nobody waits for is ignored. Neither changes what the node knows.
+#[test]
+fn an_answer_that_does_not_fit_its_question_changes_nothing() {
+    runner(51).start(|context| async move {
+        let mut harness = Harness::new(context, 51, 1).await;
+        harness.start(0).await;
+        harness.script.certify([1, 0]);
+        harness.script.certify([1, 1]);
+        let node = harness.nodes[0].as_ref().unwrap();
+        let [first, second] = [&harness.script.views[0], &harness.script.views[1]];
+        let proof = |lqc: &Certified, record: &Certified| {
+            wire::encode(&wire::Proof {
+                lqc: Arc::clone(&lqc.lqc),
+                record: Arc::clone(&record.history),
+            })
+        };
+        let unknown = second.history.commitment::<Sha256>();
+        let id = second.lqc.id::<Sha256>();
+        let garbage = Bytes::from_static(&[7; 40]);
+        let other = wire::lqc_id::<Sha256>(&garbage);
+        let records = wire::encode(&wire::Records::Records(vec![Arc::clone(&second.history)]));
+        let after = Some((unknown, 0));
+        let proofs = |after| Key::Proofs { after };
+        let cases = [
+            (proofs(None), garbage.clone(), Outcome::Invalid),
+            (proofs(None), Bytes::new(), Outcome::Invalid),
+            (proofs(after), proof(first, second), Outcome::Invalid),
+            (Key::Lqc { id }, first.lqc.encode(), Outcome::Invalid),
+            (Key::Lqc { id: other }, garbage, Outcome::Invalid),
+            (harness.walk(unknown), records, Outcome::Ignored),
+            (proofs(None), proof(first, first), Outcome::Ignored),
+            (proofs(after), proof(first, first), Outcome::Ignored),
+            (proofs(after), Bytes::new(), Outcome::Ignored),
+            (Key::Lqc { id }, second.lqc.encode(), Outcome::Ignored),
+        ];
+        for (index, (key, value, expected)) in cases.into_iter().enumerate() {
+            let subscribers = NonEmptyVec::new(((), tracing::Span::none()));
+            let mut bridge = node.bridge.clone();
+            let answer = bridge.deliver(Delivery { key, subscribers }, value);
+            assert_eq!(answer.await.unwrap(), expected, "case {index}");
+        }
+        assert_eq!(node.verifier.total(), 0);
+        let mailbox = harness.mailbox(0);
+        assert_eq!(mailbox.get_certificate(id).await.unwrap(), None);
+        assert_eq!(mailbox.progress().await.unwrap().acknowledged.get(), 0);
     });
 }
 

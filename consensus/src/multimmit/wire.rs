@@ -911,7 +911,7 @@ mod tests {
         multimmit::{
             mocks::{Committee, Fixture, FnDsa, MlDsa},
             types::{
-                Anchor, CertificateId, ChainId, ChainProposal, LeaderBlock, PathLimits,
+                Anchor, CertificateId, ChainId, ChainProposal, Error, LeaderBlock, PathLimits,
                 TransactionBlockHeader, ViewMessage,
             },
         },
@@ -1479,17 +1479,49 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_message_kinds() {
-        let committee = committee();
-        let mut encoded = envelope_prefix(&committee);
-        9u8.write(&mut encoded);
-        assert!(
-            Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                encoded.freeze(),
-                &config(&committee, committee.codec()),
-            )
-            .is_err()
-        );
+    fn rejects_unknown_message_kinds_and_the_genesis_view() {
+        fn decode<M: Read<Cfg = CodecConfig> + Debug>(payload: &[u8]) -> CodecError {
+            let committee = committee();
+            let mut encoded = envelope_prefix(&committee);
+            encoded.put_slice(payload);
+            Envelope::<M>::decode_cfg(encoded.freeze(), &config(&committee, committee.codec()))
+                .unwrap_err()
+        }
+
+        /// Decodes a message of view 1, moved to view 0. Its tag and one-byte epoch come first.
+        fn genesis<M: Read<Cfg = CodecConfig> + Write + EncodeSize + Debug>(
+            message: M,
+        ) -> CodecError {
+            let mut payload = message.encode().to_vec();
+            assert_eq!(payload[1..3], [11, 1]);
+            payload[2] = 0;
+            decode::<M>(&payload)
+        }
+
+        type Consensus = ConsensusMessage<FnDsa, Sha256Digest>;
+        type Certificates = CertificateMessage<FnDsa, Sha256Digest>;
+        for error in [
+            decode::<DataMessage<FnDsa, Sha256Digest>>(&[9]),
+            decode::<Consensus>(&[9]),
+            decode::<Certificates>(&[9]),
+        ] {
+            assert!(matches!(error, CodecError::InvalidEnum(9)));
+        }
+
+        let c = committee();
+        let (view, signer) = (View::new(1), Participant::new(2));
+        let vote = c.vote(signer, &c.leader_block(view));
+        for error in [
+            genesis(Consensus::Vote(vote)),
+            genesis(Consensus::NoVote(c.novote(signer, view))),
+            genesis(Consensus::Nullify(c.nullify(signer, view))),
+            genesis(Certificates::Nullification(c.nullification(view))),
+        ] {
+            let CodecError::Wrapped(_, source) = error else {
+                panic!("unexpected decode error {error:?}");
+            };
+            assert_eq!(source.downcast_ref::<Error>(), Some(&Error::GenesisView));
+        }
     }
 
     #[cfg(feature = "arbitrary")]

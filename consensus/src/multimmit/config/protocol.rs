@@ -816,10 +816,15 @@ mod tests {
         ] {
             let order = |order: Vec<u32>| order.into_iter().map(Participant::new).collect();
 
-            assert_eq!(
-                LeaderSchedule::from_order(order(insufficient), participants),
-                Err(Error::LeaderSchedule)
-            );
+            // A cycle also names one member per view and nobody outside the committee.
+            let mut outsider = sufficient.clone();
+            outsider[0] = participants as u32;
+            for rejected in [insufficient, sufficient[1..].to_vec(), outsider] {
+                assert_eq!(
+                    LeaderSchedule::from_order(order(rejected), participants),
+                    Err(Error::LeaderSchedule)
+                );
+            }
             assert!(LeaderSchedule::from_order(order(sufficient), participants).is_ok());
         }
     }
@@ -877,6 +882,16 @@ mod tests {
                 .collect(),
         );
         assert!(LeaderSchedule::from_fn(sufficient, epoch, 6).is_ok());
+
+        // A function that names an outsider, or that does not repeat with the committee, has no
+        // cycle.
+        for period in [7, 12] {
+            let elect = |round: Round| Participant::new((round.view().get() % period) as u32 % 7);
+            assert_eq!(
+                LeaderSchedule::from_fn(elect, epoch, 6),
+                Err(Error::LeaderSchedule)
+            );
+        }
     }
 
     #[test]

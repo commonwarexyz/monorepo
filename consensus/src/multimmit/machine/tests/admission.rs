@@ -1150,4 +1150,37 @@ fn an_evicted_future_certificate_leaves_no_record() {
     assert_eq!(machine.inspect().future_artifacts(), 4);
     assert!(durable <= ahead.len());
     assert!(machine.views.retained_records() <= baseline + 2 * (4 + durable));
+
+    // A full future index refuses a share before it costs a verification, but not an exit.
+    let share = Artifact::NoVote(no_vote(&machine, View::new(3), 4));
+    assert_eq!(
+        observation(&mut machine, share),
+        ObservationStatus::Rejected(Rejection::FutureArtifactsFull)
+    );
+    let exit = Artifact::Nullification(symbolic_nullification(&machine, View::new(3), 0));
+    assert_eq!(
+        observation(&mut machine, exit),
+        ObservationStatus::Scheduled
+    );
+}
+
+#[test]
+fn a_message_nobody_of_that_role_can_sign_costs_no_verification() {
+    let (mut machine, _) = Harness::validator(5).participants(6).start();
+    let header = da_run_headers(&machine, 1, 1, "impossible").remove(0);
+    let outsider = Artifact::NoVote(no_vote(&machine, View::new(1), 6));
+    let other = SignedTransactionBlock::new(header.clone(), attestation(2));
+    for artifact in [outsider, Artifact::TransactionBlock(other)] {
+        let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
+        assert!(matches!(
+            step.status(),
+            StepStatus::Observed(results)
+                if results[0].status() == ObservationStatus::Rejected(Rejection::Participant)
+        ));
+        assert!(step.capabilities().is_empty());
+    }
+    assert_eq!(machine.inspect().cached_artifacts(), 0);
+
+    // The producer's own block takes the position.
+    observe(&mut machine, producer_block(&header));
 }

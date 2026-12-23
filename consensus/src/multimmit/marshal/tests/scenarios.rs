@@ -424,13 +424,35 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
         overflow[0] = BlockRef::new(tips[0].chain(), Height::new(u64::MAX), tips[0].digest());
         let verifier = &harness.nodes[1].as_ref().unwrap().verifier;
         let started = verifier.total();
-        for boundary in [tips[..1].to_vec(), extra, reversed, overflow] {
+        let mut mixed = certified.clone();
+        mixed.history = Arc::clone(&harness.script.views[1].history);
+        for floor in [
+            certified.floor(tips[..1].to_vec()),
+            certified.floor(extra),
+            certified.floor(reversed),
+            certified.floor(overflow),
+            mixed.floor(tips.clone()),
+        ] {
             assert!(matches!(
-                follower.install_floor(certified.floor(boundary)).await,
+                follower.install_floor(floor).await,
                 Err(Error::Rejected(_))
             ));
         }
         assert_eq!(verifier.total(), started);
+
+        // A node that delivered both views takes no floor behind its own blocks on one chain,
+        // however far the other chain is ahead.
+        let mut behind = harness.script.tips[2].clone();
+        behind[0] = BlockRef::new(behind[0].chain(), Height::new(9), behind[0].digest());
+        behind[1] = tips[1];
+        let delivered = holder.progress().await.unwrap();
+        assert!(matches!(
+            holder
+                .install_floor(harness.script.views[1].floor(behind))
+                .await,
+            Err(Error::Rejected(_))
+        ));
+        assert_eq!(holder.progress().await.unwrap(), delivered);
 
         // A boundary above the certificate's sweep.
         let mut high = harness.script.tips[1].clone();
@@ -458,10 +480,22 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
         let progress = follower.progress().await.unwrap();
         assert_eq!(progress.acknowledged.get(), 0);
         assert_eq!(progress.floor, None);
-        follower
-            .install_floor(certified.floor(harness.script.tips[1].clone()))
-            .await
-            .unwrap();
+        let floor = || certified.floor(harness.script.tips[1].clone());
+        let verdict = verifier.pause(certified.lqc.id::<Sha256>());
+        let mut install = Box::pin(follower.install_floor(floor()));
+        assert!(futures::poll!(&mut install).is_pending());
+
+        // One floor installs at a time. The refused one does not disturb the first.
+        assert!(matches!(
+            follower.install_floor(floor()).await,
+            Err(Error::Busy)
+        ));
+        verdict.send(Ok(())).unwrap();
+        install.await.unwrap();
+        assert_eq!(
+            follower.progress().await.unwrap().acknowledged.get(),
+            harness.script.views[0].blocks.iter().flatten().count() as u64
+        );
     });
 }
 

@@ -1414,7 +1414,7 @@ impl<S: Scheme, D: Digest> EncodeSize for SignedLeaderBlock<S, D> {
 mod tests {
     use super::*;
     use crate::multimmit::{
-        mocks::{FnDsa, MockBody},
+        mocks::{FnDsa, MockBody, keys},
         types::PathLimits,
     };
     use commonware_codec::{Decode, DecodeExt, Encode};
@@ -1699,5 +1699,47 @@ mod tests {
             LeaderBlock::<FnDsa<FnDsa1024>, sha256::Digest>::decode_cfg(leader.encode(), &limits)
                 .unwrap();
         assert_eq!(decoded, leader);
+    }
+
+    #[test]
+    fn decoding_rejects_leader_blocks_outside_their_epoch() {
+        let limits = codec_config();
+        let decode = |view, certified| {
+            let header = TransactionBlockHeader::new(
+                Epoch::new(certified),
+                ChainId::new(0),
+                Height::new(1),
+                digest(b"anchor"),
+                digest(b"body"),
+            )
+            .unwrap();
+            let certificate = DaCertificate::new(header, keys::certificate(0, 2));
+            let certified = ChainProposal::<FnDsa<FnDsa1024>, _>::new(
+                ChainId::new(0),
+                Anchor::Certificate(certificate),
+                Vec::new(),
+                limits.pipeline_depth(),
+            )
+            .unwrap();
+            let encoded = (
+                Round::new(Epoch::new(7), View::new(view)),
+                digest(b"parent"),
+                digest(b"history"),
+                vec![certified, proposal(1, 1)],
+            )
+                .encode();
+            LeaderBlock::<FnDsa<FnDsa1024>, sha256::Digest>::decode_cfg(encoded, &limits)
+        };
+        for (view, certified, expected) in [
+            (1, 7, None),
+            (0, 7, Some(Error::GenesisView)),
+            (1, 8, Some(Error::Context)),
+        ] {
+            let rejected = decode(view, certified).err().map(|error| match error {
+                CodecError::Wrapped("LeaderBlock", source) => *source.downcast().unwrap(),
+                error => panic!("unexpected decode error {error:?}"),
+            });
+            assert_eq!(rejected, expected);
+        }
     }
 }
