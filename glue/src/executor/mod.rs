@@ -7,7 +7,7 @@
 //! unchanged. The executed chain is therefore the finalized stream itself, and a block's height is
 //! its input's index.
 //!
-//! Consumers of the executed chain, such as [`stateful`](crate::stateful), receive each block as a
+//! Consumers of the executed chain receive each block as a
 //! [`Finalized`] item and read the chain through the engine-neutral [`Ledger`] and [`Linear`]
 //! traits the executor's [`Mailbox`] implements. Nothing downstream names the engine.
 //!

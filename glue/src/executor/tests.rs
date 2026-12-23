@@ -1099,6 +1099,24 @@ fn early_evidence_halts_before_the_executor_delivers_the_block(#[case] proof: bo
 }
 
 #[test]
+fn the_executor_rechecks_evidence_after_storage_before_delivery() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts::default();
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        let checks = AtomicUsize::new(0);
+        let _digest = checkpoints.subscribe(Height::new(1), move |_| {
+            checks.fetch_add(1, Ordering::Relaxed) > 0
+        });
+        // Wait for the executor to register the subscriber before supplying the input.
+        mailbox.block_at(Height::zero()).await.unwrap();
+        report(&mut inbox, &[(1, 5)]);
+        assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(1))));
+        assert!(parts.consumer.heights().is_empty());
+    });
+}
+
+#[test]
 fn a_checkpoint_of_an_executed_block_that_diverges_halts_the_executor() {
     deterministic::Runner::default().start(|mut context| async move {
         let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);

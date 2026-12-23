@@ -978,10 +978,9 @@ where
 
         // Reject a known conflict before writing the block or delivering it to the consumer.
         let subscribers = self.subscribers.remove(&height).unwrap_or_default();
-        if subscribers
-            .iter()
-            .any(|s| !s.response.is_closed() && (s.conflicts)(block.digest()))
-        {
+        let digest = block.digest();
+        let conflicts = |s: &Subscriber<X::Block>| !s.response.is_closed() && (s.conflicts)(digest);
+        if subscribers.iter().any(conflicts) {
             return Err(Halt::Diverged(height));
         }
 
@@ -1006,17 +1005,24 @@ where
         };
         let _ = self.executed_height.try_set(height.get());
 
-        if self.store.matched().is_some_and(|(at, _)| at == height) {
-            // Replay a match above the applied cursor once execution reproduces its block.
-            self.execute.certified(block.clone());
-        } else if let Some(proof) = archived_proof
+        let recovered = if let Some(proof) = archived_proof
             && self.store.matched().is_none_or(|(at, _)| at < height)
         {
             // The sync installed an earlier offer. This target now matches local execution.
             self.store.checkpoint(height, proof.clone()).await;
-            if let Some(recover) = &mut self.recover {
-                recover(&block, proof);
-            }
+            Some(proof)
+        } else {
+            None
+        };
+
+        // Subscribers can collect more evidence while storage is pending.
+        if subscribers.iter().any(conflicts) {
+            return Err(Halt::Diverged(height));
+        }
+        if let (Some(recover), Some(proof)) = (&mut self.recover, recovered) {
+            recover(&block, proof);
+        }
+        if self.store.matched().is_some_and(|(at, _)| at == height) {
             self.execute.certified(block.clone());
         }
         for subscriber in subscribers {

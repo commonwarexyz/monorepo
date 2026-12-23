@@ -130,10 +130,15 @@ impl<S: Verifier, B: Block> Checkpoints<S, B> {
 
     /// Returns the newest certified checkpoint, if any.
     pub fn latest(&self) -> Option<Certificate<S, B::Digest>> {
+        self.latest_after(None)
+    }
+
+    pub(super) fn latest_after(&self, known: Option<Height>) -> Option<Certificate<S, B::Digest>> {
         self.latest
             .lock()
             .matched
             .as_ref()
+            .filter(|(proof, _)| known.is_none_or(|height| proof.item.height > height))
             .map(|(proof, _)| proof.clone())
     }
 

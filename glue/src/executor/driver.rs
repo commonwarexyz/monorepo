@@ -388,14 +388,24 @@ where
         }
     }
 
+    // A checkpoint can become durable while the driver waits for a block or digest.
+    fn refresh_latest(&mut self) {
+        let known = self.latest.as_ref().map(|(item, _)| item.height);
+        if let Some(certificate) = self.checkpoints.latest_after(known) {
+            self.latest = Some((
+                certificate.item.clone(),
+                Message::Proof(certificate).encode(),
+            ));
+        }
+    }
+
     /// Moves the window above the newest durable checkpoint and asks the chain for the digests of
     /// the checkpoints that entered it.
     async fn pin(&mut self, sender: &mut impl Sender<Name = S::Name>) -> Result<(), Stopped> {
         let mut first = self.first.get();
-        if let Some(certificate) = self.checkpoints.latest() {
-            let item = certificate.item.clone();
+        self.refresh_latest();
+        if let Some((item, _)) = &self.latest {
             let through = item.height;
-            self.latest = Some((item, Message::Proof(certificate).encode()));
 
             // Recovery can publish several archived proofs before we poll their digests.
             // Check the evidence in every retiring slot. The executor has already reached
@@ -477,6 +487,7 @@ where
                 work.push((position, aggregator, digest));
             }
         }
+        self.refresh_latest();
         let strategy = &self.strategy;
         let latest = self.latest.as_ref().map(|(item, _)| item.height);
         let epoch = self.epoch;
@@ -601,6 +612,7 @@ where
     /// Leave active checkpoints to their aggregator, which checks for dissent
     /// before signing. A newer certificate can supersede the read in flight.
     fn answer(&mut self, peer: Participant, position: Height, digest: Option<B::Digest>) {
+        self.refresh_latest();
         let reply = &mut self.peers[usize::from(peer)].reply;
         if !matches!(reply, Reply::Reading) {
             return;
@@ -1279,9 +1291,19 @@ mod tests {
             assert!(collector.guard()(validators.votes(0)[0].item.digest));
 
             driver.peers[1].reply = Reply::Reading;
-            let certificate = validators.certificate(covered.get());
+            let certificate = validators.certificate(0);
             let proof = Message::Proof(certificate.clone()).encode();
-            driver.latest = Some((certificate.item, proof.clone()));
+            driver.checkpoints.report(Activity::Certified(certificate));
+            let Some(Request::Certified {
+                height,
+                certificate,
+            }) = requests.recv().await
+            else {
+                panic!("expected the lookup checkpoint");
+            };
+            let block = Executed { height, fork: 0 };
+            let digest = block.digest();
+            (certificate.publish)(&Digested::precomputed(block, digest));
 
             // The proof now covers the pending lookup outside the window.
             driver.request(participants[1].clone(), covered, &mut sender);
@@ -1289,6 +1311,21 @@ mod tests {
             let digest = validators.votes(0)[0].item.digest;
             driver.answer(Participant::from_usize(1), Height::zero(), Some(digest));
             assert!(matches!(&driver.peers[1].reply, Reply::Ready(reply) if reply == &proof));
+
+            // A second publication overtakes the digest batch before the driver polls the tip.
+            driver
+                .checkpoints
+                .report(Activity::Certified(validators.certificate(covered.get())));
+            let Some(Request::Certified {
+                height,
+                certificate,
+            }) = requests.recv().await
+            else {
+                panic!("expected the checkpoint covering the pending digest");
+            };
+            let block = Executed { height, fork: 0 };
+            let digest = block.digest();
+            (certificate.publish)(&Digested::precomputed(block, digest));
 
             let vote = validators.votes(fresh.get()).remove(0);
             let digest = vote.item.digest;
