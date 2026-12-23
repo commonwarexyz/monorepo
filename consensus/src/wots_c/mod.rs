@@ -76,9 +76,10 @@
 //! can issue [`GENERATIONS`] replacements by default, or the number given to
 //! [`Catalog::with_generations`]. At the Multimmit defaults, a member that uses
 //! all 128 adds 35 MB to every node. An honest member adds one manifest per
-//! spent forest and one per restart, so size the limit as the epoch's
-//! signatures divided by the data slots of a forest, plus the restarts to
-//! survive. A member that reaches the limit stops signing until the next epoch.
+//! spent forest. Size the limit as the epoch's signatures, plus the slots
+//! skipped by the restarts to survive, divided by the data slots of a forest.
+//! A member that spends its last forest stops signing until the next epoch and
+//! cannot seal a producer block whose signature it lost.
 //!
 //! Only a member that signs two manifests with one serial can exceed the limit.
 //! Its peers block it. Suppliers can still relay its other forests, so
@@ -88,10 +89,12 @@
 //! artifacts name and the receiver lacks, so keep the burst near the committee
 //! size and lengthen the interval instead.
 //!
-//! Each restart skips up to one [lease](Config::lease) of unused slots and
-//! discards any prepared standby. Near exhaustion, data signing may wait for
-//! a complete forest build. Size [`Config::control_reserve`] for view traffic
-//! during preparation. Sustained signing requires preparation to keep up.
+//! A restart skips at most one [lease](Config::lease) of unused slots plus the
+//! quarter of a lease that is left when the next one syncs, and never more than
+//! the rest of the forest. It rebuilds the prepared standby from its stored
+//! secret. Near exhaustion, data signing may wait for a complete forest build.
+//! Size [`Config::control_reserve`] for view traffic during preparation.
+//! Sustained signing requires preparation to keep up.
 //!
 //! # Trust and custody
 //!

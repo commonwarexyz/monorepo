@@ -222,6 +222,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         self.manifests.lock().proofs.get(&id).cloned()
     }
 
+    #[cfg(test)]
+    pub(super) fn replacements(&self) -> Vec<ForestId> {
+        self.manifests.lock().proofs.keys().copied().collect()
+    }
+
     /// Returns whether verification roots for `(signer, id)` are currently installed.
     pub fn contains(&self, signer: Participant, id: ForestId) -> bool {
         self.check_reference(signer, id).is_ok()

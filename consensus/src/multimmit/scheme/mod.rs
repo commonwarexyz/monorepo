@@ -419,6 +419,14 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// Use fixed protocol constants so the commitment is stable across compilers and builds.
     fn write_suite_id(hasher: &mut sha256::Sha256);
 
+    /// Returns whether the signer can ever issue `count` more control signatures.
+    ///
+    /// A suite with one-time keys answers `false` once [Self::reserve] would wait forever.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_reserve(_scheme: &Generic<Self>, _count: usize) -> bool {
+        true
+    }
+
     /// Reserves signing capacity for `count` requests authorized together.
     ///
     /// A suite with one-time keys may wait for fresh keys before the voter assigns

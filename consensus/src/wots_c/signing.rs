@@ -13,9 +13,9 @@ use super::{
     Authority, Catalog, Error, ForestId, Manifest, Registration, Roots, Seed, Tree,
     actor::Publisher,
 };
-use commonware_cryptography::{PublicKey, Secret, Signer};
+use commonware_cryptography::{PublicKey, Signer};
 use commonware_cryptography_wots_c::{
-    Label, SEED_LEN, Variant,
+    Variant,
     consensus::{EpochConfig, refresh::Permit},
 };
 use commonware_macros::select;
@@ -27,7 +27,7 @@ use commonware_storage::{
 };
 use commonware_utils::{Participant, channel::watch, sequence::Unit, sync::Mutex};
 use rand_core::CryptoRng;
-use record::{Cursor, Private};
+use record::{Cursor, Material, Private};
 use std::{convert::Infallible, future::pending, pin::pin, sync::Arc};
 use tracing::warn;
 
@@ -88,14 +88,12 @@ impl<E: EpochConfig, V: Variant> Registration<E, V> {
 impl<E: EpochConfig, V: Variant> Initial<E, V> {
     /// Generates independent initial forest material on the supplied CPU strategy.
     pub fn generate(rng: &mut impl CryptoRng, strategy: &impl Strategy) -> Self {
-        let mut seed = [0; SEED_LEN];
-        let mut label = Label::default();
-        rng.fill_bytes(&mut seed);
-        rng.fill_bytes(&mut label);
-        Self {
-            seed: Secret::new(seed),
-            tree: Tree::build(seed, label, strategy),
-        }
+        Self::build(Material::random(rng), strategy)
+    }
+
+    fn build(Material { seed, label }: Material, strategy: &impl Strategy) -> Self {
+        let tree = seed.expose(|seed| Tree::build(*seed, label, strategy));
+        Self { seed, tree }
     }
 
     /// Returns the public [`Registration`] to authenticate in the committee roster.
@@ -147,6 +145,8 @@ struct Active<E: EpochConfig, V: Variant> {
     end: usize,
     reserve: usize,
     low: usize,
+    /// Generations left after this one.
+    successors: u32,
     fenced: bool,
 }
 
@@ -238,6 +238,15 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         Ok(keys)
     }
 
+    /// Returns whether `count` more control signatures fit this epoch's generations.
+    pub(super) fn can_reserve(&self, count: usize) -> bool {
+        let active = self.active.lock();
+        (active.successors as usize)
+            .saturating_mul(E::SLOTS)
+            .saturating_add(E::SLOTS - active.tree.next())
+            >= count
+    }
+
     /// Waits until at least one control-eligible permit is ready to sign, or
     /// returns `false` if the writer has stopped or fenced.
     pub(super) async fn ready(&self) -> bool {
@@ -279,18 +288,15 @@ struct PreparedForest<E: EpochConfig, V: Variant> {
 struct PublishedForest<E: EpochConfig, V: Variant> {
     initial: Initial<E, V>,
     id: ForestId,
-    serial: u32,
 }
 
 impl<E: EpochConfig, V: Variant> PreparedForest<E, V> {
     async fn publish(self, publisher: &Publisher<E, V>) -> Result<PublishedForest<E, V>, Error> {
         let id = self.manifest.id();
-        let serial = self.manifest.serial;
         publisher.publish(self.manifest).await?;
         Ok(PublishedForest {
             initial: self.initial,
             id,
-            serial,
         })
     }
 }
@@ -318,7 +324,6 @@ pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
     refill: watch::Receiver<()>,
     progress: watch::Sender<()>,
     lease: usize,
-    generations: u32,
 }
 
 impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, V> {
@@ -341,8 +346,9 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         let authority = self.authority.clone();
         let binding = self.cursor.context;
         let owner = self.cursor.owner;
-        let serial = self.cursor.last_prepared;
-        context.shared(true).spawn(move |mut rng| async move {
+        let serial = self.cursor.serial + 1;
+        let standby = self.cursor.standby.clone();
+        context.shared(true).spawn(move |_| async move {
             // Rebuild any unspent pages of a resumed forest before preparing its
             // successor. Keep the lock out of key generation and start with a small
             // batch so the second subtree becomes ready promptly.
@@ -369,7 +375,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
             if !successor {
                 return Ok(None);
             }
-            let initial = Initial::<E, V>::generate(&mut rng, &strategy);
+            let initial = Initial::<E, V>::build(standby, &strategy);
             let manifest = Manifest::sign(
                 &authority,
                 binding,
@@ -382,7 +388,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
     }
 
     pub(super) async fn open<P: PublicKey>(
-        context: C,
+        mut context: C,
         config: &super::Config,
         catalog: Arc<Catalog<P, E, V>>,
         authority: Authority,
@@ -397,7 +403,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         let owner = Participant::from_usize(index);
         let store = private_store::<C, E, V>(&context, config).await?;
         let (mut cursor, tree) = Self::resolve_state(
-            &context,
+            &mut context,
             &catalog,
             &authority,
             owner,
@@ -426,6 +432,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 end,
                 reserve: config.control_reserve,
                 low: config.refill_threshold::<E>(),
+                successors: catalog.generations.get() - cursor.serial,
                 fenced: false,
             }),
         });
@@ -438,14 +445,13 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 refill,
                 progress,
                 lease,
-                generations: catalog.generations.get(),
             },
             Session { catalog, issuer },
         ))
     }
 
     async fn resolve_state<P: PublicKey>(
-        context: &C,
+        context: &mut C,
         catalog: &Catalog<P, E, V>,
         authority: &Authority,
         owner: Participant,
@@ -453,7 +459,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         initial: Option<Initial<E, V>>,
     ) -> Result<(Cursor, Tree<E, V>), Error> {
         let index = usize::from(owner);
-        let activate = |initial: Initial<E, V>| -> Result<(Cursor, Tree<E, V>), Error> {
+        let activate = |rng: &mut C, initial: Initial<E, V>| {
             if catalog.keys[index] != initial.registration(authority) {
                 return Err(Error::Fenced);
             }
@@ -462,10 +468,9 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 owner,
                 id: catalog.initial[index],
                 serial: 0,
-                last_prepared: 0,
                 end: 0,
                 seed: initial.seed,
-                label: initial.tree.roots().label,
+                standby: Material::random(rng),
             };
             Ok((cursor, initial.tree))
         };
@@ -474,22 +479,17 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
             (Some(Private::Active(cursor)), _) if cursor.context != catalog.context => {
                 Err(Error::Partition)
             }
-            (None, Some(initial)) => activate(initial),
+            (None, Some(initial)) => activate(context, initial),
             (Some(Private::Registered(seed, entry)), None) if *entry == catalog.keys[index] => {
                 let tree = restore(context, seed.clone(), Arc::clone(&entry.roots), 0).await?;
-                activate(Initial {
-                    seed: seed.clone(),
-                    tree,
-                })
+                let seed = seed.clone();
+                activate(context, Initial { seed, tree })
             }
             (Some(Private::Active(cursor)), None)
                 if cursor.owner == owner && cursor.end as usize <= E::SLOTS =>
             {
                 let (serial, roots) = catalog.lookup(owner, cursor.id).ok_or(Error::Fenced)?;
-                if serial != cursor.serial
-                    || cursor.last_prepared < serial
-                    || roots.label != cursor.label
-                {
+                if serial != cursor.serial {
                     return Err(Error::Fenced);
                 }
                 let tree =
@@ -509,16 +509,15 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         Ok(self)
     }
 
-    async fn activate_standby(mut self, standby: PublishedForest<E, V>) -> Result<Self, Error> {
-        let PublishedForest {
-            initial,
-            id,
-            serial,
-        } = standby;
+    async fn activate_standby(
+        mut self,
+        PublishedForest { initial, id }: PublishedForest<E, V>,
+        successor: Material,
+    ) -> Result<Self, Error> {
         self.cursor.id = id;
-        self.cursor.serial = serial;
-        self.cursor.label = initial.tree.roots().label;
+        self.cursor.serial += 1;
         self.cursor.seed = initial.seed;
+        self.cursor.standby = successor;
         let end = self.lease;
         self.cursor.end = end as u32;
         self = self.sync_cursor().await?;
@@ -527,6 +526,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
             active.tree = initial.tree;
             active.id = id;
             active.end = end;
+            active.successors -= 1;
         }
         self.progress.send_replace(());
         Ok(self)
@@ -541,12 +541,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         self.issuer.active.lock().end = end;
         self.progress.send_replace(());
         Ok(self)
-    }
-
-    /// A crash can abandon a standby but cannot fork its serial.
-    async fn reserve_serial(mut self) -> Result<Self, Error> {
-        self.cursor.last_prepared += 1;
-        self.sync_cursor().await
     }
 
     /// Continue granting control keys through the reserve if publication is slow.
@@ -573,19 +567,14 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
     /// last generation, signers spend the active forest and then wait.
     pub(super) async fn run(
         mut self,
-        context: C,
+        mut context: C,
         publisher: Publisher<E, V>,
         strategy: impl Strategy,
     ) -> Result<Infallible, Error> {
         loop {
-            let successor = self.cursor.last_prepared < self.generations;
-            if successor {
-                self = self.reserve_serial().await?;
-            } else {
-                warn!(
-                    generations = self.generations,
-                    "no signing forest left after the active one"
-                );
+            let successor = self.issuer.active.lock().successors > 0;
+            if !successor {
+                warn!("no signing forest left after the active one");
             }
             let build = self.prepare(context.child("prepare"), strategy.clone(), successor);
             let mut publishing = pin!(async {
@@ -610,7 +599,8 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 self = self.refill_if_needed().await?;
                 self.refill.changed().await.map_err(|_| Error::Closed)?;
             }
-            self = self.activate_standby(standby).await?;
+            let successor = Material::random(&mut context);
+            self = self.activate_standby(standby, successor).await?;
         }
     }
 }

@@ -174,6 +174,14 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         Ok(Reservation::new(issuer.owner, keys))
     }
 
+    /// Returns whether the signer can ever issue `count` more control signatures.
+    pub(crate) fn can_reserve(&self, count: usize) -> bool {
+        match &self.signing {
+            Signing::Direct(issuer) => issuer.can_reserve(count),
+            _ => false,
+        }
+    }
+
     /// Makes subsequent [`Signer::sign`] calls consume keys exclusively from
     /// `reservation`.
     pub(crate) fn with_reservation(mut self, reservation: Arc<Reservation<E, V>>) -> Self {

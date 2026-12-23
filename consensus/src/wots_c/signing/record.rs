@@ -5,26 +5,69 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, Re
 use commonware_cryptography::Secret;
 use commonware_cryptography_wots_c::{Label, SEED_LEN, Variant, consensus::EpochConfig};
 use commonware_utils::Participant;
+use rand_core::CryptoRng;
+
+/// Secret and label that determine every key of a forest.
+#[derive(Clone)]
+pub(super) struct Material {
+    pub(super) seed: Seed,
+    pub(super) label: Label,
+}
+
+impl Material {
+    pub(super) fn random(rng: &mut impl CryptoRng) -> Self {
+        let mut seed = [0; SEED_LEN];
+        let mut label = Label::default();
+        rng.fill_bytes(&mut seed);
+        rng.fill_bytes(&mut label);
+        Self {
+            seed: Secret::new(seed),
+            label,
+        }
+    }
+}
+
+impl FixedSize for Material {
+    const SIZE: usize = SEED_LEN + Label::SIZE;
+}
+
+impl Write for Material {
+    fn write(&self, out: &mut impl bytes::BufMut) {
+        self.seed.expose(|seed| seed.write(out));
+        self.label.write(out);
+    }
+}
+
+impl Read for Material {
+    type Cfg = ();
+
+    fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        Ok(Self {
+            seed: Secret::new(<[u8; SEED_LEN]>::read(reader)?),
+            label: Label::read(reader)?,
+        })
+    }
+}
 
 /// Durable signing cursor persisted in the validator's private metadata partition.
 ///
 /// Keep this partition on exclusive, non-rollback storage alongside the
 /// consensus engine journal. Activating a generation replaces the seed of the
-/// previous one.
+/// previous one. The record holds the successor's secret from the start, so a
+/// restart rebuilds the same forest instead of spending another generation.
 #[derive(Clone)]
 pub(super) struct Cursor {
     pub(super) context: ForestId,
     pub(super) owner: Participant,
     pub(super) id: ForestId,
     pub(super) serial: u32,
-    pub(super) last_prepared: u32,
     pub(super) end: u32,
     pub(super) seed: Seed,
-    pub(super) label: Label,
+    pub(super) standby: Material,
 }
 
 impl FixedSize for Cursor {
-    const SIZE: usize = 1 + 2 * ForestId::SIZE + 4 * u32::SIZE + SEED_LEN + Label::SIZE;
+    const SIZE: usize = 1 + 2 * ForestId::SIZE + 3 * u32::SIZE + SEED_LEN + Material::SIZE;
 }
 
 impl Write for Cursor {
@@ -34,10 +77,9 @@ impl Write for Cursor {
         self.owner.get().write(out);
         self.id.write(out);
         self.serial.write(out);
-        self.last_prepared.write(out);
         self.end.write(out);
         self.seed.expose(|seed| seed.write(out));
-        self.label.write(out);
+        self.standby.write(out);
     }
 }
 
@@ -53,10 +95,9 @@ impl Read for Cursor {
             owner: Participant::new(u32::read(reader)?),
             id: ForestId::read(reader)?,
             serial: u32::read(reader)?,
-            last_prepared: u32::read(reader)?,
             end: u32::read(reader)?,
             seed: Secret::new(<[u8; SEED_LEN]>::read(reader)?),
-            label: Label::read(reader)?,
+            standby: Material::read(reader)?,
         })
     }
 }

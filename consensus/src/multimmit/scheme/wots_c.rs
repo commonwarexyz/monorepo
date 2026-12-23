@@ -139,6 +139,10 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
             })
     }
 
+    fn can_reserve(scheme: &Generic<Self>, count: usize) -> bool {
+        scheme.ordinary().can_reserve(count)
+    }
+
     fn reserve(
         scheme: &Generic<Self>,
         count: usize,
