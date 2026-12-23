@@ -14,6 +14,7 @@ use commonware_consensus::{
         types::{Ack, Activity, Certificate, Item},
     },
     marshal::{Delivery as Reportable, Finalized, Ledger, Reported},
+    multimmit::marshal::Update as StreamUpdate,
     types::{Epoch, OutputIndex},
 };
 use commonware_cryptography::{
@@ -487,7 +488,7 @@ impl Reportable for Report {
 
     fn reported(self) -> Reported<Input> {
         match self {
-            Self::Finalized(input) => Reported::Finalized(input),
+            Self::Finalized(input) => input.reported(),
             Self::Final(input) => Reported::Final(input),
         }
     }
@@ -531,8 +532,18 @@ impl Parts {
         epoch: Epoch,
         mailbox_size: NonZeroUsize,
     ) -> (TestExecutor<L>, TestInbox, TestMailbox) {
-        let config = Config {
-            execute: self.adder.clone(),
+        let config = self.config(self.adder.clone(), epoch, mailbox_size);
+        TestExecutor::<L>::init::<Report>(context.child("executor"), config).await
+    }
+
+    fn config<X>(
+        &self,
+        execute: X,
+        epoch: Epoch,
+        mailbox_size: NonZeroUsize,
+    ) -> Config<X, Consumer, TwoCap, (), Sequential> {
+        Config {
+            execute,
             consumer: self.consumer.clone(),
             ack_window: NZUsize!(16),
             epoch,
@@ -552,8 +563,7 @@ impl Parts {
             },
             mailbox_size,
             strategy: Sequential,
-        };
-        TestExecutor::<L>::init::<Report>(context.child("executor"), config).await
+        }
     }
 }
 
@@ -646,6 +656,124 @@ fn report_final(inbox: &mut TestInbox, inputs: &[(u64, u64)]) {
     }
 }
 
+/// All application state is in the parent block.
+#[derive(Clone)]
+struct Stateless;
+
+impl Execute<deterministic::Context> for Stateless {
+    type Input = Input;
+    type Block = Total;
+
+    async fn genesis(&mut self) -> Total {
+        Adder::default().genesis().await
+    }
+
+    async fn execute(
+        self,
+        context: (deterministic::Context, Context<Digest>),
+        ancestry: impl Ancestry<Total>,
+        input: Digested<Input>,
+    ) -> Digested<Total> {
+        Adder::default().execute(context, ancestry, input).await
+    }
+}
+
+#[test]
+fn stateless_execution_resumes_from_the_certified_parent() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let config = parts.config(Stateless, Epoch::zero(), NZUsize!(16));
+        let (executor, mut inbox, mailbox) =
+            Executor::init::<Report>(context.child("executor"), config).await;
+        let _executor = executor.start(parts.marshal.clone());
+        let base = certified(7, 1, 50);
+        assert!(mailbox.sync_to(base.clone()).await);
+        until(&context, || {
+            has_metric_value(&context.encode(), "applied_height", 7)
+        })
+        .await;
+        report_final(&mut inbox, &[(8, 3)]);
+        report(&mut inbox, &[(8, 3), (9, 5)]);
+        until(&context, || parts.consumer.heights() == vec![8, 9]).await;
+        assert_eq!(parts.consumer.block(8).inner().parent, base.digest());
+        assert_eq!(parts.consumer.totals(), vec![53, 58]);
+    });
+}
+
+#[test]
+fn multimmit_boundaries_release_only_their_own_acknowledgement() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts::default();
+        let config = parts.config(parts.adder.clone(), Epoch::zero(), NZUsize!(16));
+        let (executor, mut inbox, _) =
+            TestExecutor::init::<StreamUpdate<Input>>(context.child("executor"), config).await;
+        let _executor = executor.start(parts.marshal.clone());
+        let (acknowledgement, mut applied) = Exact::handle();
+        let block = Arc::new(Input {
+            height: Height::new(7),
+            amount: 5,
+        });
+        let digest = block.digest();
+        assert!(
+            inbox
+                .report(StreamUpdate::Block {
+                    index: OutputIndex::new(1),
+                    block,
+                    acknowledgement
+                })
+                .accepted()
+        );
+        let (acknowledgement, boundary) = Exact::handle();
+        assert!(
+            inbox
+                .report(StreamUpdate::Boundary {
+                    through: OutputIndex::new(1),
+                    record: Digest::EMPTY,
+                    acknowledgement
+                })
+                .accepted()
+        );
+        boundary.await.unwrap();
+        until(&context, || parts.consumer.heights() == vec![1]).await;
+        assert_eq!(parts.consumer.block(1).inner().input, Some(digest));
+        assert!(!acknowledged(&mut applied));
+        parts.consumer.apply(1);
+        until_acknowledged(&context, &mut applied).await;
+    });
+}
+
+#[rstest::rstest]
+#[case::syncing(true)]
+#[case::executing(false)]
+fn checkpoint_divergence_halts_at_the_scheduled_block(#[case] checkpoint: bool) {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(move |context| async move {
+        let parts = Parts {
+            checkpoint,
+            ..Parts::default()
+        };
+        let (executor, _inbox, mailbox) = parts.start(&context).await;
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
+        let mut item = Item {
+            epoch: Epoch::new(1),
+            height: Height::new(1),
+            digest: Digest::EMPTY,
+        };
+        assert!(
+            checkpoints
+                .report(Activity::Diverged(item.clone()))
+                .accepted()
+        );
+        item.epoch = Epoch::zero();
+        item.height = Height::new(2);
+        assert!(checkpoints.report(Activity::Diverged(item)).accepted());
+        assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(5))));
+        assert!(parts.consumer.heights().is_empty());
+    });
+}
+
 #[test]
 fn executes_each_input_and_acknowledges_it_once_applied() {
     deterministic::Runner::default().start(|context| async move {
@@ -729,7 +857,8 @@ fn restart_resumes_a_proofless_sync_at_height_zero() {
         // The persisted target takes precedence over the new start setting.
         parts.checkpoint = false;
         parts.adder.reach = Reach::Target;
-        let (_executor, _inbox, _mailbox) = parts.start(&context.child("restarted")).await;
+        let restarted = context.child("restarted");
+        let (_executor, _inbox, _mailbox) = parts.start(&restarted).await;
         until(&context, || !parts.adder.resumed.lock().is_empty()).await;
         assert_eq!(*parts.adder.synced.lock(), vec![0, 0]);
         assert_eq!(*parts.adder.resumed.lock(), vec![0]);
@@ -883,6 +1012,59 @@ fn a_redelivered_input_below_applied_must_match_the_archive() {
         let (executor, mut inbox, _) = parts.start(&restarted_context).await;
         report(&mut inbox, &[(1, 6)]);
         let _ = executor.await;
+    });
+}
+
+#[test]
+fn redelivery_replaces_the_acknowledgements_of_executing_and_queued_inputs() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts::default();
+        let (executor, mut inbox, _mailbox) =
+            parts.init_in::<Marshal>(&context, Epoch::zero()).await;
+        let inputs = [(1, 3), (2, 5)];
+        // Queue both deliveries before the executor starts. The inbox has priority over execution.
+        let mut stale = report(&mut inbox, &inputs);
+        let mut current = report(&mut inbox, &inputs);
+        let _executor = executor.start(parts.marshal.clone());
+        until(&context, || parts.consumer.heights() == vec![1, 2]).await;
+        for waiter in &mut stale {
+            assert!(acknowledged(waiter));
+        }
+        assert_eq!(parts.consumer.totals(), vec![3, 8]);
+        for (index, waiter) in current.iter_mut().enumerate() {
+            assert!(!acknowledged(waiter));
+            parts.consumer.apply(index as u64 + 1);
+            until_acknowledged(&context, waiter).await;
+        }
+    });
+}
+
+#[test]
+fn a_prune_requested_before_attachment_can_be_retried_at_the_same_height() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
+        let parts = Parts::default();
+        let (executor, mut inbox, mailbox) =
+            parts.init_in::<Marshal>(&context, Epoch::zero()).await;
+        let (_executor, attach) = executor.start_replay();
+        let mut waiters = report(&mut inbox, &[(1, 5)]);
+        until(&context, || parts.consumer.heights() == vec![1]).await;
+        parts.consumer.apply(1);
+        until_acknowledged(&context, &mut waiters[0]).await;
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        let proof = certificate(&schemes, 1, parts.consumer.block(1).digest());
+        checkpoints.report(Activity::Certified(proof));
+        until(&context, || checkpoints.latest().is_some()).await;
+
+        let below = OutputIndex::new(1);
+        mailbox.prune(below).await.unwrap();
+        assert!(mailbox.block_at(Height::zero()).await.is_some());
+        attach(parts.marshal.clone());
+        mailbox.prune(below).await.unwrap();
+        mailbox.prune(below).await.unwrap();
+        assert!(mailbox.block_at(Height::zero()).await.is_none());
+        until(&context, || !parts.marshal.pruned.lock().is_empty()).await;
+        assert_eq!(*parts.marshal.pruned.lock(), vec![below]);
     });
 }
 

@@ -1755,6 +1755,31 @@ fn join_finishes_at_the_first_applied_height_while_a_floor_request_is_outstandin
 }
 
 #[test]
+fn join_stops_when_the_probe_closes_during_floor_repair() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let marshal = Marshal::default();
+        let Join {
+            mut requests,
+            mut samples,
+            joined,
+        } = start_join(&context, marshal.clone());
+        let Some(ChainMessage::JoinProgress { response }) = requests.recv().await else {
+            panic!("expected a progress request");
+        };
+        let applied = OutputIndex::new(7);
+        response.send_lossy(JoinProgress::Based(applied));
+        let Some(Message::Floors { at_most, response }) = samples.recv().await else {
+            panic!("expected a floor request");
+        };
+        assert_eq!(at_most, applied);
+        drop(samples);
+        drop(response);
+        joined.await.unwrap();
+        assert!(marshal.installs.lock().is_empty());
+    });
+}
+
+#[test]
 fn join_returns_if_the_executor_stops() {
     enum Stop {
         BeforeSampling,

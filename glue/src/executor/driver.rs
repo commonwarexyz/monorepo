@@ -1213,6 +1213,98 @@ mod tests {
     }
 
     #[test]
+    fn a_forged_proof_cannot_reserve_the_ahead_slot() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let peers = &validators.fixture.participants;
+            let control = validators.oracle.control(peers[0].clone());
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            let mut proof = validators.certificate(NEWEST.get());
+            proof.item.epoch = Epoch::new(1);
+            driver.proof(peers[1].clone(), proof.clone()).unwrap();
+            assert!(validators.oracle.blocked().await.unwrap().is_empty());
+            assert!(driver.slots.is_empty());
+
+            proof.item.epoch = Epoch::zero();
+            proof.item.digest = validators.certificate(0).item.digest;
+            driver.proof(peers[1].clone(), proof).unwrap();
+            assert_eq!(validators.oracle.blocked().await.unwrap(), [(peers[0].clone(), peers[1].clone())]);
+            assert!(driver.ahead.is_none());
+            assert!(driver.slots.is_empty());
+            assert!(requests.try_recv().is_err());
+
+            let valid = validators.certificate(NEWEST.get());
+            driver.proof(peers[2].clone(), valid).unwrap();
+            assert_eq!(driver.ahead, Some(NEWEST));
+            assert!(matches!(requests.try_recv(), Ok(Request::Subscribe { height, .. }) if height == Height::new(TIP)));
+        });
+    }
+
+    #[test]
+    fn early_votes_bind_the_sender_and_signature_to_the_current_epoch() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let peers = &validators.fixture.participants;
+            let control = validators.oracle.control(peers[0].clone());
+            let (mut driver, _requests) = validators.driver(&context, control);
+            let position = Height::zero();
+            driver
+                .slots
+                .insert(position, Slot::new(driver.epoch, position, &driver.scheme));
+            let votes = validators.votes(0);
+            let mut stale = votes[1].clone();
+            stale.item.epoch = Epoch::new(1);
+            // Ignore another epoch before interpreting its signer against this roster.
+            driver.ack(peers[2].clone(), stale).unwrap();
+            assert!(validators.oracle.blocked().await.unwrap().is_empty());
+
+            driver.ack(peers[2].clone(), votes[1].clone()).unwrap();
+            let mut forged = votes[3].clone();
+            forged.item.digest = validators.certificate(1).item.digest;
+            driver.ack(peers[3].clone(), forged).unwrap();
+            let blocked = validators.oracle.blocked().await.unwrap();
+            assert_eq!(blocked.len(), 2);
+            for index in [2, 3] {
+                assert!(blocked.contains(&(peers[0].clone(), peers[index].clone())));
+            }
+            driver.ack(peers[1].clone(), votes[1].clone()).unwrap();
+            assert_eq!(validators.oracle.blocked().await.unwrap(), blocked);
+        });
+    }
+
+    #[test]
+    fn the_last_window_stops_before_the_checkpoint_height_overflows() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let control = validators.oracle.control(validators.fixture.participants[0].clone());
+            let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            let last = Height::new(u64::MAX / INTERVAL - 1);
+            driver.first = last;
+            driver.pin(&mut sender).await.unwrap();
+            assert_eq!(driver.slots.keys().copied().collect::<Vec<_>>(), vec![last]);
+            assert!(matches!(requests.try_recv(), Ok(Request::Subscribe { height, .. }) if height == Height::new(u64::MAX - 2)));
+            assert!(requests.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn the_driver_stops_if_the_restore_reply_is_dropped() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let control = validators
+                .oracle
+                .control(validators.fixture.participants[0].clone());
+            let channel = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (driver, mut requests) = validators.driver(&context, control);
+            let task = driver.start(channel);
+            assert!(matches!(requests.recv().await, Some(Request::Restore(_))));
+            task.await.unwrap();
+            assert!(requests.recv().await.is_none());
+        });
+    }
+
+    #[test]
     fn missing_digests_retry_the_window_and_release_the_ahead_slot() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
             let validators = Validators::new(&mut context).await;
