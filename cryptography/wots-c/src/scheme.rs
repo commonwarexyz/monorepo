@@ -4,7 +4,8 @@ use alloc::{vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedArray, FixedSize, Read, ReadExt, Write, varint::UInt,
+    FixedArray, FixedSize, Read, ReadExt, Write,
+    varint::{MAX_U64_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{Digest, DigestOf, Hasher, Secret, SecretHasher};
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
@@ -167,8 +168,8 @@ pub(crate) mod private {
         /// Expands the framed key material into the concatenated starting nodes.
         fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]);
 
-        /// Advances independent chains in place. When recording a table, jobs occupy consecutive
-        /// columns for each word of a node.
+        /// Advances any number of independent chains in place, grouped as the suite sees fit. When
+        /// recording a table, jobs occupy consecutive columns for each word of a node.
         ///
         /// ```text
         ///   column(step, word) = (step * (n / 4) + word) * total_jobs
@@ -590,11 +591,11 @@ const fn chain_tweak(chain: usize, pos: u32) -> u32 {
 
 #[inline]
 fn hash_message_digest<H: Hasher>(namespace: &[u8], msg: &[u8]) -> H::Digest {
-    let mut prefix = [0u8; 10];
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
-        10 - cursor.len()
+        MAX_U64_VARINT_SIZE - cursor.len()
     };
     H::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
 }
@@ -1224,10 +1225,7 @@ impl<V: Variant> PreparedKey<V> {
         }
         starts.zeroize();
 
-        // Equal-length chains can run in independent groups with stack-only schedules.
-        for batch in jobs.chunks_mut(simd::KEYGEN_BATCH_CHAINS) {
-            V::Suite::run_chains(batch, n, None);
-        }
+        V::Suite::run_chains(&mut jobs, n, None);
 
         // Separate the tips by key before hashing them with their counter.
         let mut pks = Vec::with_capacity(count);
@@ -1458,11 +1456,11 @@ fn chained_digest_parts<V: Variant>(
     // Hash the concatenated payload independently of its segmentation, then bind the digest to the
     // namespace and next key.
     let msg_hash = V::Hasher::hash(parts);
-    let mut prefix = [0u8; 10];
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
-        10 - cursor.len()
+        MAX_U64_VARINT_SIZE - cursor.len()
     };
     V::Hasher::hash(&[
         DOMAIN_CHAINED_MSG,
