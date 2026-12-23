@@ -201,9 +201,10 @@ impl<S: Scheme, D: Digest> EncodeSize for DomainEvent<S, D> {
 impl<S: Scheme, D: Digest> Write for Change<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            Self::GenerationAdvanced(generation) => {
+            Self::GenerationAdvanced { generation, floor } => {
                 0u8.write(buf);
                 generation.write(buf);
+                floor.write(buf);
             }
             Self::OutboxQueued { id, effect } => {
                 1u8.write(buf);
@@ -273,7 +274,10 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
 
     fn read_cfg(buf: &mut impl Buf, config: &Self::Cfg) -> Result<Self, Error> {
         let change = match u8::read(buf)? {
-            0 => Self::GenerationAdvanced(Generation::read(buf)?),
+            0 => Self::GenerationAdvanced {
+                generation: Generation::read(buf)?,
+                floor: View::read(buf)?,
+            },
             1 => Self::OutboxQueued {
                 id: EffectId::read(buf)?,
                 effect: Box::new(DurableEffect::read_cfg(buf, config)?),
@@ -315,7 +319,9 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
 impl<S: Scheme, D: Digest> EncodeSize for Change<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Self::GenerationAdvanced(generation) => generation.encode_size(),
+            Self::GenerationAdvanced { generation, floor } => {
+                generation.encode_size() + floor.encode_size()
+            }
             Self::OutboxQueued { id, effect } => id.encode_size() + effect.encode_size(),
             Self::SignedArtifacts {
                 sign,
@@ -1271,7 +1277,7 @@ mod tests {
     #[test]
     fn round_trips_changes_and_effects() {
         let events = [
-            context(Change::GenerationAdvanced(Generation::new(9))),
+            context(Change::generation(Generation::new(9))),
             context(Change::FinalityFloorAdvanced {
                 proof: proof(3),
                 retired_signing: vec![EffectId(1)],
@@ -1400,7 +1406,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_tag_and_trailing_data() {
-        let event = context(Change::GenerationAdvanced(Generation::new(9)));
+        let event = context(Change::generation(Generation::new(9)));
 
         // An unknown change tag is rejected.
         let mut unknown = event.encode().to_vec();
@@ -1439,7 +1445,7 @@ mod tests {
     fn rejects_other_durability_schema() {
         assert_eq!(DURABILITY_SCHEMA_VERSION, 2);
         for unsupported in [0, 1, 3, u8::MAX] {
-            let mut event = context(Change::GenerationAdvanced(Generation::new(9)))
+            let mut event = context(Change::generation(Generation::new(9)))
                 .encode()
                 .to_vec();
             event[0] = unsupported;
@@ -1534,7 +1540,7 @@ mod tests {
         // Change tags are dense from zero, and the next tag is rejected.
         let round = Round::new(Epoch::new(7), View::new(3));
         let changes = [
-            Change::GenerationAdvanced(Generation::new(9)),
+            Change::generation(Generation::new(9)),
             Change::OutboxQueued {
                 id: EffectId(5),
                 effect: Box::new(DurableEffect::sign(SignRequest::Nullify { round })),
@@ -1867,7 +1873,10 @@ mod tests {
             let lane = seed / 8 % 13;
             let retired = || vec![EffectId(lane + 1), EffectId(lane + 2)];
             let change = match seed % 8 {
-                0 => Change::GenerationAdvanced(Generation::new(seed)),
+                0 => Change::GenerationAdvanced {
+                    generation: Generation::new(seed),
+                    floor: View::new(seed / 2),
+                },
                 1 => Change::OutboxQueued {
                     id: EffectId(seed + 1),
                     effect: Box::new(conformance_outbox_effect(seed, lane)),
@@ -2365,7 +2374,7 @@ mod tests {
         let mut forwarded = 0u16;
         for seed in 0..128 {
             match DomainEvent::<FnDsa, Sha256Digest>::conformance(seed, Cursor(seed + 1)).change() {
-                Change::GenerationAdvanced(_) => changes |= 1 << 0,
+                Change::GenerationAdvanced { .. } => changes |= 1 << 0,
                 Change::OutboxQueued { effect, .. } => {
                     changes |= 1 << 1;
                     effects |= effect_arms(effect, &mut requests);

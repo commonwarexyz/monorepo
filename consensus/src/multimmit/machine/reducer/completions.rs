@@ -651,7 +651,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Artifact::Lqc(certificate) = prepared.artifact.as_ref() else {
             unreachable!("a prepared L-QC must hold an L-QC artifact")
         };
-        if self.effective_retention_floor() > certificate.view() {
+        if self.durable.state.retired_view > certificate.view() {
             // The view aged out while aggregation was in flight, so its publication obligation
             // is already discharged and the completion cannot affect live consensus state.
             self.finality.finish_lqc(prepared.issued.id());

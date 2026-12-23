@@ -210,6 +210,10 @@ pub struct Tuning {
     ///
     /// The window bounds recent view state even when finality stalls. A peer farther behind
     /// may need a covering L-QC to catch up.
+    ///
+    /// A restart may lower this. Recovery then retires what the smaller window no longer covers.
+    /// The artifact cache shrinks with the window, so the node does not open if the cache cannot
+    /// hold everything the larger window retained. The old value then still opens it.
     pub view_retention: ViewDelta,
     /// The largest canonical protocol artifact this deployment accepts.
     ///

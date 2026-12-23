@@ -50,7 +50,13 @@ impl<S: Scheme, D: Digest> DomainEvent<S, D> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Change<S: Scheme, D: Digest> {
     /// Starts a new process generation after startup or recovery.
-    GenerationAdvanced(Generation),
+    GenerationAdvanced {
+        /// The generation that starts.
+        generation: Generation,
+        /// The greatest view this process stops retaining. It can lie above the recorded one when
+        /// the view retention was lowered.
+        floor: View,
+    },
     /// Adds one stable external action to the durable outbox.
     OutboxQueued {
         /// Stable action identifier.
@@ -119,6 +125,15 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Change<S, D> {
+    /// Returns the start of `generation` that retires nothing.
+    #[cfg(test)]
+    pub(crate) const fn generation(generation: Generation) -> Self {
+        Self::GenerationAdvanced {
+            generation,
+            floor: View::zero(),
+        }
+    }
+
     /// Returns the outbox effect this change queues, if any.
     #[cfg(test)]
     pub(crate) const fn queued_effect(&self) -> Option<EffectId> {
@@ -127,7 +142,7 @@ impl<S: Scheme, D: Digest> Change<S, D> {
             Self::SignedArtifacts { publication, .. }
             | Self::ArtifactForwarded { publication, .. } => Some(*publication),
             Self::DaCertificateAdvanced { publication, .. } => *publication,
-            Self::GenerationAdvanced(_)
+            Self::GenerationAdvanced { .. }
             | Self::ViewAdvanced { .. }
             | Self::FinalityFloorAdvanced { .. }
             | Self::ViewCertificateCreated { .. } => None,
@@ -136,7 +151,7 @@ impl<S: Scheme, D: Digest> Change<S, D> {
 
     pub(crate) const fn kind(&self) -> ChangeKind {
         match self {
-            Self::GenerationAdvanced(_) => ChangeKind::GenerationAdvanced,
+            Self::GenerationAdvanced { .. } => ChangeKind::GenerationAdvanced,
             Self::OutboxQueued { .. } => ChangeKind::OutboxQueued,
             Self::SignedArtifacts { .. } => ChangeKind::SignedArtifacts,
             Self::ViewCertificateCreated { .. } => ChangeKind::ViewCertificateCreated,
@@ -328,8 +343,9 @@ pub enum TransitionReason {
     /// The durable outbox would exceed its ceiling.
     #[error("durable outbox is full")]
     OutboxFull,
-    /// Durably retained artifacts would exceed the artifact cache.
-    #[error("durable artifacts exceed the artifact cache")]
+    /// The retained artifacts would exceed the artifact cache, which
+    /// [`Tuning::view_retention`](crate::multimmit::config::Tuning::view_retention) sizes.
+    #[error("retained artifacts exceed the artifact cache, view_retention is too small for them")]
     ArtifactCapacity,
     /// The forwarding history would exceed its ceiling.
     #[error("forwarding history is full")]

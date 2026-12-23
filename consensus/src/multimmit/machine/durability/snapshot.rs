@@ -232,13 +232,14 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         let chains = profile.codec().chains();
         let initial_produced_height = initial_produced_height(self.role, profile);
         let state = &self.state;
-        if state.local.len() > resources.max_cached_artifacts()
-            || state.effect_count() > resources.max_outbox_effects()
+        if state.artifact_occupancy::<H>() > resources.max_cached_artifacts() {
+            return Err(invalid(SnapshotReason::ArtifactCapacity));
+        }
+        if state.effect_count() > resources.max_outbox_effects()
             || state
                 .signing_reservations
                 .keys()
                 .any(|id| state.outbox.contains_key(id))
-            || state.artifact_occupancy::<H>() > resources.max_cached_artifacts()
             || state.produced_height < initial_produced_height
             || matches!(self.role, Role::Observer) && !state.produced_height.is_zero()
             || state.certified_tips.len() != chains
@@ -441,7 +442,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     ///
     /// A snapshot written under a larger retention retains more views, so the retired view is
     /// checked only against the current view. Replay applies the floor each journaled view exit
-    /// recorded, and the first exit staged after restore compacts to this profile's floor.
+    /// recorded, and the generation that starts after restore compacts to this profile's floor.
     fn check_exits(&self) -> Result<(), ReplayError> {
         let state = &self.state;
         let retained = |view: &View| state.retired_view < *view && *view < state.view;
@@ -681,9 +682,13 @@ pub enum SnapshotReason {
     /// The view projection derived from the state is inconsistent.
     #[error("view projection is inconsistent")]
     View,
-    /// Entry counts, effect ownership, artifact occupancy, or produced height exceed their bounds.
+    /// Entry counts, effect ownership, or produced height exceed their bounds.
     #[error("state exceeds its bounds")]
     Bounds,
+    /// The retained artifacts exceed the artifact cache, which
+    /// [`Tuning::view_retention`](crate::multimmit::config::Tuning::view_retention) sizes.
+    #[error("retained artifacts exceed the artifact cache, view_retention is too small for them")]
+    ArtifactCapacity,
     /// A locally held artifact is out of bounds, misidentified, or not locally constructible.
     #[error("local artifact is invalid")]
     LocalArtifact,

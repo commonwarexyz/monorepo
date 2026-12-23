@@ -18,9 +18,9 @@ use crate::{
             durability::{
                 BarrierAck, BatchId, Change, ChangeKind, Cursor, Discharge, DischargeKind,
                 DomainEvent, DurableEffect, DurableJob, DurableState, EffectId, OutboxEntry,
-                PersistDirective, PersistJob, ProposalPublication, Publication, SendRequest,
-                SignEffect, SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
-                SnapshotReason, TransitionReason,
+                PersistDirective, PersistJob, ProposalPublication, Publication, ReplayError,
+                SendRequest, SignEffect, SignRequest, SigningCompletion, Snapshot,
+                SnapshotCodecConfig, SnapshotReason, TransitionReason,
             },
             input::{Input, StepError, StepStatus},
             job::Generation,
@@ -1938,7 +1938,7 @@ fn replay_and_restore_count_signing_reservations_with_retained_artifacts() {
     );
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot)),
-        SnapshotReason::Bounds
+        SnapshotReason::ArtifactCapacity
     );
 }
 
@@ -2242,7 +2242,7 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
 }
 
 #[test]
-fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
+fn recovery_compacts_a_snapshot_written_under_a_larger_retention() {
     let profile = Harness::observer()
         .participants(6)
         .retention(ViewDelta::new(2))
@@ -2264,21 +2264,17 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
     // because the node that wrote it retained more views. The snapshot restores as written.
     assert_eq!(profile.retention_floor(View::new(5)), View::new(2));
     let snapshot = Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
-    let mut restored = Machine::restore(profile, snapshot).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(profile, snapshot).unwrap();
     assert_eq!(restored.retired_view(), View::new(1));
+
+    // Starting the next generation compacts through this profile's floor.
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
-
-    // The next exit compacts through the floor of the view it enters.
-    let exit = Artifact::Nullification(symbolic_nullification(&restored, View::new(5), 5));
-    let verification = observe(&mut restored, exit);
-    let admitted = restored.verify(&verification, true, Until::CursorAdvance);
-    restored.drain_persisting(admitted);
-    assert_eq!(restored.inspect().view(), View::new(6));
-    assert_eq!(restored.retired_view(), View::new(3));
+    assert_eq!(restored.inspect().view(), View::new(5));
+    assert_eq!(restored.retired_view(), View::new(2));
     assert_eq!(
         restored.durable.state.exited().collect::<Vec<_>>(),
-        [View::new(4), View::new(5)]
+        [View::new(3), View::new(4)]
     );
     assert!(
         restored
@@ -2286,8 +2282,82 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
             .state
             .forwarded_nullifications
             .keys()
-            .all(|view| *view > View::new(3))
+            .all(|view| *view > View::new(2))
     );
+}
+
+#[test]
+fn a_full_window_restores_under_a_smaller_retention() {
+    let profile = |retention: u64| {
+        let protocol = Harness::observer()
+            .participants(6)
+            .profile()
+            .protocol()
+            .clone();
+        let tuning = Tuning {
+            view_retention: ViewDelta::new(retention),
+            ..Tuning::default()
+        };
+        Profile::new::<FnDsa>(protocol, Role::Observer, tuning).unwrap()
+    };
+    let exit = |machine: &mut TestMachine, view: u64, journal: &mut Vec<_>| {
+        let proof = symbolic_nullification(machine, View::new(view), 0);
+        let verification = observe(machine, Artifact::Nullification(proof));
+        let verified = machine.verify(&verification, true, Until::CursorAdvance);
+        drive_journaled(machine, verified.into_capabilities(), journal);
+        assert_eq!(machine.inspect().view(), View::new(view + 1));
+    };
+
+    // The larger window may fill the smaller one's artifact cache to the last slot, but not exceed
+    // it. Replay forwards each exit before the view advance retires the oldest one.
+    let capacity = |retention| profile(retention).resources().max_cached_artifacts() as u64;
+    let limit = capacity(1);
+    for (old, new) in [(512, 64), (limit - 1, 1), (limit, 1), (limit + 1, 1)] {
+        // Fill the larger window. The journal suffix starts at an early checkpoint.
+        let (mut machine, _) = start_profile(profile(old));
+        let mut journal = Vec::new();
+        exit(&mut machine, 1, &mut journal);
+        let early = machine.checkpoint_cut().unwrap();
+        journal.clear();
+        let last = old + 10;
+        for view in 2..=last {
+            exit(&mut machine, view, &mut journal);
+        }
+        let full = machine.checkpoint_cut().unwrap();
+        assert_eq!(machine.durable.state.exited().count() as u64, old);
+
+        for (checkpoint, suffix) in [(full, &[][..]), (early, &journal[..])] {
+            let fits = old + u64::from(!suffix.is_empty()) <= capacity(new);
+            let restored = Machine::<Sha256, FnDsa>::restore(profile(new), checkpoint).and_then(
+                |mut machine| {
+                    for event in suffix {
+                        machine.replay(event.clone())?;
+                    }
+                    Ok(machine)
+                },
+            );
+            if !fits {
+                assert!(matches!(
+                    restored.err(),
+                    Some(
+                        ReplayError::Snapshot(SnapshotReason::ArtifactCapacity)
+                            | ReplayError::Transition(TransitionReason::ArtifactCapacity)
+                    )
+                ));
+                continue;
+            }
+
+            // Recovery retires what the smaller window does not cover, which leaves room for the
+            // next exit.
+            let mut restored = restored.unwrap();
+            let recovery = restored.step(Input::RecoveryComplete).unwrap();
+            restored.drain_persisting(recovery);
+            assert_eq!(restored.durable.state.exited().count() as u64, new);
+            exit(&mut restored, last + 1, &mut Vec::new());
+            assert_eq!(restored.durable.state.exited().count() as u64, new);
+            assert_eq!(restored.durable.state.forwarded_count() as u64, new);
+        }
+    }
 }
 
 /// Drives `capabilities` until the machine quiesces, acknowledging every persistence barrier in
@@ -2451,7 +2521,7 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
     ));
 
     // Restored under the lowered retention, replay applies each journaled floor.
-    let mut restored = Machine::restore(lowered.clone(), cut).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(lowered.clone(), cut).unwrap();
     for event in tail {
         restored.replay(event.clone()).unwrap();
     }
@@ -2462,18 +2532,12 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
         machine.live_snapshot_for_test()
     );
 
-    // The first exit staged after restore compacts to the lowered retention.
-    let recovery = restored.step(Input::RecoveryComplete).unwrap();
-    let mut ignored = Vec::new();
-    drive_journaled(&mut restored, recovery.into_capabilities(), &mut ignored);
-    let nullification = symbolic_nullification(&restored, View::new(9), 0);
-    let verification = observe(&mut restored, Artifact::Nullification(nullification));
-    let verified = restored.verify(&verification, true, Until::CursorAdvance);
-    drive_journaled(&mut restored, verified.into_capabilities(), &mut ignored);
-    assert_eq!(restored.inspect().view(), View::new(10));
+    // Starting the next generation compacts to the lowered retention.
+    restored.step(Input::RecoveryComplete).unwrap();
+    assert_eq!(restored.inspect().view(), View::new(9));
     assert_eq!(
         restored.retired_view(),
-        lowered.retention_floor(View::new(10))
+        lowered.retention_floor(View::new(9))
     );
 }
 
@@ -2530,11 +2594,14 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
         machine.live_snapshot_for_test()
     );
 
-    // The first publication staged after restore installs next to the writer's whole window.
+    // Starting the next generation compacts the window, and the publications of the live window
+    // still install.
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     let mut live = Vec::new();
     let effects = drive_journaled(&mut restored, recovery.into_capabilities(), &mut live);
     let view = View::new(13);
+    assert_eq!(restored.retired_view(), lowered.retention_floor(view));
+    assert!(own_message_discharges(&restored) <= lowered_steady_state);
     let fired = restored
         .step(Input::TimerFired(view_timer(&effects, view)))
         .unwrap();
@@ -2547,14 +2614,6 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
         live.iter()
             .any(|event| event.change().kind() == ChangeKind::SignedArtifacts)
     );
-
-    // The next exit compacts the window to the lowered retention.
-    exit_view_by_vqc(&mut restored, view, &mut live);
-    assert_eq!(
-        restored.retired_view(),
-        lowered.retention_floor(View::new(14))
-    );
-    assert!(own_message_discharges(&restored) <= lowered_steady_state);
 }
 
 #[test]
