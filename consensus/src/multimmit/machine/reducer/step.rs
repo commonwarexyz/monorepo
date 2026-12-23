@@ -827,9 +827,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .iter()
             .map(|block| self.certificate_recorded(*block))
             .collect::<Vec<_>>();
+        let adopted = self.profile.protocol().predecessor().is_some();
         let mut step = Step::new(
             StepStatus::Accepted,
-            self.reserve_change(Change::GenerationAdvanced { generation, floor })?,
+            self.reserve_change(Change::GenerationAdvanced {
+                generation,
+                floor,
+                adopted,
+            })?,
         );
 
         // State transitions happen at staging, and the acknowledgement releases the recovered

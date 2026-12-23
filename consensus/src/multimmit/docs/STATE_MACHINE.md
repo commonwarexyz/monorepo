@@ -182,7 +182,10 @@ builds none. It still votes for leaders that carry certificates from members tha
 
 Votes, exits, and proposals made while opening can name a losing candidate. They stay binding
 after adoption, but every new vote and proposal follows the adopted predecessor. A leader whose
-newest parent is on a losing branch lets its view pass.
+newest parent is on a losing branch lets its view pass. The first generation that starts after
+adoption records it in the journal. From that event on, a V-QC on a losing candidate still exits
+its view but is never the proposal anchor. Events before it replay as the opening engine staged
+them.
 
 The successor's authenticated genesis supplies one opening record. A V-QC with unchanged
 inherited tips and the opening commitment adds no link, even if the leader proposed blocks

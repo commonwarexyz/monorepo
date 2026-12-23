@@ -56,6 +56,12 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
         /// The greatest view this process stops retaining. It can lie above the recorded one when
         /// the view retention was lowered.
         floor: View,
+        /// Whether the epoch has adopted its predecessor.
+        ///
+        /// Staging derives it from the profile. Replay applies the journaled value, so a journal
+        /// written while the epoch was opening replays exactly under the profile that adopted a
+        /// predecessor.
+        adopted: bool,
     },
     /// Adds one stable external action to the durable outbox.
     OutboxQueued {
@@ -149,6 +155,7 @@ impl<S: Scheme, D: Digest> Change<S, D> {
         Self::GenerationAdvanced {
             generation,
             floor: View::zero(),
+            adopted: false,
         }
     }
 

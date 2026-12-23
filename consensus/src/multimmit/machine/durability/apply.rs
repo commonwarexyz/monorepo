@@ -78,9 +78,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.check_position(event)?;
         let minted = EffectId::from_cursor(event.cursor());
         match event.change() {
-            Change::GenerationAdvanced { generation, floor } => {
-                self.apply_generation_advanced(*generation, *floor)
-            }
+            Change::GenerationAdvanced {
+                generation,
+                floor,
+                adopted,
+            } => self.apply_generation_advanced(*generation, *floor, *adopted),
             Change::OutboxQueued { id, effect } => self.apply_outbox_queued(minted, *id, effect),
             Change::SignedArtifacts {
                 sign,
@@ -141,11 +143,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Starts `generation` and compacts history to `floor`.
+    /// Starts `generation`, records whether the epoch has `adopted` its predecessor, and compacts
+    /// history to `floor`.
     fn apply_generation_advanced(
         &mut self,
         generation: Generation,
         floor: View,
+        adopted: bool,
     ) -> Result<(), ReplayError> {
         ensure!(
             self.durable.state.generation.next() == Some(generation),
@@ -155,7 +159,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             floor >= self.durable.state.retired_view && floor < self.durable.state.view,
             Retirement
         );
+
+        // An epoch never returns to opening, and only one that names a predecessor adopts it.
+        ensure!(
+            (adopted || !self.durable.state.adopted)
+                && (!adopted || self.profile.protocol().predecessor().is_some()),
+            Generation
+        );
         self.durable.state.generation = generation;
+        self.durable.state.adopted = adopted;
         self.retire_publication_obligations(&self.obligations_retired_by_floor(floor))?;
         if floor > self.durable.state.retired_view {
             self.compact_view_history(floor)?;
@@ -740,10 +752,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.durable.state.view = next;
         match proof.as_ref() {
             Artifact::Vqc(_) => {
-                self.advance_proposal_anchor(&proof)?;
+                if self.artifact_follows_adopted(&proof) {
+                    self.advance_proposal_anchor(&proof)?;
 
-                // The V-QC is the anchor from here, so no older gap matters.
-                self.update_nullified(|nullified| nullified.skip(view, view, next));
+                    // The V-QC is the anchor from here, so no older gap matters.
+                    self.update_nullified(|nullified| nullified.skip(view, view, next));
+                } else {
+                    // An exit on a losing candidate moves the view without becoming an anchor or
+                    // discarding the proven nullified run that reaches the anchor.
+                    let anchor = self.usable_proposal_anchor_view();
+                    self.update_nullified(|nullified| nullified.skip(anchor, view, next));
+                }
             }
             Artifact::Nullification(_) => {
                 self.durable.state.nullified_exits.insert(view);
@@ -790,7 +809,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.insert_local(id, exit)?;
         }
         self.durable.state.view = view;
-        let anchor = self.durable.state.proposal_anchor_view();
+        let anchor = self.usable_proposal_anchor_view();
         self.update_nullified(|nullified| nullified.skip(anchor, current, view));
         self.views.observe_exits(current.max(floor.next())..view);
         self.release_future_through(view);
@@ -813,17 +832,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             ProposalParent
         );
         if let Some(anchor) = anchor {
+            let previous = self.usable_proposal_anchor_view();
             ensure!(
-                anchor
-                    .view()
-                    .is_some_and(|view| view > state.proposal_anchor_view() && view < state.view),
+                self.artifact_follows_adopted(anchor)
+                    && anchor
+                        .view()
+                        .is_some_and(|view| view > previous && view < state.view),
                 ProposalParent
             );
             let id = self.check_local_artifact(anchor)?;
             self.check_occupancy(self.durable_occupancy_after(&[id], 0, 0))?;
             self.set_proposal_anchor(anchor, None)?;
         }
-        let anchor = self.durable.state.proposal_anchor_view();
+        let anchor = self.usable_proposal_anchor_view();
         ensure!(!nullified.open_above(anchor), ProposalParent);
         self.update_nullified(|known| *known = nullified.clone());
         Ok(())
@@ -873,7 +894,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Check the floor's view, size, and retirement lists, and derive the safe ordered heights
         // it implies.
         let proof_id = proof.id::<H>();
-        let anchor_installs = view >= self.durable.state.proposal_anchor_view();
+        let anchor_installs = self.finality_anchor_installs(view);
         ensure!(!late || view > self.signing_floor_view(), FinalityFloor);
         ensure!(
             late || self.durable.state.vqc_forwarded(view),
