@@ -134,8 +134,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             signature.get().is_none_or(|sig| catalog.knows(sig.forest))
         };
         let certified = |certificate: &Certificate<E, V>| {
-            let mut signatures = certificate.signatures.iter();
-            signatures.all(|sig| catalog.knows(sig.forest))
+            certificate.signatures().iter().all(signed)
         };
         let anchored = |leader: &LeaderBlock<Scheme<P, E, V>, D>| {
             leader.proposals().iter().all(|entry| match entry.anchor() {

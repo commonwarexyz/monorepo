@@ -15,7 +15,7 @@ use super::{
     signing::{Issuer, Key},
 };
 use crate::types::Epoch;
-use commonware_codec::{FixedSize, Read};
+use commonware_codec::Read;
 use commonware_cryptography::{
     Digest, PublicKey,
     certificate::{
@@ -30,7 +30,6 @@ use commonware_cryptography_wots_c::{
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Faults, Participant, Widen,
-    bitmap::BitMap,
     iter::NonEmpty,
     ordered::{Quorum, Set},
     sync::Mutex,
@@ -227,15 +226,18 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         cert: &'a Certificate<E, V>,
         items: &mut Vec<VerifyItem<'a, E, V>>,
     ) -> bool {
-        if cert.signers.len() != self.participants().len()
-            || cert.signers.count() != cert.signatures.len()
-            || cert.signatures.len() < self.participants().quorum::<R::Faults>() as usize
+        if cert.signers().len() != self.participants().len()
+            || cert.signers().count() != cert.signatures().len()
+            || cert.signatures().len() < self.participants().quorum::<R::Faults>() as usize
         {
             return false;
         }
         let start = items.len();
-        for (signer, signature) in cert.signers.iter().zip(&cert.signatures) {
-            let Some(item) = self.prepare_item::<D>(signer, subject, signature) else {
+        for (signer, signature) in cert.signers().iter().zip(cert.signatures()) {
+            let Some(item) = signature
+                .get()
+                .and_then(|signature| self.prepare_item::<D>(signer, subject, signature))
+            else {
                 items.truncate(start);
                 return false;
             };
@@ -324,8 +326,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Verifier for Scheme<P, E
     }
 
     fn max_certificate_size(n: u32) -> usize {
-        BitMap::<1>::max_encode_size(u64::from(n))
-            .saturating_add((n as usize).saturating_mul(Signature::<E, V>::SIZE))
+        Self::Certificate::max_encode_size(n)
     }
 
     fn certificate_codec_config(&self) -> usize {
@@ -478,7 +479,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Attester for Scheme<P, E
                 .get()
                 .cloned()
                 .ok_or(AssemblyError::MalformedSignature(attestation.signer))?;
-            entries.push((attestation.signer, sig));
+            entries.push((attestation.signer, sig.into()));
             if entries.len() > self.participants().len() {
                 break;
             }
@@ -493,10 +494,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Attester for Scheme<P, E
                 entries.len() as u32,
             ));
         }
-        Ok(Certificate {
-            signers,
-            signatures: entries.into_iter().map(|entry| entry.1).collect(),
-        })
+        let signatures = entries.into_iter().map(|entry| entry.1).collect();
+        Ok(Certificate::new(signers, signatures))
     }
 
     fn is_batchable() -> bool {

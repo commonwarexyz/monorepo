@@ -126,7 +126,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
     }
 
     fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        Some(certificate.signers.count())
+        Some(certificate.signers().count())
     }
 
     fn lacks_evidence<H: Hasher>(

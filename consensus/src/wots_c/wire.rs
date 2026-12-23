@@ -6,10 +6,8 @@
 
 use super::{Authority, ForestId, Proof, Roots};
 use bytes::BufMut;
-use commonware_codec::{
-    Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, util::read_fixed_vec,
-};
-use commonware_cryptography::{Hasher, Sha256, Signer, certificate::Signers};
+use commonware_codec::{Buf, Encode, Error, FixedSize, Read, ReadExt, Write};
+use commonware_cryptography::{Hasher, Sha256, Signer, certificate::individual};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{EpochConfig, VoteSignature},
@@ -175,45 +173,6 @@ impl<E: EpochConfig, V: Variant> Read for Signature<E, V> {
 
 /// Quorum certificate pairing a signer bitmap with one [`Signature`] per set bit.
 ///
-/// Signatures appear in ascending [`Participant`] order matching `signers` and
-/// may reference different forest generations across signers. Decoding rejects
-/// an empty bitmap and bounds the bitmap length by the committee size `max`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Certificate<E: EpochConfig, V: Variant = super::DefaultVariant> {
-    /// Bitmap of participating signers in the committee roster.
-    pub signers: Signers,
-    /// Individual signatures in ascending roster order, one per bit set in `signers`.
-    pub signatures: Vec<Signature<E, V>>,
-}
-
-impl<E: EpochConfig, V: Variant> EncodeSize for Certificate<E, V> {
-    fn encode_size(&self) -> usize {
-        self.signers.encode_size() + self.signatures.len() * Signature::<E, V>::SIZE
-    }
-}
-
-impl<E: EpochConfig, V: Variant> Write for Certificate<E, V> {
-    fn write(&self, out: &mut impl BufMut) {
-        self.signers.write(out);
-        for signature in &self.signatures {
-            signature.write(out);
-        }
-    }
-}
-
-impl<E: EpochConfig, V: Variant> Read for Certificate<E, V> {
-    type Cfg = usize;
-
-    fn read_cfg(input: &mut impl Buf, max: &usize) -> Result<Self, Error> {
-        let signers = Signers::read_cfg(input, max)?;
-        let count = signers.count();
-        if count == 0 {
-            return Err(Error::Invalid("Certificate", "empty bitmap"));
-        }
-        let signatures = read_fixed_vec(input, count, &())?;
-        Ok(Self {
-            signers,
-            signatures,
-        })
-    }
-}
+/// Signatures follow the signers in roster order and may reference different
+/// forest generations.
+pub type Certificate<E, V = super::DefaultVariant> = individual::Certificate<Signature<E, V>>;

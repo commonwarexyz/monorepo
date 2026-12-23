@@ -3,9 +3,8 @@
 //! Generated values satisfy structural and bounded-encoding invariants only.
 //! Membership and cryptographic signatures are verified separately.
 
-use super::{AuthorityKey, Certificate, Manifest, Proof, Registration, Roots, Signature};
+use super::{AuthorityKey, Manifest, Proof, Registration, Roots, Signature};
 use arbitrary::{Arbitrary, Result, Unstructured};
-use commonware_cryptography::certificate::Signers;
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_utils::Participant;
 use std::sync::Arc;
@@ -40,30 +39,10 @@ impl<E: EpochConfig, V: Variant> Arbitrary<'_> for Signature<E, V> {
     }
 }
 
-impl<E: EpochConfig, V: Variant> Arbitrary<'_> for Certificate<E, V> {
-    fn arbitrary(u: &mut Unstructured<'_>) -> Result<Self> {
-        let n = u.int_in_range(1..=16)?;
-        let mask = u.int_in_range(1..=((1u32 << n) - 1))?;
-        let signers = Signers::new(
-            n,
-            (0..n)
-                .filter(|i| mask & (1 << i) != 0)
-                .map(Participant::new),
-        )
-        .expect("distinct members");
-        let signatures = (0..signers.count())
-            .map(|_| u.arbitrary())
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            signers,
-            signatures,
-        })
-    }
-}
-
 #[cfg(test)]
 mod conformance {
     use super::*;
+    use crate::wots_c::Certificate;
     use commonware_codec::{
         Decode, DecodeExt, Encode,
         conformance::{CodecConformance, generate_value},
@@ -91,7 +70,7 @@ mod conformance {
             );
             let certificate = generate_value::<Certificate<Forest>>(seed);
             let encoded = certificate.encode();
-            let size = certificate.signers.len();
+            let size = certificate.signers().len();
             assert_eq!(
                 Certificate::<Forest>::decode_cfg(encoded.clone(), &size).unwrap(),
                 certificate

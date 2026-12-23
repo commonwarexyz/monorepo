@@ -229,10 +229,10 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
                 View::new(1),
                 Digest([4; 32]),
             ),
-            certificate: Certificate {
-                signers: Signers::new(1, [Participant::new(0)]).unwrap(),
-                signatures: vec![signature.clone()],
-            },
+            certificate: Certificate::new(
+                Signers::new(1, [Participant::new(0)]).unwrap(),
+                vec![signature.clone().into()],
+            ),
         }
         .encode();
         let block = consensus_simplex::marshal::resolver::handler::Key::Block(Digest([4; 32]));
@@ -661,13 +661,15 @@ fn malformed_certificates_do_not_shift_batch_verdicts() {
         let valid = verifier
             .assemble(non_empty![@attestations.clone().into_iter()], &Sequential)
             .unwrap();
-        let mut short = valid.clone();
-        short.signatures.pop();
-        let mut minority = short.clone();
-        minority.signers = Signers::new(4, [Participant::new(0), Participant::new(1)]).unwrap();
-        let mut wrong_owner = valid.clone();
+        let signatures = valid.signatures();
+        let two = Signers::new(4, [Participant::new(0), Participant::new(1)]).unwrap();
+        let short = Certificate::new(valid.signers().clone(), signatures[..2].to_vec());
+        let minority = Certificate::new(two, signatures[..2].to_vec());
         // Fail after staging the first two signatures of this certificate.
-        wrong_owner.signatures[2] = valid.signatures[0].clone();
+        let wrong_owner = Certificate::new(
+            valid.signers().clone(),
+            [0, 1, 0].map(|i| signatures[i].clone()).to_vec(),
+        );
         let subject = || Subject::Nullify { round: round(1) };
         let batch = [
             (subject(), &valid),

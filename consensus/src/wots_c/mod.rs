@@ -50,9 +50,11 @@
 //!    [Multimmit](crate::multimmit::Engine::open_with_refresh) with the
 //!    mailbox to resolve missing forests from each frame's supplier. For
 //!    Marshal, wrap the resolver consumer in [`Repair`] with a separate
-//!    [`Preflight`]. Combine both sides of a cross-epoch proof with
-//!    [`both`]. Resolve an object's [`References`] before calling synchronous
-//!    verification so a local miss cannot be mistaken for a bad signature.
+//!    [`Preflight`]. Otherwise Marshal asks again for a proof it cannot check,
+//!    without blaming the supplier, until the forest arrives some other way.
+//!    Combine both sides of a cross-epoch proof with [`both`]. Resolve an
+//!    object's [`References`] before calling synchronous verification so a
+//!    local miss cannot be mistaken for a bad signature.
 //! 5. Stop the voter before sealing an epoch. Keep the service running through
 //!    any outstanding signing or reopen the writer with [`Actor::start_local`].
 //!    Before retirement, use [`Catalog::export`] to copy each retained object's

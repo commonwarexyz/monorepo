@@ -51,17 +51,17 @@ impl References {
 
     /// Records every signer's forest from a [`Certificate`], possibly spanning generations.
     ///
-    /// Returns [`Error::Invalid`] if `certificate.signers.count()` does not
-    /// match `certificate.signatures.len()` or two signers name one forest.
+    /// Returns [`Error::Invalid`] if the numbers of signers and signatures differ,
+    /// a signature is malformed or two signers name one forest.
     pub fn certificate<E: EpochConfig, V: Variant>(
         &mut self,
         certificate: &Certificate<E, V>,
     ) -> Result<(), Error> {
-        if certificate.signers.count() != certificate.signatures.len() {
+        if certificate.signers().count() != certificate.signatures().len() {
             return Err(Error::Invalid);
         }
-        for (owner, vote) in certificate.signers.iter().zip(&certificate.signatures) {
-            self.insert(owner, vote.forest)?;
+        for (owner, signature) in certificate.signers().iter().zip(certificate.signatures()) {
+            self.insert(owner, signature.get().ok_or(Error::Invalid)?.forest)?;
         }
         Ok(())
     }
