@@ -8,6 +8,9 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Hasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Bodies by reference, each with the sequence number of its insertion.
+type Bodies<H, B> = HashMap<BlockRef<<H as Hasher>::Digest>, (u64, Block<H, B>)>;
+
 /// Block bodies held in memory ahead of delivery or a reply.
 ///
 /// Bodies are evicted oldest first beyond the byte bound. The pinned bodies of the next positions
@@ -16,9 +19,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// alone exceed it only when the bound is below one maximum-size block. Removal is O(1) and
 /// leaves a stale queue entry that eviction skips.
 pub(super) struct Hot<H: Hasher, B: Body<H>> {
-    pub(super) blocks: HashMap<H::Digest, (u64, Block<H, B>)>,
-    pub(super) order: VecDeque<(u64, H::Digest)>,
-    pinned: HashSet<H::Digest>,
+    pub(super) blocks: Bodies<H, B>,
+    pub(super) order: VecDeque<(u64, BlockRef<H::Digest>)>,
+    pinned: HashSet<BlockRef<H::Digest>>,
     max_pinned: usize,
     next: u64,
     pub(super) bytes: usize,
@@ -40,22 +43,19 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
     }
 
     pub(super) fn get(&self, reference: BlockRef<H::Digest>) -> Option<&Block<H, B>> {
-        self.blocks
-            .get(&reference.digest())
-            .map(|(_, block)| block)
-            .filter(|block| block.reference() == reference)
+        self.blocks.get(&reference).map(|(_, block)| block)
     }
 
     /// Holds `block`, evicting the oldest unpinned bodies beyond the byte bound.
     pub(super) fn insert(&mut self, block: Block<H, B>) {
-        let digest = block.reference().digest();
-        if self.blocks.contains_key(&digest) {
+        let reference = block.reference();
+        if self.blocks.contains_key(&reference) {
             return;
         }
         self.bytes += block.encode_size();
         self.next += 1;
-        self.blocks.insert(digest, (self.next, block));
-        self.order.push_back((self.next, digest));
+        self.blocks.insert(reference, (self.next, block));
+        self.order.push_back((self.next, reference));
 
         // Visit each queued entry at most once, since pinned entries return to the back.
         let mut budget = self.order.len();
@@ -88,7 +88,7 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
         if self.order.len() > 2 * self.blocks.len() + 16 {
             let blocks = &self.blocks;
             self.order
-                .retain(|(seq, digest)| blocks.get(digest).is_some_and(|(held, _)| held == seq));
+                .retain(|(seq, block)| blocks.get(block).is_some_and(|(held, _)| held == seq));
         }
     }
 
@@ -101,12 +101,7 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
     /// positions to dispatch).
     pub(super) fn pin(&mut self, blocks: impl IntoIterator<Item = BlockRef<H::Digest>>) {
         self.pinned.clear();
-        self.pinned.extend(
-            blocks
-                .into_iter()
-                .take(self.max_pinned)
-                .map(|block| block.digest()),
-        );
+        self.pinned.extend(blocks.into_iter().take(self.max_pinned));
     }
 
     /// Keeps only the bodies of blocks `keep` admits.
@@ -124,7 +119,7 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
 
     /// Releases a delivered block's body. The dispatched update holds its own reference.
     pub(super) fn remove(&mut self, reference: BlockRef<H::Digest>) {
-        if let Some((_, block)) = self.blocks.remove(&reference.digest()) {
+        if let Some((_, block)) = self.blocks.remove(&reference) {
             self.bytes -= block.encode_size();
         }
     }

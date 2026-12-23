@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Epochable as _,
-    multimmit::types::{BlockRef, Body, TransactionBlock, TransactionBlockHeader},
+    multimmit::types::{BlockRef, Body, ChainId, TransactionBlock, TransactionBlockHeader},
     types::{Epoch, Height},
 };
 use bytes::BufMut;
@@ -150,10 +150,14 @@ impl<D: Digest> Held<D> {
     }
 }
 
-/// The index of held blocks: by digest, and by chain and height for retention.
+/// The index of held blocks: by digest and chain, and by chain and height for retention.
+///
+/// A digest names the producer's original header, not the chain a carried copy is read under. A
+/// caller can name a chain nothing has authenticated, so each chain's copy is its own block and
+/// one never stands in the way of another.
 pub(crate) struct Index<D: Digest> {
     epoch: Epoch,
-    held: HashMap<D, Held<D>>,
+    held: HashMap<(D, ChainId), Held<D>>,
     heights: Vec<BTreeMap<Height, Vec<D>>>,
     floors: Vec<Height>,
 }
@@ -167,6 +171,11 @@ impl<D: Digest> Index<D> {
             heights: vec![BTreeMap::new(); floors.len()],
             floors,
         }
+    }
+
+    /// Returns the epoch every held block belongs to.
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
     }
 
     /// Returns the number of chains.
@@ -183,9 +192,9 @@ impl<D: Digest> Index<D> {
 
     /// Returns the held block with exactly `reference`.
     pub(crate) fn get(&self, reference: BlockRef<D>) -> Option<&Held<D>> {
-        self.held.get(&reference.digest()).filter(|held| {
-            held.header.chain() == reference.chain() && held.header.height() == reference.height()
-        })
+        self.held
+            .get(&(reference.digest(), reference.chain()))
+            .filter(|held| held.header.height() == reference.height())
     }
 
     /// Returns the number of held blocks.
@@ -199,11 +208,12 @@ impl<D: Digest> Index<D> {
     /// Rows below the floor, of another epoch or chain, or duplicating a held block are not.
     fn insert(&mut self, digest: D, held: Held<D>) -> bool {
         let header = &held.header;
+        let key = (digest, header.chain());
         let chain = header.chain().get() as usize;
         if header.epoch() != self.epoch
             || chain >= self.chains()
             || header.height() < self.floors[chain]
-            || self.held.contains_key(&digest)
+            || self.held.contains_key(&key)
         {
             return false;
         }
@@ -211,7 +221,7 @@ impl<D: Digest> Index<D> {
             .entry(header.height())
             .or_default()
             .push(digest);
-        self.held.insert(digest, held);
+        self.held.insert(key, held);
         true
     }
 
@@ -225,11 +235,12 @@ impl<D: Digest> Index<D> {
             self.floors[chain] = *floor;
             let retained = self.heights[chain].split_off(floor);
             let dropped = std::mem::replace(&mut self.heights[chain], retained);
+            let id = ChainId::new(chain as u32);
             removed.extend(
                 dropped
                     .into_values()
                     .flatten()
-                    .filter_map(|digest| self.held.remove(&digest)),
+                    .filter_map(|digest| self.held.remove(&(digest, id))),
             );
         }
         removed
@@ -289,8 +300,8 @@ pub(crate) struct Blocks<E: Context, H: Hasher, B: Body<H>> {
     queued_bytes: [u64; 2],
     /// Encoded bytes of each stream's running append.
     appending_bytes: [u64; 2],
-    /// Blocks queued or being appended, by digest.
-    pending: HashMap<H::Digest, Block<H, B>>,
+    /// Blocks queued or being appended, by digest and chain.
+    pending: HashMap<(H::Digest, ChainId), Block<H, B>>,
 }
 
 impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
@@ -374,7 +385,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
     /// Returns the exact block when it is queued or being appended.
     pub(crate) fn pending(&self, reference: BlockRef<H::Digest>) -> Option<&Block<H, B>> {
         self.pending
-            .get(&reference.digest())
+            .get(&(reference.digest(), reference.chain()))
             .filter(|block| block.reference() == reference)
     }
 
@@ -392,7 +403,8 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
             return Inserted::Known;
         }
         let len = block.encode_size() as u64;
-        self.pending.insert(reference.digest(), Arc::clone(&block));
+        let key = (reference.digest(), reference.chain());
+        self.pending.insert(key, Arc::clone(&block));
         self.queued_bytes[stream.index()] += len;
         self.queued[stream.index()].push_back((block, len));
         Inserted::Queued
@@ -483,7 +495,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
                 self.appending_bytes[stream.index()] = 0;
                 for (position, row) in rows {
                     let digest = row.header.digest::<H>();
-                    self.pending.remove(&digest);
+                    self.pending.remove(&(digest, row.header.chain()));
                     let entry = Held {
                         header: row.header,
                         stream,
@@ -522,9 +534,10 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
             let pending = &mut self.pending;
             let mut dropped = 0;
             queue.retain(|(block, len)| {
-                let keep = index.admits(block.reference());
+                let reference = block.reference();
+                let keep = index.admits(reference);
                 if !keep {
-                    pending.remove(&block.reference().digest());
+                    pending.remove(&(reference.digest(), reference.chain()));
                     dropped += len;
                 }
                 keep
@@ -554,7 +567,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::{testing::TestBody, types::ChainId};
+    use crate::multimmit::testing::TestBody;
     use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest as Sha256Digest};
     use commonware_runtime::{
         Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,

@@ -267,6 +267,7 @@ where
     let bridge = Bridge::new(
         deliveries_sender,
         requests_sender,
+        genesis.epoch(),
         codec,
         body_codec.clone(),
         &limits,

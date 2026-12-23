@@ -198,6 +198,20 @@ impl<D: Digest> TransactionBlockHeader<D> {
         Ok(header)
     }
 
+    /// Returns this block's header as the epoch `epoch` names it on `chain`.
+    ///
+    /// The digest covers the producer's original header, not the label a carried copy bears, so
+    /// a holder can relabel any copy. The reader knows its epoch and learns the chain from the
+    /// reference consensus authenticated.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn labelled(&self, epoch: Epoch, chain: ChainId) -> Result<Self, Error> {
+        let original = self.original();
+        if (original.epoch(), original.chain()) == (epoch, chain) {
+            return Ok(original);
+        }
+        original.carry(epoch, chain)
+    }
+
     /// Encoded size of [`Self::write_fixed`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) const FIXED_SIZE: usize = 3 * u64::SIZE + 2 * u32::SIZE + D::SIZE * 3 + 1;
@@ -483,6 +497,33 @@ where
     /// Returns the canonical producer-chain reference.
     pub const fn reference(&self) -> BlockRef<H::Digest> {
         self.reference
+    }
+
+    /// Returns this copy as the block `reference` names in `epoch`, whatever label it bears, or
+    /// `None` when it is another block.
+    ///
+    /// Relabelling hashes nothing and shares the body.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn labelled(
+        self: Arc<Self>,
+        epoch: Epoch,
+        reference: BlockRef<H::Digest>,
+    ) -> Option<Arc<Self>> {
+        if self.reference.digest() != reference.digest()
+            || self.header.height() != reference.height()
+        {
+            return None;
+        }
+        if (self.header.epoch(), self.header.chain()) == (epoch, reference.chain()) {
+            return Some(self);
+        }
+        let header = self.header.labelled(epoch, reference.chain()).ok()?;
+        Some(Arc::new(Self {
+            header,
+            reference,
+            body: Arc::clone(&self.body),
+            _hasher: PhantomData,
+        }))
     }
 }
 
