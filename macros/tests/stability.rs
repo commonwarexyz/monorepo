@@ -235,3 +235,76 @@ fn test_alpha_is_default() {
     ));
     assert_eq!(ALPHA_ITEM_COMPILED, expected);
 }
+
+// Custom prefixes emit `<prefix>_stability_*` cfgs independently of `commonware_stability_*`.
+#[allow(unexpected_cfgs)]
+mod custom_prefix_tests {
+    use commonware_macros::{stability, stability_mod, stability_scope};
+
+    const CUSTOM_EXPLICIT_LEVEL: bool = cfg!(any(
+        custom_stability_ALPHA,
+        custom_stability_BETA,
+        custom_stability_GAMMA,
+        custom_stability_DELTA,
+        custom_stability_EPSILON,
+        custom_stability_RESERVED
+    ));
+
+    #[stability(custom::WIP)]
+    const CUSTOM_WIP_COMPILED: bool = true;
+
+    #[cfg(not(all(
+        custom_stability_WIP,
+        not(any(
+            custom_stability_ALPHA,
+            custom_stability_BETA,
+            custom_stability_GAMMA,
+            custom_stability_DELTA,
+            custom_stability_EPSILON,
+            custom_stability_RESERVED
+        ))
+    )))]
+    const CUSTOM_WIP_COMPILED: bool = false;
+
+    stability_scope!(custom::WIP {
+        const CUSTOM_WIP_SCOPE_COMPILED: bool = true;
+    });
+
+    #[cfg(not(all(
+        custom_stability_WIP,
+        not(any(
+            custom_stability_ALPHA,
+            custom_stability_BETA,
+            custom_stability_GAMMA,
+            custom_stability_DELTA,
+            custom_stability_EPSILON,
+            custom_stability_RESERVED
+        ))
+    )))]
+    const CUSTOM_WIP_SCOPE_COMPILED: bool = false;
+
+    stability_mod!(custom::WIP, mod wip_mod);
+
+    #[cfg(not(all(
+        custom_stability_WIP,
+        not(any(
+            custom_stability_ALPHA,
+            custom_stability_BETA,
+            custom_stability_GAMMA,
+            custom_stability_DELTA,
+            custom_stability_EPSILON,
+            custom_stability_RESERVED
+        ))
+    )))]
+    mod wip_mod {
+        pub const COMPILED: bool = false;
+    }
+
+    #[test]
+    fn test_custom_prefix_is_isolated_from_commonware_cfgs() {
+        let expected_wip = cfg!(custom_stability_WIP) && !CUSTOM_EXPLICIT_LEVEL;
+        assert_eq!(CUSTOM_WIP_COMPILED, expected_wip);
+        assert_eq!(CUSTOM_WIP_SCOPE_COMPILED, expected_wip);
+        assert_eq!(wip_mod::COMPILED, expected_wip);
+    }
+}
