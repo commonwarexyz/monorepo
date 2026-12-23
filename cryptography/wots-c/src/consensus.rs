@@ -63,6 +63,15 @@
 //!                 epoch super-root
 //! ```
 //!
+//! Each internal node in a validator's upper roots tree is truncated to `V::N` bytes and
+//! addressed by `(participant_idx, label, height, node_idx)`. This preserves `8 * V::N`-bit
+//! second-preimage resistance for honest validators while halving per-signer upper paths on
+//! 16-byte profiles. On `N = 16` profiles with `NUM_ROOTS >= 2`, a Byzantine validator can search
+//! `2^64` sibling pairs at registration to collide a node in its own roots tree and produce a vote
+//! accepted by a light verifier but rejected by full validators (the same `2^64` self-collision
+//! boundary as the `V::N`-byte lower subtree). Honest unforgeability and Simplex finalization
+//! safety remain at 128 bits, and `N = 32` or `NUM_ROOTS == 1` gives 128-bit collision resistance.
+//!
 //! Authenticate the next epoch's commitment in each certified boundary header. The
 //! count bounds decoding before a proof arrives. Verification uses the same count
 //! to compute quorum and reconstruct the super-root.
@@ -134,7 +143,8 @@ const DOMAIN_VOTE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VOTE";
 /// Marks a subtree with no signing keys in a partial tree.
 const DOMAIN_EMPTY_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_ROOT";
 
-/// Combines siblings within one validator's tree of roots, bound to signer, label and position.
+/// Combines siblings within one validator's tree of roots, bound to participant index, label,
+/// height and node index.
 const DOMAIN_LC_ROOT_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_ROOT_NODE";
 
 /// Commits the identity, index, label and roots of one validator.
@@ -2025,12 +2035,10 @@ fn extract_single_proof<T: Clone>(tree: &[T], leaf_idx: usize) -> Vec<T> {
 fn eval_roots_proof<V: Variant>(
     participant_idx: u32,
     label: &Label,
-    root: &[u8],
+    mut cur: [u8; MAX_N],
     mut idx: u32,
     path: &[PublicKey<V>],
 ) -> [u8; MAX_N] {
-    let mut cur = [0u8; MAX_N];
-    cur[..V::N].copy_from_slice(&root[..V::N]);
     for (h, sib) in path.iter().enumerate() {
         let is_right = (idx & 1) == 1;
         idx >>= 1;
@@ -2584,7 +2592,7 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
             let roots_root = eval_roots_proof::<V>(
                 idx,
                 &signer_proof.label,
-                &r_r[..V::N],
+                r_r,
                 root_idx as u32,
                 signer_proof.roots_path(),
             );
@@ -3899,14 +3907,13 @@ mod tests {
     }
 
     #[test]
-    fn roots_tree_addressing_separates_participant_index_and_label() {
+    fn roots_tree_addressing_separates_participant_index_label_height_and_position() {
         let mut rng = TestRng::new(131);
         let mut seed = [0u8; SEED_LEN];
         let mut label_a = [0u8; LABEL_LEN];
-        let mut label_b = [0u8; LABEL_LEN];
         rng.fill_bytes(&mut seed);
         rng.fill_bytes(&mut label_a);
-        rng.fill_bytes(&mut label_b);
+        let mut label_b = label_a;
         label_b[0] ^= 1;
 
         let roots = EpochTree::<WotsCBlake3W16, TreeLayout<4, 2>>::build(seed, label_a).roots();
@@ -3923,6 +3930,96 @@ mod tests {
         // Identical roots and participant index with different labels must hash differently.
         let tree_lb = build_roots_tree::<WotsCBlake3W16>(0, &label_b, roots.roots());
         assert_ne!(tree_p0[1], tree_lb[1]);
+
+        // Identical child pairs at different node indices, heights, or child order must differ.
+        let a = roots.roots()[0].clone();
+        let b = roots.roots()[1].clone();
+        let repeated = [a.clone(), b.clone(), a.clone(), b.clone()];
+        let tree_rep = build_roots_tree::<WotsCBlake3W16>(0, &label_a, &repeated);
+        assert_ne!(tree_rep[2], tree_rep[3]);
+        assert_ne!(
+            hash_root_node::<WotsCBlake3W16>(0, &label_a, 1, 0, a.as_ref(), b.as_ref()),
+            hash_root_node::<WotsCBlake3W16>(0, &label_a, 2, 0, a.as_ref(), b.as_ref())
+        );
+        assert_ne!(
+            hash_root_node::<WotsCBlake3W16>(0, &label_a, 1, 0, a.as_ref(), b.as_ref()),
+            hash_root_node::<WotsCBlake3W16>(0, &label_a, 1, 0, b.as_ref(), a.as_ref())
+        );
+    }
+
+    #[rstest]
+    #[case::n24_full(PhantomData::<WotsCBlake3_192>, false)]
+    #[case::n32_full(PhantomData::<WotsCBlake3_256>, false)]
+    #[case::n16_partial_prefix(PhantomData::<WotsCBlake3W16>, true)]
+    fn light_client_verifies_wide_nodes_and_partial_prefix_trees<V: Variant>(
+        #[case] _variant: PhantomData<V>,
+        #[case] partial_prefix: bool,
+    ) {
+        type E = TreeLayout<4, 1>;
+        let ns = b"ns-wide-partial";
+        let mut rng = TestRng::new(137);
+
+        // Build either full 4-root trees (N=24/32) or 1-of-4 prefix trees (3 empty roots).
+        let mut entries = Vec::with_capacity(4);
+        let mut trees = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let id = ed25519::PrivateKey::random(&mut rng).public_key();
+            let mut seed = [0u8; SEED_LEN];
+            let mut label = [0u8; LABEL_LEN];
+            rng.fill_bytes(&mut seed);
+            rng.fill_bytes(&mut label);
+            let tree = if partial_prefix {
+                EpochTree::<V, E>::build_prefix(seed, label, 2, &Sequential)
+            } else {
+                EpochTree::<V, E>::build(seed, label)
+            };
+            entries.push((id, tree.roots()));
+            trees.push(tree);
+        }
+
+        let participants = BiMap::try_from(entries).unwrap();
+        let schemes: Vec<_> = trees
+            .into_iter()
+            .map(|tree| Scheme::signer(ns, participants.clone(), tree).unwrap())
+            .collect();
+        let verifier = Scheme::verifier(ns, participants);
+        let super_tree = verifier.epoch_super_tree(&Sequential).unwrap();
+        let light = LightVerifier::<ed25519::PublicKey, V, E>::new(ns, super_tree.commitment());
+
+        // Sign in subtree 0 (the populated prefix) or subtree 2 (non-zero upper path index).
+        let payload = Sha256Digest::from([0x77u8; 32]);
+        let subject = TestSubject::Notarize {
+            view: 9,
+            payload: &payload,
+        };
+        let target_slot = if partial_prefix { 1u64 } else { 5u64 };
+        let mut attns = Vec::with_capacity(3);
+        for scheme in schemes.iter().take(3) {
+            scheme.recover_slot(target_slot - 1);
+            attns.push(scheme.sign_after(subject, 0).unwrap());
+        }
+
+        let cert = verifier
+            .assemble(NonEmpty::try_new(attns.into_iter()).unwrap(), &Sequential)
+            .unwrap();
+        let proof = super_tree.prove(&cert).unwrap();
+        let light_cert = super_tree.prove_certificate(cert.clone()).unwrap();
+        assert!(light.verify_proof(subject, &cert, &proof, &Sequential));
+        assert!(light.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
+
+        // Flip the final byte of a signer's upper sibling to exercise the full V::N width.
+        let mut bad = light_cert;
+        let mut mutated = bad.proof.signers[0].roots_path().to_vec();
+        let mut raw = mutated[0].as_ref().to_vec();
+        raw[V::N - 1] ^= 0x80;
+        mutated[0] = PublicKey::decode(Copying(&raw[..])).unwrap();
+        bad.proof.signers[0] = SignerProof::new(
+            bad.proof.signers[0].identity.clone(),
+            bad.proof.signers[0].label,
+            mutated,
+        )
+        .unwrap();
+        assert!(!light.verify_certificate(&mut rng, subject, &bad, &Sequential));
     }
 
     #[test]
