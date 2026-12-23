@@ -889,6 +889,7 @@ records the retention floors.
 
 **Integration tests**
 
+- `multimmit::marshal::tests::faulty::tests::fresh_proofs_do_not_accumulate_while_an_application_stalls`
 - `multimmit::marshal::tests::scenarios::crashes_during_catch_up_never_change_the_stream`
 - `multimmit::marshal::tests::owner::a_stalled_append_keeps_its_fetch_credit_until_storage_finishes`
 - `multimmit::marshal::tests::owner::local_custody_returns_the_last_order_fetch_credit`

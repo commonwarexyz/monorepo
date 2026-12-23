@@ -253,13 +253,11 @@ impl Application {
     }
 
     /// Holds the acknowledgement of every later boundary until [`Self::release_boundary`].
-    #[cfg(test)]
     pub(super) fn hold_boundaries(&self, hold: bool) {
         *self.hold.lock() = hold;
     }
 
     /// Acknowledges the oldest held boundary, returning whether one was held.
-    #[cfg(test)]
     pub(super) fn release_boundary(&self) -> bool {
         let Some(acknowledgement) = self.state.lock().held.pop_front() else {
             return false;
