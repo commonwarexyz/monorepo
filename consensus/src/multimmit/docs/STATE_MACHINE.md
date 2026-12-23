@@ -171,6 +171,19 @@ application log    frozen prefix | B's payment tail | end | new blocks
    earlier contributions of departed chains. Historical proofs use their own epoch's verifier,
    even when a later committee switches back to the same signature scheme.
 
+   That segment missed what the opening engine reported. On recovery the engine reports each
+   L-QC its journal retains once more, so Marshal can serve the one the next payment names. Keep
+   the opening engine's `Proven` and `HistoryAccepted` activities and report them to the segment
+   once it opens. Peers can then fetch the rest of the history too. Marshal ignores repeats.
+
+An opening engine holds no data-availability state. Its chains stand at the preferred
+candidate's tips, so it installs no certificate from a leader block, votes on no block, and
+builds none. It still votes for leaders that carry certificates from members that adopted first.
+
+Votes, exits, and proposals made while opening can name a losing candidate. They stay binding
+after adoption, but every new vote and proposal follows the adopted predecessor. A leader whose
+newest parent is on a losing branch lets its view pass.
+
 The successor's authenticated genesis supplies one opening record. A V-QC with unchanged
 inherited tips and the opening commitment adds no link, even if the leader proposed blocks
 that lacked support. Closing descendants likewise commit to one frozen record. Nodes that
@@ -348,10 +361,11 @@ through a current DA certificate. Only native headers can be reconstructed from 
 commitments in proposals and extensions.
 
 Payment production waits for a current-epoch L-QC. The application context and signed header
-include its ID. The first payment parent commits to the adopted cut. Verify the proof and
-ancestry, acquire the full path, and validate transactions against the state at that reference
-even if the application has executed further. The protocol omits the optional prospective
-payment lane.
+include its ID. Every reference is an L-QC the producer's engine has reported, again after a
+restart, so the producer's Marshal can serve it. The first payment parent commits to the adopted
+cut. Verify the proof and ancestry, acquire the full path, and validate transactions against the
+state at that reference even if the application has executed further. The protocol omits the
+optional prospective payment lane.
 
 ## Transition system
 

@@ -3,6 +3,9 @@
 //! Until the final epoch, the continuing producer reaches only one other voter, so its block
 //! cannot be certified. Each seal carries the original block and the validators' DA choices
 //! into the next epoch, and the final epoch certifies the block.
+//!
+//! Another scenario adopts one member of a payment epoch at a time, while the others are still
+//! opening and payments build.
 
 use crate::{
     Epochable as _, Viewable as _,
@@ -10,7 +13,8 @@ use crate::{
         config::{Profile, Protocol, Role},
         epoch::{
             Candidate, PriorParticipation, SealConfig, SealLimits, Sealed, Selected,
-            fixtures::configure, seal_for,
+            fixtures::{close, configure, payment_committee, payment_committee_until},
+            seal_for,
         },
         fuzz::ByteSchedule,
         machine::ChainState,
@@ -20,7 +24,7 @@ use crate::{
             handoff::{Delivery, Handoff},
         },
         mocks::{
-            Committee, Fixture, FnDsa, RecordingReporter,
+            Committee, Fixture, FnDsa, Mock, RecordingReporter,
             cluster::{Cluster, ClusterOptions, LaunchSpec, page_cache},
             keys::digest,
         },
@@ -36,7 +40,11 @@ use commonware_runtime::{
     deterministic::{self, Context},
     utils::reschedule,
 };
+#[cfg(test)]
+use commonware_utils::TestRng;
 use commonware_utils::{NZU64, NZUsize, test_rng};
+#[cfg(test)]
+use rand_core::Rng as _;
 use std::{collections::BTreeMap, sync::Arc, task::Poll, time::Duration};
 
 /// Upper bound on each wait for a view, readiness, or finalization.
@@ -422,8 +430,148 @@ async fn seal_members<S: Fixture>(
     }
 }
 
-/// Runs two to five epochs, each with an FN-DSA parameter set chosen by `input`.
+/// Opens a payment epoch on two rival candidates and then adopts one member at a time.
+///
+/// Adopted members build and certify payments while the others are still opening, so each kind sees
+/// the other's proposals. Every member keeps running, and once all have adopted the chain is
+/// finalized and proven.
+fn adopt_one_at_a_time(input: &[u8]) {
+    let mut schedule = ByteSchedule::cycling(&input[1..]);
+    let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
+    let config = deterministic::Config::new()
+        .with_seed(seed)
+        .with_timeout(Some(Duration::from_secs(120)));
+    deterministic::Runner::new(config).start(|context| async move {
+        let old = payment_committee::<Mock>(8, 1);
+        let rivals = [close(&old, 2), close(&old, 3)];
+        let mut c = payment_committee_until::<Mock>(9, 1, 1_000);
+        c.network_keys.clone_from(&old.network_keys);
+        c.identities.clone_from(&old.identities);
+        let base = c.config.clone();
+        let options = ClusterOptions {
+            min_view_duration: Some(Duration::from_millis(40)),
+            jitter: Duration::from_millis(u64::from(schedule.byte() % 4)),
+            ..ClusterOptions::new(9, N as u32)
+        };
+        let mut openings = Vec::new();
+        for _ in 0..N {
+            let mut choices = rivals.clone();
+            schedule.shuffle(&mut choices);
+            openings.push(
+                base.clone()
+                    .open_successor(
+                        &[Some(CHAIN)],
+                        PriorParticipation::ImmediatePredecessor,
+                        &choices,
+                        |_| true,
+                    )
+                    .unwrap(),
+            );
+        }
+        configure(&mut c, openings[0].clone());
+        let mut cluster = Cluster::from_committee(&context, options, c.clone()).await;
+        let events = RecordingReporter::default();
+        for (i, opening) in openings.into_iter().enumerate() {
+            configure(&mut c, opening);
+            cluster.use_committee(c.clone());
+            cluster
+                .launch(LaunchSpec::new(i).reporter(events.clone()))
+                .await;
+        }
+        let mut members = cluster.all_nodes();
+        cluster.await_ready(&members).await;
+        cluster.produce_once();
+
+        // Losses let views end in a V-QC on either candidate. After they stop, the first proven
+        // leader selects one.
+        cluster
+            .set_network_conditions(Duration::from_millis(2), Duration::ZERO, 0.6)
+            .await;
+        cluster
+            .wait_view(
+                &members,
+                View::new(1 + u64::from(schedule.byte() % 8)),
+                TIMEOUT,
+            )
+            .await;
+        cluster
+            .set_network_conditions(Duration::from_millis(2), Duration::ZERO, 1.0)
+            .await;
+        assert!(
+            cluster
+                .wait_until(&members, TIMEOUT, Duration::from_millis(10), |state| {
+                    !state.finality_floor().is_zero()
+                })
+                .await
+        );
+        let selected = events
+            .activities()
+            .into_iter()
+            .find_map(|event| match event {
+                Activity::Proven { proof, .. } => Selected::verify::<Sha256, _>(
+                    &c.config,
+                    &c.verifier,
+                    proof.lqc(),
+                    &mut test_rng(),
+                    &Sequential,
+                )
+                .ok(),
+                _ => None,
+            })
+            .expect("a proven successor leader must select a candidate");
+        let adopted = c.config.clone().adopt(&selected).unwrap();
+        configure(&mut c, adopted);
+        cluster.use_committee(c.clone());
+
+        // The producer is among the first members to adopt. Once enough have, they certify its
+        // payments and place them in proposals the members still opening vote on. The first one is
+        // placed alone, at the height where the losing candidate can hold another block.
+        let tip = c.config.genesis().tips()[CHAIN.index()].height().get();
+        let quorum = c.codec().da_quorum();
+        schedule.shuffle(&mut members);
+        let producer = members.iter().position(|&i| i == 0).unwrap();
+        members.swap(producer, schedule.index() % quorum);
+        for (adopted, &i) in members.iter().enumerate() {
+            if adopted == quorum {
+                cluster
+                    .wait_finalized(&members[..adopted], &[CHAIN.get()], tip + 1, TIMEOUT)
+                    .await;
+                cluster.produce();
+            }
+            cluster.observe_finality(&members).await;
+            let seal = seal_for::<_, Sha256, _>(
+                context.child("seal"),
+                SealConfig {
+                    prefix: &format!("predecessor_{i}"),
+                    protocol: &old.config,
+                    scheme: &old.signers[i],
+                    tuning: cluster.tuning(),
+                    page_cache: page_cache(),
+                    max_choices: NZUsize!(8),
+                    max_bytes: NZUsize!(65536),
+                },
+                Some(selected.candidate()),
+                Participant::from_usize(i),
+            )
+            .await
+            .unwrap();
+            cluster.crash(i).await;
+            cluster.launch(LaunchSpec::new(i).transfer(seal)).await;
+            cluster.await_ready(&[i]).await;
+            context
+                .sleep(Duration::from_millis(u64::from(schedule.byte())))
+                .await;
+        }
+        cluster.wait_finalized_all(tip + 8, TIMEOUT).await;
+    });
+}
+
+/// Runs two to five epochs, each with an FN-DSA parameter set chosen by `input`, or the staggered
+/// adoption of one payment epoch.
 pub(crate) fn exercise(input: &[u8]) {
+    if input.first().is_some_and(|byte| byte & 0x80 != 0) {
+        return adopt_one_at_a_time(input);
+    }
     let mut schedule = ByteSchedule::cycling(input);
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
     let epochs = 2 + schedule.index() % 4;
@@ -456,5 +604,15 @@ pub(crate) fn exercise(input: &[u8]) {
 fn live_carry_survives_restarts_and_rotations() {
     for input in [&[][..], &[1, 0, 1, 7, 9, 8], &[3, 1, 8, 0, 2, 4, 5]] {
         exercise(input);
+    }
+}
+
+#[test]
+fn members_adopt_one_at_a_time_while_payments_build() {
+    for seed in 0..3 {
+        let mut input = [0; 64];
+        TestRng::new(seed).fill_bytes(&mut input);
+        input[0] |= 0x80;
+        exercise(&input);
     }
 }

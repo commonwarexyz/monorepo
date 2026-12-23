@@ -1,17 +1,19 @@
 //! Signed opening and closing transcripts shared by epoch tests and fuzzers.
 
+use super::Candidate;
 use crate::{
     Epochable as _,
     multimmit::{
         config::Protocol,
-        mocks::{Committee, Fixture},
+        mocks::{Committee, Fixture, keys::digest},
         scheme::{Generic, Scheme},
         types::{
-            Anchor, ChainProposal, CodecConfig, DigestedLeader, Extension, LeaderBlock, Lqc,
-            PathLimits, Position, TipRecord, VoteBody, genesis_history, genesis_tip_commitment,
+            Anchor, BlockRef, ChainProposal, ClosingReport, CodecConfig, Context, DigestedLeader,
+            Extension, LeaderBlock, Lqc, PathLimits, PaymentReport, Position, ReportBase,
+            TipRecord, TransactionBlockHeader, VoteBody, genesis_history, genesis_tip_commitment,
         },
     },
-    types::{Participant, Round, View},
+    types::{Height, Participant, Round, View},
 };
 use bytes::Bytes;
 use commonware_codec::{Decode, Encode};
@@ -20,8 +22,20 @@ use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, test_rng};
 use std::{num::NonZeroU64, sync::Arc};
 
+type Header = TransactionBlockHeader<D>;
+
 /// Builds a six-member payment committee with `chains` producers whose epoch closes at view 5.
 pub(crate) fn payment_committee<S: Fixture>(epoch: u64, chains: usize) -> Committee<S> {
+    payment_committee_until(epoch, chains, 5)
+}
+
+/// Builds a six-member payment committee with `chains` producers whose epoch closes at view
+/// `closing`.
+pub(crate) fn payment_committee_until<S: Fixture>(
+    epoch: u64,
+    chains: usize,
+    closing: u64,
+) -> Committee<S> {
     let mut committee = Committee::<S>::builder(epoch, 6)
         .payments(true)
         .producers((0..chains).map(Participant::from_usize).collect())
@@ -33,7 +47,7 @@ pub(crate) fn payment_committee<S: Fixture>(epoch: u64, chains: usize) -> Commit
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<S, D>(NonZeroU64::new(5).unwrap())
+        .with_closing_view::<S, D>(NonZeroU64::new(closing).unwrap())
         .unwrap();
     let protocol = Protocol::from_parameters(Arc::new(parameters), genesis).unwrap();
     configure(&mut committee, protocol);
@@ -161,4 +175,49 @@ pub(crate) fn quorum_for<S: Scheme>(
         assert_eq!(&expanded, vote.body());
     }
     decoded
+}
+
+/// Encodes a closing report of one payment chain: `suffix` above `base`.
+pub(crate) fn report<S: Fixture>(base: ReportBase<S, D>, suffix: &[Header]) -> Bytes {
+    ClosingReport::new(vec![
+        PaymentReport::new(base, suffix.to_vec(), suffix.len()).unwrap(),
+    ])
+    .encode()
+}
+
+/// Encodes a closing report of `suffix` above the inherited `tip`.
+pub(crate) fn inherited_report<S: Fixture>(tip: BlockRef<D>, suffix: &[Header]) -> Bytes {
+    report::<S>(ReportBase::Inherited(tip), suffix)
+}
+
+/// Returns a payment header one height above `parent`.
+pub(crate) fn child(c: &Committee<impl Fixture>, parent: BlockRef<D>, seed: u64) -> Header {
+    Context::new(
+        c.config.epoch(),
+        parent.chain(),
+        Height::new(parent.height().get() + 1),
+        parent.digest(),
+    )
+    .unwrap()
+    .payment(c.config.genesis().lqc())
+    .header(digest(b"payment", seed))
+}
+
+/// Closes `c` with five reports on a two-block payment chain. The first `supporters` report
+/// both blocks, and the rest report only the first.
+pub(crate) fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
+    let initial = c.config.genesis().tips()[0];
+    let one = child(c, initial, 1);
+    let two = child(c, one.block_ref::<Sha256>(), 2);
+    let reports = (0..5)
+        .map(|i| {
+            let path = [one.clone(), two.clone()];
+            inherited_report::<S>(initial, &path[..if i < supporters { 2 } else { 1 }])
+        })
+        .collect::<Vec<_>>();
+    let q = quorum(c, leader(c, 5), &reports);
+    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+        .unwrap()
+        .finish()
+        .unwrap()
 }
