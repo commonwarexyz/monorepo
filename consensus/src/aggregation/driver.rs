@@ -27,6 +27,7 @@
 
 use super::{
     History,
+    budget::{Budget, Lane, Permit},
     scheme::Scheme,
     types::{Ack, Certificate, Item},
 };
@@ -129,21 +130,40 @@ where
     let reader = archive.reader();
     for index in range.start().get()..=range.end().get() {
         let height = Height::new(index);
-        let proof = reader
-            .get(height)
-            .await
-            .map_err(|err| CoverageError::Storage(height, err))?
+        checked(rng, &reader, epoch, height, verifier, strategy)
+            .await?
             .ok_or(CoverageError::Missing(height))?;
-        if proof.item.epoch != epoch
-            || proof.item.height != height
-            || !proof.verify(rng, verifier, strategy)
-        {
-            return Err(CoverageError::Invalid(height));
-        }
         // In-memory archives can complete every read without yielding.
         reschedule().await;
     }
     Ok(())
+}
+
+pub(super) async fn checked<S, D, A>(
+    rng: &mut (impl CryptoRng + Send),
+    reader: &A,
+    epoch: Epoch,
+    height: Height,
+    verifier: &S,
+    strategy: &impl Strategy,
+) -> Result<Option<Certificate<S, D>>, CoverageError<A::Error>>
+where
+    S: Scheme<D>,
+    D: Digest,
+    A: Reader<S, D>,
+{
+    let proof = reader
+        .get(height)
+        .await
+        .map_err(|err| CoverageError::Storage(height, err))?;
+    if let Some(proof) = &proof
+        && (proof.item.epoch != epoch
+            || proof.item.height != height
+            || !proof.verify(rng, verifier, strategy))
+    {
+        return Err(CoverageError::Invalid(height));
+    }
+    Ok(proof)
 }
 
 /// Reason to stop driving a range.
@@ -177,6 +197,8 @@ pub struct Driver<E, T: Sender, R, B, P> {
     pub requests: (T, R),
     /// Replies from durable storage.
     pub proofs: (T, R),
+    /// Share this budget across all active and draining epochs on the node.
+    pub budget: Option<Budget>,
     /// Additional authenticated sources for historical proofs. See [Outbound::replicas].
     pub replicas: Set<T::Name>,
     /// Excludes peers that supply malformed or invalid evidence.
@@ -293,6 +315,11 @@ pub trait Outbound: Send {
     /// window wastes bandwidth.
     const PROOFS_PER_REPLY: NonZeroU8 = NonZeroU8::MIN;
 
+    /// Use the same node-wide budget for live and historical recovery.
+    fn budget(&self) -> Option<&Budget> {
+        None
+    }
+
     /// Additional peers to ask for proofs. The driver reads this set once at startup.
     ///
     /// Supply a bounded set of reachable replicas. Exclude the local transport
@@ -306,6 +333,11 @@ pub trait Outbound: Send {
     fn broadcast(&mut self, message: Bytes) -> impl Future<Output = ()> + Send;
 
     /// Return true if the channel accepted the request for delivery.
+    ///
+    /// Return promptly on acceptance or refusal. A shared budget lease can
+    /// expire during the call. Allow enough time in one lease to try every peer that
+    /// can refuse a request. If refusals exhaust the lease, an untried
+    /// peer can take the next turn ahead of a peer whose quota refilled.
     fn request(&mut self, peer: Self::Name, message: Bytes) -> impl Future<Output = bool> + Send;
 
     /// Encode a reply when quota permits. Return true if the channel accepted it.
@@ -331,6 +363,7 @@ pub struct Exchange<I, O, P> {
 }
 
 struct Channels<'a, T: Sender, B> {
+    budget: Option<&'a Budget>,
     replicas: &'a Set<T::Name>,
     votes: &'a mut T,
     requests: &'a mut T,
@@ -340,6 +373,10 @@ struct Channels<'a, T: Sender, B> {
 
 impl<T: Sender, B: Blocker<Name = T::Name>> Outbound for Channels<'_, T, B> {
     type Name = T::Name;
+
+    fn budget(&self) -> Option<&Budget> {
+        self.budget
+    }
 
     fn replicas(&self) -> Option<&Set<Self::Name>> {
         Some(self.replicas)
@@ -435,6 +472,7 @@ where
         Exchange {
             packets: stream::select(ticks, messages),
             outbound: Channels {
+                budget: self.budget.as_ref(),
                 replicas: &self.replicas,
                 votes: &mut self.votes.0,
                 requests: &mut self.requests.0,
@@ -499,6 +537,8 @@ where
         let mut reading = BTreeSet::<O::Name>::new();
         let mut store = Some(archive);
         let mut writes = StorageTasks::new();
+        let mut lane = self.outbound.budget().map(Budget::lane);
+        let mut requests = BTreeMap::new();
         let mut refused = Vec::new();
         let me = window.scheme.me().map(|member| usize::from(member.index()));
         let committee = window.scheme.participants();
@@ -545,6 +585,8 @@ where
                     let restore =
                         window.restore(rng, &reader, &mut local, &self.strategy, &mut checked);
                     refresh = reads.during(restore).await?;
+                    requests.retain(|height, _| window.needs_proof(window.epoch, *height, checked));
+                    window.release_if_idle(&mut lane, checked);
                     announce = true;
                 }
                 if announce {
@@ -635,6 +677,10 @@ where
                         && let Some(digest) = reads.during(local(height)).await
                     {
                         announce = window.local(height, digest, &self.strategy);
+                        window.release_if_idle(&mut lane, checked);
+                        if !window.needs_proof(window.epoch, height, checked) {
+                            requests.remove(&height);
+                        }
                     }
                     continue;
                 }
@@ -652,12 +698,28 @@ where
                         .take_while(|h| Some(*h) <= checked)
                         .take(peers.len())
                         .collect();
+                    requests.clear();
+                    let mut permit = None;
                     // Move accepted peers to the back. A refused peer keeps
                     // its place so a silent peer cannot take every open turn.
                     let mut accepted = 0;
                     for _ in 0..peers.len() {
                         if accepted == missing.len() {
                             break;
+                        }
+                        // Reuse credit after a refusal unless the lease expired.
+                        if let Some(lane) = &mut lane
+                            && permit.as_ref().is_none_or(Permit::expired)
+                        {
+                            permit = lane.acquire(accepted == 0);
+                            if permit.is_none() {
+                                // If refusals consumed the entire lease, give
+                                // untried peers the next turn.
+                                if accepted == 0 {
+                                    peers.extend(refused.drain(..));
+                                }
+                                break;
+                            }
                         }
                         let (peer, offset) = peers.pop_front().unwrap();
                         let height = missing[offset % missing.len()];
@@ -667,6 +729,11 @@ where
                             .await
                         {
                             accepted += 1;
+                            if let Some(permit) = permit.take() {
+                                // Peers can share a cursor after a quota refusal.
+                                // Keep each send charged until this gap closes.
+                                requests.entry(height).or_insert_with(Vec::new).push(permit);
+                            }
                             peers.push_back((peer, offset.wrapping_add(1)));
                         } else {
                             refused.push((peer, offset));
@@ -689,18 +756,18 @@ where
                         continue;
                     };
                     let height = vote.item.height;
-                    match window.ack(rng, &peer, vote, &self.strategy) {
-                        Err(_) => {
-                            self.outbound.block(peer).await;
-                            continue;
-                        }
-                        Ok(invalid) => {
-                            for signer in invalid {
-                                let name =
-                                    window.scheme.participants()[usize::from(signer)].clone();
-                                self.outbound.block(name).await;
-                            }
-                        }
+                    let result = window.ack(rng, &peer, vote, &self.strategy);
+                    window.release_if_idle(&mut lane, checked);
+                    if !requests.is_empty() && !window.needs_proof(window.epoch, height, checked) {
+                        requests.remove(&height);
+                    }
+                    let Ok(invalid) = result else {
+                        self.outbound.block(peer).await;
+                        continue;
+                    };
+                    for signer in invalid {
+                        let name = window.scheme.participants()[usize::from(signer)].clone();
+                        self.outbound.block(name).await;
                     }
                     (peer, Demand::Vote(height))
                 }
@@ -752,6 +819,8 @@ where
                             self.outbound.block(peer).await;
                             break;
                         }
+                        requests.remove(&height);
+                        window.release_if_idle(&mut lane, checked);
                         let execution = writes.during(reads.during(local(height))).await;
                         if execution.is_some_and(|d| d != digest) {
                             return Err(Error::Diverged(height));
@@ -773,6 +842,16 @@ where
 }
 
 impl<S: Scheme<D>, D: Digest> History<S, D> {
+    // Release a queued turn before waiting on storage or the transport.
+    fn release_if_idle(&self, lane: &mut Option<Lane>, checked: Option<Height>) {
+        if let Some(lane) = lane
+            && lane.queued
+            && !self.missing().any(|height| Some(height) <= checked)
+        {
+            lane.cancel();
+        }
+    }
+
     // Check one window per turn. Filling a gap may expose more archived positions.
     async fn restore<A: Reader<S, D>, L: Future<Output = Option<D>> + Send>(
         &mut self,

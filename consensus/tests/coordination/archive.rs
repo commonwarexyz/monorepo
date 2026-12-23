@@ -70,6 +70,10 @@ impl Archive {
         }
     }
 
+    pub(super) async fn destroy(self) {
+        self.journal.destroy().await.unwrap();
+    }
+
     pub(super) fn get(&self, height: &U64) -> Option<Proof> {
         self.reader.proofs.read().get(height).cloned()
     }
