@@ -8,6 +8,7 @@ use commonware_cryptography::{
     blake3::{Blake3 as OurBlake3, Digest},
     fuzz::Plan,
 };
+use commonware_cryptography_fuzz::hasher::{Check, Differential};
 use commonware_math::algebra::Random as _;
 use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
 use commonware_utils::{FuzzRng, NZUsize, TestRng};
@@ -18,6 +19,13 @@ use zeroize::Zeroize;
 
 /// Longest message `Digest::arbitrary` hashes.
 const MAX_ARBITRARY_MESSAGE: usize = 256;
+
+/// Most cuts of a long message into parts.
+const MAX_CUTS: usize = 16;
+
+/// The SIMD hasher of `commonware-cryptography-blake3`, checked against `OurBlake3`, which wraps the
+/// `blake3` crate.
+type SimdBlake3 = Differential<commonware_cryptography_blake3::Blake3, OurBlake3>;
 
 /// A four-worker explorer that takes every split a hasher offers it. It is built once and reused
 /// across invocations because starting a thread pool is expensive.
@@ -50,6 +58,29 @@ enum Operation {
         extra_len: u16,
         cuts: Vec<u32>,
     },
+    /// One-shot, pair and streaming hashing, batches across workers, or strided hashing with the
+    /// SIMD hasher. The check pads its input, so a short input still runs a whole one.
+    SimdCheck(Check<SimdBlake3>),
+    /// The SIMD hasher's subtrees of a long message, hashed across workers and merged.
+    SimdHashAcross {
+        seed: u64,
+        extra_len: u16,
+        cuts: Cuts,
+    },
+}
+
+/// At most `MAX_CUTS` cut positions.
+#[derive(Debug)]
+struct Cuts(Vec<u32>);
+
+impl<'a> Arbitrary<'a> for Cuts {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let count = u.int_in_range(0..=MAX_CUTS)?;
+        (0..count)
+            .map(|_| u.arbitrary())
+            .collect::<arbitrary::Result<_>>()
+            .map(Self)
+    }
 }
 
 fn fuzz_basic_hashing(chunks: &[Vec<u8>]) {
@@ -237,7 +268,7 @@ fn fuzz_from_hash_and_deref(data: &[u8]) {
 
 // Hash a message of 127 to 191 KiB, around the 128 KiB from which `hash_across` splits a
 // message across workers, cut into parts at `cuts` (a repeated cut leaves an empty part).
-fn fuzz_hash_across(seed: u64, extra_len: u16, cuts: &[u32]) {
+fn fuzz_hash_across<H: Hasher<Digest = Digest>>(seed: u64, extra_len: u16, cuts: &[u32]) {
     let len = 128 * 1024 - CHUNK_LEN + usize::from(extra_len);
     let mut message = vec![0; len];
     TestRng::new(seed).fill_bytes(&mut message);
@@ -250,7 +281,7 @@ fn fuzz_hash_across(seed: u64, extra_len: u16, cuts: &[u32]) {
         .map(|bound| &message[bound[0]..bound[1]])
         .collect();
 
-    let our_result = OurBlake3::hash_across(&parts, &*STRATEGY);
+    let our_result = H::hash_across(&parts, &*STRATEGY);
     let ref_result = RefBlake3::new().update(&message).finalize();
     assert_eq!(our_result.as_ref(), ref_result.as_bytes());
 }
@@ -270,6 +301,12 @@ fuzz_target!(|op: Operation| {
             seed,
             extra_len,
             cuts,
-        } => fuzz_hash_across(seed, extra_len, &cuts),
+        } => fuzz_hash_across::<OurBlake3>(seed, extra_len, &cuts),
+        Operation::SimdCheck(check) => check.run::<32>(&*STRATEGY),
+        Operation::SimdHashAcross {
+            seed,
+            extra_len,
+            cuts,
+        } => fuzz_hash_across::<commonware_cryptography_blake3::Blake3>(seed, extra_len, &cuts.0),
     }
 });

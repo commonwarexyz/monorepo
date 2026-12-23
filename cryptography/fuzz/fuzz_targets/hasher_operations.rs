@@ -1,6 +1,7 @@
 #![no_main]
 
-//! Runs one operation on the shared hashing interfaces, across the workspace hashers. Each
+//! Runs one operation on the shared hashing interfaces, across the workspace hashers. The SIMD
+//! BLAKE3 hasher also matches `Blake3`, which wraps the `blake3` crate, in every digest. Each
 //! operation is checked against what the interfaces promise:
 //! - strided hashing writes the digest of every slot's message, as one-shot hashing computes it,
 //!   and leaves the messages unchanged, whether or not the slots follow the hasher's layout;
@@ -20,7 +21,7 @@ use commonware_cryptography::{
     Blake3, Digest, Digested, Digestible, Hasher, Keccak256, Sha256, Sha512, StridedLayout,
     hash::hash_many_bytes, strided,
 };
-use commonware_cryptography_fuzz::hasher::{check_layout, check_strided};
+use commonware_cryptography_fuzz::hasher::{Differential, MAX_GROUP, check_layout, check_strided};
 use commonware_math::algebra::Random;
 use commonware_parallel::{Sequential, Strategy as _};
 use commonware_runtime::iobuf::EncodeExt as _;
@@ -36,6 +37,8 @@ const MAX_LEN: usize = 300;
 const MAX_SCRATCH: usize = 16;
 /// More than two groups of the widest kernel, so a run has whole groups and a tail.
 const MAX_SLOTS: usize = 20;
+/// More than two groups of the SIMD BLAKE3 kernel, which takes up to `MAX_GROUP` messages.
+const MAX_SIMD_SLOTS: usize = 2 * MAX_GROUP + 4;
 const MAX_MESSAGE: usize = 256;
 const MAX_MESSAGES: usize = 20;
 /// Messages hashed through a kernel are shorter, so a whole batch fits in the stream.
@@ -46,12 +49,16 @@ const MAX_KERNEL_LANES: usize = 16;
 /// A longer input is cut to this length.
 const STREAM_LEN: usize = 1024;
 
+/// The SIMD hasher of `commonware-cryptography-blake3`, checked against `Blake3`.
+type SimdBlake3 = Differential<commonware_cryptography_blake3::Blake3, Blake3>;
+
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Sha256,
     Sha512,
     Blake3,
     Keccak256,
+    SimdBlake3,
 }
 
 #[derive(Debug)]
@@ -97,11 +104,12 @@ fn bounded_bytes(u: &mut Unstructured<'_>, max: usize) -> arbitrary::Result<Vec<
 
 impl<'a> Arbitrary<'a> for Kind {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(match u.int_in_range(0..=3)? {
+        Ok(match u.int_in_range(0..=4)? {
             0 => Self::Sha256,
             1 => Self::Sha512,
             2 => Self::Blake3,
-            _ => Self::Keccak256,
+            3 => Self::Keccak256,
+            _ => Self::SimdBlake3,
         })
     }
 }
@@ -109,14 +117,22 @@ impl<'a> Arbitrary<'a> for Kind {
 impl<'a> Arbitrary<'a> for Op {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         Ok(match u.int_in_range(0..=4)? {
-            0 => Self::Strided {
-                kind: u.arbitrary()?,
-                len: u.int_in_range(0..=MAX_LEN)?,
-                scratch: u.int_in_range(0..=MAX_SCRATCH)?,
-                slots: u.int_in_range(0..=MAX_SLOTS)?,
-                preferred: u.arbitrary()?,
-                seed: bounded_bytes(u, 32)?,
-            },
+            0 => {
+                let kind = u.arbitrary()?;
+                Self::Strided {
+                    kind,
+                    len: u.int_in_range(0..=MAX_LEN)?,
+                    scratch: u.int_in_range(0..=MAX_SCRATCH)?,
+                    // The SIMD hasher's runs hash at least one slot, so each compares a digest.
+                    slots: if matches!(kind, Kind::SimdBlake3) {
+                        u.int_in_range(1..=MAX_SIMD_SLOTS)?
+                    } else {
+                        u.int_in_range(0..=MAX_SLOTS)?
+                    },
+                    preferred: u.arbitrary()?,
+                    seed: bounded_bytes(u, 32)?,
+                }
+            }
             1 => Self::Layout {
                 // Lengths and widths reach the overflow bound only from a full-width draw.
                 len: u.arbitrary()?,
@@ -375,6 +391,9 @@ fn fuzz(input: FuzzInput) {
             Kind::Keccak256 => {
                 check_strided::<Keccak256, 32>(len, scratch, slots, preferred, &seed)
             }
+            Kind::SimdBlake3 => {
+                check_strided::<SimdBlake3, 32>(len, scratch, slots, preferred, &seed)
+            }
         },
         Op::Layout {
             len,
@@ -392,6 +411,7 @@ fn fuzz(input: FuzzInput) {
             Kind::Sha512 => check_digest::<Sha512>(&a, &b, &bytes, &seed),
             Kind::Blake3 => check_digest::<Blake3>(&a, &b, &bytes, &seed),
             Kind::Keccak256 => check_digest::<Keccak256>(&a, &b, &bytes, &seed),
+            Kind::SimdBlake3 => check_digest::<SimdBlake3>(&a, &b, &bytes, &seed),
         },
         Op::Digested { message, other } => check_digested(message, other),
         Op::HashMany { lanes, messages } => check_hash_many(lanes, &messages),
