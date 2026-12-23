@@ -1164,7 +1164,14 @@ fn a_member_cannot_outgrow_its_generations() {
         // The signer spends its only replacement completely, then waits.
         let data = E::SLOTS - 2;
         let spent = session.issuer.reserve(2 * data, false).await.unwrap();
-        assert_eq!(spent.iter().map(|(id, _)| id).collect::<BTreeSet<_>>().len(), 2);
+        assert_eq!(
+            spent
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            2
+        );
         assert_eq!(session.issuer.reserve(2, true).await.unwrap().len(), 2);
         for control in [false, true] {
             select! {

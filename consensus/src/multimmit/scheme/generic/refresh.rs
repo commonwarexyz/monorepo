@@ -23,6 +23,9 @@ use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use std::sync::Arc;
 
+/// The evidence checks of broadcasts and of resolver replies.
+type Repairs<P, S, D> = (Evidence<P, S, D>, Preflight<P, ResolverKey>);
+
 impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     /// Lists the signing forests needed to verify an artifact under this committee.
     ///
@@ -133,9 +136,8 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         let signed = |signature: &Lazy<Signature<E, V>>| {
             signature.get().is_none_or(|sig| catalog.knows(sig.forest))
         };
-        let certified = |certificate: &Certificate<E, V>| {
-            certificate.signatures().iter().all(signed)
-        };
+        let certified =
+            |certificate: &Certificate<E, V>| certificate.signatures().iter().all(signed);
         let anchored = |leader: &LeaderBlock<Scheme<P, E, V>, D>| {
             leader.proposals().iter().all(|entry| match entry.anchor() {
                 Anchor::Certificate(cert) => certified(cert.certificate()),
@@ -175,10 +177,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     pub(crate) fn repairs<H: Hasher>(
         &self,
         mailbox: &Mailbox<P, E, V>,
-    ) -> (
-        Evidence<P, Scheme<P, E, V>, H::Digest>,
-        Preflight<P, ResolverKey>,
-    ) {
+    ) -> Repairs<P, Scheme<P, E, V>, H::Digest> {
         // Engine construction bound every role to this catalog. The checks
         // need only public keys, even when the engine has signing authority.
         let public = Scheme::verifier(self.parameters(), Arc::clone(mailbox.catalog()))

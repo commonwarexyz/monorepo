@@ -6,7 +6,9 @@ use crate::{
         actors::util::offload,
         scheme::Scheme,
         types::{Artifact, CodecConfig},
-        wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig, Plane},
+        wire::{
+            CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig, Plane,
+        },
     },
     wots_c::{Parked, Pending},
 };
@@ -63,6 +65,9 @@ impl<P, S: Scheme, D: Digest> From<(P, LaneId, Group<S, D>)> for IngressOutcome<
 /// Decode-and-identify jobs of one plane, completed in any order.
 pub(super) type IngressResults<P, S, D> = Pool<'static, IngressOutcome<P, S, D>>;
 
+/// Decoded groups of one plane whose senders still supply signing evidence.
+type ParkedGroups<P, S, D> = Parked<P, (P, LaneId, Group<S, D>)>;
+
 /// Owns decode-and-identify jobs across cancellation of the network select.
 pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
     context: E,
@@ -73,7 +78,7 @@ pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
     evidence: Option<Evidence<R::Name, S, H::Digest>>,
     pub(super) jobs: IngressResults<R::Name, S, H::Digest>,
     /// Decoded groups waiting for signing evidence. They hold no decode slot.
-    parked: Parked<R::Name, (R::Name, LaneId, Group<S, H::Digest>)>,
+    parked: ParkedGroups<R::Name, S, H::Digest>,
     pub(super) closed: bool,
     pub(super) capacity: usize,
 }

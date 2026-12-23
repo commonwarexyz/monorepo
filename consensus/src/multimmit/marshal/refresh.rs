@@ -8,7 +8,7 @@
 //! Start the resolver with [Engine::new_with_source](commonware_resolver::p2p::Engine::new_with_source).
 
 use super::{
-    boundary::Request,
+    boundary::{Pair, Request},
     wire::{Key, Proof, lqc_id},
 };
 use crate::{
@@ -104,7 +104,10 @@ impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
         &self,
         scheme: &Generic<Scheme<P, E, V>>,
         mailbox: &Mailbox<P, E, V>,
-        select: fn((Lqc<S, H::Digest>, Lqc<N, H::Digest>)) -> Lqc<Scheme<P, E, V>, H::Digest>,
+        select: impl Fn(Pair<S, N, H::Digest>) -> Lqc<Scheme<P, E, V>, H::Digest>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<Preflight<P, U64>, Error> {
         let verifier = scheme.public_for(mailbox)?;
         let mailbox = mailbox.clone();
@@ -119,11 +122,7 @@ impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
                 .split(value.clone())
                 .and_then(|(close, witness)| answer.open::<H, S, N>(close, witness))
                 .ok()
-                .and_then(|pair| {
-                    verifier
-                        .references::<H>(&Artifact::Lqc(select(pair)))
-                        .ok()
-                })
+                .and_then(|pair| verifier.references::<H>(&Artifact::Lqc(select(pair))).ok())
                 .map_or(Some(RepairCheck::Invalid), |refs| {
                     mailbox.preflight(source, refs)
                 })
@@ -166,8 +165,8 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            marshal::{InvalidLqc, LqcVerifier, SchemeVerifier},
             epoch::fixtures::{leader_for, quorum_for},
+            marshal::{InvalidLqc, LqcVerifier, SchemeVerifier},
             types::{ClosingReport, PaymentReport, ReportBase, TipRecord, genesis_history},
         },
         wots_c::{
@@ -258,7 +257,16 @@ mod tests {
             }
             .encode();
             assert!(check(&source, &key, &early).is_none());
-            assert!(check(&source, &Key::Proofs { after: Some(proof.lqc.leader().history()) }, &early).is_some());
+            assert!(
+                check(
+                    &source,
+                    &Key::Proofs {
+                        after: Some(proof.lqc.leader().history())
+                    },
+                    &early
+                )
+                .is_some()
+            );
 
             // The closing vote's own forest is not enough. Ingress must also
             // see the certificate inside its report.

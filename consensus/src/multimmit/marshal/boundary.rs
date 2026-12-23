@@ -37,8 +37,8 @@ use crate::{
         epoch::{Candidate, CandidateVerifier, Error as TransitionError},
         scheme::{Generic, Scheme},
         types::{
-            Artifact, Body, CertificateId, ChainId, CodecConfig, DigestedLeader, FinalityFact, FinalityId, Lqc, LqcProof,
-            genesis_history,
+            Artifact, Body, CertificateId, ChainId, CodecConfig, DigestedLeader, FinalityFact,
+            FinalityId, Lqc, LqcProof, genesis_history,
         },
     },
     types::Epoch,
@@ -282,6 +282,9 @@ impl Client {
     }
 }
 
+/// A closing L-QC and a successor L-QC that names it.
+pub(super) type Pair<S, N, D> = (Lqc<S, D>, Lqc<N, D>);
+
 /// Decides whether a pair of proofs answers a [Request], before checking any signature.
 #[derive(Clone, Copy)]
 pub(super) struct Answer<D: Digest> {
@@ -305,7 +308,7 @@ impl<D: Digest> Answer<D> {
         &self,
         close: Bytes,
         witness: Bytes,
-    ) -> Result<(Lqc<S, D>, Lqc<N, D>), TransitionError> {
+    ) -> Result<Pair<S, N, D>, TransitionError> {
         if close.len() > self.closing.1 || witness.len() > self.witness.1 {
             return Err(TransitionError::Proof);
         }
@@ -443,9 +446,7 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
         let closing = self.closing(closing, rng, strategy)?;
         self.next
             .verify_standalone_lqc::<H>(rng, &proof, strategy)
-            .ok_or_else(|| {
-                TransitionError::unverified::<H, N>(&self.next, Artifact::Lqc(proof))
-            })?;
+            .ok_or_else(|| TransitionError::unverified::<H, N>(&self.next, Artifact::Lqc(proof)))?;
         Ok(Boundary { closing, witness })
     }
 

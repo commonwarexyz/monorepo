@@ -12,8 +12,8 @@ use crate::{
         epoch::{Candidate, CandidateVerifier, Error, Selected},
         scheme::{Generic, Scheme},
         types::{
-            Artifact, Body, CertificateId, ChainId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
-            genesis_history,
+            Artifact, Body, CertificateId, ChainId, Lqc, SignedTransactionBlock,
+            TransactionBlockHeader, genesis_history,
         },
     },
     types::{Epoch, Round},
@@ -153,9 +153,7 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         let id = self
             .scheme
             .verify_standalone_lqc::<H>(&mut rng, &proof, strategy)
-            .ok_or_else(|| {
-                Error::unverified::<H, S>(&self.scheme, Artifact::Lqc(proof.clone()))
-            })?;
+            .ok_or_else(|| Error::unverified::<H, S>(&self.scheme, Artifact::Lqc(proof.clone())))?;
         if proof.leader().predecessor() != self.protocol.predecessor() {
             return Err(Error::Conflict);
         }

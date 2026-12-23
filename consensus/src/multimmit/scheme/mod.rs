@@ -55,7 +55,8 @@ use crate::{
     multimmit::{
         faults::MultimmitFaults as _,
         types::{
-            Artifact, ChainId, DaCertificate, LeaderBlock, NoVote, TransactionBlockHeader, Vote, VoteBody,
+            Artifact, ChainId, DaCertificate, LeaderBlock, NoVote, TransactionBlockHeader, Vote,
+            VoteBody,
         },
     },
     types::{Epoch, Height, Round},

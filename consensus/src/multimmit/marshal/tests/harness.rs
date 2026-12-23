@@ -59,8 +59,10 @@ const WAIT_STEP: Duration = Duration::from_millis(5);
 /// Signing namespace of the scripted committees.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
 
-pub(super) use crate::multimmit::marshal::InvalidLqc::{self, Rejected, Unresolved};
-pub(super) use crate::multimmit::mocks::MockBody as TestBody;
+pub(super) use crate::multimmit::{
+    marshal::InvalidLqc::{self, Rejected, Unresolved},
+    mocks::MockBody as TestBody,
+};
 pub(super) type D = Sha256Digest;
 pub(super) type S = FnDsa;
 pub(super) type TestBlock = TransactionBlock<Sha256, TestBody>;

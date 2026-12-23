@@ -77,7 +77,7 @@ where
         let strategy = self.strategy.clone();
         let mut rng = self.context.child("verify");
         let proof = proof.clone();
-        let verified = self.strategy.spawn(1, move |_| {
+        self.strategy.spawn(1, move |_| {
             if scheme
                 .verify_standalone_lqc::<H>(&mut rng, &proof, &strategy)
                 .is_some()
@@ -89,8 +89,7 @@ where
             } else {
                 InvalidLqc::Rejected
             })
-        });
-        async move { verified.await }
+        })
     }
 
     fn unresolved(error: &InvalidLqc) -> bool {

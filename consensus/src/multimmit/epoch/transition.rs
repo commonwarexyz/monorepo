@@ -7,7 +7,8 @@ use crate::{
         config::{EpochState, Parameters, Protocol},
         scheme::{Generic, Scheme},
         types::{
-            Anchor, Artifact, BlockRef, CertificateId, ChainId, EpochGenesis, Lqc, TransactionBlockHeader,
+            Anchor, Artifact, BlockRef, CertificateId, ChainId, EpochGenesis, Lqc,
+            TransactionBlockHeader,
         },
     },
     types::{Epoch, Participant},

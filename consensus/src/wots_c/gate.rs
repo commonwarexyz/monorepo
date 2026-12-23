@@ -143,7 +143,10 @@ impl<P: Array, T: Send + 'static> Parked<P, T> {
         self.by_peer.insert(source.clone(), current + 1);
         self.pending.push(async move {
             let status = repair.await;
-            (source, (status != RepairStatus::Unavailable).then_some(message))
+            (
+                source,
+                (status != RepairStatus::Unavailable).then_some(message),
+            )
         });
     }
 

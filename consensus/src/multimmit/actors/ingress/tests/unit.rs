@@ -462,7 +462,9 @@ fn cold_groups_wait_outside_the_decode_slots() {
         let block = committee.leader_block_with_parent(View::new(2), &parent);
         let open = |frames: Vec<Bytes>| {
             let frames = frames.into_iter().map(IoBuf::from);
-            OpenReceiver(RawReceiver(frames.map(|frame| (peer.clone(), frame)).collect()))
+            OpenReceiver(RawReceiver(
+                frames.map(|frame| (peer.clone(), frame)).collect(),
+            ))
         };
         let consensus = open(vec![
             Envelope::new(

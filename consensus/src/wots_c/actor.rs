@@ -185,9 +185,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     }
 }
 
-pub(super) struct Publisher<E: EpochConfig, V: Variant>(
-    mpsc::Sender<(Manifest<E, V>, Reply)>,
-);
+pub(super) struct Publisher<E: EpochConfig, V: Variant>(mpsc::Sender<(Manifest<E, V>, Reply)>);
 
 impl<E: EpochConfig, V: Variant> Publisher<E, V> {
     pub(super) async fn publish(&self, manifest: Manifest<E, V>) -> Result<(), Error> {
@@ -312,7 +310,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
 
     /// Binds this node's SLH-DSA [`Authority`] to its durable private lease cursor.
     ///
-    /// Pass `None` to activate a partition provisioned with [`Registration::provision`]
+    /// Pass `None` to activate a partition provisioned with [`super::Registration::provision`]
     /// or to recover an active one. Pass `Some(initial)` only to activate an empty
     /// partition with [`Initial::generate`]. May be called at most once per actor.
     ///
