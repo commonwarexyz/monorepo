@@ -208,6 +208,9 @@ pub(crate) enum Fatal {
     /// The application rejected a block it built.
     #[error("the application rejected its own block")]
     Automaton,
+    /// An application build or custody task failed in the runtime.
+    #[error("application task failed: {0}")]
+    ApplicationTask(#[source] commonware_runtime::Error),
     /// An actor, the application, or the signing service stopped.
     #[error("a dependency stopped")]
     Closed,

@@ -539,3 +539,35 @@ fn verified_block_signing_reaches_wire_without_application_correlation() {
         }
     });
 }
+
+#[test_collect_traces]
+fn panicking_application_task_fails_voter_instead_of_stopping_quietly(traces: TraceStorage) {
+    let config = DeterministicConfig::new()
+        .with_timeout(Some(Duration::from_secs(10)))
+        .with_catch_panics(true);
+    DeterministicRunner::new(config).start(|context| async move {
+        let application = MockApplication::new();
+        application.log().lock().validate = Some(std::sync::Arc::new(|_, _| {
+            Box::pin(async { panic!("injected custody panic") })
+        }));
+        let mut node = NodeBuilder::new(88, Role::Validator(Participant::new(0)), "app_panic")
+            .attachments(Attachments {
+                application,
+                ..Attachments::default()
+            })
+            .start(&context)
+            .await;
+
+        assert!(matches!(
+            node.tasks.remove(1).await,
+            Err(RuntimeError::Exited)
+        ));
+        let mut errors = traces.get_by_level(Level::ERROR);
+        errors.retain(|event| event.metadata.content == "voter failed");
+        assert_eq!(
+            errors.len(),
+            1,
+            "panicking application task must log fatal voter failure instead of stopping quietly: {errors:?}"
+        );
+    });
+}

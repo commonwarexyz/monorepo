@@ -171,12 +171,13 @@ impl<T: VoterTypes> AppExecutor<T> {
         let tether = self.tether.clone();
         let handle = runtime
             .child(label)
-            .spawn(move |_| tether.hold(job.instrument(span)));
+            .spawn(move |_| tether.hold(job.instrument(span)))
+            .abort_on_drop();
         self.jobs.push(async move {
             Finished {
                 permit,
                 trace,
-                outcome: handle.await,
+                outcome: handle.join().await,
             }
         });
     }

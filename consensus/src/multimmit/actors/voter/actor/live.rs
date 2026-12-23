@@ -559,11 +559,18 @@ where
         trace: &TraceContext,
         outcome: AppResult<DigestOf<T>>,
     ) -> Result<(), Fatal> {
-        let Ok(outcome) = outcome else {
-            if !self.finish_task(permit)? {
-                return Ok(());
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if !self.finish_task(permit)? {
+                    return Ok(());
+                }
+                return Err(if error.is_closed_or_aborted() {
+                    Fatal::Closed
+                } else {
+                    Fatal::ApplicationTask(error)
+                });
             }
-            return Err(Fatal::Closed);
         };
         match outcome {
             AppOutcome::Built {
