@@ -31,6 +31,7 @@ pub struct GatedStrategy {
     context: Arc<deterministic::Context>,
     pending: Arc<Mutex<Option<Pending>>>,
     failures: Arc<AtomicUsize>,
+    forks: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for GatedStrategy {
@@ -46,12 +47,18 @@ impl GatedStrategy {
             context: Arc::new(context),
             pending: Arc::new(Mutex::new(None)),
             failures: Arc::default(),
+            forks: Arc::default(),
         }
     }
 
     /// Returns how many `try_spawn` jobs returned an error.
     pub fn failures(&self) -> usize {
         self.failures.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Returns how many times this strategy or a clone of it was forked.
+    pub fn forks(&self) -> usize {
+        self.forks.load(atomic::Ordering::Relaxed)
     }
 
     /// Gates exactly the next call to `spawn`.
@@ -110,6 +117,7 @@ impl Strategy for GatedStrategy {
     }
 
     fn fork(&self) -> Self {
+        self.forks.fetch_add(1, atomic::Ordering::Relaxed);
         self.clone()
     }
 

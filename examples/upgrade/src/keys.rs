@@ -26,7 +26,7 @@ use commonware_cryptography_ml_kem::MlKem1024;
 use commonware_cryptography_slh_dsa::{self as slh_dsa, SlhDsaSha2_128f};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
-use commonware_parallel::Sequential;
+use commonware_parallel::Rayon;
 use commonware_stream::{
     Entry as _, SakeSips, cups,
     sake::{self, Sake},
@@ -53,7 +53,7 @@ pub type SlhPrivateKey = slh_dsa::PrivateKey<SlhDsaSha2_128f>;
 pub type Suite = sips::Suite;
 
 /// Transport that serves the entries of all six eras.
-pub type Handshake = SakeSips<PublicKey, ChaCha20Poly1305, Chains>;
+pub type Handshake = SakeSips<PublicKey, ChaCha20Poly1305, Chains, Rayon>;
 
 /// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
 const ML_DSA_SCHEME: u8 = 0;
@@ -129,7 +129,8 @@ impl Keys {
         }
     }
 
-    /// Registers all SAKE credentials under the same peer name.
+    /// Registers all SAKE credentials under the same peer name. Handshakes sign on `strategy`, and
+    /// SAKE forks it for each configuration.
     ///
     /// ```text
     ///   key           key exchange              transcript   entry (scheme byte)
@@ -139,7 +140,7 @@ impl Keys {
     ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SHA3-256     SAKE V2 (1), SAKE V2 (2)
     ///   SLH-DSA       WOTS+C chain keys         BLAKE3       SAKE V2 (3)
     /// ```
-    pub fn handshake(&self) -> Handshake {
+    pub fn handshake(&self, strategy: Rayon) -> Handshake {
         // Register both FN-DSA keys before peers begin rotating.
         let identity = sake::Identity::new(self.identity.public_key())
             .with::<Blake3>(self.identity.clone(), sake::X25519)
@@ -152,7 +153,7 @@ impl Keys {
             identity,
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
-            Sequential,
+            strategy,
         ))
     }
 }
@@ -465,7 +466,10 @@ mod tests {
     use commonware_p2p::{
         AddressableManager as _, Receiver as _, Recipients, Sender as _, authenticated::lookup,
     };
-    use commonware_runtime::{Clock as _, Quota, Runner as _, Supervisor as _, deterministic};
+    use commonware_parallel::rayon::ThreadPoolBuilder;
+    use commonware_runtime::{
+        Clock as _, Quota, Runner as _, Strategizer as _, Supervisor as _, deterministic,
+    };
     use commonware_utils::{NZU32, NZU64, NZUsize};
     use std::{
         net::{IpAddr, Ipv4Addr},
@@ -537,7 +541,8 @@ mod tests {
     #[test]
     fn suites_follow_the_era() {
         let network = network();
-        let handshake = Keys::from_seed(0).handshake();
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(1))).unwrap();
+        let handshake = Keys::from_seed(0).handshake(strategy);
         let entries = Entries::new(&handshake);
         let observed = Observed::new(handshake, &network, Connections::default());
         for peer in network.peers() {
@@ -606,7 +611,7 @@ mod tests {
             );
             let connections = Connections::default();
             let launch = |i: usize, run: u8| {
-                let handshake = Keys::from_seed(i as u64).handshake();
+                let handshake = Keys::from_seed(i as u64).handshake(context.strategy(NZUsize!(1)));
                 let entry = Entries::new(&handshake).ml_dsa;
                 let config = lookup::Config::local(
                     Observed::new(handshake, &network, connections.clone()),
