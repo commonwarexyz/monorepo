@@ -872,6 +872,13 @@ pub trait X86V4C: ClMul {
 
     /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
+
+    /// Clears the upper bits of all YMM/ZMM registers (VZEROUPPER).
+    ///
+    /// Call before legacy 128-bit SSE instructions such as SHA-NI so Intel CPUs do not
+    /// incur AVX-to-SSE state transition stalls when prior code used wide registers.
+    #[commonware_macros::stability(ALPHA)]
+    fn zero_upper(self);
 }
 
 /// The Armv9 profile requires the NEON profile plus SHA3, SVE and SVE2. Vectors retain

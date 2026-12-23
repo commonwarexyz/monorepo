@@ -75,7 +75,8 @@ mod stream;
 pub use batch::hash_many;
 pub(crate) use batch::x86_v4c_min_width;
 pub use compress::{
-    IV, compress_many, compress_many_x86_v4c, compress_neon, compress_scalar, compress_sha_ni,
+    IV, advance_rounds_scalar, compress_many, compress_many_x86_v4c, compress_many_x86_v4c_x2,
+    compress_many_x86_v4c_x2_after, compress_neon, compress_scalar, compress_sha_ni,
 };
 pub use message::{hash, hash_pair_parts, hash_parts};
 pub use stream::Hasher;

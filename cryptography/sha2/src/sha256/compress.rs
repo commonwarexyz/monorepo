@@ -128,6 +128,202 @@ pub fn compress_many_x86_v4c<S: X86V4C>(
     )
 }
 
+/// Advances one SHA-256 working state through the first `words.len()` initial rounds
+/// (`words.len() <= 16`) without adding the final feed-forward.
+///
+/// Use with [compress_many_x86_v4c_x2_after] when the leading block words are constant across
+/// repeated compressions.
+#[inline]
+pub fn advance_rounds_scalar(state: [u32; 8], words: &[u32]) -> [u32; 8] {
+    assert!(words.len() <= 16, "initial rounds require at most 16 words");
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+    for (r, &w) in words.iter().enumerate() {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[r])
+            .wrapping_add(w);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Compresses two independent 16-lane AVX-512 groups (32 blocks) interleaved round by round
+/// to overlap the serial `a`/`e` critical paths across both groups.
+#[inline(always)]
+pub fn compress_many_x86_v4c_x2<S: X86V4C>(
+    simd: S,
+    mid: &[[S::U32; 8]; 2],
+    w: [[S::U32; 16]; 2],
+) -> [[S::U32; 8]; 2] {
+    compress_many_x86_v4c_x2_after::<S, 0>(simd, mid, *mid, w)
+}
+
+/// Compresses two independent 16-lane AVX-512 groups starting from `state` at round `SKIP`
+/// (`0 <= SKIP <= 16`), while adding `mid` in the final feed-forward.
+///
+/// The caller must still supply `w[..SKIP]` because rounds 16..31 expand them.
+#[inline(always)]
+pub fn compress_many_x86_v4c_x2_after<S: X86V4C, const SKIP: usize>(
+    simd: S,
+    mid: &[[S::U32; 8]; 2],
+    state: [[S::U32; 8]; 2],
+    mut w: [[S::U32; 16]; 2],
+) -> [[S::U32; 8]; 2] {
+    const { assert!(SKIP <= 16, "SKIP must not exceed the initial 16 rounds") };
+    let [mut a0, mut b0, mut c0, mut d0, mut e0, mut f0, mut g0, mut h0] = state[0];
+    let [mut a1, mut b1, mut c1, mut d1, mut e1, mut f1, mut g1, mut h1] = state[1];
+
+    macro_rules! round_pair {
+        ($q:expr, $r:expr) => {{
+            if 16 * $q + $r >= SKIP {
+                let k = simd.u32_splat(SHA256_K[16 * $q + $r]);
+                if $q > 0 {
+                    let w15_0 = w[0][($r + 1) & 15];
+                    let w15_1 = w[1][($r + 1) & 15];
+                    let w2_0 = w[0][($r + 14) & 15];
+                    let w2_1 = w[1][($r + 14) & 15];
+                    let s0_0 = simd.u32_ternary::<0x96>(
+                        simd.u32_rotate_right::<7>(w15_0),
+                        simd.u32_rotate_right::<18>(w15_0),
+                        simd.u32_shr::<3>(w15_0),
+                    );
+                    let s0_1 = simd.u32_ternary::<0x96>(
+                        simd.u32_rotate_right::<7>(w15_1),
+                        simd.u32_rotate_right::<18>(w15_1),
+                        simd.u32_shr::<3>(w15_1),
+                    );
+                    let s1_0 = simd.u32_ternary::<0x96>(
+                        simd.u32_rotate_right::<17>(w2_0),
+                        simd.u32_rotate_right::<19>(w2_0),
+                        simd.u32_shr::<10>(w2_0),
+                    );
+                    let s1_1 = simd.u32_ternary::<0x96>(
+                        simd.u32_rotate_right::<17>(w2_1),
+                        simd.u32_rotate_right::<19>(w2_1),
+                        simd.u32_shr::<10>(w2_1),
+                    );
+                    w[0][$r] = simd.u32_add(
+                        simd.u32_add(w[0][$r], s0_0),
+                        simd.u32_add(w[0][($r + 9) & 15], s1_0),
+                    );
+                    w[1][$r] = simd.u32_add(
+                        simd.u32_add(w[1][$r], s0_1),
+                        simd.u32_add(w[1][($r + 9) & 15], s1_1),
+                    );
+                }
+                let partial0 = simd.u32_add(simd.u32_add(h0, w[0][$r]), k);
+                let partial1 = simd.u32_add(simd.u32_add(h1, w[1][$r]), k);
+                let s1_0 = simd.u32_ternary::<0x96>(
+                    simd.u32_rotate_right::<6>(e0),
+                    simd.u32_rotate_right::<11>(e0),
+                    simd.u32_rotate_right::<25>(e0),
+                );
+                let s1_1 = simd.u32_ternary::<0x96>(
+                    simd.u32_rotate_right::<6>(e1),
+                    simd.u32_rotate_right::<11>(e1),
+                    simd.u32_rotate_right::<25>(e1),
+                );
+                let ch0 = simd.u32_ternary::<0xca>(e0, f0, g0);
+                let ch1 = simd.u32_ternary::<0xca>(e1, f1, g1);
+                let t1_0 = simd.u32_add(partial0, simd.u32_add(s1_0, ch0));
+                let t1_1 = simd.u32_add(partial1, simd.u32_add(s1_1, ch1));
+                let s0_0 = simd.u32_ternary::<0x96>(
+                    simd.u32_rotate_right::<2>(a0),
+                    simd.u32_rotate_right::<13>(a0),
+                    simd.u32_rotate_right::<22>(a0),
+                );
+                let s0_1 = simd.u32_ternary::<0x96>(
+                    simd.u32_rotate_right::<2>(a1),
+                    simd.u32_rotate_right::<13>(a1),
+                    simd.u32_rotate_right::<22>(a1),
+                );
+                let maj0 = simd.u32_ternary::<0xe8>(a0, b0, c0);
+                let maj1 = simd.u32_ternary::<0xe8>(a1, b1, c1);
+                let t2_0 = simd.u32_add(s0_0, maj0);
+                let t2_1 = simd.u32_add(s0_1, maj1);
+                h0 = g0;
+                g0 = f0;
+                f0 = e0;
+                e0 = simd.u32_add(d0, t1_0);
+                d0 = c0;
+                c0 = b0;
+                b0 = a0;
+                a0 = simd.u32_add(t1_0, t2_0);
+                h1 = g1;
+                g1 = f1;
+                f1 = e1;
+                e1 = simd.u32_add(d1, t1_1);
+                d1 = c1;
+                c1 = b1;
+                b1 = a1;
+                a1 = simd.u32_add(t1_1, t2_1);
+            }
+        }};
+    }
+
+    macro_rules! window_pair {
+        ($q:expr) => {{
+            round_pair!($q, 0);
+            round_pair!($q, 1);
+            round_pair!($q, 2);
+            round_pair!($q, 3);
+            round_pair!($q, 4);
+            round_pair!($q, 5);
+            round_pair!($q, 6);
+            round_pair!($q, 7);
+            round_pair!($q, 8);
+            round_pair!($q, 9);
+            round_pair!($q, 10);
+            round_pair!($q, 11);
+            round_pair!($q, 12);
+            round_pair!($q, 13);
+            round_pair!($q, 14);
+            round_pair!($q, 15);
+        }};
+    }
+
+    window_pair!(0);
+    window_pair!(1);
+    window_pair!(2);
+    window_pair!(3);
+
+    [
+        [
+            simd.u32_add(a0, mid[0][0]),
+            simd.u32_add(b0, mid[0][1]),
+            simd.u32_add(c0, mid[0][2]),
+            simd.u32_add(d0, mid[0][3]),
+            simd.u32_add(e0, mid[0][4]),
+            simd.u32_add(f0, mid[0][5]),
+            simd.u32_add(g0, mid[0][6]),
+            simd.u32_add(h0, mid[0][7]),
+        ],
+        [
+            simd.u32_add(a1, mid[1][0]),
+            simd.u32_add(b1, mid[1][1]),
+            simd.u32_add(c1, mid[1][2]),
+            simd.u32_add(d1, mid[1][3]),
+            simd.u32_add(e1, mid[1][4]),
+            simd.u32_add(f1, mid[1][5]),
+            simd.u32_add(g1, mid[1][6]),
+            simd.u32_add(h1, mid[1][7]),
+        ],
+    ]
+}
+
 #[inline(always)]
 fn rounds<S: Simd>(
     simd: S,
@@ -207,9 +403,9 @@ fn rounds<S: Simd>(
         }};
     }
     window!(0);
-    for q in 1..4 {
-        window!(q);
-    }
+    window!(1);
+    window!(2);
+    window!(3);
 
     // Add the incoming chaining words to the working state.
     [
@@ -468,6 +664,10 @@ mod tests {
         {
             self.portable(simd);
             check_words(simd, compress_many_x86_v4c);
+            check_words_x2::<S, 0>(simd);
+            check_words_x2::<S, 3>(simd);
+            check_words_x2::<S, 5>(simd);
+            check_words_x2::<S, 7>(simd);
             check_streams::<S, 2>(simd, compress_sha_ni);
         }
     }
@@ -492,6 +692,42 @@ mod tests {
                 words.map(|row| row[lane]),
                 compress_scalar(state(lane), block(lane))
             );
+        }
+    }
+
+    fn check_words_x2<S: X86V4C, const SKIP: usize>(simd: S) {
+        let load = |words: [u32; 16]| simd.u32_load(&words);
+        let mids: [[S::U32; 8]; 2] = array::from_fn(|g| {
+            array::from_fn(|w| load(array::from_fn(|lane| state(g * 16 + lane)[w])))
+        });
+        let blocks: [[S::U32; 16]; 2] = array::from_fn(|g| {
+            array::from_fn(|w| load(array::from_fn(|lane| block(g * 16 + lane)[w])))
+        });
+        let states: [[S::U32; 8]; 2] = array::from_fn(|g| {
+            array::from_fn(|w| {
+                load(array::from_fn(|lane| {
+                    advance_rounds_scalar(state(g * 16 + lane), &block(g * 16 + lane)[..SKIP])[w]
+                }))
+            })
+        });
+        let out = if SKIP == 0 {
+            compress_many_x86_v4c_x2(simd, &mids, blocks)
+        } else {
+            compress_many_x86_v4c_x2_after::<S, SKIP>(simd, &mids, states, blocks)
+        };
+        for (g, group) in out.into_iter().enumerate() {
+            let words = group.map(|word| {
+                let mut row = [0; 16];
+                simd.u32_store(word, &mut row);
+                row
+            });
+            for lane in 0..S::U32_LANES {
+                assert_eq!(
+                    words.map(|row| row[lane]),
+                    compress_scalar(state(g * 16 + lane), block(g * 16 + lane)),
+                    "x2 skip={SKIP} group={g} lane={lane}"
+                );
+            }
         }
     }
 
