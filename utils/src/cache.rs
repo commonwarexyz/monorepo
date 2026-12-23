@@ -550,9 +550,8 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     ///
     /// Eviction takes from Small while Small holds at least a tenth of the residents, and otherwise
     /// from Main, so a scan held below capacity by eviction displaces mostly its own entries. A
-    /// Small resident that earned promotion moves to Main
-    /// instead of being evicted. The key of a resident evicted from Small enters Ghost history,
-    /// so it is cloned.
+    /// Small resident that earned promotion moves to Main instead of being evicted. The key of a
+    /// resident evicted from Small enters Ghost history, so it is cloned.
     ///
     /// The slot and its value are retained for reuse, like [Self::remove]. A caller that must
     /// release the value now can take it through the returned reference.
@@ -560,47 +559,51 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     where
         K: Clone,
     {
-        // Every pass that evicts nothing shrinks Small by one, so the loop ends.
         if self.is_empty() {
             return None;
         }
-        let slot = loop {
-            if self.small.len < (self.len() / 10).max(1) {
-                break self.main.select(&self.slots, &self.topology);
+
+        // Every pass that evicts nothing shrinks Small by one, so the loop ends. The hash of a key
+        // evicted from Small accompanies it into Ghost.
+        let (slot, historical_hash) = loop {
+            let victim = if self.small.len < (self.len() / 10).max(1) {
+                self.main.select(&self.slots, &self.topology)
+            } else {
+                self.small.tail.expect("nonempty Small must have a tail")
+            };
+            if self.topology[victim].location() == Location::Main
+                || !self.slots[victim].state.earned_promotion()
+            {
+                let hash = self.unindex(victim);
+                let location = self.unlink_resident(victim);
+                break (victim, (location == Location::Small).then_some(hash));
             }
-            let tail = self.small.tail.expect("nonempty Small must have a tail");
-            if !self.slots[tail].state.earned_promotion() {
-                break tail;
-            }
+
+            // Promote the Small tail, evicting from Main if it is full.
+            let promoted = victim;
             let victim = (self.main.len == self.main.capacity)
                 .then(|| self.main.select(&self.slots, &self.topology));
             if let Some(victim) = victim {
-                self.main.unlink(&mut self.topology, victim);
+                self.unindex(victim);
+                self.unlink_resident(victim);
             }
-            self.small.unlink(&mut self.topology, tail);
-            self.slots[tail].state.reset();
-            self.main.push(&mut self.topology, tail);
+            self.small.unlink(&mut self.topology, promoted);
+            self.slots[promoted].state.reset();
+            self.main.push(&mut self.topology, promoted);
             if let Some(victim) = victim {
-                break victim;
+                break (victim, None);
             }
         };
-
-        let hash = self.unindex(slot);
-        let key = self.slots[slot].key.clone();
-        match self.topology[slot].location() {
-            Location::Small => {
-                self.small.unlink(&mut self.topology, slot);
-                self.ghost.push(key.clone(), hash, &self.hasher);
-            }
-            Location::Main => self.main.unlink(&mut self.topology, slot),
-
-            // A promotion into a full Main already unlinked its victim.
-            Location::Free => {}
-        }
-        let entry = &mut self.slots[slot];
-        entry.live = false;
+        self.slots[slot].live = false;
         self.free.push(slot);
-        Some((Evicted { slot, key }, &mut entry.value))
+
+        // Bookkeeping is complete before keys are cloned or a displaced Ghost key is dropped,
+        // either of which can panic. The freed slot keeps its key until reused.
+        let key = self.slots[slot].key.clone();
+        if let Some(hash) = historical_hash {
+            self.ghost.push(key.clone(), hash, &self.hasher);
+        }
+        Some((Evicted { slot, key }, &mut self.slots[slot].value))
     }
 
     /// Returns the key live in `slot`, if any.
@@ -3290,6 +3293,18 @@ mod tests {
             self.id.hash(state);
         }
     }
+    impl Clone for PanickingKey {
+        fn clone(&self) -> Self {
+            if self.panic_on.get() == Some(self.id) {
+                self.panic_on.set(None);
+                panic!("key clone panic");
+            }
+            Self {
+                id: self.id,
+                panic_on: Rc::clone(&self.panic_on),
+            }
+        }
+    }
     impl Drop for PanickingKey {
         fn drop(&mut self) {
             if self.panic_on.get() == Some(self.id) {
@@ -3343,6 +3358,48 @@ mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cache.put(key(5), 5)));
         assert!(result.is_err());
         assert_eq!(cache.peek(&key(5)), Some(&5));
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn evict_completes_bookkeeping_before_key_clones_and_destructors() {
+        let panic_on = Rc::new(Cell::new(None));
+        let key = |id| PanickingKey {
+            id,
+            panic_on: Rc::clone(&panic_on),
+        };
+        let evict = |cache: &mut Cache<PanickingKey, usize>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cache.evict().is_some()))
+        };
+
+        // Small holds 2, Main holds 1, and Ghost holds 0.
+        let mut cache = Cache::new(NonZeroUsize::new(2).unwrap());
+        for id in 0..3 {
+            cache.put(key(id), id);
+        }
+
+        // Evicting from Small displaces the oldest Ghost key.
+        panic_on.set(Some(0));
+        assert!(evict(&mut cache).is_err());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.peek(&key(2)), None);
+        cache.check_invariants();
+
+        // Evicting from Main clones its key.
+        panic_on.set(Some(1));
+        assert!(evict(&mut cache).is_err());
+        assert!(cache.is_empty());
+        cache.check_invariants();
+
+        // Evicting from Small clones its key.
+        cache.put(key(3), 3);
+        panic_on.set(Some(3));
+        assert!(evict(&mut cache).is_err());
+        assert!(cache.is_empty());
+        cache.check_invariants();
+
+        cache.put(key(4), 4);
+        assert_eq!(cache.peek(&key(4)), Some(&4));
         cache.check_invariants();
     }
 }

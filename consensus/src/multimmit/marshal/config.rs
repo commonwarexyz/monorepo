@@ -99,12 +99,12 @@ impl Limits {
             max_record_backlog_bytes: max_block_bytes,
             cached_blocks: Some(Capacity {
                 values: DEFAULT_CACHED_VALUES,
-                bytes: NonZeroUsize::new((128 * block).min(DEFAULT_CACHED_BLOCK_BYTES))
+                bytes: NonZeroUsize::new(block.saturating_mul(128).min(DEFAULT_CACHED_BLOCK_BYTES))
                     .expect("block cache must be nonzero"),
             }),
             cached_proofs: Some(Capacity {
                 values: DEFAULT_CACHED_VALUES,
-                bytes: NonZeroUsize::new((32 * block).min(DEFAULT_CACHED_PROOF_BYTES))
+                bytes: NonZeroUsize::new(block.saturating_mul(32).min(DEFAULT_CACHED_PROOF_BYTES))
                     .expect("proof cache must be nonzero"),
             }),
             blocks_per_segment: NonZeroU64::new(blocks_per_segment)

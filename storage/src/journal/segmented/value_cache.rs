@@ -94,9 +94,6 @@ struct State<V> {
     /// The identity of the next journal to lease from this cache.
     next_id: u64,
 
-    /// The most encoded bytes of values to hold.
-    max_bytes: usize,
-
     /// Counts other than `entries`, which [ValueCache::stats] reads from `values`.
     stats: Stats,
 }
@@ -116,11 +113,11 @@ impl<V> State<V> {
         removed
     }
 
-    /// Evict values until `bytes` more fit. Returns those evicted, for the caller to drop after it
-    /// releases the lock.
-    fn make_room(&mut self, bytes: usize) -> Vec<Entry<V>> {
+    /// Evict values until `bytes` more fit in `max_bytes`. Returns those evicted, for the caller to
+    /// drop after it releases the lock.
+    fn make_room(&mut self, max_bytes: usize, bytes: usize) -> Vec<Entry<V>> {
         let mut evicted = Vec::new();
-        while self.max_bytes - self.stats.bytes < bytes {
+        while max_bytes - self.stats.bytes < bytes {
             let (Evicted { key, .. }, value) = self
                 .values
                 .evict()
@@ -157,6 +154,9 @@ impl<V> State<V> {
 pub struct ValueCache<V> {
     state: Arc<Mutex<State<V>>>,
 
+    /// The most encoded bytes of values to hold.
+    max_bytes: usize,
+
     /// Clones a cached value for a reader.
     clone: fn(&V) -> V,
 }
@@ -165,6 +165,7 @@ impl<V> Clone for ValueCache<V> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            max_bytes: self.max_bytes,
             clone: self.clone,
         }
     }
@@ -198,9 +199,9 @@ impl<V: Clone> ValueCache<V> {
                 values: Cache::new(capacity.values),
                 keys: BTreeSet::new(),
                 next_id: 0,
-                max_bytes: capacity.bytes.get(),
                 stats: Stats::default(),
             })),
+            max_bytes: capacity.bytes.get(),
             clone: V::clone,
         }
     }
@@ -268,11 +269,11 @@ impl<V> Lease<V> {
     /// `size` bytes at `offset` in `section`.
     pub(crate) fn append(&self, section: u64, offset: u64, size: u32, bytes: usize, value: &V) {
         let key = (self.id, section, offset, size);
-        let entry = Entry {
+        let entry = (bytes <= self.cache.max_bytes).then(|| Entry {
             value: (self.cache.clone)(value),
             bytes,
             filled: false,
-        };
+        });
 
         // Take the values this one displaces, if any, and drop them after releasing the lock.
         let displaced = {
@@ -284,10 +285,8 @@ impl<V> Lease<V> {
             } else {
                 Vec::new()
             };
-            if bytes > state.max_bytes {
-                (stale, Vec::new(), None)
-            } else {
-                let evicted = state.make_room(bytes);
+            if let Some(entry) = entry {
+                let evicted = state.make_room(self.cache.max_bytes, bytes);
                 let ExpectedEntry {
                     value: slot, prior, ..
                 } = state
@@ -299,6 +298,8 @@ impl<V> Lease<V> {
                 state.record(key, bytes, replaced.as_ref(), prior);
                 state.stats.appended += 1;
                 (stale, evicted, replaced)
+            } else {
+                (stale, Vec::new(), None)
             }
         };
         drop(displaced);
@@ -307,6 +308,9 @@ impl<V> Lease<V> {
     /// Cache a clone of `value`, which encodes to `bytes` bytes and was just read from the frame of
     /// `size` bytes at `offset` in `section` after a miss.
     pub(crate) fn fill(&self, section: u64, offset: u64, size: u32, bytes: usize, value: &V) {
+        if bytes > self.cache.max_bytes {
+            return;
+        }
         let key = (self.id, section, offset, size);
         let entry = Entry {
             value: (self.cache.clone)(value),
@@ -320,13 +324,10 @@ impl<V> Lease<V> {
 
             // The section may have been pruned during the read, or another read of this location may
             // have filled it first.
-            if bytes > state.max_bytes
-                || section < self.min_section.load(Ordering::Relaxed)
-                || state.values.contains(&key)
-            {
+            if section < self.min_section.load(Ordering::Relaxed) || state.values.contains(&key) {
                 return;
             }
-            let evicted = state.make_room(bytes);
+            let evicted = state.make_room(self.cache.max_bytes, bytes);
             let SlotEntry {
                 value: slot, prior, ..
             } = state.values.get_or_insert_mut_with_prior_key(key, || None);
