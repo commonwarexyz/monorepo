@@ -63,7 +63,7 @@ fn historical_reads_keep_the_recent_window() {
     committees.set_boundary(Digest::EMPTY);
     let first = Arc::downgrade(&committees.scheme(FIRST).unwrap());
     let mut epoch = FIRST.next();
-    for _ in 0..SHARD_RECORDS.get() {
+    for _ in 0..RECENT_EPOCHS {
         committees.scheme(epoch).unwrap();
         epoch = epoch.next();
     }
@@ -75,7 +75,7 @@ fn historical_reads_keep_the_recent_window() {
     assert!(Arc::ptr_eq(&rebuilt, &committees.verifier(FIRST).unwrap()));
     assert!(Arc::ptr_eq(&active, &committees.scheme(epoch).unwrap()));
     let cache = committees.0.cache.lock();
-    assert_eq!(cache.len(), SHARD_RECORDS.get() + 1);
+    assert_eq!(cache.len(), RECENT_EPOCHS + 1);
     assert!(!cache.contains_key(&FIRST.next()));
 }
 
@@ -121,7 +121,7 @@ fn late_assigned_shard_reuses_the_previous_committee() {
                 strategy: Sequential,
                 mailbox_size: MAILBOX_SIZE,
                 peer_buffer_size: NZUsize!(16),
-                records: SHARD_RECORDS,
+                records: NZUsize!(16),
                 peer_provider: oracle.manager(),
             },
         );

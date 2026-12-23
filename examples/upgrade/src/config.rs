@@ -77,9 +77,6 @@ pub const CODING_BACKFILL_CHANNEL: u64 = 5;
 /// Channel that coding marshal disperses and gossips erasure-coded shards on.
 pub const SHARDS_CHANNEL: u64 = 6;
 
-/// Maximum number of commitments the shard engine keeps for reconstruction and late shards.
-pub(crate) const SHARD_RECORDS: NonZeroUsize = NZUsize!(16);
-
 /// Messages per second one peer may send on one channel.
 pub const MESSAGE_RATE: Quota = Quota::per_second(NZU32!(128));
 

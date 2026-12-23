@@ -8,7 +8,6 @@
 //! the validator could sign two messages with one key.
 
 use crate::{
-    config::SHARD_RECORDS,
     keys::{SlhPrivateKey, SlhPublicKey},
     types::{Digest, PublicKey},
 };
@@ -40,6 +39,9 @@ type Tree = EpochTree<WotsCBlake3W256Balanced, Layout>;
 
 /// Simplex signs with WOTS+C under the roots registered for this epoch.
 pub type Scheme = fallback::Scheme<PublicKey, WotsCBlake3W256Balanced, Layout, SlhPrivateKey>;
+
+/// Recent epochs whose committees stay built. Rebuilding one derives every validator's trees.
+const RECENT_EPOCHS: usize = 16;
 
 // Share the pending build as well as the finished committee.
 type Entry = Arc<OnceLock<Arc<Scheme>>>;
@@ -94,14 +96,14 @@ impl Committees {
         let state = &self.0;
         let boundary = state.boundary.get()?;
 
-        // Keep as many recent epochs as the shard engine has records, plus one
-        // older lookup. Evict before insertion so repeated backfill reads hit.
+        // Keep the recent epochs and one older lookup. Evict before insertion so
+        // repeated reads of the older epoch hit.
         //
-        //   With two records, a lookup for 15 leaves the two newest epochs in place.
+        //   With two recent epochs, a lookup for 15 leaves the newest two in place.
         //   [18, 19, 20] -> [19, 20] -> [15, 19, 20]
         let entry = {
             let mut cache = state.cache.lock();
-            if cache.len() > SHARD_RECORDS.get() && !cache.contains_key(&epoch) {
+            if cache.len() > RECENT_EPOCHS && !cache.contains_key(&epoch) {
                 cache.pop_first();
             }
             cache.entry(epoch).or_default().clone()
