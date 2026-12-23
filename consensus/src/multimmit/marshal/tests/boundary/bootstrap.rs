@@ -169,7 +169,7 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
             )
         };
         assert_eq!(respond(early, first).await.unwrap(), Outcome::Unresolved);
-        assert_eq!(node.verifier.started(), 0);
+        assert_eq!(node.verifier.total(), 0);
 
         // The close resolves the query even though its parent record is withheld.
         assert!(matches!(
@@ -180,7 +180,7 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
             proof = fetch => assert_eq!(proof.unwrap().id::<Sha256>(), id),
             _ = context.sleep(Duration::from_secs(1)) => panic!("closing query must return before history connects"),
         }
-        assert_eq!(node.verifier.started(), 1);
+        assert_eq!(node.verifier.total(), 1);
 
         // After a restart, the durable close answers without another verification.
         segments.crash(0).await;
@@ -190,7 +190,7 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
             proof = reopened.fetch_closing() => assert_eq!(proof.unwrap().id::<Sha256>(), id),
             _ = context.sleep(Duration::from_secs(1)) => panic!("a restart must keep the unconnected close"),
         }
-        assert_eq!(segments.nodes[0].as_ref().unwrap().verifier.started(), 0);
+        assert_eq!(segments.nodes[0].as_ref().unwrap().verifier.total(), 0);
     });
 }
 
