@@ -9,6 +9,8 @@ mod attached;
 mod body;
 pub mod cluster;
 mod committee;
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) mod faulty;
 mod finality;
 pub mod keys;
 mod recording;

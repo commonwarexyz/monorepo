@@ -110,6 +110,13 @@ export RUSTFLAGS="--cfg commonware_stability_WIP"
 cargo +nightly fuzz run multimmit_twins --fuzz-dir consensus/fuzz -- -max_total_time=3600
 ```
 
+The targets that run complete nodes need seconds for each input, and the address sanitizer makes
+them several times slower. Run them without it to cover more schedules.
+
+```bash
+cargo +nightly fuzz run multimmit_faulty -s none --fuzz-dir consensus/fuzz -- -max_len=64
+```
+
 To replay a failure, set `crash_file` to the saved input path and use the same target.
 
 ```bash
@@ -129,6 +136,14 @@ cargo +nightly fuzz run multimmit_twins --fuzz-dir consensus/fuzz "$crash_file"
   decisions. After the partition heals, honest producer chains must advance. The first byte
   selects six validators below 192 and eleven otherwise. Bits 4, 5, and 6 select journal
   pressure, a signed producer fork, and an honest restart. Delivery records survive the restart.
+- `multimmit_faulty` runs complete nodes, each an engine beside its Marshal, against the largest
+  faulty minority. Each faulty validator follows a drawn policy to the end: it withholds its vote,
+  abstains or votes for unknown leaders, answers resolver requests with useless proofs, signs one
+  statement again and again, replays old frames, relabels blocks and forges votes. One honest node
+  may fall behind meanwhile. Every honest node must keep raising its view, finality floor and
+  delivered index, hold a bounded state, and block no honest peer. The first byte selects six
+  validators below 192 and eleven otherwise. Its lowest two bits select the outage: a cut link, a
+  stopped node, a stopped engine or none.
 - `multimmit_engine_fn_dsa_512` and `multimmit_engine_fn_dsa_1024` run six engines with real
   journals. Up to 16 actions change links, advance time, restart nodes, or interrupt custody
   checks during recovery. Halfway through, all nodes reopen their stores. The high bit of the

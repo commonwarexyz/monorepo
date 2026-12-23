@@ -108,6 +108,13 @@ impl Ledger {
         })
     }
 
+    /// Forgets the ledgers this thread dealt, so a run that shares its process with others signs as
+    /// it would in a new one.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn forget_dealt() {
+        DEALT.with_borrow_mut(BTreeMap::clear);
+    }
+
     /// Binds the deployment namespace to this committee's tag.
     fn namespace(&self, namespace: &[u8]) -> Vec<u8> {
         union(namespace, self.tag.as_ref())
@@ -246,6 +253,15 @@ mod tests {
                 .verify_lqc::<_, Sha256, _>(&mut test_rng(), &lqc, &Sequential)
                 .is_some()
         );
+
+        // Once forgotten, the same seed deals a new ledger.
+        Ledger::forget_dealt();
+        let forgetful = Committee::<Scheme>::builder(7, 6).build();
+        assert!(!forgetful.verifier.verify_nullification(
+            &mut test_rng(),
+            &nullification,
+            &Sequential
+        ));
 
         // The same committee over another ledger verifies none of them.
         let participants = Set::try_from(committee.identities.clone()).unwrap();
