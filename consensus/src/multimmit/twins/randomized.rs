@@ -899,6 +899,17 @@ impl<S: Scheme> Agreement<S> {
         })
     }
 
+    pub(in crate::multimmit) fn assert_complete_histories(&self) {
+        assert!(
+            self.leader_histories_complete(),
+            "finalized leaders must have a complete authenticated ancestry path"
+        );
+        assert!(
+            self.producer_histories_complete(),
+            "finalized producer tips must have complete authenticated ancestry paths"
+        );
+    }
+
     fn record(
         &mut self,
         node: usize,
@@ -1131,15 +1142,7 @@ impl Safety {
     }
 
     fn assert_complete_histories(&self) {
-        let agreement = self.agreement.lock();
-        assert!(
-            agreement.leader_histories_complete(),
-            "finalized leaders must have a complete authenticated ancestry path"
-        );
-        assert!(
-            agreement.producer_histories_complete(),
-            "finalized producer tips must have complete authenticated ancestry paths"
-        );
+        self.agreement.lock().assert_complete_histories();
     }
 }
 

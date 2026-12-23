@@ -552,6 +552,7 @@ fn run(case: Case) {
         }
         run.drain().await;
         run.check().await;
+        run.agreement.lock().assert_complete_histories();
     });
 }
 
