@@ -25,6 +25,8 @@ pub trait Sealed {}
 /// This trait is sealed. Use [super::dial_start], [super::listen_start], [super::dial_end]
 /// and [super::listen_end] to authenticate the messages before consuming their contents.
 pub trait Exchange: Sealed + Send + Sync + 'static {
+    /// Versions the exchange runs under. The type leaves out versions it does not support.
+    type Version: Into<Version> + TryFrom<Version>;
     /// Public material signed by the dialer.
     type Offer: CodecFixed<Cfg = ()>;
     /// Response signed by the listener.
@@ -43,11 +45,7 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
     type Output<H: Hasher>: Send + 'static;
 
     /// Separates the exchange and its parameters in the transcript.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the exchange does not run under `version`.
-    fn bind(transcript: &mut Transcript<impl Hasher>, version: Version);
+    fn bind(transcript: &mut Transcript<impl Hasher>);
 
     /// Generates fresh dialer material.
     fn offer(rng: impl CryptoRng) -> (Self::Dial, Self::Offer);
@@ -82,6 +80,7 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
 impl<K: Kem> Sealed for K {}
 
 impl<K: Kem> Exchange for K {
+    type Version = Version;
     type Offer = K::EncapsulationKey;
     type Reply = K::Ciphertext;
     type Confirmation = Summary;
@@ -91,7 +90,7 @@ impl<K: Kem> Exchange for K {
     type Pending<H: Hasher> = Transcript<H>;
     type Output<H: Hasher> = Transcript<H>;
 
-    fn bind(_: &mut Transcript<impl Hasher>, _: Version) {}
+    fn bind(_: &mut Transcript<impl Hasher>) {}
 
     fn offer(rng: impl CryptoRng) -> (Self::Dial, Self::Offer) {
         K::generate(rng)

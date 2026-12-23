@@ -159,7 +159,7 @@ pub use committees::{Certificate, Kind as Committee, Verifier};
 ///   handshake       SAKE V0      SAKE V2 (0)  SAKE V2 (1)  SAKE V2 (1)  SAKE V2 (2)  SAKE V2 (3)
 ///   key exchange    X25519       ML-KEM-768   ML-KEM-768   ML-KEM-768   ML-KEM-1024  WOTS+C keys
 ///   handshake key   Ed25519      ML-DSA-65    FN-DSA-512   FN-DSA-512'  FN-DSA-512'  SLH-DSA
-///   records         CUPS V0      CUPS V1      CUPS V1      CUPS V1      CUPS V1      WOTS+C
+///   records         CUPS V0      CUPS V1      CUPS V1      CUPS V1      CUPS V1      SIPS
 ///   certificates    BLS12-381    ML-DSA-65    FN-DSA-512   FN-DSA-512'  FN-DSA-512'  WOTS+C
 ///   committee       Classical    MlDsa        FnDsa        Rekeyed      Rekeyed      WotsC
 ///   dissemination   Standard     Coding       Coding       Coding       Coding       Coding

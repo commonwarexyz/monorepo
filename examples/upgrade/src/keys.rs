@@ -27,9 +27,9 @@ use commonware_cryptography_slh_dsa::{self as slh_dsa, SlhDsaSha2_128f};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
 use commonware_stream::{
-    Entry as _, cups,
+    Entry as _, SakeSips, cups,
     sake::{self, Sake},
-    signed,
+    sips,
 };
 use commonware_stream_wots_c::Chains;
 use commonware_utils::{
@@ -49,10 +49,10 @@ pub type SlhPublicKey = slh_dsa::PublicKey<SlhDsaSha2_128f>;
 pub type SlhPrivateKey = slh_dsa::PrivateKey<SlhDsaSha2_128f>;
 
 /// Credentials one peer set assigns to a node.
-pub type Suite = signed::Suite;
+pub type Suite = sips::Suite;
 
 /// Transport that serves the entries of all six eras.
-pub type Handshake = signed::SakeSigned<PublicKey, ChaCha20Poly1305, Chains>;
+pub type Handshake = SakeSips<PublicKey, ChaCha20Poly1305, Chains>;
 
 /// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
 const ML_DSA_SCHEME: u8 = 0;
@@ -182,18 +182,18 @@ pub struct Identity {
 ///   ml_dsa        0       ML-DSA-65    ML-KEM-768    SHA3-256     CUPS V1   MlDsa
 ///   fn_dsa        1       FN-DSA-512   ML-KEM-768    SHA3-256     CUPS V1   FnDsa, Rekeyed
 ///   ml_kem_1024   2       FN-DSA-512   ML-KEM-1024   SHA3-256     CUPS V1   MlKem1024
-///   wots_c        3       SLH-DSA      WOTS+C keys   BLAKE3       WOTS+C    WotsC
+///   wots_c        3       SLH-DSA      WOTS+C keys   BLAKE3       SIPS      WotsC
 /// ```
 ///
 /// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
 /// under the entry of [Era::FnDsa], and [Era::MlKem1024] moves those keys to a new entry.
 #[derive(Clone, Debug)]
 pub struct Entries {
-    classical: signed::Entry<sake::Keyed<PublicKey, sake::X25519>>,
-    ml_dsa: signed::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
-    fn_dsa: signed::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
-    ml_kem_1024: signed::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
-    wots_c: signed::Entry<sake::Named<SlhPublicKey, Signing<Chains>, Blake3>>,
+    classical: sips::Entry<sake::Keyed<PublicKey, sake::X25519>>,
+    ml_dsa: sips::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
+    fn_dsa: sips::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
+    ml_kem_1024: sips::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
+    wots_c: sips::Entry<sake::Named<SlhPublicKey, Signing<Chains>, Blake3>>,
 }
 
 impl Entries {
@@ -208,7 +208,7 @@ impl Entries {
             ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
             fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
             ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
-            wots_c: handshake.signed(WOTS_C_SCHEME),
+            wots_c: handshake.sips(WOTS_C_SCHEME),
         }
     }
 

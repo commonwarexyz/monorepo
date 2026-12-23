@@ -14,7 +14,7 @@ authenticates peers and WOTS+C signs stream records and consensus votes.
   key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024   WOTS+C keys
   transcript      BLAKE3        SHA3-256      SHA3-256      SHA3-256      SHA3-256      BLAKE3
   handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   SLH-DSA
-  records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1       WOTS+C
+  records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1       SIPS
   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   WOTS+C
   marshal         standard      coding        coding        coding        coding        coding
   block hash      SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3        BLAKE3
@@ -46,7 +46,8 @@ and the entries for all six eras (`Keys` and `Entries` in `src/keys.rs`).
 SAKE V2 entry 3 authenticates the same node names with SLH-DSA. Each peer signs
 its fresh WOTS+C chain key. The listener also signs the dialer's offer, and the
 dialer spends its first chain key to confirm both offers. Lookup replaces links
-independently as the network moves to signed plaintext records.
+independently as the network moves to SIPS, which signs each record with that
+chain and leaves it in cleartext.
 
 Each validator gets a tree of 128 one-time keys per epoch. Simplex assigns two
 keys to each of the first 64 views. Later views use SLH-DSA so timeouts cannot

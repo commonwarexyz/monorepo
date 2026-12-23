@@ -1,21 +1,7 @@
-//! Run encrypted and signed records over a single [SAKE](crate::sake) handshake.
-//!
-//! [SakeSigned] adds signed records to [SakeCups]. One listener serves entries of both
-//! kinds under one name, so a node changes record protocols by tracking a new peer set.
-//!
-//! ```text
-//!   entry    SAKE                              records
-//!   keyed    V0, V1   KEM  -> shared secret    CUPS
-//!   named    V2       KEM  -> shared secret    CUPS
-//!   signed   V2       keys -> session          signed plaintext
-//! ```
-//!
-//! Each entry fixes its own identity key type, exchange and transcript hasher.
-//!
-//! [Records] is the interface of a signed record protocol. `commonware-stream-wots-c` implements
-//! it with WOTS+C as `Chains`. Its documentation shows a node that adds a signed entry next to a
-//! CUPS entry.
-
+use super::{
+    Role,
+    protocol::{self, max_size, split},
+};
 use crate::{Admission, Receiver, SakeCups, Secret, Sender, Upgrader, cups, sake};
 use commonware_codec::CodecFixedShared;
 use commonware_cryptography::{
@@ -28,68 +14,40 @@ use commonware_runtime::{Clock, IoBufs, Sink, Stream};
 use rand_core::CryptoRng;
 use std::{future::Future, marker::PhantomData};
 
-/// The local role determines which direction each record key protects.
-#[derive(Clone, Copy, Debug)]
-pub enum Role {
-    /// Initiated the connection.
-    Dialer,
-    /// Accepted the connection.
-    Listener,
-}
-
-/// Ordered, signed plaintext records using the keys authenticated by SAKE.
-pub trait Records: Keys + Sized {
-    /// Largest plaintext message size in bytes.
-    const MAX_SIZE: u32;
-    /// Signs messages in the local sending direction.
-    type Sender<O: Sink>: Sender;
-    /// Verifies messages in the opposite direction.
-    type Receiver<I: Stream>: Receiver;
-
-    /// Bind the sending and receiving directions to separate domains of this session.
-    /// Both halves must enforce the local message limit.
-    ///
-    /// # Panics
-    ///
-    /// Implementations may panic if `max_message_size` exceeds [Self::MAX_SIZE].
-    fn split<I: Stream, O: Sink>(
-        session: Session<Self>,
-        role: Role,
-        stream: I,
-        sink: O,
-        max_message_size: u32,
-    ) -> (Self::Sender<O>, Self::Receiver<I>);
-}
-
 /// What a handshake establishes for the records of its entry.
 pub enum Material<R: Keys> {
-    /// The secret of a KEM, for CUPS.
-    Shared(Secret),
+    /// The secret of a KEM.
+    Cups(Secret),
     /// The record keys of a signing exchange.
-    Signed(Session<R>),
+    Sips(Session<R>),
 }
 
 impl<R: Keys, H: Hasher> From<Transcript<H>> for Material<R> {
     fn from(transcript: Transcript<H>) -> Self {
-        Self::Shared(transcript.into())
+        Self::Cups(transcript.into())
     }
 }
 
 impl<R: Keys> From<Session<R>> for Material<R> {
     fn from(session: Session<R>) -> Self {
-        Self::Signed(session)
+        Self::Sips(session)
     }
 }
 
-/// How to run [SakeSigned] with one peer: its SAKE suite and the records that follow.
+/// The record protocol of an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Records {
+    Cups(cups::Version),
+    Sips,
+}
+
+/// How to run [SakeSips] with one peer: its SAKE suite and the records that follow.
 ///
-/// Only an entry of [SakeSigned] makes one, so the exchange always matches the records.
+/// Only an entry of [SakeSips] makes one, so the exchange always matches the records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suite {
     handshake: sake::Suite,
-
-    /// CUPS version, or `None` for signed records.
-    cups: Option<cups::Version>,
+    records: Records,
 }
 
 impl Suite {
@@ -98,7 +56,7 @@ impl Suite {
         self.handshake.scheme()
     }
 
-    /// Builds the suite of a [SakeSigned::keyed] entry without a local signer.
+    /// Builds the suite of a [SakeSips::keyed] entry without a local signer.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
         kem: K,
@@ -107,11 +65,11 @@ impl Suite {
     ) -> Self {
         Self {
             handshake: sake::Suite::keyed::<P, K, H>(kem, version),
-            cups: Some(cups),
+            records: Records::Cups(cups),
         }
     }
 
-    /// Builds the suite of a [SakeSigned::named] entry without a local signer.
+    /// Builds the suite of a [SakeSips::named] entry without a local signer.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn named<P: PublicKey, K: Kem, H: Hasher>(
         key: P,
@@ -121,16 +79,16 @@ impl Suite {
     ) -> Self {
         Self {
             handshake: sake::Suite::named::<P, K, H>(key, kem, scheme),
-            cups: Some(cups),
+            records: Records::Cups(cups),
         }
     }
 
-    /// Builds the suite of a [SakeSigned::signed] entry without a local signer.
+    /// Builds the suite of a [SakeSips::sips] entry without a local signer.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn signed<R: Records, H: Hasher>(key: impl PublicKey, scheme: u8) -> Self {
+    pub fn sips<R: Keys, H: Hasher>(key: impl PublicKey, scheme: u8) -> Self {
         Self {
             handshake: sake::Suite::named::<_, _, H>(key, Signing::<R>::default(), scheme),
-            cups: None,
+            records: Records::Sips,
         }
     }
 }
@@ -145,7 +103,7 @@ impl AsRef<sake::Suite> for Suite {
 #[derive(Clone, Debug)]
 pub struct Entry<E> {
     handshake: E,
-    cups: Option<cups::Version>,
+    records: Records,
 }
 
 impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
@@ -155,25 +113,36 @@ impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
     fn suite(&self, key: &E::Key) -> Suite {
         Suite {
             handshake: self.handshake.suite(key),
-            cups: self.cups,
+            records: self.records,
         }
     }
 }
 
 /// [Upgrader] that runs [SAKE](sake::Sake) between peers named by `N`, then the records the
-/// peer's [Suite] selects: CUPS sealed by `C`, or `R`.
+/// peer's [Suite] selects: [CUPS](crate::cups) sealed by `C`, or [SIPS](crate::sips) signed by `R`.
+///
+/// ```text
+///   entry    SAKE                              records
+///   keyed    V0, V1   KEM  -> shared secret    CUPS
+///   named    V2       KEM  -> shared secret    CUPS
+///   sips     V2       keys -> session          SIPS
+/// ```
+///
+/// One listener serves entries of both kinds under one name, so a node changes record protocols by
+/// tracking a new peer set. Each entry fixes its own identity key type, exchange and transcript
+/// hasher.
 ///
 /// [Self::keyed] and [Self::named] create the same entries as the methods of those names on
 /// [SakeCups]. Their suites have a different Rust type and the same bytes on the wire, so a peer
 /// still on [SakeCups] can connect. As there, assign each V2 entry its own scheme byte.
 ///
-/// Register every key on the [Identity](sake::Identity). A signing key for `R` takes
+/// Register every key on the [Identity](sake::Identity). A key for a [Self::sips] entry takes
 /// [Signing] in place of a KEM.
 ///
 /// # Cipher
 ///
-/// `C` seals CUPS records and never touches signed ones. It is part of the type because it
-/// determines the sender and receiver types, so a node with only signed entries still names
+/// `C` seals CUPS records and never touches SIPS ones. It is part of the type because it
+/// determines the sender and receiver types, so a node with only SIPS entries still names
 /// one and never runs it.
 ///
 /// `C` has no default. The handshake does not commit the cipher, so two peers of a CUPS entry
@@ -184,7 +153,7 @@ impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
 ///
 /// Like [cups::Cups], panics if a caller supplies an own suite that does not pair with the
 /// suite of the peer.
-pub struct SakeSigned<N, C, R: Keys> {
+pub struct SakeSips<N, C, R: Keys> {
     /// Handshake shared by all entries.
     pub handshake: sake::Sake<N, Material<R>>,
 
@@ -192,13 +161,13 @@ pub struct SakeSigned<N, C, R: Keys> {
     cipher: PhantomData<fn() -> C>,
 }
 
-impl<N: Clone, C, R: Keys> Clone for SakeSigned<N, C, R> {
+impl<N: Clone, C, R: Keys> Clone for SakeSips<N, C, R> {
     fn clone(&self) -> Self {
         Self::new(self.handshake.clone())
     }
 }
 
-impl<N, C, R: Keys> SakeSigned<N, C, R> {
+impl<N, C, R: Keys> SakeSips<N, C, R> {
     /// Runs `handshake`, then the records of the selected entry.
     pub const fn new(handshake: sake::Sake<N, Material<R>>) -> Self {
         Self {
@@ -208,7 +177,7 @@ impl<N, C, R: Keys> SakeSigned<N, C, R> {
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> SakeSigned<N, C, R> {
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys> SakeSips<N, C, R> {
     /// Creates a CUPS entry at SAKE V2, as [SakeCups::named] does.
     ///
     /// # Panics
@@ -222,7 +191,7 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> SakeSigned<N,
     ) -> Entry<sake::Named<P, K, H>> {
         Entry {
             handshake: self.handshake.named(kem, scheme),
-            cups: Some(cups),
+            records: Records::Cups(cups),
         }
     }
 
@@ -240,53 +209,50 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> SakeSigned<N,
     ) -> Entry<sake::Keyed<P, K, H>> {
         Entry {
             handshake: self.handshake.keyed(kem, version),
-            cups: Some(cups),
+            records: Records::Cups(cups),
         }
     }
 
-    /// Creates an entry for signed records at SAKE V2 with `scheme`.
+    /// Creates a SIPS entry at SAKE V2 with `scheme`.
     ///
     /// # Panics
     ///
     /// Panics if the identity has no signer registered under `(P, Signing<R>, H)`.
-    pub fn signed<P: PublicKey, H: Hasher>(
+    pub fn sips<P: PublicKey, H: Hasher>(
         &self,
         scheme: u8,
     ) -> Entry<sake::Named<P, Signing<R>, H>> {
         Entry {
             handshake: self.handshake.named(Signing::<R>::default(), scheme),
-            cups: None,
+            records: Records::Sips,
         }
     }
 
     #[allow(clippy::type_complexity)]
     fn split<I: Stream, O: Sink>(
         material: Material<R>,
-        cups: Option<cups::Version>,
+        records: Records,
         role: Role,
         stream: I,
         sink: O,
         limit: u32,
-    ) -> Result<
-        (
-            Half<cups::Sender<C, O>, R::Sender<O>>,
-            Half<cups::Receiver<C, I>, R::Receiver<I>>,
-        ),
-        sake::Error,
-    > {
-        match (cups, material) {
-            (Some(version), Material::Shared(secret)) => {
+    ) -> (
+        Half<cups::Sender<C, O>, protocol::Sender<R, O>>,
+        Half<cups::Receiver<C, I>, protocol::Receiver<R, I>>,
+    ) {
+        match (records, material) {
+            (Records::Cups(version), Material::Cups(secret)) => {
                 let (l2d, d2l) = SakeCups::<N, C>::ciphers(secret, version);
                 let (send, recv) = match role {
                     Role::Dialer => (d2l, l2d),
                     Role::Listener => (l2d, d2l),
                 };
                 let (tx, rx) = SakeCups::<N, C>::split(version, send, recv, stream, sink, limit);
-                Ok((Half::Cups(tx), Half::Cups(rx)))
+                (Half::Cups(tx), Half::Cups(rx))
             }
-            (None, Material::Signed(session)) => {
-                let (tx, rx) = R::split(session, role, stream, sink, limit);
-                Ok((Half::Signed(Box::new(tx)), Half::Signed(Box::new(rx))))
+            (Records::Sips, Material::Sips(session)) => {
+                let (tx, rx) = split(session, role, stream, sink, limit);
+                (Half::Sips(Box::new(tx)), Half::Sips(Box::new(rx)))
             }
             _ => unreachable!("an entry pairs each exchange with its records"),
         }
@@ -295,31 +261,32 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> SakeSigned<N,
 
 /// A record error from the selected protocol.
 #[derive(Debug, thiserror::Error)]
-pub enum Error<E> {
+pub enum HalfError {
     /// A CUPS record failed.
     #[error(transparent)]
     Cups(#[from] cups::Error),
-    /// A signed record failed.
+    /// A SIPS record failed.
     #[error(transparent)]
-    Signed(E),
+    Sips(#[from] protocol::Error),
 }
 
 /// One direction of an authenticated connection. The selected protocol owns the record format.
 pub enum Half<A, B> {
     /// A CUPS stream.
     Cups(A),
-    /// A signed stream, boxed so its signing state does not enlarge every CUPS connection.
-    Signed(Box<B>),
+    /// A SIPS stream, boxed so its signing state does not enlarge every CUPS connection.
+    Sips(Box<B>),
 }
 
-impl<A: Sender<Error = cups::Error>, B: Sender> Sender for Half<A, B> {
-    type Error = Error<B::Error>;
+impl<A: Sender<Error = cups::Error>, B: Sender<Error = protocol::Error>> Sender for Half<A, B> {
+    type Error = HalfError;
 
     async fn send(&mut self, message: impl Into<IoBufs> + Send) -> Result<(), Self::Error> {
         match self {
-            Self::Cups(tx) => tx.send(message).await.map_err(Error::Cups),
-            Self::Signed(tx) => tx.send(message).await.map_err(Error::Signed),
+            Self::Cups(tx) => tx.send(message).await?,
+            Self::Sips(tx) => tx.send(message).await?,
         }
+        Ok(())
     }
 
     async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
@@ -329,43 +296,44 @@ impl<A: Sender<Error = cups::Error>, B: Sender> Sender for Half<A, B> {
         I::IntoIter: Send,
     {
         match self {
-            Self::Cups(tx) => tx.send_many(messages).await.map_err(Error::Cups),
-            Self::Signed(tx) => tx.send_many(messages).await.map_err(Error::Signed),
+            Self::Cups(tx) => tx.send_many(messages).await?,
+            Self::Sips(tx) => tx.send_many(messages).await?,
         }
+        Ok(())
     }
 }
 
-impl<A: Receiver<Error = cups::Error>, B: Receiver> Receiver for Half<A, B> {
-    type Error = Error<B::Error>;
+impl<A: Receiver<Error = cups::Error>, B: Receiver<Error = protocol::Error>> Receiver
+    for Half<A, B>
+{
+    type Error = HalfError;
 
     async fn recv(&mut self) -> Result<IoBufs, Self::Error> {
-        match self {
-            Self::Cups(rx) => rx.recv().await.map_err(Error::Cups),
-            Self::Signed(rx) => rx.recv().await.map_err(Error::Signed),
-        }
+        Ok(match self {
+            Self::Cups(rx) => rx.recv().await?,
+            Self::Sips(rx) => rx.recv().await?,
+        })
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> Upgrader
-    for SakeSigned<N, C, R>
-{
-    const MAX_SIZE: u32 = if SakeCups::<N, C>::MAX_SIZE < R::MAX_SIZE {
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys> Upgrader for SakeSips<N, C, R> {
+    const MAX_SIZE: u32 = if SakeCups::<N, C>::MAX_SIZE < max_size::<R>() {
         SakeCups::<N, C>::MAX_SIZE
     } else {
-        R::MAX_SIZE
+        max_size::<R>()
     };
     type Name = N;
     type Suite = Suite;
     type Error = sake::Error;
-    type Sender<I: Stream, O: Sink> = Half<cups::Sender<C, O>, R::Sender<O>>;
-    type Receiver<I: Stream, O: Sink> = Half<cups::Receiver<C, I>, R::Receiver<I>>;
+    type Sender<I: Stream, O: Sink> = Half<cups::Sender<C, O>, protocol::Sender<R, O>>;
+    type Receiver<I: Stream, O: Sink> = Half<cups::Receiver<C, I>, protocol::Receiver<R, I>>;
 
     fn name(&self) -> N {
         self.handshake.identity().name().clone()
     }
 
     fn pairs(own: &Suite, peer: &Suite) -> bool {
-        own.cups == peer.cups && own.handshake.pairs(&peer.handshake)
+        own.records == peer.records && own.handshake.pairs(&peer.handshake)
     }
 
     #[boxed]
@@ -395,7 +363,7 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> Upgrader
         );
 
         // The entry that made the suite fixed the records its exchange can open.
-        let Suite { handshake, cups } = suite;
+        let Suite { handshake, records } = suite;
         let (handshake, material) = self
             .handshake
             .connect(
@@ -407,8 +375,15 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> Upgrader
                 &mut sink,
             )
             .await?;
-        let (tx, rx) = Self::split(material, cups, Role::Dialer, stream, sink, max_message_size)?;
-        Ok((Suite { handshake, cups }, tx, rx))
+        let (tx, rx) = Self::split(
+            material,
+            records,
+            Role::Dialer,
+            stream,
+            sink,
+            max_message_size,
+        );
+        Ok((Suite { handshake, records }, tx, rx))
     }
 
     #[boxed]
@@ -443,33 +418,149 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> Upgrader
                         own.as_ref().is_none_or(|own| Self::pairs(own, &suite)),
                         "own suite of an admitted pair does not pair with its peer suite"
                     );
-                    ((suite.handshake, suite.cups), own.map(|o| o.handshake))
+                    ((suite.handshake, suite.records), own.map(|o| o.handshake))
                 })
                 .collect();
             Admission::new(pairs)
         };
 
         // Return only the credentials and record keys of the completed handshake.
-        let (peer, remote, cups, local, material) = self
+        let (peer, remote, records, local, material) = self
             .handshake
             .accept(context, namespace, admit, &mut stream, &mut sink)
             .await?;
         let (tx, rx) = Self::split(
             material,
-            cups,
+            records,
             Role::Listener,
             stream,
             sink,
             max_message_size,
-        )?;
+        );
         let remote = Suite {
             handshake: remote,
-            cups,
+            records,
         };
         let local = Suite {
             handshake: local,
-            cups,
+            records,
         };
         Ok((peer, remote, local, tx, rx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::mocks::Counted, *};
+    use crate::{
+        Entry as _,
+        sake::{Identity, KeyedVersion, Sake, X25519},
+    };
+    use commonware_cryptography::{
+        Blake3, ChaCha20Poly1305, Sha3_256, Signer as _, ed25519, secp256r1::standard as secp256r1,
+    };
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
+    use futures::join;
+    use std::time::Duration;
+
+    type Name = ed25519::PublicKey;
+    type Node = SakeSips<Name, ChaCha20Poly1305, Counted>;
+
+    const BOUND: Duration = Duration::from_secs(5);
+
+    fn name(seed: u64) -> Name {
+        ed25519::PrivateKey::from_seed(seed).public_key()
+    }
+
+    fn signing(seed: u64) -> secp256r1::PrivateKey {
+        secp256r1::PrivateKey::from_seed(seed)
+    }
+
+    fn node(seed: u64) -> Node {
+        let identity = Identity::new(name(seed))
+            .with::<Blake3>(ed25519::PrivateKey::from_seed(seed), X25519)
+            .with::<Sha3_256>(signing(seed), Signing::<Counted>::default());
+        Node::new(Sake::new(identity, BOUND, BOUND))
+    }
+
+    /// Dials `listener` under `dialed` while it admits `accepted`, and exchanges a batch and a reply.
+    async fn exchange<D: Upgrader<Name = Name>>(
+        context: &deterministic::Context,
+        (dialer, dialed): (D, D::Suite),
+        listener: Node,
+        accepted: Vec<Suite>,
+    ) -> Suite {
+        let (d_sink, l_stream) = mocks::Channel::init();
+        let (l_sink, d_stream) = mocks::Channel::init();
+        let (dialed, accepted) = join!(
+            dialer.dial(
+                context.child("dialer"),
+                b"sips",
+                1024,
+                listener.name(),
+                dialed,
+                None,
+                d_stream,
+                d_sink
+            ),
+            listener.listen(
+                context.child("listener"),
+                b"sips",
+                1024,
+                |_| async move { accepted.into() },
+                l_stream,
+                l_sink
+            )
+        );
+        let (_, mut d_tx, mut d_rx) = dialed.unwrap();
+        let (_, suite, _, mut l_tx, mut l_rx) = accepted.unwrap();
+
+        d_tx.send_many([b"one".as_slice(), b"two"]).await.unwrap();
+        for expected in [b"one", b"two"] {
+            assert_eq!(l_rx.recv().await.unwrap().coalesce().as_ref(), expected);
+        }
+        l_tx.send(b"reply".as_slice()).await.unwrap();
+        assert_eq!(d_rx.recv().await.unwrap().coalesce().as_ref(), b"reply");
+        suite
+    }
+
+    /// One listener admits a peer under a CUPS entry and a SIPS entry, and runs the dialed one.
+    #[test]
+    fn one_listener_serves_both_protocols() {
+        deterministic::Runner::default().start(|context| async move {
+            let (dialer, listener) = (node(0), node(1));
+            let cups = |node: &Node| {
+                node.keyed::<Name, _, Blake3>(X25519, KeyedVersion::V1, cups::Version::V1)
+                    .suite(&())
+            };
+            let sips = |node: &Node, seed| {
+                node.sips::<_, Sha3_256>(1)
+                    .suite(&signing(seed).public_key())
+            };
+            let accepted = vec![cups(&listener), sips(&listener, 0)];
+            for (dialed, expected) in [
+                (cups(&dialer), &accepted[0]),
+                (sips(&dialer, 1), &accepted[1]),
+            ] {
+                let used = exchange(
+                    &context,
+                    (dialer.clone(), dialed),
+                    listener.clone(),
+                    accepted.clone(),
+                )
+                .await;
+                assert_eq!(&used, expected);
+            }
+
+            // A peer that knows only CUPS connects under the same entry.
+            let identity =
+                Identity::new(name(0)).with::<Blake3>(ed25519::PrivateKey::from_seed(0), X25519);
+            let plain = SakeCups::<Name, ChaCha20Poly1305>::new(Sake::new(identity, BOUND, BOUND));
+            let dialed = plain
+                .keyed::<Name, _, Blake3>(X25519, KeyedVersion::V1, cups::Version::V1)
+                .suite(&());
+            let used = exchange(&context, (plain, dialed), listener, accepted.clone()).await;
+            assert_eq!(used, accepted[0]);
+        });
     }
 }
