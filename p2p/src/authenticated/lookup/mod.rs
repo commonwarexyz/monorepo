@@ -2629,13 +2629,17 @@ mod tests {
             self.inner.send(bufs)
         }
 
-        fn send_many<I>(&mut self, bufs: I) -> impl Future<Output = Result<(), Self::Error>> + Send
+        fn send_many<I>(
+            &mut self,
+            bufs: I,
+            limit: u32,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send
         where
             I: IntoIterator + Send,
             I::Item: Into<IoBufs> + Send,
             I::IntoIter: Send,
         {
-            self.inner.send_many(bufs)
+            self.inner.send_many(bufs, limit)
         }
     }
 
