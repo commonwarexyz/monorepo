@@ -359,9 +359,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.views.reject(id, &entry.artifact);
 
             // Whatever a verified artifact was recorded for goes with it, unless durable state
-            // still holds it. The same statement is then new again while its view is live.
+            // or a retained finality proof still holds it. The same statement is then new again
+            // while its view is live.
             let dropped = matches!(entry.state, ArtifactState::Ready)
-                && !self.durable.artifact_references.contains_key(&id);
+                && !self.durable.artifact_references.contains_key(&id)
+                && !self.finality.pins_vqc(id);
             if dropped {
                 self.views.discard(id, &entry.artifact);
             }

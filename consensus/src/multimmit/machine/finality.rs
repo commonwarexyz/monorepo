@@ -1336,6 +1336,13 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             .filter(|proof| Arc::ptr_eq(&proof.artifact, artifact))
     }
 
+    /// Returns whether the retained finality proof depends on the derived V-QC `id`.
+    pub(crate) fn pins_vqc(&self, id: ArtifactId<D>) -> bool {
+        self.proof
+            .as_ref()
+            .is_some_and(|proof| proof.anchor.artifact_id == id)
+    }
+
     /// Drops the retained proof once the signing floor reaches its view.
     pub(crate) fn retire_proofs_through(&mut self, floor: View) {
         if self.proof.as_ref().is_some_and(|proof| proof.view <= floor) {
