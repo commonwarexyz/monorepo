@@ -2,7 +2,9 @@
 //!
 //! The owner locates the requested parts. A worker reads snapshots and encodes the reply.
 //! If a segment needs to open or a write is still pending, the owner parks the request and
-//! retries as storage makes progress. It drops requests for missing data without starting a fetch.
+//! retries as storage makes progress. Only a parked request opens a segment, so the parking limit
+//! bounds the opens peers cause. A reply with a first item ends at the first segment that is not
+//! open. The owner drops requests for missing data without starting a fetch.
 
 use super::{Event, Fatal, Ledger};
 use crate::{
@@ -11,8 +13,8 @@ use crate::{
         marshal::{
             input::Request,
             store::{
-                blocks::Block,
-                log::{Access, Reader},
+                blocks::{Block, Stream},
+                log::Reader,
                 proofs::{Part, Stored},
             },
             types::{LqcVerifier, Update},
@@ -37,12 +39,20 @@ use std::{num::NonZeroU16, sync::Arc};
 enum Plan {
     /// Drop the request unanswered.
     Drop,
-    /// Park the request until its data can be read.
-    Park,
+    /// Park the request until the first item it needs can be read.
+    Park(Awaited),
     /// Reply at once with these bytes.
     Reply(Bytes),
     /// Read and encode the response on another task.
     Read(BoxFuture<'static, Result<Bytes, Fatal>>),
+}
+
+/// Where a held item that cannot be read yet is stored.
+enum Awaited {
+    Block(Stream, u64),
+    Part(Stored),
+    /// A cut that is not durable yet will index it.
+    Cut,
 }
 
 /// Where one served value comes from.
@@ -103,6 +113,11 @@ where
             self.metrics.serve_dropped.inc();
             return;
         }
+        self.serve(request);
+    }
+
+    /// Answers a request that a serving slot is free for.
+    fn serve(&mut self, request: Request<H::Digest>) {
         let Request { key, reply } = request;
         let plan = match key {
             Key::Blocks { head, len } => self.plan_blocks(head, len),
@@ -112,7 +127,7 @@ where
         };
         let job = match plan {
             Plan::Drop => return,
-            Plan::Park => return self.park(Request { key, reply }),
+            Plan::Park(awaited) => return self.park(Request { key, reply }, awaited),
             Plan::Reply(bytes) => {
                 let _ = reply.send(bytes);
                 self.metrics.served.inc();
@@ -158,10 +173,9 @@ where
             cursor = parent;
         }
         if sources.is_empty() {
-            if self.blocks.index().get(head).is_some() {
-                return Plan::Park;
-            }
-            return Plan::Drop;
+            return self.blocks.index().get(head).map_or(Plan::Drop, |held| {
+                Plan::Park(Awaited::Block(held.stream, held.position))
+            });
         }
         Plan::Read(Box::pin(async move {
             let mut blocks: Vec<Block<H, B>> = Vec::with_capacity(sources.len());
@@ -175,10 +189,10 @@ where
     fn plan_records(&mut self, before: H::Digest, len: NonZeroU16) -> Plan {
         let budget = self.limits.max_response_bytes.get() as u64;
         let index = self.proofs.index();
-        if index.record(&before).is_none() {
+        let Some(newest) = index.record(&before).copied() else {
             // A cut that is not durable yet will index it.
             if self.proofs.known(&before) {
-                return Plan::Park;
+                return Plan::Park(Awaited::Cut);
             }
 
             // A prune or floor install drops older history, so answer `Pruned` for a record
@@ -188,7 +202,7 @@ where
                 return Plan::Reply(pruned);
             }
             return Plan::Drop;
-        }
+        };
         let mut sources = Vec::new();
         let mut bytes = 0u64;
         let mut cursor = before;
@@ -206,7 +220,7 @@ where
             }
             let source = match self.records.get(&cursor) {
                 Some(record) => Source::Held(Part::Record(Arc::clone(record))),
-                None => match self.part_source(entry.stored) {
+                None => match self.stored_source(entry.stored) {
                     Some(source) => source,
                     None => break,
                 },
@@ -216,7 +230,7 @@ where
             cursor = entry.parent;
         }
         if sources.is_empty() {
-            return Plan::Park;
+            return Plan::Park(Awaited::Part(newest.stored));
         }
         Plan::Read(Box::pin(async move {
             let mut records: Vec<Arc<TipRecord<H::Digest>>> = Vec::with_capacity(sources.len());
@@ -231,8 +245,9 @@ where
         let Some((id, history)) = self.served_proof(after) else {
             return Plan::Drop;
         };
-        let Some(lqc) = self.lqc_source(id) else {
-            return Plan::Park;
+        let lqc = match self.lqc_source(id) {
+            Ok(lqc) => lqc,
+            Err(plan) => return plan,
         };
         let record = match self.records.get(&history) {
             Some(record) => Source::Held(Part::Record(Arc::clone(record))),
@@ -240,8 +255,8 @@ where
                 let Some(entry) = self.proofs.index().record(&history).copied() else {
                     return Plan::Drop;
                 };
-                let Some(source) = self.part_source(entry.stored) else {
-                    return Plan::Park;
+                let Some(source) = self.stored_source(entry.stored) else {
+                    return Plan::Park(Awaited::Part(entry.stored));
                 };
                 source
             }
@@ -258,11 +273,9 @@ where
     }
 
     fn plan_lqc(&mut self, id: CertificateId<H::Digest>) -> Plan {
-        let Some(lqc) = self.lqc_source(id) else {
-            if self.proofs.index().lqc(&id).is_some() {
-                return Plan::Park;
-            }
-            return Plan::Drop;
+        let lqc = match self.lqc_source(id) {
+            Ok(lqc) => lqc,
+            Err(plan) => return plan,
         };
         Plan::Read(Box::pin(async move {
             Ok(wire::encode(lqc.read_proof(id).await?.lqc()))
@@ -308,26 +321,58 @@ where
         }
     }
 
-    /// Keeps a request whose data cannot be read yet, while there is room.
-    fn park(&mut self, request: Request<H::Digest>) {
+    /// Keeps a request whose data cannot be read yet, while there is room, and opens the segment
+    /// it waits for.
+    ///
+    /// An open counts against its own limit until it completes, whoever still waits for it. A
+    /// request that finds no room for its open gets one when an earlier open completes.
+    fn park(&mut self, request: Request<H::Digest>, awaited: Awaited) {
         if self.parked.len() >= self.limits.max_serving.get() {
             self.parked.retain(|request| !request.reply.is_closed());
         }
-        if self.parked.len() < self.limits.max_serving.get() {
-            self.parked.push(request);
-        } else {
+        if self.parked.len() >= self.limits.max_serving.get() {
             self.metrics.serve_dropped.inc();
+            return;
+        }
+        self.parked.push(request);
+        if self.opening >= self.limits.max_serving.get() {
+            return;
+        }
+        match awaited {
+            Awaited::Block(stream, position) => {
+                if let Some(open) = self.blocks.start_open(stream, position) {
+                    self.opening += 1;
+                    self.spawn("open_blocks", open.run(), move |opened| {
+                        Event::OpenedBlocks(stream, opened)
+                    });
+                }
+            }
+            Awaited::Cut => {}
+            Awaited::Part(stored) => {
+                if let Some(open) = self.proofs.start_open(stored) {
+                    self.opening += 1;
+                    self.spawn("open_proofs", open.run(), Event::OpenedProofs);
+                }
+            }
         }
     }
 
-    /// Retries the parked requests, after storage progressed.
+    /// Retries the parked requests, after storage progressed or a serving slot freed. They keep
+    /// their places while every slot is taken.
     pub(super) fn retry_parked(&mut self) {
         for request in std::mem::take(&mut self.parked) {
-            self.on_request(request);
+            if request.reply.is_closed() {
+                continue;
+            }
+            if self.serving < self.limits.max_serving.get() {
+                self.serve(request);
+            } else {
+                self.parked.push(request);
+            }
         }
     }
 
-    /// Returns where a held block can be read for serving.
+    /// Returns where a held block can be read for serving, if it can be read now.
     fn block_source(
         &mut self,
         block: crate::multimmit::types::BlockRef<H::Digest>,
@@ -335,41 +380,31 @@ where
         if let Some(body) = self.hot.get(block) {
             return Some(Source::Held(Arc::clone(body)));
         }
-        let stream = self.blocks.index().get(block)?.stream;
-        let (access, location) = self.blocks.access(block)?;
-        match access {
-            Access::Ready(reader) => Some(Source::Read(reader, location)),
-            Access::Open(open) => {
-                self.spawn("open_blocks", open.run(), move |opened| {
-                    Event::OpenedBlocks(stream, opened)
-                });
-                None
-            }
-            Access::Opening | Access::Uncut => None,
-        }
+        let held = self.blocks.index().get(block)?;
+        let location = held.location();
+        let reader = self.blocks.reader(held.stream, held.position)?;
+        Some(Source::Read(reader, location))
     }
 
-    /// Returns where a stored part can be read for serving.
-    fn part_source(&mut self, stored: Stored) -> Option<Source<E, Part<S, H::Digest>>> {
-        match self.proofs.access(stored) {
-            Access::Ready(reader) => Some(Source::Read(reader, stored.location)),
-            Access::Open(open) => {
-                self.spawn("open_proofs", open.run(), Event::OpenedProofs);
-                None
-            }
-            Access::Opening | Access::Uncut => None,
-        }
+    /// Returns where a stored part can be read for serving, if it can be read now.
+    fn stored_source(&mut self, stored: Stored) -> Option<Source<E, Part<S, H::Digest>>> {
+        let reader = self.proofs.reader(stored)?;
+        Some(Source::Read(reader, stored.location))
     }
 
-    /// Returns where an L-QC can be read for serving.
+    /// Returns where an L-QC can be read for serving, or what to do with a request for it when it
+    /// cannot be read now.
     fn lqc_source(
         &mut self,
         id: CertificateId<H::Digest>,
-    ) -> Option<Source<E, Part<S, H::Digest>>> {
+    ) -> Result<Source<E, Part<S, H::Digest>>, Plan> {
         if let Some(proof) = self.lqcs.get(&id) {
-            return Some(Source::Held(Part::Lqc(Arc::clone(proof.artifact()))));
+            return Ok(Source::Held(Part::Lqc(Arc::clone(proof.artifact()))));
         }
-        let stored = self.proofs.index().lqc(&id)?.stored;
-        self.part_source(stored)
+        let Some(entry) = self.proofs.index().lqc(&id).copied() else {
+            return Err(Plan::Drop);
+        };
+        self.stored_source(entry.stored)
+            .ok_or(Plan::Park(Awaited::Part(entry.stored)))
     }
 }

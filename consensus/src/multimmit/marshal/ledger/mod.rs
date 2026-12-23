@@ -39,7 +39,7 @@ use super::{
     store::{
         Error as StoreError,
         blocks::{self, Block, Blocks, Stream},
-        log::{self, Access, Opened},
+        log::{self, Loaded, Opened},
         meta::{self, Meta},
         proofs::{self, CutEntry, Part, Proofs, Stored},
     },
@@ -149,12 +149,6 @@ pub(super) enum PartKey<D: commonware_cryptography::Digest> {
     Cut(CertificateId<D>),
 }
 
-/// A value read from a log, with the segment opened for it, if any.
-pub(super) struct Read<E: Context, V: commonware_codec::CodecShared> {
-    value: V,
-    opened: Option<Opened<E, V>>,
-}
-
 /// Why a peer L-QC was verified.
 pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// A proof answering a `Proofs` request, with its leader's history record and the verdict
@@ -196,11 +190,11 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Body(
         BlockRef<H::Digest>,
         Stream,
-        Result<Read<E, Block<H, B>>, StoreError>,
+        Result<Loaded<E, Block<H, B>>, StoreError>,
     ),
     Part(
         PartKey<H::Digest>,
-        Result<Read<E, Part<S, H::Digest>>, StoreError>,
+        Result<Loaded<E, Part<S, H::Digest>>, StoreError>,
     ),
     Fact(CertificateId<H::Digest>, Option<Arc<SweepFact<H::Digest>>>),
     Verified(Verify<H::Digest>, Result<Proven<S, H::Digest>, Outcome>),
@@ -334,6 +328,8 @@ where
     serving: usize,
     /// Peer requests waiting for their data to become readable.
     parked: Vec<Request<H::Digest>>,
+    /// Segments being opened for peer requests.
+    opening: usize,
     /// Requests to peers in flight or waiting for the fetch budget.
     asked: requests::Requests<H::Digest>,
     /// The newest placement run of each chain not yet fetched.
@@ -473,6 +469,7 @@ where
             buffer_closed: false,
             serving: 0,
             parked: Vec::new(),
+            opening: 0,
             asked: requests::Requests::new(),
             hints: vec![None; codec.chains()],
             max_walk: limits.max_walk::<H::Digest>(codec),
@@ -794,9 +791,10 @@ where
             }
             Event::Body(reference, stream, read) => {
                 self.reading_bodies.remove(&reference);
-                let Read { value, opened } = read.map_err(Fatal::from)?;
+                let Loaded { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.blocks.finish_open(stream, opened);
+                    self.retry_parked();
                 }
                 if value.reference() != reference {
                     return Err(Fatal::Safety("a stored block does not match its index"));
@@ -807,9 +805,10 @@ where
             }
             Event::Part(key, read) => {
                 self.reading.remove(&key);
-                let Read { value, opened } = read.map_err(Fatal::from)?;
+                let Loaded { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.proofs.finish_open(opened);
+                    self.retry_parked();
                 }
                 self.on_part(key, value)?;
             }
@@ -831,11 +830,13 @@ where
             Event::Probed(reference, block) => self.on_probed(reference, block),
             Event::Buffered(reference, block) => self.on_buffered(reference, block),
             Event::OpenedBlocks(stream, opened) => {
+                self.opening -= 1;
                 self.blocks
                     .finish_open(stream, opened.map_err(Fatal::from)?);
                 self.retry_parked();
             }
             Event::OpenedProofs(opened) => {
+                self.opening -= 1;
                 self.proofs.finish_open(opened.map_err(Fatal::from)?);
                 self.retry_parked();
             }
@@ -849,6 +850,7 @@ where
                 result?;
                 self.serving -= 1;
                 self.metrics.served.inc();
+                self.retry_parked();
             }
             Event::Task(error) => return Err(error.into()),
         }
@@ -863,31 +865,12 @@ where
         let Some(held) = self.blocks.index().get(reference) else {
             return;
         };
-        let stream = held.stream;
-        let Some((access, (offset, size))) = self.blocks.access(reference) else {
+        let (stream, location) = (held.stream, held.location());
+        let Some(job) = self.blocks.start_read(stream, held.position) else {
             return;
         };
-        let job = match access {
-            Access::Ready(reader) => async move {
-                Ok(Read {
-                    value: reader.get(offset, size).await?,
-                    opened: None,
-                })
-            }
-            .boxed(),
-            Access::Open(open) => async move {
-                let opened = open.run().await?;
-                let value = opened.reader().get(offset, size).await?;
-                Ok(Read {
-                    value,
-                    opened: Some(opened),
-                })
-            }
-            .boxed(),
-            Access::Opening | Access::Uncut => return,
-        };
         self.reading_bodies.insert(reference);
-        self.spawn("read_body", job, move |read| {
+        self.spawn("read_body", job.run(location), move |read| {
             Event::Body(reference, stream, read)
         });
     }
@@ -897,28 +880,13 @@ where
         if self.reading.contains(&key) {
             return;
         }
-        let (offset, size) = stored.location;
-        let job = match self.proofs.access(stored) {
-            Access::Ready(reader) => async move {
-                Ok(Read {
-                    value: reader.get(offset, size).await?,
-                    opened: None,
-                })
-            }
-            .boxed(),
-            Access::Open(open) => async move {
-                let opened = open.run().await?;
-                let value = opened.reader().get(offset, size).await?;
-                Ok(Read {
-                    value,
-                    opened: Some(opened),
-                })
-            }
-            .boxed(),
-            Access::Opening | Access::Uncut => return,
+        let Some(job) = self.proofs.start_read(stored) else {
+            return;
         };
         self.reading.insert(key);
-        self.spawn("read_part", job, move |read| Event::Part(key, read));
+        self.spawn("read_part", job.run(stored.location), move |read| {
+            Event::Part(key, read)
+        });
     }
 
     /// Takes a read part into memory.
