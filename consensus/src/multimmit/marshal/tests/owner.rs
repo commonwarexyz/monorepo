@@ -8,7 +8,7 @@ use crate::{
         marshal::{
             Bridge, Config, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
             config::MIN_BACKLOG_RECORDS,
-            input::{Feed, Message},
+            input::{Feed, LANE_PROOFS, Message},
             wire,
         },
         types::{BlockRef, ChainId, TipRecord, genesis_history},
@@ -1098,7 +1098,7 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
         for _ in 0..2 {
             assert_eq!(feed.lane.report(view.accepted()), Feedback::Ok);
         }
-        assert_eq!(feed.lane.take().unwrap().records.len(), 2);
+        assert_eq!(feed.lane.take(0).unwrap().records.len(), 2);
 
         // Overflow closes the lane, drops everything queued, and refuses later reports.
         let overflow = context.child("overflow");
@@ -1108,9 +1108,9 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
         assert_eq!(feed.lane.report(view.accepted()), Feedback::Ok);
         assert_eq!(reporters.report(view.accepted()), Feedback::Closed);
         assert_eq!(Arc::strong_count(record), before);
-        assert!(feed.lane.take().is_none());
+        assert!(feed.lane.take(0).is_none());
         assert_eq!(reporters.report(view.accepted()), Feedback::Closed);
-        assert!(feed.lane.take().is_none());
+        assert!(feed.lane.take(0).is_none());
     });
 }
 
@@ -1162,7 +1162,10 @@ fn closing_the_feed_releases_queued_records_while_reporters_survive() {
         let lane = Arc::clone(&feed.lane);
         let before = Arc::strong_count(&view.history);
         assert_eq!(lane.report(view.accepted()), Feedback::Ok);
-        drop(lane.take().unwrap());
+
+        // Records the owner took stay charged until they are durable.
+        let taken = lane.take(0).unwrap().record_bytes;
+        lane.settle(taken);
         assert_eq!(lane.report(view.accepted()), Feedback::Ok);
         assert!(Arc::strong_count(&view.history) > before);
 
@@ -1171,32 +1174,58 @@ fn closing_the_feed_releases_queued_records_while_reporters_survive() {
         drop(feed);
         assert_eq!(Arc::strong_count(&view.history), before);
         assert_eq!(lane.report(view.accepted()), Feedback::Closed);
-        assert!(lane.take().is_none());
+        assert!(lane.take(0).is_none());
     });
 }
 
 #[test]
-fn a_full_record_backlog_panics_and_closes_the_reporter() {
-    let cause = panic_cause(|| {
+fn a_stalled_proof_store_holds_the_feed_to_its_budget() {
+    // Enough views to fill the L-QC allowances of the feed and of the store.
+    const VIEWS: usize = 3 * LANE_PROOFS;
+
+    let run = |overflow: bool| {
         runner(46).start(|context| async move {
-            let mut harness = Harness::new(context, 46, 1).await;
+            let mut harness = Harness::new(context.child("harness"), 46, 1).await;
             let largest = TipRecord::<D>::max_encode_size(harness.script.codec()).unwrap();
             let budget = MIN_BACKLOG_RECORDS * largest;
             harness.limits.max_record_backlog_bytes = NZUsize!(budget);
             harness.start(0).await;
+
+            // The first append has to open its segment. Consensus keeps reporting meanwhile.
+            let gate = harness.nodes[0].as_ref().unwrap().opens.arm();
             let mut mailbox = harness.mailbox(0);
-            let view = harness.script.certify([1, 0]);
-            let mut held = 0;
-            while mailbox.report(view.accepted()) == Feedback::Ok {
-                held += view.history.encode_size();
+            for view in 0..VIEWS {
+                harness.script.certify([0, 0]);
+                harness.script.prove(&mailbox, view);
+                harness.settle(Duration::from_millis(1)).await;
             }
-            assert!(held <= budget && held + view.history.encode_size() > budget);
-            assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
+            assert_eq!(counter(&context, "ledger_lqcs_total"), LANE_PROOFS as u64);
+
+            // A store that recovers takes everything the feed kept, the newest proof included.
+            if !overflow {
+                gate.release.send(()).unwrap();
+                harness.settle(Duration::from_millis(100)).await;
+                assert_eq!(harness.applications[0].boundaries().len(), VIEWS);
+                assert_eq!(counter(&context, "record_backlog_bytes"), 0);
+                return;
+            }
+
+            // One that does not stops marshal once the records it owes fill the budget.
+            let view = &harness.script.views[VIEWS - 1];
+            let size = view.history.encode_size();
+            let mut held = VIEWS * size;
+            while mailbox.report(view.accepted()) == Feedback::Ok {
+                held += size;
+                assert!(held <= budget, "the feed must close");
+                harness.settle(Duration::from_millis(1)).await;
+            }
+            assert!(held + size > budget);
             let _ = (&mut harness.nodes[0].as_mut().unwrap().marshal).await;
         });
-    });
+    };
+    run(false);
     assert_eq!(
-        cause,
+        panic_cause(|| run(true)),
         "marshal failed: the backlog of history records exceeded its bound"
     );
 }

@@ -45,9 +45,9 @@ pub struct Limits {
     /// Most peer requests served at once. An independent allowance of the same size
     /// limits concurrent verification of certificates fetched through the mailbox.
     pub max_serving: NonZeroUsize,
-    /// Bytes of history records waiting in the consensus feed. Marshal fails when the backlog
-    /// exceeds this bound, since dropping a record would lose a link of the history. Must fit 512
-    /// records, so one slow append cannot stop marshal.
+    /// Bytes of history records consensus reported that are not durable yet. Marshal fails when
+    /// the backlog exceeds this bound, since dropping a record would lose a link of the history.
+    /// Must fit 512 records, so one slow append cannot stop marshal.
     pub max_record_backlog_bytes: NonZeroUsize,
     /// Blocks per storage segment, fixed when the namespace is created.
     pub blocks_per_segment: NonZeroU64,

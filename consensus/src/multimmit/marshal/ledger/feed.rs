@@ -15,6 +15,7 @@ use crate::{
     Reporter, Viewable as _,
     multimmit::{
         marshal::{
+            input::LANE_PROOFS,
             types::{LqcVerifier, Update},
             wire::Key,
         },
@@ -43,6 +44,16 @@ pub(super) struct Walk<D: commonware_cryptography::Digest> {
     since: SystemTime,
 }
 
+/// One batch taken from the feed, from its insertion until it is durable.
+pub(super) struct Batch {
+    /// The proof store's end after the batch.
+    end: u64,
+    /// Bytes of its records.
+    bytes: usize,
+    /// How many L-QCs it holds.
+    proofs: usize,
+}
+
 /// Records read ahead of the openings that need them.
 const RECORD_READ_AHEAD: u64 = 8;
 
@@ -57,9 +68,16 @@ where
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
-    /// Takes what consensus reported.
+    /// Takes what consensus reported, except L-QCs beyond what the proof store may hold.
     pub(super) fn on_feed(&mut self) -> Result<(), Fatal> {
-        let fed = self.feed.lane.take().ok_or(Fatal::Backlog)?;
+        let storing = self.storing.iter().map(|batch| batch.proofs).sum::<usize>();
+        let fed = self
+            .feed
+            .lane
+            .take(LANE_PROOFS - storing)
+            .ok_or(Fatal::Backlog)?;
+        let proofs = fed.proofs.len();
+        self.feed_waiting = storing + proofs == LANE_PROOFS;
         for (view, commitment, record) in fed.records {
             if self
                 .proofs
@@ -79,6 +97,14 @@ where
                 continue;
             };
             self.accept_proof(proof, Arc::new(fact));
+        }
+        if fed.record_bytes > 0 || proofs > 0 {
+            self.storing.push_back(Batch {
+                end: self.proofs.end(),
+                bytes: fed.record_bytes,
+                proofs,
+            });
+            self.settle_feed();
         }
         for run in fed.placed {
             let chain = run.tip().chain().get() as usize;
@@ -101,6 +127,16 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Returns to the feed what the batches that are durable held.
+    pub(super) fn settle_feed(&mut self) {
+        while let Some(batch) = self
+            .storing
+            .pop_front_if(|batch| self.proofs.durable_through(batch.end))
+        {
+            self.feed.lane.settle(batch.bytes);
+        }
     }
 
     /// Stores a verified L-QC and keeps the finality it proves.

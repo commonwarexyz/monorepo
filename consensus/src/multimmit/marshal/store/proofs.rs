@@ -759,6 +759,16 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         stored.position < self.log.durable()
     }
 
+    /// Returns the position after every part stored or queued so far.
+    pub(crate) const fn end(&self) -> u64 {
+        self.log.next() + self.queued.len() as u64
+    }
+
+    /// Returns whether every part below `end` is durable.
+    pub(crate) const fn durable_through(&self, end: u64) -> bool {
+        end <= self.log.durable()
+    }
+
     /// Returns whether a part with `key` is stored or queued.
     pub(crate) fn known(&self, key: &D) -> bool {
         self.pending.contains(key)

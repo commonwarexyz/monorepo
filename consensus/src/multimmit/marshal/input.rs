@@ -6,6 +6,7 @@ use super::{
     wire::{self, Committed, Key, Records},
 };
 use crate::{
+    Viewable as _,
     multimmit::{
         actors::BudgetMetrics,
         scheme::Scheme,
@@ -100,13 +101,14 @@ pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
     },
 }
 
-/// Most verified L-QCs the feed holds. A newer one beyond this drops the oldest.
-const LANE_PROOFS: usize = 16;
+/// Most verified L-QCs the feed holds, and most the owner takes ahead of the proof store. A newer
+/// one beyond this drops the one of the lowest view.
+pub(super) const LANE_PROOFS: usize = 16;
 
 /// Most placement runs the feed holds. A newer one beyond this drops the oldest.
 const LANE_PLACEMENTS: usize = 4096;
 
-/// What consensus reported since the owner last drained the feed.
+/// What consensus reported and the owner has not taken yet.
 pub(crate) struct Fed<S: Scheme, D: Digest> {
     /// History records with the view that commits to each and their commitments, in report order.
     /// Never dropped.
@@ -118,7 +120,9 @@ pub(crate) struct Fed<S: Scheme, D: Digest> {
     /// The newest released height reported per chain.
     pub(crate) released: Vec<Option<Height>>,
     /// Bytes of the records held.
-    record_bytes: usize,
+    pub(crate) record_bytes: usize,
+    /// Bytes of the records the owner took and the proof store has not made durable.
+    storing_bytes: usize,
 }
 
 impl<S: Scheme, D: Digest> Fed<S, D> {
@@ -129,6 +133,7 @@ impl<S: Scheme, D: Digest> Fed<S, D> {
             placed: VecDeque::new(),
             released: vec![None; chains],
             record_bytes: 0,
+            storing_bytes: 0,
         }
     }
 }
@@ -145,7 +150,7 @@ impl<S: Scheme, D: Digest> Feed<S, D> {
         let backlog = BudgetMetrics::new(
             context,
             "record_backlog_bytes",
-            "encoded history bytes awaiting the owner",
+            "encoded history bytes awaiting durability",
         );
         backlog.observe(0, max_record_bytes);
         let (signal, receiver) = mpsc::channel(1);
@@ -173,8 +178,9 @@ impl<S: Scheme, D: Digest> Drop for Feed<S, D> {
 ///
 /// Placement runs and older L-QCs are dropped under pressure, since placement only hints at
 /// fetches and the newest L-QC authenticates every record below it. Records are never dropped.
-/// When their backlog exceeds its bound, marshal stops, because a lost record would break a link
-/// of the history.
+/// They count against their bound from the report until they are durable, wherever the owner
+/// holds them. When they exceed it, marshal stops, because a lost record would break a link of
+/// the history.
 pub(crate) struct Lane<S: Scheme, D: Digest> {
     /// Set to `None` on overflow or owner shutdown. Admission then stays closed.
     fed: Mutex<Option<Fed<S, D>>>,
@@ -186,12 +192,26 @@ pub(crate) struct Lane<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Lane<S, D> {
-    /// Takes the backlog without reopening a failed lane.
-    pub(crate) fn take(&self) -> Option<Fed<S, D>> {
+    /// Takes the backlog with at most the `proofs` oldest L-QCs, without reopening a failed lane.
+    ///
+    /// The records taken stay charged until [`Self::settle`].
+    pub(crate) fn take(&self, proofs: usize) -> Option<Fed<S, D>> {
         let mut slot = self.fed.lock();
-        let chains = slot.as_ref()?.released.len();
-        self.backlog.used.observe(0);
-        slot.replace(Fed::empty(chains))
+        let held = slot.as_mut()?;
+        let mut next = Fed::empty(held.released.len());
+        next.storing_bytes = held.storing_bytes + held.record_bytes;
+        next.proofs = held.proofs.split_off(proofs.min(held.proofs.len()));
+        slot.replace(next)
+    }
+
+    /// Returns the charge of `bytes` of taken records, which are durable.
+    pub(crate) fn settle(&self, bytes: usize) {
+        if let Some(fed) = self.fed.lock().as_mut() {
+            fed.storing_bytes -= bytes;
+            self.backlog
+                .used
+                .observe(fed.record_bytes + fed.storing_bytes);
+        }
     }
 
     /// Records one activity.
@@ -221,25 +241,28 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
                 record,
                 ..
             } => {
-                let total = fed
-                    .record_bytes
-                    .checked_add(record.encode_size())
-                    .filter(|&bytes| bytes <= self.max_record_bytes);
-                let Some(total) = total else {
+                let bytes = record.encode_size();
+                let total = fed.record_bytes + fed.storing_bytes + bytes;
+                if total > self.max_record_bytes {
                     self.overflows.inc();
                     self.backlog.used.observe(0);
                     *slot = None;
                     return Feedback::Closed;
-                };
-                fed.record_bytes = total;
+                }
+                fed.record_bytes += bytes;
                 self.backlog.observe(total, self.max_record_bytes);
                 fed.records.push((view, commitment, record));
             }
             Activity::Proven { proof, fact } => {
-                if fed.proofs.len() == LANE_PROOFS {
-                    fed.proofs.pop_front();
-                }
                 fed.proofs.push_back((proof, fact));
+                if fed.proofs.len() > LANE_PROOFS {
+                    let views = fed.proofs.iter().map(|(proof, _)| proof.lqc().view());
+                    let (stalest, _) = views
+                        .enumerate()
+                        .min_by_key(|(_, view)| *view)
+                        .expect("a full lane must hold a proof");
+                    fed.proofs.remove(stalest);
+                }
             }
             Activity::Placed { placed, .. } => {
                 for run in placed {
