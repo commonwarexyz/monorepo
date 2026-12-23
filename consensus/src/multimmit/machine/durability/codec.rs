@@ -201,10 +201,15 @@ impl<S: Scheme, D: Digest> EncodeSize for DomainEvent<S, D> {
 impl<S: Scheme, D: Digest> Write for Change<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            Self::GenerationAdvanced { generation, floor } => {
+            Self::GenerationAdvanced {
+                generation,
+                floor,
+                adopted,
+            } => {
                 0u8.write(buf);
                 generation.write(buf);
                 floor.write(buf);
+                adopted.write(buf);
             }
             Self::OutboxQueued { id, effect } => {
                 1u8.write(buf);
@@ -292,6 +297,7 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
             0 => Self::GenerationAdvanced {
                 generation: Generation::read(buf)?,
                 floor: View::read(buf)?,
+                adopted: bool::read(buf)?,
             },
             1 => Self::OutboxQueued {
                 id: EffectId::read(buf)?,
@@ -343,9 +349,11 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
 impl<S: Scheme, D: Digest> EncodeSize for Change<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Self::GenerationAdvanced { generation, floor } => {
-                generation.encode_size() + floor.encode_size()
-            }
+            Self::GenerationAdvanced {
+                generation,
+                floor,
+                adopted,
+            } => generation.encode_size() + floor.encode_size() + adopted.encode_size(),
             Self::OutboxQueued { id, effect } => id.encode_size() + effect.encode_size(),
             Self::SignedArtifacts {
                 sign,
@@ -1082,6 +1090,7 @@ impl<S: Scheme, D: Digest> Write for DurableState<S, D> {
         self.forwarded_nullifications.write(buf);
         self.nullified_exits.write(buf);
         self.opening_only.write(buf);
+        self.adopted.write(buf);
         self.carry.write(buf);
     }
 }
@@ -1120,6 +1129,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         let nullified_exits =
             BTreeSet::read_cfg(buf, &(RangeCfg::from(0..=config.max_artifacts), ()))?;
         let opening_only = bool::read(buf)?;
+        let adopted = bool::read(buf)?;
         let carry = OrdinaryCarry::read_cfg(buf, config)?;
         Ok(Self {
             view,
@@ -1140,6 +1150,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
             forwarded_nullifications,
             nullified_exits,
             opening_only,
+            adopted,
             carry,
         })
     }
@@ -1165,6 +1176,7 @@ impl<S: Scheme, D: Digest> EncodeSize for DurableState<S, D> {
             + self.forwarded_nullifications.encode_size()
             + self.nullified_exits.encode_size()
             + self.opening_only.encode_size()
+            + self.adopted.encode_size()
             + self.carry.encode_size()
     }
 }
@@ -1741,10 +1753,12 @@ mod tests {
         let encoded = snapshot.encode().to_vec();
 
         // The forwarded nullifications are a length prefix, then two equal-size entries in
-        // ascending order. The nullified exits, the opening flag and the carry ledger follow.
+        // ascending order. The nullified exits, the opening and adoption flags and the carry ledger
+        // follow.
         let state = &snapshot.state;
         let after = state.nullified_exits.encode_size()
             + state.opening_only.encode_size()
+            + state.adopted.encode_size()
             + state.carry.encode_size();
         let entry = View::new(1).encode_size() + proof(1).encode_size();
         let second = encoded.len() - after - entry;
@@ -1917,6 +1931,7 @@ mod tests {
                 0 => Change::GenerationAdvanced {
                     generation: Generation::new(seed),
                     floor: View::new(seed / 2),
+                    adopted: lane.is_multiple_of(2),
                 },
                 1 => Change::OutboxQueued {
                     id: EffectId(seed + 1),

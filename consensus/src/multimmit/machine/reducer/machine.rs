@@ -888,7 +888,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let from = state
             .nullified
             .reach()
-            .max(state.proposal_anchor_view().next());
+            .max(self.usable_proposal_anchor_view().next());
         state.view.get().saturating_sub(from.get())
     }
 
@@ -1116,7 +1116,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             view: self.durable.state.view,
             retired_view: self.durable.state.retired_view,
             finality_floor: self.signing_floor_view(),
-            proposal_anchor_view: self.durable.state.proposal_anchor_view(),
+            proposal_anchor_view: self.usable_proposal_anchor_view(),
             produced_blocks: self.durable.state.produced_blocks,
             producer: self.chain.producer_status(self.finality.finalized()),
             artifact_cache_occupancy: self.store.artifacts.len()

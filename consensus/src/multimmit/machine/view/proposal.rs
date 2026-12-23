@@ -587,10 +587,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             && self
                 .select_anchor(self.current)
                 .is_some_and(|parent| parent.view < view);
-        if repairs && !self.parents_by_view.contains_key(&view) {
+        if repairs {
             return Some((view, ViewRequirement::Exit));
         }
-        (repairs || self.named_parents(self.current).any(|parent| parent < view))
+        self.named_parents(self.current)
+            .any(|parent| parent < view)
             .then_some((view, ViewRequirement::Nullification))
     }
 
@@ -624,6 +625,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.select_anchor(view).map(|parent| parent.tips.blocks())
     }
 
+    fn parent_follows_adopted(&self, parent: &ParentRecord<S, D>) -> bool {
+        !matches!(&parent.proof, ParentProof::Vqc(certificate)
+            if !self.follows_adopted(certificate.get().leader()))
+    }
+
     fn select_anchor(&self, view: View) -> Option<&ParentRecord<S, D>> {
         self.parents_by_view
             .range(..view)
@@ -634,10 +640,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 }
                 ids.iter()
                     .filter_map(|id| self.parents.get(id))
-                    .filter(|parent| {
-                        !matches!(&parent.proof, ParentProof::Vqc(certificate)
-                            if !self.follows_adopted(certificate.get().leader()))
-                    })
+                    .filter(|parent| self.parent_follows_adopted(parent))
                     .min_by(|left, right| {
                         right.messages.cmp(&left.messages).then_with(|| {
                             left.canonical

@@ -14,11 +14,14 @@ use crate::{
         machine::{
             capability::{Capability, TimerCommand},
             durability::{
-                Change, DomainEvent, DurableJob, SignRequest, SigningCompletion, Snapshot,
+                Change, ChangeKind, DomainEvent, DurableJob, SignRequest, SigningCompletion,
+                Snapshot,
             },
             input::{Input, Step, StepError},
             reducer::machine::Machine,
+            resolution::ViewRequirement,
             testing::{EffectExt as _, VerifyJobExt as _},
+            view::ViewTimer,
         },
         mocks::{Committee, FnDsa, keys},
         types::{
@@ -26,7 +29,7 @@ use crate::{
             TipRecord, ViewMessage, Vqc, genesis_history,
         },
     },
-    types::{Height, Participant, Round, View},
+    types::{Height, Participant, Round, View, ViewDelta},
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
@@ -382,9 +385,14 @@ fn an_adopted_engine_makes_no_new_choice_on_the_losing_predecessor(
     .unwrap();
     let adopted = winners.committee.config.clone().adopt(&selected).unwrap();
     assert_eq!(adopted.predecessor(), Some(rivals.short.id()));
-    let (mut machine, jobs) = recover(checkpoint, profile(adopted, me, tuning())).unwrap();
+    let (mut machine, jobs) = recover(checkpoint, profile(adopted.clone(), me, tuning())).unwrap();
     assert_eq!(votes(&jobs), reserved_votes);
     assert_eq!(machine.view(), parent.next());
+    // Gap repair must not treat the opening-era losing V-QC as an adopted parent.
+    assert_eq!(
+        machine.views.missing_exit(),
+        Some((parent, ViewRequirement::Exit))
+    );
 
     // Only a reservation still owes its signature, and its slot stays used.
     let reissued = proposal(&jobs);
@@ -398,12 +406,468 @@ fn an_adopted_engine_makes_no_new_choice_on_the_losing_predecessor(
 
     // The leader equivocated, so the same view has a V-QC on the winner. An unused slot proposes on
     // that one, although this node left the view through the other.
-    let jobs = admit(
-        &mut machine,
-        Artifact::Vqc(split_vqc(&winners.committee, parent)),
-    )
-    .unwrap();
+    let winner_vqc = split_vqc(&winners.committee, parent);
+    let jobs = admit(&mut machine, Artifact::Vqc(winner_vqc.clone())).unwrap();
     let unused = matches!(stopped, Stopped::Forwarded | Stopped::Exited);
     let proposed = proposal(&jobs).map(|(_, block)| block.predecessor());
     assert_eq!(proposed, unused.then(|| Some(rivals.short.id())));
+
+    // The same-view winning V-QC must replace the losing durable anchor and survive restart.
+    assert_eq!(
+        machine.durable.state.proposal_anchor.as_deref(),
+        Some(&Artifact::Vqc(winner_vqc.clone()))
+    );
+    let after = machine.checkpoint_cut().unwrap();
+    let (restarted, _) = recover(after, profile(adopted, me, tuning())).unwrap();
+    assert_eq!(
+        restarted.durable.state.proposal_anchor.as_deref(),
+        Some(&Artifact::Vqc(winner_vqc))
+    );
+}
+
+/// Opening-era ViewAdvanced and RunExtended events referencing a candidate that later lost must
+/// still replay cleanly under the adopted profile (including full replay with no checkpoint).
+#[test]
+fn opening_journal_with_losing_run_extended_replays_under_adopted_profile() {
+    let me = Participant::new(0);
+    let tuning = Tuning::default();
+    let mut rivals = Rivals::new();
+    rivals.follow(true);
+    let c = &rivals.committee;
+    let opening_profile = profile(c.config.clone(), me, tuning);
+    let genesis = TestMachine::new(opening_profile.clone()).live_snapshot_for_test();
+    let mut machine = TestMachine::restore(opening_profile, genesis.clone()).unwrap();
+
+    // Record every journaled DomainEvent from genesis under the opening profile.
+    let mut journal = Vec::new();
+    let mut view_timer = None;
+    let mut run_step =
+        |machine: &mut TestMachine, step: Step<FnDsa, Digest>, timer_slot: &mut Option<_>| {
+            let mut pending = VecDeque::from_iter(step.into_capabilities());
+            loop {
+                while let Some(capability) = pending.pop_front() {
+                    match capability {
+                        Capability::Journal(directive) => {
+                            journal.extend(directive.job.events().iter().cloned());
+                            let ack = directive.job.ack();
+                            pending.extend(
+                                machine
+                                    .step(Input::Persisted(ack))
+                                    .unwrap()
+                                    .into_capabilities(),
+                            );
+                        }
+                        Capability::Timer(TimerCommand::View(timer)) => {
+                            *timer_slot = Some(timer);
+                        }
+                        _ => {}
+                    }
+                }
+                pending.extend(machine.poll(NonZeroUsize::MIN).unwrap().into_capabilities());
+                if pending.is_empty() && !machine.work_remaining() {
+                    break;
+                }
+            }
+        };
+    let start_step = machine.step(Input::RecoveryComplete).unwrap();
+    run_step(&mut machine, start_step, &mut view_timer);
+
+    // Skip from view 1 to view 5 via nullification 4 + view 1 timeout, then repair with V_loser@3
+    // to emit RunExtended { anchor: Some(V_loser@3), .. }. Next skip to view 7 via nullification 6
+    // + view 5 timeout, and repair with nullification 5 to emit RunExtended { anchor: None, .. }
+    // above the losing anchor.
+    for (artifact, timeout_after) in [
+        (Artifact::Nullification(c.nullification(View::new(4))), true),
+        (Artifact::Vqc(split_vqc(c, View::new(3))), false),
+        (Artifact::Nullification(c.nullification(View::new(6))), true),
+        (
+            Artifact::Nullification(c.nullification(View::new(5))),
+            false,
+        ),
+    ] {
+        let job = observe(&mut machine, artifact);
+        let step = machine.step(Input::Verified(job.all_valid())).unwrap();
+        run_step(&mut machine, step, &mut view_timer);
+        if timeout_after {
+            let timer = view_timer.take().expect("current view timer must be armed");
+            let fired = machine.step(Input::TimerFired(timer)).unwrap();
+            run_step(&mut machine, fired, &mut view_timer);
+        }
+    }
+    assert!(
+        journal.iter().any(|event| matches!(
+            event.change(),
+            Change::RunExtended {
+                anchor: Some(_),
+                ..
+            }
+        )),
+        "opening journal must record RunExtended installing the losing anchor"
+    );
+    assert!(
+        journal
+            .iter()
+            .any(|event| matches!(event.change(), Change::RunExtended { anchor: None, .. })),
+        "opening journal must record RunExtended above the losing anchor"
+    );
+
+    // Now adopt the rival (winning) candidate and replay the entire opening journal from genesis
+    // with NO intermediate checkpoint.
+    let mut winners = Rivals::new();
+    winners.follow(false);
+    let witness = quorum(
+        &winners.committee,
+        leader(&winners.committee, 7),
+        &vec![empty_report(&winners.committee); 5],
+    );
+    let selected = Selected::verify::<Sha256, _>(
+        &winners.committee.config,
+        &winners.committee.verifier,
+        &witness,
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    let adopted = winners.committee.config.clone().adopt(&selected).unwrap();
+    let adopted_profile = profile(adopted, me, tuning);
+    let rebased = genesis.rebase_opening::<Sha256>(&adopted_profile).unwrap();
+    let mut replayed = TestMachine::restore(adopted_profile, rebased).unwrap();
+    for event in journal {
+        replayed.replay(event).unwrap();
+    }
+    let recovery = replayed.step(Input::RecoveryComplete).unwrap();
+    let _ = drive(&mut replayed, recovery, false, |_| false).unwrap();
+    assert_eq!(replayed.usable_proposal_anchor_view(), View::zero());
+    assert_eq!(
+        replayed.views.missing_exit(),
+        Some((View::new(3), ViewRequirement::Exit))
+    );
+}
+
+/// A machine whose journal is recorded, with its state at every point the journal covers.
+struct Tape {
+    machine: TestMachine,
+    profile: Profile<Digest>,
+    journal: Vec<DomainEvent<FnDsa, Digest>>,
+    cuts: Vec<Cut>,
+    timer: Option<ViewTimer>,
+}
+
+/// The state of a machine once the first `events` events of its journal were applied.
+struct Cut {
+    events: usize,
+    profile: Profile<Digest>,
+    state: Snapshot<FnDsa, Digest>,
+    summary: String,
+}
+
+/// Returns the parts of `machine`'s durable state that the proposal anchor decides.
+fn summary(machine: &TestMachine) -> String {
+    let state = &machine.durable.state;
+    format!(
+        "view {} anchor {} {:?}",
+        state.view,
+        state.proposal_anchor_view(),
+        state.nullified
+    )
+}
+
+impl Tape {
+    /// Starts a fresh machine and records its genesis.
+    fn start(profile: Profile<Digest>) -> Self {
+        let machine = TestMachine::new(profile.clone());
+        let genesis = Cut {
+            events: 0,
+            profile: profile.clone(),
+            state: machine.live_snapshot_for_test(),
+            summary: summary(&machine),
+        };
+        let mut tape = Self {
+            machine,
+            profile,
+            journal: Vec::new(),
+            cuts: vec![genesis],
+            timer: None,
+        };
+        let step = tape.machine.step(Input::Start).unwrap();
+        tape.run(step);
+        tape
+    }
+
+    /// Persists every barrier `step` and its successors release, until the machine settles.
+    fn run(&mut self, step: Step<FnDsa, Digest>) {
+        let mut pending = VecDeque::from_iter(step.into_capabilities());
+        loop {
+            while let Some(capability) = pending.pop_front() {
+                match capability {
+                    Capability::Journal(directive) => {
+                        self.journal.extend(directive.job.events().iter().cloned());
+                        let ack = Input::Persisted(directive.job.ack());
+                        pending.extend(self.machine.step(ack).unwrap().into_capabilities());
+                        self.cut();
+                    }
+                    Capability::Timer(TimerCommand::View(timer)) => self.timer = Some(timer),
+                    _ => {}
+                }
+            }
+            let polled = self.machine.poll(NonZeroUsize::MIN).unwrap();
+            pending.extend(polled.into_capabilities());
+            if pending.is_empty() && !self.machine.work_remaining() {
+                return;
+            }
+        }
+    }
+
+    /// Records the state if the journal covers every event applied to it.
+    fn cut(&mut self) {
+        let state = self.machine.live_snapshot_for_test();
+        if self.journal.last().map(DomainEvent::cursor) == Some(state.cursor()) {
+            self.cuts.push(Cut {
+                events: self.journal.len(),
+                profile: self.profile.clone(),
+                state,
+                summary: summary(&self.machine),
+            });
+        }
+    }
+
+    /// Verifies `artifact` and lets the machine act on it.
+    fn admit(&mut self, artifact: TestArtifact) {
+        let job = observe(&mut self.machine, artifact);
+        let step = self.machine.step(Input::Verified(job.all_valid())).unwrap();
+        self.run(step);
+    }
+
+    /// Fires the timer of the current view.
+    fn timeout(&mut self) {
+        let timer = self.timer.take().expect("the view timer must be armed");
+        let step = self.machine.step(Input::TimerFired(timer)).unwrap();
+        self.run(step);
+    }
+
+    /// Stops the machine, keeping the first `events` events of its journal, and recovers it
+    /// under `profile` from the whole journal.
+    fn restart(&mut self, events: usize, profile: Profile<Digest>) {
+        self.journal.truncate(events);
+        self.cuts.retain(|cut| cut.events <= events);
+        self.profile = profile;
+        self.machine = self.replay(&self.cuts[0], events, &self.profile);
+        self.timer = None;
+        let step = self.machine.step(Input::RecoveryComplete).unwrap();
+        self.run(step);
+    }
+
+    /// Restores `from` under `profile` and replays the journal after it through `events`.
+    fn replay(&self, from: &Cut, events: usize, profile: &Profile<Digest>) -> TestMachine {
+        let base = from
+            .state
+            .clone()
+            .rebase_opening::<Sha256>(profile)
+            .unwrap();
+        let mut machine = TestMachine::restore(profile.clone(), base).unwrap();
+        for event in &self.journal[from.events..events] {
+            machine
+                .replay(event.clone())
+                .unwrap_or_else(|error| panic!("{:?} must replay: {error}", event.change().kind()));
+        }
+        machine
+    }
+
+    /// Checks that every recorded state is the one its journal prefix recovers, from genesis and
+    /// from every earlier recorded state. A state recorded while opening must also be what the
+    /// profile that adopted a predecessor recovers.
+    fn assert_replays(&self, adopted: &Profile<Digest>) {
+        let mut failures = Vec::new();
+        for (index, cut) in self.cuts.iter().enumerate() {
+            let mut profiles = vec![&cut.profile];
+            if cut.profile.protocol().opening() {
+                profiles.push(adopted);
+            }
+            for profile in profiles {
+                let live = cut.state.clone().rebase_opening::<Sha256>(profile).unwrap();
+                for from in &self.cuts[..=index] {
+                    let replayed = self.replay(from, cut.events, profile);
+                    if replayed.live_snapshot_for_test() != live {
+                        failures.push(format!(
+                            "events {}..{} ending in {:?}: live [{}] replayed [{}]",
+                            from.events,
+                            cut.events,
+                            self.journal[..cut.events]
+                                .last()
+                                .map(|event| event.change().kind()),
+                            cut.summary,
+                            summary(&replayed),
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "replay must recover every live state:\n{}",
+            failures.join("\n")
+        );
+    }
+}
+
+/// A journal written while opening and continued after adoption recovers the state the live
+/// machine reached, from every recorded state before it.
+///
+/// While opening, the node skips to view 4, builds on the losing V-QC of view 3, and forwards the
+/// losing V-QC of view 6 without leaving the view. After adoption it leaves view 6 through that
+/// V-QC, skips to view 8, forwards the winning V-QC of a view it left through a nullification, and
+/// takes a late L-QC below both.
+#[test]
+fn a_journal_that_spans_adoption_replays_to_the_live_state() {
+    let me = Participant::new(0);
+    let tuning = Tuning::default();
+    let mut rivals = Rivals::new();
+    rivals.follow(true);
+    let c = &rivals.committee;
+    let mut winners = Rivals::new();
+    winners.follow(false);
+    let w = &winners.committee;
+    let witness = quorum(
+        &winners.committee,
+        leader(&winners.committee, 7),
+        &vec![empty_report(&winners.committee); 5],
+    );
+    let selected = Selected::verify::<Sha256, _>(
+        &winners.committee.config,
+        &winners.committee.verifier,
+        &witness,
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    let adopted = profile(
+        winners.committee.config.clone().adopt(&selected).unwrap(),
+        me,
+        tuning,
+    );
+
+    let mut tape = Tape::start(profile(c.config.clone(), me, tuning));
+    tape.admit(Artifact::Nullification(c.nullification(View::new(4))));
+    tape.timeout();
+    tape.admit(Artifact::Vqc(split_vqc(c, View::new(3))));
+    tape.admit(Artifact::Nullification(c.nullification(View::new(5))));
+    assert_eq!(tape.machine.view(), View::new(6));
+
+    // The node stops once the losing V-QC of its view is forwarded.
+    let before = tape.journal.len();
+    let job = observe(&mut tape.machine, Artifact::Vqc(split_vqc(c, View::new(6))));
+    let step = tape.machine.step(Input::Verified(job.all_valid())).unwrap();
+    let forwarded = through_forwarding(&mut tape.machine, step);
+    tape.journal.extend(forwarded);
+    assert!(tape.journal.len() > before);
+    tape.restart(tape.journal.len(), adopted.clone());
+    assert_eq!(tape.machine.view(), View::new(7));
+
+    tape.admit(Artifact::Nullification(w.nullification(View::new(8))));
+    tape.timeout();
+    assert_eq!(tape.machine.view(), View::new(9));
+    tape.admit(Artifact::Vqc(split_vqc(w, View::new(5))));
+    tape.admit(Artifact::Lqc(quorum(w, leader(w, 2), &[])));
+
+    let kinds = tape
+        .journal
+        .iter()
+        .map(|event| event.change().kind())
+        .collect::<Vec<_>>();
+    for kind in [
+        ChangeKind::ViewSkipped,
+        ChangeKind::RunExtended,
+        ChangeKind::ArtifactForwarded,
+        ChangeKind::ViewAdvanced,
+        ChangeKind::FinalityFloorAdvanced,
+    ] {
+        assert!(
+            kinds.contains(&kind),
+            "the journal must hold a {kind}: {kinds:?}"
+        );
+    }
+    tape.assert_replays(&adopted);
+}
+
+/// A late L-QC below a losing proposal anchor installs its derived V-QC as the anchor, so it
+/// needs room for that V-QC as well as for itself. With room for the L-QC alone the floor waits,
+/// and it advances once the cache holds both.
+#[test]
+fn a_late_lqc_below_a_losing_anchor_waits_for_room_for_its_anchor() {
+    const VIEWS: u64 = 12;
+    let me = Participant::new(0);
+    let tuning = Tuning {
+        view_retention: ViewDelta::new(VIEWS),
+        ..Tuning::default()
+    };
+    let mut rivals = Rivals::new();
+    rivals.follow(true);
+    let c = &rivals.committee;
+    let mut winners = Rivals::new();
+    winners.follow(false);
+    let w = &winners.committee;
+    let witness = quorum(
+        &winners.committee,
+        leader(&winners.committee, 7),
+        &vec![empty_report(&winners.committee); 5],
+    );
+    let selected = Selected::verify::<Sha256, _>(
+        &winners.committee.config,
+        &winners.committee.verifier,
+        &witness,
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    let adopted = profile(
+        winners.committee.config.clone().adopt(&selected).unwrap(),
+        me,
+        tuning,
+    );
+
+    // While opening, the node leaves every view through a nullification and then forwards the
+    // view's losing V-QC, so it holds two certificates for each retained view. Then it adopts
+    // the winner.
+    let mut tape = Tape::start(profile(c.config.clone(), me, tuning));
+    for view in 1..=VIEWS {
+        tape.admit(Artifact::Nullification(c.nullification(View::new(view))));
+    }
+    for view in 1..=VIEWS {
+        tape.admit(Artifact::Vqc(split_vqc(c, View::new(view))));
+    }
+    assert_eq!(tape.machine.view(), View::new(VIEWS + 1));
+    tape.restart(tape.journal.len(), adopted.clone());
+    assert_eq!(
+        tape.machine.durable.state.proposal_anchor_view(),
+        View::new(VIEWS)
+    );
+    assert_eq!(tape.machine.usable_proposal_anchor_view(), View::zero());
+
+    let occupancy = |machine: &TestMachine| {
+        machine.durable.artifact_references.len() + machine.durable.signing_reservations
+    };
+    let held = occupancy(&tape.machine);
+    let room = |spare: usize| {
+        let resources = adopted
+            .resources()
+            .with_max_cached_artifacts(NonZeroUsize::new(held + spare).unwrap());
+        Profile::with_limits(
+            adopted.protocol().clone(),
+            Role::Validator(me),
+            tuning,
+            resources,
+        )
+        .unwrap()
+    };
+    let floor = || Artifact::Lqc(quorum(w, leader(w, 2), &[]));
+
+    tape.restart(tape.journal.len(), room(1));
+    assert_eq!(occupancy(&tape.machine), held);
+    tape.admit(floor());
+    assert!(tape.machine.signing_floor().is_none());
+
+    tape.restart(tape.journal.len(), room(2));
+    tape.admit(floor());
+    assert!(tape.machine.signing_floor().is_some());
+    assert_eq!(tape.machine.usable_proposal_anchor_view(), View::new(2));
 }
