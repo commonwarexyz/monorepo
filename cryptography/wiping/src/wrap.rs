@@ -21,6 +21,9 @@ pub trait Change: Clone + Default + Zeroize + Send + Sync + 'static {
 }
 
 /// Clears no stack, which shows what the scrub of the wrapped hasher has to cover.
+///
+/// The compiler builds this call apart from the shipped one and can lay out its frames differently,
+/// so the depth is an estimate.
 #[derive(Clone, Default, Zeroize)]
 pub struct Bare;
 

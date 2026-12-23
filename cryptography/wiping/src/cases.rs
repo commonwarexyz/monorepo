@@ -3,6 +3,11 @@
 //! Every function that wraps its work in [scrubbed](commonware_cryptography::secret::scrubbed)
 //! belongs in this list.
 //!
+//! Each case also needs the call without its scrub, to show how much the scrub has to cover. A
+//! hasher supplies the size of its scrub, so [Bare] can replace it. A call with a constant size
+//! cannot do that. Its crate keeps the work in an unscrubbed function and exports that function
+//! under its test feature `fuzz`. The shipped call then has no branch that turns the scrub off.
+//!
 //! A case wipes an output in the place where the call returned it. Passing the output to a function
 //! such as [drop] would move it and leave a copy in the frame of the case.
 
@@ -13,12 +18,12 @@ use crate::{
 use commonware_codec::varint::MAX_U64_VARINT_SIZE;
 use commonware_cryptography::{
     Digest, SecretHasher, Signer, Verifier, ed25519,
-    secret::scrubbed,
+    secret::{MAX_UPDATE, scrubbed},
     transcript::{self, Transcript, Version},
 };
 use commonware_math::algebra::Random;
 use commonware_utils::NZU64;
-use rand_core::CryptoRng;
+use rand_core::{CryptoRng, Rng as _};
 use std::{
     hint::black_box,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -26,7 +31,7 @@ use std::{
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Length from which a case costs much, because a scan repeats it for every secret and pass.
-const LONG: usize = 1 << 20;
+const LONG: usize = MAX_UPDATE;
 
 /// Message lengths on both sides of every length that selects another scrub or another kernel.
 const MESSAGES: [usize; 9] = [
@@ -41,8 +46,8 @@ const MESSAGES: [usize; 9] = [
     LONG + 1,
 ];
 
-/// Labels of the longest length for each scrub.
-const LABELS: [&[u8]; 2] = [&[7; 1024], &[7; LONG]];
+/// Labels of the longest length for the smaller scrub, and of a length that takes two updates.
+const LABELS: [&[u8]; 2] = [&[7; 1024], &[7; LONG + 1]];
 
 /// Namespace lengths. Three of them end the first packet on a block, rate or chunk boundary.
 const NAMESPACES: [usize; 5] = [32, 134, 1021, 64 << 10, LONG];
@@ -134,10 +139,19 @@ fn commit<H: transcript::Hasher>(len: usize) -> Setup {
         let mut transcript = transcript::<H>(secret, 0);
         let packet = message(secret, len);
         Box::new(move || {
-            scrubbed(H::stack(len), || {
+            scrubbed(H::stack(len + LENGTH), || {
                 transcript.commit(&packet[..]);
             });
         })
+    })
+}
+
+/// Reads a secret from a noise stream the way that [Transcript] documents.
+fn read<H: transcript::Hasher>(len: usize) -> Setup {
+    Box::new(move |secret| {
+        let mut noise = Box::new(transcript::<H>(secret, 0).noise(b"label"));
+        let mut output = Zeroizing::new(vec![0; len]);
+        Box::new(move || scrubbed(H::label_stack(0), || noise.fill_bytes(&mut output)))
     })
 }
 
@@ -270,9 +284,9 @@ fn label_stack<H: transcript::Hasher>(len: usize) -> Scrub {
     }
 }
 
-/// A call to an entry point on one hasher.
+/// A call to an entry point of one implementation.
 pub struct Case {
-    pub hasher: &'static str,
+    pub subject: &'static str,
     pub call: String,
     pub scrub: Scrub,
     pub scrubbed: Setup,
@@ -282,7 +296,7 @@ pub struct Case {
 
 type Call = (String, Scrub, Setup);
 
-/// Returns the longest input to test with `H`.
+/// Returns the longest message to test with `H`.
 ///
 /// A hasher that uses the same stack for every length needs no [LONG] input.
 fn longest<H: SecretHasher>() -> usize {
@@ -321,11 +335,18 @@ fn transcripts<H: transcript::Hasher>(longest: usize) -> Vec<Call> {
             new::<H>(len),
         ));
     }
-    for len in [64, 64 << 10] {
+    for len in [64, 1024, 64 << 10] {
         calls.push((
             format!("wrapped commit {len}"),
-            stack::<H>(len),
+            stack::<H>(len + LENGTH),
             commit::<H>(len),
+        ));
+    }
+    for len in [32, 1024, 64 << 10] {
+        calls.push((
+            format!("wrapped read {len}"),
+            label_stack::<H>(0),
+            read::<H>(len),
         ));
     }
     calls.extend([
@@ -348,13 +369,13 @@ fn transcripts<H: transcript::Hasher>(longest: usize) -> Vec<Call> {
             shuffle::<H>(FILLS_BLOCK),
         ),
     ]);
-    for open in [FILLS_BLOCK, FILLS_CHUNK] {
+    for (open, labels) in [(FILLS_BLOCK, &LABELS[..]), (FILLS_CHUNK, &LABELS[..1])] {
         calls.push((
             format!("summarize, {open} open"),
             stack::<H>(LENGTH),
             summarize::<H>(open),
         ));
-        for label in LABELS.into_iter().filter(|label| label.len() <= longest) {
+        for label in labels {
             let len = label.len();
             calls.push((
                 format!("fork {len}, {open} open"),
@@ -399,14 +420,14 @@ pub fn all() -> Vec<Case> {
         ),
     ]
     .into_iter()
-    .flat_map(|(hasher, (scrubbed, bare))| {
+    .flat_map(|(subject, (scrubbed, bare))| {
         scrubbed
             .into_iter()
             .zip(bare)
             .map(move |((call, scrub, scrubbed), (same, _, bare))| {
                 assert_eq!(call, same);
                 Case {
-                    hasher,
+                    subject,
                     call,
                     scrub,
                     scrubbed,

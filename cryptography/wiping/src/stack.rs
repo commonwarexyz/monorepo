@@ -8,6 +8,7 @@ use commonware_cryptography::secret::{Stack, scrubbed};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use zeroize::optimization_barrier;
 
@@ -29,6 +30,30 @@ fn leave<const DEPTH: usize>(secret: &Secret) {
     optimization_barrier(&other);
 }
 
+/// Uses a few KiB of its own frame and then ends in a scrub.
+///
+/// The compiler could release that frame first and jump to the scrub, which would then start too
+/// high and miss the lowest frames of the operation.
+///
+/// ```text
+///     high    scratch      zeros
+///             operation    zeros
+///     low     its secret   its secret
+/// ```
+#[inline(never)]
+fn scrub_last(secret: &Secret) {
+    // An index that the compiler does not know keeps the scratch in memory.
+    static START: AtomicUsize = AtomicUsize::new(0);
+    let start = START.load(Ordering::Relaxed);
+    let mut scratch = [0u8; 4 << 10];
+    for step in 0..=u8::MAX {
+        scratch[(start + 61 * usize::from(step)) % scratch.len()] = step;
+    }
+    START.store(scratch[start % scratch.len()].into(), Ordering::Relaxed);
+
+    scrubbed(COVERS, || leave::<{ 7 << 10 }>(secret));
+}
+
 fn setup(operation: impl Fn(&Secret) + Copy + Sync + 'static) -> Setup {
     Box::new(move |secret| {
         let secret = Box::new(*secret);
@@ -41,7 +66,7 @@ fn entry_points_leave_no_secret() {
     let mut failures = Vec::new();
     let mut leaves = BTreeMap::new();
     for Case {
-        hasher,
+        subject,
         call,
         scrub: Scrub { method, size },
         scrubbed,
@@ -51,12 +76,14 @@ fn entry_points_leave_no_secret() {
         let bare = stack(1, &bare);
         let clean = stack(PASSES, &scrubbed);
         let report = format!(
-            "{hasher} {call}: `{method}` clears {size} bytes, down to {}. The call reaches {}.",
+            "{subject} {call}: `{method}` clears {size} bytes and touches the stack down to {}. \
+             Without the scrub, the call reaches an estimated {}.",
             clean.least, bare.most
         );
         println!("{report}");
 
-        // Another compiler can use more stack, so a quarter of the scrub must be spare.
+        // The depth is an estimate and another compiler can use more stack, so a quarter of the
+        // scrub must be spare.
         if bare.most > clean.least / 4 * 3 {
             failures.push(format!("{report} Return a larger size."));
         }
@@ -72,7 +99,7 @@ fn entry_points_leave_no_secret() {
     // A call that never leaves anything without its scrub would not test the scrub.
     for (call, _) in leaves.iter().filter(|(_, leaves)| !**leaves) {
         failures.push(format!(
-            "{call}: leaves nothing on any hasher without a scrub"
+            "{call}: leaves nothing in any implementation without a scrub"
         ));
     }
     assert!(
@@ -151,4 +178,9 @@ fn scrub_clears_after_return_and_unwind() {
         }),
     );
     assert_eq!(unwound.residue, []);
+}
+
+#[test]
+fn scrub_starts_below_a_caller_that_ends_in_it() {
+    assert_eq!(stack(PASSES, &setup(scrub_last)).residue, []);
 }

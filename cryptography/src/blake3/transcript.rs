@@ -1,7 +1,7 @@
 use super::{Blake3, CoreBlake3};
 use crate::{
     Hasher as _, Secret, SecretHasher,
-    secret::{MAX_UPDATE, Stack},
+    secret::{Stack, updates},
     transcript,
 };
 use blake3::BLOCK_LEN;
@@ -47,10 +47,9 @@ impl transcript::Hasher for Blake3 {
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
         let mut state = Zeroizing::new(Self::derive(tag, parent));
-        for piece in label.chunks(MAX_UPDATE) {
+        for piece in updates(&[label, length]) {
             state.update(piece);
         }
-        state.update(length);
         state.hasher.finalize_xof().into_rng()
     }
 }
