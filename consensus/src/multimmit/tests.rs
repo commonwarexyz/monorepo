@@ -18,7 +18,7 @@ use super::{
 use crate::{
     Epochable as _, Roundable as _, Viewable as _,
     multimmit::{
-        config::{Profile, ProposalPolicy, Role, Tuning},
+        config::{LeaderSchedule, Profile, ProposalPolicy, Role, Tuning},
         machine::{Generation, Inspection},
         testing::metric_total,
         types::{
@@ -39,9 +39,10 @@ use commonware_runtime::{
     deterministic::{self, Config as DeterministicConfig, Runner as DeterministicRunner},
 };
 use commonware_utils::{probability, test_rng};
+use rstest::rstest;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64},
     sync::Arc,
     time::Duration,
 };
@@ -1182,20 +1183,19 @@ fn duplicated_reordered_certificates_converge_after_healing() {
         // Replay certificates from an extra peer to the isolated validator.
         const EXTRA: usize = 6;
         const TARGET: usize = 5;
+        const RETENTION: u64 = 16;
         let mut cluster = Cluster::<Suite>::new(
             &context,
             ClusterOptions {
                 extras: 1,
                 latency: Duration::from_millis(200),
                 jitter: Duration::from_millis(150),
+                view_retention: ViewDelta::new(RETENTION),
                 ..ClusterOptions::new(3, 6)
             },
         )
         .await;
 
-        // A journal capacity of one makes the exact future-exit prefix durable before the crash
-        // cut.
-        cluster.set_journal_capacity(NonZeroUsize::MIN);
         cluster.start_all().await;
         cluster.produce_once();
 
@@ -1207,7 +1207,8 @@ fn duplicated_reordered_certificates_converge_after_healing() {
             .await;
         cluster.stop_producing();
 
-        // Isolate the target and fabricate V-QCs for its current view and the next two.
+        // Isolate the target and fabricate V-QCs for later views. No vote for those has reached
+        // it, so it cannot take the voters for equivocators.
         cluster.partition(&majority, &minority).await;
         let fixture = cluster.fixture();
         let epoch = fixture.config.epoch();
@@ -1217,124 +1218,63 @@ fn duplicated_reordered_certificates_converge_after_healing() {
             .expect("target must remain live")
             .view()
             .get();
-        let current = fixture.vqc(View::new(target_view));
-        let earlier = fixture.vqc(View::new(target_view + 1));
-        let later = fixture.vqc(View::new(target_view + 2));
+        let [earliest, earlier, later] =
+            [2, 3, 4].map(|ahead| fixture.vqc(View::new(target_view + ahead)));
         let (mut sender, _receiver) = cluster.tap(EXTRA, 2).await;
         let recipient = Recipients::One(cluster.identity(TARGET));
 
-        // Install each future exit before releasing its predecessor. The duplicate exercises
-        // idempotence, and the restart checks that recovery serves both future views.
-        for _ in 0..2 {
+        // The latest exit arrives first and twice. The target leaves its view through it, and the
+        // ones before it change nothing.
+        for certificate in [&later, &later, &earlier, &earliest] {
             let _ = sender.send(
                 recipient.clone(),
-                Envelope::new(epoch, CertificateMessage::Vqc(later.clone())).encode(),
+                Envelope::new(epoch, CertificateMessage::Vqc(certificate.clone())).encode(),
                 true,
             );
         }
-        assert!(
-            wait_served(
-                &context,
-                &cluster,
-                TARGET,
-                View::new(target_view + 2),
-                400,
-                |proof| matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &later),
-            )
-            .await,
-            "target must retain the later future V-QC"
-        );
 
-        let _ = sender.send(
-            recipient.clone(),
-            Envelope::new(epoch, CertificateMessage::Vqc(earlier.clone())).encode(),
-            true,
-        );
-        assert!(
-            wait_served(
-                &context,
-                &cluster,
-                TARGET,
-                View::new(target_view + 1),
-                400,
-                |proof| matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &earlier),
-            )
-            .await,
-            "target must retain the earlier future V-QC"
-        );
-
-        // Once forwarding is durable, crash and restart the target.
-        let mut durable = false;
-        for _ in 0..400 {
-            let inspection = cluster
+        // The target serves the exit it left through, also after a crash.
+        for restarted in [false, true] {
+            if restarted {
+                assert!(cluster.flush(TARGET), "target must remain live");
+                context.sleep(Duration::from_millis(100)).await;
+                cluster.crash(TARGET).await;
+                cluster.restart(TARGET).await;
+            }
+            let served =
+                wait_served(
+                    &context,
+                    &cluster,
+                    TARGET,
+                    later.view(),
+                    400,
+                    |proof| match proof {
+                        ViewProof::Vqc(proof) => proof.as_ref() == &later,
+                        ViewProof::Lqc(proof) => proof.view() >= later.view(),
+                        ViewProof::Nullification(_) => false,
+                    },
+                )
+                .await;
+            assert!(
+                served,
+                "target must serve its exit (restarted: {restarted})"
+            );
+            let view = cluster
                 .inspect(TARGET)
                 .await
-                .expect("target must remain live");
-            if inspection.pending_barrier().is_none() {
-                durable = true;
-                break;
-            }
-            context.sleep(Duration::from_millis(25)).await;
+                .expect("target must remain live")
+                .view();
+            assert!(view > later.view(), "target must pass the latest exit");
         }
-        assert!(durable, "future exit forwarding must become durable");
-
-        cluster.crash(TARGET).await;
-        cluster.restart(TARGET).await;
-        assert!(
-            wait_served(
-                &context,
-                &cluster,
-                TARGET,
-                View::new(target_view + 2),
-                400,
-                |proof| matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &later),
-            )
-            .await,
-            "recovery must serve the later future V-QC"
-        );
-
-        let requested = View::new(target_view + 1);
-        assert!(
-            wait_served(
-                &context,
-                &cluster,
-                TARGET,
-                requested,
-                400,
-                |proof| match proof {
-                    ViewProof::Vqc(proof) => proof.as_ref() == &earlier,
-                    ViewProof::Lqc(proof) => proof.view() >= requested,
-                    _ => false,
-                }
-            )
-            .await,
-            "recovery must serve the earlier future V-QC or a covering L-QC"
-        );
-        let _ = sender.send(
-            recipient,
-            Envelope::new(epoch, CertificateMessage::Vqc(current.clone())).encode(),
-            true,
-        );
-        assert!(
-            wait_served(
-                &context,
-                &cluster,
-                TARGET,
-                View::new(target_view),
-                400,
-                |proof| match proof {
-                    ViewProof::Vqc(proof) => proof.as_ref() == &current,
-                    ViewProof::Lqc(proof) => proof.view() >= View::new(target_view),
-                    _ => false,
-                },
-            )
-            .await,
-            "recovery must serve the current V-QC or a covering L-QC"
-        );
         cluster
             .observe_finality_progress(&all, Duration::from_secs(2))
             .await;
 
+        // By now the others no longer hold what they signed in the fabricated views.
+        let retired = View::new(later.view().get() + 2 * RETENTION);
+        cluster
+            .wait_view(&majority, retired, Duration::from_secs(300))
+            .await;
         cluster.heal().await;
         cluster.produce_once();
         cluster
@@ -2504,7 +2444,7 @@ fn nullified_views_retire_own_messages_and_heal() {
                 view_retention: ViewDelta::new(64),
                 // Only the minority leads, so the majority sees no proposal while partitioned.
                 leaders: Some(
-                    crate::multimmit::config::LeaderSchedule::from_order(
+                    LeaderSchedule::from_order(
                         [4u32, 5, 4, 5, 4, 5].map(Participant::new).to_vec(),
                         6,
                     )
@@ -2550,5 +2490,224 @@ fn nullified_views_retire_own_messages_and_heal() {
             .wait_finalized_all(finalized + 1, Duration::from_secs(300))
             .await;
         cluster.observe_finality(&cluster.all_nodes()).await;
+    });
+}
+
+/// One validator is away for longer than its peers retain exits while another abstains for good,
+/// so no L-QC forms without the first. It rejoins through a later V-QC and finality resumes.
+#[test_traced]
+fn a_validator_away_past_retention_restores_finality() {
+    const AWAY: usize = 5;
+    const ABSTAINER: usize = 4;
+    const RETENTION: u64 = 16;
+
+    DeterministicRunner::timed(Duration::from_secs(900)).start(|context| async move {
+        let mut cluster = Cluster::<Suite>::new(
+            &context,
+            ClusterOptions {
+                view_retention: ViewDelta::new(RETENTION),
+                leaders: Some(
+                    LeaderSchedule::from_order(
+                        [0u32, 1, 2, 3, 0, 1].map(Participant::new).to_vec(),
+                        6,
+                    )
+                    .unwrap(),
+                ),
+                ..ClusterOptions::new(84, 6)
+            },
+        )
+        .await;
+        cluster.start_all().await;
+        cluster.produce_every(10);
+        cluster.wait_finalized_all(1, Duration::from_secs(60)).await;
+
+        // The abstainer never sees a proposal, so it novotes in every view. The four voters and
+        // its novote still make a V-QC.
+        for from in (0..6).filter(|from| *from != ABSTAINER) {
+            cluster.block(Plane::Consensus, from, ABSTAINER);
+        }
+        cluster.partition(&[0, 1, 2, 3, ABSTAINER], &[AWAY]).await;
+        let start = cluster.inspect(AWAY).await.unwrap().view();
+        cluster
+            .wait_view(
+                &[0, 1, 2, 3],
+                View::new(start.get() + 3 * RETENTION),
+                Duration::from_secs(300),
+            )
+            .await;
+        assert_eq!(cluster.inspect(AWAY).await.unwrap().view(), start);
+
+        cluster.heal().await;
+        let floor = cluster.inspect(0).await.unwrap().finality_floor();
+        for _ in 0..600 {
+            if cluster.inspect(0).await.unwrap().finality_floor().get() > floor.get() + RETENTION {
+                return;
+            }
+            context.sleep(Duration::from_millis(100)).await;
+        }
+        panic!("finality must return with one abstainer");
+    });
+}
+
+/// Views each validator retains in [`a_nullified_gap_does_not_strand_the_committee`].
+const RETENTION: u64 = 4;
+
+/// One validator is silent for good and another is cut off while the rest nullify its view and
+/// `ahead` more. The next leader then has four votes, one message short of a V-QC, and too few
+/// opponents for a nullification. Only the returning validator can move the committee, and its
+/// peers may have retired the exit of its view.
+#[rstest]
+#[test_traced]
+fn a_nullified_gap_does_not_strand_the_committee(
+    #[values(RETENTION - 1, RETENTION, RETENTION + 1, 3 * RETENTION + 1)] ahead: u64,
+    #[values(false, true)] restart: bool,
+) {
+    const LEADER: usize = 0;
+    const SILENT: usize = 4;
+    const AWAY: usize = 5;
+    const VOTERS: [usize; 4] = [0, 1, 2, 3];
+    const CUT: View = View::new(2);
+
+    DeterministicRunner::timed(Duration::from_secs(900)).start(|context| async move {
+        // The leader is active, so a view without its proposal lasts a full timeout. The silent
+        // validator leads the last view before the committee stalls.
+        let last = View::new(CUT.get() + ahead);
+        let stalled = last.next();
+        let mut leaders = [Participant::from_usize(LEADER); 6];
+        leaders[last.get() as usize % leaders.len()] = Participant::from_usize(SILENT);
+        let mut cluster = Cluster::<Suite>::new(
+            &context,
+            ClusterOptions {
+                view_retention: ViewDelta::new(RETENTION),
+                leaders: Some(LeaderSchedule::from_order(leaders.to_vec(), 6).unwrap()),
+                ..ClusterOptions::new(85, 6)
+            },
+        )
+        .await;
+        cluster.start_all().await;
+        cluster.crash(SILENT).await;
+
+        // No proposal arrives until the voters reach `stalled`.
+        for to in 1..6 {
+            cluster.block(Plane::Consensus, LEADER, to);
+        }
+        while cluster.inspect(AWAY).await.unwrap().view() < CUT {
+            context.sleep(Duration::from_millis(1)).await;
+        }
+        let links = [
+            Plane::Data,
+            Plane::Consensus,
+            Plane::Certificates,
+            Plane::Resolver,
+        ]
+        .into_iter()
+        .flat_map(|plane| VOTERS.map(|voter| (plane, voter)))
+        .flat_map(|(plane, voter)| [(plane, voter, AWAY), (plane, AWAY, voter)])
+        .collect::<Vec<_>>();
+        for (plane, from, to) in &links {
+            cluster.block(*plane, *from, *to);
+        }
+        cluster
+            .wait_view(&VOTERS, last, Duration::from_secs(300))
+            .await;
+        for to in 1..5 {
+            cluster.unblock(Plane::Consensus, LEADER, to);
+        }
+        context.sleep(Duration::from_secs(20)).await;
+        for node in VOTERS {
+            assert_eq!(cluster.inspect(node).await.unwrap().view(), stalled);
+        }
+        assert_eq!(cluster.inspect(AWAY).await.unwrap().view(), CUT);
+        if restart {
+            cluster.crash(AWAY).await;
+            cluster.restart(AWAY).await;
+        }
+
+        for (plane, from, to) in links {
+            cluster.unblock(plane, from, to);
+        }
+        let deadline = context.current() + Duration::from_secs(300);
+        while cluster.inspect(AWAY).await.unwrap().finality_floor() <= stalled {
+            assert!(context.current() < deadline, "finality must return");
+            context.sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
+/// The faulty validator is silent, so finality needs a vote of every other one. All of them leave a
+/// run of nullified views longer than they retain, and then each but the next leader misses the
+/// exits of a few views, one after another. A leader that builds below the whole run must still get
+/// every vote.
+#[test_traced]
+fn validators_that_skipped_views_still_prove_the_run_before_them() {
+    const LEADER: usize = 0;
+    const SILENT: usize = 4;
+    const HONEST: [usize; 5] = [0, 1, 2, 3, 5];
+
+    DeterministicRunner::timed(Duration::from_secs(900)).start(|context| async move {
+        // The silent validator leads every view but the first of each rotation.
+        let mut leaders = [Participant::from_usize(SILENT); 6];
+        leaders[0] = Participant::from_usize(LEADER);
+        let mut cluster = Cluster::<Suite>::new(
+            &context,
+            ClusterOptions {
+                view_retention: ViewDelta::new(RETENTION),
+                leaders: Some(LeaderSchedule::from_order(leaders.to_vec(), 6).unwrap()),
+                ..ClusterOptions::new(86, 6)
+            },
+        )
+        .await;
+        cluster.start_all().await;
+        cluster.crash(SILENT).await;
+
+        // No proposal arrives until every view so far has retired its exit.
+        for to in 1..6 {
+            cluster.block(Plane::Consensus, LEADER, to);
+        }
+        let timeout = Duration::from_secs(300);
+        let mut view = View::new(RETENTION + 4);
+        cluster.wait_view(&HONEST, view, timeout).await;
+        let floor = cluster.inspect(LEADER).await.unwrap().finality_floor();
+        assert!(floor <= View::new(1));
+        for away in HONEST.into_iter().filter(|node| *node != LEADER) {
+            let others = HONEST.into_iter().filter(|node| *node != away);
+            let others = others.collect::<Vec<_>>();
+            let links = [
+                Plane::Data,
+                Plane::Consensus,
+                Plane::Certificates,
+                Plane::Resolver,
+            ]
+            .into_iter()
+            .flat_map(|plane| others.iter().map(move |other| (plane, *other)))
+            .flat_map(|(plane, other)| [(plane, other, away), (plane, away, other)])
+            .collect::<Vec<_>>();
+            for (plane, from, to) in &links {
+                cluster.block(*plane, *from, *to);
+            }
+            view = view.saturating_add(ViewDelta::new(2));
+            cluster.wait_view(&others, view, timeout).await;
+            for (plane, from, to) in links {
+                // The leader's proposals stay blocked.
+                if !(matches!(plane, Plane::Consensus) && from == LEADER) {
+                    cluster.unblock(plane, from, to);
+                }
+            }
+            view = view.next();
+            cluster.wait_view(&HONEST, view, timeout).await;
+        }
+        assert_eq!(
+            cluster.inspect(LEADER).await.unwrap().finality_floor(),
+            floor
+        );
+
+        for to in 1..6 {
+            cluster.unblock(Plane::Consensus, LEADER, to);
+        }
+        let deadline = context.current() + timeout;
+        while cluster.inspect(LEADER).await.unwrap().finality_floor() <= view {
+            assert!(context.current() < deadline, "finality must return");
+            context.sleep(Duration::from_millis(100)).await;
+        }
     });
 }

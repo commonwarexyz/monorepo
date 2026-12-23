@@ -316,6 +316,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.scheduler
                 .enqueue(WorkKey::Drive(ProtocolComponent::Finality));
         }
+        if self.durable.state.view > view_before {
+            // Only the View component acts in a view, and a finality floor enters one without it.
+            self.scheduler
+                .enqueue(WorkKey::Drive(ProtocolComponent::View));
+        }
         if matches!(event.change(), Change::FinalityFloorAdvanced { .. }) {
             // Advancing the durable finality floor can trim the ordinary carry ledger and open
             // carry horizon room for queued DA votes and producer builds.
@@ -391,7 +396,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             Change::DaCertificateAdvanced {
                 publication: None, ..
             }
-            | Change::ViewAdvanced { .. } => StagedRelease::Coalesce,
+            | Change::ViewAdvanced { .. }
+            | Change::ViewSkipped { .. }
+            | Change::RunExtended { .. } => StagedRelease::Coalesce,
         }
     }
 
@@ -406,7 +413,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // timer for it would push out the deadline the running view already earned.
         let entered = matches!(
             event.change(),
-            Change::ViewAdvanced { .. } | Change::GenerationAdvanced { .. }
+            Change::ViewAdvanced { .. }
+                | Change::ViewSkipped { .. }
+                | Change::GenerationAdvanced { .. }
         ) || (matches!(event.change(), Change::FinalityFloorAdvanced { .. })
             && self.durable.state.view != view_before);
         if entered {
@@ -550,7 +559,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     retention.push(Arc::clone(artifact));
                     retirements.extend(retired);
                 }
-                Change::GenerationAdvanced { .. } | Change::ViewCertificateCreated { .. } => {}
+                Change::GenerationAdvanced { .. }
+                | Change::ViewCertificateCreated { .. }
+                | Change::RunExtended { .. } => {}
                 Change::ArtifactForwarded {
                     retired_publications: retired,
                     artifact,
@@ -561,10 +572,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         usize::from(matches!(artifact.as_ref(), Artifact::Nullification(_)));
                 }
                 Change::ViewAdvanced {
-                    retired_publications: retired,
+                    retired_publications,
                     ..
-                } => retirements.extend(retired),
-                Change::FinalityFloorAdvanced {
+                }
+                | Change::ViewSkipped {
+                    retired_publications,
+                    ..
+                }
+                | Change::FinalityFloorAdvanced {
                     retired_publications,
                     ..
                 } => {

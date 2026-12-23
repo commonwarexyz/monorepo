@@ -306,8 +306,9 @@ other producers can continue.
 
 - A full chain triggers a probe for a newer L-QC without waiting for the usual view lag.
   The validator requests the view after the signing floor even if it has the exact exit.
-- A peer with a covering L-QC serves that proof first. An exact exit ends the probe. If the
-  chain remains full, the validator can probe again in the next view.
+- A peer with a covering L-QC serves that proof first. An exact exit ends the probe, unverified
+  and without credit to the peer. If the chain remains full, the validator can probe again in the
+  next view.
 - A pending local L-QC assembly suppresses the probe.
 
 Choose a horizon that fits the incoming transfer and any choices already stored. Recovery
@@ -609,10 +610,10 @@ it again.
 
 An artifact is worth verifying while some state reads its view. Equivocation claims and leader
 pools read proposals, votes, and novotes down to the retention floor, which an L-QC does not
-raise. Only a live view collects nullify shares. A nullification of a retired view matters while
-a proposal for the current view skips that view. A V-QC of a retired view matters while a proposal
-can build on it, something names it, or a request waits for it. An L-QC matters above the signing
-floor.
+raise. Only a live view collects nullify shares. An exit of a retired view matters while it is the
+one the node asks for to [close a gap](#catching-up-from-a-later-exit). A V-QC also matters while
+a proposal can build on it or something names it. An L-QC matters above the signing floor. A
+message that its signer's share would lose at once is not verified.
 
 Observation order determines which competing messages a pool keeps. If the validator verifies
 two different proposals from the leader before reserving a [direct vote](#direct-vote), it
@@ -881,11 +882,100 @@ vote. Only designated votes contribute to the selected leader's tips and payment
    immutable transcript.
 2. Forward the first new V-QC for a view. A larger certificate for that view can still become
    the parent of a proposal. Attach it to that proposal if the broadcast covers another ID.
+   An exit of a later view waits as a volatile record until the node reaches that view. Only the
+   V-QC of a finality floor is forwarded early. An exit of a view the node skipped is not
+   forwarded.
 3. A valid V-QC or nullification exits the current view. If a validator can still vote when
    the V-QC arrives, reserve the second-route vote before advancing.
-4. `Change::ViewAdvanced` advances one view. Reset the current timers and volatile work,
-   retain the exit and necessary parent evidence, arm the next timer, and schedule the
+4. `Change::ViewAdvanced` enters the view after the exit. Reset the current timers and volatile
+   work, retain the exit and necessary parent evidence, arm the next timer, and schedule the
    local leader if due. Process queued future exits one view at a time.
+
+#### Catching up from a later exit
+
+A node is **stranded** when it holds an exit of a later view but none for its own, and no L-QC is
+about to move it. It then always has one request open for its own exit. The request leaves with
+the verdict that stranded the node and waits for no timer or journal acknowledgement.
+
+Peers retire an exit some views after they leave its view, and each sets its own `W`, so the
+request may have no answer. A covering L-QC would also answer it, but may need this node's own
+vote. The node therefore does not depend on the answer. Once it voted or timed out in its view, it
+has nothing left to sign there and enters the view of the furthest exit it verified. Because it
+waits for its own vote or timeout, an exit that arrives out of order costs no vote.
+
+Leaving a view, repairing a gap, and choosing an anchor share three durable facts:
+
+- The current view `c`.
+- The anchor `a`: the view of the V-QC the node builds on, or zero for an opening base.
+- The views the node proved nullified, as two runs around one gap. The current run `[s, c)` ends at
+  the current view. The earlier run `[b, e)` ends where the gap `[e, s)` starts. Once the gap is
+  proven nullified, the runs are one again, `[b, c)`.
+
+| Transition | When | `c` | `a` | Nullified views |
+| --- | --- | --- | --- | --- |
+| `ViewAdvanced`, nullification | The exit of `c` is forwarded | `c + 1` | | The current run grows by `c` |
+| `ViewAdvanced`, V-QC | The exit of `c` is forwarded. If this node can still vote for its leader and the vote fits, it is reserved first | `c + 1` | `c` | The gap is `[c, c + 1)` |
+| `ViewSkipped` | The node is stranded and voted or timed out. `x` is the view of the furthest exit | `x` | | The gap is `[c, x)` |
+| `RunExtended` | The current run reaches further down than recorded, and reaches the V-QC or base of `p` | | `p` | `s <= p + 1` |
+| `FinalityFloorAdvanced` | An L-QC of `v >= c` | `v + 1` | `v` | None |
+
+A new gap keeps the current run as the earlier one. A skip while an older gap above the anchor is
+still open keeps the run below that gap instead, because it reaches down to the anchor. The older
+gap then grows to the new end, and the run between the two is proven again while peers still
+retain its exits.
+
+They keep these invariants:
+
+- **The node signs a consensus message only in its current view.** `ViewSkipped` enters `x` with
+  its exit retained, and the node leaves `x` like any other view. A vote it casts there comes
+  after the entry, so a closing view fences DA votes first, and an own message is outstanding
+  only for a view from the retired one through `c`. Whatever exits arrive in between, each vote
+  is paid for by an entry that retired older messages.
+- **The node signs nothing in a view it skipped.** The entry marks the skipped views exited,
+  also after a restart. It adds only silence, and a quorum counts signatures.
+- **The node builds or votes on a parent of view `p` only if `s <= p + 1`.** This is the rule
+  every proposal passes. A nullification of the view just below the current run extends it.
+- **Only a skip opens a gap above the anchor, `s > a + 1`.** The node then abstains, and its
+  novote and nullify share count like any other. With `n = 6`, four votes and this novote make
+  a V-QC. The gap ends with the next exit through a V-QC, an L-QC, or a completed repair.
+- **A repair needs only the exit of `s - 1`, and only views of the gap.** The node asks for one
+  view at a time and admits no other proof of a retired view. A nullification moves `s` down by
+  one, and at `e` the earlier run joins without another request. Peers have long retired those
+  exits. A V-QC is a later anchor and ends the repair.
+- **What the node proved outlives its evidence.** The certificates of a repair stay volatile and
+  are not forwarded, since the peers that served them hold them. `RunExtended` records the
+  result, so it survives any number of later nullified views and a restart. A restart repeats an
+  unfinished repair.
+
+A skip does not move the finality floor. An exit on a predecessor the epoch did not adopt still
+ends its view, but the node neither votes for it nor builds on it.
+
+An exit further ahead than the future-view horizon tells the node only how far the committee
+got. The node parks the furthest one outside the artifact cache and derives nothing from it until
+it reaches its view, by a skip or view by view. It then admits the exit like any verified
+certificate, also if it already holds another exit of that view. A node that lags further than the
+horizon can therefore miss exits that reached it, and skips them. A verified exit that leaves the
+cache to make room for another one is parked the same way.
+
+##### Epochs that cannot recover
+
+Finality needs `2f + 1` correct nodes that can vote for the same proposal. Peers serve the exits
+of their last `W` views, and a proposal that skips views comes with the V-QC it builds on. The
+following leaves an epoch without another V-QC if it happens before the messages of all correct
+nodes arrive in time again:
+
+- More than `2f` correct nodes skipped views and every peer retired the exits before they
+  fetched them, or fetched them again after a second skip.
+- More than `W` views were nullified in a row, and no correct node ever leads that can propose on a
+  parent `2f + 1` correct nodes vote for. A leader must prove every view above its own latest V-QC,
+  or above the epoch's base, nullified. One that skipped such a view does not propose. A voter must
+  prove every view above the proposal's parent nullified. One that holds only a V-QC of such a view
+  does not vote. Nobody serves the missing nullifications anymore.
+
+The default rotation contains all validators and avoids the second case. If at most `2f` correct
+nodes lack a proof of the views above their own V-QC, the others include a leader whose V-QC is
+the latest among them, and they all vote for its proposal. An explicit `LeaderSchedule` with few
+distinct leaders may leave out every such node.
 
 #### Catching up from a covering L-QC
 
@@ -901,7 +991,8 @@ epoch while Marshal recovers the missing records for delivery.
 
 With at most `f` faulty or unavailable participants, the remaining validators can produce
 a covering L-QC. The retention floor still advances when more participants are unavailable.
-A node that missed the retired exits may then be unable to catch up.
+A node that missed the retired exits then returns through a later exit, and its messages let
+finality resume.
 
 ### Leader finality
 
@@ -1193,8 +1284,13 @@ peer from creating a growing backlog.
   leader blocks, one nullification, and one unnamed V-QC per validator. Each signer has at most
   eight early messages. A finality pool holds at most two unsettled votes per signer, however
   many certificates carry them.
-- `ResourceLimits` bounds cached and future artifacts, finality pools, forwarding history, and
-  the outbox. Profile validation reserves capacity for the live view set and quorum evidence.
+- `ResourceLimits` bounds cached and future artifacts, finality pools, and the outbox. Profile
+  validation reserves capacity for the live view set and quorum evidence.
+- A node forwards at most one V-QC and one nullification per view it retains, and beyond its
+  current view only the V-QC of a finality floor. Later exits within the future-view horizon wait
+  among the bounded future artifacts. Outside that cache the node parks one verified exit, the
+  furthest, with the at most `n` votes its verification expanded, but without pools or claims.
+  What it proved about skipped views is two runs of views.
 - Accountability claims expire with the view and certified-height windows. Producer claims
   use first-in, first-out eviction at the artifact limit. At most `n` identities can be
   quarantined.
@@ -1253,11 +1349,16 @@ A leader block in an observed or recovered V-QC or L-QC can also supply a certif
 chain with `d = 0`, even when `e > 0`. A node can therefore install the certificate after
 missing the original proposal.
 
+A request and its fetch stay open until the core no longer needs an answer. The core refuses an
+answer that is invalid, or one that is valid but useless to it, such as a proof that names another
+predecessor. The resolver then asks other peers under the same request, and only an invalid
+answer counts against its sender. An answer without room in admission is held and offered again.
+
 The resolver serves the highest durable DA certificate per chain. It receives the initial
 set at startup and new ones after acknowledgement. Queued updates keep the highest per
-chain. Adjacent `Retain` and `Prune` commands can collapse to their final effect without
-crossing other commands. The core supplies the prune floor and retained proofs at startup
-and subsequent floor advances directly.
+chain. Queued `Retain` and `Prune` commands collapse to their final effect and go before queued
+jobs. A request that ends while it is still queued leaves nothing behind. The core supplies the
+prune floor and retained proofs at startup and subsequent floor advances directly.
 
 Each retained proof shares its encoded response after the first request. Decoding, uncached
 encoding, and local result construction share a worker pool bounded by the configured

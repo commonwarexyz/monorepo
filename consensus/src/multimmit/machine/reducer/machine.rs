@@ -466,10 +466,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .map_err(|_| ReplayError::Transition(TransitionReason::ChainState))?;
         }
         machine.durable.signing_reservations = machine.durable.state.signing_reservations();
-        let proposal_anchor = machine.durable.state.proposal_anchor_view();
-        machine.views.restore_proposal_frontier(
-            proposal_anchor,
-            machine.durable.state.proposal_nullified_through,
+        machine.views.observe_nullified(
+            machine.durable.state.nullified.clone(),
+            machine.durable.state.view,
         );
 
         // Local artifacts and pending signing requests both hold producer headers and DA
@@ -885,12 +884,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Returns the number of nullifications retained above the proposal anchor.
     pub(crate) fn nullification_suffix(&self) -> u64 {
-        let anchor = self.durable.state.proposal_anchor_view();
-        self.durable
-            .state
-            .proposal_nullified_through
-            .get()
-            .saturating_sub(anchor.get())
+        let state = &self.durable.state;
+        let from = state
+            .nullified
+            .reach()
+            .max(state.proposal_anchor_view().next());
+        state.view.get().saturating_sub(from.get())
     }
 
     /// Returns the number of artifacts pinned by durable safety state.
@@ -1199,7 +1198,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             retained_artifact_references: self.durable.artifact_references.len(),
             nullification_suffix: self.nullification_suffix(),
             view_records: self.views.retained_records(),
-            resolution_jobs: self.resolution.len(),
+            resolution_jobs: self.resolution.views.len(),
             chain_progress,
             pools: self.finality.pools(),
             finality,

@@ -12,18 +12,23 @@ use crate::{
         machine::{
             chain::ChainState,
             durability::{ProposalParent, ProposalRequest, SignRequest},
+            resolution::ViewRequirement,
             util::Drive,
             vote_body::{VoteBodyPass, VoteBodyProgress, VoteBuild, VoteBuilds},
         },
         scheme::Scheme,
         types::{
-            Anchor, BlockRef, ChainProposal, CodecConfig, LeaderBlock, SignedLeaderBlock, VoteBody,
+            Anchor, Artifact, BlockRef, ChainProposal, CodecConfig, LeaderBlock, SignedLeaderBlock,
+            VoteBody,
         },
     },
     types::{Round, View},
 };
 use commonware_cryptography::{Digest, Hasher};
 use std::{mem::take, sync::Arc};
+
+/// The view of a proposal parent and its V-QC, or `None` for a parent the epoch opened with.
+type ProvenAnchor<'a, S, D> = (View, Option<&'a Arc<Artifact<S, D>>>);
 
 /// The in-flight construction of this node's regular signing request for one view.
 pub(super) enum RegularSignPass<S: Scheme, D: Digest> {
@@ -90,7 +95,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         chain: &ChainState<S, D>,
         budget: usize,
     ) -> Result<RegularSignDrive<S, D>, ViewError> {
-        if !self.can_sign_regular(view) {
+        if !self.undecided(view) {
             self.discard_regular_sign_pass();
             return Ok(Drive::idle());
         }
@@ -134,8 +139,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         Ok(drive)
     }
 
-    /// Returns whether this node can still sign its proposal or vote for `view`.
-    fn can_sign_regular(&self, view: View) -> bool {
+    /// Returns whether this node is a validator that can still vote, abstain or time out in
+    /// `view`.
+    pub(crate) fn undecided(&self, view: View) -> bool {
         self.me.is_some() && self.can_vote(view)
     }
 
@@ -151,7 +157,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     /// It shares [`Self::drive_regular_sign_request`]'s conditions: this node can still sign, no
     /// pass for the view is in flight, and the view holds a valid proposal, so the pass is a vote.
     pub(crate) fn vote_pass_begins(&self, view: View) -> Result<bool, ViewError> {
-        Ok(self.can_sign_regular(view)
+        Ok(self.undecided(view)
             && !self.regular_pass_in_flight(view)
             && self.valid_proposal(view)?.is_some())
     }
@@ -330,7 +336,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .select_anchor(view)
             .cloned()
             .ok_or(ViewError::MissingParent)?;
-        if !self.gap_is_nullified(parent.view, view) {
+        if !self.gap_is_nullified(parent.view) {
             return Ok(None);
         }
 
@@ -493,7 +499,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             return Ok(None);
         };
         if parent.view >= view
-            || !self.gap_is_nullified(parent.view, view)
+            || !self.gap_is_nullified(parent.view)
             || !self.proposal_extends(block, parent)?
         {
             return Ok(None);
@@ -534,77 +540,68 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         Ok(true)
     }
 
-    /// Returns whether every view strictly between `parent` and `child` was nullified.
+    /// Returns whether every view strictly between `parent` and the current view is nullified.
     ///
-    /// A proposal may only skip views that provably could not have finalized. Retirement drops the
-    /// live nullification records, so the forwarded set answers for retired views. A machine
-    /// leaves a view only after durably forwarding its exit proof, so that set witnesses every
-    /// view this node has passed.
-    pub(crate) fn gap_is_nullified(&self, parent: View, child: View) -> bool {
-        self.first_missing_nullification(parent, child).is_none()
+    /// A proposal may only skip views that provably could not have finalized. A missing
+    /// nullification only makes the node abstain and fetch it.
+    pub(crate) fn gap_is_nullified(&self, parent: View) -> bool {
+        !self.nullified.open_above(parent)
     }
 
     /// Returns whether `view` is known to be nullified.
     pub(crate) fn has_nullification(&self, view: View) -> bool {
-        view > self.proposal_anchor_view && view <= self.proposal_nullified_through
+        self.nullified.contains(view, self.current) || self.nullification_recorded(view)
+    }
+
+    /// Returns whether `view` is live and holds a nullification.
+    pub(super) fn nullification_recorded(&self, view: View) -> bool {
+        self.forwarded_nullifications.contains(&view)
             || self
                 .entry(view)
                 .is_some_and(|entry| entry.nullification.records.is_some())
-            || self.forwarded_nullifications.contains(&view)
     }
 
-    /// Returns the lowest unresolved skipped view required by a proposal parent.
+    /// Returns the evidence this node lacks to act in its current view: an exit of the view just
+    /// below the nullified run, if the run must reach further down.
     ///
-    /// Incoming proposals always participate. The selected local anchor participates only with
-    /// `include_local_anchor`, set when the caller can propose in this view. Followers leave it
-    /// out to avoid speculative resolver work.
-    pub(crate) fn missing_nullification(
-        &self,
-        child: View,
-        include_local_anchor: bool,
-    ) -> Option<View> {
-        self.candidate_parents(child, include_local_anchor)
-            .filter_map(|parent| self.first_missing_nullification(parent, child))
-            .min()
-    }
-
-    /// Returns whether a candidate parent for `child` skips `view`, whose nullification is missing.
-    ///
-    /// `include_local_anchor` means what it does in [`Self::missing_nullification`].
-    pub(crate) fn skips(&self, view: View, child: View, include_local_anchor: bool) -> bool {
-        view < child
-            && !self.has_nullification(view)
+    /// The run must reach the parent this validator builds on. Only a node that skipped views
+    /// falls short of that. A nullification extends the run, and a V-QC is a later parent, so
+    /// either will do. The run must also reach the parent a verified proposal of the view names,
+    /// and there only a nullification helps.
+    pub(crate) fn missing_exit(&self) -> Option<(View, ViewRequirement)> {
+        let view = self.nullified.reach().previous()?;
+        let repairs = self.me.is_some()
             && self
-                .candidate_parents(child, include_local_anchor)
-                .any(|parent| parent < view)
+                .select_anchor(self.current)
+                .is_some_and(|parent| parent.view < view);
+        if repairs && !self.parents_by_view.contains_key(&view) {
+            return Some((view, ViewRequirement::Exit));
+        }
+        (repairs || self.named_parents(self.current).any(|parent| parent < view))
+            .then_some((view, ViewRequirement::Nullification))
     }
 
-    /// Returns the views of the parents a proposal in `child` may build on: those its verified
-    /// proposals name, and the selected local anchor when asked for.
-    fn candidate_parents(
-        &self,
-        child: View,
-        include_local_anchor: bool,
-    ) -> impl Iterator<Item = View> + '_ {
-        let local = include_local_anchor
-            .then(|| self.select_anchor(child))
-            .flatten();
+    /// Returns the parent this node would build on in its current view, if every view after it is
+    /// nullified.
+    pub(crate) fn proven_anchor(&self) -> Option<ProvenAnchor<'_, S, D>> {
+        self.select_anchor(self.current)
+            .filter(|parent| self.gap_is_nullified(parent.view))
+            .map(|parent| {
+                let proof = match &parent.proof {
+                    ParentProof::Vqc(certificate) => Some(certificate.arc()),
+                    ParentProof::Genesis => None,
+                };
+                (parent.view, proof)
+            })
+    }
+
+    /// Returns the views of the parents the verified proposals of `child` name.
+    fn named_parents(&self, child: View) -> impl Iterator<Item = View> + '_ {
         self.entry(child)
             .into_iter()
             .flat_map(|entry| entry.proposals.iter())
             .filter_map(|(_, record)| self.parents.get(&record.value.get().block().parent()))
-            .chain(local)
             .map(|parent| parent.view)
-    }
-
-    fn first_missing_nullification(&self, parent: View, child: View) -> Option<View> {
-        // A parent at the last representable view precedes no child, so it is its own gap.
-        let Some(first) = parent.get().checked_add(1) else {
-            return Some(parent);
-        };
-        (first..child.get())
-            .map(View::new)
-            .find(|view| !self.has_nullification(*view))
     }
 
     /// Returns each chain's tip in the anchor a proposal in `view` would build on. The anchor is

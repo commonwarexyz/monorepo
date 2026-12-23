@@ -3,7 +3,6 @@
 use super::{
     machine::{DaOrder, Machine, ViewCertificates},
     persistence::DeferredRelease,
-    store::ArtifactState,
 };
 use crate::{
     Viewable,
@@ -16,7 +15,7 @@ use crate::{
             durability::{Change, DurableEffect, EffectId, SendRequest, SignEffect, SignRequest},
             finality::FinalityOutput,
             input::StepError,
-            resolution::{ResolutionJob, ViewRequirement},
+            resolution::{Refusal, ResolutionJob, ViewRequirement},
             scheduler::{Budget, DA_VOTE_RUN, ProtocolComponent, WorkKey},
             verification::Observation,
         },
@@ -27,7 +26,7 @@ use crate::{
 };
 use commonware_cryptography::Hasher;
 use core::mem::take;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// Proposal and vote-body pass steps covered by one core credit.
 ///
@@ -147,10 +146,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     pub(super) fn drive_finality_component(&mut self) -> WorkResult<S, H::Digest> {
         let mut capabilities = Capabilities::new();
-        if let Some((view, requirement)) = self.floor_resolution() {
+        if let Some(view) = self.floor_probe() {
             // A probe still in flight from a previous view also covers this turn.
             self.resolution.floor_probe_view = self.durable.state.view;
-            if let Some(job) = self.request_proof(view, requirement)? {
+            if let Some(job) = self.request_proof(view, ViewRequirement::FloorProbe)? {
                 capabilities.push(Capability::Resolver(ResolverCommand::Resolve(job)));
             }
         }
@@ -424,14 +423,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     pub(super) fn drive_view_component(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {
         let mut capabilities = self.views.take_capabilities();
-        if let Some(view) = self.gap_request() {
-            if matches!(
-                self.resolution.requirement(view),
-                Some(ViewRequirement::Exit | ViewRequirement::FloorProbe)
-            ) {
+        for (view, proof) in self.resolution.views.take_held() {
+            self.observe_view_proof(view, proof)?;
+        }
+        self.retract_unneeded_resolutions();
+        if let Some((view, requirement)) = self.gap_request() {
+            if self
+                .resolution
+                .requirement(view)
+                .is_some_and(|open| open != requirement)
+            {
                 self.cancel_resolution(view);
             }
-            if let Some(job) = self.request_proof(view, ViewRequirement::Nullification)? {
+            if let Some(job) = self.request_proof(view, requirement)? {
                 capabilities.push(Capability::Resolver(ResolverCommand::Resolve(job)));
             }
         }
@@ -439,6 +443,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let status = self.drive_votes(budget, &mut capabilities)?;
         if status != WorkStatus::Complete {
             return Ok((status, capabilities));
+        }
+        if let Some(change) = self.next_run_extension() {
+            capabilities.extend(self.reserve_change(change)?);
+            return Ok((WorkStatus::Requeue, capabilities));
         }
         let status = self.drive_certificates(budget, &mut capabilities)?;
         if status != WorkStatus::Complete {
@@ -529,82 +537,119 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         })
     }
 
-    /// Stages the current view's exit, or the forwarding it waits on.
+    /// Leaves the current view through its own exit. Without one, enters the view of the furthest
+    /// exit once this node is done with its own, or asks for the exit when the committee has left
+    /// the view.
+    ///
+    /// This is the only place that decides how to leave a view. It runs after every change to the
+    /// view state, so a node that cannot act in its view always has a request open.
     fn drive_exit(
         &mut self,
         budget: &mut Budget,
         capabilities: &mut Capabilities<S, H::Digest>,
     ) -> Result<WorkStatus, StepError> {
-        // The exit reads the durable forwarding fact for the current view, and a staged change
+        // The exit reads the durable forwarding fact of the view it proves, and a staged change
         // applies to durable state immediately. Deriving the exit again after staging that fact
         // keeps the committee's next leader from waiting for another service cycle, and puts
         // both events in one persistence range.
         loop {
-            let held = self
-                .durable
-                .state
+            let current = self.durable.state.view;
+            self.admit_parked_exit()?;
+            capabilities.extend(self.take_quarantine());
+            let state = &self.durable.state;
+            let exit = state
                 .forwarded_vqcs
-                .get(&self.durable.state.view)
-                .or_else(|| {
-                    self.durable
-                        .state
-                        .forwarded_nullifications
-                        .get(&self.durable.state.view)
-                })
+                .get(&current)
+                .or_else(|| state.forwarded_nullifications.get(&current))
                 .cloned();
-            let derived = held.is_some();
-            if let Some(exit) =
-                held.and_then(|proof| self.views.exit(self.durable.state.view, proof))
-            {
-                if let Some(leader) = exit.rescue {
-                    let body = self.chain.vote_body::<H>(&leader)?;
+            if let Some(exit) = exit {
+                // The vote helps the leader finalize. The node leaves without it when it does not
+                // fit.
+                if let Some(leader) = self.views.rescue(&exit) {
+                    let body = self.chain.vote_body::<H>(leader)?;
                     if self.try_reserve_sign(
                         DurableEffect::sign(SignRequest::Vote(body)),
                         capabilities,
                     )? {
                         return Ok(WorkStatus::Requeue);
                     }
-                } else {
-                    let proof = exit.proof.id::<H>();
-                    let next = self
-                        .durable
-                        .state
-                        .view
-                        .get()
-                        .checked_add(1)
-                        .ok_or(StepError::IdentifierExhausted)?;
-                    let floor = self
-                        .retention_floor_at(View::new(next))
-                        .max(self.durable.state.retired_view);
-                    let retired = self.obligations_retired_by_advance(
-                        floor,
-                        self.durable.state.view,
-                        exit.proof.as_ref(),
-                    );
-                    capabilities.extend(self.reserve_change(Change::ViewAdvanced {
-                        proof,
-                        floor,
-                        retired_publications: retired,
-                    })?);
-                    capabilities.extend(self.forward_unplaced_certificates());
-                    return Ok(WorkStatus::Requeue);
                 }
+                let next = current
+                    .get()
+                    .checked_add(1)
+                    .ok_or(StepError::IdentifierExhausted)?;
+                let floor = self
+                    .retention_floor_at(View::new(next))
+                    .max(self.durable.state.retired_view);
+                let retired = self.obligations_retired_by_advance(floor, current, &exit);
+                capabilities.extend(self.reserve_change(Change::ViewAdvanced {
+                    proof: exit.id::<H>(),
+                    floor,
+                    retired_publications: retired,
+                })?);
+                capabilities.extend(self.forward_unplaced_certificates());
+                return Ok(WorkStatus::Requeue);
             }
 
-            let Some(change) = self.next_artifact_forwarding(None)? else {
-                return Ok(WorkStatus::Complete);
+            // Only the exit itself, or the view it exits, unblocks the derivation above. Any other
+            // forwarding ends the cycle.
+            let unblocks = if let Some(change) = self.next_artifact_forwarding(None)? {
+                let exits = matches!(&change, Change::ArtifactForwarded { artifact, .. }
+                    if artifact.view() == Some(current));
+                capabilities.extend(self.reserve_change(change)?);
+                exits
+            } else {
+                if !self.stranded() {
+                    return Ok(WorkStatus::Complete);
+                }
+                if self.views.undecided(current) || !self.skip_to_exit(capabilities)? {
+                    let request = self.request_proof(current, ViewRequirement::Exit)?;
+                    capabilities.extend(
+                        request.map(|job| Capability::Resolver(ResolverCommand::Resolve(job))),
+                    );
+                    return Ok(WorkStatus::Complete);
+                }
+                true
             };
-
-            // Only the current view's proof unblocks the derivation above, and only while that
-            // pass held none. Any other forwarding ends the cycle.
-            let unblocks = !derived
-                && matches!(&change, Change::ArtifactForwarded { artifact, .. }
-                    if artifact.view() == Some(self.durable.state.view))
-                && budget.try_spend(1);
-            if !self.stage_forwarding(change, capabilities)? || !unblocks {
+            if !unblocks || !self.has_persistence_capacity() || !budget.try_spend(1) {
                 return Ok(WorkStatus::Requeue);
             }
         }
+    }
+
+    /// Enters the view of the furthest exit this node verified and returns whether it did.
+    ///
+    /// Peers may have retired the exit of the current view, and how long they keep one is their own
+    /// setting, so a stranded node does not wait for the answer to its request. It waits only until
+    /// it voted or timed out. An exit that arrives out of order therefore costs no vote.
+    ///
+    /// The node enters the view of the exit and not the one after it. It then leaves that view as
+    /// it leaves any other, so whatever it signs there it signs in its current view, after the
+    /// entry retired the duties below the new floor.
+    fn skip_to_exit(
+        &mut self,
+        capabilities: &mut Capabilities<S, H::Digest>,
+    ) -> Result<bool, StepError> {
+        let exit = Arc::clone(
+            self.views
+                .later_exit()
+                .expect("a stranded node must hold a later exit"),
+        );
+        self.make_room_for_view_proof(false)?;
+        if self.view_proof_artifact_slots() == 0 {
+            return Ok(false);
+        }
+        self.validate_self_admission(&exit, None)?;
+        let view = exit.view().expect("an exit must have a view");
+        let floor = self
+            .retention_floor_at(view)
+            .max(self.durable.state.retired_view);
+        capabilities.extend(self.reserve_change(Change::ViewSkipped {
+            exit,
+            floor,
+            retired_publications: self.obligations_retired_by_floor(floor),
+        })?);
+        Ok(true)
     }
 
     /// On entry to the current view, forwards each certified-only chain's unplaced DA certificate,
@@ -700,25 +745,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .unwrap_or_else(View::zero)
     }
 
-    /// Returns whether this node holds an exit for a view above the one it can act in.
-    ///
-    /// Views advance one durable exit at a time, so a certificate above the current view proves
-    /// the committee left views whose exit proofs every peer has already retired. Ordinary
-    /// advance can never close that gap. Only a covering L-QC can.
-    pub(super) fn stranded(&self) -> bool {
+    /// Returns whether the committee left the view this node is in while the node holds nothing
+    /// that lets it follow: it verified an exit of a later view and holds none for its own, and no
+    /// L-QC is about to move it.
+    pub(crate) fn stranded(&self) -> bool {
         let current = self.durable.state.view;
-        if self.durable.state.vqc_forwarded(current)
-            || self.durable.state.nullification_forwarded(current)
-        {
-            return false;
-        }
-        let beyond = |exits: &BTreeMap<View, Arc<Artifact<S, H::Digest>>>| {
-            exits
-                .last_key_value()
-                .is_some_and(|(view, _)| *view > current)
-        };
-        beyond(&self.durable.state.forwarded_vqcs)
-            || beyond(&self.durable.state.forwarded_nullifications)
+        self.views.later_exit().is_some()
+            && !self.views.holds_exit(current)
+            && self
+                .finality
+                .signing_floor_candidate(self.signing_floor_view())
+                .is_none_or(|proof| proof.view().is_some_and(|view| view < current))
     }
 
     /// Returns the view whose resolution could raise a lagging finality floor.
@@ -726,22 +763,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// No peer pushes an L-QC, so resolution is the only way a node without finality for a leader
     /// learns the outcome.
     ///
-    /// A stranded node holds exits above the view it can act in and none for that view. It asks for
-    /// the current view because its own store cannot answer and any peer whose finality passed that
-    /// view serves a covering L-QC. It probes until the resolution lands, even while a local
-    /// aggregate is pending, because that aggregate may wait on verification work the node cannot
-    /// complete while stranded.
-    ///
-    /// Otherwise the node probes once per view when the floor lags beyond the future-view horizon
-    /// or an ordinary chain has run out of carry room. An aggregate already assembling locally can
-    /// advance the floor without a round trip, so it suppresses the probe.
-    fn floor_resolution(&self) -> Option<(View, ViewRequirement)> {
+    /// The node probes once per view when the floor lags beyond the future-view horizon or an
+    /// ordinary chain has run out of carry room. An aggregate already assembling locally can
+    /// advance the floor without a round trip, so it suppresses the probe. A stranded node already
+    /// asks for its view's exit, and a peer with a higher floor answers that with the same L-QC.
+    fn floor_probe(&self) -> Option<View> {
         let floor = self.signing_floor_view();
-        if self.finality.signing_floor_candidate(floor).is_some() {
+        if self.finality.signing_floor_candidate(floor).is_some() || self.stranded() {
             return None;
-        }
-        if self.stranded() {
-            return Some((self.durable.state.view, ViewRequirement::Exit));
         }
         let current = self.durable.state.view;
         let lagging = current.get().saturating_sub(floor.get())
@@ -753,8 +782,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         {
             return None;
         }
-        let next = View::new(floor.get().checked_add(1)?);
-        Some((next, ViewRequirement::FloorProbe))
+        Some(View::new(floor.get().checked_add(1)?))
     }
 
     pub(crate) fn next_finality_floor_change(&self) -> Option<Change<S, H::Digest>> {
@@ -772,11 +800,20 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         })
     }
 
+    /// Returns the forwarding of the next certificate that is due.
+    ///
+    /// Beyond the current view only the V-QC of a finality floor is due, because the floor moves
+    /// the node past it: `required` when an assembled L-QC needs its own, or the pending floor's.
     pub(super) fn next_artifact_forwarding(
         &mut self,
         required: Option<&Lqc<S, H::Digest>>,
     ) -> Result<Option<Change<S, H::Digest>>, StepError> {
-        let Some(artifact) = self.views.next_forward() else {
+        let target = required.map(Viewable::view).or_else(|| {
+            self.finality
+                .signing_floor_candidate(self.signing_floor_view())?
+                .view()
+        });
+        let Some(artifact) = self.views.next_forward(self.durable.state.view, target) else {
             return Ok(None);
         };
         if required.is_some_and(|required| {
@@ -785,16 +822,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }) {
             return Ok(None);
         }
+        self.forwarding(artifact)
+    }
+
+    /// Returns the change that forwards `artifact`, or `None` while its publication does not fit.
+    fn forwarding(
+        &self,
+        artifact: Arc<Artifact<S, H::Digest>>,
+    ) -> Result<Option<Change<S, H::Digest>>, StepError> {
         let effect = DurableEffect::broadcast(Arc::clone(&artifact));
         let retired = self
             .obligations_retired_by_exit(artifact.view().expect("an exit proof must have a view"));
         if !self.effect_fits(&effect, 0, &retired)? {
             return Ok(None);
-        }
-        if self.durable.state.forwarded_count()
-            >= self.profile.resources().max_forwarded_certificates()
-        {
-            return Err(StepError::ForwardingHistoryFull);
         }
         Ok(Some(Change::ArtifactForwarded {
             publication: self.next_effect_id()?,
@@ -915,48 +955,50 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             == Some(height.get())
     }
 
-    /// Returns whether this node leads the view it is in.
-    pub(super) fn leads_current_view(&self) -> bool {
-        matches!(self.profile.role(), Role::Validator(me)
-            if me == self.profile.protocol().leader(self.durable.state.view))
+    /// Returns the evidence this node lacks to act in its view, if any. The signing floor needs
+    /// none below it.
+    pub(in crate::multimmit::machine) fn gap_request(&self) -> Option<(View, ViewRequirement)> {
+        let floor = self.signing_floor_view();
+        self.views.missing_exit().filter(|(view, _)| *view > floor)
     }
 
-    fn gap_request(&self) -> Option<View> {
-        self.views
-            .missing_nullification(self.durable.state.view, self.leads_current_view())
-            .filter(|view| *view > self.signing_floor_view())
+    /// Returns the change that records how far down the nullified run reaches, once it reaches the
+    /// parent this node builds on and durable state does not show that yet.
+    ///
+    /// The evidence leaves with its views, so the result must be durable. A repair under way is
+    /// repeated after a restart.
+    fn next_run_extension(&self) -> Option<Change<S, H::Digest>> {
+        let state = &self.durable.state;
+        let previous = state.proposal_anchor_view();
+        let nullified = self.views.nullified();
+        if *nullified == state.nullified && !state.nullified.open_above(previous) {
+            return None;
+        }
+        let (view, anchor) = self.views.proven_anchor()?;
+        Some(Change::RunExtended {
+            anchor: anchor.filter(|_| view > previous).cloned(),
+            nullified: nullified.clone(),
+        })
     }
 
     /// Returns whether the machine still needs evidence crossing the requested view.
-    pub(super) fn resolution_needed(&self, view: View) -> bool {
-        !self.has_exit_for(view) || self.floor_resolution() == Some((view, ViewRequirement::Exit))
-    }
-
-    fn has_exit_for(&self, view: View) -> bool {
-        self.store.by_view.get(&view).is_some_and(|ids| {
-            ids.iter()
-                .filter_map(|id| self.store.artifacts.get(id))
-                .any(|entry| {
-                    matches!(entry.state, ArtifactState::Ready)
-                        && matches!(
-                            entry.artifact.as_ref(),
-                            Artifact::Nullification(_) | Artifact::Vqc(_)
-                        )
-                })
-        })
+    pub(super) fn exit_needed(&self, view: View) -> bool {
+        view >= self.durable.state.view && !self.views.holds_exit(view)
     }
 
     fn proof_needed(&self, view: View, requirement: ViewRequirement) -> bool {
         match requirement {
-            ViewRequirement::Nullification => self.gap_request() == Some(view),
-            ViewRequirement::Exit => self.resolution_needed(view),
+            ViewRequirement::Nullification => self.gap_request() == Some((view, requirement)),
+            ViewRequirement::Exit => {
+                self.exit_needed(view) || self.gap_request() == Some((view, requirement))
+            }
             // The per-view throttle limits issuance, not the lifetime of a slow fetch.
             ViewRequirement::FloorProbe => view > self.signing_floor_view(),
         }
     }
 
     pub(super) fn retract_unneeded_resolutions(&mut self) {
-        let views = self.resolution.keys().collect::<Vec<_>>();
+        let views = self.resolution.views.keys().collect::<Vec<_>>();
         for view in views {
             if let Some(requirement) = self.resolution.requirement(view)
                 && !self.proof_needed(view, requirement)
@@ -989,8 +1031,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         // Admit certificates waiting for capacity and those carried by authenticated proofs.
-        for (chain, certificate) in self.resolution.take_held_certificates() {
-            capabilities.extend(self.observe_certificate_resolution(chain, certificate)?);
+        for (chain, certificate) in self.resolution.certificates.take_held() {
+            self.observe_certificate_resolution(chain, certificate)?;
         }
         for (chain, certificate) in take(&mut self.resolution.carried) {
             if self.chain.da.certified_anchor(chain).height() >= certificate.header().height() {
@@ -1027,7 +1069,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .retain(|chain, _| behind.contains(chain));
         let settled = self
             .resolution
-            .certificate_chains()
+            .certificates
+            .keys()
             .filter(|chain| !behind.contains(chain))
             .collect::<Vec<_>>();
         for chain in settled {
@@ -1043,7 +1086,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .state
                 .certified_height(chain)
                 .unwrap_or_default();
-            if let Some(job) = self.resolution.certificate_job(chain) {
+            if let Some(job) = self.resolution.certificates.job(chain) {
                 if job.after() == after {
                     continue;
                 }
@@ -1064,7 +1107,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     pub(super) fn cancel_certificate_resolution(&mut self, chain: ChainId) {
-        if let Some(job) = self.resolution.resolved_certificate(chain) {
+        if let Some(job) = self.resolution.certificates.close(chain) {
             self.resolution.capabilities.push(Capability::Resolver(
                 ResolverCommand::CancelCertificate(job),
             ));
@@ -1072,53 +1115,37 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     pub(super) fn cancel_resolution(&mut self, view: View) {
-        if let Some(job) = self.resolution.resolved(view) {
+        if let Some(job) = self.resolution.views.close(view) {
             self.resolution
                 .capabilities
                 .push(Capability::Resolver(ResolverCommand::Cancel(job)));
         }
     }
 
-    pub(super) fn fail_resolution_verification(
-        &mut self,
-        artifact: ArtifactId<H::Digest>,
-    ) -> Vec<ResolutionJob> {
-        let failed = self.resolution.verification_failed(artifact);
-
-        // A rejected certificate drops its request, and the next drive asks again while the
-        // chain is still behind.
-        let certificates = self.resolution.certificate_verification_failed(artifact);
-        if !failed.is_empty() || !certificates.is_empty() {
-            self.wake_components();
+    /// Refuses the answer `artifact` for every request it was fetched for. Each request stays open.
+    pub(super) fn refuse_answer(&mut self, artifact: ArtifactId<H::Digest>, refusal: Refusal) {
+        for view in self.resolution.views.answered_by(artifact) {
+            self.refuse_view_proof(view, refusal);
         }
-        for job in certificates {
-            self.resolution.capabilities.push(Capability::Resolver(
-                ResolverCommand::RejectCertificate(job),
-            ));
+        for chain in self.resolution.certificates.answered_by(artifact) {
+            self.refuse_certificate(chain, refusal);
         }
-        for job in &failed {
-            self.resolution
-                .capabilities
-                .push(Capability::Resolver(ResolverCommand::Reject(*job)));
-        }
-        failed
     }
 
-    pub(super) fn rearm_failed_resolutions(
-        &mut self,
-        failed: impl IntoIterator<Item = ResolutionJob>,
-    ) -> Result<(), StepError> {
-        for failed in failed {
-            let view = failed.view();
-            if self.proof_needed(view, failed.requirement)
-                && let Some(retry) = self.request_proof(view, failed.requirement)?
-            {
-                self.resolution
-                    .capabilities
-                    .push(Capability::Resolver(ResolverCommand::Resolve(retry)));
-            }
+    pub(super) fn refuse_view_proof(&mut self, view: View, refusal: Refusal) {
+        if let Some(job) = self.resolution.views.reopen(view) {
+            self.resolution
+                .capabilities
+                .push(Capability::Resolver(ResolverCommand::Reject(job, refusal)));
         }
-        Ok(())
+    }
+
+    pub(super) fn refuse_certificate(&mut self, chain: ChainId, refusal: Refusal) {
+        if let Some(job) = self.resolution.certificates.reopen(chain) {
+            self.resolution.capabilities.push(Capability::Resolver(
+                ResolverCommand::RejectCertificate(job, refusal),
+            ));
+        }
     }
 
     pub(super) fn request_resolution(

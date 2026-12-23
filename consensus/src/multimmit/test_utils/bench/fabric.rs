@@ -262,7 +262,9 @@ pub(super) const fn inert(capability: &BenchCapability) -> bool {
             | Capability::Retire(_)
             | Capability::Forward(_)
             | Capability::Resolver(
-                ResolverCommand::Cancel(_) | ResolverCommand::Reject(_) | ResolverCommand::Prune(_)
+                ResolverCommand::Cancel(_)
+                    | ResolverCommand::Reject(..)
+                    | ResolverCommand::Prune(_)
             )
     )
 }
@@ -311,8 +313,7 @@ pub(crate) fn drain_with<H: Hasher<Digest = Digest>, F, P>(
                 Capability::Resolver(ResolverCommand::Resolve(job)) => {
                     let step = machine
                         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-                            job.issued(),
-                            job.view(),
+                            job,
                             resolve(&job),
                         )))
                         .unwrap();
@@ -659,13 +660,9 @@ where
     let step = match capability {
         Capability::Journal(directive) => machine.step(Input::Persisted(directive.job.ack())),
         Capability::Verify(job) => machine.step(Input::Verified(job.all_valid())),
-        Capability::Resolver(ResolverCommand::Resolve(job)) => {
-            machine.step(Input::ResolutionCompleted(ResolutionCompletion::new(
-                job.issued(),
-                job.view(),
-                resolve(&job),
-            )))
-        }
+        Capability::Resolver(ResolverCommand::Resolve(job)) => machine.step(
+            Input::ResolutionCompleted(ResolutionCompletion::new(job, resolve(&job))),
+        ),
         other => unreachable!("completion must receive only scheduled capabilities: {other:?}"),
     }
     .unwrap();

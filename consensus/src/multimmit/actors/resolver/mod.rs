@@ -11,13 +11,16 @@
 //! to answer locally. A floor probe looks for a covering L-QC, so it bypasses local V-QCs and
 //! nullifications. The resolver asks peers for missing proofs and newer DA certificates.
 //!
-//! Codec workers decode each response. The resolver rejects unusable responses immediately.
-//! For a usable response, it sends the voter one result per waiting job. The first rejection
-//! invalidates the delivery. Otherwise the resolver accepts it when the machine cancels the
-//! last job, either because it has the proof or because it can proceed without it.
+//! Codec workers decode each response. The resolver rejects a response that does not answer the
+//! request immediately. Otherwise it sends the voter one result per waiting job. The resolver
+//! accepts the delivery when the machine cancels the last job, either because it has the proof or
+//! because it can proceed without it.
 //!
-//! A bad response can trigger a retry with another peer. The resolver never blocks the sender
-//! because a bad response alone cannot prove a protocol fault to other nodes.
+//! The machine refuses a proof that is invalid or that it cannot use. The job and its fetch stay
+//! open, so the engine retries and spreads the retries over the committee. A faulty peer that
+//! answers first can delay a job but not end it. The resolver never blocks the sender because a
+//! bad response alone cannot prove a protocol fault to other nodes. A proof the machine cannot use
+//! does not count against the sender, since a correct peer can send one.
 //!
 //! # Serving
 //!

@@ -1,6 +1,8 @@
 //! Property tests over generated fault schedules.
 
-use super::fixtures::{Harness, active_machine, digest, role_attestation, symbolic_nullification};
+use super::fixtures::{
+    Harness, TEST_RESOURCES, active_machine, digest, role_attestation, symbolic_nullification,
+};
 use crate::{
     Epochable as _,
     multimmit::{
@@ -66,7 +68,10 @@ fn generated_nullification_suffix_advances_in_order() {
             let priorities = (0..len)
                 .map(|_| u.arbitrary::<u8>())
                 .collect::<arbitrary::Result<Vec<_>>>()?;
-            let (mut machine, _) = Harness::observer().participants(6).start();
+            let (mut machine, _) = Harness::observer()
+                .participants(6)
+                .resources(TEST_RESOURCES.with_max_future_view_distance(5))
+                .start();
             let mut views = (1..=priorities.len())
                 .map(|view| View::new(view as u64))
                 .collect::<Vec<_>>();

@@ -256,7 +256,11 @@ impl Hooks for TestGates {
                 retired_publications: retired,
                 ..
             } => retired.contains(&effect),
-            Change::FinalityFloorAdvanced {
+            Change::ViewSkipped {
+                retired_publications,
+                ..
+            }
+            | Change::FinalityFloorAdvanced {
                 retired_publications,
                 ..
             } => retired_publications.contains(&effect),

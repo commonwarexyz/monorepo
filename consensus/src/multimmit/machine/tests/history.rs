@@ -2,8 +2,8 @@
 //! duplicate reports above the report floor.
 
 use super::fixtures::{
-    Harness, TestMachine, attestation, leader, leader_extending_view_one_vqc, lqc, observe,
-    start_profile, symbolic_nullification, view_messages, view_one_vqc, view_vote, vqc,
+    Harness, TestMachine, attestation, leader, leader_extending_vqc, lqc, observe, start_profile,
+    symbolic_nullification, view_messages, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Viewable as _,
@@ -181,7 +181,7 @@ fn history_is_reported_before_the_finality_floor_retires_the_parent() {
     let (mut machine, _) = start_profile(observer());
     let parent = view_one_vqc(&machine);
     admit(&mut machine, Artifact::Vqc(parent.clone()));
-    let (block, history) = leader_extending_view_one_vqc(&machine, 3, &parent);
+    let (block, history) = leader_extending_vqc(&machine, 3, &parent);
     assert_eq!(
         machine
             .views
@@ -205,7 +205,7 @@ fn parked_verified_lqc_reports_history_before_owner_release() {
     let (mut machine, _) = start_profile(observer());
     let parent = view_one_vqc(&machine);
     admit(&mut machine, Artifact::Vqc(parent.clone()));
-    let (block, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+    let (block, _) = leader_extending_vqc(&machine, 2, &parent);
     let blocker = proposal(&machine, &leader(&machine, 2));
     let _pending = observe(&mut machine, blocker);
     let lqc = certificate(&machine, &block);
@@ -223,7 +223,7 @@ fn history_is_reported_for_a_leader_only_a_vqc_designates() {
     for parent_first in [true, false] {
         let (mut machine, _) = start_profile(observer());
         let parent = view_one_vqc(&machine);
-        let (block, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+        let (block, _) = leader_extending_vqc(&machine, 2, &parent);
         let messages = view_messages(&machine, &block, &[1, 2, 3], &[4, 5]);
         let child = Artifact::Vqc(vqc(&machine, block.clone(), &messages));
         let mut artifacts = [Artifact::Vqc(parent), child];
@@ -281,7 +281,7 @@ fn history_is_reported_again_after_recovery_under_a_smaller_retention() {
 fn history_waits_for_a_late_parent() {
     let (mut machine, _) = start_profile(observer());
     let parent = view_one_vqc(&machine);
-    let (block, _) = leader_extending_view_one_vqc(&machine, 3, &parent);
+    let (block, _) = leader_extending_vqc(&machine, 3, &parent);
     let lqc = certificate(&machine, &block);
     let activities = admit(&mut machine, lqc);
     assert_eq!(finalized(&activities), [key(&block)]);

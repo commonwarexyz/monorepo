@@ -12,6 +12,7 @@ use crate::{
             artifact::Dependency,
             durability::{ReplayError, TransitionReason},
             input::StepError,
+            nullified::NullifiedViews,
             util::drain_prefix,
             view::RetireFloors,
         },
@@ -164,16 +165,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         {
             self.release_durable_artifact(previous.id::<H>())?;
         }
-        self.durable.state.proposal_nullified_through = self
-            .durable
-            .state
-            .proposal_nullified_through
-            .max(certificate.view());
-        self.views.restore_proposal_frontier(
-            certificate.view(),
-            self.durable.state.proposal_nullified_through,
-        );
         Ok(())
+    }
+
+    /// Applies `update` to the durable record of nullified views and to the view state's, which can
+    /// know more. The current view has already moved.
+    pub(crate) fn update_nullified(&mut self, update: impl Fn(&mut NullifiedViews)) {
+        update(&mut self.durable.state.nullified);
+        let mut nullified = self.views.nullified().clone();
+        update(&mut nullified);
+        self.views
+            .observe_nullified(nullified, self.durable.state.view);
     }
 
     /// Retires every view at or below `floor` and records `floor` as the durably retired view.
@@ -238,9 +240,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ///
     /// Equivocation claims and finality pools read proposals, votes and abstentions down to the
     /// retention floor, which an L-QC does not raise. Only a live view collects nullify shares. A
-    /// nullification of a retired view matters only while a proposal of the current view skips that
-    /// view. An L-QC at or below the signing floor proves nothing the floor does not cover. No
-    /// honest peer sends one, because L-QCs only answer requests that end with the floor.
+    /// nullification of a retired view matters only while it is the next evidence this node needs
+    /// to act in its view. An L-QC at or below the signing floor proves nothing the floor does not
+    /// cover. No honest peer sends one, because L-QCs only answer requests that end with the floor.
     pub(super) fn readable(&self, artifact: &Artifact<S, H::Digest>) -> bool {
         let Some(view) = artifact.view() else {
             return true;
@@ -252,12 +254,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             Artifact::Nullify(_) => view > self.durable.state.retired_view,
             Artifact::Nullification(_) => {
                 view > self.durable.state.retired_view
-                    || view > self.signing_floor_view()
-                        && self.views.skips(
-                            view,
-                            self.durable.state.view,
-                            self.leads_current_view(),
-                        )
+                    || self.gap_request().is_some_and(|(gap, _)| gap == view)
             }
             Artifact::Lqc(_) => view > self.signing_floor_view(),
             _ => true,

@@ -393,8 +393,7 @@ mod successor_matrix {
         let certificate = symbolic_vqc(leader.block().clone(), &votes, runner.profile().codec());
         let resolving = runner
             .submit(Input::ResolutionCompleted(ResolutionCompletion::new(
-                resolution.issued(),
-                resolution.view(),
+                resolution,
                 ViewProof::Vqc(Box::new(certificate)),
             )))
             .unwrap();
@@ -511,16 +510,16 @@ mod successor_matrix {
         (runner, reissued)
     }
 
+    /// A publication and the identifier it was reserved under.
+    type Replacement = (EffectId, DurableEffect<Suite, Digest>);
+
     /// Stages the barrier whose durable fact discharges the predecessor of `family`, with the
     /// replacement publication it reserves, if any.
     fn successor_barrier(
         fixture: &Fixture,
         runner: &mut Driver<Sha256, Suite>,
         family: SuccessorFamily,
-    ) -> (
-        PersistJob<Suite, Digest>,
-        Option<DurableEffect<Suite, Digest>>,
-    ) {
+    ) -> (PersistJob<Suite, Digest>, Option<Replacement>) {
         let epoch = runner.profile().protocol().epoch();
         match family {
             SuccessorFamily::Da => {
@@ -539,30 +538,23 @@ mod successor_matrix {
                 let barrier = only_persist(&step);
 
                 // The certificate is published only once its record is durable.
-                assert!(
-                    find_publication(
-                        step.capabilities(),
-                        EffectId::from_cursor(barrier.last_cursor())
-                    )
-                    .is_none()
-                );
-                (barrier, Some(expected))
+                let publication = EffectId::from_cursor(barrier.last_cursor());
+                assert!(find_publication(step.capabilities(), publication).is_none());
+                (barrier, Some((publication, expected)))
             }
             SuccessorFamily::ForwardedExit => {
                 let certificate = Artifact::Nullification(unsigned_nullification(Round::new(
                     epoch,
-                    View::new(3),
+                    View::new(2),
                 )));
                 let expected = DurableEffect::broadcast(Arc::new(certificate.clone()));
                 let step = authenticate_one(runner, certificate);
                 let barrier = only_persist(&step);
-                let released = publication_witness(
-                    step.capabilities(),
-                    EffectId::from_cursor(barrier.last_cursor()),
-                );
+                let publication = forwarded_publication(&barrier);
+                let released = publication_witness(step.capabilities(), publication);
                 assert_eq!(released.generation, barrier.generation());
                 assert_eq!(released.effect, expected);
-                (barrier, Some(expected))
+                (barrier, Some((publication, expected)))
             }
             SuccessorFamily::ViewRetention => {
                 let first = Artifact::Nullification(unsigned_nullification(Round::new(
@@ -657,7 +649,7 @@ mod successor_matrix {
                     })
                     .expect("the view-two full votes must schedule one L-QC");
 
-                // Complete and forward the V-QC.
+                // Complete the V-QC.
                 let certificate = symbolic_vqc(
                     vqc.leader().clone(),
                     &vqc.messages().collect::<Vec<_>>(),
@@ -675,7 +667,6 @@ mod successor_matrix {
                     .unwrap();
                 let completed = runner.settle(completed, Until::Quiesce);
                 let forwarded = drain_barriers(runner, completed);
-                assert!(runner.machine().durable.state.vqc_forwarded(View::new(2)));
                 assert!(
                     forwarded
                         .capabilities()
@@ -786,21 +777,16 @@ mod successor_matrix {
 
         // Stage the successor barrier and stop it at `cut`.
         let (target, replacement) = successor_barrier(fixture, &mut runner, family);
-        if replacement.is_some() {
-            // A replacement publication is identified by the barrier's only event.
-            assert_eq!(target.last_cursor(), target.previous().next().unwrap());
-        }
-
-        let replacement_id = EffectId::from_cursor(target.last_cursor());
         match cut {
             BarrierCut::BeforeAppend => {}
             BarrierCut::AfterAppend => runner.append(&target).unwrap(),
             BarrierCut::AfterAck => {
                 let acknowledged = runner.persist(&target, Until::Step);
                 if family == SuccessorFamily::Da {
-                    let released = publication_witness(acknowledged.capabilities(), replacement_id);
+                    let (id, effect) = replacement.as_ref().unwrap();
+                    let released = publication_witness(acknowledged.capabilities(), *id);
                     assert_eq!(released.generation, target.generation());
-                    assert_eq!(replacement.as_ref(), Some(&released.effect));
+                    assert_eq!(effect, &released.effect);
                 }
             }
         }
@@ -808,9 +794,7 @@ mod successor_matrix {
         // Recovery reissues the predecessor when the cut lost the successor, and otherwise only
         // the replacement, if any.
         let mut ids = BTreeSet::from([predecessor.id]);
-        if replacement.is_some() {
-            ids.insert(replacement_id);
-        }
+        ids.extend(replacement.iter().map(|(id, _)| *id));
         let (recovery_generation, actual) = recover_publications(&mut runner, &ids);
         assert!(
             actual.iter().all(|(id, publication)| {
@@ -825,9 +809,7 @@ mod successor_matrix {
             .collect::<BTreeMap<_, _>>();
         let expected = cut.recovered(
             BTreeMap::from([(predecessor.id, predecessor.effect)]),
-            replacement
-                .map(|effect| BTreeMap::from([(replacement_id, effect)]))
-                .unwrap_or_default(),
+            replacement.into_iter().collect(),
         );
         assert_eq!(
             actual, expected,
@@ -893,6 +875,42 @@ fn poll_budget_changes_latency_not_durable_semantics() {
             expected = Some(durable);
         }
     }
+}
+
+#[test]
+fn a_stranded_machine_asks_before_its_journal_acknowledges() {
+    let fixture = Fixture::new(2);
+    let mut world = World::new(&fixture);
+    let (oldest, replica) = (CompletionOrder::Oldest, 0);
+    world.apply(Action::new(replica, ActionKind::Start));
+    world.drive(replica, Until::Quiesce, oldest, oldest, false);
+
+    // Five votes make the V-QC of view two, but the machine never saw view one end. No barrier is
+    // acknowledged, and the invariants run after every action.
+    let votes = VIEW_TWO_VOTES..VIEW_TWO_VOTES + HONEST;
+    for artifact in votes.chain([VIEW_TWO_LEADER]) {
+        world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
+    }
+    loop {
+        let kind = if world.has(replica, Capability::is_verify) {
+            ActionKind::Verify {
+                order: oldest,
+                valid: true,
+            }
+        } else if world.has(replica, Capability::is_aggregate_vqc) {
+            ActionKind::AggregateVqc { order: oldest }
+        } else if world.replicas[replica].driver.poll_ready {
+            ActionKind::Poll
+        } else {
+            break;
+        };
+        world.apply(Action::new(replica, kind));
+    }
+    assert!(world.has(replica, Capability::is_journal));
+    assert!(world.has(replica, Capability::is_resolve));
+    let machine = world.replicas[replica].driver.runner.machine();
+    assert!(machine.stranded());
+    assert_eq!(machine.view(), View::new(1));
 }
 
 #[test]

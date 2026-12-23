@@ -491,7 +491,6 @@ pub(crate) const TEST_RESOURCES: ResourceLimits = ResourceLimits::new(
     NZUsize!(8),
     NZUsize!(8),
     NZUsize!(32),
-    NZUsize!(64),
 );
 
 /// Derives the widest retention window `resources` can carry for a committee of `participants`.
@@ -503,8 +502,7 @@ pub(crate) fn retention_for(resources: ResourceLimits, participants: usize) -> V
     let participants = NZU32!(participants.try_into().unwrap());
     let live = u64::from(N5f1::quorum(participants)) + 3;
     let cache = (resources.max_cached_artifacts() as u64).saturating_sub(live);
-    let forwarding = (resources.max_forwarded_certificates() as u64 / 2).saturating_sub(1);
-    ViewDelta::new(cache.min(forwarding))
+    ViewDelta::new(cache)
 }
 
 /// Builds the profile of one machine under test, and optionally starts it.

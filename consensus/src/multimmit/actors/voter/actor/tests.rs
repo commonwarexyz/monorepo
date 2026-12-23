@@ -33,9 +33,9 @@ use crate::{
         machine::{
             Capability, CertificateCompletion, CertificateJob, ChainCommand, CoreState, CoreTurn,
             Cursor, DaVotesOffer, DurableEffect, DurableJob, EffectId, Generation, Input, Issued,
-            JobId, Lane, Observation, PersistJob, Publication, ResolutionCompletion, ResolutionJob,
-            ResolverCommand, SendRequest, SignRequest, SigningCompletion, TimerCommand,
-            VerificationItem, VerificationTicket, VerifyJob,
+            JobId, Lane, Observation, PersistJob, Publication, Refusal, ResolutionCompletion,
+            ResolutionJob, ResolverCommand, SendRequest, SignRequest, SigningCompletion,
+            TimerCommand, VerificationItem, VerificationTicket, VerifyJob,
         },
         mocks::{Committee, Fixture, FnDsa, MockApplication, RecordingRelay, RecordingReporter},
         scheme::Error as SchemeError,
@@ -653,8 +653,7 @@ fn accepted_inspection_loses_to_at_most_one_ready_event() {
         for id in 0..3 {
             let job = ResolutionJob::issue(id, Generation::new(0), view);
             let completion = ResolutionCompletion::new(
-                job.issued(),
-                job.view(),
+                job,
                 ViewProof::Nullification(Box::new(committee.nullification(view))),
             );
             assert!(
@@ -811,7 +810,7 @@ fn certificate_control_preserves_job_identity_and_discards_late_replies() {
         let replacement = CertificateJob::issue(2, generation, chain, Height::zero());
         let commands = [
             ResolverCommand::ResolveCertificate(job),
-            ResolverCommand::RejectCertificate(job),
+            ResolverCommand::RejectCertificate(job, Refusal::Invalid),
             ResolverCommand::ResolveCertificate(replacement),
             ResolverCommand::CancelCertificate(replacement),
         ];
@@ -825,7 +824,7 @@ fn certificate_control_preserves_job_identity_and_discards_late_replies() {
             matches!(resolver_rx.try_recv(), Ok(resolver::Message::ResolveCertificate(request)) if request.job == job)
         );
         assert!(
-            matches!(resolver_rx.try_recv(), Ok(resolver::Message::RejectCertificate { job: rejected }) if rejected == job)
+            matches!(resolver_rx.try_recv(), Ok(resolver::Message::RejectCertificate { job: rejected, refusal: Refusal::Invalid }) if rejected == job)
         );
         assert!(
             matches!(resolver_rx.try_recv(), Ok(resolver::Message::ResolveCertificate(request)) if request.job == replacement)

@@ -838,10 +838,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         step.activities.extend(recorded);
         step.activities.extend(self.restore_ready_artifacts()?);
         if recovery {
-            // Retained exits advance startup without peer input. Resolve the first remaining
-            // proof requirement, including a finality-floor probe at the current view.
+            // Retained exits advance startup without peer input. The node cannot know how far the
+            // committee went while it was down, so it asks for the first exit it lacks.
             let mut view = self.durable.state.view;
-            while !self.resolution_needed(view) {
+            while !self.exit_needed(view) {
                 view = View::new(
                     view.get()
                         .checked_add(1)

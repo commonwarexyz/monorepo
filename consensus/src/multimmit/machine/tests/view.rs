@@ -1,12 +1,16 @@
 //! View timeout, nullification, V-QC aggregation, exit, and retention tests.
 
-use super::fixtures::{
-    Harness, TEST_RESOURCES, active_driver, attestation, digest, drive_to_exit,
-    drive_unanimous_votes, durable_effect, durable_job, genesis_tip_history, leader,
-    leader_artifact, lqc, no_vote, nullify, observe, produce_own_header,
-    proposal_request_with_parent, record_view_fact, release_after_enqueue, sign_job, sign_request,
-    snapshot_reason, start_profile, symbolic_da_certificate, symbolic_nullification, view_one_vqc,
-    view_vote, vqc, vqc_completion,
+use super::{
+    durability::drive_journaled,
+    fixtures::{
+        Harness, TEST_RESOURCES, TestMachine, active_driver, attestation, digest, drive_to_exit,
+        drive_unanimous_votes, durable_effect, durable_job, genesis_tip_history, leader,
+        leader_artifact, lqc, no_vote, nullify, observe, produce_own_header,
+        proposal_request_with_parent, record_view_fact, release_after_enqueue, sign_job,
+        sign_request, snapshot_reason, start_profile, symbolic_da_certificate,
+        symbolic_nullification, view_one_vqc, view_vote, vqc, vqc_completion,
+    },
+    stranded::open_exit_request,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -21,10 +25,11 @@ use crate::{
             input::{CryptoCompletion, Input, ObservationStatus, Step, StepError, StepStatus},
             job::Generation,
             reducer::{InputPass, machine::Machine},
-            resolution::ResolutionCompletion,
+            resolution::{Refusal, ResolutionCompletion},
             testing::{
                 CapabilitiesExt as _, CapabilityExt as _, Drive as _, EffectExt, MachineExt as _,
                 StepExt as _, SymbolicPersistence, Until, VerifyJobExt as _, cohort,
+                fixtures::unsigned_nullification,
             },
             verification::{Observation, Verdict, VerificationCompletion, VerifyJob},
             view::{NullificationRecoveryCompletion, VqcAggregateCompletion},
@@ -946,13 +951,14 @@ fn late_past_nullification_is_recovered_and_forwarded() {
         )))
         .unwrap();
     let completed = machine.settle(completed, Until::CursorAdvance);
-    let retained = machine.persist(&completed.persist_job(), Until::CursorAdvance);
-    assert!(matches!(
-        retained.persist_job().events()[0].change(),
+    let mut journal = Vec::new();
+    drive_journaled(&mut machine, completed.into_capabilities(), &mut journal);
+    assert!(journal.iter().any(|event| matches!(
+        event.change(),
         Change::ArtifactForwarded { artifact, .. }
             if matches!(artifact.as_ref(), Artifact::Nullification(certificate)
                 if certificate.round().view() == View::new(1))
-    ));
+    )));
 }
 
 #[test]
@@ -1794,46 +1800,6 @@ fn observer_timeout_with_a_valid_proposal_never_requests_a_signature() {
 }
 
 #[test]
-fn outstanding_future_exit_certificate_survives_recovery() {
-    let profile = Harness::observer().participants(6).profile();
-    let (mut machine, _) = start_profile(profile.clone());
-    let future = Artifact::Nullification(symbolic_nullification(&machine, View::new(2), 0));
-    let verification = observe(&mut machine, future);
-    let forwarding = machine.verify(&verification, true, Until::CursorAdvance);
-
-    // The independently verifiable certificate releases with the forwarding staging. Only a
-    // locally signed subject waits for the barrier acknowledgement.
-    let broadcast = release_after_enqueue(&forwarding)
-        .into_iter()
-        .find(|job| job.request().broadcast_one().is_some())
-        .unwrap();
-    machine.persist(&forwarding.persist_job(), Until::CursorAdvance);
-    assert!(
-        machine
-            .inspect()
-            .outbox()
-            .contains(&broadcast.issued().id())
-    );
-
-    // After recovery, the view-one exit advances through the retained view-two exit to view
-    // three.
-    let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
-    let recovery = restored.step(Input::RecoveryComplete).unwrap();
-    restored.persist(&recovery.persist_job(), Until::CursorAdvance);
-
-    let current = Artifact::Nullification(symbolic_nullification(&restored, View::new(1), 0));
-    let verification = observe(&mut restored, current);
-    let mut step = restored.verify(&verification, true, Until::CursorAdvance);
-    while let Some(job) = step.find(|effect| match effect {
-        Capability::Journal(PersistDirective { job, .. }) => Some(job.clone()),
-        _ => None,
-    }) {
-        step = restored.persist(&job, Until::CursorAdvance);
-    }
-    assert_eq!(restored.inspect().view(), View::new(3));
-}
-
-#[test]
 fn consecutive_exit_certificates_advance_exactly_one_view_at_a_time() {
     let (mut machine, _) = Harness::observer().participants(6).start();
     let artifacts = vec![
@@ -1876,8 +1842,7 @@ fn retained_view_history_keeps_one_typed_exit_obligation() {
     let resources = TEST_RESOURCES
         .with_max_cached_artifacts(NZUsize!(64))
         .with_max_inflight_verifications(NZUsize!(3))
-        .with_max_outbox_effects(NZUsize!(8))
-        .with_max_forwarded_certificates(NonZeroUsize::new(64).unwrap());
+        .with_max_outbox_effects(NZUsize!(8));
     let profile = Harness::builder(role)
         .participants(6)
         .resources(resources)
@@ -2221,8 +2186,8 @@ fn view_retention_retires_history_while_finality_stalls() {
 fn recovery_requests_first_missing_exit_after_retained_prefix() {
     let mut runner = active_driver(Role::Observer);
 
-    // Durably queue broadcasts of nullifications for views one, two, and four.
-    for view in [1, 2, 4] {
+    // Durably queue broadcasts of nullifications for views one and two.
+    for view in [1, 2] {
         let proof = symbolic_nullification(runner.machine(), View::new(view), view);
         let reserved = runner
             .reserve(DurableEffect::broadcast(Arc::new(Artifact::Nullification(
@@ -2263,8 +2228,7 @@ fn recovery_requests_first_missing_exit_after_retained_prefix() {
     let certificate = lqc(runner.machine(), finalized, &votes);
     let resolved = runner
         .submit(Input::ResolutionCompleted(ResolutionCompletion::new(
-            request.issued(),
-            request.view(),
+            request,
             ViewProof::Lqc(Box::new(certificate)),
         )))
         .unwrap();
@@ -2279,7 +2243,7 @@ fn recovery_requests_first_missing_exit_after_retained_prefix() {
 }
 
 #[test]
-fn invalid_resolved_exit_rearms_exact_want_and_accepts_retry() {
+fn a_request_outlives_an_invalid_exit_and_accepts_a_valid_one() {
     let profile = Harness::observer().participants(6).profile();
     let (machine, _) = start_profile(profile.clone());
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
@@ -2296,12 +2260,37 @@ fn invalid_resolved_exit_rearms_exact_want_and_accepts_retry() {
         .expect("recovery must request one exact exit proof");
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
 
-    // A forged proof is rejected, and the want is rearmed with a fresh job.
+    // An answer that finds every verification slot taken waits for one without another fetch.
+    let view = restored.inspect().view();
+    let slots = restored.profile().resources().max_inflight_verifications() as u64;
+    let busy = (2..2 + slots)
+        .map(|view| {
+            let future = symbolic_nullification(&restored, View::new(view), 0);
+            observe(&mut restored, Artifact::Nullification(future))
+        })
+        .collect::<Vec<_>>();
+    let answer = |restored: &TestMachine, nonce| {
+        let proof = symbolic_nullification(restored, view, nonce);
+        ViewProof::Nullification(Box::new(proof))
+    };
+    let proof = answer(&restored, 40);
+    let held = restored
+        .step(Input::ResolutionCompleted(ResolutionCompletion::new(
+            exit, proof,
+        )))
+        .unwrap();
+    let held = restored.settle(held, Until::Quiesce);
+    assert!(!held.has(|effect| matches!(effect, Capability::Verify(_) | Capability::Resolver(_))));
+    let resumed = restored.verify(&busy[0], false, Until::Quiesce);
+    let verification = resumed.verify_job();
+    let rejected = restored.verify(&verification, false, Until::Quiesce);
+    assert!(rejected.has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job, _)) if *job == exit)));
+
+    // A forged proof is refused, and the same request stays open.
     let forged = symbolic_nullification(&restored, restored.inspect().view(), 41);
     let verifying = restored
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-            exit.issued(),
-            exit.view(),
+            exit,
             ViewProof::Nullification(Box::new(forged)),
         )))
         .unwrap();
@@ -2309,24 +2298,31 @@ fn invalid_resolved_exit_rearms_exact_want_and_accepts_retry() {
     let rejected = restored.verify(&verification, false, Until::CursorAdvance);
     assert!(
         rejected
-            .has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job)) if *job == exit))
+            .has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job, Refusal::Invalid)) if *job == exit))
     );
-    let retry = rejected
-        .find(|effect| match effect {
-            Capability::Resolver(ResolverCommand::Resolve(job)) if job.view() == exit.view() => {
-                Some(*job)
-            }
-            _ => None,
-        })
-        .expect("the still-needed exit want must be re-armed immediately");
-    assert_ne!(retry.issued().id(), exit.issued().id());
+    assert_eq!(open_exit_request(&restored), Some(exit.view()));
 
-    // The authentic retry exits the view.
+    // So is a proof of another epoch, without a verification.
+    let foreign = Round::new(restored.profile().protocol().epoch().next(), exit.view());
+    let refused = restored
+        .step(Input::ResolutionCompleted(ResolutionCompletion::new(
+            exit,
+            ViewProof::Nullification(Box::new(unsigned_nullification(foreign))),
+        )))
+        .unwrap();
+    let refused = restored.settle(refused, Until::Quiesce);
+    assert!(!refused.has(|effect| matches!(effect, Capability::Verify(_))));
+    assert!(
+        refused
+            .has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job, Refusal::Invalid)) if *job == exit))
+    );
+    assert_eq!(open_exit_request(&restored), Some(exit.view()));
+
+    // The authentic answer exits the view.
     let authentic = symbolic_nullification(&restored, restored.inspect().view(), 42);
     let verifying = restored
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-            retry.issued(),
-            retry.view(),
+            exit,
             ViewProof::Nullification(Box::new(authentic)),
         )))
         .unwrap();
