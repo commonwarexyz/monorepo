@@ -161,7 +161,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
     /// Reserves `count` one-time signing keys for a single multi-signature job.
     ///
     /// Waits for lease extension, background page reconstruction or forest
-    /// rollover as needed. The reservation may span multiple forests.
+    /// rollover as needed. The reservation may span multiple forests. Returns
+    /// [`Error::Exhausted`] once the epoch's last forest cannot complete it.
     pub(crate) async fn reserve(
         &self,
         count: usize,
@@ -172,14 +173,6 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         };
         let keys = issuer.reserve(count, control).await?;
         Ok(Reservation::new(issuer.owner, keys))
-    }
-
-    /// Returns whether the signer can ever issue `count` more control signatures.
-    pub(crate) fn can_reserve(&self, count: usize) -> bool {
-        match &self.signing {
-            Signing::Direct(issuer) => issuer.can_reserve(count),
-            _ => false,
-        }
     }
 
     /// Makes subsequent [`Signer::sign`] calls consume keys exclusively from

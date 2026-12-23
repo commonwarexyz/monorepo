@@ -139,10 +139,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
             })
     }
 
-    fn can_reserve(scheme: &Generic<Self>, count: usize) -> bool {
-        scheme.ordinary().can_reserve(count)
-    }
-
     fn reserve(
         scheme: &Generic<Self>,
         count: usize,
@@ -158,6 +154,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
                     .await
                     .map_err(|error| match error {
                         wots_c::Error::Closed => Error::Stopped,
+                        wots_c::Error::Exhausted => Error::Exhausted,
                         _ => Error::Signature,
                     })?;
             scheme.with_roles(|ordinary, da, nullify| {

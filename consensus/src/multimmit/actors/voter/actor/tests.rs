@@ -67,7 +67,7 @@ use commonware_runtime::{
     utils::reschedule,
 };
 use commonware_utils::{
-    NZU64, NZUsize,
+    NZU32, NZU64, NZUsize,
     channel::oneshot,
     sync::{Condvar, Mutex},
     test_rng,
@@ -349,10 +349,11 @@ fn retired_timeout_cannot_consume_a_refilled_signing_key() {
         let epoch = Epoch::new(7);
         let authority = Authority::from_seed(1);
         let initial = Initial::<Forest>::generate(&mut ctx, &Sequential);
-        let catalog = Catalog::new(
+        let catalog = Catalog::with_generations(
             wots_c::Protocol::Multimmit,
             namespace,
             epoch,
+            NZU32!(1),
             vec![(
                 ed25519::PrivateKey::from_seed(1).public_key(),
                 initial.registration(&authority),
@@ -446,6 +447,33 @@ fn retired_timeout_cannot_consume_a_refilled_signing_key() {
         let catalog = crypto.scheme().ordinary().catalog();
         assert!(catalog.manifest(signature.forest).is_none());
         assert_eq!(signature.vote.slot, 1);
+
+        // Once the epoch's keys are spent, a job waits instead of stopping the voter.
+        let scheme = Arc::clone(crypto.scheme());
+        let spent = loop {
+            let reserved = crate::multimmit::scheme::Scheme::reserve(&scheme, 1, true);
+            if let Err(error) = reserved.unwrap().await {
+                break error;
+            }
+        };
+        assert!(matches!(spent, SchemeError::Exhausted));
+        crypto
+            .sign(
+                &mut tasks,
+                Issued::new(old, generation),
+                Arc::from([SignRequest::NoVote { round }]),
+                Span::none(),
+                &Span::none(),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            poll_fn(|cx| {
+                crypto.dispatch_ready(cx, &mut tasks, |_| true).unwrap();
+                assert!(crypto.poll_completed(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
     });
 }
 

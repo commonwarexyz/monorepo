@@ -161,10 +161,17 @@ impl<E: EpochConfig, V: Variant> Active<E, V> {
         Ok(())
     }
 
+    const fn limit(&self, control: bool) -> usize {
+        E::SLOTS - if control { 0 } else { self.reserve }
+    }
+
     fn available_end(&self, control: bool) -> usize {
-        let reserve = if control { 0 } else { self.reserve };
-        let limit = E::SLOTS - reserve;
-        self.end.min(limit).min(self.tree.prepared())
+        self.end.min(self.limit(control)).min(self.tree.prepared())
+    }
+
+    /// Returns whether no slot can become available again this epoch.
+    const fn is_spent(&self, control: bool) -> bool {
+        self.successors == 0 && self.tree.next() >= self.limit(control)
     }
 }
 
@@ -223,6 +230,7 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
 
     /// Reserve the whole effect before dispatch. Keep partial grants across
     /// refills so control votes can use any slot without starving a batch.
+    /// Fails once the last forest cannot supply the rest.
     pub(super) async fn reserve(
         &self,
         count: usize,
@@ -232,19 +240,13 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         let mut keys = Vec::with_capacity(count.min(E::SLOTS));
         while keys.len() < count {
             if self.take(count - keys.len(), control, |key| keys.push(key))? == 0 {
+                if self.active.lock().is_spent(control) {
+                    return Err(Error::Exhausted);
+                }
                 self.wait(&mut progress).await;
             }
         }
         Ok(keys)
-    }
-
-    /// Returns whether `count` more control signatures fit this epoch's generations.
-    pub(super) fn can_reserve(&self, count: usize) -> bool {
-        let active = self.active.lock();
-        (active.successors as usize)
-            .saturating_mul(E::SLOTS)
-            .saturating_add(E::SLOTS - active.tree.next())
-            >= count
     }
 
     /// Waits until at least one control-eligible permit is ready to sign, or
@@ -346,7 +348,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         let authority = self.authority.clone();
         let binding = self.cursor.context;
         let owner = self.cursor.owner;
-        let serial = self.cursor.serial + 1;
+        let serial = self.cursor.serial;
         let standby = self.cursor.standby.clone();
         context.shared(true).spawn(move |_| async move {
             // Rebuild any unspent pages of a resumed forest before preparing its
@@ -380,7 +382,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 &authority,
                 binding,
                 owner,
-                serial,
+                serial + 1,
                 Arc::clone(initial.tree.roots()),
             );
             Ok(Some(PreparedForest { initial, manifest }))

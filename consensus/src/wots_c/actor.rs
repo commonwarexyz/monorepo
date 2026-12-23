@@ -435,9 +435,10 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         })
     }
 
-    /// Index only authenticated, durable manifests. Each serial is reserved
-    /// before preparation. A second ID at that serial implicates the issuer,
-    /// even when an honest archive supplies both proofs.
+    /// Index only authenticated, durable manifests. The secret of each serial
+    /// is stored before its forest is prepared, so an honest member signs one
+    /// forest per serial. A second ID at a serial implicates the issuer, even
+    /// when an honest archive supplies both proofs.
     fn index(&mut self, id: ForestId, manifest: Manifest<E, V>) {
         let catalog = &self.mailbox.catalog;
         if catalog.manifest(id).is_some() {

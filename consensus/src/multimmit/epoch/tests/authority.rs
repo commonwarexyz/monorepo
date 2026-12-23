@@ -21,6 +21,7 @@ use commonware_codec::Decode;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_cryptography_crc::Crc32;
 use commonware_cryptography_wots_c::TreeLayout;
+use commonware_macros::select;
 use commonware_p2p::utils::mocks::NoopBlocker;
 use commonware_runtime::{
     Blob as _, Storage as _, WriteOptions,
@@ -1626,17 +1627,28 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
 
 #[test]
 fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
-    offline_seal(false);
+    offline_seal(Keys::Replaced);
 }
 
-/// A signer without keys cannot complete the lost signature. Sealing says so instead of fencing
-/// the partition and waiting forever.
+/// Sealing holds the keys for lost signatures before it fences the partition.
 #[test]
-fn offline_seal_reports_exhausted_keys_before_fencing() {
-    offline_seal(true);
+fn offline_seal_never_fences_without_keys() {
+    offline_seal(Keys::Spent);
+    offline_seal(Keys::Stalled);
 }
 
-fn offline_seal(exhausted: bool) {
+/// What the signer has left when sealing needs a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keys {
+    /// A replacement forest.
+    Replaced,
+    /// Nothing for the rest of the epoch.
+    Spent,
+    /// Nothing until its service runs.
+    Stalled,
+}
+
+fn offline_seal(keys: Keys) {
     type Suite = refreshed::Scheme<ed25519::PublicKey, TreeLayout<2, 3>>;
     deterministic::Runner::default().start(|mut ctx| async move {
         let owner = Participant::new(0);
@@ -1654,6 +1666,14 @@ fn offline_seal(exhausted: bool) {
             Height::new(1),
             protocol.genesis().tips()[0].digest(),
             digest(b"pending", 1),
+        )
+        .unwrap();
+        let next = TransactionBlockHeader::new(
+            protocol.epoch(),
+            ChainId::new(0),
+            Height::new(2),
+            header.block_ref::<Sha256>().digest(),
+            digest(b"pending", 2),
         )
         .unwrap();
         let key = Authority::from_seed(47);
@@ -1689,10 +1709,13 @@ fn offline_seal(exhausted: bool) {
         .unwrap();
         let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
         let signer = Suite::signer(protocol.parameters(), session).unwrap();
-        let _task = actor.start_local();
-        // Lose every reserved key in the initial generation. The fenced
-        // operation must use an offline replacement to sign the missing block.
-        let spent = if exhausted { 32 } else { 16 };
+        // Lose every key that is ready. Only the first case can complete the lost signature,
+        // with an offline replacement.
+        let (spent, _service) = match keys {
+            Keys::Replaced => (16, Ok(actor.start_local())),
+            Keys::Spent => (32, Ok(actor.start_local())),
+            Keys::Stalled => (4, Err(actor)),
+        };
         drop(Suite::reserve(&signer, spent, true).unwrap().await.unwrap());
         seal::bind::<_, Sha256, _>(
             ctx.child("bind"),
@@ -1708,41 +1731,44 @@ fn offline_seal(exhausted: bool) {
             "offline",
             &protocol,
             0,
-            vec![Change::OutboxQueued {
-                id: EffectId::from_cursor(Cursor::new(1)),
-                effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
-                    header.clone(),
-                ))),
-            }],
+            [&header, &next]
+                .into_iter()
+                .zip(1..)
+                .map(|(header, id)| Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(id)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                        header.clone(),
+                    ))),
+                })
+                .collect(),
         )
         .await;
-        let seal = seal_for(
-            ctx.child("seal"),
-            seal_config("offline", &protocol, &signer),
-            None,
-            owner,
-        )
-        .await;
-        if exhausted {
-            assert!(matches!(
-                seal,
-                Err(OpenError::Signing(SchemeError::Exhausted))
-            ));
+        let seal = select! {
+            seal = seal_for(
+                ctx.child("seal"),
+                seal_config("offline", &protocol, &signer),
+                None,
+                owner,
+            ) => Some(seal),
+            _ = ctx.sleep(Duration::from_secs(1)) => None,
+        };
+        if keys != Keys::Replaced {
+            match seal {
+                Some(Err(OpenError::Signing(SchemeError::Exhausted))) => {
+                    assert_eq!(keys, Keys::Spent);
+                }
+                None => assert_eq!(keys, Keys::Stalled),
+                _ => panic!("sealed without keys"),
+            }
             let limits = default_limits();
-            assert!(
-                seal::bind::<_, Sha256, _>(
-                    ctx.child("unfenced"),
-                    "offline",
-                    protocol,
-                    &signer,
-                    limits
-                )
-                .await
-                .is_ok()
-            );
+            let context = ctx.child("unfenced");
+            let bound =
+                seal::bind::<_, Sha256, _>(context, "offline", protocol, &signer, limits).await;
+            assert!(bound.is_ok());
             return;
         }
-        let seal = seal.unwrap();
+        let seal = seal.unwrap().unwrap();
+        assert_eq!(seal.signed_blocks().count(), 2);
         let proof = seal.signed_blocks().next().unwrap().clone();
         let public = Suite::verifier(protocol.parameters(), forests).unwrap();
         let evidence = public.sealed_manifests(&seal).unwrap();
