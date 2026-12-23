@@ -1,4 +1,4 @@
-//! WOTS+C stream wire conformance test.
+//! Wire conformance of SIPS records signed with WOTS+C.
 
 use crate::{Chains, upgrade::handshake};
 use commonware_conformance::{Conformance, conformance_tests};
@@ -15,8 +15,7 @@ use commonware_runtime::{
     mocks,
 };
 use commonware_stream::{
-    Admission, Entry as _, Receiver as _, Sender as _, Upgrader,
-    signed::{self, SakeSigned},
+    Admission, Entry as _, Receiver as _, SakeSips, Sender as _, Upgrader, sips,
 };
 use commonware_utils::sync::Mutex;
 use rand::RngExt as _;
@@ -42,12 +41,12 @@ impl Sink for Tap {
 }
 
 /// These tests run no CUPS entry, so the cipher only fills the type parameter.
-type Node = SakeSigned<PublicKey, ChaCha20Poly1305, Chains>;
+type Node = SakeSips<PublicKey, ChaCha20Poly1305, Chains>;
 
 fn exchange(
     seed: u64,
     limit: u32,
-    node: impl Fn(u64, PrivateKey) -> (Node, signed::Suite),
+    node: impl Fn(u64, PrivateKey) -> (Node, sips::Suite),
 ) -> Vec<u8> {
     let runner = deterministic::Runner::new(
         deterministic::Config::default()
@@ -147,7 +146,7 @@ fn registered<H: Hasher>(seed: u64, limit: u32) -> Vec<u8> {
         let node = Node::new(handshake(index, |identity| {
             identity.with::<H>(key, Signing::<Chains>::default())
         }));
-        let suite = node.signed::<_, H>(7).suite(&public);
+        let suite = node.sips::<_, H>(7).suite(&public);
         (node, suite)
     })
 }
@@ -162,7 +161,7 @@ impl Conformance for WotsCWire {
 }
 
 /// The same messages fit in both runs. Changing only the local limit must leave
-/// the handshake and the signed records byte-for-byte identical.
+/// the handshake and the records byte-for-byte identical.
 #[test]
 fn message_limits_stay_local() {
     assert_eq!(
