@@ -64,6 +64,6 @@ pub(crate) use self::{
     },
     history::{HistoryRecord, LeaderHistory},
     proposal::TimeoutCutoff,
-    slot::{ViewSlotSnapshot, ViewStance, ViewTransition},
+    slot::{ViewSlotSnapshot, ViewStance},
     state::{RetireFloors, ViewError, ViewState, ViewTimer},
 };

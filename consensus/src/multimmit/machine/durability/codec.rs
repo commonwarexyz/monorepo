@@ -27,7 +27,10 @@ use crate::{
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::Digest;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Bounds used to decode one acknowledged machine snapshot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1039,7 +1042,7 @@ impl<S: Scheme, D: Digest> Write for DurableState<S, D> {
         self.outbox.write(buf);
         self.forwarded_vqcs.write(buf);
         self.forwarded_nullifications.write(buf);
-        self.exits.write(buf);
+        self.nullified_exits.write(buf);
         self.opening_only.write(buf);
         self.carry.write(buf);
     }
@@ -1076,7 +1079,8 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         )?;
         let forwarded_vqcs = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
         let forwarded_nullifications = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
-        let exits = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
+        let nullified_exits =
+            BTreeSet::read_cfg(buf, &(RangeCfg::from(0..=config.max_artifacts), ()))?;
         let opening_only = bool::read(buf)?;
         let carry = OrdinaryCarry::read_cfg(buf, config)?;
         Ok(Self {
@@ -1096,7 +1100,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
             outbox,
             forwarded_vqcs,
             forwarded_nullifications,
-            exits,
+            nullified_exits,
             opening_only,
             carry,
         })
@@ -1121,7 +1125,7 @@ impl<S: Scheme, D: Digest> EncodeSize for DurableState<S, D> {
             + self.outbox.encode_size()
             + self.forwarded_vqcs.encode_size()
             + self.forwarded_nullifications.encode_size()
-            + self.exits.encode_size()
+            + self.nullified_exits.encode_size()
             + self.opening_only.encode_size()
             + self.carry.encode_size()
     }
@@ -1133,7 +1137,7 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     use crate::multimmit::config::ResourceLimits;
     #[cfg(feature = "arbitrary")]
-    use crate::multimmit::machine::view::{ViewStance, ViewTransition};
+    use crate::multimmit::machine::view::ViewStance;
     use crate::{
         Epochable as _,
         multimmit::{
@@ -1433,8 +1437,8 @@ mod tests {
 
     #[test]
     fn rejects_other_durability_schema() {
-        assert_eq!(DURABILITY_SCHEMA_VERSION, 1);
-        for unsupported in [0, 2, u8::MAX] {
+        assert_eq!(DURABILITY_SCHEMA_VERSION, 2);
+        for unsupported in [0, 1, 3, u8::MAX] {
             let mut event = context(Change::GenerationAdvanced(Generation::new(9)))
                 .encode()
                 .to_vec();
@@ -1623,7 +1627,7 @@ mod tests {
             .state
             .forwarded_nullifications
             .insert(View::new(1), proof(1));
-        snapshot.state.exits.insert(View::new(1), proof(1));
+        snapshot.state.nullified_exits.insert(View::new(1));
         let encoded = snapshot.encode();
         assert_eq!(encoded[0], DURABILITY_SCHEMA_VERSION);
         assert_eq!(encoded.len(), snapshot.encode_size());
@@ -1682,17 +1686,26 @@ mod tests {
     fn snapshot_rejects_unsorted_maps() {
         let mut snapshot = snapshot::<FnDsa<FnDsa1024>>(9);
         let state = &mut snapshot.state;
-        state.exits.insert(View::new(1), proof(1));
-        state.exits.insert(View::new(2), proof(2));
+        for view in [1, 2] {
+            state
+                .forwarded_nullifications
+                .insert(View::new(view), proof(view));
+        }
         let encoded = snapshot.encode().to_vec();
 
-        // Exits encode last: a length prefix, then two equal-size entries in ascending order.
+        // The forwarded nullifications are a length prefix, then two equal-size entries in
+        // ascending order. The nullified exits, the opening flag and the carry ledger follow.
+        let state = &snapshot.state;
+        let after = state.nullified_exits.encode_size()
+            + state.opening_only.encode_size()
+            + state.carry.encode_size();
         let entry = View::new(1).encode_size() + proof(1).encode_size();
-        let second = encoded.len() - entry;
+        let second = encoded.len() - after - entry;
         let first = second - entry;
         let mut swapped = encoded[..first].to_vec();
-        swapped.extend_from_slice(&encoded[second..]);
+        swapped.extend_from_slice(&encoded[second..second + entry]);
         swapped.extend_from_slice(&encoded[first..second]);
+        swapped.extend_from_slice(&encoded[second + entry..]);
         assert!(matches!(
             Snapshot::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(swapped, &snapshot_config()),
             Err(Error::Invalid(_, "Keys must ascend"))
@@ -2247,10 +2260,8 @@ mod tests {
             state.local.insert(anchor.id::<Sha256>(), anchor);
         } else if seed.is_multiple_of(2) {
             state.view = View::new(2);
-            state
-                .forwarded_nullifications
-                .insert(round.view(), Arc::clone(&proof));
-            state.exits.insert(round.view(), proof);
+            state.forwarded_nullifications.insert(round.view(), proof);
+            state.nullified_exits.insert(round.view());
         }
 
         if seed % 16 == 1 {
@@ -2429,11 +2440,7 @@ mod tests {
                         ViewStance::NoVoted => 2,
                     };
                 nullifications |= 1 << u8::from(slot.nullified());
-                transitions |= 1
-                    << match slot.transition {
-                        ViewTransition::Active => 0,
-                        ViewTransition::Exited(_) => 1,
-                    };
+                transitions |= 1 << u8::from(slot.exited());
                 proposals |= 1 << usize::from(slot.proposal.is_some());
             }
             state_owners |= u8::from(snapshot.state.signing_floor.is_some());

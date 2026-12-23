@@ -12,7 +12,7 @@ use crate::{
     Epochable, Viewable,
     multimmit::{
         config::{Profile, Role},
-        machine::view::{ViewSlotSnapshot, ViewStance, ViewTransition},
+        machine::view::{ViewSlotSnapshot, ViewStance},
         scheme::Scheme,
         types::{Artifact, ArtifactKind, BlockRef},
     },
@@ -204,7 +204,8 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         if self.epoch != profile.protocol().epoch() || self.role != profile.role() {
             return Err(ReplayError::Context);
         }
-        let projection = ViewSnapshot::from_durable::<H>(self.epoch, self.role, &self.state)
+        self.check_exits()?;
+        let projection = ViewSnapshot::from_durable(self.epoch, self.role, &self.state)
             .map_err(|_| invalid(SnapshotReason::View))?;
         self.check_bounds::<H>(profile)?;
         self.check_opening_state(profile)?;
@@ -213,7 +214,6 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.check_effects::<H>(profile)?;
         self.check_obligations()?;
         self.check_forwarded(profile)?;
-        self.check_exits()?;
         self.check_proposal_anchor(profile)?;
         let safe_ordered = self
             .state
@@ -436,47 +436,23 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(())
     }
 
-    /// Checks that the retired view lies below the current one and that exits cover every retained
-    /// view below the current one, each with a forwarded exit certificate for its view.
+    /// Checks that the retired view lies below the current one and that this node forwarded the
+    /// certificate it exited each retained view with.
     ///
     /// A snapshot written under a larger retention retains more views, so the retired view is
     /// checked only against the current view. Replay applies the floor each journaled view exit
     /// recorded, and the first exit staged after restore compacts to this profile's floor.
     fn check_exits(&self) -> Result<(), ReplayError> {
         let state = &self.state;
-        if state.retired_view >= state.view {
-            return Err(invalid(SnapshotReason::Exits));
-        }
-        let mut expected = state
-            .retired_view
-            .get()
-            .checked_add(1)
-            .ok_or(invalid(SnapshotReason::Exits))?;
-        let contiguous = !state.view.is_zero()
-            && state.exits.keys().all(|view| {
-                if view.get() != expected {
-                    return false;
+        let retained = |view: &View| state.retired_view < *view && *view < state.view;
+        if state.retired_view >= state.view
+            || !state.nullified_exits.iter().all(retained)
+            || !state.exited().all(|view| {
+                if state.nullified_exits.contains(&view) {
+                    state.nullification_forwarded(view)
+                } else {
+                    state.vqc_forwarded(view)
                 }
-                let Some(next) = expected.checked_add(1) else {
-                    return false;
-                };
-                expected = next;
-                true
-            })
-            && expected == state.view.get();
-        if !contiguous
-            || state.exits.iter().any(|(view, proof)| {
-                proof.view() != Some(*view)
-                    || !matches!(
-                        proof.as_ref(),
-                        Artifact::Vqc(_) | Artifact::Nullification(_)
-                    )
-                    || state
-                        .forwarded_vqcs
-                        .get(view)
-                        .into_iter()
-                        .chain(state.forwarded_nullifications.get(view))
-                        .all(|forwarded| forwarded.as_ref() != proof.as_ref())
             })
         {
             return Err(invalid(SnapshotReason::Exits));
@@ -723,7 +699,7 @@ pub enum SnapshotReason {
     /// A forwarded certificate is invalid or the forwarding history exceeds its bound.
     #[error("forwarded certificate is invalid")]
     Forwarded,
-    /// The exits do not cover the retained views with forwarded exit certificates.
+    /// A retained view's exit names a certificate this node did not forward.
     #[error("view exits are invalid")]
     Exits,
     /// The signing floor, proposal anchor, or nullified suffix is inconsistent.
@@ -818,7 +794,7 @@ impl<S: Scheme, D: Digest> ViewSnapshot<S, D> {
         Ok(())
     }
 
-    fn from_durable<H: Hasher<Digest = D>>(
+    fn from_durable(
         epoch: Epoch,
         role: Role,
         state: &DurableState<S, D>,
@@ -855,20 +831,10 @@ impl<S: Scheme, D: Digest> ViewSnapshot<S, D> {
             snapshot.observe_artifact(artifact, role, state.retired_view)?;
         }
 
-        // Every exit lies between the retired and current views.
-        for (view, proof) in &state.exits {
-            if *view <= state.retired_view || *view >= state.view {
-                return Err(ReplayError::Transition(TransitionReason::ViewState));
-            }
-            snapshot.slot_mut(*view)?.observe_exit(proof.id::<H>());
+        for view in state.exited() {
+            snapshot.slot_mut(view)?.observe_exit();
         }
-
-        // The projection is well formed, and every view below the current one has exited.
-        if !snapshot.structurally_valid(epoch)
-            || snapshot.slots.iter().any(|(view, slot)| {
-                matches!(slot.transition, ViewTransition::Active) && *view < state.view
-            })
-        {
+        if !snapshot.structurally_valid(epoch) {
             return Err(ReplayError::Transition(TransitionReason::ViewState));
         }
         Ok(snapshot)

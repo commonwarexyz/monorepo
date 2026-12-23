@@ -420,7 +420,7 @@ durable event supersedes it. Neither a send nor its transport feedback retires t
 
 ### Journal replay
 
-The core restores a version-1 snapshot at an acknowledged cursor, if present, then replays the
+The core restores a snapshot at an acknowledged cursor, if present, then replays the
 contiguous journal suffix through the same reducer as live staging. A restart opens a new
 generation before releasing recovered work.
 
@@ -448,6 +448,7 @@ Pruning waits until the replacement checkpoint is durable.
 - `multimmit::machine::durability::codec::tests::snapshot_rejects_unsorted_maps`
 - `multimmit::machine::durability::codec::tests::snapshot_bounds_reservations_and_publications_together`
 - `multimmit::storage::journal::tests::rolled_sections_prune_behind_a_checkpoint`
+- `multimmit::machine::tests::proposal::a_proposal_on_another_vqc_than_the_exit_leaves_a_restorable_checkpoint`
 - `multimmit::storage::snapshot::tests::crash_during_replacement_recovers_old_then_completed_replacement_recovers_new`
 
 **Integration tests**
