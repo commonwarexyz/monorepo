@@ -516,10 +516,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if budget.remaining() == 0 {
             return Ok(WorkStatus::Requeue);
         }
+        if self.view_proof_artifact_slots() == 0 {
+            return Ok(WorkStatus::Complete);
+        }
         let drive = self.views.drive_view_certificates::<H>(
             self.durable.state.generation,
             self.durable.state.view,
-            usize::from(self.view_proof_artifact_slots() > 0),
             budget.remaining(),
         )?;
         budget.spend(drive.processed);
@@ -668,11 +670,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if budget.remaining() == 0 {
             return Ok(WorkStatus::Requeue);
         }
+        if self.view_proof_slots() == 0 {
+            return Ok(WorkStatus::Complete);
+        }
         let before = self.views.certificate_reservations();
         let drive = self.views.drive_view_certificates::<H>(
             self.durable.state.generation,
             view,
-            self.view_proof_slots(),
             budget.remaining(),
         )?;
         budget.spend(drive.processed);
