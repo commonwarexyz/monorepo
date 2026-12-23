@@ -724,10 +724,12 @@ pub(crate) struct Proofs<E: Context, S: Scheme, D: Digest> {
     queued: Vec<(Row<D>, Part<S, D>)>,
     /// Rows appended and not yet durable, in log order.
     uncut: VecDeque<(u64, Row<D>)>,
-    /// Keys of records and L-QCs queued or not yet durable.
-    pending: HashSet<D>,
+    /// Commitments of records queued or not yet durable.
+    pending_records: HashSet<D>,
     /// Highest view reported for a pending record after it was queued.
     record_views: HashMap<D, View>,
+    /// Identifiers of L-QCs queued or not yet durable.
+    pending_lqcs: HashSet<CertificateId<D>>,
     /// Leader histories and outputs of the cut entries queued or not yet durable.
     pending_cuts: HashSet<(D, u64)>,
     /// The newest leader proven, if any.
@@ -796,8 +798,9 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             closing,
             queued: Vec::new(),
             uncut: VecDeque::new(),
-            pending: HashSet::new(),
+            pending_records: HashSet::new(),
             record_views: HashMap::new(),
+            pending_lqcs: HashSet::new(),
             pending_cuts: HashSet::new(),
             newest,
             lqc_end: 0,
@@ -824,11 +827,19 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         end <= self.log.durable()
     }
 
-    /// Returns whether a part with `key` is stored or queued.
-    pub(crate) fn known(&self, key: &D) -> bool {
-        self.pending.contains(key)
-            || self.index.records.contains_key(key)
-            || self.index.lqcs.contains_key(&CertificateId::new(*key))
+    /// Returns whether a record with `commitment` is queued or not yet durable.
+    pub(crate) fn pending_record(&self, commitment: &D) -> bool {
+        self.pending_records.contains(commitment)
+    }
+
+    /// Returns whether a record with `commitment` is stored or queued.
+    pub(crate) fn known_record(&self, commitment: &D) -> bool {
+        self.pending_records.contains(commitment) || self.index.records.contains_key(commitment)
+    }
+
+    /// Returns whether an L-QC with `id` is stored or queued.
+    pub(crate) fn known_lqc(&self, id: &CertificateId<D>) -> bool {
+        self.pending_lqcs.contains(id) || self.index.lqcs.contains_key(id)
     }
 
     /// Queues a record whose commitment is `commitment`, returning whether it was new.
@@ -840,10 +851,10 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         view: View,
         record: Arc<TipRecord<D>>,
     ) -> bool {
-        if self.known(&commitment) {
+        if self.known_record(&commitment) {
             if let Some(entry) = self.index.records.get_mut(&commitment) {
                 entry.view = entry.view.max(view);
-            } else if view > View::zero() && self.pending.contains(&commitment) {
+            } else if view > View::zero() && self.pending_records.contains(&commitment) {
                 self.record_views
                     .entry(commitment)
                     .and_modify(|held| *held = (*held).max(view))
@@ -857,7 +868,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             return false;
         }
         let row = Row::new(Kind::Record, commitment, record.parent(), view.get());
-        self.pending.insert(commitment);
+        self.pending_records.insert(commitment);
         self.queued.push((row, Part::Record(record)));
         true
     }
@@ -901,7 +912,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
     /// returning whether it was new.
     pub(crate) fn insert_lqc(&mut self, proof: &LqcProof<S, D>, end: Option<u64>) -> bool {
         let id = proof.id();
-        if self.known(&id.get()) {
+        if self.known_lqc(&id) {
             return false;
         }
         let leader = proof.lqc().leader();
@@ -910,7 +921,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         }
         let history = leader.history();
         let row = Row::new(Kind::Lqc, id.get(), history, leader.view().get());
-        self.pending.insert(id.get());
+        self.pending_lqcs.insert(id);
         match &mut self.newest {
             Some(newest) if newest.history == history => {
                 newest.view = newest.view.max(leader.view());
@@ -1025,14 +1036,18 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         while let Some((position, mut row)) =
             self.uncut.pop_front_if(|(position, _)| *position < durable)
         {
-            if row.kind == Kind::Cut {
-                self.pending_cuts.remove(&(row.link, row.number));
-            } else {
-                self.pending.remove(&row.key);
-                if row.kind == Kind::Record
-                    && let Some(view) = self.record_views.remove(&row.key)
-                {
-                    row.number = row.number.max(view.get());
+            match row.kind {
+                Kind::Cut => {
+                    self.pending_cuts.remove(&(row.link, row.number));
+                }
+                Kind::Record => {
+                    self.pending_records.remove(&row.key);
+                    if let Some(view) = self.record_views.remove(&row.key) {
+                        row.number = row.number.max(view.get());
+                    }
+                }
+                Kind::Lqc => {
+                    self.pending_lqcs.remove(&CertificateId::new(row.key));
                 }
             }
             let indexed = index_row(&mut self.index, position, &row)
@@ -1448,7 +1463,7 @@ mod tests {
             proofs.insert_record(chain[1].0, View::zero(), chain[1].1.clone());
             let append = proofs.start_append().unwrap();
             proofs.finish(append.run().await.unwrap());
-            assert!(proofs.known(&chain[1].0));
+            assert!(proofs.known_record(&chain[1].0));
             assert_eq!(proofs.index().tip(), 0);
             flush(&mut proofs).await;
             assert_eq!(connected(proofs.index()), commitments(&chain));

@@ -472,7 +472,7 @@ where
                 // the resolver asks the others.
                 let useful = key.admits(lqc.view(), self.codec)
                     && (after.is_none()
-                        || !self.proofs.known(&id.get())
+                        || !self.proofs.known_lqc(&id)
                             && self.proofs.may_extend(lqc.view(), &lqc.leader().history()));
                 if self.verifying_proof || !useful {
                     self.hold_verdict(after, verdict);
@@ -537,7 +537,7 @@ where
         let delivered = self.delivery.index();
         let keep = |id: &CertificateId<H::Digest>| {
             index.lqc(id).map_or_else(
-                || proofs.known(&id.get()),
+                || proofs.known_lqc(id),
                 |entry| {
                     index
                         .ordinal(&entry.history)
