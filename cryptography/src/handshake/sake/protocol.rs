@@ -314,25 +314,23 @@ pub struct Context<S, P, K: Exchange = X25519, H: Hasher = Blake3> {
 impl<S, P, K: Exchange, H: Hasher> Context<S, P, K, H> {
     /// Creates a context from the application namespace, the local time, the accepted range of
     /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, and
-    /// the [Version].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `K` exchanges signing keys and `version` is not [Version::V2].
+    /// the version. A KEM runs under any [Version]. Signing keys take only
+    /// [V2](super::signing::V2).
     pub fn new(
         namespace: &[u8],
         current_time_ms: u64,
         ok_timestamps: Range<u64>,
         my_identity: S,
         peer_identity: P,
-        version: Version,
+        version: K::Version,
     ) -> Self {
+        let version = version.into();
         let mut transcript =
             Transcript::<H>::new(namespace, version.transcript()).fork(version.namespace());
         if let Some(modes) = modes![version] {
             transcript.commit(modes.encode());
         }
-        K::bind(&mut transcript, version);
+        K::bind(&mut transcript);
         Self {
             exchange: PhantomData,
             version,
