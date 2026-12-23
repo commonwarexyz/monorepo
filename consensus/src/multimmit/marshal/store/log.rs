@@ -686,6 +686,11 @@ where
         self.durable
     }
 
+    /// Returns the end of the positions a started cut covers.
+    pub(crate) const fn captured(&self) -> u64 {
+        self.captured
+    }
+
     /// Returns whether no job holds part of the log.
     pub(crate) const fn idle(&self) -> bool {
         !self.busy

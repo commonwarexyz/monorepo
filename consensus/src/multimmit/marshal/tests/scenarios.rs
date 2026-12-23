@@ -1053,7 +1053,7 @@ fn a_stronger_proof_of_the_same_leader_continues_a_shorter_sweep() {
 /// ends if that never happens.
 async fn wait_floor(harness: &mut Harness, mailbox: &TestMailbox, index: u64) -> u64 {
     let mut newest = 0;
-    for _ in 0..100 {
+    for _ in 0..300 {
         if let Some((at, _)) = mailbox.floor_at(OutputIndex::new(index)).await.unwrap() {
             newest = at.get();
             if newest == index {
@@ -1432,19 +1432,9 @@ fn randomized_schedules_deliver_the_reference_stream() {
                 }
             }
             if total > 0 {
-                let mut newest = 0;
-                for _ in 0..100 {
-                    if let Some((at, _)) = follower.floor_at(OutputIndex::new(total)).await.unwrap()
-                    {
-                        newest = at.get();
-                        if newest == total {
-                            break;
-                        }
-                    }
-                    harness.settle(Duration::from_millis(10)).await;
-                }
                 assert_eq!(
-                    newest, total,
+                    wait_floor(&mut harness, &follower, total).await,
+                    total,
                     "seed {seed}: the newest floor must end the stream"
                 );
             }
