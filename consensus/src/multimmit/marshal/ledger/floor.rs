@@ -308,6 +308,7 @@ where
     /// Advances the install and the waiting floor and prune requests.
     pub(super) fn drive_floors(&mut self) -> Result<(), Fatal> {
         self.drive_install()?;
+        self.collecting = None;
         let waiters = std::mem::take(&mut self.floor_waiters);
         for waiter in waiters {
             if let Some(waiter) = self.drive_waiter(waiter)? {
@@ -641,7 +642,9 @@ where
                     return Ok(None);
                 };
                 let Some(cut) = self.cuts.get(&id).cloned() else {
-                    if let Some((_, row)) = self.proofs.index().cut_of(&id) {
+                    if self.collect(id, history)
+                        && let Some((_, row)) = self.proofs.index().cut_of(&id)
+                    {
                         let stored = row.stored;
                         self.read_part(PartKey::Cut(id), stored);
                     }
@@ -687,6 +690,12 @@ where
         }
     }
 
+    /// Returns whether a request may read the parts of the floor of L-QC `id` this turn. One floor
+    /// is collected at a time, so requests for many hold no more than one in memory.
+    fn collect(&mut self, id: CertificateId<H::Digest>, history: H::Digest) -> bool {
+        *self.collecting.get_or_insert((id, history)) == (id, history)
+    }
+
     /// Returns the floor of L-QC `id` when its parts are in memory, reading the ones that are
     /// not.
     fn floor_parts(
@@ -694,12 +703,14 @@ where
         id: CertificateId<H::Digest>,
         history: H::Digest,
     ) -> Option<Floor<S, H::Digest>> {
-        let index = self.proofs.index();
         let lqc = self.lqcs.get(&id).cloned();
         let record = self.records.get(&history).cloned();
         let cut = self.cuts.get(&id).cloned();
+        if (lqc.is_none() || record.is_none() || cut.is_none()) && !self.collect(id, history) {
+            return None;
+        }
         if lqc.is_none() {
-            let stored = index.lqc(&id)?.stored;
+            let stored = self.proofs.index().lqc(&id)?.stored;
             self.read_part(PartKey::Lqc(id), stored);
         }
         if record.is_none() {

@@ -509,8 +509,7 @@ where
         self.floor_waiters.iter().any(|waiter| waiter.writing())
     }
 
-    /// Drops in-memory state the delivered cut has passed, and every cached part the store no
-    /// longer holds or queues (a prune or floor dropped it).
+    /// Drops the order's state the delivered cut has passed, and the parts it needed.
     pub(super) fn trim(&mut self) {
         let proofs = &self.proofs;
         let index = proofs.index();
@@ -521,11 +520,9 @@ where
         };
         let floor = floor.min(self.order.queued());
         self.order.forget_below(floor);
-        self.records.retain(|commitment, _| {
-            index
-                .ordinal(commitment)
-                .map_or_else(|| proofs.known(commitment), |ordinal| ordinal + 1 >= floor)
-        });
+
+        // Ends at or below the delivered output are written or will never be reached.
+        let delivered = self.delivery.index();
         let keep = |id: &CertificateId<H::Digest>| {
             index.lqc(id).map_or_else(
                 || proofs.known(&id.get()),
@@ -536,12 +533,7 @@ where
                 },
             )
         };
-        self.facts.retain(|id, _| keep(id));
-        self.lqcs.retain(|id, _| keep(id));
-        self.cuts.retain(|id, _| index.cut_of(id).is_some());
-
-        // Ends at or below the delivered output are written or will never be reached.
-        let delivered = self.delivery.index();
         self.ends.trim(keep, delivered);
+        self.evict();
     }
 }

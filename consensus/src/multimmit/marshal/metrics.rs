@@ -16,6 +16,12 @@ pub(crate) struct Metrics {
     pub(crate) serve_dropped: Counter,
     /// Bytes in queued and running bulk appends.
     pub(crate) bulk_pending_bytes: Depth,
+    /// History records held in memory.
+    pub(crate) held_records: Depth,
+    /// L-QCs held in memory.
+    pub(crate) held_lqcs: Depth,
+    /// Finality facts held in memory.
+    pub(crate) held_facts: Depth,
     /// Outstanding resolver requests.
     pub(crate) inflight_requests: Depth,
     /// Replies awaiting completion across all public request classes.
@@ -103,6 +109,9 @@ impl Metrics {
                 "bulk_pending_bytes",
                 "bytes in queued and running bulk appends",
             ),
+            held_records: Depth::new(context, "held_records", "history records in memory"),
+            held_lqcs: Depth::new(context, "held_lqcs", "L-QCs in memory"),
+            held_facts: Depth::new(context, "held_facts", "L-QC finality facts in memory"),
             inflight_requests: Depth::new(
                 context,
                 "inflight_requests",

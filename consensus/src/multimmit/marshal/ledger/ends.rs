@@ -103,6 +103,16 @@ impl<D: Digest> Ends<D> {
         ordinal < self.next && self.pending.range(..=ordinal).next().is_none()
     }
 
+    /// Returns whether the end of L-QC `id`, whose history the order opened at `ordinal`, is not
+    /// projected yet.
+    pub(super) fn needs(&self, id: &CertificateId<D>, ordinal: u64) -> bool {
+        ordinal >= self.next
+            || self
+                .pending
+                .get(&ordinal)
+                .is_some_and(|pending| pending.contains(id))
+    }
+
     /// Queues the newly indexed L-QCs whose ordinal the order already opened. The others are
     /// queued when the order opens theirs.
     pub(super) fn indexed(&mut self, lqcs: &[CertificateId<D>], index: &Index<D>) {

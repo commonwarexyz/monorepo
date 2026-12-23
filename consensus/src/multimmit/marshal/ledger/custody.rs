@@ -358,9 +358,7 @@ where
             if let Some(proof) = self.lqcs.get(&id) {
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
             } else if let Some(entry) = self.proofs.index().lqc(&id).copied() {
-                if self.reading.len() < self.limits.mailbox_size.get() {
-                    self.read_part(PartKey::Lqc(id), entry.stored);
-                }
+                self.read_part(PartKey::Lqc(id), entry.stored);
             } else {
                 let key = Key::Lqc { id };
                 self.issue(key, 0, Owner::Caller);

@@ -55,7 +55,7 @@ use crate::{
             BlockRef, Body, CertificateId, CodecConfig, Lqc, LqcProof, TipRecord, TransactionBlock,
         },
     },
-    types::Height,
+    types::{Height, View},
 };
 use commonware_broadcast::buffered;
 use commonware_cryptography::Hasher;
@@ -98,6 +98,9 @@ const APPEND_BYTES: u64 = 32 * 1024 * 1024;
 /// Appends to one log after which a cut starts even while more appends are queued, so a steady
 /// stream of appends cannot postpone durability indefinitely.
 const MAX_UNCUT_APPENDS: u32 = 4;
+
+/// Most stored parts being read, or L-QCs being read for the finality they prove, at once.
+const PART_READS: usize = 16;
 
 /// Why the ledger stops while its mailbox is open.
 ///
@@ -292,14 +295,19 @@ where
     /// Bodies held in memory.
     hot: hot::Hot<H, B>,
 
-    /// Records held in memory, by commitment: those the order still needs, and recent ones.
+    /// Records held in memory, by commitment. [`Self::evict`] decides how long each of these four
+    /// maps keeps a part.
     records: HashMap<H::Digest, Arc<TipRecord<H::Digest>>>,
     /// L-QCs held in memory, by identifier.
     lqcs: HashMap<CertificateId<H::Digest>, LqcProof<S, H::Digest>>,
     /// Cut entries held in memory, by L-QC.
     cuts: HashMap<CertificateId<H::Digest>, Arc<CutEntry<H::Digest>>>,
-    /// The finality each known L-QC proves.
+    /// The finality L-QCs prove, held in memory.
     facts: HashMap<CertificateId<H::Digest>, Arc<SweepFact<H::Digest>>>,
+    /// The newest view of a record consensus reported.
+    newest_record: View,
+    /// The floor whose parts a request is collecting: its L-QC and history.
+    collecting: Option<(CertificateId<H::Digest>, H::Digest)>,
     /// L-QCs whose facts are being derived.
     extracting: HashSet<CertificateId<H::Digest>>,
     /// The proven positions from the delivered cut.
@@ -460,6 +468,8 @@ where
             lqcs: HashMap::new(),
             cuts: HashMap::new(),
             facts: HashMap::new(),
+            newest_record: View::zero(),
+            collecting: None,
             extracting: HashSet::new(),
             order,
             target: None,
@@ -644,6 +654,9 @@ where
         metrics
             .queued_boundaries
             .observe(self.order.boundaries(), self.order.capacity());
+        metrics.held_records.observe(self.records.len());
+        metrics.held_lqcs.observe(self.lqcs.len());
+        metrics.held_facts.observe(self.facts.len());
         metrics.inflight_requests.observe(self.asked.len());
         let classes = [
             self.custody.counts(),
@@ -786,6 +799,7 @@ where
                 let indexed = self.proofs.mark_durable(end).map_err(Fatal::from)?;
                 self.on_connected(&indexed.connected);
                 self.on_indexed(&indexed.lqcs);
+                self.evict();
                 self.settle_feed();
                 if self.feed_waiting {
                     self.on_feed()?;
@@ -823,6 +837,7 @@ where
                     self.retry_parked();
                 }
                 self.on_part(key, value)?;
+                self.evict();
             }
             Event::Fact(id, fact) => {
                 self.extracting.remove(&id);
@@ -887,9 +902,10 @@ where
         });
     }
 
-    /// Reads a stored part, unless it is being read.
+    /// Reads a stored part, unless it is being read or as many as allowed are. Whoever wants it
+    /// asks again on the next turn.
     fn read_part(&mut self, key: PartKey<H::Digest>, stored: Stored) {
-        if self.reading.contains(&key) {
+        if self.reading.contains(&key) || self.reading.len() + self.extracting.len() >= PART_READS {
             return;
         }
         let Some(job) = self.proofs.start_read(stored) else {
@@ -901,7 +917,8 @@ where
         });
     }
 
-    /// Takes a read part into memory.
+    /// Takes a read part into memory and answers the callers waiting for it, since [`Self::evict`]
+    /// keeps nothing for them.
     fn on_part(&mut self, key: PartKey<H::Digest>, part: Part<S, H::Digest>) -> Result<(), Fatal> {
         match (key, part) {
             // A part dropped while it was read is not cached again.
@@ -915,10 +932,10 @@ where
                     .into_proof(id)
                     .ok_or_else(|| Fatal::Safety("a stored L-QC part is not an L-QC"))?;
                 if self.proofs.known(&id.get()) {
-                    self.lqcs.insert(id, proof);
-                    if !self.facts.contains_key(&id) {
-                        self.extract(id);
+                    if self.certificate_waiters.contains_key(&id) {
+                        self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                     }
+                    self.lqcs.insert(id, proof);
                 }
             }
             (PartKey::Cut(id), Part::Cut(cut)) => {
