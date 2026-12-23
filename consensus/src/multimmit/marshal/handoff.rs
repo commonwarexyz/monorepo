@@ -26,7 +26,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Digest, Hasher};
 use commonware_cryptography_crc::{self as crc32, Crc32};
-use commonware_runtime::{Blob as _, ReadOptions, WriteOptions};
+use commonware_runtime::{Blob as _, Error as RuntimeError, ReadOptions, WriteOptions};
 use commonware_storage::Context;
 use core::{future::Future, marker::PhantomData};
 
@@ -47,9 +47,6 @@ const TAIL_BLOB_NAME: &[u8] = b"tail";
 /// Maximum slots buffered in memory during a reverse parent walk (about 9 KiB for 32-byte
 /// digests).
 const CHUNK_SLOTS: usize = 256;
-
-/// Bytes reserved below the runtime blob offset limit (`i64::MAX`) for runtime headers.
-const BLOB_HEADER_MARGIN: u64 = 4096;
 
 /// The next obligation across a change of committee. Acknowledge after
 /// durably applying the block or recording the boundary in application state.
@@ -155,13 +152,9 @@ fn slot_offset<D: Digest>(pos: u64) -> Result<u64, Error> {
     let slot_bytes = pos
         .checked_mul(tail_slot_size::<D>() as u64)
         .ok_or(Error::Overflow)?;
-    let offset = (tail_header_size::<D>() as u64)
+    (tail_header_size::<D>() as u64)
         .checked_add(slot_bytes)
-        .ok_or(Error::Overflow)?;
-    if offset > (i64::MAX as u64) - BLOB_HEADER_MARGIN {
-        return Err(Error::Overflow);
-    }
-    Ok(offset)
+        .ok_or(Error::Overflow)
 }
 
 fn encode_header<D: Digest>(candidate_id: D, tail_len: u64) -> Vec<u8> {
@@ -299,7 +292,11 @@ impl<D: Digest> ChunkBuffer<D> {
         let data = self.bytes[self.start_slot * tail_slot_size::<D>()..].to_vec();
         blob.write_at(offset, data, WriteOptions::default())
             .await
-            .map_err(store::Error::Runtime)?;
+            .map_err(|error| match error {
+                // The tail is longer than a blob can hold.
+                RuntimeError::OffsetOverflow => Error::Overflow.into(),
+                error => HandoffError::from(store::Error::Runtime(error)),
+            })?;
         self.start_slot = self.cap_slots;
         Ok(())
     }

@@ -610,14 +610,26 @@ fn empty_tail_yields_end_and_survives_restart() {
 }
 
 #[test]
-fn blob_length_and_progress_overflow_checks_hold() {
-    // Slot offsets past the blob offset limit overflow.
+fn tail_longer_than_a_blob_overflows() {
+    // A slot offset that does not fit in a `u64` overflows.
     assert_eq!(slot_offset::<D>(u64::MAX), Err(Error::Overflow));
-    assert_eq!(
-        slot_offset::<D>((i64::MAX as u64) / (tail_slot_size::<D>() as u64) + 1),
-        Err(Error::Overflow)
-    );
 
+    // The blob decides which offsets it can hold, and its refusal is the same overflow.
+    let pos = (i64::MAX as u64) / (tail_slot_size::<D>() as u64);
+    assert!(slot_offset::<D>(pos).is_ok());
+    deterministic::Runner::default().start(|context| async move {
+        let (blob, _) = context.open("long_tail", TAIL_BLOB_NAME).await.unwrap();
+        let mut chunk = ChunkBuffer::<D>::new(1);
+        chunk.push_reverse(digest(b"id", 1), pos, digest(b"block", 1));
+        assert!(matches!(
+            chunk.flush(&blob).await,
+            Err(HandoffError::Transition(Error::Overflow))
+        ));
+    });
+}
+
+#[test]
+fn progress_acknowledges_at_most_the_end() {
     // Progress may acknowledge the end, one past the tail, but no further.
     let p = Progress {
         candidate_id: digest(b"id", 1),
