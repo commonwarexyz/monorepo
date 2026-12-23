@@ -66,13 +66,23 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         for check in extracted.checks.da {
             match check {
                 RoleCheck::Attestation(_, a) => refs.attestation(a)?,
-                RoleCheck::Certificate(_, c) => refs.certificate(c)?,
+                RoleCheck::Certificate(_, c) => {
+                    if !self.da().valid_certificate_shape(c) {
+                        return Err(Error::Invalid);
+                    }
+                    refs.certificate(c)?;
+                }
             }
         }
         for check in extracted.checks.nullify {
             match check {
                 RoleCheck::Attestation(_, a) => refs.attestation(a)?,
-                RoleCheck::Certificate(_, c) => refs.certificate(c)?,
+                RoleCheck::Certificate(_, c) => {
+                    if !self.nullify().valid_certificate_shape(c) {
+                        return Err(Error::Invalid);
+                    }
+                    refs.certificate(c)?;
+                }
             }
         }
         // The reducer verifies these anchors as separate dependencies. A
@@ -85,33 +95,63 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         if let Some(leader) = leader {
             for entry in leader.proposals() {
                 if let Anchor::Certificate(cert) = entry.anchor() {
-                    refs.certificate(cert.certificate())?;
+                    self.certified_references(cert, refs)?;
                 }
             }
         }
         if let Artifact::Vote(vote) = artifact {
-            self.report_references(vote.body(), refs)?;
+            self.report_references::<H>(vote.body(), refs)?;
         }
         if let Some(votes) = extracted.votes {
             for (_, body) in votes.designated {
-                self.report_references(&body, refs)?;
+                self.report_references::<H>(&body, refs)?;
             }
         }
         Ok(())
     }
 
-    fn report_references<D: Digest>(
+    /// Records the forests of the DA certificate `certificate`, after checking that its header
+    /// belongs to this epoch and that its signers have the committee's shape.
+    ///
+    /// Every DA certificate that carries its own header goes through here, whether it arrives in
+    /// a leader block, in a closing report or as a resolver reply. One that fails either check
+    /// asks its supplier for no manifest.
+    fn certified_references<D: Digest>(
         &self,
-        body: &VoteBody<D>,
+        certificate: &DaCertificate<Scheme<P, E, V>, D>,
         refs: &mut References,
     ) -> Result<(), Error> {
+        if self.ensure_header(certificate.header()).is_err()
+            || !self.da().valid_certificate_shape(certificate.certificate())
+        {
+            return Err(Error::Invalid);
+        }
+        refs.certificate(certificate.certificate())
+    }
+
+    fn report_references<H: Hasher>(
+        &self,
+        body: &VoteBody<H::Digest>,
+        refs: &mut References,
+    ) -> Result<(), Error> {
+        if !body.valid_phase(self.codec_config()) {
+            return Err(Error::Invalid);
+        }
         let Some(bytes) = body.reports() else {
             return Ok(());
         };
-        self.read_reports::<D>(bytes, |_, report| {
-            if let Some(cert) = report.base().certificate() {
-                refs.certificate(cert.certificate())
-                    .map_err(|_| CodecError::Invalid("Report", "signature count"))?;
+        self.read_reports::<H::Digest>(bytes, |_, report| {
+            let base = report.base();
+            if let Some(cert) = base.certificate() {
+                self.certified_references(cert, refs)
+                    .map_err(|_| CodecError::Invalid("Report", "invalid certificate"))?;
+            }
+            let mut tip = base.block_ref::<H>();
+            for header in report.suffix() {
+                if header.parent_ref() != tip || self.ensure_header(header).is_err() {
+                    return Err(CodecError::Invalid("ClosingReport", "invalid path"));
+                }
+                tip = header.block_ref::<H>();
             }
             Ok(())
         })
@@ -215,7 +255,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                     .ok()?;
                     let cert = usable_certificate(epoch, chain, after, cert)?;
                     let mut refs = References::default();
-                    refs.certificate(cert.certificate()).ok()?;
+                    public.certified_references(&cert, &mut refs).ok()?;
                     refs
                 }
                 ResolverKey::View(view) | ResolverKey::Nullification(view) => {

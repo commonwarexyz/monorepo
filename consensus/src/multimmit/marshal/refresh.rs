@@ -3,7 +3,9 @@
 //! Use [Generic::marshal_preflight] for a native segment. A boundary carries
 //! two proofs that can use different signature suites. Use [Request::preflight]
 //! if both use refreshable keys, or else the check of the side that does. Pass it
-//! to [Repair::new](crate::wots_c::Repair::new) around the resolver consumer.
+//! to [Repair::new](crate::wots_c::Repair::new) around the resolver consumer, and
+//! chain [Repair::with_timeout](crate::wots_c::Repair::with_timeout) to bound how
+//! long one supplier's manifest repair can hold an in-flight resolver key.
 //! Start the resolver with [Engine::new_with_source](commonware_resolver::p2p::Engine::new_with_source).
 
 use super::{

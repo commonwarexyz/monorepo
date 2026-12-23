@@ -3,7 +3,7 @@
 use super::*;
 use commonware_codec::{Decode, Encode};
 use commonware_coding::ReedSolomon as Reference;
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::{Digest as _, Sha256, sha256::Digest};
 use commonware_cryptography_sha2::Sha256 as SimdSha256;
 use commonware_parallel::{Rayon, Sequential, mocks::explore, rayon::ThreadPoolBuilder};
 use commonware_utils::{NZU16, NZUsize, test_rng};
@@ -355,6 +355,23 @@ fn failed_recovery_retains_less_than_one_shard() {
 #[case::width(&[&[0, 0, 0, 0][..], &[0, 0, 0, 0][..]])]
 fn rejects_noncanonical(#[case] shards: &[&[u8]]) {
     assert_eq!(extract(shards), Err(Error::Inconsistent));
+}
+
+/// `supports` accepts exactly the shard counts that `encode` and `decode` accept.
+#[rstest]
+#[case::smallest(1, 1, true)]
+#[case::most_recovery(16385, 32768, true)]
+#[case::beyond_plan(16385, 32769, false)]
+// The raw transform fits these counts, but their total exceeds the scheme's limit.
+#[case::beyond_total(32768, 32768, false)]
+fn supports(#[case] k: u16, #[case] m: u16, #[case] supported: bool) {
+    let cfg = config(k, m);
+    assert_eq!(Code::supports(&cfg), supported);
+    assert_eq!(Code::encode(&cfg, &b""[..], &Sequential).is_ok(), supported);
+
+    // Decoding checks the counts before it looks for shards.
+    let decoded = Code::decode(&cfg, &Digest::EMPTY, [].iter(), &Sequential);
+    assert_eq!(matches!(decoded, Err(Error::InputCount(_))), supported);
 }
 
 /// The total count must fit in a u16. The shard width rounds up to a whole symbol.

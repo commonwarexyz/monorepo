@@ -100,7 +100,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
         mailbox.gate(receiver, move |_, bytes| {
             let certificate = Certificate::<Self, D>::decode_cfg(bytes, &catalog.members.len())
                 .map_err(|_| Error::Invalid)?;
-            Self::references(&certificate, catalog.epoch)
+            Self::references_for(&certificate, &catalog)
         })
     }
 
@@ -118,7 +118,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
             if !crate::simplex::actors::resolver::answers(&certificate, view, terms) {
                 return None;
             }
-            mailbox.preflight(peer, Self::references(&certificate, catalog.epoch).ok()?)
+            mailbox.preflight(peer, Self::references_for(&certificate, catalog).ok()?)
         })
     }
 
@@ -145,9 +145,27 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
                 return None;
             }
             let mut refs = References::default();
-            refs.certificate(&proof.certificate).ok()?;
+            refs.valid_certificate::<N3f1, _, _, _>(&catalog.members, &proof.certificate)
+                .ok()?;
             mailbox.preflight(peer, refs)
         })
+    }
+
+    fn references_for(
+        certificate: &Certificate<Self, impl Digest>,
+        catalog: &wots_c::Catalog<P, E, V>,
+    ) -> Result<References, Error> {
+        if certificate.epoch() != catalog.epoch {
+            return Err(Error::Invalid);
+        }
+        let proof = match certificate {
+            Certificate::Notarization(c) => &c.certificate,
+            Certificate::Nullification(c) => &c.certificate,
+            Certificate::Finalization(c) => &c.certificate,
+        };
+        let mut refs = References::default();
+        refs.valid_certificate::<N3f1, _, _, _>(&catalog.members, proof)?;
+        Ok(refs)
     }
 
     /// Collects the forest IDs needed to verify a certificate offline.

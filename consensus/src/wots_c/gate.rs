@@ -15,7 +15,11 @@ use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
-use commonware_utils::{Array, Participant, futures::Pool};
+use commonware_utils::{
+    Array, Faults, Participant,
+    futures::Pool,
+    ordered::{Quorum, Set},
+};
 use futures::{
     StreamExt as _, TryStreamExt as _,
     future::{self, BoxFuture},
@@ -68,10 +72,34 @@ impl References {
         Ok(())
     }
 
+    /// Records every signer's forest from a [`Certificate`] after checking
+    /// committee bitmap width, signature count and quorum threshold.
+    pub(crate) fn valid_certificate<F: Faults, P: Array, E: EpochConfig, V: Variant>(
+        &mut self,
+        participants: &Set<P>,
+        certificate: &Certificate<E, V>,
+    ) -> Result<(), Error> {
+        if !valid_certificate_shape::<F, P, E, V>(participants, certificate) {
+            return Err(Error::Invalid);
+        }
+        self.certificate(certificate)
+    }
+
     /// Iterates over all recorded `(Participant, ForestId)` pairs in [`ForestId`] order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Participant, ForestId)> + '_ {
         self.0.iter().map(|(&id, &signer)| (signer, id))
     }
+}
+
+/// Returns whether `certificate` has exact committee bitmap width, matching
+/// signature count and at least a quorum of signers under `F`.
+pub(crate) fn valid_certificate_shape<F: Faults, P: Array, E: EpochConfig, V: Variant>(
+    participants: &Set<P>,
+    certificate: &Certificate<E, V>,
+) -> bool {
+    certificate.signers().len() == participants.len()
+        && certificate.signers().count() == certificate.signatures().len()
+        && certificate.signatures().len() >= participants.quorum::<F>() as usize
 }
 
 /// Combines the repairs of two halves that the consumer judges as one proof.

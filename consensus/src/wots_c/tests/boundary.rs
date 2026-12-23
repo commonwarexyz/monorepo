@@ -92,10 +92,10 @@ async fn issuer<V: Variant>(
 
 #[test]
 fn invalid_closing_reports_do_not_trigger_manifest_repair() {
-    runner().start(|ctx| async move {
+    runner().start(|mut ctx| async move {
         let protocol = protocol::<DefaultVariant>(8, true);
-        let (signer, _) = issuer::<DefaultVariant>(ctx, &protocol).await;
-        let reserved = M::reserve(&signer, 2, true).unwrap().await.unwrap();
+        let (signer, _) = issuer::<DefaultVariant>(ctx.child("primary"), &protocol).await;
+        let reserved = M::reserve(&signer, 3, true).unwrap().await.unwrap();
         let leader = leader_for::<M>(&protocol, 5);
         let body = vote_body_for(
             protocol.codec_config(),
@@ -113,12 +113,39 @@ fn invalid_closing_reports_do_not_trigger_manifest_repair() {
         let mut trailing = bytes.to_vec();
         trailing.push(0);
         let invalid = reserved
-            .sign_vote(body.with_reports(trailing.into()))
+            .sign_vote(body.clone().with_reports(trailing.into()))
             .unwrap();
         assert!(matches!(
             signer.references::<Sha256>(&Artifact::Vote(invalid)),
             Err(Error::Invalid)
         ));
+
+        // A certified closing-report base whose header names the wrong epoch must be rejected
+        // structurally even when its suffix is empty and its forest is missing.
+        let other = self::protocol::<DefaultVariant>(9, false);
+        let (other_signer, _) = issuer::<DefaultVariant>(ctx.child("other"), &other).await;
+        let other_reserved = M::reserve(&other_signer, 1, false).unwrap().await.unwrap();
+        let genesis = protocol.genesis().tips()[0];
+        let wrong_header = crate::multimmit::types::TransactionBlockHeader::new(
+            other.epoch(),
+            genesis.chain(),
+            genesis.height().next(),
+            genesis.digest(),
+            Digest([7; 32]),
+        )
+        .unwrap();
+        let da_vote = other_reserved.sign_da_vote(wrong_header).unwrap();
+        let da_cert = other_signer
+            .assemble_da_certificate(&mut ctx, &[da_vote], &Sequential)
+            .unwrap();
+        let bad_report = PaymentReport::new(ReportBase::Certified(da_cert), vec![], 0).unwrap();
+        let bad_bytes = ClosingReport::<M, Digest>::new(vec![bad_report]).encode();
+        let bad_vote = Artifact::Vote(reserved.sign_vote(body.with_reports(bad_bytes)).unwrap());
+        assert!(matches!(
+            signer.references::<Sha256>(&bad_vote),
+            Err(Error::Invalid)
+        ));
+        assert!(!signer.lacks_evidence::<Sha256>(|| bad_vote));
     });
 }
 
@@ -329,8 +356,23 @@ fn boundary_resolver_repairs_both_epochs_from_the_archive() {
         );
         assert!(oracle.blocked().await.unwrap().is_empty());
 
-        // Each side's forest arrives right after the verifier misses it.
+        // A cold closing proof must not hide a provably invalid witness.
         let current = M::verifier(old.parameters(), closing.offline.clone()).unwrap();
+        let warm_next =
+            Suite::<WotsCBlake3W16>::verifier(next.parameters(), witness.reader.catalog().clone())
+                .unwrap();
+        let wrong_witness = Request::<Sha256, _, _>::new(&old, &current, &warm_next).unwrap();
+        let mut forged = witness.lqc.encode().to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 0x01;
+        assert_eq!(
+            wrong_witness
+                .verify(closing.lqc.encode(), forged.into(), &mut ctx, &Sequential)
+                .map(|_| ()),
+            Err(TransitionError::Proof)
+        );
+
+        // Each side's forest arrives right after the verifier misses it.
         let successor =
             Suite::<WotsCBlake3W16>::verifier(next.parameters(), witness.offline.clone()).unwrap();
         let request = Request::<Sha256, _, _>::new(&old, &current, &successor).unwrap();
@@ -340,6 +382,7 @@ fn boundary_resolver_repairs_both_epochs_from_the_archive() {
                 .verify(close, witness, &mut ctx, &Sequential)
                 .map(|_| ())
         };
+
         *closing.offline.late.lock() = Some(closing.manifest.clone());
         assert_eq!(verify(), Err(TransitionError::Missing));
         *witness.offline.late.lock() = Some(witness.manifest.clone());

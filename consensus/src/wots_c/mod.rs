@@ -49,8 +49,9 @@
 //!    Construct [Simplex](crate::simplex::Engine::new_with_refresh) or
 //!    [Multimmit](crate::multimmit::Engine::open_with_refresh) with the
 //!    mailbox to resolve missing forests from each frame's supplier. For
-//!    Marshal, wrap the resolver consumer in [`Repair`] with a separate
-//!    [`Preflight`]. Otherwise Marshal asks again for a proof it cannot check,
+//!    Marshal, wrap the resolver consumer in [`Repair`] (with
+//!    [`Repair::with_timeout`]) and a separate [`Preflight`]. Otherwise Marshal asks
+//!    again for a proof it cannot check,
 //!    without blaming the supplier, until the forest arrives some other way.
 //!    Resolve an object's [`References`] before calling synchronous
 //!    verification so a local miss cannot be mistaken for a bad signature.
