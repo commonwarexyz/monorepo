@@ -8,7 +8,7 @@ use super::fixtures::{
     vote_artifact, vqc, vqc_variant,
 };
 use crate::{
-    Epochable as _,
+    Epochable as _, Viewable as _,
     multimmit::{
         config::{
             EARLY_ARTIFACTS_PER_SIGNER, Error as ConfigError, HEIGHT_WINDOW_PIPELINES, Profile,
@@ -1162,6 +1162,66 @@ fn an_evicted_future_certificate_leaves_no_record() {
         observation(&mut machine, exit),
         ObservationStatus::Scheduled
     );
+}
+
+/// The view records keep nothing of a verified artifact that made room for later exits. A leader block
+/// that one of those exits also designates stays recorded through that exit.
+#[test]
+fn an_evicted_future_artifact_leaves_only_what_other_artifacts_record() {
+    let resources = TEST_RESOURCES.with_max_future_artifacts(NZUsize!(4));
+    let (machine, _) = Harness::validator(0)
+        .participants(6)
+        .resources(resources)
+        .start();
+    let profile = machine.profile().clone();
+    let certificate = view_one_vqc(&machine);
+    let child = |view| leader_extending_vqc(&machine, view, &certificate).0;
+    let block = |leader: &LeaderBlock<FnDsa, Digest>| {
+        let owner = profile.protocol().leader(leader.view());
+        Artifact::LeaderBlock(SignedLeaderBlock::new(
+            leader.clone(),
+            attestation(owner.get()),
+        ))
+    };
+    let (view, lone, designated) = (View::new(3), child(3), child(4));
+    let unrelated = leader(&machine, 4);
+    let parent = Artifact::Vqc(certificate.clone());
+    let id = parent.id::<Sha256>().certificate();
+    let cases = [
+        (block(&lone), &unrelated),
+        (block(&designated), &designated),
+        (Artifact::NoVote(no_vote(&machine, view, 5)), &unrelated),
+        (Artifact::Nullify(nullify(&machine, view, 5)), &unrelated),
+        (
+            Artifact::Nullification(symbolic_nullification(&machine, view, 0)),
+            &unrelated,
+        ),
+        (vqc_variant(&machine, &lone, 0), &unrelated),
+    ];
+
+    for (evicted, exits) in cases {
+        let [with, without] = [Some(evicted), None].map(|evicted| {
+            let (mut machine, _) = start_profile(profile.clone());
+            admit(&mut machine, parent.clone());
+            if let Some(evicted) = evicted {
+                let before = machine.views.retained_records();
+                admit(&mut machine, evicted);
+                assert!(machine.views.retained_records() > before);
+            }
+            for (coins, leader) in [exits, exits, exits, &unrelated].into_iter().enumerate() {
+                let exit = vqc_variant(&machine, leader, coins as u64);
+                admit(&mut machine, exit);
+            }
+            machine.assert_artifact_indices();
+            assert_eq!(machine.inspect().future_artifacts(), 4);
+            (
+                machine.views.recorded_views(),
+                machine.views.retained_records(),
+                machine.views.named(&id),
+            )
+        });
+        assert_eq!(with, without);
+    }
 }
 
 #[test]
