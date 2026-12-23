@@ -2948,6 +2948,7 @@ dependencies = [
 name = "commonware-stream-wots-c"
 version = "2026.11.0"
 dependencies = [
+ "arbitrary",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
@@ -2962,7 +2963,6 @@ dependencies = [
  "futures",
  "rand 0.10.2",
  "rand_core 0.10.1",
- "thiserror 2.0.18",
  "zeroize",
 ]
 

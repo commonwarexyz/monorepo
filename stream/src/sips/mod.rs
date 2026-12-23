@@ -23,6 +23,8 @@
 //! [SakeCups](crate::SakeCups) entry, so one listener can move a network between the two record
 //! protocols.
 //!
+//! `commonware-stream-wots-c` provides [Keys] for WOTS+C and shows such a move.
+//!
 //! # Records
 //!
 //! [crate::utils::codec] frames each record.
