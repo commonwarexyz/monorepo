@@ -217,6 +217,9 @@ pub struct Tuning {
     /// ceiling of twice the view timeout, and should cover the deployment's message and scheduling
     /// delays. `None` takes five view timeouts, and disables early timeouts only when that product
     /// overflows.
+    ///
+    /// Any message that decodes counts as activity, so early timeouts cover leaders that crashed or
+    /// disconnected. They do not shorten the views of a faulty leader that keeps sending.
     pub skip_timeout: Option<Duration>,
     /// The least time a view this node leads runs before it proposes.
     ///
