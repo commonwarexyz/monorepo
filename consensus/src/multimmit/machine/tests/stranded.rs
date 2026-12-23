@@ -5,8 +5,9 @@ use super::{
     durability::{drive_journaled, view_timer},
     fixtures::{
         Harness, TEST_RESOURCES, TestMachine, admit, attestation, closing_leader, da_run_headers,
-        durable_effect, leader, leader_extending_vqc, observe, poll_seed, route_blocks,
-        stage_eligible, start_profile, symbolic_nullification, view_messages, vqc, vqc_variant,
+        durable_effect, leader, leader_extending_vqc, lqc, observe, poll_seed, route_blocks,
+        stage_eligible, start_profile, symbolic_nullification, view_messages, view_vote, vqc,
+        vqc_variant,
     },
 };
 use crate::{
@@ -531,6 +532,65 @@ fn invalid_exits_do_not_displace_the_way_out_of_a_view() {
     let effects = time_out(&mut machine, &effects, &mut Vec::new());
     assert!(choices(&effects).contains(&(View::new(2), true)));
     assert_eq!(machine.view(), View::new(3));
+    machine.assert_artifact_indices();
+}
+
+/// Evicting a peer's copy of a future V-QC whose ID matches a retained L-QC's derived V-QC
+/// must keep that derived V-QC forwardable so the floor and view still advance.
+#[test]
+fn evicting_a_peer_vqc_does_not_strand_a_pending_lqc_floor() {
+    let resources = TEST_RESOURCES
+        .with_max_future_artifacts(NZUsize!(4))
+        .with_max_inflight_verifications(NZUsize!(8));
+    let (mut machine, started) = Harness::validator(0)
+        .participants(6)
+        .resources(resources)
+        .start();
+    machine.drain_persisting(started);
+
+    // Hold an earlier unverified nullification of view 2 pending so view 2 cannot forward yet.
+    let blocker_artifact =
+        Artifact::Nullification(symbolic_nullification(&machine, View::new(2), 1));
+    let blocker = observe(&mut machine, blocker_artifact);
+    let proposed = leader(&machine, 2);
+    let votes = (0..5)
+        .map(|signer| view_vote(&machine, &proposed, signer))
+        .collect::<Vec<_>>();
+    let cert_lqc = lqc(&machine, proposed, &votes);
+    let derived_vqc = Artifact::Vqc(cert_lqc.derive_vqc(machine.profile().codec()).unwrap());
+    let lqc_job = observe(&mut machine, Artifact::Lqc(cert_lqc));
+    let vqc_job = observe(&mut machine, derived_vqc);
+    let step = machine.verify(&lqc_job, true, Until::CursorAdvance);
+    machine.drain_persisting(step);
+    let step = machine.verify(&vqc_job, true, Until::CursorAdvance);
+    machine.drain_persisting(step);
+    assert_eq!(machine.view(), View::new(1));
+
+    // Flood view 3 with forged V-QCs to evict the view 2 peer V-QC cache entry.
+    let ahead = leader(&machine, 3);
+    let forged = (0..4)
+        .map(|coins| {
+            let vqc = vqc_variant(&machine, &ahead, coins);
+            observe(&mut machine, vqc)
+        })
+        .collect::<Vec<_>>();
+    for job in forged {
+        let step = machine.verify(&job, false, Until::CursorAdvance);
+        machine.drain_persisting(step);
+    }
+    // Reject the pending view 2 blocker; the retained L-QC's derived V-QC must forward.
+    let step = machine.verify(&blocker, false, Until::CursorAdvance);
+    machine.drain_persisting(step);
+    assert_eq!(machine.view(), View::new(3));
+    assert_eq!(
+        machine
+            .durable
+            .state
+            .signing_floor
+            .as_ref()
+            .and_then(|artifact| artifact.view()),
+        Some(View::new(2))
+    );
     machine.assert_artifact_indices();
 }
 
