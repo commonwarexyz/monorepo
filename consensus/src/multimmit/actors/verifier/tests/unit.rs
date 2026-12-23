@@ -309,7 +309,7 @@ fn verification_trace_levels_preserve_round_prerequisites() {
 }
 
 #[test]
-fn verified_votes_retain_a_bounded_window_per_view() {
+fn verified_votes_keep_one_vote_and_novote_per_signer_in_a_window() {
     let committee = Committee::<FnDsa>::builder(7, 6).build();
     let vote = |view: u64, signer: usize| {
         Arc::new(Artifact::<FnDsa, Digest>::Vote(committee.vote(
@@ -317,31 +317,45 @@ fn verified_votes_retain_a_bounded_window_per_view() {
             &committee.leader_block(View::new(view)),
         )))
     };
-    let mut cache = VerifiedVotes::<FnDsa, Digest>::new(2);
+    let novote = |view: u64, signer: usize| {
+        Arc::new(Artifact::<FnDsa, Digest>::NoVote(
+            committee.novote(Participant::from_usize(signer), View::new(view)),
+        ))
+    };
+    let mut cache = VerifiedVotes::<FnDsa, Digest>::new(6);
 
     // A verified future vote cannot move the local retention window.
     cache.advance(View::new(5));
-    cache.record(View::new(22), &vote(22, 0));
+    cache.record(&vote(22, 0));
     assert!(cache.known(View::new(22)).is_empty());
 
-    // Distinct votes accumulate up to the per-view bound of one vote and one novote each.
-    for signer in 0..5 {
-        cache.record(View::new(5), &vote(5, signer));
+    // One signer sends more copies of its messages than the view has places. It keeps the first
+    // of each kind, and every other signer still finds its own place.
+    let first = vote(5, 5);
+    cache.record(&first);
+    for _ in 0..12 {
+        cache.record(&vote(5, 5));
+        cache.record(&novote(5, 5));
     }
-    assert_eq!(cache.known(View::new(5)).len(), 4);
+    for signer in 0..5 {
+        cache.record(&vote(5, signer));
+    }
+    let known = cache.known(View::new(5));
+    assert_eq!(known.len(), 7);
+    assert!(known.iter().any(|held| Arc::ptr_eq(held, &first)));
     assert!(cache.known(View::new(6)).is_empty());
 
     // A late completion from a future view must not evict current entries either.
-    cache.record(View::new(22), &vote(22, 1));
-    assert_eq!(cache.known(View::new(5)).len(), 4);
+    cache.record(&vote(22, 1));
+    assert_eq!(cache.known(View::new(5)).len(), 7);
 
     // Sixteen views of local progress keep view 5. One more view evicts it.
     cache.advance(View::new(21));
-    cache.record(View::new(21), &vote(21, 0));
-    assert_eq!(cache.known(View::new(5)).len(), 4);
+    cache.record(&vote(21, 0));
+    assert_eq!(cache.known(View::new(5)).len(), 7);
     cache.advance(View::new(22));
     cache.advance(View::new(5));
-    cache.record(View::new(5), &vote(5, 0));
+    cache.record(&vote(5, 0));
     assert!(cache.known(View::new(5)).is_empty());
     assert_eq!(cache.known(View::new(21)).len(), 1);
 }
