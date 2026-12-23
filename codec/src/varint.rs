@@ -432,6 +432,7 @@ where
 }
 
 /// Encodes an unsigned integer as a varint
+#[inline]
 fn write<T: UPrim>(value: T, buf: &mut impl BufMut) {
     // A width of at most seven bits holds only values that take one byte, and cannot hold the
     // continuation threshold.

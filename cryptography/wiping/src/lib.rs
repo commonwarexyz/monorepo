@@ -4,7 +4,13 @@
 //! and that changes with the secret holds part of it. The comparison needs no list of intermediate
 //! values, and it treats a named buffer, a moved value and a spilled register alike.
 //!
-//! This crate holds only tests. The stack scan needs an optimized build.
+//! Run the check with `just test -p commonware-cryptography-wiping`, and add `--no-capture` to
+//! print how deep each call reaches and how much its scrub clears. The sizes assume optimized code,
+//! so the test profile of the workspace optimizes this crate and the hashers. An unoptimized build
+//! fails.
+//!
+//! This crate holds only tests, for Linux. Miri cannot run them, because its stack has no frames to
+//! scan and it does not provide `/proc/self/mem`.
 
 #![cfg(all(test, target_os = "linux", not(miri)))]
 
@@ -12,3 +18,4 @@ mod cases;
 mod heap;
 mod scan;
 mod stack;
+mod wrap;

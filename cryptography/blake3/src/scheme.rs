@@ -54,7 +54,7 @@ impl SecretHasher for Blake3 {
         // Kernels for more chunks at once keep more chaining values on the stack.
         match len {
             0..=1024 => Stack::bytes::<{ 10 << 10 }>(),
-            1025..=65536 => Stack::bytes::<{ 18 << 10 }>(),
+            1025..=32768 => Stack::bytes::<{ 18 << 10 }>(),
             _ => Stack::bytes::<{ 42 << 10 }>(),
         }
     }
@@ -65,10 +65,10 @@ impl SecretHasher for Blake3 {
 }
 
 impl transcript::Hasher for Blake3 {
-    fn derive_stack(len: usize) -> Stack {
+    fn label_stack(len: usize) -> Stack {
         match len {
             0..=1024 => Stack::bytes::<{ 15 << 10 }>(),
-            _ => Stack::bytes::<{ 48 << 10 }>(),
+            _ => Stack::bytes::<{ 42 << 10 }>(),
         }
     }
 

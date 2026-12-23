@@ -14,10 +14,7 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::{
-    SHAKE256,
-    sha3_256::{LANES, strided_layout},
-};
+use crate::sha3_256::{LANES, strided_layout};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
@@ -35,12 +32,7 @@ pub struct Sha3_256(crate::Hasher);
 
 impl SecretHasher for Sha3_256 {
     fn stack(len: usize) -> Stack {
-        if len < SHAKE256 {
-            Stack::bytes::<{ 12 << 10 }>()
-        } else {
-            // Absorbing a whole block permutes the state in another frame.
-            Stack::bytes::<{ 14 << 10 }>()
-        }
+        crate::sha3_256::stack(len)
     }
 
     fn snapshot(&self) -> Self::Digest {
@@ -49,8 +41,8 @@ impl SecretHasher for Sha3_256 {
 }
 
 impl transcript::Hasher for Sha3_256 {
-    fn derive_stack(_: usize) -> Stack {
-        Stack::bytes::<{ 15 << 10 }>()
+    fn label_stack(_: usize) -> Stack {
+        crate::sha3_256::label_stack()
     }
 
     fn noise(

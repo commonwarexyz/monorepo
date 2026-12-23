@@ -1,5 +1,5 @@
 use crate::{
-    SHAKE256, keccak256_many,
+    keccak256_many,
     sha3_256::{LANES, strided_layout},
 };
 #[cfg(not(feature = "std"))]
@@ -19,12 +19,7 @@ pub struct Keccak256(crate::Hasher);
 
 impl SecretHasher for Keccak256 {
     fn stack(len: usize) -> Stack {
-        if len < SHAKE256 {
-            Stack::bytes::<{ 12 << 10 }>()
-        } else {
-            // Absorbing a whole block permutes the state in another frame.
-            Stack::bytes::<{ 14 << 10 }>()
-        }
+        crate::sha3_256::stack(len)
     }
 
     fn snapshot(&self) -> Self::Digest {
@@ -33,8 +28,8 @@ impl SecretHasher for Keccak256 {
 }
 
 impl transcript::Hasher for Keccak256 {
-    fn derive_stack(_: usize) -> Stack {
-        Stack::bytes::<{ 15 << 10 }>()
+    fn label_stack(_: usize) -> Stack {
+        crate::sha3_256::label_stack()
     }
 
     fn noise(

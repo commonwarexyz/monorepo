@@ -4,7 +4,7 @@ use crate::{
     Permute, SHAKE256, Sha3, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
-use commonware_cryptography::{StridedLayout, strided};
+use commonware_cryptography::{StridedLayout, secret::Stack, strided};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::{convert::Infallible, fmt};
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
@@ -15,6 +15,21 @@ const RATE: usize = SHAKE256;
 
 /// Original Keccak appends the first padding bit without the SHA-3 domain bits.
 const KECCAK_SUFFIX: u8 = 0x01;
+
+/// Returns the stack that a secret hash may use if it absorbs `len` bytes.
+pub(super) const fn stack(len: usize) -> Stack {
+    if len == 0 {
+        Stack::bytes::<{ 12 << 10 }>()
+    } else {
+        // Any input can complete a block, which permutes the state in another frame.
+        Stack::bytes::<{ 14 << 10 }>()
+    }
+}
+
+/// Returns the stack that a transcript may use for a fork or a noise stream.
+pub(super) const fn label_stack() -> Stack {
+    Stack::bytes::<{ 15 << 10 }>()
+}
 
 /// Incremental SHA3-256 or Keccak-256. The state is cleared on drop.
 #[derive(Clone, Default)]

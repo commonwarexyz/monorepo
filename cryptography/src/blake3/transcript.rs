@@ -1,5 +1,9 @@
 use super::{Blake3, CoreBlake3};
-use crate::{Hasher as _, Secret, SecretHasher, secret::Stack, transcript};
+use crate::{
+    Hasher as _, Secret, SecretHasher,
+    secret::{MAX_UPDATE, Stack},
+    transcript,
+};
 use blake3::BLOCK_LEN;
 use core::convert::Infallible;
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
@@ -10,8 +14,8 @@ impl SecretHasher for Blake3 {
         // The implementation recurses once for every doubling of the input.
         match len {
             0..=1024 => Stack::bytes::<{ 8 << 10 }>(),
-            1025..=65536 => Stack::bytes::<{ 13 << 10 }>(),
-            _ => Stack::bytes::<{ 48 << 10 }>(),
+            1025..=65536 => Stack::bytes::<{ 16 << 10 }>(),
+            _ => Stack::bytes::<{ 24 << 10 }>(),
         }
     }
 
@@ -21,10 +25,10 @@ impl SecretHasher for Blake3 {
 }
 
 impl transcript::Hasher for Blake3 {
-    fn derive_stack(len: usize) -> Stack {
+    fn label_stack(len: usize) -> Stack {
         match len {
             0..=1024 => Stack::bytes::<{ 16 << 10 }>(),
-            _ => Stack::bytes::<{ 48 << 10 }>(),
+            _ => Stack::bytes::<{ 24 << 10 }>(),
         }
     }
 
@@ -43,7 +47,10 @@ impl transcript::Hasher for Blake3 {
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
         let mut state = Zeroizing::new(Self::derive(tag, parent));
-        state.update(label).update(length);
+        for piece in label.chunks(MAX_UPDATE) {
+            state.update(piece);
+        }
+        state.update(length);
         state.hasher.finalize_xof().into_rng()
     }
 }
@@ -71,15 +78,23 @@ impl XofReader for blake3::OutputReader {
 }
 
 /// Buffer small reads so each BLAKE3 output block is compressed only once.
-#[derive(ZeroizeOnDrop)]
 struct Rng<R: XofReader> {
-    // Moving a reader also moves its padding, which can hold what was on the stack. A [Secret]
-    // clears the padding too.
-    #[zeroize(skip)]
+    /// The padding of a moved reader can hold bytes of an earlier frame. [Secret] clears it.
     inner: Secret<R>,
     buf: [u8; BLOCK_LEN],
     start: usize,
 }
+
+impl<R: XofReader> Drop for Rng<R> {
+    fn drop(&mut self) {
+        // A reader can own memory outside its storage, which only the reader can clear.
+        self.inner.expose_mut(Zeroize::zeroize);
+        self.buf.zeroize();
+        self.start.zeroize();
+    }
+}
+
+impl<R: XofReader> ZeroizeOnDrop for Rng<R> {}
 
 impl<R: XofReader> TryRng for Rng<R> {
     type Error = Infallible;

@@ -97,7 +97,7 @@ macro_rules! impl_variant {
         }
 
         impl transcript::Hasher for $hasher {
-            fn derive_stack(_: usize) -> Stack {
+            fn label_stack(_: usize) -> Stack {
                 Stack::bytes::<{ 7 << 10 }>()
             }
 

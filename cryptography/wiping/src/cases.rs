@@ -6,44 +6,80 @@
 //! A case wipes an output in the place where the call returned it. Passing the output to a function
 //! such as [drop] would move it and leave a copy in the frame of the case.
 
-use crate::scan::{Secret, Setup};
+use crate::{
+    scan::{Secret, Setup, stream},
+    wrap::{Bare, Unwinds, Wrap},
+};
+use commonware_codec::varint::MAX_U64_VARINT_SIZE;
 use commonware_cryptography::{
     Digest, SecretHasher, Signer, Verifier, ed25519,
+    secret::scrubbed,
     transcript::{self, Transcript, Version},
 };
 use commonware_math::algebra::Random;
 use commonware_utils::NZU64;
 use rand_core::CryptoRng;
-use std::hint::black_box;
+use std::{
+    hint::black_box,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 use zeroize::{Zeroize as _, Zeroizing};
 
-/// Messages that reach every kernel of a hasher, from one block to wide batches of chunks.
-const MESSAGES: [usize; 5] = [64, 1024, 8 << 10, 64 << 10, (1 << 20) + 1];
+/// Length from which a case costs much, because a scan repeats it for every secret and pass.
+const LONG: usize = 1 << 20;
 
-/// Labels on both sides of the length that selects the larger scrub.
-const LABELS: [&[u8]; 2] = [&[7; 1024], &[7; 9 << 10]];
+/// Message lengths on both sides of every length that selects another scrub or another kernel.
+const MESSAGES: [usize; 9] = [
+    64,
+    1024,
+    1025,
+    32 << 10,
+    (32 << 10) + 1,
+    64 << 10,
+    (64 << 10) + 1,
+    LONG,
+    LONG + 1,
+];
 
+/// Labels of the longest length for each scrub.
+const LABELS: [&[u8]; 2] = [&[7; 1024], &[7; LONG]];
+
+/// Namespace lengths. Three of them end the first packet on a block, rate or chunk boundary.
+const NAMESPACES: [usize; 5] = [32, 134, 1021, 64 << 10, LONG];
+
+/// Bytes that a [transcript] has absorbed before its open packet: a tag, a namespace, the secret
+/// and the length of the two packets.
+const ABSORBED: usize = 1 + NAMESPACE.len() + 1 + size_of::<Secret>() + 1;
+
+const NAMESPACE: &[u8] = b"wiping";
+
+/// Length of an open packet whose length completes a SHA-3 block when the packet is closed.
+const FILLS_BLOCK: usize = 135 - ABSORBED;
+
+/// Length of an open packet whose length starts another BLAKE3 chunk when the packet is closed.
+const FILLS_CHUNK: usize = 1023 - ABSORBED;
+
+/// Expands `secret` to `len` bytes.
 fn message(secret: &Secret, len: usize) -> Zeroizing<Vec<u8>> {
     let mut message = Zeroizing::new(Vec::with_capacity(len));
-    message.extend(secret.iter().cycle().take(len));
+    message.extend(stream(u64::from_le_bytes(*secret.first_chunk().unwrap())).take(len));
     message
 }
 
-/// Returns a transcript of `secret` on the heap, with a partial packet if `open`.
-fn transcript<H: transcript::Hasher>(secret: &Secret, open: bool) -> Box<Transcript<H>> {
-    let mut transcript = Box::new(Transcript::new(b"wiping", Version::V1));
+/// Returns a transcript of `secret` on the heap, with an open packet of `open` bytes.
+fn transcript<H: transcript::Hasher>(secret: &Secret, open: usize) -> Box<Transcript<H>> {
+    let mut transcript = Box::new(Transcript::new(NAMESPACE, Version::V1));
     transcript.commit(&secret[..]);
-    if open {
-        transcript.append(&secret[..40]);
-    }
+    transcript.append(&message(secret, open)[..]);
     transcript
 }
 
-fn hash_secret<H: SecretHasher>(len: usize) -> Setup {
+/// Hashes a message in two parts, of which the first has `split` bytes.
+fn hash_secret<H: SecretHasher>(len: usize, split: usize) -> Setup {
     Box::new(move |secret| {
         let message = message(secret, len);
         Box::new(move || {
-            let mut digest = H::hash_secret(&[&message[..len / 3], &message[len / 3..]]);
+            let mut digest = H::hash_secret(&[&message[..split], &message[split..]]);
             black_box(&mut digest);
             digest = H::Digest::EMPTY;
             black_box(&mut digest);
@@ -51,7 +87,17 @@ fn hash_secret<H: SecretHasher>(len: usize) -> Setup {
     })
 }
 
-fn summarize<H: transcript::Hasher>(open: bool) -> Setup {
+fn new<H: transcript::Hasher>(len: usize) -> Setup {
+    Box::new(move |secret| {
+        let namespace = message(secret, len);
+        Box::new(move || {
+            let mut transcript = Transcript::<H>::new(&namespace, Version::V1);
+            black_box(&mut transcript);
+        })
+    })
+}
+
+fn summarize<H: transcript::Hasher>(open: usize) -> Setup {
     Box::new(move |secret| {
         let transcript = transcript::<H>(secret, open);
         Box::new(move || {
@@ -62,9 +108,9 @@ fn summarize<H: transcript::Hasher>(open: bool) -> Setup {
     })
 }
 
-fn fork<H: transcript::Hasher>(label: &'static [u8]) -> Setup {
+fn fork<H: transcript::Hasher>(open: usize, label: &'static [u8]) -> Setup {
     Box::new(move |secret| {
-        let transcript = transcript::<H>(secret, true);
+        let transcript = transcript::<H>(secret, open);
         Box::new(move || {
             let mut fork = transcript.fork(label);
             black_box(&mut fork);
@@ -72,9 +118,9 @@ fn fork<H: transcript::Hasher>(label: &'static [u8]) -> Setup {
     })
 }
 
-fn noise<H: transcript::Hasher>(label: &'static [u8]) -> Setup {
+fn noise<H: transcript::Hasher>(open: usize, label: &'static [u8]) -> Setup {
     Box::new(move |secret| {
-        let transcript = transcript::<H>(secret, true);
+        let transcript = transcript::<H>(secret, open);
         Box::new(move || {
             let mut noise = transcript.noise(label);
             black_box(&mut noise);
@@ -82,9 +128,22 @@ fn noise<H: transcript::Hasher>(label: &'static [u8]) -> Setup {
     })
 }
 
+/// Commits a secret packet the way that [Transcript] documents.
+fn commit<H: transcript::Hasher>(len: usize) -> Setup {
+    Box::new(move |secret| {
+        let mut transcript = transcript::<H>(secret, 0);
+        let packet = message(secret, len);
+        Box::new(move || {
+            scrubbed(H::stack(len), || {
+                transcript.commit(&packet[..]);
+            });
+        })
+    })
+}
+
 fn resume<H: transcript::Hasher>() -> Setup {
     Box::new(move |secret| {
-        let summary = Box::new(Zeroizing::new(transcript::<H>(secret, true).summarize()));
+        let summary = Box::new(Zeroizing::new(transcript::<H>(secret, 0).summarize()));
         Box::new(move || {
             let mut resumed = Transcript::<H>::resume(**summary, Version::V1);
             black_box(&mut resumed);
@@ -92,9 +151,22 @@ fn resume<H: transcript::Hasher>() -> Setup {
     })
 }
 
-fn sample<H: transcript::Hasher>() -> Setup {
+/// Resumes with a hasher that unwinds after it derived the state.
+pub fn resume_unwinds<H: transcript::Hasher>() -> Setup {
     Box::new(move |secret| {
-        let transcript = transcript::<H>(secret, true);
+        let summary = Box::new(Zeroizing::new(transcript::<H>(secret, 0).summarize()));
+        Box::new(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Transcript::<Wrap<H, Unwinds>>::resume(**summary, Version::V1)
+            }));
+            assert!(result.is_err());
+        })
+    })
+}
+
+fn sample<H: transcript::Hasher>(open: usize) -> Setup {
+    Box::new(move |secret| {
+        let transcript = transcript::<H>(secret, open);
         Box::new(move || {
             let mut sample = transcript.sample(b"label", NZU64!(u64::MAX));
             black_box(&mut sample);
@@ -103,9 +175,9 @@ fn sample<H: transcript::Hasher>() -> Setup {
     })
 }
 
-fn shuffle<H: transcript::Hasher>() -> Setup {
+fn shuffle<H: transcript::Hasher>(open: usize) -> Setup {
     Box::new(move |secret| {
-        let transcript = transcript::<H>(secret, true);
+        let transcript = transcript::<H>(secret, open);
         let mut items = Zeroizing::new((0u8..64).collect::<Vec<_>>());
         Box::new(move || transcript.shuffle(b"label", &mut items))
     })
@@ -155,9 +227,9 @@ impl Verifier for Constant {
     }
 }
 
-fn sign<H: transcript::Hasher>() -> Setup {
+fn sign<H: transcript::Hasher>(open: usize) -> Setup {
     Box::new(move |secret| {
-        let transcript = transcript::<H>(secret, true);
+        let transcript = transcript::<H>(secret, open);
         let signer = Box::new(Constant::new());
         Box::new(move || {
             black_box(transcript.sign(&*signer));
@@ -165,9 +237,9 @@ fn sign<H: transcript::Hasher>() -> Setup {
     })
 }
 
-fn verify<H: transcript::Hasher>() -> Setup {
+fn verify<H: transcript::Hasher>(open: usize) -> Setup {
     Box::new(move |secret| {
-        let transcript = transcript::<H>(secret, true);
+        let transcript = transcript::<H>(secret, open);
         let verifier = Box::new(Constant::new());
         Box::new(move || {
             assert!(transcript.verify(&*verifier, &verifier.signature));
@@ -175,33 +247,126 @@ fn verify<H: transcript::Hasher>() -> Setup {
     })
 }
 
+/// Longest encoding of the length of a packet.
+const LENGTH: usize = MAX_U64_VARINT_SIZE;
+
+/// The scrub of a call, by the method of the hasher that sizes it.
+pub struct Scrub {
+    pub method: String,
+    pub size: usize,
+}
+
+fn stack<H: SecretHasher>(len: usize) -> Scrub {
+    Scrub {
+        method: format!("stack({len})"),
+        size: H::stack(len).size(),
+    }
+}
+
+fn label_stack<H: transcript::Hasher>(len: usize) -> Scrub {
+    Scrub {
+        method: format!("label_stack({len})"),
+        size: H::label_stack(len).size(),
+    }
+}
+
 /// A call to an entry point on one hasher.
 pub struct Case {
     pub hasher: &'static str,
     pub call: String,
-    pub setup: Setup,
+    pub scrub: Scrub,
+    pub scrubbed: Setup,
+    /// The same call without the scrub.
+    pub bare: Setup,
 }
 
-fn hasher<H: SecretHasher>() -> Vec<(String, Setup)> {
-    MESSAGES
-        .map(|len| (format!("hash_secret {len}"), hash_secret::<H>(len)))
-        .into()
+type Call = (String, Scrub, Setup);
+
+/// Returns the longest input to test with `H`.
+///
+/// A hasher that uses the same stack for every length needs no [LONG] input.
+fn longest<H: SecretHasher>() -> usize {
+    if H::stack(LONG).size() > H::stack(1).size() {
+        usize::MAX
+    } else {
+        LONG - 1
+    }
 }
 
-fn transcripts<H: transcript::Hasher>() -> Vec<(String, Setup)> {
-    let mut calls = hasher::<H>();
+fn hasher<H: SecretHasher>(longest: usize) -> Vec<Call> {
+    let mut calls = Vec::new();
+    for len in MESSAGES.into_iter().filter(|len| *len <= longest) {
+        calls.push((
+            format!("hash_secret {len}"),
+            stack::<H>(len),
+            hash_secret::<H>(len, 0),
+        ));
+    }
+    for len in [1024, 64 << 10] {
+        calls.push((
+            format!("hash_secret {len} split"),
+            stack::<H>(len),
+            hash_secret::<H>(len, len / 3),
+        ));
+    }
+    calls
+}
+
+fn transcripts<H: transcript::Hasher>(longest: usize) -> Vec<Call> {
+    let mut calls = hasher::<H>(longest);
+    for len in NAMESPACES.into_iter().filter(|len| *len <= longest) {
+        calls.push((
+            format!("new {len}"),
+            stack::<H>(1 + len + LENGTH),
+            new::<H>(len),
+        ));
+    }
+    for len in [64, 64 << 10] {
+        calls.push((
+            format!("wrapped commit {len}"),
+            stack::<H>(len),
+            commit::<H>(len),
+        ));
+    }
     calls.extend([
-        ("summarize".into(), summarize::<H>(false)),
-        ("summarize open".into(), summarize::<H>(true)),
-        ("resume".into(), resume::<H>()),
-        ("sample".into(), sample::<H>()),
-        ("shuffle".into(), shuffle::<H>()),
-        ("sign".into(), sign::<H>()),
-        ("verify".into(), verify::<H>()),
+        ("resume".into(), stack::<H>(33), resume::<H>()),
+        ("summarize".into(), stack::<H>(0), summarize::<H>(0)),
+        ("sign".into(), stack::<H>(LENGTH), sign::<H>(FILLS_BLOCK)),
+        (
+            "verify".into(),
+            stack::<H>(LENGTH),
+            verify::<H>(FILLS_BLOCK),
+        ),
+        (
+            "sample".into(),
+            label_stack::<H>(5),
+            sample::<H>(FILLS_BLOCK),
+        ),
+        (
+            "shuffle".into(),
+            label_stack::<H>(5),
+            shuffle::<H>(FILLS_BLOCK),
+        ),
     ]);
-    for label in LABELS {
-        calls.push((format!("fork {}", label.len()), fork::<H>(label)));
-        calls.push((format!("noise {}", label.len()), noise::<H>(label)));
+    for open in [FILLS_BLOCK, FILLS_CHUNK] {
+        calls.push((
+            format!("summarize, {open} open"),
+            stack::<H>(LENGTH),
+            summarize::<H>(open),
+        ));
+        for label in LABELS.into_iter().filter(|label| label.len() <= longest) {
+            let len = label.len();
+            calls.push((
+                format!("fork {len}, {open} open"),
+                label_stack::<H>(len),
+                fork::<H>(open, label),
+            ));
+            calls.push((
+                format!("noise {len}, {open} open"),
+                label_stack::<H>(len),
+                noise::<H>(open, label),
+            ));
+        }
     }
     calls
 }
@@ -213,22 +378,41 @@ pub fn all() -> Vec<Case> {
     use commonware_cryptography_keccak as keccak;
     use commonware_cryptography_sha2 as sha2;
 
+    macro_rules! calls {
+        ($list:ident, $hasher:ty) => {
+            (
+                $list::<$hasher>(longest::<$hasher>()),
+                $list::<Wrap<$hasher, Bare>>(longest::<$hasher>()),
+            )
+        };
+    }
     [
-        ("sha256", hasher::<sha2::Sha256>()),
-        ("blake3", transcripts::<blake3::Blake3>()),
-        ("sha3_256", transcripts::<keccak::Sha3_256>()),
-        ("keccak256", transcripts::<keccak::Keccak256>()),
-        ("external blake3", transcripts::<external::Blake3>()),
-        ("external sha3_256", transcripts::<external::Sha3_256>()),
-        ("external keccak256", transcripts::<external::Keccak256>()),
+        ("sha256", calls!(hasher, sha2::Sha256)),
+        ("blake3", calls!(transcripts, blake3::Blake3)),
+        ("sha3_256", calls!(transcripts, keccak::Sha3_256)),
+        ("keccak256", calls!(transcripts, keccak::Keccak256)),
+        ("external blake3", calls!(transcripts, external::Blake3)),
+        ("external sha3_256", calls!(transcripts, external::Sha3_256)),
+        (
+            "external keccak256",
+            calls!(transcripts, external::Keccak256),
+        ),
     ]
     .into_iter()
-    .flat_map(|(hasher, calls)| {
-        calls.into_iter().map(move |(call, setup)| Case {
-            hasher,
-            call,
-            setup,
-        })
+    .flat_map(|(hasher, (scrubbed, bare))| {
+        scrubbed
+            .into_iter()
+            .zip(bare)
+            .map(move |((call, scrub, scrubbed), (same, _, bare))| {
+                assert_eq!(call, same);
+                Case {
+                    hasher,
+                    call,
+                    scrub,
+                    scrubbed,
+                    bare,
+                }
+            })
     })
     .collect()
 }

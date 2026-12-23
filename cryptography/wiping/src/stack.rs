@@ -1,8 +1,8 @@
 //! Checks that every secret entry point clears the stack that it used.
 
 use crate::{
-    cases::{self, Case},
-    scan::{Secret, Setup, stack},
+    cases::{self, Case, Scrub},
+    scan::{PASSES, Secret, Setup, stack},
 };
 use commonware_cryptography::secret::{Stack, scrubbed};
 use std::{
@@ -36,30 +36,33 @@ fn setup(operation: impl Fn(&Secret) + Copy + Sync + 'static) -> Setup {
     })
 }
 
-/// Unoptimized builds use more stack than the sizes allow for.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "needs an optimized build")]
 fn entry_points_leave_no_secret() {
     let mut failures = Vec::new();
     let mut leaves = BTreeMap::new();
     for Case {
         hasher,
         call,
-        setup,
+        scrub: Scrub { method, size },
+        scrubbed,
+        bare,
     } in cases::all()
     {
+        let bare = stack(1, &bare);
+        let clean = stack(PASSES, &scrubbed);
+        let report = format!(
+            "{hasher} {call}: `{method}` clears {size} bytes, down to {}. The call reaches {}.",
+            clean.least, bare.most
+        );
+        println!("{report}");
+
         // Another compiler can use more stack, so a quarter of the scrub must be spare.
-        let bare = stack(&setup, false);
-        let clean = stack(&setup, true);
-        if bare.depth > clean.depth / 4 * 3 {
-            failures.push(format!(
-                "{hasher} {call}: uses {} bytes of stack, too many for a scrub of about {}",
-                bare.depth, clean.depth
-            ));
+        if bare.most > clean.least / 4 * 3 {
+            failures.push(format!("{report} Return a larger size."));
         }
         if let (Some(low), Some(high)) = (clean.residue.iter().max(), clean.residue.iter().min()) {
             failures.push(format!(
-                "{hasher} {call}: leaves {} secret bytes, {high} to {low} bytes below the call",
+                "{report} It leaves {} secret bytes, {high} to {low} bytes below the call.",
                 clean.residue.len()
             ));
         }
@@ -83,18 +86,45 @@ fn entry_points_leave_no_secret() {
     );
 }
 
+/// Unwinding must also clear the summary that the caller passed.
+#[test]
+fn unwound_resume_leaves_no_secret() {
+    use commonware_cryptography as external;
+
+    for (hasher, setup) in [
+        (
+            "blake3",
+            cases::resume_unwinds::<commonware_cryptography_blake3::Blake3>(),
+        ),
+        (
+            "sha3_256",
+            cases::resume_unwinds::<commonware_cryptography_keccak::Sha3_256>(),
+        ),
+        (
+            "external blake3",
+            cases::resume_unwinds::<external::Blake3>(),
+        ),
+        (
+            "external sha3_256",
+            cases::resume_unwinds::<external::Sha3_256>(),
+        ),
+    ] {
+        assert_eq!(stack(PASSES, &setup).residue, [], "{hasher}");
+    }
+}
+
 #[test]
 fn scan_finds_a_copy() {
-    let found = stack(&setup(leave::<1024>), true);
+    let found = stack(PASSES, &setup(leave::<1024>));
     assert!(found.residue.len() >= size_of::<Secret>(), "{found:?}");
-    assert!(found.depth > 1024, "{found:?}");
+    assert!(found.least > 1024, "{found:?}");
 }
 
 #[test]
 fn scan_finds_a_copy_below_the_scrub() {
     let found = stack(
+        PASSES,
         &setup(|secret| scrubbed(COVERS, || leave::<{ 16 << 10 }>(secret))),
-        true,
     );
     assert!(found.residue.len() >= size_of::<Secret>(), "{found:?}");
 }
@@ -102,13 +132,14 @@ fn scan_finds_a_copy_below_the_scrub() {
 #[test]
 fn scrub_clears_after_return_and_unwind() {
     let returned = stack(
+        PASSES,
         &setup(|secret| scrubbed(COVERS, || leave::<1024>(secret))),
-        true,
     );
     assert_eq!(returned.residue, []);
 
     // A panic hook would run on the scanned stack, so unwind without one.
     let unwound = stack(
+        PASSES,
         &setup(|secret| {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 scrubbed(COVERS, || {
@@ -118,7 +149,6 @@ fn scrub_clears_after_return_and_unwind() {
             }));
             assert!(result.is_err());
         }),
-        true,
     );
     assert_eq!(unwound.residue, []);
 }
