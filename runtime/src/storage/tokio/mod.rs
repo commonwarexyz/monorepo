@@ -3,7 +3,7 @@ use super::{
     resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
-use commonware_formatting::{from_hex, hex};
+use commonware_formatting::hex;
 use commonware_utils::{
     channel::oneshot,
     sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
@@ -648,15 +648,8 @@ impl crate::Storage for Storage {
                     return Err(Error::PartitionCorrupt(partition));
                 }
                 if let Some(name) = entry.file_name().to_str() {
-                    // Reject anything that isn't canonical lowercase hex (no `0x`
-                    // prefix, no whitespace) since `from_hex` is lenient and
-                    // storage only ever writes the canonical form via `hex()`.
-                    let decoded =
-                        from_hex(name).ok_or_else(|| Error::PartitionCorrupt(partition.clone()))?;
-                    if hex(&decoded) != name {
-                        return Err(Error::PartitionCorrupt(partition));
-                    }
-
+                    let decoded = super::decode_name(name)
+                        .ok_or_else(|| Error::PartitionCorrupt(partition.clone()))?;
                     blobs.push(decoded);
                 }
             }
