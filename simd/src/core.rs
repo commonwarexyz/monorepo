@@ -873,11 +873,7 @@ pub trait X86V4C: ClMul {
     /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
 
-    /// Resets upper vector register state above 128 bits (VZEROUPPER).
-    ///
-    /// Has no observable effect on live vector values or emulated backends. Call before
-    /// legacy 128-bit instructions such as [`Self::sha256_rounds2`], [`Self::sha256_msg1`],
-    /// and [`Self::sha256_msg2`] to avoid AVX-to-SSE state transition penalties.
+    /// Zeroes upper vector state above 128 bits without changing live values (VZEROUPPER).
     fn zero_upper(self);
 }
 
