@@ -322,8 +322,8 @@ impl<V> Lease<V> {
         let displaced = {
             let mut state = self.cache.state.lock();
 
-            // The section may have been pruned during the read, or another read of this location may
-            // have filled it first.
+            // The section may have been pruned during the read, or another read of this location
+            // may have filled it first.
             if section < self.min_section.load(Ordering::Relaxed) || state.values.contains(&key) {
                 return;
             }
@@ -382,13 +382,75 @@ impl<V> Drop for Lease<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, test_rng};
+    use rand::RngExt as _;
+    use std::collections::HashMap;
 
     /// The frame size of every value these tests cache.
     const SIZE: u32 = 12;
 
     /// The encoded size of every value these tests cache.
     const BYTES: usize = 8;
+
+    /// Random operations keep the counts, keys and bytes consistent with the values held, and a
+    /// hit serves the last value stored at its location.
+    #[test]
+    fn test_random_operations_keep_accounting() {
+        const MAX_VALUES: usize = 24;
+        const MAX_BYTES: usize = 200;
+
+        let mut rng = test_rng();
+        let cache = ValueCache::<u64>::bounded(Capacity {
+            values: NZUsize!(MAX_VALUES),
+            bytes: NZUsize!(MAX_BYTES),
+        });
+        let mut leases = [cache.lease(), cache.lease()];
+        let mut stored = HashMap::new();
+        for value in 0..20_000u64 {
+            let journal = rng.random_range(0..leases.len());
+            let section = rng.random_range(0..4);
+            let offset = rng.random_range(0..16);
+            let lease = &leases[journal];
+            let location = (lease.id, section, offset);
+            match rng.random_range(0..100) {
+                0..40 => {
+                    // Some values exceed the whole byte limit.
+                    let bytes = rng.random_range(1..MAX_BYTES + 20);
+                    lease.append(section, offset, SIZE, bytes, &value);
+                    stored.insert(location, value);
+                }
+                40..90 => match lease.get(section, offset, SIZE) {
+                    Some(hit) => assert_eq!(Some(&hit), stored.get(&location)),
+                    None => {
+                        let bytes = rng.random_range(1..40);
+                        let value = *stored.entry(location).or_insert(value);
+                        lease.fill(section, offset, SIZE, bytes, &value);
+                    }
+                },
+                90..95 => lease.remove_section(section),
+                95..98 => {
+                    // Reads of a pruned section no longer enter the cache.
+                    lease.prune(section);
+                    if let Some(pruned) = section.checked_sub(1) {
+                        lease.fill(pruned, offset, SIZE, 1, &value);
+                        assert_eq!(lease.get(pruned, offset, SIZE), None);
+                    }
+                }
+                _ => leases[journal] = cache.lease(),
+            }
+
+            let state = cache.state.lock();
+            let held = state.keys.iter().map(|key| {
+                let entry = state.values.peek(key).and_then(Option::as_ref);
+                entry.expect("a tracked key must have a value").bytes
+            });
+            assert_eq!(held.sum::<usize>(), state.stats.bytes);
+            assert_eq!(state.keys.len(), state.values.len());
+            assert!(state.stats.bytes <= MAX_BYTES);
+        }
+        let stats = cache.stats();
+        assert!(stats.evictions > 0 && stats.filled_hits > 0);
+    }
 
     #[test]
     fn test_appended_and_filled_values() {
