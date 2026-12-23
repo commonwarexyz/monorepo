@@ -9,6 +9,9 @@
 commonware_macros::stability_scope!(ALPHA {
     #[cfg(not(target_arch = "wasm32"))]
     pub mod checkpoint;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod executor;
+    mod probe;
     pub mod stateful;
     pub mod transfers;
 

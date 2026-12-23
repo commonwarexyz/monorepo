@@ -1,4 +1,4 @@
-mod committee;
+pub(crate) mod committee;
 
 use super::*;
 use crate::stateful::tests::mocks::TestBlock as Executed;
@@ -381,7 +381,7 @@ fn a_checkpoint_can_cover_the_last_frozen_block_but_not_a_payment_tail() {
                 .block_ref::<Sha256>();
         }
         let frozen = committee::candidate(old, tips);
-        let payment = committee::payment_candidate();
+        let payment = committee::Fixture::with_candidate(2, true).candidate;
         assert_eq!((frozen.through(), frozen.tail_len()), (3, 0));
         assert_eq!((payment.through(), payment.tail_len()), (3, 1));
 
