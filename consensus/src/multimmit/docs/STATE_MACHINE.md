@@ -540,8 +540,10 @@ record's tip.
 When a proof lacks a connection to stored history, fetch records backward from the commitment
 in the L-QC. Each record authenticates its parent. During a gap in consensus reports, Marshal
 can ask peers for a newer proof once the order has taken everything the stored ones prove. A server
-answers with the L-QC that proves the most, and the node walks to it. A server at the history the
-node names answers that it is level, without a certificate. Only a proof that moves the order
+answers with the L-QC that proves the most, and the node walks to it. A server whose scored target
+shares the history and proves no more than the output index the node names answers that it is level,
+without a certificate; a same-history server with a stronger L-QC (or no scored target yet) still
+returns its proof. Only a proof that moves the order
 answers the request, and the node asks again at once until it is level. Any other answer costs its
 sender nothing and leaves the request open, and the next peer is asked two seconds after the last.
 Peers cannot make a node queue anything: it asks for more history only once the last answer is

@@ -103,8 +103,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     ///
     /// Waits for room while marshal's queue is full, so subscriptions waiting there cannot starve
     /// a producer's own blocks. Returns [`Error::Busy`] if the staging or custody reply budget is
-    /// full and [`Error::Rejected`] if the block exceeds the encoded size limit or names another
-    /// L-QC than `reference`.
+    /// full and [`Error::Rejected`] if the block exceeds the encoded size limit, names another
+    /// L-QC than `reference`, or carries a proof of another epoch or predecessor.
     pub async fn stage_block(
         &self,
         block: impl Into<Block<H, B>>,

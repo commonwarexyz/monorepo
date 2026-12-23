@@ -554,7 +554,10 @@ impl<D: Digest> Index<D> {
     ///
     /// The log holds an L-QC before its cut entry, so a missing one was pruned in between.
     fn insert_cut(&mut self, index: u64, row: CutRow<D>) -> bool {
-        if !self.lqcs.contains_key(&row.lqc) || self.cut_of.contains_key(&row.lqc) {
+        let Some(lqc) = self.lqcs.get(&row.lqc) else {
+            return false;
+        };
+        if self.detached(lqc) || self.cut_of.contains_key(&row.lqc) {
             return false;
         }
         self.cut_of.insert(row.lqc, index);
@@ -1621,9 +1624,10 @@ mod tests {
     fn reinserting_a_known_record_updates_its_view() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let mut proofs = TestProofs::open(context.child("first"), config(), base(), None)
-                .await
-                .unwrap();
+            let mut proofs =
+                TestProofs::open(context.child("first"), config(), base(), None, |_| false)
+                    .await
+                    .unwrap();
             let chain = records(base(), 2);
             let unproven = records(Sha256::hash(&[b"unproven"]), 3);
 
@@ -1631,7 +1635,7 @@ mod tests {
             let floor_proof = prove(chain[0].0);
             let floor_id = floor_proof.id();
             assert!(proofs.insert_record(chain[0].0, View::new(9), chain[0].1.clone()));
-            assert!(proofs.insert_lqc(&floor_proof));
+            assert!(proofs.insert_lqc(&floor_proof, None));
 
             // 1. Durable record: stored with view 0, then updated to view 12 after flush.
             assert!(proofs.insert_record(unproven[0].0, View::zero(), unproven[0].1.clone()));
@@ -1662,11 +1666,38 @@ mod tests {
             );
 
             // Rebasing to the view-9 floor must retain all three newer records.
-            proofs.rebase(chain[0].0, Some(floor_id)).unwrap();
+            proofs.rebase(chain[0].0, Some(floor_id), |_| false);
             assert!(proofs.index().record(&unproven[0].0).is_some());
             assert!(proofs.index().record(&unproven[1].0).is_some());
             assert!(proofs.index().record(&unproven[2].0).is_some());
         });
+    }
+
+    #[test]
+    fn detached_lqc_never_indexes_a_cut_entry() {
+        let chain = records(base(), 2);
+        let mut index = Index::new(base());
+        store(&mut index, &chain, 0);
+        let (early, early_entry) = lqc(b"early", chain[0].0, 1, 10);
+        let (late, late_entry) = lqc(b"late", chain[1].0, 2, 11);
+        assert!(index.insert_lqc(early, early_entry).unwrap());
+        assert!(index.insert_lqc(late, late_entry).unwrap());
+
+        // Rebase past early while keeping it only because a payment block names it.
+        index.rebase(chain[1].0, Some(View::new(2)), |id| *id == early);
+        assert!(index.lqc(&early).is_some());
+        assert!(index.ordinal(&chain[0].0).is_none());
+
+        // A late cut entry for the detached L-QC must be rejected so it is not left orphaned.
+        assert!(!index.insert_cut(
+            1,
+            CutRow {
+                lqc: early,
+                history: chain[0].0,
+                stored: stored(20),
+            },
+        ));
+        assert!(index.cut_of(&early).is_none());
     }
 
     #[test]

@@ -122,6 +122,11 @@ impl<S: Scheme, D: Digest> Install<S, D> {
             Stage::Fencing | Stage::Storing | Stage::Publishing(_)
         )
     }
+
+    /// Returns whether the floor's proof parts are waiting to become durable.
+    pub(super) const fn storing(&self) -> bool {
+        matches!(self.stage, Stage::Storing)
+    }
 }
 
 /// Returns the acknowledged cut of a floor.
@@ -539,6 +544,7 @@ where
 
     /// Drops what the durable progress record's base and retention make obsolete.
     fn apply_base(&mut self, durable: &State<H::Digest>) {
+        self.scored_tip = None;
         self.blocks.prune(&durable.retained);
         let named = self.blocks.named();
         self.proofs

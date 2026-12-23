@@ -772,7 +772,8 @@ retained row and no active reader needs it. The stores and their manifests recor
 For a block range, check the head, up to `len - 1` parent links, and body commitments. For
 records, walk backward from the requested commitment. For a proof after a history, verify the
 record commitment and the certificate. The peer returns the proof that covers the most of the
-order, or says without one that it is level with that history. For an L-QC by ID, check the digest
+order, or says without one that it is level with that history and output index. For an L-QC by ID,
+check the digest
 of the encoded certificate.
 
 The resolver bridge decodes bounded responses. Peer service reads snapshots of held data without

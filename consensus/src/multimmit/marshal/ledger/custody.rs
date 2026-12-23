@@ -83,6 +83,13 @@ where
                     let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
                     return;
                 }
+                if let Some(proof) = &named
+                    && (proof.lqc().leader().round().epoch() != self.meta.durable().epoch
+                        || proof.lqc().leader().predecessor() != self.base.predecessor)
+                {
+                    let _ = reply.send(Err(Error::Rejected("wrong predecessor or epoch proof")));
+                    return;
+                }
                 let secured = self.secured(reference)
                     && named
                         .as_ref()
@@ -145,6 +152,12 @@ where
                 }
             }
             Message::RetainClosing { proof, fact, reply } => {
+                if proof.lqc().leader().round().epoch() != self.meta.durable().epoch
+                    || proof.lqc().leader().predecessor() != self.base.predecessor
+                {
+                    let _ = reply.send(Err(Error::Rejected("wrong predecessor or epoch proof")));
+                    return;
+                }
                 let id = proof.id();
                 let Ok(fact) = SweepFact::try_from(&fact) else {
                     let _ = reply.send(Err(Error::Rejected("invalid closing fact")));
