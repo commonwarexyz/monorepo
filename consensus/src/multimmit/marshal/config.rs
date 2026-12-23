@@ -42,10 +42,11 @@ pub struct Limits {
     /// exceeds this bound, since dropping a record would lose a link of the history.
     pub max_record_backlog_bytes: NonZeroUsize,
     /// Stored blocks cached in memory once written or read, or `None` to read every stored block
-    /// from storage. These come on top of [`Self::max_hot_bytes`].
+    /// from storage. These come on top of [`Self::max_hot_bytes`]. Pruning also drops cached blocks
+    /// it retains, unless they are in a segment still being written or read.
     pub cached_blocks: Option<Capacity>,
     /// Stored proof parts cached in memory once written or read, or `None` to read every stored
-    /// part from storage.
+    /// part from storage. Pruning drops cached parts as it does cached blocks.
     pub cached_proofs: Option<Capacity>,
     /// Blocks per storage segment, fixed when the namespace is created.
     pub blocks_per_segment: NonZeroU64,
