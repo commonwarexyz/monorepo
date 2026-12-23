@@ -2,12 +2,12 @@
 
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, BufsMut, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, Write,
-    varint::{MAX_U32_VARINT_SIZE, MAX_U64_VARINT_SIZE},
+    Buf, BufsMut, EncodeSize, Error as CodecError, RangeCfg, Read, Write,
+    varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_consensus::{
     Epochable as _, Heightable as _,
-    multimmit::types::{Context, TransactionBlock},
+    multimmit::types::{CodecConfig, Context, TransactionBlock},
 };
 use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 
@@ -24,10 +24,12 @@ impl Body {
         RangeCfg::exact(size)
     }
 
-    /// Returns the largest encoded transaction block accepted for `size` body bytes.
-    pub const fn max_block_size(size: usize) -> usize {
-        let header = 2 * MAX_U64_VARINT_SIZE + MAX_U32_VARINT_SIZE + 2 * Sha256Digest::SIZE;
-        size.checked_add(header + MAX_U64_VARINT_SIZE)
+    /// Returns the largest encoded transaction block accepted under `codec` for `size` body
+    /// bytes.
+    pub fn max_block_size(codec: CodecConfig, size: usize) -> usize {
+        // A body encodes as its length and its bytes.
+        size.checked_add(MAX_U32_VARINT_SIZE)
+            .and_then(|body| Block::max_encode_size(codec, body))
             .expect("body size must fit in an encoded transaction block")
     }
 
@@ -99,7 +101,7 @@ mod tests {
     use bytes::Buf as _;
     use commonware_codec::{Decode, Encode};
     use commonware_consensus::{
-        multimmit::types::ChainId,
+        multimmit::types::{ChainId, PathLimits},
         types::{Epoch, Height},
     };
     use commonware_runtime::{Runner as _, deterministic, iobuf::EncodeExt as _};
@@ -125,7 +127,8 @@ mod tests {
         let block = TransactionBlock::<Sha256, _>::from_context(context, body);
         assert_eq!(block.header().body_digest(), block.body().digest());
         assert_ne!(block.digest(), block.header().body_digest());
-        assert!(block.encode_size() <= Body::max_block_size(4_097));
+        let codec = CodecConfig::new(6, 6, PathLimits::new(4, 1)).unwrap();
+        assert!(block.encode_size() <= Body::max_block_size(codec, 4_097));
     }
 
     #[test]

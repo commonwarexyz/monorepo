@@ -128,6 +128,7 @@ cfg_if::cfg_if! {
         mod actors;
         pub(crate) mod algebra;
         mod engine;
+        mod limits;
         pub(crate) mod machine;
         pub mod marshal;
         #[cfg(any(test, feature = "mocks"))]
@@ -147,6 +148,7 @@ cfg_if::cfg_if! {
 
         pub use actors::WAN_LATENCY;
         pub use engine::{Config, Engine, Inspector, Planes, Running, Stopped, critical_threads};
+        pub use limits::max_payload_size;
         pub use machine::{
             ChainProgress, Inspection, ProducerProgress, ReplayError, SnapshotReason,
             TransitionReason,

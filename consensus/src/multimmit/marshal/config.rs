@@ -1,8 +1,9 @@
 //! Marshal configuration.
 
-use super::store::blocks::Stream;
+use super::{store::blocks::Stream, wire::Key};
 use crate::multimmit::config::Protocol;
 use commonware_cryptography::Digest;
+use commonware_resolver::p2p::max_message_size;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_storage::journal::segmented::oversized::write_buffer_size;
 use commonware_utils::{NZU64, NZUsize};
@@ -163,6 +164,16 @@ impl Limits {
             .saturating_add(self.max_record_backlog_bytes.get())
     }
 
+    /// Returns an upper bound on the payloads marshal sends within these bounds: the blocks it
+    /// broadcasts, and its requests and responses with their resolver framing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::max_response_bytes`] exceeds `u32::MAX`.
+    pub fn max_payload_size<D: Digest>(&self) -> usize {
+        max_message_size::<Key<D>>(self.max_response_bytes.get()).max(self.max_block_bytes.get())
+    }
+
     /// Returns the memory the bounds hold regardless of the budget: delivered blocks awaiting
     /// acknowledgement, responses being served, and journal buffers.
     const fn fixed_memory(&self) -> usize {
@@ -266,6 +277,14 @@ impl<D: Digest, C> Config<D, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        multimmit::types::{BlockRef, ChainId},
+        types::Height,
+    };
+    use commonware_codec::EncodeSize as _;
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
+    use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
+    use core::num::NonZeroU16;
 
     #[test]
     fn every_log_buffers_rows_and_values() {
@@ -275,6 +294,31 @@ mod tests {
 
         // Both block streams and the proofs log hold an index buffer and a value buffer.
         assert_eq!(larger.memory_bound(), limits.memory_bound() + 6);
+    }
+
+    #[test]
+    fn payloads_cover_blocks_and_framed_requests_and_responses() {
+        // The widest request names a block range.
+        let key = Key::Blocks {
+            head: BlockRef::new(
+                ChainId::new(u32::MAX),
+                Height::new(u64::MAX),
+                Sha256::hash(&[b"head"]),
+            ),
+            len: NonZeroU16::MAX,
+        };
+        let request = key.encode_size() + REQUEST_OVERHEAD;
+
+        let mut limits = Limits::for_block_bytes(NZUsize!(1024));
+        let payload = |limits: &Limits| limits.max_payload_size::<Sha256Digest>();
+        let response = limits.max_response_bytes.get() + MAX_RESPONSE_OVERHEAD;
+        assert_eq!(payload(&limits), response);
+
+        // Any of the three can be the largest payload.
+        limits.max_response_bytes = NZUsize!(1);
+        assert_eq!(payload(&limits), 1024);
+        limits.max_block_bytes = NZUsize!(1);
+        assert_eq!(payload(&limits), request);
     }
 
     #[test]

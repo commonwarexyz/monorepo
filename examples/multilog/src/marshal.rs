@@ -83,7 +83,7 @@ fn config(
     let limits = Limits {
         mailbox_size: NonZeroUsize::new(subscriptions.max(MAILBOX_SIZE.get())).unwrap(),
         max_pending_acks: DELIVERY_ACK_WINDOW,
-        ..response_limits(codec, Body::max_block_size(tuning.body_size))
+        ..response_limits(codec, Body::max_block_size(codec, tuning.body_size))
     }
     .within_memory(tuning.marshal_memory_bytes);
     Config::new(
@@ -223,16 +223,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus::multimmit::types::PathLimits;
 
     #[test]
     fn resolver_responses_page_large_blocks() {
-        let max_block_size = Body::max_block_size(512 * 1024);
-        assert_eq!(max_block_size, 524_387);
+        let codec = CodecConfig::new(6, 6, PathLimits::new(4, 1)).unwrap();
+        let max_block_size = Body::max_block_size(codec, 512 * 1024);
+        assert_eq!(max_block_size, 524_378);
         assert_eq!(
             Limits::for_block_bytes(NonZeroUsize::new(max_block_size).unwrap())
                 .max_response_bytes
                 .get(),
-            8_390_256
+            8_390_112
         );
     }
 }
