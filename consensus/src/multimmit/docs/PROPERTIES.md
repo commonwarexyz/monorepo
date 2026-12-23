@@ -587,6 +587,7 @@ their highest durable one. Request and retry state is volatile.
 - `multimmit::tests::validators_that_skipped_views_still_prove_the_run_before_them`
 - `multimmit::tests::a_validator_away_past_retention_restores_finality`
 - `multimmit::marshal::tests::faulty::tests::an_abstaining_validator_lets_a_stranded_node_return`
+- `multimmit::marshal::tests::faulty::tests::a_node_stranded_below_nullifications_returns`
 - `multimmit::marshal::tests::faulty::tests::forged_answers_let_a_restarted_node_return`
 - `multimmit::tests::resolver_recovers_exact_view_proof_after_rearmed_restart`
 - `multimmit::tests::a_validator_recovers_the_certificate_of_a_placed_payment_tip`
