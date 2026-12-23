@@ -12375,6 +12375,7 @@ mod tests {
             let genesis =
                 CountedBlock::new::<Sha256>(DecodeCounter, Sha256::hash(&[b""]), Height::zero(), 0);
             let parent = genesis.digest();
+            let strategy = GatedStrategy::new(context.child("strategy"));
             let (finalizations, blocks) = prunable_finalized_stores(&context, PREFIX).await;
             let (actor, mailbox, _) = Actor::<_, Standard<CountedBlock>, _, _, _, _, _>::init(
                 context.child("actor"),
@@ -12395,7 +12396,7 @@ mod tests {
                     key_write_buffer: NZUsize!(1024),
                     value_write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    strategy: Sequential,
+                    strategy: strategy.clone(),
                 },
             )
             .await;
@@ -12433,6 +12434,7 @@ mod tests {
             let forged = StandardHarness::make_notarization(proposal.clone(), &forged, QUORUM);
             assert_eq!(deliver(forged).await.unwrap(), Outcome::Invalid);
             assert_eq!(DECODES.load(Ordering::Relaxed), before);
+            assert_eq!(strategy.failures(), 1);
 
             // A verified notarization decodes the block.
             let notarization = StandardHarness::make_notarization(proposal, &schemes, QUORUM);
