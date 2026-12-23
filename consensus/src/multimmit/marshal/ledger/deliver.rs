@@ -5,7 +5,7 @@
 //! order. Each progress-record write takes every acknowledgement drained since the previous one,
 //! and one write runs at a time.
 
-use super::{Event, Fatal, Ledger, Probe, order::Slot};
+use super::{Event, Fatal, Ledger, Probe, order::Slot, requests::Owner};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
@@ -26,7 +26,7 @@ use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::Array;
-use std::{num::NonZeroU16, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU16, sync::Arc};
 
 /// Most positions whose bodies are read ahead of dispatch (fewer when the hot cache cannot pin
 /// that many maximum-size blocks).
@@ -65,7 +65,7 @@ where
             .order
             .resolve(|block| blocks.header(block).map(|header| header.parent_ref()));
         for need in needs {
-            self.want(need.block, need.low);
+            self.want(need.block, need.low, Owner::Order);
         }
 
         // A resolved position whose block is not held yet still needs it.
@@ -77,7 +77,7 @@ where
             .filter(|block| !self.blocks.known(*block))
             .collect::<Vec<_>>();
         for block in unheld {
-            self.want(block, block.height());
+            self.want(block, block.height(), Owner::Order);
         }
         Ok(())
     }
@@ -233,65 +233,66 @@ where
         self.spawn("meta", job.run(), Event::Meta);
     }
 
-    /// Wants the exact block `block` and its ancestors down to `low`.
-    pub(super) fn want(&mut self, block: BlockRef<H::Digest>, low: Height) {
-        self.probe(block, low, false);
-    }
-
-    fn probe(&mut self, block: BlockRef<H::Digest>, low: Height, speculative: bool) {
-        if self.blocks.known(block) || self.buffering.contains(&block) {
+    /// Wants the exact block `block` and its ancestors down to `low` for `owner`.
+    pub(super) fn want(&mut self, block: BlockRef<H::Digest>, low: Height, owner: Owner) {
+        if self.blocks.known(block) {
             return;
         }
-        if self.asked.requests_head(&block) {
-            // A caller's single-block request in flight also serves the order. A wanted block
-            // takes the request over, so it outlives the caller.
-            if !speculative {
-                self.public_fetches.remove(&Key::Blocks {
-                    head: block,
-                    len: NonZeroU16::MIN,
-                });
+        if let Some(probe) = self.buffering.get_mut(&block) {
+            if probe.owner < owner {
+                *probe = Probe { low, owner };
             }
             return;
         }
 
-        // A speculative probe leaves budget for one more block. A public fetch may hold the last
-        // block of budget while the order is idle, so cancel it for the order. Its caller stays
-        // parked and fetches again once budget frees.
-        let bytes = self.limits.max_block_bytes.get() as u64;
-        if speculative && !self.admits(bytes.saturating_mul(2)) {
+        // A request in flight also serves this owner and outlives a weaker one.
+        if self.asked.claim(&block, owner) || !self.make_room(owner) {
             return;
-        }
-        if !self.admits(bytes) {
-            let Some(key) = self
-                .public_fetches
-                .iter()
-                .find(|key| matches!(key, Key::Blocks { .. }))
-                .copied()
-            else {
-                return;
-            };
-            self.cancel_request(key);
         }
 
         // The broadcast buffer is local, so try it before asking peers.
         let buffer = self.buffer.clone();
-        self.buffering.insert(block);
+        self.buffering.insert(block, Probe { low, owner });
         self.spawn(
             "buffer",
             async move { buffer.get(block.digest()).await },
-            move |found| {
-                Event::Buffered(
-                    block,
-                    Some(Probe { low, speculative }),
-                    found.map(|digested| digested.inner_shared()),
-                )
-            },
+            move |found| Event::Probed(block, found.map(|digested| digested.inner_shared())),
         );
+    }
+
+    /// Frees fetch budget for one block, canceling requests whose owners have a weaker claim than
+    /// `owner`, and returns whether it is free. Demand is computed again every turn, so what is
+    /// canceled here is requested again once there is room.
+    pub(super) fn make_room(&mut self, owner: Owner) -> bool {
+        let block = self.limits.max_block_bytes.get() as u64;
+        let budget = self.limits.max_fetch_bytes.get() as u64;
+        let short = (self.fetch_bytes() + block).saturating_sub(budget);
+        let Some(canceled) = self.asked.yielding(owner, short) else {
+            return false;
+        };
+        for key in canceled {
+            self.cancel_request(key);
+        }
+        true
+    }
+
+    /// Withdraws the block requests and broadcast lookups of the owners `from` names.
+    pub(super) fn withdraw(&mut self, from: impl Fn(Owner) -> bool) {
+        self.buffering.retain(|_, probe| !from(probe.owner));
+        let canceled = self.asked.retire_blocks(|_, owner| !from(owner));
+        self.cancel_requests(canceled);
+    }
+
+    /// Cancels requests that are no longer in flight here at the resolver.
+    pub(super) fn cancel_requests(&mut self, canceled: HashSet<Key<H::Digest>>) {
+        if !canceled.is_empty() {
+            let _ = self.resolver.retain(move |key, _| !canceled.contains(key));
+        }
     }
 
     /// Fetches `head` and its ancestors down to `low` from peers.
     pub(super) fn fetch_range(&mut self, head: BlockRef<H::Digest>, probe: Probe) {
-        let Probe { low, speculative } = probe;
+        let Probe { low, owner } = probe;
 
         // The buffer probe already reserved one block. Extend the request only into free
         // space. Each missing ancestor is requested again until the path is complete.
@@ -299,11 +300,9 @@ where
             (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes());
         let block = self.limits.max_block_bytes.get() as u64;
         let response = self.limits.max_response_bytes.get() as u64;
-
-        // A speculative request for a placement hint may never be answered, so it leaves room
-        // for one block the order can fetch, even when the hint would fill an entire range.
-        let slots = (available / block).saturating_sub(u64::from(speculative));
-        let per_response = slots.min(response / block).min(u64::from(MAX_BLOCKS));
+        let per_response = (available / block)
+            .min(response / block)
+            .min(u64::from(MAX_BLOCKS));
         if per_response == 0 {
             return;
         }
@@ -314,11 +313,14 @@ where
             .saturating_add(1);
         let len = NonZeroU16::new(span.min(per_response) as u16)
             .expect("a probe must request at least one block");
-        self.issue(Key::Blocks { head, len }, u64::from(len.get()) * block);
+        self.issue(
+            Key::Blocks { head, len },
+            u64::from(len.get()) * block,
+            owner,
+        );
     }
 
     pub(super) fn cancel_request(&mut self, key: Key<H::Digest>) {
-        self.public_fetches.remove(&key);
         if self.asked.settle(&key) {
             let _ = self.resolver.retain(move |other, _| *other != key);
         }
@@ -338,8 +340,8 @@ where
             + self.blocks.pending_bytes(Stream::Bulk)
     }
 
-    /// Issues a request that fits the budget.
-    pub(super) fn issue(&mut self, key: Key<H::Digest>, reserve: u64) {
+    /// Issues a request for `owner` that fits the budget.
+    pub(super) fn issue(&mut self, key: Key<H::Digest>, reserve: u64, owner: Owner) {
         if self.asked.in_flight(&key) {
             return;
         }
@@ -347,7 +349,8 @@ where
         if matches!(key, Key::Blocks { .. }) {
             self.metrics.fetches.inc();
         }
-        self.asked.issue(key, reserve, self.context.current());
+        self.asked
+            .issue(key, reserve, owner, self.context.current());
         let _ = self.resolver.fetch(key);
     }
 
@@ -397,7 +400,7 @@ where
                 }
             }
             match missing {
-                Some(block) => self.probe(block, low, true),
+                Some(block) => self.want(block, low, Owner::Hint),
                 None => self.hints[chain] = None,
             }
         }
@@ -418,7 +421,6 @@ where
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
-                self.public_fetches.remove(&Key::Blocks { head, len });
                 self.metrics.fetched_blocks.inc_by(blocks.len() as u64);
                 for block in blocks {
                     self.insert_block(Stream::Bulk, block);
@@ -495,7 +497,6 @@ where
                     return Ok(());
                 }
                 self.asked.settle(&key);
-                self.public_fetches.remove(&key);
                 self.verifying_lqcs.insert(id);
                 self.verify(super::Verify::Fetched(id, verdict), id, lqc);
             }
