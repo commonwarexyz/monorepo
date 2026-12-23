@@ -67,7 +67,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, U: Upgrader> {
     send_batch_size: usize,
     info_verifier: InfoVerifier<U>,
 
-    max_message_size: usize,
+    max_message_size: u32,
     max_bit_vec: u64,
     max_peers: usize,
 
@@ -94,7 +94,7 @@ where
                 gossip_bit_vec_frequency: cfg.gossip_bit_vec_frequency,
                 send_batch_size: cfg.send_batch_size.get(),
                 info_verifier: cfg.info_verifier,
-                max_message_size: Widen::<usize>::widen(cfg.max_message_size),
+                max_message_size: cfg.max_message_size,
                 max_bit_vec: cfg.max_peer_set_size,
                 max_peers: cfg.peer_gossip_max_count,
                 control: control_receiver,
@@ -219,7 +219,7 @@ where
                 let cfg = types::PayloadConfig {
                     max_bit_vec: self.max_bit_vec,
                     max_peers: self.max_peers,
-                    max_data_length: self.max_message_size,
+                    max_data_length: Widen::<usize>::widen(self.max_message_size),
                     max_signature_size: signatures.max_named_size(),
                     keyed: signatures.keyed_size(),
                 };
@@ -1963,7 +1963,7 @@ mod tests {
                 std::iter::empty(),
                 &sent,
                 1,
-                Widen::<usize>::widen(MAX_MESSAGE_SIZE),
+                MAX_MESSAGE_SIZE,
             );
 
             // Both paths close gossip. Only the explicit request should report a kill.
@@ -2009,7 +2009,7 @@ mod tests {
                 std::iter::empty(),
                 &sent,
                 size,
-                Widen::<usize>::widen(MAX_MESSAGE_SIZE),
+                MAX_MESSAGE_SIZE,
             );
             if filling {
                 mailbox.bit_vec(bit_vec(0));
