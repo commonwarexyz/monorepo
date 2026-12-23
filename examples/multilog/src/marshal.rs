@@ -13,7 +13,6 @@ use commonware_consensus::{
         marshal::{Config, Limits, SchemeVerifier, Update, open as open_marshal},
         types::CodecConfig,
     },
-    types::Participant,
 };
 use commonware_cryptography::{Sha256, ed25519, sha256::Digest};
 use commonware_p2p::{Receiver, Sender, authenticated::discovery};
@@ -129,8 +128,7 @@ pub struct Transport<S, R> {
 /// Opens marshal storage and starts marshal with body broadcast and body backfill.
 ///
 /// `reporter` receives the total order. Inbound bodies are decoded on `strategy` because body
-/// decode checks the full-body digest. The returned relay can broadcast every recent block this
-/// node staged that the engine may still ask it to publish.
+/// decode checks the full-body digest. The returned relay can broadcast every block marshal holds.
 pub async fn start<S, R>(
     context: &tokio::Context,
     committee: &Committee,
@@ -159,7 +157,7 @@ where
         },
     );
     let broadcast = broadcast_engine.start(transport.broadcast);
-    let (mut service, resolver_bridge) = open_marshal(
+    let (service, resolver_bridge) = open_marshal(
         context.child("marshal"),
         config(committee, tuning),
         buffer.clone(),
@@ -186,17 +184,7 @@ where
     );
     let resolver = resolver_engine.start(transport.resolver);
 
-    // A producer's relay publishes the staged blocks of its own chain.
-    let chain = committee
-        .identities
-        .iter()
-        .position(|participant| *participant == identity)
-        .and_then(|index| {
-            committee
-                .config
-                .producer_chain(Participant::from_usize(index))
-        });
-    let relay = service.relay(chain);
+    let relay = service.relay();
     let verifier = SchemeVerifier::new(
         context.child("marshal_verifier"),
         committee.verifier.clone(),

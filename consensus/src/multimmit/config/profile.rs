@@ -145,15 +145,6 @@ fn live_work(codec: CodecConfig) -> u64 {
         .saturating_add((TIMEOUT_CHOICE_SLOTS + VIEW_PROOF_SLOTS) as u64)
 }
 
-/// Bounds the durable actions awaiting acknowledgement, including publications.
-///
-/// A relay that serves those publications back to the engine keeps at least this many of its own
-/// blocks.
-pub(crate) fn max_outbox_effects(codec: CodecConfig) -> NonZeroUsize {
-    NonZeroUsize::new(usize::try_from(live_work(codec)).unwrap_or(usize::MAX))
-        .expect("live work must be non-zero")
-}
-
 /// The smallest artifact byte limit an unset limit resolves to.
 ///
 /// The artifact byte limit sizes the core's input lanes, the voter's validation bytes, and the
@@ -1338,18 +1329,6 @@ mod tests {
             None,
             "an overflowing default window must disable early timeouts"
         );
-    }
-
-    #[test]
-    fn the_outbox_bound_matches_the_derived_resources() {
-        for participants in [1u32, 6, 11, 50] {
-            let profile = profile(participants, 64).unwrap();
-            assert_eq!(
-                max_outbox_effects(profile.codec()).get(),
-                profile.resources().max_outbox_effects(),
-                "outbox bound must match the derived resources for participants={participants}"
-            );
-        }
     }
 
     #[test]

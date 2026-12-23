@@ -2,7 +2,6 @@
 
 use super::{
     input::{Lane, Message, Reply},
-    relay::Staged,
     store::blocks::Block,
     types::{Custody, Error, Floor, MarshalProgress, OutputIndex},
 };
@@ -15,10 +14,7 @@ use crate::{
 };
 use commonware_actor::Feedback;
 use commonware_cryptography::Hasher;
-use commonware_utils::{
-    channel::{mpsc, oneshot},
-    sync::Mutex,
-};
+use commonware_utils::channel::{mpsc, oneshot};
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// The handle to a running marshal: requests, and the reporter consensus feeds.
@@ -31,7 +27,6 @@ pub struct Mailbox<H: Hasher, S: Scheme, B: Body<H>> {
     pub(super) ordering: H::Digest,
     sender: mpsc::Sender<Message<H, S, B>>,
     lane: Arc<Lane<S, H::Digest>>,
-    staged: Option<Arc<Mutex<Staged<H, B>>>>,
     max_pending_acks: NonZeroUsize,
 }
 
@@ -41,7 +36,6 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Mailbox<H, S, B> {
             ordering: self.ordering,
             sender: self.sender.clone(),
             lane: Arc::clone(&self.lane),
-            staged: self.staged.clone(),
             max_pending_acks: self.max_pending_acks,
         }
     }
@@ -52,14 +46,12 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
         ordering: H::Digest,
         sender: mpsc::Sender<Message<H, S, B>>,
         lane: Arc<Lane<S, H::Digest>>,
-        staged: Option<Arc<Mutex<Staged<H, B>>>>,
         max_pending_acks: NonZeroUsize,
     ) -> Self {
         Self {
             ordering,
             sender,
             lane,
-            staged,
             max_pending_acks,
         }
     }
@@ -104,22 +96,15 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     /// Holds a complete block durably.
     ///
     /// Returns once marshal accepted the block, and the returned [`Custody`] resolves when the
-    /// block is crash-recoverable. With a [`Relay`](super::Relay), the block is also kept for
-    /// broadcast.
+    /// block is crash-recoverable.
     ///
     /// Waits for room while marshal's queue is full, so subscriptions waiting there cannot starve
     /// a producer's own blocks. Returns [`Error::Busy`] if the staging or custody reply budget is
     /// full and [`Error::Rejected`] if the block exceeds the encoded size limit.
     pub async fn stage_block(&self, block: impl Into<Block<H, B>>) -> Result<Custody, Error> {
         let block = block.into();
-        let staged = self.staged.as_ref().map(|_| Arc::clone(&block));
-        let custody = self
-            .request_waiting(|reply| Message::Stage { block, reply })
-            .await?;
-        if let (Some(set), Some(block)) = (&self.staged, staged) {
-            set.lock().insert(block);
-        }
-        Ok(custody)
+        self.request_waiting(|reply| Message::Stage { block, reply })
+            .await
     }
 
     /// Holds a complete block durably and waits until it is crash-recoverable.
@@ -208,16 +193,11 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
         &self,
         reference: BlockRef<H::Digest>,
     ) -> Result<Block<H, B>, Error> {
-        let block = self
-            .request_waiting(|reply| Message::Subscribe {
-                block: reference,
-                reply,
-            })
-            .await?;
-        if let Some(staged) = &self.staged {
-            staged.lock().remember(Arc::clone(&block));
-        }
-        Ok(block)
+        self.request_waiting(|reply| Message::Subscribe {
+            block: reference,
+            reply,
+        })
+        .await
     }
 
     /// Returns the newest retained floor whose index is at most `at`, with its index.

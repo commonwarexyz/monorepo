@@ -72,7 +72,7 @@ use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
 use requests::Owner;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroU16,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -221,6 +221,7 @@ enum Input<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Feed,
     Delivered(Option<Delivered<H, S, B>>),
     Request(Option<Request<H::Digest>>),
+    Publish(Option<H::Digest>),
     Tick,
 }
 
@@ -237,6 +238,8 @@ pub(crate) struct Inputs<H: Hasher, S: Scheme, B: Body<H>> {
     pub(crate) feed: Feed<S, H::Digest>,
     pub(crate) deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     pub(crate) requests: mpsc::Receiver<Request<H::Digest>>,
+    /// Digests of the blocks consensus publishes, with a sender that keeps the queue open.
+    pub(crate) publications: (mpsc::Sender<H::Digest>, mpsc::Receiver<H::Digest>),
 }
 
 /// The services the owner drives.
@@ -275,6 +278,7 @@ where
     feed_waiting: bool,
     deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     requests: mpsc::Receiver<Request<H::Digest>>,
+    publications: (mpsc::Sender<H::Digest>, mpsc::Receiver<H::Digest>),
     jobs: Pool<'static, Event<E, H, S, B>>,
 
     resolver: R,
@@ -373,6 +377,8 @@ where
     closing_waiters: Waiters<(), CertificateId<H::Digest>>,
     /// Retained closing L-QCs whose callers wait for them to become durable.
     closing_sync: Waiters<CertificateId<H::Digest>, ()>,
+    /// Held blocks to broadcast once their bodies are read.
+    publishing: BTreeSet<BlockRef<H::Digest>>,
     /// Certificate requests waiting for answers.
     certificate_waiters: CertificateWaiters<S, H::Digest>,
     /// Progress subscriptions waiting for progress to differ from theirs.
@@ -453,6 +459,7 @@ where
             feed_waiting: false,
             deliveries: inputs.deliveries,
             requests: inputs.requests,
+            publications: inputs.publications,
             jobs: Pool::default(),
             resolver: services.resolver,
             verifier: services.verifier,
@@ -499,6 +506,7 @@ where
             floor_waiters: Vec::new(),
             closing_waiters: Waiters::new(limits.mailbox_size.get()),
             closing_sync: Waiters::new(limits.mailbox_size.get()),
+            publishing: BTreeSet::new(),
             certificate_waiters: Waiters::new(limits.mailbox_size.get()),
             progress_waiters: Vec::new(),
             limits,
@@ -526,6 +534,7 @@ where
                 _ = self.feed.signal.recv() => Input::Feed,
                 delivered = self.deliveries.recv() => Input::Delivered(delivered),
                 request = self.requests.recv() => Input::Request(request),
+                digest = self.publications.1.recv() => Input::Publish(digest),
                 _ = self.context.sleep(TICK) => Input::Tick,
             };
             let mut taken = 1;
@@ -537,10 +546,11 @@ where
                 Input::Feed => self.on_feed()?,
                 Input::Delivered(Some(delivered)) => self.on_delivered(delivered)?,
                 Input::Request(Some(request)) => self.on_request(request),
+                Input::Publish(Some(digest)) => self.publish(digest),
 
                 // The resolver is gone, so nothing can bring what is missing.
                 Input::Delivered(None) | Input::Request(None) => return Ok(()),
-                Input::Tick => taken = 0,
+                Input::Publish(None) | Input::Tick => taken = 0,
             }
             let Some(ready) = self.take_ready()? else {
                 return Ok(());
@@ -574,6 +584,11 @@ where
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
             }
+            taken += 1;
+        }
+
+        while let Ok(digest) = self.publications.1.try_recv() {
+            self.publish(digest);
             taken += 1;
         }
 
@@ -959,6 +974,9 @@ where
         }
         for waiter in self.waiting.remove(&reference) {
             let _ = waiter.send(Ok(Some(Arc::clone(&block))));
+        }
+        if self.publishing.remove(&reference) {
+            self.broadcast(Arc::clone(&block));
         }
         if self.blocks.durable(reference) {
             for subscriber in self.subscribers.remove(&reference) {
