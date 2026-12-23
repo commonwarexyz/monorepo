@@ -9,6 +9,8 @@ use crate::types::{Epoch, Height, Participant};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
+#[cfg(not(target_arch = "wasm32"))]
+use std::num::NonZeroU8;
 use std::{collections::BTreeMap, num::NonZeroUsize, ops::RangeInclusive};
 
 /// Tracks a contiguous range of checkpoints for one committee.
@@ -27,8 +29,10 @@ use std::{collections::BTreeMap, num::NonZeroUsize, ops::RangeInclusive};
 /// later execution against the archive for heights that have left the window.
 /// Stop on [Self::diverged]. All work iterators then return no entries.
 pub struct History<S: Scheme<D>, D: Digest> {
-    epoch: Epoch,
-    scheme: S,
+    pub(super) epoch: Epoch,
+    pub(super) scheme: S,
+    #[cfg(not(target_arch = "wasm32"))]
+    range: RangeInclusive<Height>,
     remaining: RangeInclusive<u64>,
     window: BTreeMap<Height, Slot<S, D>>,
     diverged: Option<Item<D>>,
@@ -40,6 +44,27 @@ enum Slot<S: Scheme<D>, D: Digest> {
         certificate: Certificate<S, D>,
         durable: bool,
     },
+}
+
+impl<S: Scheme<D>, D: Digest> Slot<S, D> {
+    fn local(
+        &mut self,
+        epoch: Epoch,
+        height: Height,
+        digest: D,
+        strategy: &impl Strategy,
+    ) -> Option<Activity<S, D>> {
+        match self {
+            Self::Collecting(aggregator) => aggregator.local(digest, strategy),
+            Self::Certified { certificate, .. } => {
+                (certificate.item.digest != digest).then_some(Activity::Diverged(Item {
+                    epoch,
+                    height,
+                    digest,
+                }))
+            }
+        }
+    }
 }
 
 impl<S: Scheme<D>, D: Digest> History<S, D> {
@@ -70,6 +95,8 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
         Self {
             epoch,
             scheme: scheme.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            range,
             remaining,
             window,
             diverged: None,
@@ -87,6 +114,41 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
         self.window
             .iter()
             .filter_map(|(&height, slot)| matches!(slot, Slot::Collecting(_)).then_some(height))
+    }
+
+    /// Only serve checked records from this range, including durable suffixes beyond a gap.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn archived(&self, height: Height) -> bool {
+        self.range.contains(&height)
+            && (self.first().is_none_or(|first| height < first)
+                || matches!(
+                    self.window.get(&height),
+                    Some(Slot::Certified { durable: true, .. })
+                ))
+    }
+
+    // A proof can arrive before its height has been checked on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn needs_proof(
+        &self,
+        epoch: Epoch,
+        height: Height,
+        checked: Option<Height>,
+    ) -> bool {
+        epoch == self.epoch
+            && Some(height) <= checked
+            && matches!(self.window.get(&height), Some(Slot::Collecting(_)))
+    }
+
+    // Keep live replies small. Only send a full batch below the first gap.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reply_end(&self, height: Height, limit: NonZeroU8) -> Height {
+        height
+            .get()
+            .checked_add(u64::from(limit.get()) - 1)
+            .map(Height::new)
+            .filter(|end| self.range.contains(end) && self.first().is_none_or(|first| *end < first))
+            .unwrap_or(height)
     }
 
     /// Returns local votes for broadcast or retry.
@@ -119,22 +181,38 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
         self.diverged.as_ref()
     }
 
+    /// Signs available digests across the window using the supplied strategy.
+    ///
+    /// Replay archived certificates before calling this method. The source must
+    /// return the same digest for each height across calls and restarts.
+    pub fn admit(&mut self, local: impl Fn(Height) -> Option<D>, strategy: &impl Strategy) {
+        let work = self
+            .window
+            .iter_mut()
+            .filter_map(|(&height, slot)| {
+                let digest = local(height)?;
+                Some((height, slot, digest))
+            })
+            .collect::<Vec<_>>();
+        let epoch = self.epoch;
+        let results = strategy.map_collect_vec(work, |(height, slot, digest)| {
+            slot.local(epoch, height, digest, strategy)
+        });
+        for activity in results {
+            self.record(activity);
+            if self.diverged.is_some() {
+                break;
+            }
+        }
+    }
+
     /// Supplies local execution for an active height. Returns false outside the window.
     /// Compare earlier heights with the archive. Retry future heights when [Self::first] advances.
     pub fn local(&mut self, height: Height, digest: D, strategy: &impl Strategy) -> bool {
         let Some(slot) = self.window.get_mut(&height) else {
             return false;
         };
-        let activity = match slot {
-            Slot::Collecting(aggregator) => aggregator.local(digest, strategy),
-            Slot::Certified { certificate, .. } => {
-                (certificate.item.digest != digest).then_some(Activity::Diverged(Item {
-                    epoch: self.epoch,
-                    height,
-                    digest,
-                }))
-            }
-        };
+        let activity = slot.local(self.epoch, height, digest, strategy);
         self.record(activity);
         true
     }
@@ -331,6 +409,26 @@ mod tests {
     }
 
     #[test]
+    fn batch_admission_reports_the_first_conflict() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(2),
+            NonZeroUsize::new(2).unwrap(),
+            &f.verifier,
+        );
+        for height in 1..=2 {
+            history
+                .certificate(&mut rng, proof(&f, item(height, 1)), &Sequential)
+                .unwrap();
+        }
+        history.admit(|_| Some(item(1, 2).digest), &Sequential);
+        assert_eq!(history.diverged().unwrap().height, Height::new(1));
+        assert!(!history.complete());
+    }
+
+    #[test]
     fn recovery_checks_local_execution_and_early_dissent_without_signing() {
         let mut rng = test_rng();
         let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
@@ -410,6 +508,71 @@ mod tests {
         assert_eq!(conflict.diverged(), Some(&other));
         assert!(!conflict.durable(&last));
         assert!(!conflict.complete());
+    }
+
+    #[test]
+    fn optimistic_assembly_keeps_valid_votes_and_identifies_the_invalid_sender() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let expected = item(1, 1);
+        let mut history = History::new(
+            EPOCH,
+            expected.height..=expected.height,
+            NonZeroUsize::MIN,
+            &f.schemes[0],
+        );
+        let mut invalid = Ack::sign(&f.schemes[1], item(1, 2)).unwrap();
+        invalid.item = expected.clone();
+        let signer = invalid.attestation.signer;
+        let mut submit = |history: &mut History<TestScheme, Digest>, index: usize, ack| {
+            history.ack(&mut rng, &f.participants[index], ack, &Sequential)
+        };
+        assert_eq!(
+            submit(&mut history, 1, invalid.clone()),
+            Err(Error::InvalidAck)
+        );
+        assert!(history.local(expected.height, expected.digest, &Sequential));
+        assert_eq!(
+            submit(&mut history, 2, invalid.clone()),
+            Err(Error::PeerMismatch)
+        );
+        for _ in 0..2 {
+            assert!(submit(&mut history, 1, invalid.clone()).unwrap().is_empty());
+        }
+        let honest = Ack::sign(&f.schemes[2], expected.clone()).unwrap();
+        assert_eq!(submit(&mut history, 2, honest).unwrap(), [signer]);
+        assert!(history.pending().next().is_none());
+
+        let replacement = Ack::sign(&f.schemes[3], expected.clone()).unwrap();
+        assert!(submit(&mut history, 3, replacement).unwrap().is_empty());
+        let certificate = history.pending().next().unwrap();
+        assert_eq!(certificate.item, expected);
+        assert!(certificate.verify(&mut rng, &f.verifier, &Sequential));
+    }
+
+    #[test]
+    fn optimistic_assembly_checks_dissent_before_a_quorum() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let expected = item(1, 1);
+        let mut history = History::new(
+            EPOCH,
+            expected.height..=expected.height,
+            NonZeroUsize::MIN,
+            &f.schemes[0],
+        );
+        let mut submit = |history: &mut History<TestScheme, Digest>, index: usize, value| {
+            let ack = Ack::sign(&f.schemes[index], item(1, value)).unwrap();
+            history
+                .ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap();
+        };
+        submit(&mut history, 1, 2);
+        assert!(history.local(expected.height, expected.digest, &Sequential));
+        submit(&mut history, 2, 1);
+        assert!(history.diverged().is_none());
+        submit(&mut history, 3, 3);
+        assert_eq!(history.diverged(), Some(&expected));
     }
 
     #[test]
