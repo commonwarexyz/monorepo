@@ -499,12 +499,25 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             return Ok(None);
         };
         if parent.view >= view
+            || !self.follows_adopted(block)
             || !self.gap_is_nullified(parent.view)
             || !self.proposal_extends(block, parent)?
         {
             return Ok(None);
         }
         Ok(Some(proposal))
+    }
+
+    /// Returns whether `leader` names the predecessor this epoch adopted, or none is adopted.
+    ///
+    /// Every local vote and every parent this node selects requires this. Admission
+    /// refuses other leaders from peers, but choices made while the epoch was opening survive
+    /// adoption: an exit, the proposal anchor, or this node's own proposal can name a losing
+    /// candidate. They still bind the views they were made in, so such a view passes without a new
+    /// choice.
+    pub(super) fn follows_adopted(&self, leader: &LeaderBlock<S, D>) -> bool {
+        self.adopted
+            .is_none_or(|adopted| leader.predecessor() == Some(adopted))
     }
 
     fn proposal_extends(
@@ -605,24 +618,33 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     }
 
     /// Returns each chain's tip in the anchor a proposal in `view` would build on. The anchor is
-    /// a retained parent at the greatest view below `view`.
+    /// a retained parent at the greatest view below `view` that [follows the adopted
+    /// predecessor](Self::follows_adopted).
     pub(crate) fn anchor_tips(&self, view: View) -> Option<&[BlockRef<D>]> {
         self.select_anchor(view).map(|parent| parent.tips.blocks())
     }
 
     fn select_anchor(&self, view: View) -> Option<&ParentRecord<S, D>> {
-        let (parent_view, ids) = self.parents_by_view.range(..view).next_back()?;
-        if parent_view.is_zero() {
-            return self.parents.get(ids.first()?);
-        }
-        ids.iter()
-            .filter_map(|id| self.parents.get(id))
-            .min_by(|left, right| {
-                right.messages.cmp(&left.messages).then_with(|| {
-                    left.canonical
-                        .cmp(&right.canonical)
-                        .then_with(|| left.id.cmp(&right.id))
-                })
+        self.parents_by_view
+            .range(..view)
+            .rev()
+            .find_map(|(parent_view, ids)| {
+                if parent_view.is_zero() {
+                    return self.parents.get(ids.first()?);
+                }
+                ids.iter()
+                    .filter_map(|id| self.parents.get(id))
+                    .filter(|parent| {
+                        !matches!(&parent.proof, ParentProof::Vqc(certificate)
+                            if !self.follows_adopted(certificate.get().leader()))
+                    })
+                    .min_by(|left, right| {
+                        right.messages.cmp(&left.messages).then_with(|| {
+                            left.canonical
+                                .cmp(&right.canonical)
+                                .then_with(|| left.id.cmp(&right.id))
+                        })
+                    })
             })
     }
 }

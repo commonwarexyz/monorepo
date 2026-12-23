@@ -98,6 +98,8 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     /// This node's participant when it validates, or `None` when it observes.
     pub(super) me: Option<Participant>,
     pub(super) epoch: Epoch,
+    /// The predecessor this successor epoch adopted, or `None` in a first or opening epoch.
+    pub(super) adopted: Option<CertificateId<D>>,
     /// Views at or below this one are retired.
     pub(super) retired_transitions: View,
     /// The current view.
@@ -370,6 +372,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             config: profile.codec(),
             me,
             epoch: profile.protocol().epoch(),
+            adopted: profile.protocol().predecessor(),
             retired_transitions: View::zero(),
             current: View::new(1),
             nullified: NullifiedViews::starting(View::new(1)),
