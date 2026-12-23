@@ -581,6 +581,8 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 //   lane 1   B B B | C C
 //                  ^ refill
 //
+// Chains of equal length need no ordering. They run in groups that keep every lane busy.
+//
 // A gear runs at one SIMD width. Once the queue empties, `min_live` estimates how
 // many busy lanes it needs to beat the next narrower gear.
 
@@ -590,9 +592,10 @@ const MAX_GEAR_LANES: usize = 2 * MAX_U32_LANES;
 /// Job count kept on the stack for the LPT index list before falling back to heap allocation.
 const STACK_SCHEDULE_JOBS: usize = 128;
 
-/// Full groups for both the power-of-two widths and the three Armv9 SHA3 lanes.
-pub(crate) const KEYGEN_BATCH_CHAINS: usize = 3 * MAX_GEAR_LANES;
-const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
+/// Jobs per group when every job takes the same number of steps. The count is a multiple of both
+/// the power-of-two widths and the three Armv9 SHA3 lanes.
+const UNIFORM_GROUP_JOBS: usize = 3 * MAX_GEAR_LANES;
+const _: () = assert!(UNIFORM_GROUP_JOBS <= STACK_SCHEDULE_JOBS);
 
 /// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
@@ -767,27 +770,38 @@ fn run_gear_lpt<K: GearKernel>(
     remaining_out
 }
 
-/// Executes `run` with a stack-allocated LPT index slice for up to [STACK_SCHEDULE_JOBS] jobs.
+/// Executes `run` on groups of jobs with an LPT index slice for each. Jobs with mixed step counts
+/// form one group so that short jobs can fill gaps left by long ones.
+///
+/// The index slice lives on the stack for up to [STACK_SCHEDULE_JOBS] jobs. Groups of equal-length
+/// jobs always fit.
 #[inline(always)]
 fn with_lpt_schedule(
     jobs: &mut [ChainJob],
-    run: impl FnOnce(&mut [ChainJob], &mut [usize], usize),
+    mut run: impl FnMut(&mut [ChainJob], &mut [usize], usize),
 ) {
-    if jobs.is_empty() {
+    let Some((first, rest)) = jobs.split_first() else {
         return;
-    }
-    let mut stack_buf;
-    let mut heap_buf;
-    let active: &mut [usize] = if jobs.len() <= STACK_SCHEDULE_JOBS {
-        stack_buf = [0usize; STACK_SCHEDULE_JOBS];
-        &mut stack_buf[..jobs.len()]
-    } else {
-        heap_buf = vec![0usize; jobs.len()];
-        &mut heap_buf
     };
-    let n_active = init_lpt_order(jobs, active);
-    if n_active > 0 {
-        run(jobs, active, n_active);
+    let group = if rest.iter().all(|job| job.steps == first.steps) {
+        UNIFORM_GROUP_JOBS
+    } else {
+        jobs.len()
+    };
+    for jobs in jobs.chunks_mut(group) {
+        let mut stack_buf;
+        let mut heap_buf;
+        let active: &mut [usize] = if jobs.len() <= STACK_SCHEDULE_JOBS {
+            stack_buf = [0usize; STACK_SCHEDULE_JOBS];
+            &mut stack_buf[..jobs.len()]
+        } else {
+            heap_buf = vec![0usize; jobs.len()];
+            &mut heap_buf
+        };
+        let n_active = init_lpt_order(jobs, active);
+        if n_active > 0 {
+            run(jobs, active, n_active);
+        }
     }
 }
 
@@ -3205,6 +3219,35 @@ mod tests {
 
         // Run both widths and compare the completed chains with the scalar reference.
         check_gear_schedulers(&init, 16);
+    }
+
+    /// Equal-length jobs run in full groups. Mixed jobs stay together to share lanes.
+    #[test]
+    fn schedule_groups() {
+        let groups = |jobs: &mut [ChainJob]| {
+            let mut sizes = Vec::new();
+            with_lpt_schedule(jobs, |jobs, active, n_active| {
+                assert_eq!((active.len(), n_active), (jobs.len(), jobs.len()));
+                sizes.push(jobs.len());
+            });
+            sizes
+        };
+
+        // The last group holds the remainder.
+        let mut jobs = make_jobs(2 * UNIFORM_GROUP_JOBS + 8, 16, false);
+        for job in &mut jobs {
+            job.steps = 5;
+        }
+        assert_eq!(
+            groups(&mut jobs),
+            [UNIFORM_GROUP_JOBS, UNIFORM_GROUP_JOBS, 8]
+        );
+        check_gear_schedulers(&jobs, 16);
+
+        // One longer job puts the whole list in a single schedule.
+        jobs[0].steps = 6;
+        assert_eq!(groups(&mut jobs), [jobs.len()]);
+        check_gear_schedulers(&jobs, 16);
     }
 
     #[test]

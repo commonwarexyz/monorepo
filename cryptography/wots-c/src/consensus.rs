@@ -101,7 +101,9 @@ use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
-    ReadExt, Write, types::lazy::Lazy, varint::UInt,
+    ReadExt, Write,
+    types::lazy::Lazy,
+    varint::{MAX_U64_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{
     Digest, Hasher, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
@@ -198,11 +200,11 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     signer: &P,
 ) -> V::Digest {
     let params = const { parameters::<V, E>() };
-    let mut prefix = [0u8; 10];
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
-        10 - cursor.len()
+        MAX_U64_VARINT_SIZE - cursor.len()
     };
     let signer_bytes = signer.encode();
     V::Hasher::hash(&[
@@ -218,8 +220,8 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
 /// Limit temporary chain storage per worker while deriving leaves.
 const KEYGEN_LEAF_CHUNK: usize = 512;
 
-/// Leaves prepared in one step. Eight W512 keys supply 112 chains, enough to fill seven groups of
-/// 16 lanes.
+/// Leaves prepared in one step. A small batch lets keys share hash lanes and bounds the work that
+/// one vote adds.
 #[cfg(feature = "std")]
 const NEXT_SUBTREE_STEP_BATCH: usize = 8;
 
@@ -421,7 +423,7 @@ impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
         }
     }
 
-    /// Computes every leaf of subtree `root_idx` in bounded SIMD chunks and folds the tree.
+    /// Computes every leaf of subtree `root_idx` in bounded batches and folds the tree.
     fn build(seed: &[u8; SEED_LEN], label: Label, root_idx: usize) -> Self {
         // The subtree index selects a contiguous range of one-time keys.
         let n = V::N;
@@ -1916,11 +1918,11 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
 ) -> V::Digest {
     // Length-prefix the identity separately from its label and root commitment.
     let id_bytes = identity.encode();
-    let mut prefix = [0u8; 10];
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(id_bytes.len() as u64).write(&mut cursor);
-        10 - cursor.len()
+        MAX_U64_VARINT_SIZE - cursor.len()
     };
     V::Hasher::hash(&[
         DOMAIN_LC_VALIDATOR_LEAF,
