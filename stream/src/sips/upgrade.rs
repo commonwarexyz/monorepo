@@ -289,15 +289,15 @@ impl<A: Sender<Error = cups::Error>, B: Sender<Error = protocol::Error>> Sender 
         Ok(())
     }
 
-    async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
+    async fn send_many<I>(&mut self, messages: I, limit: u32) -> Result<(), Self::Error>
     where
         I: IntoIterator + Send,
         I::Item: Into<IoBufs> + Send,
         I::IntoIter: Send,
     {
         match self {
-            Self::Cups(tx) => tx.send_many(messages).await?,
-            Self::Sips(tx) => tx.send_many(messages).await?,
+            Self::Cups(tx) => tx.send_many(messages, limit).await?,
+            Self::Sips(tx) => tx.send_many(messages, limit).await?,
         }
         Ok(())
     }
@@ -515,7 +515,9 @@ mod tests {
         let (_, mut d_tx, mut d_rx) = dialed.unwrap();
         let (_, suite, _, mut l_tx, mut l_rx) = accepted.unwrap();
 
-        d_tx.send_many([b"one".as_slice(), b"two"]).await.unwrap();
+        d_tx.send_many([b"one".as_slice(), b"two"], u32::MAX)
+            .await
+            .unwrap();
         for expected in [b"one", b"two"] {
             assert_eq!(l_rx.recv().await.unwrap().coalesce().as_ref(), expected);
         }

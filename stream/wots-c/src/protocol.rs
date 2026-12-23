@@ -692,9 +692,9 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
         Ok(())
     }
 
-    /// Sends whole messages in order. Each record holds as many consecutive entries as the packing
-    /// limit allows, with at least one message per record.
-    async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
+    /// Sends whole messages in order. Each record holds as many consecutive entries as `limit` and
+    /// the limits of both peers allow, with at least one message per record.
+    async fn send_many<I>(&mut self, messages: I, limit: u32) -> Result<(), Self::Error>
     where
         I: IntoIterator + Send,
         I::Item: Into<IoBufs> + Send,
@@ -723,15 +723,15 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
             return Err(Error::StreamClosed);
         };
         let mut out = IoBufs::default();
+        let max_pack_body = self.max_pack_body.min(max_body_size(limit));
         let mut idx = 0;
         while idx < payloads.len() {
-            // Send the first message even if it exceeds the peer's limit. Apply the smaller limit
-            // when adding more messages.
+            // Send the first message even if it exceeds the packing limit.
             let mut batch_body = entry_size(payloads[idx].len() as u32);
             let mut end = idx + 1;
             while end < payloads.len() {
                 let next_len = entry_size(payloads[end].len() as u32);
-                if batch_body.saturating_add(next_len) > self.max_pack_body {
+                if batch_body.saturating_add(next_len) > max_pack_body {
                     break;
                 }
                 batch_body += next_len;
@@ -1031,13 +1031,13 @@ mod tests {
 
             // Packing must preserve order and empty entries.
             let batch: Vec<&[u8]> = vec![b"one", b"", b"two", b"three", b"four"];
-            d_tx.send_many(batch.clone()).await.unwrap();
+            d_tx.send_many(batch.clone(), u32::MAX).await.unwrap();
             for expected in batch {
                 assert_eq!(l_rx.recv().await.unwrap().coalesce().as_ref(), expected);
             }
 
             // An empty batch must add no message to the stream.
-            d_tx.send_many(Vec::<&[u8]>::new()).await.unwrap();
+            d_tx.send_many(Vec::<&[u8]>::new(), u32::MAX).await.unwrap();
             d_tx.send(b"after-empty-batch".as_slice()).await.unwrap();
             assert_eq!(
                 l_rx.recv().await.unwrap().coalesce().as_ref(),
@@ -1252,7 +1252,7 @@ mod tests {
 
             // A batch can span records when the individual messages fit.
             let big_batch = vec![vec![1u8; 40], vec![2u8; 40], vec![3u8; 40]];
-            d_tx.send_many(big_batch.clone()).await.unwrap();
+            d_tx.send_many(big_batch.clone(), u32::MAX).await.unwrap();
             for expected in big_batch {
                 assert_eq!(
                     l_rx.recv().await.unwrap().coalesce().as_ref(),
@@ -1263,8 +1263,11 @@ mod tests {
             // An oversized first item must fail before the iterator's size hint can cause a large
             // allocation.
             assert!(matches!(
-                d_tx.send_many(iter::repeat_n([0xAAu8; 65].as_slice(), usize::MAX))
-                    .await,
+                d_tx.send_many(
+                    iter::repeat_n([0xAAu8; 65].as_slice(), usize::MAX),
+                    u32::MAX
+                )
+                .await,
                 Err(Error::SendTooLarge(65))
             ));
 
@@ -1274,8 +1277,11 @@ mod tests {
                 IoBuf::from(vec![0xDDu8; 40]),
             ]);
             assert!(matches!(
-                d_tx.send_many([IoBufs::from(vec![0x11u8; 10]), multi_chunk_oversized])
-                    .await,
+                d_tx.send_many(
+                    [IoBufs::from(vec![0x11u8; 10]), multi_chunk_oversized],
+                    u32::MAX
+                )
+                .await,
                 Err(Error::SendTooLarge(80))
             ));
 
@@ -1299,12 +1305,16 @@ mod tests {
                 Err(Error::StreamClosed)
             ));
             assert!(matches!(
-                d_tx.send_many([vec![0xFFu8; 65]]).await,
+                d_tx.send_many([vec![0xFFu8; 65]], u32::MAX).await,
                 Err(Error::StreamClosed)
             ));
 
             // An empty batch needs no signing key, even after the sender closes.
-            assert!(d_tx.send_many(iter::empty::<&[u8]>()).await.is_ok());
+            assert!(
+                d_tx.send_many(iter::empty::<&[u8]>(), u32::MAX)
+                    .await
+                    .is_ok()
+            );
 
             // Open a fresh connection to test a size error on the receiving side.
             let (d_sink2, l_stream2) = mocks::Channel::init();
@@ -1556,14 +1566,14 @@ mod tests {
                 let m2 = vec![0xBBu8; 40];
 
                 // The two length prefixes bring the pair to 82 bytes. Only 65 fit per record.
-                d_tx.send_many([IoBuf::from(m1.clone()), IoBuf::from(m2.clone())])
+                d_tx.send_many([IoBuf::from(m1.clone()), IoBuf::from(m2.clone())], u32::MAX)
                     .await
                     .unwrap();
                 assert_eq!(l_rx.recv().await.unwrap().coalesce(), m1.as_slice());
                 assert_eq!(l_rx.recv().await.unwrap().coalesce(), m2.as_slice());
 
                 // Reverse the order to check the return path independently.
-                l_tx.send_many([IoBuf::from(m2.clone()), IoBuf::from(m1.clone())])
+                l_tx.send_many([IoBuf::from(m2.clone()), IoBuf::from(m1.clone())], u32::MAX)
                     .await
                     .unwrap();
                 assert_eq!(d_rx.recv().await.unwrap().coalesce(), m2.as_slice());
@@ -1764,7 +1774,7 @@ mod tests {
 
                 // Packing an empty entry and a fragmented tail must preserve both slices.
                 let tail = IoBufs::from([1, 2, 3, 4].map(|byte| IoBuf::from(vec![byte])));
-                tx.send_many([IoBufs::default(), message.clone(), tail])
+                tx.send_many([IoBufs::default(), message.clone(), tail], u32::MAX)
                     .await
                     .unwrap();
                 assert!(shares_message(&tx.sink.last));
@@ -1825,7 +1835,7 @@ mod tests {
             // With a 64-byte message limit, the body can hold 65 bytes. Four 15-byte messages and
             // their prefixes occupy 64 bytes.
             let packed = vec![vec![1u8; 15], vec![2u8; 15], vec![3u8; 15], vec![4u8; 15]];
-            d_tx.send_many(packed.clone()).await.unwrap();
+            d_tx.send_many(packed.clone(), u32::MAX).await.unwrap();
 
             // All four entries share one outer length prefix and one signature.
             let sent = d_tx.sink.last.len();
@@ -1849,7 +1859,7 @@ mod tests {
                 vec![40u8; 15],
                 vec![50u8; 15],
             ];
-            d_tx.send_many(split_batch.clone()).await.unwrap();
+            d_tx.send_many(split_batch.clone(), u32::MAX).await.unwrap();
 
             // The second batch needs two frames, each with its own length and signature.
             //   [length | signature | 4 entries] [length | signature | 1 entry]
@@ -1860,6 +1870,19 @@ mod tests {
 
             // Crossing the frame boundary must preserve message order.
             for expected in &split_batch {
+                assert_eq!(
+                    l_rx.recv().await.unwrap().coalesce().as_ref(),
+                    expected.as_slice()
+                );
+            }
+
+            // A lower limit from the caller splits a batch that both peers could pack.
+            d_tx.send_many(packed[..2].to_vec(), 15).await.unwrap();
+            assert_eq!(
+                d_tx.sink.last.len(),
+                2 * (UInt((sig_len + 16) as u32).encode_size() + sig_len + 16)
+            );
+            for expected in &packed[..2] {
                 assert_eq!(
                     l_rx.recv().await.unwrap().coalesce().as_ref(),
                     expected.as_slice()
@@ -2001,7 +2024,7 @@ mod tests {
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
             // Pack a non-empty payload followed by a trailing empty message in one record.
-            d_tx.send_many([b"payload".as_slice(), b"".as_slice()])
+            d_tx.send_many([b"payload".as_slice(), b"".as_slice()], u32::MAX)
                 .await
                 .unwrap();
 
@@ -2028,7 +2051,7 @@ mod tests {
                 let (mut tx, mut rx) = tapped_records();
                 let mut batch = vec![IoBuf::from(vec![2; 2048])];
                 batch.insert(position, IoBuf::from(vec![1; 16]));
-                tx.send_many(batch.clone()).await.unwrap();
+                tx.send_many(batch.clone(), u32::MAX).await.unwrap();
 
                 // Drain the batch and check that a single read carried both messages.
                 let mut received = Vec::new();
@@ -2062,7 +2085,7 @@ mod tests {
             let (mut tx, mut rx) = tapped_records();
             let batch = [(1, 16), (2, 0), (3, 2048), (4, 16), (5, 0)]
                 .map(|(byte, len)| IoBuf::from(vec![byte; len]));
-            tx.send_many(batch.clone()).await.unwrap();
+            tx.send_many(batch.clone(), u32::MAX).await.unwrap();
 
             // Hold every message until the end of the test.
             let mut received = Vec::new();
@@ -2099,7 +2122,7 @@ mod tests {
             // A single send and a batch of one both produce a record with one entry.
             for batched in [false, true] {
                 if batched {
-                    tx.send_many([payload.clone()]).await.unwrap();
+                    tx.send_many([payload.clone()], u32::MAX).await.unwrap();
                 } else {
                     tx.send(payload.clone()).await.unwrap();
                 }
@@ -2127,7 +2150,7 @@ mod tests {
 
             // Drop the pending write and verify exactly what the peer could receive.
             let batch = [b"first".as_slice(), b"second".as_slice()];
-            assert!(sender.send_many(batch).now_or_never().is_none());
+            assert!(sender.send_many(batch, u32::MAX).now_or_never().is_none());
             for message in batch {
                 assert_eq!(receiver.recv().await.unwrap().coalesce(), message);
             }
@@ -2138,7 +2161,7 @@ mod tests {
                 Err(Error::StreamClosed)
             ));
             assert!(matches!(
-                sender.send_many(batch).await,
+                sender.send_many(batch, u32::MAX).await,
                 Err(Error::StreamClosed)
             ));
         });
