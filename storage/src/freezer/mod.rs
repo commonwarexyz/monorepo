@@ -256,7 +256,6 @@ impl StorageError for Error {
 }
 
 /// Configuration for [Freezer].
-#[derive(Clone)]
 pub struct Config<C, V> {
     /// The [commonware_runtime::Storage] partition for the key index journal.
     pub key_partition: String,
@@ -305,6 +304,28 @@ pub struct Config<C, V> {
     /// from storage. Either way, the freezer asks the OS not to keep values in its page cache.
     /// Freezers of one value type can share a cache.
     pub value_cache: Option<ValueCache<V>>,
+}
+
+// Written by hand because deriving it would require `V: Clone`.
+impl<C: Clone, V> Clone for Config<C, V> {
+    fn clone(&self) -> Self {
+        Self {
+            key_partition: self.key_partition.clone(),
+            key_write_buffer: self.key_write_buffer,
+            key_page_cache: self.key_page_cache.clone(),
+            value_partition: self.value_partition.clone(),
+            value_compression: self.value_compression,
+            value_write_buffer: self.value_write_buffer,
+            value_target_size: self.value_target_size,
+            table_partition: self.table_partition.clone(),
+            table_initial_size: self.table_initial_size,
+            table_resize_frequency: self.table_resize_frequency,
+            table_resize_chunk_size: self.table_resize_chunk_size,
+            table_replay_buffer: self.table_replay_buffer,
+            codec_config: self.codec_config.clone(),
+            value_cache: self.value_cache.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

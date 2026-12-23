@@ -491,7 +491,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             context.child("oversized"),
             oversized_cfg,
             cfg.metadata_partition,
-            commonware_runtime::ReadOptions::DONT_CACHE,
+            commonware_runtime::ReadOptions::default(),
         )
         .await?;
 

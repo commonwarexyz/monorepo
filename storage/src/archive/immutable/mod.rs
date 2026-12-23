@@ -88,7 +88,6 @@ use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
 pub use storage::{Archive, Reader};
 
 /// Configuration for [Archive] storage.
-#[derive(Clone)]
 pub struct Config<C, V> {
     /// The partition to use for the archive's commit records: the freezer checkpoint and
     /// ordinal bitmaps that recovery uses to keep both stores consistent.
@@ -153,6 +152,32 @@ pub struct Config<C, V> {
     /// from storage. Either way, the archive asks the OS not to keep values in its page cache.
     /// Archives of one value type can share a cache.
     pub value_cache: Option<ValueCache<V>>,
+}
+
+// Written by hand because deriving it would require `V: Clone`.
+impl<C: Clone, V> Clone for Config<C, V> {
+    fn clone(&self) -> Self {
+        Self {
+            metadata_partition: self.metadata_partition.clone(),
+            freezer_table_partition: self.freezer_table_partition.clone(),
+            freezer_table_initial_size: self.freezer_table_initial_size,
+            freezer_table_resize_frequency: self.freezer_table_resize_frequency,
+            freezer_table_resize_chunk_size: self.freezer_table_resize_chunk_size,
+            freezer_key_partition: self.freezer_key_partition.clone(),
+            freezer_key_page_cache: self.freezer_key_page_cache.clone(),
+            freezer_value_partition: self.freezer_value_partition.clone(),
+            freezer_value_target_size: self.freezer_value_target_size,
+            freezer_value_compression: self.freezer_value_compression,
+            ordinal_partition: self.ordinal_partition.clone(),
+            items_per_section: self.items_per_section,
+            freezer_key_write_buffer: self.freezer_key_write_buffer,
+            freezer_value_write_buffer: self.freezer_value_write_buffer,
+            ordinal_write_buffer: self.ordinal_write_buffer,
+            replay_buffer: self.replay_buffer,
+            codec_config: self.codec_config.clone(),
+            value_cache: self.value_cache.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -66,7 +66,6 @@ use zstd::zstd_safe::compress_bound;
 pub(crate) const CHECKSUM_SIZE: usize = crc32::Digest::SIZE;
 
 /// Configuration for blob storage.
-#[derive(Clone)]
 pub struct Config<C, V> {
     /// The partition to use for storing blobs.
     pub partition: String,
@@ -87,6 +86,19 @@ pub struct Config<C, V> {
     /// value from storage. Either way, the journal asks the OS not to keep values in its page
     /// cache. See [ValueCache] for the values it can hold.
     pub value_cache: Option<ValueCache<V>>,
+}
+
+// Written by hand because deriving it would require `V: Clone`.
+impl<C: Clone, V> Clone for Config<C, V> {
+    fn clone(&self) -> Self {
+        Self {
+            partition: self.partition.clone(),
+            compression: self.compression,
+            codec_config: self.codec_config.clone(),
+            write_buffer: self.write_buffer,
+            value_cache: self.value_cache.clone(),
+        }
+    }
 }
 
 /// Verify the checksum of one frame and return its data (see the module's format section).

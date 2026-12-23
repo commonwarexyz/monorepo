@@ -95,7 +95,6 @@ pub trait Record: CodecFixedShared + Clone {
 }
 
 /// Configuration for oversized journal.
-#[derive(Clone)]
 pub struct Config<C, V> {
     /// Partition for the fixed index journal.
     pub index_partition: String,
@@ -127,6 +126,23 @@ pub struct Config<C, V> {
     /// The cache the journal keeps the values it appends and reads in, or `None` to read every value
     /// from storage. Either way, the journal asks the OS not to keep values in its page cache.
     pub value_cache: Option<ValueCache<V>>,
+}
+
+// Written by hand because deriving it would require `V: Clone`.
+impl<C: Clone, V> Clone for Config<C, V> {
+    fn clone(&self) -> Self {
+        Self {
+            index_partition: self.index_partition.clone(),
+            value_partition: self.value_partition.clone(),
+            index_page_cache: self.index_page_cache.clone(),
+            index_write_buffer: self.index_write_buffer,
+            value_write_buffer: self.value_write_buffer,
+            replay_buffer: self.replay_buffer,
+            compression: self.compression,
+            codec_config: self.codec_config.clone(),
+            value_cache: self.value_cache.clone(),
+        }
+    }
 }
 
 /// Only a new flush makes buffered writes readable. An interrupted flush can still

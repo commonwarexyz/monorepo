@@ -207,7 +207,6 @@ mod storage;
 pub use storage::{Archive, Reader};
 
 /// Configuration for [Archive] storage.
-#[derive(Clone)]
 pub struct Config<T: Translator, C, V> {
     /// Logic to transform keys into their index representation.
     ///
@@ -257,6 +256,26 @@ pub struct Config<T: Translator, C, V> {
 
     /// The buffer size to use when replaying a [commonware_runtime::Blob].
     pub replay_buffer: NonZeroUsize,
+}
+
+// Written by hand because deriving it would require `V: Clone`.
+impl<T: Translator, C: Clone, V> Clone for Config<T, C, V> {
+    fn clone(&self) -> Self {
+        Self {
+            translator: self.translator.clone(),
+            metadata_partition: self.metadata_partition.clone(),
+            key_partition: self.key_partition.clone(),
+            key_page_cache: self.key_page_cache.clone(),
+            value_partition: self.value_partition.clone(),
+            compression: self.compression,
+            codec_config: self.codec_config.clone(),
+            value_cache: self.value_cache.clone(),
+            items_per_section: self.items_per_section,
+            key_write_buffer: self.key_write_buffer,
+            value_write_buffer: self.value_write_buffer,
+            replay_buffer: self.replay_buffer,
+        }
+    }
 }
 
 #[cfg(test)]
