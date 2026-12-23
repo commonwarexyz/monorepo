@@ -1,5 +1,5 @@
 use crate::{
-    Admission, Handshake, Secret, Upgrader,
+    Admission, Handshake, Role, Secret, Upgrader,
     utils::codec::{Error as FrameError, recv_frame, validate_frame_len},
 };
 use commonware_codec::{
@@ -318,8 +318,9 @@ impl<H, C> Cups<H, C> {
 }
 
 impl<H, C: Cipher> Cups<H, C> {
-    /// Derives both traffic keys with the hasher of the confirmed handshake.
-    pub(crate) fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
+    /// Derives both traffic keys with the hasher of the confirmed handshake, listener to dialer
+    /// first.
+    fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
         if let Some(modes) = modes![version] {
             transcript = transcript.fork_and_commit(CUPS_NAMESPACE, &modes.encode());
         }
@@ -346,15 +347,20 @@ impl<H, C: Cipher> Cups<H, C> {
         Entry { handshake, version }
     }
 
-    /// Splits the derived ciphers into the sender and receiver halves of a connection.
-    pub(crate) const fn split<I: Stream, O: Sink>(
+    /// Derives the traffic keys and returns the halves of a connection for `role`.
+    pub(crate) fn split<I: Stream, O: Sink>(
+        transcript: Secret,
         version: Version,
-        send: C,
-        recv: C,
+        role: Role,
         stream: I,
         sink: O,
         max_message_size: u32,
     ) -> (Sender<C, O>, Receiver<C, I>) {
+        let (l2d, d2l) = Self::ciphers(transcript, version);
+        let (send, recv) = match role {
+            Role::Dialer => (d2l, l2d),
+            Role::Listener => (l2d, d2l),
+        };
         (
             Sender {
                 cipher: Some(send),
@@ -433,9 +439,14 @@ where
             )
             .await?;
         let own = Suite::new(own, suite.version);
-        let (recv, send) = Self::ciphers(transcript, suite.version);
-        let (sender, receiver) =
-            Self::split(suite.version, send, recv, stream, sink, max_message_size);
+        let (sender, receiver) = Self::split(
+            transcript,
+            suite.version,
+            Role::Dialer,
+            stream,
+            sink,
+            max_message_size,
+        );
         Ok((own, sender, receiver))
     }
 
@@ -497,8 +508,14 @@ where
             .await?;
         let suite = Suite { handshake, version };
         let own = Suite::new(own, version);
-        let (send, recv) = Self::ciphers(transcript, version);
-        let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
+        let (sender, receiver) = Self::split(
+            transcript,
+            version,
+            Role::Listener,
+            stream,
+            sink,
+            max_message_size,
+        );
         Ok((peer, suite, own, sender, receiver))
     }
 }
