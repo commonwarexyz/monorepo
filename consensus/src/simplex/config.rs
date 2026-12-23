@@ -231,8 +231,9 @@ where
     /// Startup rejects records whose section does not match `view / views_per_section`.
     /// Existing per-view journals keep one file per view regardless of this setting.
     ///
-    /// Startup holds one section's records above the [floor](Self::floor) in memory, so its
-    /// memory grows with this value and the certificate size.
+    /// At startup, the voter replays one section at a time and buffers all its records above
+    /// the [floor](Self::floor). More views per section or larger certificates can increase
+    /// peak memory use.
     pub views_per_section: NonZeroU64,
 
     /// Size of the read buffer for the journal scan during startup. It does not limit the
