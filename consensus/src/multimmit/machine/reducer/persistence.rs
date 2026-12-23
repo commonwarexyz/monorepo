@@ -18,7 +18,7 @@ use crate::{
             view::ViewTimer,
         },
         scheme::Scheme,
-        types::{Activity, Anchor, Artifact, ArtifactId, BlockRef, DaCertificate},
+        types::{Activity, Artifact, ArtifactId, BlockRef, DaCertificate},
     },
     types::{Round, View},
 };
@@ -795,15 +795,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             // and the certificates a V-QC or L-QC carries are admitted like any observed
             // certificate.
             match artifact.as_ref() {
-                Artifact::LeaderBlock(block) => {
-                    let anchors = block.block().proposals().iter().filter_map(|proposal| {
-                        match proposal.anchor() {
-                            Anchor::Certificate(certificate) => Some(certificate.clone()),
-                            Anchor::Tip(_) => None,
-                        }
-                    });
-                    self.chain.da.install_anchors::<H>(anchors)?;
-                }
+                Artifact::LeaderBlock(block) => self.chain.install_anchors::<H>(block.block())?,
                 Artifact::Vqc(certificate) => self.carry_certificates(certificate.leader()),
                 Artifact::Lqc(certificate) => self.carry_certificates(certificate.leader()),
                 _ => {}
