@@ -14,12 +14,15 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::sha3_256::{LANES, strided_layout};
+use crate::{
+    SHAKE256,
+    sha3_256::{LANES, strided_layout},
+};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, sha3_256::Digest, strided,
-    transcript,
+    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, secret::Stack, sha3_256::Digest,
+    strided, transcript,
 };
 use commonware_parallel::Strategy;
 use core::num::NonZeroUsize;
@@ -31,12 +34,25 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub struct Sha3_256(crate::Hasher);
 
 impl SecretHasher for Sha3_256 {
+    fn stack(len: usize) -> Stack {
+        if len < SHAKE256 {
+            Stack::bytes::<{ 12 << 10 }>()
+        } else {
+            // Absorbing a whole block permutes the state in another frame.
+            Stack::bytes::<{ 14 << 10 }>()
+        }
+    }
+
     fn snapshot(&self) -> Self::Digest {
         Digest(self.0.finalize())
     }
 }
 
 impl transcript::Hasher for Sha3_256 {
+    fn derive_stack(_: usize) -> Stack {
+        Stack::bytes::<{ 15 << 10 }>()
+    }
+
     fn noise(
         tag: u8,
         parent: &[u8; 32],

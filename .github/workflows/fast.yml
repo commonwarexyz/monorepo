@@ -520,7 +520,7 @@ jobs:
       run: just test-docs ${{ matrix.flags }} -p ${{ matrix.package }}
 
   # All thirteen full-crate SIMD release rows (eleven x86_64 partitions and two aarch64 CPUs) run
-  # the exact same 16-crate release test binaries under different target runners, so build and
+  # the exact same 17-crate release test binaries under different target runners, so build and
   # archive them once per architecture. Separate x86_64 and aarch64 producer/consumer pairs let
   # x86_64 partitions start as soon as the x86_64 archive finishes instead of waiting on ARM.
   Tests-SIMD-Build-x86:
@@ -567,6 +567,7 @@ jobs:
           -p commonware-cryptography-ml-kem \
           -p commonware-cryptography-sha2 \
           -p commonware-cryptography-slh-dsa \
+          -p commonware-cryptography-wiping \
           -p commonware-cryptography-wots-c \
           -p commonware-simd \
           --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"

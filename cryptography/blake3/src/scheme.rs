@@ -7,6 +7,7 @@ use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
     hash::hash_many_bytes,
+    secret::Stack,
     strided, transcript,
 };
 use commonware_parallel::Strategy;
@@ -49,12 +50,28 @@ pub struct Blake3 {
 }
 
 impl SecretHasher for Blake3 {
+    fn stack(len: usize) -> Stack {
+        // Kernels for more chunks at once keep more chaining values on the stack.
+        match len {
+            0..=1024 => Stack::bytes::<{ 10 << 10 }>(),
+            1025..=65536 => Stack::bytes::<{ 18 << 10 }>(),
+            _ => Stack::bytes::<{ 42 << 10 }>(),
+        }
+    }
+
     fn snapshot(&self) -> Self::Digest {
         Digest(*self.hasher.finalize().as_bytes())
     }
 }
 
 impl transcript::Hasher for Blake3 {
+    fn derive_stack(len: usize) -> Stack {
+        match len {
+            0..=1024 => Stack::bytes::<{ 15 << 10 }>(),
+            _ => Stack::bytes::<{ 48 << 10 }>(),
+        }
+    }
+
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
         let mut state = Self {

@@ -2408,6 +2408,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-wiping"
+version = "2026.11.0"
+dependencies = [
+ "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
+ "commonware-cryptography-sha2",
+ "commonware-math",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
 name = "commonware-cryptography-wots-c"
 version = "2026.11.0"
 dependencies = [
