@@ -2,7 +2,7 @@
 
 use super::harness::*;
 use crate::{
-    Epochable as _, Reporter as _,
+    Epochable as _, Relay as _, Reporter as _,
     multimmit::{
         actors::util::Completion,
         marshal::{
@@ -247,6 +247,48 @@ fn a_full_hot_cache_answers_a_subscription_with_one_read() {
         harness.settle(Duration::from_millis(100)).await;
         assert_eq!(subscription.now_or_never().unwrap().unwrap(), later);
         assert!(counter(&context, "ledger_turns_total") - turns < 5);
+    });
+}
+
+#[test]
+fn the_relay_publishes_what_custody_holds() {
+    const BLOCKS: usize = 48;
+
+    runner(68).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 68, 2).await;
+        harness.limits.max_block_bytes = NZUsize!(128);
+        harness.limits.max_hot_bytes = NZUsize!(1024);
+        let blocks = harness.script.certify([0, BLOCKS]).blocks[1].clone();
+        harness.start(0).await;
+        harness.start(1).await;
+        harness.script.stage(&harness.mailbox(0), 0).await;
+
+        // Memory holds no more than the hot cache, however many blocks await publication. The
+        // script and this test hold one reference each.
+        let held = blocks.iter().filter(|block| Arc::strong_count(block) > 2);
+        assert!(held.map(|block| block.encode_size()).sum::<usize>() <= 1024);
+
+        // Before and after a restart, consensus can publish any of them.
+        for restart in [false, true] {
+            if restart {
+                harness.crash(0).await;
+                harness.crash(1).await;
+                harness.start(0).await;
+                harness.start(1).await;
+            }
+            let publisher = harness.nodes[0].as_ref().unwrap();
+            let peer = harness.nodes[1].as_ref().unwrap();
+            let mut relay = publisher.relay.clone();
+            assert_eq!(relay.broadcast(D::EMPTY, ()), Feedback::Ok);
+            for block in [&blocks[0], &blocks[BLOCKS - 1], &blocks[7]] {
+                let digest = block.reference().digest();
+                assert!(peer.buffer.get(digest).await.is_none());
+                assert_eq!(relay.broadcast(digest, ()), Feedback::Ok);
+                harness.settle(Duration::from_millis(50)).await;
+                let received = peer.buffer.get(digest).await.unwrap();
+                assert_eq!(received.inner(), block.as_ref());
+            }
+        }
     });
 }
 
@@ -996,7 +1038,7 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
         let (sender, mut queue) = mpsc::channel(1);
         let feed = Feed::new(&context, CHAINS, 1024);
         let lane = Arc::clone(&feed.lane);
-        let mailbox: TestMailbox = Mailbox::new(D::EMPTY, sender, lane, None, NZUsize!(1));
+        let mailbox: TestMailbox = Mailbox::new(D::EMPTY, sender, lane, NZUsize!(1));
 
         // One subscription fills the queue and another waits for room.
         for block in blocks {

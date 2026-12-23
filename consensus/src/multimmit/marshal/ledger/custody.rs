@@ -20,14 +20,17 @@ use crate::{
         types::{BlockRef, Body, CertificateId, Lqc, TransactionBlock},
     },
 };
+use commonware_broadcast::Broadcaster as _;
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Digested, Hasher};
 use commonware_macros::select;
+use commonware_p2p::Recipients;
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::{Array, channel::oneshot};
 use std::{num::NonZeroU16, sync::Arc};
+use tracing::debug;
 
 /// Rejection for an encoded block too large to stage.
 const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
@@ -170,6 +173,27 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Broadcasts the held block with header digest `digest`, once its body is in memory.
+    pub(super) fn publish(&mut self, digest: H::Digest) {
+        let Some(block) = self.blocks.find(&digest) else {
+            debug!(?digest, "consensus published a block that is not held");
+            return;
+        };
+        match self.hot.get(block).or_else(|| self.blocks.pending(block)) {
+            Some(body) => self.broadcast(Arc::clone(body)),
+            None => {
+                self.publishing.insert(block);
+            }
+        }
+    }
+
+    /// Hands a block to every peer.
+    pub(super) fn broadcast(&self, block: Arc<TransactionBlock<H, B>>) {
+        let digest = block.reference().digest();
+        let block = Digested::precomputed(block, digest);
+        let _ = self.buffer.broadcast(Recipients::All, block);
     }
 
     const fn staging_room(&self) -> u64 {
@@ -395,6 +419,7 @@ where
         self.waiting
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribing.retain(|block, _| index.admits(*block));
+        self.publishing.retain(|block| index.admits(*block));
         let canceled = self.asked.retire_blocks(|block, _| index.admits(block));
         self.cancel_requests(canceled);
     }
@@ -447,6 +472,9 @@ where
             for reply in self.closing_sync.remove(&id) {
                 let _ = reply.send(Ok(()));
             }
+        }
+        for block in self.publishing.clone() {
+            self.read_body(block);
         }
         let (subscribers, blocks) = (&self.subscribers, &self.blocks);
         self.subscribing

@@ -546,14 +546,13 @@ mod tests {
                 Body::codec_config(BODY_SIZE),
             )
             .with_limits(limits);
-            let (mut service, bridge) =
-                marshal::open::<_, Sha256, Suite, Body, ed25519::PublicKey>(
-                    context.child("marshal"),
-                    config,
-                    buffer.clone(),
-                )
-                .await
-                .unwrap();
+            let (service, bridge) = marshal::open::<_, Sha256, Suite, Body, ed25519::PublicKey>(
+                context.child("marshal"),
+                config,
+                buffer.clone(),
+            )
+            .await
+            .unwrap();
             let (resolver_engine, resolver) = resolver::Engine::new(
                 context.child("resolver"),
                 resolver::Config {
@@ -571,7 +570,7 @@ mod tests {
             );
             resolver_engine.start(resolver_network);
             let producer_chain = committee.config.producer_chain(Participant::new(0));
-            let relay = service.relay(producer_chain);
+            let relay = service.relay();
             let (application, mailbox) = Actor::new(
                 context.child("application"),
                 Config {

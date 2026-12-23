@@ -350,6 +350,19 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
         &self.index
     }
 
+    /// Returns a reference of the held or queued block with header digest `digest`.
+    pub(crate) fn find(&self, digest: &H::Digest) -> Option<BlockRef<H::Digest>> {
+        (0..self.index.chains() as u32).find_map(|chain| {
+            let chain = ChainId::new(chain);
+            let key = (*digest, chain);
+            let height = match self.index.held.get(&key) {
+                Some(held) => held.header.height(),
+                None => self.pending.get(&key)?.header().height(),
+            };
+            Some(BlockRef::new(chain, height, *digest))
+        })
+    }
+
     /// Returns whether the exact block is held durably.
     pub(crate) fn durable(&self, reference: BlockRef<H::Digest>) -> bool {
         self.index
