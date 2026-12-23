@@ -37,8 +37,21 @@ const LQC: u8 = 3;
 /// Most blocks one request names.
 pub(crate) const MAX_BLOCKS: u16 = 1024;
 
-/// Most records one response carries.
-pub(crate) const MAX_RECORDS: usize = 4096;
+/// Most records one request names.
+pub(crate) const MAX_RECORDS: u16 = 4096;
+
+/// Returns the most items of at most `item` bytes, up to `max`, that fit `limit` bytes behind
+/// their count and `framing` further bytes.
+///
+/// A server does not know the requester's limit, so a request asks for no more than this.
+pub(crate) fn fitting(limit: usize, framing: usize, item: usize, max: u16) -> Option<NonZeroU16> {
+    let room = limit.checked_sub(framing)?;
+    let mut count = (room / item).min(usize::from(max));
+    while count.encode_size() + count * item > room {
+        count = count.checked_sub(1)?;
+    }
+    NonZeroU16::new(count as u16)
+}
 
 /// A peer-visible request for marshal data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -50,10 +63,13 @@ pub enum Key<D: Digest> {
         /// Most blocks requested.
         len: NonZeroU16,
     },
-    /// Tip-history records: the record whose commitment is `before`, then its ancestors.
+    /// Tip-history records: the record whose commitment is `before` and up to `len - 1` of its
+    /// ancestors, newest first.
     Records {
         /// Commitment of the newest record requested.
         before: D,
+        /// Most records requested.
+        len: NonZeroU16,
     },
     /// A durable L-QC and its leader's history record. The server chooses the highest view at
     /// the latest connected record with a proof, or the nearest such record after `after`.
@@ -85,9 +101,10 @@ impl<D: Digest> Write for Key<D> {
                 head.write(buf);
                 len.write(buf);
             }
-            Self::Records { before } => {
+            Self::Records { before, len } => {
                 RECORDS.write(buf);
                 before.write(buf);
+                len.write(buf);
             }
             Self::Proofs { after } => {
                 PROOFS.write(buf);
@@ -105,7 +122,7 @@ impl<D: Digest> EncodeSize for Key<D> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Blocks { head, len } => head.encode_size() + len.encode_size(),
-            Self::Records { before } => before.encode_size(),
+            Self::Records { before, len } => before.encode_size() + len.encode_size(),
             Self::Proofs { after } => after.encode_size(),
             Self::Lqc { id } => id.encode_size(),
         }
@@ -117,16 +134,13 @@ impl<D: Digest> Read for Key<D> {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
         match u8::read(buf)? {
-            BLOCKS => {
-                let head = BlockRef::read(buf)?;
-                let len = NonZeroU16::read(buf)?;
-                if len.get() > MAX_BLOCKS {
-                    return Err(Error::InvalidLength(usize::from(len.get())));
-                }
-                Ok(Self::Blocks { head, len })
-            }
+            BLOCKS => Ok(Self::Blocks {
+                head: BlockRef::read(buf)?,
+                len: read_len(buf, MAX_BLOCKS)?,
+            }),
             RECORDS => Ok(Self::Records {
                 before: D::read(buf)?,
+                len: read_len(buf, MAX_RECORDS)?,
             }),
             PROOFS => Ok(Self::Proofs {
                 after: Option::<D>::read(buf)?,
@@ -139,13 +153,22 @@ impl<D: Digest> Read for Key<D> {
     }
 }
 
+/// Reads how many items a request names, at most `max`.
+fn read_len(buf: &mut impl Buf, max: u16) -> Result<NonZeroU16, Error> {
+    let len = NonZeroU16::read(buf)?;
+    if len.get() > max {
+        return Err(Error::InvalidLength(usize::from(len.get())));
+    }
+    Ok(len)
+}
+
 impl<D: Digest> Span for Key<D> {}
 
 impl<D: Digest> fmt::Display for Key<D> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Blocks { head, len } => write!(formatter, "Blocks({head:?}, {len})"),
-            Self::Records { before } => write!(formatter, "Records({before:?})"),
+            Self::Records { before, len } => write!(formatter, "Records({before:?}, {len})"),
             Self::Proofs { after } => write!(formatter, "Proofs({after:?})"),
             Self::Lqc { id } => write!(formatter, "Lqc({id:?})"),
         }
@@ -166,6 +189,8 @@ where
             },
             RECORDS => Self::Records {
                 before: u.arbitrary()?,
+                len: NonZeroU16::new(u.int_in_range(1..=MAX_RECORDS)?)
+                    .expect("record count must be nonzero"),
             },
             PROOFS => Self::Proofs {
                 after: u.arbitrary()?,
@@ -259,12 +284,13 @@ impl<D: Digest> EncodeSize for Records<D> {
 }
 
 impl<D: Digest> Read for Records<D> {
-    type Cfg = CodecConfig;
+    /// The most records requested, and the bounds of each.
+    type Cfg = (NonZeroU16, CodecConfig);
 
-    fn read_cfg(buf: &mut impl Buf, config: &CodecConfig) -> Result<Self, Error> {
+    fn read_cfg(buf: &mut impl Buf, (len, config): &Self::Cfg) -> Result<Self, Error> {
         match u8::read(buf)? {
             0 => {
-                let count = usize::read_cfg(buf, &RangeCfg::from(1..=MAX_RECORDS))?;
+                let count = usize::read_cfg(buf, &RangeCfg::from(1..=usize::from(len.get())))?;
                 let records = (0..count)
                     .map(|_| TipRecord::read_cfg(buf, config).map(Arc::new))
                     .collect::<Result<_, _>>()?;
@@ -349,7 +375,8 @@ pub(crate) fn encode(value: &impl commonware_codec::Encode) -> Bytes {
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz {
     use super::{
-        Key, MAX_BLOCKS, Proof, Records, authenticate_records, decode_blocks, encode_blocks,
+        Key, MAX_BLOCKS, MAX_RECORDS, Proof, Records, authenticate_records, decode_blocks,
+        encode_blocks,
     };
     use crate::{
         Epochable as _,
@@ -411,9 +438,10 @@ pub(crate) mod fuzz {
     pub(crate) fn exercise(input: &[u8]) {
         let config = CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap();
         roundtrip::<Key<D>>(input, &());
-        roundtrip::<Records<D>>(input, &config);
+        let records = (NonZeroU16::new(MAX_RECORDS).unwrap(), config);
+        roundtrip::<Records<D>>(input, &records);
         roundtrip::<Proof<FnDsa, D>>(input, &config);
-        if let Ok(Records::Records(records)) = Records::<D>::decode_cfg(Copying(input), &config) {
+        if let Ok(Records::Records(records)) = Records::<D>::decode_cfg(Copying(input), &records) {
             // A walk asks for the newest record's commitment. Records that do not chain from it
             // are rejected, and accepted ones keep their linkage.
             let before = records[0].commitment::<Sha256>();
@@ -474,7 +502,8 @@ pub(crate) mod fuzz {
             decode_blocks::<Sha256, Body>(encode_blocks(&blocks), EPOCH, head, len, &()).is_none()
         );
         let wire = super::encode(&Records::Records(records));
-        let Records::Records(decoded) = Records::<D>::decode_cfg(wire, config).unwrap() else {
+        let Records::Records(decoded) = Records::<D>::decode_cfg(wire, &(len, *config)).unwrap()
+        else {
             unreachable!()
         };
         assert!(authenticate_records::<Sha256>(decoded, history).is_none());
@@ -531,6 +560,7 @@ pub(crate) mod fuzz {
         use commonware_codec::{Decode as _, Encode as _};
         use commonware_cryptography::{Hasher as _, Sha256};
         use commonware_invariants::minifuzz;
+        use core::num::NonZeroU16;
         use std::sync::Arc;
 
         #[test]
@@ -551,6 +581,7 @@ pub(crate) mod fuzz {
             // Both records decode, but the second is not the first's parent.
             let input = Records::Records(vec![record(1), record(2)]).encode();
             let config = CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap();
+            let config = (NonZeroU16::new(2).unwrap(), config);
             assert!(Records::<D>::decode_cfg(input.clone(), &config).is_ok());
             exercise(&input);
         }
@@ -613,6 +644,7 @@ mod tests {
             },
             Key::Records {
                 before: Sha256::hash(&[b"before"]),
+                len: NonZeroU16::new(MAX_RECORDS).unwrap(),
             },
             Key::Proofs { after: None },
             Key::Proofs {
@@ -627,12 +659,36 @@ mod tests {
             assert_eq!(encoded.len(), key.encode_size());
             assert_eq!(Key::<D>::decode(encoded).unwrap(), key);
         }
-        let mut too_long = Vec::new();
-        BLOCKS.write(&mut too_long);
-        head.write(&mut too_long);
-        (MAX_BLOCKS + 1).write(&mut too_long);
-        assert!(Key::<D>::decode(Bytes::from(too_long)).is_err());
-        assert!(Key::<D>::decode(Bytes::from_static(&[9])).is_err());
+        let mut blocks = Vec::new();
+        BLOCKS.write(&mut blocks);
+        head.write(&mut blocks);
+        (MAX_BLOCKS + 1).write(&mut blocks);
+        let mut records = Vec::new();
+        RECORDS.write(&mut records);
+        head.digest().write(&mut records);
+        (MAX_RECORDS + 1).write(&mut records);
+        for invalid in [blocks, records, vec![9]] {
+            assert!(Key::<D>::decode(Bytes::from(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_request_leaves_room_for_the_count_of_a_full_reply() {
+        // The count takes a second byte from 128 items on.
+        for (limit, count) in [
+            (127 * 76, Some(126)),
+            (127 * 76 + 1, Some(127)),
+            (128 * 76 + 1, Some(127)),
+            (128 * 76 + 2, Some(128)),
+            (76 + 1, Some(1)),
+            (76, None),
+        ] {
+            let count = count.and_then(NonZeroU16::new);
+            assert_eq!(fitting(limit, 0, 76, MAX_BLOCKS), count, "{limit}");
+            assert_eq!(fitting(limit + 1, 1, 76, MAX_BLOCKS), count, "{limit}");
+        }
+        assert_eq!(fitting(1 << 20, 0, 76, 5), NonZeroU16::new(5));
+        assert_eq!(fitting(0, 1, 76, 5), None);
     }
 
     #[test]
@@ -713,12 +769,15 @@ mod tests {
         }
         records.reverse();
         let response = Records::Records(records.clone());
-        let decoded = Records::<D>::decode_cfg(response.encode(), &config).unwrap();
-        assert_eq!(decoded, response);
-        assert_eq!(
-            Records::<D>::decode_cfg(Records::<D>::Pruned.encode(), &config).unwrap(),
-            Records::Pruned
-        );
+        let decode = |response: &Records<D>, len| {
+            let len = NonZeroU16::new(len).unwrap();
+            Records::<D>::decode_cfg(response.encode(), &(len, config))
+        };
+        assert_eq!(decode(&response, 3).unwrap(), response);
+        assert_eq!(decode(&Records::Pruned, 1).unwrap(), Records::Pruned);
+
+        // More records than requested are rejected.
+        assert!(decode(&response, 2).is_err());
         let authenticated = authenticate_records::<Sha256>(records.clone(), parent).unwrap();
         assert_eq!(authenticated.len(), 3);
         assert_eq!(authenticated[0].0, parent);
@@ -770,8 +829,12 @@ mod tests {
             async fn commit(seed: u64) -> Vec<u8> {
                 let records = generate_value::<Records<D>>(seed);
                 let encoded = records.encode();
+                let config = (
+                    NonZeroU16::new(MAX_RECORDS).unwrap(),
+                    arbitrary_codec_config(),
+                );
                 assert_eq!(
-                    Records::decode_cfg(encoded.clone(), &arbitrary_codec_config()).unwrap(),
+                    Records::decode_cfg(encoded.clone(), &config).unwrap(),
                     records
                 );
                 encoded.to_vec()

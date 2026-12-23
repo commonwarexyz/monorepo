@@ -37,7 +37,7 @@ pub struct TipRecord<D: Digest> {
 impl<D: Digest> TipRecord<D> {
     /// Returns the largest encoding of a record under `codec`, such as a frozen record or one
     /// accompanying a Marshal proof.
-    pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
+    pub(crate) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         let chains = codec.chains();
         checked_sum(&[
             D::SIZE,

@@ -1,10 +1,16 @@
 //! Marshal configuration.
 
-use crate::multimmit::config::Protocol;
+use super::wire::{self, MAX_BLOCKS, MAX_RECORDS};
+use crate::multimmit::{
+    config::Protocol,
+    scheme::Scheme,
+    types::{CodecConfig, TipRecord},
+};
+use commonware_codec::FixedSize as _;
 use commonware_cryptography::Digest;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::{NZU64, NZUsize};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 
 /// Resource bounds of one marshal instance.
 ///
@@ -24,8 +30,9 @@ pub struct Limits {
     /// Pending custody appends, including subscribed broadcasts. Must fit one maximum block.
     /// Staging more fails with [`Error::Busy`](super::Error::Busy) until appends catch up.
     pub max_staged_bytes: NonZeroUsize,
-    /// Largest value one resolver response carries. A proof is sent in one response, so this
-    /// must cover [`CodecConfig::max_proof_bytes`] as well as a maximum block with its framing.
+    /// Largest value one resolver response carries, whatever it holds. Requests ask for no more
+    /// blocks or records than fit. A proof is sent whole, so this must cover
+    /// [`CodecConfig::max_proof_bytes`] as well as a maximum block with its framing.
     ///
     /// [`CodecConfig::max_proof_bytes`]: crate::multimmit::types::CodecConfig::max_proof_bytes
     pub max_response_bytes: NonZeroUsize,
@@ -162,6 +169,21 @@ impl Limits {
             .saturating_add(self.max_record_backlog_bytes.get())
     }
 
+    /// Returns the most blocks one request may name for every honest reply to fit.
+    pub(super) fn max_range(&self) -> NonZeroU16 {
+        let (limit, block) = (self.max_response_bytes.get(), self.max_block_bytes.get());
+        wire::fitting(limit, 0, block, MAX_BLOCKS)
+            .expect("a validated response must fit one maximum-size block")
+    }
+
+    /// Returns the most history records one request may name for every honest reply to fit.
+    pub(super) fn max_walk<D: Digest>(&self, codec: CodecConfig) -> NonZeroU16 {
+        let record = TipRecord::<D>::max_encode_size(codec)
+            .expect("a validated epoch must bound its history records");
+        wire::fitting(self.max_response_bytes.get(), u8::SIZE, record, MAX_RECORDS)
+            .expect("a validated response must fit one maximum-size record")
+    }
+
     /// Returns the memory the bounds hold regardless of the budget: delivered blocks awaiting
     /// acknowledgement, responses being served, and journal buffers.
     const fn fixed_memory(&self) -> usize {
@@ -204,8 +226,8 @@ pub enum ConfigError {
     /// underscores.
     #[error("invalid partition prefix")]
     InvalidPartitionPrefix,
-    /// A response cannot carry one maximum-size block.
-    #[error("responses cannot carry one maximum-size block")]
+    /// A response cannot carry one maximum-size block or proof.
+    #[error("responses cannot carry one maximum-size block or proof")]
     ResponseTooSmall,
     /// Custody cannot stage one maximum-size block.
     #[error("the staging budget cannot carry one maximum-size block")]
@@ -238,8 +260,8 @@ impl<D: Digest, C> Config<D, C> {
         self
     }
 
-    /// Checks that the configuration can run.
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    /// Checks that the configuration can run with the signature suite `S`.
+    pub fn validate<S: Scheme>(&self) -> Result<(), ConfigError> {
         if self.partition_prefix.is_empty()
             || !self
                 .partition_prefix
@@ -250,8 +272,12 @@ impl<D: Digest, C> Config<D, C> {
         }
         let limits = &self.limits;
 
-        // A count prefix of at most nine bytes precedes the blocks of a response.
-        if limits.max_response_bytes.get() < limits.max_block_bytes.get().saturating_add(9) {
+        // A count precedes the blocks of a response. A proof holds a history record and more, so
+        // a response that fits one also fits a record with its framing.
+        let proof = self.protocol.codec_config().max_proof_bytes::<S, D>();
+        if limits.max_response_bytes.get() <= limits.max_block_bytes.get()
+            || proof.is_none_or(|proof| limits.max_response_bytes < proof)
+        {
             return Err(ConfigError::ResponseTooSmall);
         }
         if limits.max_staged_bytes < limits.max_block_bytes {
