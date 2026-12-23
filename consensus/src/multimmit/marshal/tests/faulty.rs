@@ -29,9 +29,12 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_cryptography::Digestible as _;
 use commonware_p2p::simulated::Link;
-use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
-use commonware_utils::{probability, sync::Mutex};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use commonware_runtime::{
+    Clock as _, Metrics as _, Runner as _, Supervisor as _, deterministic,
+    telemetry::metrics::metric_samples,
+};
+use commonware_utils::{NZUsize, probability, sync::Mutex};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
 /// Rounds that warm a committee up. Twice as many must then hold no more than those did.
 const ROUNDS: usize = 2;
@@ -47,6 +50,14 @@ const LATENCY: Duration = Duration::from_millis(10);
 
 /// Link latency that brings every proposal after the view's timeout.
 const LATE: Duration = Duration::from_secs(2);
+
+/// How long an application stalls, and the most L-QCs its Marshal may store meanwhile. Marshal asks
+/// its peers for a proof every other second.
+const STALL: Duration = Duration::from_secs(40);
+const STALLED_PROOFS: u64 = 8;
+
+/// Outputs an application may leave unacknowledged.
+const PENDING_ACKS: NonZeroUsize = NZUsize!(4);
 
 /// How often a run samples its nodes.
 const POLL: Duration = Duration::from_millis(20);
@@ -66,6 +77,9 @@ enum Outage {
     /// The others cannot reach it, and hear each proposal too late. Nullifications alone carry them
     /// past it, until one proposal arrives in time to take all their votes.
     Nullified,
+    /// Its application acknowledges no boundary, so its Marshal can deliver nothing more, and then
+    /// its engine stops. The stall lasts as long as [`STALL`], whatever the others do.
+    Stalled,
 }
 
 /// One committee and what its faulty members do.
@@ -172,12 +186,14 @@ impl Run {
         let mut cluster = Cluster::<Mock>::new_with_producers(&consensus, options, producers).await;
         cluster.produce_every(PRODUCTION);
         let committee = cluster.fixture();
-        let harness = Harness::on_network(
+        let mut harness = Harness::on_network(
             context.child("delivery"),
             Script::from_committee(committee.clone()),
             cluster.oracle().clone(),
             committee.identities.clone(),
         );
+
+        harness.limits.max_pending_acks = PENDING_ACKS;
 
         // A faulty validator hears every message first, as one that waits at the hub can.
         for _ in 0..participants {
@@ -269,6 +285,15 @@ impl Run {
         {
             self.step().await;
         }
+    }
+
+    /// Returns the sum of a metric over every Marshal that ran on `node`.
+    fn marshal_metric(&self, node: usize, name: &str) -> u64 {
+        let label = format!("index=\"{node}\"");
+        metric_samples(&self.context.encode(), name)
+            .filter(|(labels, _)| labels.contains(&label))
+            .map(|(_, value)| value.parse::<u64>().unwrap())
+            .sum()
     }
 
     /// Lets the nodes run for one sample, publishing new blocks and recording what each holds.
@@ -383,6 +408,7 @@ impl Run {
                     .await;
                 self.heal().await;
             }
+            Outage::Stalled => self.stall(victim).await,
         }
     }
 
@@ -391,6 +417,46 @@ impl Run {
         self.cluster.heal().await;
         self.delay(&self.honest, LATENCY).await;
         self.hasten().await;
+    }
+
+    /// Stops the application and then the engine of `victim`, and later lets both go on.
+    ///
+    /// Once every boundary its Marshal may queue is waiting, no proof moves the order, so Marshal
+    /// may not keep storing what peers send.
+    async fn stall(&mut self, victim: usize) {
+        self.drain().await;
+        let application = self.harness.applications[victim].clone();
+        application.hold_boundaries(true);
+        let deadline = self.context.current() + PATIENCE;
+        while self.marshal_metric(victim, "ledger_queued_boundaries")
+            < self.marshal_metric(victim, "ledger_queued_boundaries_capacity")
+        {
+            assert!(
+                self.context.current() < deadline,
+                "node {victim} must queue every boundary it may, in {:?}",
+                self.case
+            );
+            self.step().await;
+        }
+        self.stop(victim).await;
+        self.open(self.honest[0], self.case.retention, OUTAGE).await;
+        self.delay(&self.honest, LATE).await;
+        let before = self.marshal_metric(victim, "ledger_lqcs_total");
+        let deadline = self.context.current() + STALL;
+        while self.context.current() < deadline {
+            self.step().await;
+        }
+        let stored = self.marshal_metric(victim, "ledger_lqcs_total") - before;
+        assert!(
+            stored <= STALLED_PROOFS,
+            "node {victim} stored {stored} proofs while its application stalled, in {:?}",
+            self.case
+        );
+        self.heal().await;
+        application.hold_boundaries(false);
+        while application.release_boundary() {}
+        self.cluster.produce_every(PRODUCTION);
+        self.launch(victim).await;
     }
 
     /// Waits until each of `nodes` has delivered every block through index `target`.
@@ -501,9 +567,15 @@ pub(crate) fn exercise(input: &[u8]) {
     let mut placement = (0..5 * faults + 1).collect::<Vec<_>>();
     schedule.shuffle(&mut placement);
     let jitter = Duration::from_millis(u64::from(schedule.byte() % 6));
-    let outages = [Outage::Cut, Outage::Stop, Outage::Engine, Outage::Nullified];
+    let outages = [
+        Outage::Cut,
+        Outage::Stop,
+        Outage::Engine,
+        Outage::Nullified,
+        Outage::Stalled,
+    ];
     let outage = outages
-        .get(usize::from(flags % 5))
+        .get(usize::from(flags % 6))
         .map(|&outage| (outage, u64::from(schedule.byte() % 64)));
     run(Case {
         seed,
@@ -627,6 +699,15 @@ mod tests {
             ..VOTER
         };
         check(&[policy], Some((Outage::Engine, 24)));
+    }
+
+    #[test]
+    fn fresh_proofs_do_not_accumulate_while_an_application_stalls() {
+        let policy = Policy {
+            answer: Answer::Fresh,
+            ..VOTER
+        };
+        check(&[policy], Some((Outage::Stalled, 40)));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
         actors::resolver::ResolverKey,
+        algebra::VqcExtraction,
         fuzz::ByteSchedule,
         marshal::Key,
         scheme::Generic,
@@ -22,7 +23,7 @@ use crate::{
         types::{
             Artifact, BlockRef, ChainId, DaCertificate, DigestedLeader, Extension, LeaderBlock,
             Lqc, NoVote, Nullification, Nullify, Position, TipRecord, TransactionBlock,
-            ViewMessage, ViewProof, Vote, VoteBody, genesis_history,
+            ViewMessage, ViewProof, Vote, VoteBody, Vqc, genesis_history,
         },
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope},
     },
@@ -81,6 +82,8 @@ pub(crate) enum Answer {
     Forged,
     /// Answers with the oldest authentic object it holds of the requested kind.
     Stale,
+    /// Answers with a valid certificate assembled anew each time, so no two answers are equal.
+    Fresh,
 }
 
 /// What a faulty validator does. The parts combine freely.
@@ -117,6 +120,7 @@ impl Policy {
             Answer::OtherEpoch,
             Answer::Forged,
             Answer::Stale,
+            Answer::Fresh,
         ];
         let ballot = ballots[schedule.index() % ballots.len()];
         let answer = answers[schedule.index() % answers.len()];
@@ -171,6 +175,8 @@ pub(crate) struct Faulty<S: Fixture> {
     views: BTreeMap<View, Seen<S>>,
     /// The first DA certificate of each chain.
     available: BTreeMap<ChainId, DaCertificate<S, Sha256Digest>>,
+    /// Every tip record it can derive, by commitment.
+    records: BTreeMap<Sha256Digest, TipRecord<Sha256Digest>>,
     /// The tip record at genesis, and the first L-QC whose leader commits to it.
     genesis: TipRecord<Sha256Digest>,
     first: Option<Lqc<S, Sha256Digest>>,
@@ -212,6 +218,9 @@ impl<S: Fixture> Faulty<S> {
         }
         let committee = cluster.fixture();
         let genesis = committee.config.genesis();
+        let genesis =
+            TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
+                .expect("genesis tips must be canonical");
         let actor = Self {
             context: context.child("actor"),
             signer,
@@ -222,11 +231,8 @@ impl<S: Fixture> Faulty<S> {
             view: View::zero(),
             views: BTreeMap::new(),
             available: BTreeMap::new(),
-            genesis: TipRecord::at_tips(
-                genesis_history::<Sha256>(genesis),
-                genesis.tips().to_vec(),
-            )
-            .expect("genesis tips must be canonical"),
+            records: BTreeMap::from([(genesis.commitment::<Sha256>(), genesis.clone())]),
+            genesis,
             first: None,
             blocks: BTreeMap::new(),
             frames: Vec::new(),
@@ -335,6 +341,7 @@ impl<S: Fixture> Faulty<S> {
                 self.enter(view.next());
             }
             Artifact::Vqc(certificate) => {
+                self.derive(&certificate);
                 let view = certificate.view();
                 let seen = self.seen(view);
                 seen.leader = Some(certificate.leader().clone());
@@ -350,6 +357,24 @@ impl<S: Fixture> Faulty<S> {
                 }
                 self.enter(view.next());
             }
+        }
+    }
+
+    /// Derives the tip record that a leader above `certificate` commits to.
+    fn derive(&mut self, certificate: &Vqc<S, Sha256Digest>) {
+        let codec = self.signer.codec_config();
+        let Ok(extraction) = VqcExtraction::new::<Sha256, S>(certificate, codec) else {
+            return;
+        };
+        let (tips, _) = extraction.into_parts();
+        let leader = certificate.leader();
+        let record = TipRecord::new(
+            leader.history(),
+            tips.blocks().to_vec(),
+            leader.proposed_heights(),
+        );
+        if let Ok(record) = record {
+            self.records.insert(record.commitment::<Sha256>(), record);
         }
     }
 
@@ -463,6 +488,18 @@ impl<S: Fixture> Faulty<S> {
         }
     }
 
+    /// Signs its ballot of `view` afresh, if it cast one.
+    fn recast(&mut self, view: View) -> Option<ViewMessage<S, Sha256Digest>> {
+        Some(match self.seen(view).cast.clone()? {
+            ViewMessage::Vote(vote) => ViewMessage::Vote(
+                self.signer
+                    .sign_vote(vote.body().clone())
+                    .expect("a member must sign"),
+            ),
+            ViewMessage::NoVote(_) => ViewMessage::NoVote(self.novote(view)),
+        })
+    }
+
     /// Signs its statements of `view` afresh and assembles each certificate it can over a
     /// random quorum that includes them.
     fn resign(&mut self, view: View) {
@@ -470,61 +507,64 @@ impl<S: Fixture> Faulty<S> {
 
         // Its nullify share, and a nullification that counts it.
         let share = self.nullify(view);
-        self.speak(ConsensusMessage::Nullify(share.clone()));
-        let others = self.seen(view).shares.values().cloned().collect();
-        let shares = self.quorum(share, others, codec.nullification_quorum());
-        let nullification =
-            self.signer
-                .assemble_nullification(&mut self.context, &shares, &Sequential);
-        if let Ok(nullification) = nullification {
+        self.speak(ConsensusMessage::Nullify(share));
+        if let Some(nullification) = self.nullification(view) {
             self.publish(CertificateMessage::Nullification(nullification));
         }
 
         // Its ballot, and the V-QC and L-QC that count it.
-        let seen = self.seen(view);
-        let leader = seen.leader.clone();
-        let others = seen.messages.values().cloned().collect();
-        let Some(own) = seen.cast.clone() else {
+        let Some(own) = self.recast(view) else {
             return;
         };
-        let own = match own {
-            ViewMessage::Vote(vote) => ViewMessage::Vote(
-                self.signer
-                    .sign_vote(vote.body().clone())
-                    .expect("a member must sign"),
-            ),
-            ViewMessage::NoVote(_) => ViewMessage::NoVote(self.novote(view)),
-        };
         self.show(own.clone());
-        let Some(leader) = leader else {
+        if let Some(lqc) = self.lqc(view) {
+            self.publish(CertificateMessage::Lqc(lqc));
+        }
+        let seen = self.seen(view);
+        let others = seen.messages.values().cloned().collect();
+        let Some(leader) = seen.leader.clone() else {
             return;
         };
         let messages = self.quorum(own, others, codec.view_quorum());
         let vqc = self.signer.assemble_vqc::<_, Sha256, _>(
             &mut self.context,
-            leader.clone(),
+            leader,
             &messages,
             &Sequential,
         );
         if let Ok(vqc) = vqc {
             self.publish(CertificateMessage::Vqc(vqc));
         }
-        let votes = messages
-            .into_iter()
-            .filter_map(|message| match message {
-                ViewMessage::Vote(vote) => Some(vote),
-                ViewMessage::NoVote(_) => None,
-            })
-            .collect::<Vec<_>>();
-        let lqc = self.signer.assemble_lqc::<_, Sha256, _>(
-            &mut self.context,
-            leader,
-            &votes,
-            &Sequential,
-        );
-        if let Ok(lqc) = lqc {
-            self.publish(CertificateMessage::Lqc(lqc));
-        }
+    }
+
+    /// Assembles a nullification of `view` that counts a fresh share of its own.
+    fn nullification(&mut self, view: View) -> Option<Nullification<S>> {
+        let size = self.signer.codec_config().nullification_quorum();
+        let share = self.nullify(view);
+        let others = self.seen(view).shares.values().cloned().collect();
+        let shares = self.quorum(share, others, size);
+        self.signer
+            .assemble_nullification(&mut self.context, &shares, &Sequential)
+            .ok()
+    }
+
+    /// Assembles an L-QC of `view` that counts a fresh vote of its own.
+    fn lqc(&mut self, view: View) -> Option<Lqc<S, Sha256Digest>> {
+        let size = self.signer.codec_config().view_quorum();
+        let ViewMessage::Vote(own) = self.recast(view)? else {
+            return None;
+        };
+        let seen = self.seen(view);
+        let leader = seen.leader.clone()?;
+        let votes = seen.messages.values().filter_map(|message| match message {
+            ViewMessage::Vote(vote) => Some(vote.clone()),
+            ViewMessage::NoVote(_) => None,
+        });
+        let others = votes.collect();
+        let votes = self.quorum(own, others, size);
+        self.signer
+            .assemble_lqc::<_, Sha256, _>(&mut self.context, leader, &votes, &Sequential)
+            .ok()
     }
 
     /// Returns `own` and a random choice of `others`, at most `size` in all.
@@ -614,7 +654,7 @@ impl<S: Fixture> Faulty<S> {
                 let held = self.available.get(&chain)?;
                 let header = match self.policy.answer {
                     Answer::Nothing => return None,
-                    Answer::Stale => held.header().clone(),
+                    Answer::Stale | Answer::Fresh => held.header().clone(),
                     Answer::OtherEpoch | Answer::Forged => {
                         held.header().carry(self.epoch().next(), chain).ok()?
                     }
@@ -626,6 +666,7 @@ impl<S: Fixture> Faulty<S> {
         };
         let proof = match self.policy.answer {
             Answer::Nothing => return None,
+            Answer::Fresh => ViewProof::Nullification(Box::new(self.nullification(view)?)),
             Answer::Stale => self.views.values().find_map(|seen| seen.proof.clone())?,
             Answer::Forged if !self.answered => {
                 let proof = self.views.get(&view)?.proof.clone()?;
@@ -656,6 +697,25 @@ impl<S: Fixture> Faulty<S> {
             }
             (Key::Proofs { .. }, Answer::Stale) => {
                 Some((self.first.clone()?, self.genesis.clone()).encode())
+            }
+            (
+                Key::Proofs {
+                    after: Some((after, _)),
+                },
+                Answer::Fresh,
+            ) => {
+                let follows = |leader: &LeaderBlock<S, Sha256Digest>| {
+                    let record = self.records.get(&leader.history())?;
+                    (record.parent() == after).then(|| record.clone())
+                };
+                let candidates = self
+                    .views
+                    .iter()
+                    .filter_map(|(view, seen)| Some((*view, follows(seen.leader.as_ref()?)?)))
+                    .collect::<Vec<_>>();
+                candidates
+                    .into_iter()
+                    .find_map(|(view, record)| Some((self.lqc(view)?, record).encode()))
             }
             _ => None,
         }
