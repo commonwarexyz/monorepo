@@ -9,7 +9,10 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
-commonware_macros::stability_mod!(ALPHA, pub mod signed);
+commonware_macros::stability_scope!(ALPHA {
+    pub mod sips;
+    pub use sips::SakeSips;
+});
 
 commonware_macros::stability_scope!(BETA {
     use commonware_codec::CodecFixedShared;
