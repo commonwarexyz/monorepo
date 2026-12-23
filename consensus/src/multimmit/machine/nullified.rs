@@ -49,9 +49,11 @@ impl NullifiedViews {
     /// between: it skipped them, or it left `current` through a V-QC.
     ///
     /// The run that reaches down to `anchor` stays. It is the current one, or the earlier one while
-    /// an older gap is still open.
+    /// an older gap is still open. If neither reaches it, the current run stays: an earlier run
+    /// that is empty or ends above the anchor proves nothing the node can build on.
     pub(crate) fn skip(&mut self, anchor: View, current: View, entered: View) {
-        if !self.open_above(anchor) {
+        let earlier = self.from < self.gap.start && self.from <= anchor.next();
+        if !(self.open_above(anchor) && earlier) {
             self.from = self.gap.end;
             self.gap.start = current;
         }
@@ -112,6 +114,46 @@ mod tests {
     use super::*;
     use commonware_codec::{DecodeExt as _, Encode as _};
     use std::collections::BTreeSet;
+
+    /// Returns the runs after a node at `current` that holds `nullified` skips to `entered`.
+    fn skipped(
+        mut nullified: NullifiedViews,
+        anchor: u64,
+        current: u64,
+        entered: u64,
+    ) -> NullifiedViews {
+        nullified.skip(View::new(anchor), View::new(current), View::new(entered));
+        assert!(nullified.valid(View::new(entered)));
+        nullified
+    }
+
+    fn runs(from: u64, gap: Range<u64>) -> NullifiedViews {
+        NullifiedViews {
+            from: View::new(from),
+            gap: View::new(gap.start)..View::new(gap.end),
+        }
+    }
+
+    #[test]
+    fn a_skip_keeps_the_run_that_reaches_the_anchor() {
+        // The earlier run 3..5 reaches the anchor, so the current run 8..10 goes.
+        assert_eq!(skipped(runs(3, 5..8), 2, 10, 12), runs(3, 5..12));
+
+        // The current run 4..6 reaches the anchor.
+        assert_eq!(skipped(runs(1, 1..4), 3, 6, 7), runs(4, 6..7));
+    }
+
+    #[test]
+    fn a_skip_keeps_the_current_run_if_no_run_reaches_the_anchor() {
+        // No view is proven below the gap, so the views 4 and 5 stay proven.
+        assert_eq!(skipped(runs(1, 1..4), 0, 6, 7), runs(4, 6..7));
+
+        // The one run 4..7 ends above the anchor.
+        assert_eq!(skipped(runs(4, 4..4), 0, 7, 9), runs(4, 7..9));
+
+        // The earlier run 4..6 ends above the anchor, as the current run 7..9 does.
+        assert_eq!(skipped(runs(4, 6..7), 0, 9, 12), runs(7, 9..12));
+    }
 
     /// Applies every sequence of moves and compares the runs with the plain set of nullified views.
     #[test]

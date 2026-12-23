@@ -920,9 +920,10 @@ Leaving a view, repairing a gap, and choosing an anchor share three durable fact
 | `FinalityFloorAdvanced` | An L-QC of `v >= c` | `v + 1` | `v` | None |
 
 A new gap keeps the current run as the earlier one. A skip while an older gap above the anchor is
-still open keeps the run below that gap instead, because it reaches down to the anchor. The older
-gap then grows to the new end, and the run between the two is proven again while peers still
-retain its exits.
+still open keeps the run below that gap instead, if that run holds a view and reaches down to the
+anchor. The older gap then grows to the new end, and the run between the two is proven again
+while peers still retain its exits. If no view is proven below the older gap, or the run there
+ends above the anchor, the current run stays, because it proves more.
 
 They keep these invariants:
 
