@@ -9,6 +9,7 @@ use crate::{
             Bridge, Config, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
             config::MIN_BACKLOG_RECORDS,
             input::{Feed, LANE_PROOFS, Message},
+            ledger::order,
             wire,
         },
         types::{BlockRef, ChainId, TipRecord, genesis_history},
@@ -1398,6 +1399,80 @@ fn marshal_stops_quietly_once_the_resolver_is_gone() {
         drop(node.bridge);
         node.marshal.await.unwrap();
         assert!(matches!(node.mailbox.progress().await, Err(Error::Closed)));
+    });
+}
+
+#[test]
+fn unacknowledged_outputs_do_not_stop_the_fetches_behind_them() {
+    const VIEWS: usize = 10;
+
+    runner(912).start(|context| async move {
+        let mut harness = Harness::new(context, 912, 2).await;
+        harness.start(1).await;
+        harness.limits.max_pending_acks = NZUsize!(1);
+        harness.applications[0].hold_boundaries(true);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        for view in 0..VIEWS {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&harness.mailbox(1), view).await;
+            harness.script.prove(&mailbox, view);
+        }
+
+        // Every record brings one block. All arrive while the first boundary is held.
+        harness.settle(Duration::from_millis(500)).await;
+        for block in harness.script.ordered() {
+            let held = mailbox.get_block(block.reference()).await.unwrap();
+            assert!(held.is_some());
+        }
+        assert_eq!(harness.applications[0].boundaries().len(), 1);
+
+        // After a restart nothing is left to fetch, and the open boundary does not hold the
+        // order until the next tick.
+        harness.crash(0).await;
+        drop(mailbox);
+        harness.applications[0].hold_boundaries(false);
+        harness.start(0).await;
+        harness.settle(Duration::from_millis(100)).await;
+        let progress = harness.mailbox(0).progress().await.unwrap();
+        assert_eq!(progress.acknowledged.get(), VIEWS as u64);
+    });
+}
+
+#[test]
+fn records_that_emit_nothing_wait_for_acknowledgements() {
+    runner(909).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 909, 1).await;
+        harness.limits.max_pending_acks = NZUsize!(4);
+        harness.applications[0].hold_boundaries(true);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+
+        // More records than the window and the outstanding acknowledgements take.
+        let window = order::window(harness.script.codec());
+        let records = window + 8;
+        for view in 0..records {
+            harness.script.certify([0, 0]);
+            harness.script.prove(&mailbox, view);
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        assert_eq!(harness.applications[0].boundaries().len(), 4);
+        assert_eq!(
+            counter(&context, "ledger_queued_boundaries_peak"),
+            window as u64
+        );
+
+        // Every record still reports its boundary, in order.
+        for _ in 0..records {
+            assert!(harness.applications[0].release_boundary());
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        let closed = harness.applications[0].boundaries();
+        let views = &harness.script.views;
+        assert_eq!(closed.len(), records);
+        for (closed, view) in closed.iter().zip(views) {
+            assert_eq!(closed.record, view.history.commitment::<Sha256>());
+        }
     });
 }
 

@@ -12,7 +12,11 @@
 //! floor's parts and the new progress record are written. Nothing older is deleted until that
 //! record is durable.
 
-use super::{Error, Fatal, Ledger, PartKey, order::Order, requests::Owner};
+use super::{
+    Error, Fatal, Ledger, PartKey,
+    order::{self, Order},
+    requests::Owner,
+};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
@@ -490,7 +494,7 @@ where
                     .ack
                     .cut()
                     .ok_or_else(|| Fatal::Safety("the installed floor is malformed"))?;
-                let capacity = 4 * self.codec.chains() * self.codec.pipeline_depth().max(1);
+                let capacity = order::window(self.codec);
                 self.order = Order::new(cut, ordinal, capacity, self.order.lanes().clone());
                 self.ends.reset(ordinal);
                 self.target = None;
