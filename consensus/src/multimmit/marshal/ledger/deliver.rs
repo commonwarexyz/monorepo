@@ -13,7 +13,7 @@ use crate::{
             input::Delivered,
             store::{blocks::Stream, meta::State},
             types::{LqcVerifier, Update},
-            wire::{Key, MAX_BLOCKS},
+            wire::Key,
         },
         scheme::Scheme,
         types::{BlockRef, Body, CertificateId, TransactionBlock},
@@ -299,20 +299,15 @@ where
         let available =
             (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes());
         let block = self.limits.max_block_bytes.get() as u64;
-        let response = self.limits.max_response_bytes.get() as u64;
-        let per_response = (available / block)
-            .min(response / block)
-            .min(u64::from(MAX_BLOCKS));
-        if per_response == 0 {
-            return;
-        }
         let span = head
             .height()
             .get()
             .saturating_sub(low.get())
             .saturating_add(1);
-        let len = NonZeroU16::new(span.min(per_response) as u16)
-            .expect("a probe must request at least one block");
+        let most = (available / block).min(u64::from(self.limits.max_range().get()));
+        let Some(len) = NonZeroU16::new(span.min(most) as u16) else {
+            return;
+        };
         self.issue(
             Key::Blocks { head, len },
             u64::from(len.get()) * block,
@@ -429,10 +424,11 @@ where
             }
             Delivered::Records {
                 before,
+                len,
                 records,
                 verdict,
             } => {
-                if !self.asked.settle(&Key::Records { before }) {
+                if !self.asked.settle(&Key::Records { before, len }) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
@@ -443,10 +439,14 @@ where
                     Outcome::Unresolved
                 });
             }
-            Delivered::Pruned { before, verdict } => {
+            Delivered::Pruned {
+                before,
+                len,
+                verdict,
+            } => {
                 // An anonymous response says nothing about the other servers. Keep trying
                 // while this exact record is missing, even after repeated pruning replies.
-                let outcome = if self.asked.in_flight(&Key::Records { before }) {
+                let outcome = if self.asked.in_flight(&Key::Records { before, len }) {
                     Outcome::Unresolved
                 } else {
                     Outcome::Ignored

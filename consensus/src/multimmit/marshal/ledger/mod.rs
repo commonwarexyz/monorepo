@@ -73,6 +73,7 @@ use order::{Boundary, Order, Target};
 use requests::Owner;
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU16,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -338,6 +339,8 @@ where
     /// The newest placement run of each chain not yet fetched.
     hints: Vec<Option<(BlockRef<H::Digest>, Height)>>,
 
+    /// Records each walk request names.
+    max_walk: NonZeroU16,
     /// The record walk in progress.
     walk: Option<feed::Walk<H::Digest>>,
     /// History of the one quiet-period request. Kept until the verifier returns.
@@ -472,6 +475,7 @@ where
             parked: Vec::new(),
             asked: requests::Requests::new(),
             hints: vec![None; codec.chains()],
+            max_walk: limits.max_walk::<H::Digest>(codec),
             walk: None,
             proof_after: None,
             verifying_proof: false,

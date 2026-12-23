@@ -16,7 +16,7 @@ use crate::{
                 proofs::{Part, Stored},
             },
             types::{LqcVerifier, Update},
-            wire::{self, Key, MAX_RECORDS, Records},
+            wire::{self, Key, Records},
         },
         scheme::Scheme,
         types::{BlockRef, Body, CertificateId, LqcProof, TipRecord, TransactionBlock},
@@ -106,7 +106,7 @@ where
         let Request { key, reply } = request;
         let plan = match key {
             Key::Blocks { head, len } => self.plan_blocks(head, len),
-            Key::Records { before } => self.plan_records(before),
+            Key::Records { before, len } => self.plan_records(before, len),
             Key::Proofs { after } => self.plan_proof(after),
             Key::Lqc { id } => self.plan_lqc(id),
         };
@@ -172,7 +172,7 @@ where
         }))
     }
 
-    fn plan_records(&mut self, before: H::Digest) -> Plan {
+    fn plan_records(&mut self, before: H::Digest, len: NonZeroU16) -> Plan {
         let budget = self.limits.max_response_bytes.get() as u64;
         let index = self.proofs.index();
         if index.record(&before).is_none() {
@@ -192,7 +192,7 @@ where
         let mut sources = Vec::new();
         let mut bytes = 0u64;
         let mut cursor = before;
-        while sources.len() < MAX_RECORDS {
+        for _ in 0..len.get() {
             let Some(entry) = self.proofs.index().record(&cursor).copied() else {
                 break;
             };

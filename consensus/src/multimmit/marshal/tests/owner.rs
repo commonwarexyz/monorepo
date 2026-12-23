@@ -6,12 +6,13 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Bridge, Error, Key, Limits, Mailbox, OutputIndex,
-            input::{Delivered, Feed, Message},
+            Bridge, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
+            input::{Feed, Message},
             wire,
         },
         types::genesis_history,
     },
+    types::View,
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
@@ -22,7 +23,7 @@ use commonware_runtime::{
     mocks::{PendingSyncs, drive_pending_syncs, release_pending_syncs},
     telemetry::metrics::metric_sum,
 };
-use commonware_utils::{NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
+use commonware_utils::{NZU64, NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
 use futures::FutureExt as _;
 use std::{
     num::NonZeroU16,
@@ -71,8 +72,7 @@ fn a_stalled_append_keeps_its_fetch_credit_until_storage_finishes() {
             .max()
             .unwrap();
         harness.limits.max_block_bytes = NZUsize!(size);
-        harness.limits.max_response_bytes = NZUsize!(size + 9);
-        harness.limits.max_fetch_bytes = harness.limits.max_response_bytes;
+        harness.limits.max_fetch_bytes = NZUsize!(size);
         harness.start(0).await;
         harness.start(1).await;
         harness.script.stage(&harness.mailbox(0), 0).await;
@@ -282,25 +282,24 @@ fn canceling_a_missing_fetch_returns_its_last_credit() {
 fn serving_fits_the_longest_encoded_block_and_record_prefix() {
     for records in [false, true] {
         runner(62).start(|context| async move {
-            let mut harness = Harness::new(context, 62, 2).await;
-            let mut blocks = harness.script.certify([2, 0]).blocks[0].clone();
+            let mut harness = Harness::with_payments(context, 62, 2).await;
+            let mut blocks = harness.script.certify([0, 256]).blocks[1].clone();
             blocks.reverse();
-            harness.script.certify([1, 0]);
-            let history = harness
-                .script
-                .views
-                .iter()
-                .rev()
-                .map(|view| Arc::clone(&view.history))
-                .collect::<Vec<_>>();
+            let mut history = vec![Arc::clone(&harness.script.views[0].history)];
+            history.extend((1..256).map(|_| harness.script.extend()));
+            let last = harness.script.certify([0, 0]).clone();
+            history.push(Arc::clone(&last.history));
+            history.reverse();
+            let len = NonZeroU16::new(256).unwrap();
             let key = if records {
                 Key::Records {
                     before: history[0].commitment::<Sha256>(),
+                    len,
                 }
             } else {
                 Key::Blocks {
                     head: blocks[0].reference(),
-                    len: NonZeroU16::new(2).unwrap(),
+                    len,
                 }
             };
             let prefix = |count| {
@@ -311,27 +310,24 @@ fn serving_fits_the_longest_encoded_block_and_record_prefix() {
                 }
             };
 
-            // A budget that fits both items serves both, and one a byte smaller serves the
-            // first alone.
-            let full = prefix(2);
-            for (index, count) in [(0, 2), (1, 1)] {
+            // A budget that fits 200 items serves them, and one a byte smaller serves one less.
+            let full = prefix(200);
+            for (index, count) in [(0, 200), (1, 199)] {
                 let budget = full.len() - index;
-                harness.limits.max_block_bytes = NZUsize!(budget - 9);
+                harness.limits.max_block_bytes = NZUsize!(1024);
                 harness.limits.max_response_bytes = NZUsize!(budget);
+                harness.limits.blocks_per_segment = NZU64!(1024);
+                harness.limits.proofs_per_segment = NZU64!(1024);
                 harness.start(index).await;
-                let mailbox = harness.mailbox(index);
-                if records {
-                    harness.script.prove(&mailbox, 0);
-                    harness.script.prove(&mailbox, 1);
-                    harness.settle(Duration::from_millis(100)).await;
-                } else {
-                    harness.script.stage(&mailbox, 0).await;
+                let mut mailbox = harness.mailbox(index);
+                for record in &history {
+                    let _ = mailbox.report(accepted(View::new(1), record));
                 }
+                let _ = mailbox.report(last.proven(harness.script.codec()));
+                harness.script.stage(&mailbox, 0).await;
+                harness.settle(Duration::from_millis(100)).await;
                 let mut bridge = harness.nodes[index].as_ref().unwrap().bridge.clone();
-                let encoded = bridge
-                    .produce(key)
-                    .await
-                    .expect("at least one item must fit");
+                let encoded = bridge.produce(key).await.unwrap();
                 assert!(encoded.len() <= budget);
                 assert_eq!(
                     encoded,
@@ -343,12 +339,81 @@ fn serving_fits_the_longest_encoded_block_and_record_prefix() {
     }
 }
 
+#[test]
+fn a_response_limit_must_fit_one_proof() {
+    runner(66).start(|context| async move {
+        let mut harness = Harness::new(context, 66, 1).await;
+        let proof = harness.script.codec().max_proof_bytes::<S, D>().unwrap();
+        harness.limits.max_block_bytes = NZUsize!(1024);
+        harness.limits.max_response_bytes = NZUsize!(proof.get() - 1);
+        assert!(matches!(
+            harness.try_start(0).await,
+            Err(OpenError::Config(ConfigError::ResponseTooSmall))
+        ));
+        harness.limits.max_response_bytes = proof;
+        harness.start(0).await;
+    });
+}
+
+/// Nodes choose their own limits, so neither side may judge the other by its own.
+#[rstest::rstest]
+fn nodes_with_different_limits_fetch_from_each_other(
+    #[values(0, 1, 2)] slack: usize,
+    #[values(false, true)] small_server: bool,
+) {
+    runner(65).start(|context| async move {
+        let mut harness = Harness::with_payments(context.child("harness"), 65, 2).await;
+        harness.limits.blocks_per_segment = NZU64!(1024);
+        harness.limits.proofs_per_segment = NZU64!(1024);
+        let large = harness.limits;
+
+        // The follower knows only the newest proof. It walks a long empty history, then fetches a
+        // long range.
+        let blocks = harness.script.certify([0, 400]).blocks[1].clone();
+        let mut history = vec![Arc::clone(&harness.script.views[0].history)];
+        history.extend((0..200).map(|_| harness.script.extend()));
+        let last = harness.script.certify([0, 0]).clone();
+        history.push(Arc::clone(&last.history));
+
+        // The small limits leave a full range too little, or just enough, room for its count.
+        let size = blocks.last().unwrap().encode_size();
+        let mut small = large;
+        small.max_block_bytes = NZUsize!(size);
+        small.max_response_bytes = NZUsize!(200 * size + slack);
+        let limits = if small_server {
+            [small, large]
+        } else {
+            [large, small]
+        };
+        for (node, limits) in limits.into_iter().enumerate() {
+            harness.limits = limits;
+            harness.limits.max_block_bytes = NZUsize!(size);
+            harness.start(node).await;
+        }
+        let codec = harness.script.codec();
+        harness.script.stage(&harness.mailbox(0), 0).await;
+        for record in &history {
+            let _ = harness.mailbox(0).report(accepted(View::new(1), record));
+        }
+        let _ = harness.mailbox(0).report(last.proven(codec));
+        harness.wait_delivered(0, 400).await;
+        let _ = harness.mailbox(1).report(last.proven(codec));
+        let delivered = harness.wait_delivered(1, 400).await;
+        assert_eq!(stream(&delivered), numbered(1, &blocks));
+        assert!(harness.blocked().await.is_empty());
+        assert_eq!(counter(&context, "ledger_invalid_responses_total"), 0);
+    });
+}
+
 #[rstest::rstest]
 #[case::blocks(|first: &Certified| Key::Blocks {
     head: first.blocks[0][0].reference(),
     len: NonZeroU16::MIN,
 })]
-#[case::records(|first: &Certified| Key::Records { before: first.history.commitment::<Sha256>() })]
+#[case::records(|first: &Certified| Key::Records {
+    before: first.history.commitment::<Sha256>(),
+    len: NonZeroU16::MIN,
+})]
 #[case::proofs(|first: &Certified| Key::Proofs { after: Some(first.history.commitment::<Sha256>()) })]
 #[case::lqc(|first: &Certified| Key::Lqc { id: first.lqc.id::<Sha256>() })]
 fn a_failed_peer_read_panics_and_an_interrupted_one_stops_quietly(
@@ -404,25 +469,78 @@ fn serve_through_a_fault(key: fn(&Certified) -> Key<D>, fail: bool) {
 }
 
 #[test]
-fn bridge_checks_the_whole_response_and_each_block() {
+fn bridge_holds_every_response_to_one_limit() {
     runner(48).start(|_| async move {
         let mut script = Script::new(48);
         let mut blocks = script.certify([2, 0]).blocks[0].clone();
         blocks.reverse();
-        let size = blocks
-            .iter()
-            .map(|block| block.encode_size())
-            .max()
-            .unwrap();
-        let bytes = wire::encode_blocks::<Sha256, TestBody>(&blocks);
+        let mut history = vec![Arc::clone(&script.views[0].history)];
+        history.insert(0, Arc::clone(&script.certify([0, 0]).history));
+        let proof = &script.views[1];
+        let len = |len| NonZeroU16::new(len).unwrap();
+        let size = blocks[0].encode_size();
+        let head = blocks[0].reference();
+        let before = history[0].commitment::<Sha256>();
+        let ranges = wire::encode_blocks::<Sha256, TestBody>(&blocks);
+        let records = wire::encode(&wire::Records::Records(history.clone()));
 
-        // A response passes only when it fits the response limit and every block fits the
-        // block limit.
-        for (block_limit, response_limit, valid) in [
-            (size, bytes.len(), true),
-            (size - 1, bytes.len(), false),
-            (size, bytes.len() - 1, false),
-        ] {
+        // A response passes when it fits the response limit, whatever its key.
+        let responses = [
+            (Key::Blocks { head, len: len(2) }, ranges.clone()),
+            (
+                Key::Records {
+                    before,
+                    len: len(2),
+                },
+                records.clone(),
+            ),
+            (
+                Key::Proofs { after: None },
+                wire::encode(&wire::Proof {
+                    lqc: Arc::clone(&proof.lqc),
+                    record: Arc::clone(&proof.history),
+                }),
+            ),
+            (
+                Key::Lqc {
+                    id: proof.lqc.id::<Sha256>(),
+                },
+                wire::encode(proof.lqc.as_ref()),
+            ),
+        ];
+        let mut cases = Vec::new();
+        for (key, bytes) in responses {
+            cases.push((key, bytes.clone(), size, bytes.len(), true));
+            cases.push((key, bytes.clone(), size, bytes.len() - 1, false));
+        }
+
+        // A block over its own limit, and more items than requested, never pass.
+        let limit = ranges.len().max(records.len());
+        cases.push((
+            Key::Blocks { head, len: len(2) },
+            ranges.clone(),
+            size - 1,
+            limit,
+            false,
+        ));
+        cases.push((
+            Key::Blocks { head, len: len(1) },
+            ranges,
+            size,
+            limit,
+            false,
+        ));
+        cases.push((
+            Key::Records {
+                before,
+                len: len(1),
+            },
+            records,
+            size,
+            limit,
+            false,
+        ));
+        for (key, bytes, block_limit, response_limit, valid) in cases {
             let mut limits = Limits::for_block_bytes(NZUsize!(block_limit));
             limits.max_response_bytes = NZUsize!(response_limit);
             let (sender, mut deliveries) = mpsc::channel(1);
@@ -436,25 +554,18 @@ fn bridge_checks_the_whole_response_and_each_block() {
             );
             let response = bridge.deliver(
                 Delivery {
-                    key: Key::Blocks {
-                        head: blocks[0].reference(),
-                        len: NonZeroU16::new(2).unwrap(),
-                    },
+                    key,
                     subscribers: NonEmptyVec::new(((), tracing::Span::none())),
                 },
-                bytes.clone(),
+                bytes,
             );
-            if valid {
-                let Delivered::Blocks {
-                    blocks: received, ..
-                } = deliveries.try_recv().unwrap()
-                else {
-                    panic!("a valid response must deliver a range");
-                };
-                assert_eq!(received, blocks);
-            } else {
+            assert_eq!(
+                deliveries.try_recv().is_ok(),
+                valid,
+                "{key} {response_limit}"
+            );
+            if !valid {
                 assert_eq!(response.await.unwrap(), Outcome::Invalid);
-                assert!(deliveries.try_recv().is_err());
             }
         }
     });
@@ -523,8 +634,7 @@ fn restart_reclaims_saturated_custody_fetch_and_waiter_slots() {
         harness.limits.mailbox_size = NZUsize!(1);
         harness.limits.max_block_bytes = NZUsize!(size);
         harness.limits.max_staged_bytes = NZUsize!(size);
-        harness.limits.max_response_bytes = NZUsize!(size + 9);
-        harness.limits.max_fetch_bytes = NZUsize!(size + 9);
+        harness.limits.max_fetch_bytes = NZUsize!(size);
         harness.start(0).await;
         harness.start(1).await;
 
@@ -1067,9 +1177,7 @@ fn newer_proofs_keep_the_fetch_and_timer_for_the_same_missing_record() {
         let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
         let verdict = bridge.deliver(
             Delivery {
-                key: Key::Records {
-                    before: missing.commitment::<Sha256>(),
-                },
+                key: harness.walk(missing.commitment::<Sha256>()),
                 subscribers: NonEmptyVec::new(((), tracing::Span::none())),
             },
             wire::encode(&wire::Records::Records(vec![missing])),
@@ -1115,11 +1223,12 @@ fn pruning_replies_cannot_advance_or_reset_the_current_walk() {
 
         // Pruned replies for the missing record neither resolve nor reset the walk.
         let before = harness.script.views[2].history.commitment::<Sha256>();
+        let key = harness.walk(before);
         let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
         let mut pruned = || {
             bridge.deliver(
                 Delivery {
-                    key: Key::Records { before },
+                    key,
                     subscribers: NonEmptyVec::new(((), tracing::Span::none())),
                 },
                 wire::encode(&wire::Records::<D>::Pruned),

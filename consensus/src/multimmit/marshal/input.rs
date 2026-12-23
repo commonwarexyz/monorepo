@@ -273,15 +273,18 @@ pub(crate) enum Delivered<H: Hasher, S: Scheme, B: Body<H>> {
         blocks: Vec<Block<H, B>>,
         verdict: oneshot::Sender<Outcome>,
     },
-    /// Records newest first, starting at `before`, with their commitments.
+    /// Records newest first, starting at `before`, with their commitments, answering the request
+    /// for `len` records.
     Records {
         before: H::Digest,
+        len: NonZeroU16,
         records: Vec<Committed<H::Digest>>,
         verdict: oneshot::Sender<Outcome>,
     },
-    /// The server has pruned `before`.
+    /// The server has pruned `before`, the newest of the `len` records requested.
     Pruned {
         before: H::Digest,
+        len: NonZeroU16,
         verdict: oneshot::Sender<Outcome>,
     },
     /// An unverified L-QC and its leader's history record.
@@ -362,11 +365,12 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
         value: Bytes,
         verdict: oneshot::Sender<Outcome>,
     ) -> Result<Delivered<H, S, B>, oneshot::Sender<Outcome>> {
+        // Requests ask for no more than fits, so whatever the key, a longer value is not honest.
+        if value.len() > self.max_response_bytes {
+            return Err(verdict);
+        }
         match key {
             Key::Blocks { head, len } => {
-                if value.len() > self.max_response_bytes {
-                    return Err(verdict);
-                }
                 match wire::decode_blocks::<H, B>(value, self.epoch, head, len, &self.body) {
                     Some(blocks)
                         if blocks
@@ -383,20 +387,27 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
                     _ => Err(verdict),
                 }
             }
-            Key::Records { before } => match Records::<H::Digest>::decode_cfg(value, &self.codec) {
-                Ok(Records::Records(records)) => {
-                    match wire::authenticate_records::<H>(records, before) {
-                        Some(records) => Ok(Delivered::Records {
-                            before,
-                            records,
-                            verdict,
-                        }),
-                        None => Err(verdict),
+            Key::Records { before, len } => {
+                match Records::<H::Digest>::decode_cfg(value, &(len, self.codec)) {
+                    Ok(Records::Records(records)) => {
+                        match wire::authenticate_records::<H>(records, before) {
+                            Some(records) => Ok(Delivered::Records {
+                                before,
+                                len,
+                                records,
+                                verdict,
+                            }),
+                            None => Err(verdict),
+                        }
                     }
+                    Ok(Records::Pruned) => Ok(Delivered::Pruned {
+                        before,
+                        len,
+                        verdict,
+                    }),
+                    Err(_) => Err(verdict),
                 }
-                Ok(Records::Pruned) => Ok(Delivered::Pruned { before, verdict }),
-                Err(_) => Err(verdict),
-            },
+            }
             Key::Proofs { after } => {
                 match wire::Proof::<S, H::Digest>::decode_cfg(value, &self.codec) {
                     Ok(proof) => {

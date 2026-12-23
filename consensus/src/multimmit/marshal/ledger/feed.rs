@@ -517,11 +517,19 @@ where
         let _ = verdict.send(outcome);
     }
 
+    /// Returns the request for the missing record `before` and as many ancestors as one response
+    /// carries.
+    const fn walk_key(&self, before: H::Digest) -> Key<H::Digest> {
+        Key::Records {
+            before,
+            len: self.max_walk,
+        }
+    }
+
     fn cancel_walk(&mut self) {
         if let Some(walk) = self.walk.take() {
-            self.cancel_request(Key::Records {
-                before: walk.before,
-            });
+            let key = self.walk_key(walk.before);
+            self.cancel_request(key);
             self.metrics.history_wait_seconds.set(0);
         }
     }
@@ -588,7 +596,7 @@ where
             before,
             since: now,
         });
-        self.issue(Key::Records { before }, 0, Owner::Order);
+        self.issue(self.walk_key(before), 0, Owner::Order);
     }
 
     /// Answers bootstrap requests for a durable closing L-QC, asking peers for the newest proof
