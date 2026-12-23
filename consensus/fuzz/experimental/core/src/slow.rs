@@ -430,6 +430,11 @@ impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Slowed<I> {
 }
 
 impl<I> Slowed<I> {
+    /// The input `inner` with the slow links `plan`.
+    pub fn new(inner: I, plan: SlowPlan) -> Self {
+        Self { inner, plan }
+    }
+
     /// Runs `f` on the inner input with the plan armed on this thread: the first
     /// [`attach`] that `f` reaches starts it. The plan is disarmed and detached
     /// when `f` returns or unwinds. [`log`] and [`spells_origin`] are cleared

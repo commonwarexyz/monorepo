@@ -201,7 +201,10 @@ mod tests {
         tests::panic_without_progress_after_gst,
     };
     use arbitrary::{Arbitrary as _, Unstructured};
-    use commonware_consensus_fuzz_core::BlockFilterChoice;
+    use commonware_consensus_fuzz_core::{
+        BlockFilterChoice,
+        fault_envelope::{PLAN_SLOT_BYTES, Plans},
+    };
     use commonware_utils::TestRng;
     use rand::Rng as _;
     use std::{collections::BTreeMap, panic};
@@ -281,6 +284,31 @@ mod tests {
         let partition = Partition::Adaptive(Vec::new());
         own.inner.partition = partition.clone();
         assert_eq!(prepare(own).0.inner.partition, partition);
+    }
+
+    /// The third sub-slot of a plan slot ([`Plans::from_slot`]) reaches every
+    /// cut the cut axis draws for a connected input.
+    #[test]
+    fn the_third_sub_slot_of_a_plan_slot_reaches_every_cut() {
+        let inner = decode(&[]).inner;
+        assert!(inner.partition.is_connected());
+        let mut rng = TestRng::new(0);
+        let mut cuts = Vec::new();
+        for _ in 0..512 {
+            let mut slot = [0u8; PLAN_SLOT_BYTES];
+            rng.fill_bytes(&mut slot);
+            slot[0] = 6;
+            let (envelope, _) = prepare(FaultEnvelope::new(inner.clone(), Plans::from_slot(slot)));
+            let Partition::Static(cut) = envelope.inner.partition else {
+                panic!("the cut axis cuts a connected input");
+            };
+            if !cuts.contains(&cut) {
+                cuts.push(cut);
+            }
+        }
+        for cut in &SetPartition::N4[1..] {
+            assert!(cuts.contains(cut), "{cut:?} never drawn");
+        }
     }
 
     /// The empty input and each pinned input run to the same report twice.

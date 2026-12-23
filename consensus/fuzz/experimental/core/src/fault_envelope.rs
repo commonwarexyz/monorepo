@@ -34,7 +34,7 @@ use crate::{
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
-use std::{fmt, time::Duration};
+use std::{fmt, ops::Range, time::Duration};
 
 /// Mixed into the tail for the mask of axes.
 pub const AXES_TAG: u8 = 0x71;
@@ -50,6 +50,19 @@ pub const CUT_TAG: u8 = 0x2b;
 
 /// Mixed into the tail for a marshal crash.
 pub const CRASH_TAG: u8 = 0x7e;
+
+/// Bytes of a plan slot, the fixed region of a framed input that
+/// [`Plans::from_slot`] reads.
+pub const PLAN_SLOT_BYTES: usize = 16;
+
+/// The bytes of a plan slot the clog plan draws from.
+pub const CLOG_SUBSLOT: Range<usize> = 1..6;
+
+/// The bytes of a plan slot the slow plan draws from.
+pub const SLOW_SUBSLOT: Range<usize> = 6..11;
+
+/// The bytes of a plan slot the third axis draws from.
+pub const THIRD_SUBSLOT: Range<usize> = 11..PLAN_SLOT_BYTES;
 
 /// The axes one run stacks: a mask of [`Axes::CLOG`], [`Axes::SLOW`] and
 /// [`Axes::THIRD`].
@@ -155,6 +168,37 @@ impl Plans {
             },
             tail: if axes.third() {
                 tail.to_vec()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The plans of a plan slot. Pure: the same slot gives the same plans.
+    ///
+    /// Byte 0 gives the axes, `1 + slot[0] % 7`: one of the seven non-empty
+    /// sets, so every slot, the all-zero one included, arms at least one axis.
+    /// Each axis draws only from its own sub-slot: a set clog bit with
+    /// [`ClogPlan::draw_some`] over [`CLOG_SUBSLOT`], a set slow bit with
+    /// [`SlowPlan::draw`] over [`SLOW_SUBSLOT`], and a set third bit keeps
+    /// [`THIRD_SUBSLOT`] for [`FaultEnvelope::third`]. A change to the bytes of
+    /// one sub-slot changes no other axis and not the mask.
+    pub fn from_slot(slot: [u8; PLAN_SLOT_BYTES]) -> Self {
+        let axes = Axes::new(1 + slot[0] % 7);
+        Self {
+            axes,
+            clogs: if axes.clog() {
+                ClogPlan::draw_some(&slot[CLOG_SUBSLOT])
+            } else {
+                ClogPlan::default()
+            },
+            slow: if axes.slow() {
+                SlowPlan::draw(&slot[SLOW_SUBSLOT])
+            } else {
+                SlowPlan::default()
+            },
+            tail: if axes.third() {
+                slot[THIRD_SUBSLOT].to_vec()
             } else {
                 Vec::new()
             },
@@ -349,12 +393,131 @@ mod tests {
         clog::{self, CLOG_WINDOW, Clog, Dir},
         fault_budget::Phase,
     };
+    use rand::Rng as _;
     use std::collections::BTreeSet;
 
     const ALL: u8 = Axes::CLOG | Axes::SLOW | Axes::THIRD;
 
     fn secs(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    /// The mask of a plan slot comes from byte 0 alone and is never empty, and
+    /// a set axis keeps its plan whichever other axes are set. The all-zero
+    /// slot arms the clog axis.
+    #[test]
+    fn a_plan_slot_arms_the_axes_of_its_first_byte() {
+        let mut rng = commonware_utils::test_rng();
+        let mut slot = [0u8; PLAN_SLOT_BYTES];
+        rng.fill_bytes(&mut slot);
+        slot[0] = 6;
+        let all = Plans::from_slot(slot);
+        assert_eq!(all.axes.bits(), ALL);
+        for byte in 0..=u8::MAX {
+            slot[0] = byte;
+            let plans = Plans::from_slot(slot);
+            assert_eq!(plans.axes.bits(), 1 + byte % 7, "byte {byte}");
+            let expect = |set: bool, plan: &ClogPlan| {
+                if set {
+                    plan.clone()
+                } else {
+                    ClogPlan::default()
+                }
+            };
+            assert_eq!(plans.clogs, expect(plans.axes.clog(), &all.clogs));
+            assert!(!plans.axes.clog() || !plans.clogs.is_empty());
+            if plans.axes.slow() {
+                assert_eq!(plans.slow, all.slow);
+            } else {
+                assert_eq!(plans.slow, SlowPlan::default());
+            }
+            if plans.axes.third() {
+                assert_eq!(plans.tail, all.tail);
+            } else {
+                assert!(plans.tail.is_empty());
+            }
+        }
+
+        let zero = Plans::from_slot([0; PLAN_SLOT_BYTES]);
+        assert_eq!(zero.axes, Axes::new(Axes::CLOG));
+        assert!(!zero.clogs.is_empty());
+    }
+
+    /// A byte of one sub-slot changes only the plan of its own axis.
+    #[test]
+    fn each_axis_of_a_plan_slot_reads_only_its_own_sub_slot() {
+        let mut rng = commonware_utils::test_rng();
+        for _ in 0..256 {
+            let mut slot = [0u8; PLAN_SLOT_BYTES];
+            rng.fill_bytes(&mut slot);
+            slot[0] = 6;
+            let base = Plans::from_slot(slot);
+            assert_eq!(base.tail, slot[THIRD_SUBSLOT]);
+            for index in 1..PLAN_SLOT_BYTES {
+                let mut mutated = slot;
+                mutated[index] ^= rng.random_range(1..=u8::MAX);
+                let plans = Plans::from_slot(mutated);
+                assert_eq!(plans.axes, base.axes);
+                if !CLOG_SUBSLOT.contains(&index) {
+                    assert_eq!(plans.clogs, base.clogs, "byte {index}");
+                }
+                if !SLOW_SUBSLOT.contains(&index) {
+                    assert_eq!(plans.slow, base.slow, "byte {index}");
+                }
+                if !THIRD_SUBSLOT.contains(&index) {
+                    assert_eq!(plans.tail, base.tail, "byte {index}");
+                }
+            }
+        }
+    }
+
+    /// The 5-byte sub-slots reach every family of their plans: plain and
+    /// swizzle clog plans of every size and direction, every slow class, and
+    /// pairs with each spell count. (The cuts a third sub-slot reaches are
+    /// checked by the Simplex compound runner that draws them.)
+    #[test]
+    fn the_sub_slots_of_a_plan_slot_reach_every_fault_plan_family() {
+        let mut rng = commonware_utils::test_rng();
+        let (mut swizzles, mut plain) = (0, 0);
+        let mut sizes = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
+        let mut classes = BTreeSet::new();
+        let mut spell_counts = BTreeSet::new();
+        for _ in 0..2_000 {
+            let mut slot = [0u8; PLAN_SLOT_BYTES];
+            rng.fill_bytes(&mut slot);
+            slot[0] = 6;
+            let plans = Plans::from_slot(slot);
+            let clogs = plans.clogs.clogs();
+            if clog::tests::is_swizzle(clogs) {
+                swizzles += 1;
+            } else {
+                plain += 1;
+            }
+            sizes.insert(clogs.len());
+            dirs.extend(clogs.iter().map(|clog| format!("{:?}", clog.dir)));
+            for sender in 0..slow::NODES {
+                for receiver in (0..slow::NODES).filter(|receiver| *receiver != sender) {
+                    classes.insert(plans.slow.class(sender, receiver));
+                    let spells = plans
+                        .slow
+                        .spells()
+                        .iter()
+                        .filter(|spell| spell.sender == sender && spell.receiver == receiver);
+                    spell_counts.insert(spells.count());
+                }
+            }
+        }
+        assert!(
+            swizzles > 0 && plain > 0,
+            "{swizzles} swizzles, {plain} plain"
+        );
+        assert_eq!(sizes, (1..=clog::MAX_CLOGS).collect());
+        assert_eq!(dirs.len(), 3, "{dirs:?}");
+        assert_eq!(classes, (0..slow::CLASSES as u8).collect());
+        for count in [0, 1, 3, 10] {
+            assert!(spell_counts.contains(&count), "{spell_counts:?}");
+        }
     }
 
     #[test]
