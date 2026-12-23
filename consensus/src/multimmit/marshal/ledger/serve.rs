@@ -55,6 +55,13 @@ enum Awaited {
     Cut,
 }
 
+/// The durable L-QC chosen to answer a `Proofs` request.
+struct ServedProof<D: Digest> {
+    id: CertificateId<D>,
+    history: D,
+    strength: Option<u64>,
+}
+
 /// Where one served value comes from.
 enum Source<E: Context, V: commonware_codec::CodecShared> {
     Held(V),
@@ -249,20 +256,31 @@ where
         }))
     }
 
-    fn plan_proof(&mut self, after: Option<H::Digest>) -> Plan {
+    fn plan_proof(&mut self, after: Option<(H::Digest, u64)>) -> Plan {
         let index = self.proofs.index();
         let served = match after {
             Some(_) => self.served_proof(),
-            None => self
-                .proofs
-                .closing()
-                .and_then(|id| Some((id, index.lqc(&id)?.history))),
+            None => self.proofs.closing().and_then(|id| {
+                Some(ServedProof {
+                    id,
+                    history: index.lqc(&id)?.history,
+                    strength: None,
+                })
+            }),
         };
-        let Some((id, history)) = served else {
+        let Some(ServedProof {
+            id,
+            history,
+            strength,
+        }) = served
+        else {
             return Plan::Drop;
         };
-        if after == Some(history) {
-            // An empty value says that this node is level.
+        if let Some((after_history, after_end)) = after
+            && after_history == history
+            && strength.is_some_and(|strength| strength <= after_end)
+        {
+            // An empty value says that this node proves no more than the requester already has.
             return Plan::Reply(Bytes::new());
         }
         let lqc = match self.lqc_source(id) {
@@ -307,18 +325,26 @@ where
     ///
     /// It covers everything between the history the peer names and its own, which the peer then
     /// walks. A peer behind our pruning floor learns from that walk that it needs a floor install.
-    fn served_proof(&self) -> Option<(CertificateId<H::Digest>, H::Digest)> {
+    fn served_proof(&self) -> Option<ServedProof<H::Digest>> {
         if let Some(target) = &self.target
             && self.proofs.index().lqc(&target.id).is_some()
         {
-            return Some((target.id, target.history));
+            return Some(ServedProof {
+                id: target.id,
+                history: target.history,
+                strength: Some(target.strength),
+            });
         }
         let index = self.proofs.index();
         let (ordinal, ids) = index.newest_connected()?;
         let newest = ids
             .iter()
             .max_by_key(|id| index.lqc(id).map(|entry| entry.view))?;
-        Some((*newest, index.at(ordinal)?))
+        Some(ServedProof {
+            id: *newest,
+            history: index.at(ordinal)?,
+            strength: None,
+        })
     }
 
     /// Keeps a request whose data cannot be read yet, while there is room, and opens the segment

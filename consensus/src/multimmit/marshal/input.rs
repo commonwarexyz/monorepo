@@ -313,15 +313,15 @@ pub(crate) enum Delivered<H: Hasher, S: Scheme, B: Body<H>> {
     },
     /// An unverified L-QC and its leader's history record.
     Proof {
-        after: Option<H::Digest>,
+        after: Option<(H::Digest, u64)>,
         id: CertificateId<H::Digest>,
         lqc: Lqc<S, H::Digest>,
         record: Arc<TipRecord<H::Digest>>,
         verdict: oneshot::Sender<Outcome>,
     },
-    /// The server is level with the history `after` and knows no later proof.
+    /// The server is level with the cursor `after` and knows no stronger or later proof.
     Level {
-        after: H::Digest,
+        after: (H::Digest, u64),
         verdict: oneshot::Sender<Outcome>,
     },
     /// The unverified L-QC with `id`.

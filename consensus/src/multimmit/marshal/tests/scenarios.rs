@@ -1049,6 +1049,44 @@ fn a_stronger_proof_of_the_same_leader_continues_a_shorter_sweep() {
     }
 }
 
+#[test]
+fn quiet_repair_fetches_a_stronger_l_qc_of_the_same_leader() {
+    runner(14).start(|context| async move {
+        let mut harness = Harness::new(context, 14, 2).await;
+        harness.start(0).await;
+        harness.start(1).await;
+        harness.script.certify([3, 3]);
+        let expected = harness.script.ordered();
+
+        // Node 1 holds and delivers the full strong proof.
+        let server = harness.mailbox(1);
+        harness.script.stage(&server, 0).await;
+        harness.script.prove(&server, 0);
+        harness.wait_delivered(1, expected.len()).await;
+
+        // Node 0 receives LEADER_LQCS distinct weak bare L-QCs before the history record arrives,
+        // so a fifth stronger bare L-QC is dropped before its sweep can be scored.
+        let mut follower = harness.mailbox(0);
+        let codec = harness.script.codec();
+        for absent in 0..crate::multimmit::marshal::store::proofs::LEADER_LQCS {
+            let weak = harness.script.recertify(0, [1, 1], absent);
+            let _ = follower.report(weak.proven(codec));
+        }
+        harness.script.prove_bare(&follower, 0);
+        harness.settle(Duration::from_millis(50)).await;
+
+        // Once the history record arrives, node 0 delivers only the weak prefix (2 blocks), then
+        // repairs the stronger L-QC of the same leader across a quiet interval.
+        let _ = follower.report(harness.script.views[0].accepted());
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 2)
+            .await;
+        harness.settle(Duration::from_secs(5)).await;
+        let delivered = harness.wait_delivered(0, expected.len()).await;
+        assert_eq!(stream(&delivered), numbered(1, &expected));
+    });
+}
+
 /// Waits until the newest floor at or below `index` ends at it, returning where the newest one
 /// ends if that never happens.
 async fn wait_floor(harness: &mut Harness, mailbox: &TestMailbox, index: u64) -> u64 {

@@ -10,9 +10,11 @@
 //!   is `before` and following parent links, or [`Records::Pruned`] when the server has pruned
 //!   that part of the history.
 //! - [`Key::Proofs`]: an L-QC with the history record its leader commits to. The requester
-//!   verifies the certificate before using it. A server that is level with the history the key
-//!   names answers with an empty value instead. A key that names no history asks for an L-QC that
-//!   closes the epoch, which may prove nothing else that is new.
+//!   verifies the certificate before using it. A server whose target shares the key's history and
+//!   proves no more than the key's output index answers with an empty value instead; a same-history
+//!   server with a stronger L-QC (or without a scored target yet) answers with the proof. A key
+//!   that names no history asks for an L-QC that closes the epoch, which may prove nothing else
+//!   that is new.
 //! - [`Key::Lqc`]: the L-QC with exactly that identifier.
 
 use super::store::blocks::Block;
@@ -74,11 +76,11 @@ pub enum Key<D: Digest> {
         len: NonZeroU16,
     },
     /// A durable L-QC and its leader's history record: the one that proves the most of the server's
-    /// order, or an empty value when the server's history is `after`.
+    /// order, or an empty value when the server proves no more than `after`.
     Proofs {
-        /// The last history known to the requester, or `None` when it wants an L-QC that closes
-        /// the epoch.
-        after: Option<D>,
+        /// The last history and output index known to the requester, or `None` when it wants an
+        /// L-QC that closes the epoch.
+        after: Option<(D, u64)>,
     },
     /// The L-QC with exactly this identifier.
     Lqc {
@@ -145,7 +147,7 @@ impl<D: Digest> Read for Key<D> {
                 len: read_len(buf, MAX_RECORDS)?,
             }),
             PROOFS => Ok(Self::Proofs {
-                after: Option::<D>::read(buf)?,
+                after: Option::<(D, u64)>::read_cfg(buf, &((), ()))?,
             }),
             LQC => Ok(Self::Lqc {
                 id: CertificateId::read(buf)?,
@@ -658,7 +660,7 @@ mod tests {
             },
             Key::Proofs { after: None },
             Key::Proofs {
-                after: Some(Sha256::hash(&[b"after"])),
+                after: Some((Sha256::hash(&[b"after"]), 7)),
             },
             Key::Lqc {
                 id: CertificateId::new(Sha256::hash(&[b"lqc"])),

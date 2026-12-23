@@ -33,7 +33,7 @@ use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::{Array, channel::oneshot};
-use std::{sync::Arc, time::SystemTime};
+use std::{ops::Range, sync::Arc, time::SystemTime};
 
 /// A walk of records backward from an L-QC's history toward the stored chain.
 #[derive(Debug)]
@@ -153,6 +153,11 @@ where
             self.storing_proofs -= batch.proofs;
             self.feed.lane.settle(batch.bytes);
         }
+        while self
+            .fetched_storing
+            .pop_front_if(|end| self.proofs.durable_through(*end))
+            .is_some()
+        {}
     }
 
     /// Stores the record `commitment`, which a leader of `view` commits to if that is known.
@@ -234,10 +239,10 @@ where
         &mut self,
         proof: LqcProof<S, H::Digest>,
         fact: Option<Arc<SweepFact<H::Digest>>>,
-    ) {
+    ) -> bool {
         let history = proof.lqc().leader().history();
         let end = fact.as_ref().and_then(|fact| self.reach(&history, fact));
-        self.store_proof(proof, fact, end);
+        self.store_proof(proof, fact, end)
     }
 
     /// Stores a verified L-QC and keeps the finality it proves, returning whether it was new.
@@ -248,7 +253,10 @@ where
         end: Option<u64>,
     ) -> bool {
         let leader = proof.lqc().leader();
-        if leader.predecessor() != self.base.predecessor || !self.proofs.insert_lqc(&proof, end) {
+        if leader.round().epoch() != self.meta.durable().epoch
+            || leader.predecessor() != self.base.predecessor
+            || !self.proofs.insert_lqc(&proof, end)
+        {
             return false;
         }
         self.metrics.lqcs.inc();
@@ -272,6 +280,31 @@ where
         {
             self.cancel_walk();
         }
+    }
+
+    /// Returns the target, its view, and how many L-QCs at `ordinal` are scored, if scoring of
+    /// that ordinal resumes from the target. It starts over unless the target is one of those
+    /// L-QCs and still indexed.
+    fn scored(&self, ordinal: u64) -> Option<(&Target<H::Digest>, View, usize)> {
+        let current = self
+            .target
+            .as_ref()
+            .filter(|current| current.ordinal == ordinal)?;
+        let (_, cursor) = self.scored_tip.filter(|(scored, _)| *scored == ordinal)?;
+        let entry = self.proofs.index().lqc(&current.id)?;
+        Some((current, entry.view, cursor))
+    }
+
+    /// Returns which of the `count` L-QCs at `ordinal` scoring reads next: a bounded window from
+    /// where it resumes.
+    ///
+    /// [`Self::drive_feed`] reads the facts of this window and [`Self::evict`] keeps them, so both
+    /// take it from here.
+    fn scoring_window(&self, ordinal: u64, count: usize) -> Range<usize> {
+        let start = self
+            .scored(ordinal)
+            .map_or(0, |(_, _, cursor)| cursor.min(count));
+        start..(start + super::PART_READS).min(count)
     }
 
     /// Chooses the target and feeds the order toward it.
@@ -298,12 +331,25 @@ where
             let history = index
                 .at(ordinal)
                 .expect("a connected ordinal must name its history");
-            let held = ids
+            best = self
+                .scored(ordinal)
+                .map(|(current, view, _)| (current.clone(), view));
+            let window = self.scoring_window(ordinal, ids.len());
+            let mut cursor = window.start;
+            let held = ids[window]
                 .iter()
-                .filter_map(|id| index.lqc(id).map(|entry| (*id, entry.view)))
+                .map(|id| (*id, index.lqc(id).map(|entry| entry.view)))
                 .collect::<Vec<_>>();
+            let mut contiguous = true;
             for (id, view) in held {
+                let Some(view) = view else {
+                    if contiguous {
+                        cursor += 1;
+                    }
+                    continue;
+                };
                 let Some(fact) = self.facts.get(&id) else {
+                    contiguous = false;
                     missing.push(id);
                     continue;
                 };
@@ -326,6 +372,12 @@ where
                 }) {
                     best = Some((candidate, view));
                 }
+                if contiguous {
+                    cursor += 1;
+                }
+            }
+            if best.is_some() {
+                self.scored_tip = Some((ordinal, cursor));
             }
         }
         for id in missing {
@@ -361,7 +413,8 @@ where
                 let Some(commitment) = index.at(ordinal) else {
                     break;
                 };
-                let ids = index.connected_at(ordinal).to_vec();
+                let ids = index.connected_at(ordinal);
+                let ids = ids[..ids.len().min(super::LEADER_LQCS)].to_vec();
                 self.want_record(commitment);
                 for id in ids {
                     self.want_fact(id);
@@ -427,14 +480,31 @@ where
                     .ordinal(commitment)
                     .map_or_else(|| unproven.contains(commitment), near)
         });
+        let unscored = newest.map_or(&[][..], |ordinal| {
+            let ids = index.connected_at(ordinal);
+            &ids[self.scoring_window(ordinal, ids.len())]
+        });
         let ends = &self.ends;
         let used = |id: &CertificateId<H::Digest>, fact: bool| {
             let Some(entry) = index.lqc(id) else {
                 return proofs.known_lqc(id);
             };
-            fact && index.ordinal(&entry.history).is_some_and(|ordinal| {
-                near(ordinal) || (ordinal <= queued && ends.needs(id, ordinal))
-            })
+            if !fact {
+                return false;
+            }
+            let Some(ordinal) = index.ordinal(&entry.history) else {
+                return false;
+            };
+            if Some(ordinal) == newest && unscored.contains(id) {
+                return true;
+            }
+            if queued < ordinal && ordinal <= queued + KEEP_AHEAD {
+                let ids = index.connected_at(ordinal);
+                if ids[..ids.len().min(super::LEADER_LQCS)].contains(id) {
+                    return true;
+                }
+            }
+            ordinal <= queued && ends.needs(id, ordinal)
         };
         self.facts.retain(|id, _| used(id, true));
         let facts = &self.facts;
@@ -573,9 +643,8 @@ where
 
                 // A floor install or a new history can retire the query during verification.
                 let key = Key::Proofs { after };
-                if !self.asked.in_flight(&key)
-                    || after.is_some_and(|history| self.order.cut().history() != history)
-                {
+                let cursor = (self.order.cut().history(), self.order.cut().index());
+                if !self.asked.in_flight(&key) || after.is_some_and(|after| after != cursor) {
                     let _ = verdict.send(Outcome::Ignored);
                     return;
                 }
@@ -631,7 +700,9 @@ where
                 // An exact lookup can be answered even below the installed floor.
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
-                self.accept_proof(proof, Some(fact));
+                if self.accept_proof(proof, Some(fact)) {
+                    self.fetched_storing.push_back(self.proofs.end());
+                }
             }
             Verify::Floor => match verified {
                 Ok((proof, fact)) => self.on_floor_verified(proof, fact),
@@ -675,7 +746,7 @@ where
     /// hears, so the verdict on a query for a later proof waits for the rest of the interval.
     pub(super) fn hold_verdict(
         &mut self,
-        after: Option<H::Digest>,
+        after: Option<(H::Digest, u64)>,
         verdict: oneshot::Sender<Outcome>,
     ) {
         if after.is_some() {
@@ -785,8 +856,8 @@ where
         let now = self.context.current();
         self.drive_records(now);
         self.drive_closing();
-        let history = self.order.cut().history();
-        if self.proof_after.is_some_and(|after| after != history) {
+        let cursor = (self.order.cut().history(), self.order.cut().index());
+        if self.proof_after.is_some_and(|after| after != cursor) {
             self.cancel_query();
         }
         if self
@@ -813,11 +884,11 @@ where
             && self.proofs.index().unconnected().next().is_none()
             && self.proofs.durable_through(self.supplied)
         {
-            self.proof_after = Some(history);
+            self.proof_after = Some(cursor);
             self.last_ask = Some(now);
             self.issue(
                 Key::Proofs {
-                    after: Some(history),
+                    after: Some(cursor),
                 },
                 0,
                 Owner::Order,

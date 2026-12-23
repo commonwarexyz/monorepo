@@ -165,7 +165,7 @@ pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// A proof answering a `Proofs` request, with its leader's history record and the verdict
     /// on the peer's response.
     Proof {
-        after: Option<D>,
+        after: Option<(D, u64)>,
         record: Arc<TipRecord<D>>,
         verdict: oneshot::Sender<Outcome>,
     },
@@ -328,6 +328,9 @@ where
     order: Order<H::Digest>,
     /// The L-QC the order is fed up to.
     target: Option<Target<H::Digest>>,
+    /// The newest connected ordinal and how many of its durable L-QCs have already been scored
+    /// against `target`.
+    scored_tip: Option<(u64, usize)>,
     /// Where the order each L-QC proves ends, and the floors delivery closes there.
     ends: ends::Ends<H::Digest>,
 
@@ -343,6 +346,8 @@ where
     waiting: Waiters<BlockRef<H::Digest>, Option<Block<H, B>>>,
     /// Exact lookups being checked. A replacement caller joins the same verification.
     verifying_lqcs: HashSet<CertificateId<H::Digest>>,
+    /// Proof-log ends of fetched L-QCs still awaiting durability.
+    fetched_storing: VecDeque<u64>,
     /// Wanted blocks being looked up in the broadcast buffer, each with one block of fetch budget
     /// set aside.
     buffering: HashMap<BlockRef<H::Digest>, Probe>,
@@ -367,8 +372,8 @@ where
     max_walk: NonZeroU16,
     /// The record walk in progress.
     walk: Option<feed::Walk<H::Digest>>,
-    /// History of the one quiet-period request. Kept until the verifier returns.
-    proof_after: Option<H::Digest>,
+    /// History and output index of the one quiet-period request. Kept until the verifier returns.
+    proof_after: Option<(H::Digest, u64)>,
     /// Whether a peer proof is being verified. One is verified at a time.
     verifying_proof: bool,
     /// The verdict on an answer to the query that did not help, held until the next attempt is due.
@@ -498,6 +503,7 @@ where
             extracting: HashSet::new(),
             order,
             target: None,
+            scored_tip: None,
             ends: ends::Ends::new(ordinal),
             trimmed: state.ack.history,
             delivery: DeliveryWindow::new(state.ack),
@@ -505,6 +511,7 @@ where
             subscribers: Waiters::new(limits.mailbox_size.get()),
             waiting: Waiters::new(limits.mailbox_size.get()),
             verifying_lqcs: HashSet::new(),
+            fetched_storing: VecDeque::new(),
             buffering: HashMap::new(),
             subscribing: HashMap::new(),
             buffer_closed: false,
@@ -661,6 +668,7 @@ where
         self.drive_walk();
         self.reassert();
         self.drive_custody();
+        self.evict();
         self.drive_storage()?;
         self.drive_meta();
         self.drive_progress();
@@ -790,7 +798,9 @@ where
         }
         if self.proofs.idle() {
             let dirty = self.proofs.dirty();
-            let wanted = self.proofs.wanted() || self.quiet();
+            let wanted = self.proofs.wanted()
+                || self.quiet()
+                || self.install.as_ref().is_some_and(floor::Install::storing);
             let job = if dirty && self.proofs_uncut >= MAX_UNCUT_APPENDS {
                 self.proofs.start_cut().map_err(Fatal::from)?
             } else {

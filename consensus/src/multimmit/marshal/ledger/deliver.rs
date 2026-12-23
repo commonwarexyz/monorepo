@@ -503,9 +503,11 @@ where
                     return;
                 }
 
-                // While every verification slot is busy, leave the fetch in flight for another
-                // response.
-                if self.verifying_lqcs.len() >= self.limits.max_serving.get() {
+                // While every verification or durability slot is busy, leave the fetch in flight
+                // for another response so held fetched L-QCs stay bounded by `max_serving`.
+                if self.verifying_lqcs.len() + self.fetched_storing.len()
+                    >= self.limits.max_serving.get()
+                {
                     let _ = verdict.send(Outcome::Unresolved);
                     return;
                 }
