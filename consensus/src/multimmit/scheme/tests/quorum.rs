@@ -47,7 +47,9 @@ fn parameters(payments: bool) -> std::sync::Arc<Parameters> {
         PathLimits::new(2, 2),
     );
     std::sync::Arc::new(
-        std::sync::Arc::unwrap_or_clone(config.parameters().clone()).with_payments(payments),
+        std::sync::Arc::unwrap_or_clone(config.parameters().clone())
+            .with_payments(payments)
+            .unwrap(),
     )
 }
 

@@ -104,7 +104,7 @@ mod tests {
         .unwrap();
         assert_eq!(Lanes::from_parameters(&parameters), Lanes::none());
         assert_eq!(
-            Lanes::from_parameters(&parameters.with_payments(true)),
+            Lanes::from_parameters(&parameters.with_payments(true).unwrap()),
             Lanes::new([false, true, true])
         );
     }

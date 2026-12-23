@@ -112,8 +112,9 @@ impl<S: Fixture> CommitteeBuilder<S> {
             producers,
             self.limits,
         );
-        let mut parameters =
-            Arc::unwrap_or_clone(Arc::clone(config.parameters())).with_payments(self.payments);
+        let mut parameters = Arc::unwrap_or_clone(Arc::clone(config.parameters()))
+            .with_payments(self.payments)
+            .expect("the epoch has no closing view yet");
         if let Some(limits) = self.chain_limits {
             parameters = parameters
                 .with_chain_limits(limits)

@@ -1128,7 +1128,8 @@ mod tests {
                     PARTICIPANTS as usize
                 ])
                 .unwrap()
-                .with_payments(true),
+                .with_payments(true)
+                .unwrap(),
         );
         let mut keys = (0..PARTICIPANTS)
             .map(|index| Ed25519PrivateKey::from_seed(u64::from(index) + 100))
