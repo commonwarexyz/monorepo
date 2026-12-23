@@ -639,6 +639,7 @@ mod tests {
                     tracked_peer_sets: NZUsize!(2),
                     peer_connection_cooldown: COOLDOWN,
                     peer_gossip_max_count: 5,
+                    max_frame_size: 64 * 1024,
                     dial_fail_limit: 1,
                     block_duration: Duration::from_secs(100),
                 },

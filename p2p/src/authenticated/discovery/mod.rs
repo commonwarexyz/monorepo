@@ -273,13 +273,14 @@
 //! configured bootstrappers, but only primary peers have a bit in a set's `BitVec`.
 //!
 //! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
-//! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
-//! selects a random subset of these known records (up to `peer_gossip_max_count`) and sends them
-//! back in a `Payload::Peers` or `Payload::NamedPeers` message. To save bandwidth, peers will only
-//! gossip records for peers that they currently have a connection with. This prevents them from
-//! repeatedly sending records that they cannot verify are still valid. A peer shares its own
-//! record without that condition, signed with the key the set gives it. It shares none for a set
-//! that gives it a key it does not hold, and still shares it for the other sets.
+//! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it selects
+//! a random subset of these known records and sends them back in a `Payload::Peers` or
+//! `Payload::NamedPeers` message. The subset holds at most `peer_gossip_max_count` records and fits
+//! `max_message_size`. To save bandwidth, peers will only gossip records for peers that they
+//! currently have a connection with. This prevents them from repeatedly sending records that they
+//! cannot verify are still valid. A peer shares its own record without that condition, signed with
+//! the key the set gives it. It shares none for a set that gives it a key it does not hold, and
+//! still shares it for the other sets.
 //!
 //! A node signs the same address and startup timestamp under each of its suites. A relay may
 //! learn of a restart under just one suite, for example from a greeting. Even if the address
@@ -560,8 +561,7 @@
 //! //
 //! // In production, use a more conservative configuration like `Config::recommended`.
 //! //
-//! // This limit covers application payloads alone. The network also sizes its frames for the
-//! // peer discovery message bound.
+//! // This limit covers application payloads and peer discovery messages.
 //! const MAX_MESSAGE_SIZE: u32 = 16 * 1_024; // 16KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let p2p_cfg = discovery::Config::local(
@@ -604,11 +604,15 @@
 //! });
 //! ```
 
+#[commonware_macros::stability(ALPHA)]
+use commonware_cryptography::handshake::sake::authentication::Keys;
 use commonware_runtime::IoBuf;
+#[commonware_macros::stability(ALPHA)]
+use commonware_stream::{SakeSips, sips::Material};
 use commonware_stream::{
-    SakeCupsSuite, Upgrader as StreamUpgrader,
+    Upgrader as StreamUpgrader,
     cups::Cups,
-    sake::{Identity, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{Array, NonEmptyBytes};
 use std::sync::Arc;
@@ -625,7 +629,7 @@ pub use crate::authenticated::{
     max_size,
 };
 pub use actors::tracker::Oracle;
-pub use config::{Bootstrapper, Config};
+pub use config::{Bootstrapper, Config, min_message_size};
 pub use network::Network;
 
 /// Signature formats configured at startup. Each peer set can use any supported format.
@@ -746,8 +750,17 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
     }
 }
 
-/// CUPS selects record framing. The handshake suite selects the identity key.
-impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
+#[commonware_macros::stability(ALPHA)]
+impl<N: Clone, C, R: Keys> HasIdentity for SakeSips<N, C, R> {
+    type Identity = Identity<N, Material<R>>;
+
+    fn identity(&self) -> &Self::Identity {
+        self.handshake.identity()
+    }
+}
+
+/// The handshake suite selects the identity key, whatever records follow the handshake.
+impl<N: Array, S: AsRef<sake::Suite>, M: 'static> Records<N, S> for Identity<N, M> {
     fn signatures(&self) -> Signatures<N> {
         let max_named_size = self.max_signature_size();
         let Some(keyed_size) = self.keyed_signature_size() else {
@@ -763,28 +776,23 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
         }
     }
 
-    fn sign(
-        &self,
-        own: &SakeCupsSuite,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-    ) -> Option<IoBuf> {
-        self.sign(own.handshake(), namespace, message)
+    fn sign(&self, own: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        self.sign(own.as_ref(), namespace, message)
     }
 
     fn verify(
         &self,
         name: &N,
-        suite: &SakeCupsSuite,
+        suite: &S,
         namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        self.verify(name, suite.handshake(), namespace, message, signature)
+        self.verify(name, suite.as_ref(), namespace, message, signature)
     }
 
-    fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
-        suite.handshake().scheme()
+    fn scheme(&self, suite: &S) -> Option<u8> {
+        suite.as_ref().scheme()
     }
 }
 
@@ -810,9 +818,11 @@ mod tests {
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
     use commonware_cryptography::{
         Blake3, ChaCha20Poly1305, Signer, ed25519,
+        handshake::sake::authentication::Authentication,
         secp256r1::standard,
         transcript::{Transcript, Version as Framing},
     };
+    use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink as _,
@@ -821,7 +831,8 @@ mod tests {
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
-    use commonware_stream::{Entry as _, Peers, SakeCups, cups, sake};
+    use commonware_stream::{Entry as _, Peers, SakeCups, SakeCupsSuite, cups, sips};
+    use commonware_stream_wots_c::Chains;
     use commonware_utils::{
         NZDuration, NZU32, NZUsize, SystemTimeExt as _, TryCollect, Widen,
         bitmap::BitMap,
@@ -853,6 +864,9 @@ mod tests {
     }
 
     const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
+
+    /// Smallest limit that fits an address record of an Ed25519 peer.
+    const MIN_MESSAGE_SIZE: u32 = 373;
 
     /// Ensure no message rate limiting occurred.
     ///
@@ -1331,24 +1345,22 @@ mod tests {
                 size,
             )
         };
-        for size in [0, limit] {
+        for size in [MIN_MESSAGE_SIZE, limit] {
             deterministic::Runner::default().start(|context| async move {
                 let _ = Network::new(context.child("network"), make_config(size));
             });
         }
     }
 
+    /// Discovery converges at the smallest limit, where a reply holds few of the records its
+    /// sender knows.
     #[test_traced]
-    fn test_discovery_below_max_gossip_size() {
+    fn test_discovery_at_min_message_size() {
         let executor = deterministic::Runner::timed(Duration::from_secs(120));
         executor.start(|context| async move {
-            // The payload limit fits only the public keys the peers send each other and sits below
-            // the gossip message bound, so discovery converges only because frames are sized for
-            // gossip.
-            let max_message_size = u32::try_from(ed25519::PublicKey::SIZE).unwrap();
             run_network(
                 context.child("network"),
-                max_message_size,
+                MIN_MESSAGE_SIZE,
                 3000,
                 25,
                 Mode::One,
@@ -1357,11 +1369,11 @@ mod tests {
         });
     }
 
-    /// A peer never delivers a payload above its own `max_message_size`, even when its frame,
-    /// sized for peer gossip, carries it.
+    /// A peer never delivers a payload above its own `max_message_size`, even when its frame has
+    /// room for it.
     #[test_traced]
     fn test_message_too_large_not_delivered() {
-        const LIMIT: u32 = 64;
+        const LIMIT: u32 = MIN_MESSAGE_SIZE;
         let base_port = 3000;
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|context| async move {
@@ -1374,13 +1386,10 @@ mod tests {
             let socket0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
             let socket1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
 
-            // Peer 1 admits payloads up to a limit whose data frame is smaller than its gossip
-            // message bound, and peer 0 admits larger ones.
+            // Peer 0 admits larger payloads than peer 1.
             let config0 = Config::test(signer0, socket0, Vec::new(), MAX_MESSAGE_SIZE);
             let config1 =
                 Config::test(signer1, socket1, vec![(pk0.clone(), socket0.into())], LIMIT);
-            let data_frame: usize = Widen::widen(LIMIT + MAX_PAYLOAD_OVERHEAD);
-            assert!(data_frame < config1.max_gossip_size(ed25519::Signature::SIZE));
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
             let (mut network1, mut oracle1) =
@@ -1407,8 +1416,8 @@ mod tests {
                 }
             }
 
-            // A payload one byte above peer 1's limit still fits peer 1's frame, but peer 1 never
-            // delivers it.
+            // The frame reserves the widest channel and length, so a payload one byte above peer
+            // 1's limit still fits it. Peer 1 never delivers that payload.
             let payload = vec![2u8; Widen::<usize>::widen(LIMIT) + 1];
             let deadline = context.current() + Duration::from_secs(5);
             while context.current() < deadline {
@@ -1445,7 +1454,7 @@ mod tests {
         // Configure test
         let base_port = 3000;
         let n: usize = 2;
-        let max_message_size: u32 = 64;
+        let max_message_size = MIN_MESSAGE_SIZE;
 
         // Initialize context
         let executor = deterministic::Runner::seeded(0);
@@ -1469,8 +1478,6 @@ mod tests {
                 Vec::new(),
                 max_message_size,
             );
-            let data_frame: usize = Widen::widen(max_message_size + MAX_PAYLOAD_OVERHEAD);
-            assert!(data_frame < config.max_gossip_size(ed25519::Signature::SIZE));
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
@@ -1482,7 +1489,7 @@ mod tests {
             // Wait to connect to all peers, and then send messages to everyone
             network.start();
 
-            // Create a random message above the limit that fits the frame sized for peer gossip
+            // Create a random message above the limit that still fits a frame
             let mut msg = vec![0u8; Widen::<usize>::widen(max_message_size) + 1];
             context.fill_bytes(&mut msg[..]);
 
@@ -3275,7 +3282,8 @@ mod tests {
         );
 
         // A peer named by its key verifies under a keyed suite.
-        let identity = Identity::new(key.clone()).with::<Blake3>(signer.clone(), sake::X25519);
+        let identity: Identity<_> =
+            Identity::new(key.clone()).with::<Blake3>(signer.clone(), sake::X25519);
         let signature = Records::sign(&identity, &keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |name, suite| {
             Records::verify(
@@ -3311,7 +3319,9 @@ mod tests {
                 &signature
             ));
         }
-        let Signatures::Both { verify_keyed, .. } = identity.signatures() else {
+        let Signatures::Both { verify_keyed, .. } =
+            Records::<_, SakeCupsSuite>::signatures(&identity)
+        else {
             panic!("expected keyed and named signatures");
         };
         assert!(!verify_keyed(
@@ -3323,9 +3333,10 @@ mod tests {
 
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
-        let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
+        let identity: Identity<_> =
+            Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
         assert!(matches!(
-            identity.signatures(),
+            Records::<_, SakeCupsSuite>::signatures(&identity),
             Signatures::NamedOnly { .. }
         ));
         let signature =
@@ -3342,6 +3353,33 @@ mod tests {
         };
         assert!(!verify(&keyed));
         assert!(verify(&labeled));
+    }
+
+    #[test]
+    fn sips_entry_address_records_follow_the_selected_key() {
+        // Keep the first key after installing a new default under the same scheme.
+        let peers = MultiPeers::new(1, 4200);
+        let key = ed25519::PrivateKey::from_seed(10);
+        let next = ed25519::PrivateKey::from_seed(11);
+        let local = peers.sips(0, [key.clone(), next.clone()]);
+        let entry = local.sips::<ed25519::PublicKey, Blake3>(3);
+        let own = entry.suite(&key.public_key());
+        let identity = local.identity();
+        let signature = Records::sign(identity, &own, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
+
+        // The address signature must verify only under the selected key.
+        let verify = |suite: &sips::Suite| {
+            Records::verify(
+                identity,
+                &local.name(),
+                suite,
+                GOSSIP_NAMESPACE,
+                GOSSIP_MESSAGE,
+                signature.as_ref(),
+            )
+        };
+        assert!(verify(&own));
+        assert!(!verify(&entry.suite(&next.public_key())));
     }
 
     /// Applies the timing of [Config::test] to `config`.
@@ -3394,6 +3432,19 @@ mod tests {
                 heard.insert(from);
             }
         }
+    }
+
+    /// Returns when peer `index` connected to `peer`, as its tracker reports it.
+    fn connected_since(
+        context: &deterministic::Context,
+        index: usize,
+        peer: &impl Array,
+    ) -> Option<u64> {
+        let index = format!("index=\"{index}\"");
+        let peer = format!("peer=\"{peer}\"");
+        metric_samples(&context.encode(), "tracker_directory_connected")
+            .find(|(labels, _)| labels.contains(&index) && labels.contains(&peer))
+            .map(|(_, value)| value.parse().unwrap())
     }
 
     /// Returns every name of `names` but the one at `index`.
@@ -3538,6 +3589,22 @@ mod tests {
             Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10))
         }
 
+        /// Returns the transport of peer `i` with its Ed25519 configuration and `keys` for
+        /// SIPS records.
+        fn sips<S: Signer, const K: usize>(
+            &self,
+            i: usize,
+            keys: [S; K],
+        ) -> SakeSips<ed25519::PublicKey, ChaCha20Poly1305, Chains> {
+            let mut identity = Identity::new(self.ed25519[i].public_key())
+                .with::<Blake3>(self.ed25519[i].clone(), sake::X25519);
+            for key in keys {
+                identity = identity.with::<Blake3>(key, Authentication::<Chains>::default());
+            }
+            let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+            SakeSips::new(handshake)
+        }
+
         /// Starts peer `i` with both configurations, as [Self::start_with] does.
         fn start(
             &self,
@@ -3553,35 +3620,41 @@ mod tests {
             self.start_with(
                 context,
                 i,
-                self.handshake(i, true),
+                (
+                    Cups::<_, ChaCha20Poly1305>::new(self.handshake(i, true)),
+                    keyed_suite(),
+                ),
                 dialable,
                 tracked,
                 stage,
             )
         }
 
-        /// Starts peer `i` on `handshake`, advertising `dialable`, tracking `tracked` sets, and
-        /// broadcasting `stage`. Returns its oracle and the receiver of its broadcasts.
-        fn start_with(
+        /// Starts peer `i` with the given transport and suite for reaching peer 0.
+        /// It advertises `dialable`, tracks `tracked` sets and broadcasts `stage`.
+        fn start_with<U: Upgrader<Name = ed25519::PublicKey>>(
             &self,
             context: &deterministic::Context,
             i: usize,
-            handshake: Sake<ed25519::PublicKey>,
+            (handshake, bootstrap): (U, U::Suite),
             dialable: SocketAddr,
             tracked: NonZeroUsize,
             stage: Arc<AtomicU8>,
         ) -> (
-            Oracle<ed25519::PublicKey, SakeCupsSuite>,
+            Oracle<ed25519::PublicKey, U::Suite>,
             channels::Receiver<ed25519::PublicKey>,
-        ) {
+        )
+        where
+            U::Suite: Suite,
+        {
             let names = self.names();
             let bootstrappers = if i == 0 {
                 Vec::new()
             } else {
-                vec![(names[0].clone(), self.address(0).into(), keyed_suite())]
+                vec![(names[0].clone(), self.address(0).into(), bootstrap)]
             };
             let mut config = Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(handshake),
+                handshake,
                 b"test_namespace",
                 self.address(i),
                 dialable,
@@ -3596,6 +3669,152 @@ mod tests {
             let (network, oracle) = Network::new(context.child("network"), config);
             (oracle, broadcast(&context, network, stage))
         }
+    }
+
+    /// A newcomer can learn a peer's address only from a signed record relayed after the switch.
+    #[test_traced]
+    fn discovery_switches_from_cups_to_wots_c() {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            // Keep the Ed25519 names while moving to larger ML-DSA identity signatures.
+            let peers = MultiPeers::new(3, 4200);
+            let names = peers.names();
+            let keys = [0, 1, 2].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
+            let [first, second, newcomer] = [0, 1, 2].map(|i| peers.sips(i, [keys[i].clone()]));
+            let cups = first.keyed::<ed25519::PublicKey, _, Blake3>(
+                sake::X25519,
+                sake::KeyedVersion::V1,
+                cups::Version::V1,
+            );
+            let sips = first.sips::<_, Blake3>(3);
+
+            // Only the first two nodes know the keyed set.
+            let mut nodes = Vec::new();
+            for (i, transport) in [first, second].into_iter().enumerate() {
+                let (mut oracle, receiver) = peers.start_with(
+                    &context,
+                    i,
+                    (transport, cups.suite(&())),
+                    peers.address(i),
+                    NZUsize!(1),
+                    Arc::default(),
+                );
+                oracle.track(
+                    0,
+                    cups.peers(Set::from_iter_dedup(names[..2].iter().cloned())),
+                );
+                nodes.push((oracle, receiver));
+            }
+            hear_from(&mut nodes[0].1, &names[1..2], 0).await;
+
+            // Evict the keyed set so both nodes must use the SIPS entry.
+            let evicted_at = context.current().epoch_millis();
+            let connected_since = || connected_since(&context, 0, &names[1]);
+            assert!(connected_since().is_some_and(|since| since < evicted_at));
+            let set = Map::from_iter_dedup(
+                names
+                    .iter()
+                    .cloned()
+                    .zip(keys.iter().map(Signer::public_key)),
+            );
+            for (oracle, _) in &mut nodes {
+                oracle.track(1, sips.peers(set.clone()));
+            }
+
+            // The newcomer knows only node 0 and advertises an unreachable address.
+            let (mut oracle, mut receiver) = peers.start_with(
+                &context,
+                2,
+                (newcomer, sips.suite(&keys[0].public_key())),
+                local_address(4299),
+                NZUsize!(1),
+                Arc::default(),
+            );
+            oracle.track(1, sips.peers(set));
+            hear_from(&mut receiver, &names[..2], 0).await;
+
+            // The first two nodes replaced their CUPS connection.
+            assert!(connected_since().is_some_and(|since| since >= evicted_at));
+        });
+    }
+
+    /// WOTS+C packs a batch up to the message limit. A larger key that only one peer registers must
+    /// not change that limit, or the other peer rejects the record.
+    #[test_traced]
+    fn wots_c_batches_survive_unequal_signing_keys() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+            // Only the sender holds an ML-DSA key. No peer set uses it.
+            const LIMIT: u32 = 16 * 1024;
+            let peers = MultiPeers::new(2, 4200);
+            let names = peers.names();
+            let keys = [10, 11].map(ed25519::PrivateKey::from_seed);
+            let set = Map::from_iter_dedup(
+                names
+                    .iter()
+                    .cloned()
+                    .zip(keys.iter().map(Signer::public_key)),
+            );
+            let mut nodes = [0, 1].map(|i| {
+                let mut transport = peers.sips(i, [keys[i].clone()]);
+                if i == 0 {
+                    let identity = transport.identity().clone().with::<Blake3>(
+                        ml_dsa::PrivateKey::<MlDsa65>::from_seed(0),
+                        Authentication::<Chains>::default(),
+                    );
+                    transport = SakeSips::new(Sake::new(
+                        identity,
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    ));
+                }
+                let entry = transport.sips::<_, Blake3>(3);
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    let suite = entry.suite(&keys[0].public_key());
+                    vec![(names[0].clone(), peers.address(0).into(), suite)]
+                };
+                let mut config = Config::local(
+                    transport,
+                    b"test_namespace",
+                    peers.address(i),
+                    peers.address(i),
+                    bootstrappers,
+                    NZUsize!(2),
+                    LIMIT,
+                    NZUsize!(16),
+                );
+                tune(&mut config);
+                let (mut network, mut oracle) =
+                    Network::new(context.child("peer").with_attribute("index", i), config);
+                oracle.track(0, entry.peers(set.clone()));
+                let channel = network.register(0, Quota::per_second(NZU32!(1_000)));
+                network.start();
+                channel
+            });
+
+            // Queue one batch that is larger than a frame.
+            let [(sender, _), (_, receiver)] = &mut nodes;
+            let messages: Vec<_> = (0..8).map(|i| IoBuf::from(vec![i; 10_000])).collect();
+            while sender
+                .check(Recipients::All)
+                .unwrap()
+                .recipients()
+                .is_empty()
+            {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            for message in &messages {
+                assert_eq!(
+                    sender.send(Recipients::All, message.clone(), false).len(),
+                    1
+                );
+            }
+            for expected in messages {
+                let (from, message) = receiver.recv().await.unwrap();
+                assert_eq!(from, names[0]);
+                assert_eq!(message, expected);
+            }
+        });
     }
 
     /// Checks gossip on a [Sake] with an Ed25519 and a secp256r1 configuration. Peers named
@@ -3691,14 +3910,7 @@ mod tests {
             let names = peers.names();
             let (current, next) = (peers.ed25519_set(), peers.secp256r1_set());
 
-            // When peer 1 connected to peer 2, as its tracker reports it.
-            let connected_since = || -> Option<u64> {
-                let metrics = context.encode();
-                let peer = format!("peer=\"{}\"", names[2]);
-                metric_samples(&metrics, "tracker_directory_connected")
-                    .find(|(labels, _)| labels.contains("index=\"1\"") && labels.contains(&peer))
-                    .map(|(_, value)| value.parse().unwrap())
-            };
+            let connected_since = || connected_since(&context, 1, &names[2]);
 
             // The peers connect under the current suite.
             let stage = Arc::new(AtomicU8::new(0));
@@ -3792,7 +4004,9 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = multi.identity().signatures().keyed_size().unwrap();
+        let width = Records::<_, SakeCupsSuite>::signatures(multi.identity())
+            .keyed_size()
+            .unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));

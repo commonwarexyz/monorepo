@@ -48,6 +48,7 @@ mod application;
 mod gui;
 
 use clap::{Arg, Command, value_parser};
+use commonware_codec::FixedSize as _;
 use commonware_consensus::{
     simplex::{self, ForwardPolicy, SkipPolicy, elector::RoundRobin},
     types::{Epoch, ViewDelta},
@@ -178,9 +179,13 @@ fn main() {
     let runtime_cfg = tokio::Config::new().with_storage_directory(storage_directory);
     let executor = tokio::Runner::new(runtime_cfg);
 
-    // Configure the network, sized for consensus messages
+    // Configure the network, sized for consensus and peer discovery messages
     let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
     let payload = simplex::max_payload_size::<application::Scheme, sha256::Digest>(participants);
+    let gossip = discovery::min_message_size::<ed25519::PublicKey>(
+        max_peers_per_set,
+        ed25519::Signature::SIZE,
+    );
     let p2p_cfg = discovery::Config::local(
         upgrader,
         &union(APPLICATION_NAMESPACE, b"_P2P"),
@@ -188,7 +193,7 @@ fn main() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         bootstrapper_identities.clone(),
         max_peers_per_set,
-        max_message_size([payload]),
+        max_message_size([payload, gossip]),
         MAILBOX_SIZE,
     );
 

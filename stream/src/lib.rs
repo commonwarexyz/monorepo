@@ -9,6 +9,11 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+commonware_macros::stability_scope!(ALPHA {
+    pub mod sips;
+    pub use sips::SakeSips;
+});
+
 commonware_macros::stability_scope!(BETA {
     use commonware_codec::CodecFixedShared;
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Hasher};
@@ -68,6 +73,12 @@ commonware_macros::stability_scope!(BETA {
     /// and the SAKE and CUPS versions to run with it.
     pub type SakeCupsSuite = cups::Suite<sake::Suite>;
 
+    impl AsRef<sake::Suite> for SakeCupsSuite {
+        fn as_ref(&self) -> &sake::Suite {
+            self.handshake()
+        }
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     impl SakeCupsSuite {
         /// Builds the suite of a [SakeCups::keyed] entry without a local signer.
@@ -121,6 +132,15 @@ commonware_macros::stability_scope!(BETA {
         ) -> cups::Entry<sake::Keyed<P, K, H>> {
             self.entry(self.handshake.keyed(kem, sake), cups)
         }
+    }
+
+    /// The local role determines which direction each key protects.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Role {
+        /// Initiated the connection.
+        Dialer,
+        /// Accepted the connection.
+        Listener,
     }
 
     /// One entry in the application's protocol registry.

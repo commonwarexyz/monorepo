@@ -1971,6 +1971,10 @@ mod tests {
         type CheckedShard = <C as CodingScheme>::CheckedShard;
         type Error = <C as CodingScheme>::Error;
 
+        fn supports(config: &CodingConfig) -> bool {
+            C::supports(config)
+        }
+
         fn max_shard_size(config: &CodingConfig, data: usize) -> usize {
             C::max_shard_size(config, data)
         }
@@ -2036,6 +2040,10 @@ mod tests {
         type Shard = <C as CodingScheme>::Shard;
         type CheckedShard = <C as CodingScheme>::CheckedShard;
         type Error = <C as CodingScheme>::Error;
+
+        fn supports(config: &CodingConfig) -> bool {
+            C::supports(config)
+        }
 
         fn max_shard_size(config: &CodingConfig, data: usize) -> usize {
             C::max_shard_size(config, data)
