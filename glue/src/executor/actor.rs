@@ -242,7 +242,7 @@ where
     delivered: VecDeque<Delivered<A>>,
     /// Preparations of inputs ahead of their execution.
     preparations: Preparations<<X::Input as Digestible>::Digest>,
-    /// Height below which the chain and marshal were last pruned.
+    /// Height below which the executor pruned blocks and requested a marshal prune.
     pruned: Height,
     /// Subscribers to blocks not yet executed, by height.
     subscribers: BTreeMap<Height, Vec<Subscriber<X::Block>>>,
@@ -1004,8 +1004,6 @@ where
                 None
             }
         };
-        let _ = self.executed_height.try_set(height.get());
-
         let recovered = if let Some(proof) = archived_proof
             && self.store.matched().is_none_or(|(at, _)| at < height)
         {
@@ -1016,6 +1014,7 @@ where
             None
         };
 
+        let _ = self.executed_height.try_set(height.get());
         // Subscribers can collect more evidence while storage is pending.
         if subscribers.iter().any(conflicts) {
             return Err(Halt::Diverged(height));

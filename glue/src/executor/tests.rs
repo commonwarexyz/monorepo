@@ -29,7 +29,7 @@ use commonware_p2p::{
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Handle, Quota, Runner as _, Storage as _, Supervisor as _, buffer::paged::CacheRef,
-    deterministic,
+    deterministic, telemetry::metrics::has_metric_value,
 };
 use commonware_storage::translator::TwoCap;
 use commonware_utils::{
@@ -1132,14 +1132,16 @@ fn the_executor_rechecks_evidence_after_storage_before_delivery() {
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
-        let checks = AtomicUsize::new(0);
-        let _digest = checkpoints.subscribe(Height::new(1), move |_| {
-            checks.fetch_add(1, Ordering::Relaxed) > 0
+        // The executor publishes the height after the archive write. Only then does
+        // the subscriber report a conflict.
+        let digest = checkpoints.subscribe(Height::new(1), move |_| {
+            has_metric_value(&context.encode(), "executed_height", 1)
         });
         // Wait for the executor to register the subscriber before supplying the input.
         mailbox.block_at(Height::zero()).await.unwrap();
         report(&mut inbox, &[(1, 5)]);
         assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(1))));
+        assert!(digest.await.is_err());
         assert!(parts.consumer.heights().is_empty());
     });
 }
