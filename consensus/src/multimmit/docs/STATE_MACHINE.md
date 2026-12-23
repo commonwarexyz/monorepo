@@ -513,7 +513,8 @@ acknowledged cut --> connected history records --> target L-QC's final sweep
    ordinary chain can halt a sweep.
 3. Keep at most four openings ahead of the one in progress and read records a few ordinals
    ahead. Before advancing past an opening, determine where each L-QC at that record ends.
-   Otherwise delivery could pass an endpoint before Marshal can record its cut.
+   Otherwise delivery could pass an endpoint before Marshal can record its cut. L-QCs of one record
+   that end at the same output share one cut.
 4. Resolve each position by following parent links from its authenticated tip. Height alone
    cannot distinguish forks. Dispatch a block when the proof, path, and body are durable and
    the acknowledgement window has room. Report a boundary when a record closes, even if it
@@ -1447,6 +1448,7 @@ Every byte Marshal holds has one owner, one bound, and one event that releases i
 | History or a proof that peers supplied | One response | A cut that makes it durable |
 | Durable records and finality facts | The newest proven history, the next 32, and the 32 newest records no L-QC proves | Delivery, or their distance from it |
 | Boundaries and the cuts they open | One order window waiting for dispatch and `max_pending_acks` for acknowledgement | Acknowledgement |
+| Cut entries on their way to storage | One order window, and one per boundary held when it filled | A cut that makes them durable |
 | Certificates being verified, read, or collected for a floor | A fixed number and `max_serving` | The answer |
 | Bodies ahead of delivery or a reply, and those being read | `max_hot_bytes` and one read for a caller | Dispatch or eviction |
 | Staged and fetched blocks | `max_staged_bytes` and `max_fetch_bytes` | Append |

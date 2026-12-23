@@ -324,9 +324,11 @@ impl<D: Digest, C> Config<D, C> {
             .checked_add(codec.pipeline_window())?;
 
         // Each boundary waiting for dispatch or acknowledgement holds the two frontiers of the
-        // cut its record opens.
-        let boundaries = order::window(codec).checked_add(self.limits.max_pending_acks.get())?;
-        let frontiers = boundaries.checked_mul(2)?;
+        // cut its record opens and may have a cut entry of one more. No record opens while a
+        // window of such entries waits to become durable.
+        let window = order::window(codec);
+        let boundaries = window.checked_add(self.limits.max_pending_acks.get())?;
+        let frontiers = boundaries.checked_mul(3)?.checked_add(window)?;
         let records = HELD_RECORDS.checked_add(frontiers)?;
         proofs
             .checked_mul(proof)?

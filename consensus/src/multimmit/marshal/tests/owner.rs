@@ -28,7 +28,7 @@ use commonware_runtime::{
     Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{PendingSyncs, drive_pending_syncs, release_pending_syncs},
+    mocks::{PendingSyncs, drive_pending_syncs, next_pending_sync, release_pending_syncs},
     telemetry::metrics::metric_sum,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
@@ -1679,6 +1679,65 @@ fn stalled_delivery_holds_a_constant_amount(#[values(false, true)] withheld: boo
         drop(delivered);
         let left = census(&harness, &lqcs);
         assert!(left.iter().all(|held| *held <= 1), "{left:?}");
+    });
+}
+
+/// The application acknowledges a long run of records while the progress record, or every store,
+/// stops syncing. What marshal holds does not grow with the run.
+#[rstest::rstest]
+fn stalled_syncs_hold_a_constant_number_of_cuts(#[values(false, true)] every: bool) {
+    runner(917).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 917, 1).await;
+        harness.limits.max_pending_acks = NZUsize!(4);
+        let window = order::window(harness.script.codec());
+        let views = 5 * window;
+        let syncs = PendingSyncs::default();
+        harness.syncs = syncs.clone();
+        drive_pending_syncs(&syncs, harness.start(0)).await;
+        let settle = async |harness: &Harness| {
+            for _ in 0..8 {
+                harness.settle(Duration::from_millis(1)).await;
+                release_pending_syncs(&syncs);
+            }
+        };
+
+        // Everything is durable before the first acknowledgement.
+        let app = harness.applications[0].clone();
+        app.hold_boundaries(true);
+        let mailbox = harness.mailbox(0);
+        let ready = if every { views } else { 1 };
+        for view in 0..views {
+            harness.script.certify([0, 0]);
+            if view < ready {
+                harness.script.prove(&mailbox, view);
+                settle(&harness).await;
+            }
+        }
+        settle(&harness).await;
+
+        // The first acknowledgement starts a progress write, which never completes.
+        app.hold_boundaries(false);
+        syncs.arm();
+        let mut stalled = next_pending_sync(&syncs);
+        assert!(app.release_boundary());
+        harness.settle(Duration::from_millis(10)).await;
+        assert!(stalled.blocked.try_recv().is_ok());
+        while app.release_boundary() {}
+        for view in ready..views {
+            harness.script.prove(&mailbox, view);
+            settle(&harness).await;
+        }
+        if every {
+            harness.settle(Duration::from_millis(500)).await;
+        } else {
+            drive_pending_syncs(&syncs, harness.wait_boundaries(0, views)).await;
+        }
+        let held = counter(&context, "ledger_held_cuts_peak");
+        assert!(held <= 3 * window as u64, "{held} cuts");
+
+        // Delivery goes on once the stores do.
+        let _ = stalled.release.send(Ok(()));
+        drive_pending_syncs(&syncs, harness.wait_boundaries(0, views)).await;
     });
 }
 

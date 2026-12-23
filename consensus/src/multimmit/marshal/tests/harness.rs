@@ -1089,6 +1089,18 @@ impl<C: Fixture> Harness<C> {
         );
     }
 
+    /// Waits until node `index` reported `count` boundaries.
+    #[cfg(test)]
+    pub(super) async fn wait_boundaries(&self, index: usize, count: usize) {
+        for _ in 0..WAIT_STEPS {
+            if self.applications[index].boundaries().len() >= count {
+                return;
+            }
+            self.context.sleep(WAIT_STEP).await;
+        }
+        panic!("node {index} must report {count} boundaries");
+    }
+
     /// Waits until node `index`'s progress satisfies `predicate`.
     pub(super) async fn wait_progress(
         &self,

@@ -415,9 +415,11 @@ where
                 // record that publishes it.
                 let index = self.proofs.index();
                 let id = install.id;
+                let emitted = install.floor.emitted();
+                let end = emitted.iter().map(|block| block.height().get()).sum();
                 let parts = index.lqc(&id).is_some()
                     && index.record(&install.commitment).is_some()
-                    && index.cut_of(&id).is_some();
+                    && index.closes(&install.commitment, end);
                 let bodies = install
                     .floor
                     .emitted()
@@ -505,6 +507,7 @@ where
                 self.withdraw(|owner| owner != Owner::Caller);
                 self.metrics.floors.inc();
                 self.metrics.delivered.set(durable.ack.index() as i64);
+                self.trim();
                 let _ = install.reply.send(Ok(()));
             }
             Writer::Prune => {
@@ -524,13 +527,13 @@ where
                     return Err(Fatal::Safety("a published prune has no waiting request"));
                 }
                 self.apply_base(&durable);
+                self.trim();
                 self.metrics.prunes.inc();
                 for reply in replies {
                     let _ = reply.send(Ok(()));
                 }
             }
         }
-        self.trim();
         Ok(())
     }
 

@@ -331,6 +331,8 @@ where
     ends: ends::Ends<H::Digest>,
 
     delivery: DeliveryWindow<H::Digest>,
+    /// The acknowledged history at the last [`Self::trim`].
+    trimmed: H::Digest,
 
     /// Custody tokens waiting for their blocks to become durable.
     custody: Waiters<BlockRef<H::Digest>, ()>,
@@ -496,6 +498,7 @@ where
             order,
             target: None,
             ends: ends::Ends::new(ordinal),
+            trimmed: state.ack.history,
             delivery: DeliveryWindow::new(state.ack),
             custody: Waiters::new(limits.mailbox_size.get()),
             subscribers: Waiters::new(limits.mailbox_size.get()),
@@ -641,6 +644,13 @@ where
 
     /// Advances every machine as far as its inputs allow.
     fn drive(&mut self) -> Result<(), Fatal> {
+        // What the application acknowledged needs no memory, even while a progress write stalls.
+        let acknowledged = self.delivery.acknowledged().history;
+        if self.trimmed != acknowledged {
+            self.trimmed = acknowledged;
+            self.trim();
+        }
+
         // An install goes first, so budget that one of its blocks returns pays for the next one.
         self.drive_floors()?;
         self.drive_feed();
@@ -689,6 +699,9 @@ where
         metrics.held_records.observe(self.records.len());
         metrics.held_lqcs.observe(self.lqcs.len());
         metrics.held_facts.observe(self.facts.len());
+        metrics
+            .held_cuts
+            .observe(self.order.held_cuts() + self.proofs.pending_cuts());
         metrics.inflight_requests.observe(self.asked.len());
         let classes = [
             self.custody.counts(),
@@ -827,9 +840,8 @@ where
             }
             Event::ProofsDurable(end) => {
                 let end = end.map_err(Fatal::from)?;
-                let indexed = self.proofs.mark_durable(end).map_err(Fatal::from)?;
-                self.on_connected(&indexed.connected);
-                self.on_indexed(&indexed.lqcs);
+                let lqcs = self.proofs.mark_durable(end).map_err(Fatal::from)?;
+                self.on_indexed(&lqcs);
                 self.evict();
                 self.settle_feed();
                 if self.feed_waiting {

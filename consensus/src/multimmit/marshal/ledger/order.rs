@@ -230,6 +230,11 @@ impl<D: Digest> Order<D> {
         self.boundaries.pop_front()
     }
 
+    /// Returns how many cuts of opened records are held.
+    pub(crate) fn held_cuts(&self) -> usize {
+        self.opened.len()
+    }
+
     /// Returns how many boundaries wait for dispatch.
     pub(crate) fn boundaries(&self) -> usize {
         self.boundaries.len()
