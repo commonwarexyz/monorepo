@@ -45,6 +45,7 @@ use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     cmp::Ordering,
     fmt::{Debug, Display},
+    num::NonZeroUsize,
     ops::Deref,
 };
 use rand_core::CryptoRng;
@@ -68,6 +69,10 @@ pub struct Blake3 {
 }
 
 impl Backend for Blake3 {
+    // The `blake3` crate hashes up to 16 inputs at once. Thirty-two chunks fill that width twice,
+    // and their 16 parents fill it again.
+    const MAX_GATHER_CHUNKS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
     fn start(offset: u64) -> Self {
         let mut state = Self::default();
         state.hasher.set_input_offset(offset);
