@@ -116,6 +116,7 @@ where
             snapshot_tasks: context.child("driver"),
             flushes,
             hooks: hooks.clone(),
+            tether: config.tether.clone(),
         };
         let (persistence, persistence_mailbox) =
             persistence::Actor::new(driver_context.child("journal"), persistence_config);
@@ -136,14 +137,16 @@ where
             &config.automaton,
             &metrics,
             config.mailbox_size,
+            &config.tether,
         );
         let crypto = CryptoExecutor::new(
             scheme,
             config.critical_strategy,
+            config.tether.clone(),
             driver_context.child("crypto"),
             &metrics,
         );
-        let app = AppExecutor::new(config.automaton, epoch);
+        let app = AppExecutor::new(config.automaton, epoch, config.tether);
         let telemetry = Telemetry::new(metrics, epoch, initial_view, (!recovered).then_some(now));
         let live = Live {
             context: driver_context,

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     multimmit::{
         actors::{
-            util::{WorkerPanicked, offload},
+            util::{Tether, WorkerPanicked, offload},
             voter::{Completed, Completions},
         },
         machine::{VerificationCompletion, VerifyJob},
@@ -79,6 +79,7 @@ where
     context: Arc<E>,
     rng: Option<StdRng>,
     scheme: Arc<Generic<S>>,
+    tether: Tether,
     verified_votes: Arc<Mutex<VerifiedVotes<S, H::Digest>>>,
     pub(super) strategy: T,
     pub(super) critical_strategy: C,
@@ -109,6 +110,7 @@ where
                     config.scheme.participants().as_ref().len(),
                 ))),
                 scheme: Arc::new(config.scheme),
+                tether: config.tether,
                 strategy: config.strategy,
                 critical_strategy: config.critical_strategy,
                 scheduler: Scheduler::new(),
@@ -238,6 +240,7 @@ where
                 .iter()
                 .any(|item| matches!(item.artifact(), Artifact::Vote(_) | Artifact::NoVote(_)))
         });
+        let tether = self.tether.clone();
         let scheme = Arc::clone(&self.scheme);
         let verified_votes = Arc::clone(&self.verified_votes);
         let metrics = Arc::clone(&self.metrics);
@@ -254,7 +257,7 @@ where
                 rounds.push(entry.round);
                 jobs.push(entry.job);
             }
-            let (_, outcome) = offload(strategy, weight, worker, move |strategy: St| {
+            let (_, outcome) = offload(tether, strategy, weight, worker, move |strategy: St| {
                 queue.observe_between(submitted, clock.current());
                 let timer = metrics.kinds[kind].latency.timer(clock.as_ref());
                 let completions = verify_many::<H, _>(&jobs, &mut rng, &scheme, &strategy);
@@ -328,6 +331,7 @@ where
             .items()
             .iter()
             .any(|item| matches!(item.artifact(), Artifact::Vote(_) | Artifact::NoVote(_)));
+        let tether = self.tether.clone();
         let scheme = Arc::clone(&self.scheme);
         let verified_votes = Arc::clone(&self.verified_votes);
         let metrics = Arc::clone(&self.metrics);
@@ -336,7 +340,7 @@ where
         async move {
             let submitted = clock.current();
             dispatch.observe_between(issued_at, submitted);
-            let (_, outcome) = offload(strategy, weight, worker, move |strategy: St| {
+            let (_, outcome) = offload(tether, strategy, weight, worker, move |strategy: St| {
                 queue.observe_between(submitted, clock.current());
                 let timer = metrics.kinds[kind].latency.timer(clock.as_ref());
                 let mut job = job;

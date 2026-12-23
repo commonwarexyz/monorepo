@@ -6,8 +6,8 @@
 //! four network [`Planes`] and returns a [`Running`] handle.
 //!
 //! The engine is ready once the journal acknowledges startup or recovery and the voter submits
-//! the initial producer wake. If a required actor exits, the engine stops. Join the root task
-//! to confirm that its children have stopped and dropped their signing material.
+//! the initial producer wake. If a required actor exits, the engine stops. [`Running::join`]
+//! returns once every task and offloaded job of the engine has dropped its state.
 //!
 //! Recovery checks custody of every payload still needed for signing or publication. Before
 //! starting any actor, the engine waits for `Automaton::verify` to return `true` for each distinct
@@ -19,7 +19,9 @@ use crate::{
     multimmit::{
         actors::{
             ingress::{self, IngressLimits},
-            resolver, verifier,
+            resolver,
+            util::{Tether, Tethers},
+            verifier,
             voter::{self, Endpoints, VoterLimits, VoterTypes, validation_capacity},
         },
         config::{Error as ConfigError, Profile, Protocol, Role, Tuning},
@@ -164,6 +166,7 @@ pub struct Stopped;
 /// A running engine's external handle.
 pub struct Running<D: Digest> {
     handle: Handle<()>,
+    tethers: Tethers,
     readiness: Readiness,
     inspector: Inspector<D>,
 }
@@ -216,13 +219,18 @@ impl<D: Digest> Running<D> {
         &self.inspector
     }
 
-    /// Consumes the handle and waits for every engine child to stop.
+    /// Consumes the handle and waits until the engine has stopped and dropped its state.
+    ///
+    /// Every task and every job offloaded to a compute pool has then released its signing material
+    /// and storage handles, so the caller may reopen or seal the partition.
     ///
     /// # Errors
     ///
-    /// Returns the runtime's error when the engine's root task was aborted or panicked.
+    /// Returns the runtime's error when the engine was aborted.
     pub async fn join(self) -> Result<(), RuntimeError> {
-        self.handle.await
+        let stopped = self.handle.await;
+        self.tethers.released().await;
+        stopped
     }
 
     /// Requests engine shutdown. Only [`Self::join`] confirms that the engine stopped.
@@ -311,13 +319,15 @@ where
 /// spawning anything.
 ///
 /// `new_voter` builds the voter from its context, the context that labels its queues, and its
-/// configuration, so tests can attach hooks.
+/// configuration, so tests can attach hooks. Every actor keeps a clone of `tether` while it holds
+/// state.
 pub(crate) fn wire_actors<E, H, P, S, A, R, F, T, C, B, K>(
     root: &E,
     config: Config<H, S, A, R, F, T, C, B>,
     profile: &Profile<H::Digest>,
     recovered: Recovered<E, H, S>,
     limits: ActorLimits,
+    tether: Tether,
     new_voter: impl FnOnce(
         E,
         &E,
@@ -352,6 +362,7 @@ where
                 .expect("validated profile must have encoded protocol bounds"),
             limits: limits.ingress,
             mailbox_size: config.mailbox_size,
+            tether: tether.clone(),
         },
     );
     let (verifier, verifier_mailbox) = verifier::Verifier::new(
@@ -361,6 +372,7 @@ where
             strategy: config.strategy.clone(),
             critical_strategy: config.critical_strategy.clone(),
             mailbox_size: config.mailbox_size,
+            tether: tether.clone(),
         },
     );
     let (resolver, resolver_mailbox) = resolver::Actor::new(
@@ -371,6 +383,7 @@ where
             strategy: config.strategy.clone(),
             fetch_timeout: limits.fetch_timeout,
             mailbox_size: config.mailbox_size,
+            tether: tether.clone(),
         },
     );
     let blocked = voter::blocked_counter(root);
@@ -391,6 +404,7 @@ where
             limits: limits.voter,
             mailbox_size: config.mailbox_size,
             observation_credits: limits.observation_credits,
+            tether,
         },
     );
     let voter = match limits.journal_capacity {
@@ -432,6 +446,8 @@ where
 {
     context: ContextCell<E>,
     actors: EngineActors<E, H, P, S, A, R, F, T, C, B>,
+    tether: Tether,
+    tethers: Tethers,
 }
 
 impl<E, H, P, S, A, R, F, T, C, B> Engine<E, H, P, S, A, R, F, T, C, B>
@@ -525,15 +541,22 @@ where
             &config.automaton,
         ))
         .await?;
+        let (tether, tethers) = Tether::new();
         let actors = wire_actors(
             context.as_ref(),
             config,
             &profile,
             recovered,
             limits,
+            tether.clone(),
             voter::Actor::new,
         );
-        Ok(Self { context, actors })
+        Ok(Self {
+            context,
+            actors,
+            tether,
+            tethers,
+        })
     }
 
     /// Returns the handle tests use to read the view proofs this engine serves to peers.
@@ -572,6 +595,8 @@ where
                     voter,
                     voter_mailbox,
                 },
+            tether,
+            tethers,
         } = self;
 
         // Each producer holds only its own endpoint, so the voter observes any of them stopping.
@@ -587,48 +612,52 @@ where
             certificates: (certificates_sender, certificates_receiver),
             resolver: resolver_network,
         } = planes;
-        let handle = spawn_cell!(context, async move {
-            let root = context;
-            let mut ingress_task = ingress.start(
-                verifier,
-                completions,
-                observations,
-                data_receiver,
-                consensus_receiver,
-                certificates_receiver,
-            );
-            let mut resolver_task = resolver.start(resolutions, resolver_network);
-            let mut voter_task = voter.start(
-                ready_sender,
-                voter::Planes {
-                    data: data_sender,
-                    consensus: consensus_sender,
-                    certificates: certificates_sender,
-                },
-                ingress_mailbox,
-                verifier_mailbox,
-                resolver_mailbox,
-            );
+        let handle = spawn_cell!(
+            context,
+            tether.hold(async move {
+                let root = context;
+                let mut ingress_task = ingress.start(
+                    verifier,
+                    completions,
+                    observations,
+                    data_receiver,
+                    consensus_receiver,
+                    certificates_receiver,
+                );
+                let mut resolver_task = resolver.start(resolutions, resolver_network);
+                let mut voter_task = voter.start(
+                    ready_sender,
+                    voter::Planes {
+                        data: data_sender,
+                        consensus: consensus_sender,
+                        certificates: certificates_sender,
+                    },
+                    ingress_mailbox,
+                    verifier_mailbox,
+                    resolver_mailbox,
+                );
 
-            info!("engine started");
-            let mut shutdown = root.stopped();
-            select! {
-                _ = &mut shutdown => {
-                    debug!("context shutdown, stopping engine");
-                },
-                voter = &mut voter_task => {
-                    debug!(?voter, "voter stopped, shutting down engine");
-                },
-                ingress = &mut ingress_task => {
-                    debug!(?ingress, "ingress or verifier stopped, shutting down engine");
-                },
-                resolver = &mut resolver_task => {
-                    debug!(?resolver, "resolver stopped, shutting down engine");
-                },
-            }
-        });
+                info!("engine started");
+                let mut shutdown = root.stopped();
+                select! {
+                    _ = &mut shutdown => {
+                        debug!("context shutdown, stopping engine");
+                    },
+                    voter = &mut voter_task => {
+                        debug!(?voter, "voter stopped, shutting down engine");
+                    },
+                    ingress = &mut ingress_task => {
+                        debug!(?ingress, "ingress or verifier stopped, shutting down engine");
+                    },
+                    resolver = &mut resolver_task => {
+                        debug!(?resolver, "resolver stopped, shutting down engine");
+                    },
+                }
+            })
+        );
         Running {
             handle,
+            tethers,
             readiness: Readiness::Pending(ready_receiver),
             inspector: Inspector { voter: inspector },
         }

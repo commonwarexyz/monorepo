@@ -13,7 +13,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::{
-            util::{self, Handler, WorkerPanicked, offload, some_or_pending},
+            util::{self, Handler, Tether, WorkerPanicked, offload, some_or_pending},
             voter::Resolutions,
         },
         machine::{
@@ -160,11 +160,12 @@ type PendingLocal<S, D> = BTreeMap<ResolutionJob, (Arc<ViewProof<S, D>>, Span)>;
 /// A panic while decoding peer input rejects only that delivery. A panic in local codec work
 /// propagates through [`encode_local`].
 async fn decode_peer<T: Send + 'static>(
+    tether: Tether,
     strategy: impl Strategy,
     span: Span,
     decode: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> (Span, Option<T>) {
-    let (span, result) = offload(strategy, 1, span, move |_| decode()).await;
+    let (span, result) = offload(tether, strategy, 1, span, move |_| decode()).await;
     let decoded = result.unwrap_or_else(|WorkerPanicked| {
         span.in_scope(|| error!("resolver decode worker panicked"));
         None
@@ -175,6 +176,7 @@ async fn decode_peer<T: Send + 'static>(
 /// Decodes an untrusted delivery on `strategy`, counting a worker panic as an invalid response so
 /// a codec defect cannot stop the actor.
 pub(super) async fn decode_delivery<St, S, D>(
+    tether: Tether,
     strategy: St,
     span: Span,
     response: oneshot::Sender<VerdictOutcome>,
@@ -185,13 +187,14 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, proofs) = decode_peer(strategy, span, decode).await;
+    let (span, proofs) = decode_peer(tether, strategy, span, decode).await;
     (span, CodecCompletion::Decoded { proofs, response })
 }
 
 /// Decodes an untrusted DA-certificate delivery on `strategy`, counting a worker panic as an
 /// invalid response.
 async fn decode_certificate_delivery<St, S, D>(
+    tether: Tether,
     strategy: St,
     span: Span,
     response: oneshot::Sender<VerdictOutcome>,
@@ -202,7 +205,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, certificates) = decode_peer(strategy, span, decode).await;
+    let (span, certificates) = decode_peer(tether, strategy, span, decode).await;
     (
         span,
         CodecCompletion::DecodedCertificate {
@@ -215,6 +218,7 @@ where
 /// Runs codec work over locally held proofs on `strategy`. A worker panic is a local defect and
 /// propagates.
 async fn encode_local<St, S, D>(
+    tether: Tether,
     strategy: St,
     span: Span,
     operation: impl FnOnce() -> CodecCompletion<S, D> + Send + 'static,
@@ -224,7 +228,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, completion) = offload(strategy, 1, span, move |_| operation()).await;
+    let (span, completion) = offload(tether, strategy, 1, span, move |_| operation()).await;
     (
         span,
         completion.expect("a resolver codec worker must not panic on local proofs"),
@@ -320,6 +324,7 @@ where
     strategy: T,
     fetch_timeout: NonZeroDuration,
     mailbox_size: NonZeroUsize,
+    tether: Tether,
     mailbox: mailbox::Receiver<Message<S, H::Digest>>,
     queries: mailbox::UnreliableReceiver<Serve<S, H::Digest>>,
     metrics: ActorMetrics,
@@ -350,6 +355,7 @@ where
                 strategy: config.strategy,
                 fetch_timeout: config.fetch_timeout,
                 mailbox_size: config.mailbox_size,
+                tether: config.tether,
                 mailbox: receiver,
                 queries: query_receiver,
                 _hasher: PhantomData,
@@ -364,7 +370,8 @@ where
         voter: Resolutions<S, H::Digest>,
         network: (impl Sender<Name = P>, impl Receiver<Name = P>),
     ) -> Handle<()> {
-        spawn_cell!(self.context, self.run(voter, network))
+        let tether = self.tether.clone();
+        spawn_cell!(self.context, tether.hold(self.run(voter, network)))
     }
 
     /// Starts the p2p engine over the committee and serves until shutdown.
@@ -381,6 +388,7 @@ where
             strategy,
             fetch_timeout,
             mailbox_size,
+            tether,
             mailbox,
             queries,
             metrics,
@@ -394,7 +402,9 @@ where
         let epoch = scheme.epoch();
         let (handler_sender, handler) =
             mailbox::new(context.as_ref().child("handler"), mailbox_size);
-        let endpoint = Handler::new(handler_sender);
+
+        // The p2p engine spawns its own tasks, so its handlers hold their tether.
+        let endpoint = Handler::new(handler_sender).tethered(tether.clone());
         let (engine, fetcher) = crate::repair::start(
             context.as_ref().child("p2p"),
             p2p::Config {
@@ -418,6 +428,7 @@ where
             context,
             epoch,
             codec: scheme.codec_config(),
+            tether,
             strategy,
             mailbox,
             queries,
@@ -453,6 +464,7 @@ where
     context: ContextCell<E>,
     epoch: Epoch,
     codec: CodecConfig,
+    tether: Tether,
     strategy: T,
     mailbox: mailbox::Receiver<Message<S, H::Digest>>,
     queries: mailbox::UnreliableReceiver<Serve<S, H::Digest>>,
@@ -545,8 +557,12 @@ where
                 job,
                 proof: proof.as_ref().clone(),
             };
-            self.codecs
-                .push(encode_local(self.strategy.clone(), span, operation));
+            self.codecs.push(encode_local(
+                self.tether.clone(),
+                self.strategy.clone(),
+                span,
+                operation,
+            ));
         }
     }
 
@@ -813,8 +829,12 @@ where
             return;
         }
         self.serving += 1;
-        self.codecs
-            .push(encode_local(self.strategy.clone(), span, operation));
+        self.codecs.push(encode_local(
+            self.tether.clone(),
+            self.strategy.clone(),
+            span,
+            operation,
+        ));
     }
 
     /// Decodes one fetched value for every job subscribed to its key.
@@ -860,6 +880,7 @@ where
             Some(proofs.collect())
         };
         self.codecs.push(decode_delivery(
+            self.tether.clone(),
             self.strategy.clone(),
             deliver,
             response,
@@ -906,6 +927,7 @@ where
             Some(certificates.collect())
         };
         self.codecs.push(decode_certificate_delivery(
+            self.tether.clone(),
             self.strategy.clone(),
             deliver,
             response,

@@ -408,40 +408,43 @@ impl<T: VoterTypes> Actor<T> {
         // The voter needs its own dedicated thread, and `spawn_cell!` spawns on the shared
         // executor, so the cell is taken and spawned directly.
         let context = self.context.take();
-        context.dedicated().spawn(move |context| async move {
-            let Self {
-                config,
-                inbox,
-                metrics,
-                hooks,
-                journal_capacity,
-                flushes,
-                ..
-            } = self;
-            let failures = metrics.clone();
-            let starting = Starting::<T, Sn>::new(Parts {
-                context,
-                config,
-                inbox,
-                planes,
-                ingress,
-                verifier,
-                resolver,
-                metrics,
-                hooks,
-                journal_capacity,
-                flushes,
-            });
-            let live = match starting.run().await {
-                Ok(live) => live,
-                Err((root, fatal)) => {
-                    record_fatal(&failures, &root, &fatal);
-                    return;
-                }
-            };
-            info!(epoch = live.epoch.get(), "voter is live");
-            let _ = ready.send(());
-            live.run().await;
+        let tether = self.config.tether.clone();
+        context.dedicated().spawn(move |context| {
+            tether.hold(async move {
+                let Self {
+                    config,
+                    inbox,
+                    metrics,
+                    hooks,
+                    journal_capacity,
+                    flushes,
+                    ..
+                } = self;
+                let failures = metrics.clone();
+                let starting = Starting::<T, Sn>::new(Parts {
+                    context,
+                    config,
+                    inbox,
+                    planes,
+                    ingress,
+                    verifier,
+                    resolver,
+                    metrics,
+                    hooks,
+                    journal_capacity,
+                    flushes,
+                });
+                let live = match starting.run().await {
+                    Ok(live) => live,
+                    Err((root, fatal)) => {
+                        record_fatal(&failures, &root, &fatal);
+                        return;
+                    }
+                };
+                info!(epoch = live.epoch.get(), "voter is live");
+                let _ = ready.send(());
+                live.run().await;
+            })
         })
     }
 }

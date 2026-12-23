@@ -29,6 +29,7 @@ use super::actor::ChainUpdate;
 use crate::{
     Automaton,
     multimmit::{
+        actors::util::Tether,
         machine::{
             BlockValidity, ChainEligibility, DaChoice, Generation, ObservedBlock,
             ValidationCompletion, ValidationId, ValidatorCommand,
@@ -292,6 +293,8 @@ pub(crate) struct Config<A, S: Scheme, D: Digest> {
     pub(crate) unavailable: Counter,
     /// Commands the queue holds before the rest wait in its [`PlaneOverflow`].
     pub(crate) mailbox_size: NonZeroUsize,
+    /// Held by the task.
+    pub(crate) tether: Tether,
 }
 
 /// Commands to one chain plane.
@@ -417,7 +420,8 @@ where
     /// generations reconfigure it.
     pub(crate) fn start(self, generation: Generation, anchor: BlockRef<H::Digest>) -> Handle<()> {
         let mut running = self.into_running(generation, anchor);
-        spawn_cell!(running.context, running.run())
+        let tether = running.config.tether.clone();
+        spawn_cell!(running.context, tether.hold(running.run()))
     }
 
     fn into_running(
@@ -1010,6 +1014,7 @@ mod tests {
                     invalid: context.counter("invalid", ""),
                     unavailable: context.counter("unavailable", ""),
                     mailbox_size: capacity,
+                    tether: Tether::default(),
                 },
             );
             let mut plane = actor.into_running(Generation::new(1), anchor_at(0));

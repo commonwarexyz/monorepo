@@ -17,7 +17,7 @@ use crate::{
     multimmit::{
         actors::{
             ingress, resolver,
-            util::offload,
+            util::{Tether, offload},
             verifier::{self, verify},
             voter::{
                 VoterLimits, blocked_counter,
@@ -387,6 +387,7 @@ fn retired_timeout_cannot_consume_a_refilled_signing_key() {
         let mut crypto = CryptoExecutor::<TestTypes<Suite>>::new(
             Arc::new(scheme),
             Sequential,
+            Tether::default(),
             ctx.child("crypto"),
             &metrics,
         );
@@ -1248,6 +1249,7 @@ async fn open_ready_journal(
             snapshot_tasks: context.child("snapshots"),
             flushes: persistence::Flushes::default(),
             hooks: persistence::NoHooks,
+            tether: Tether::default(),
         },
     );
     let persistence_task = actor.start();
@@ -1332,10 +1334,11 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
             crypto: CryptoExecutor::new(
                 Arc::new(committee.signers[0].clone()),
                 Sequential,
+                Tether::default(),
                 context.child("crypto"),
                 &metrics,
             ),
-            app: AppExecutor::new(MockApplication::default(), epoch),
+            app: AppExecutor::new(MockApplication::default(), epoch, Tether::default()),
             verification: VerificationQueue::new(64),
             verification_tasks: BTreeMap::new(),
             timers: Timers::new(context.current() + Duration::from_secs(3600)),
@@ -1436,6 +1439,7 @@ fn a_validator_recovers_only_its_own_chain_with_payment_chains() {
             &MockApplication::default(),
             &metrics,
             NonZeroUsize::new(4).unwrap(),
+            &Tether::default(),
         );
         let own_chain = committee
             .config
@@ -1550,6 +1554,7 @@ async fn transmitting_driver<S: Fixture>(
             snapshot_tasks: context.child("snapshots"),
             flushes: persistence::Flushes::default(),
             hooks: persistence::NoHooks,
+            tether: Tether::default(),
         },
     );
     actor.start();
@@ -1599,10 +1604,11 @@ async fn transmitting_driver<S: Fixture>(
         crypto: CryptoExecutor::new(
             Arc::new(committee.signers[0].clone()),
             Sequential,
+            Tether::default(),
             context.child("crypto"),
             &metrics,
         ),
-        app: AppExecutor::new(MockApplication::default(), epoch),
+        app: AppExecutor::new(MockApplication::default(), epoch, Tether::default()),
         verification: VerificationQueue::new(64),
         verification_tasks: BTreeMap::new(),
         timers: Timers::new(context.current() + Duration::from_secs(3600)),
@@ -1706,6 +1712,7 @@ fn chain_tasks_follow_the_role() {
                 &MockApplication::default(),
                 &metrics,
                 mailbox_size,
+                &Tether::default(),
             )
         };
 
@@ -1859,9 +1866,15 @@ fn terminal_context_owns_errors_until_the_failed_work_is_released() {
                 let (root, fatal) = if queued_verification {
                     (completed.root.clone(), Fatal::VerificationClosed)
                 } else {
-                    let (_, outcome) = offload(Sequential, 1, completed.span.clone(), |_| -> () {
-                        panic!("the offloaded worker must panic");
-                    })
+                    let (_, outcome) = offload(
+                        Tether::default(),
+                        Sequential,
+                        1,
+                        completed.span.clone(),
+                        |_| -> () {
+                            panic!("the offloaded worker must panic");
+                        },
+                    )
                     .await;
                     assert!(outcome.is_err());
                     (completed.root.clone(), Fatal::CryptoTaskPanicked)
@@ -1961,7 +1974,7 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
         let crypto_probe = Arc::clone(&probe);
         let strategy = Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
             .expect("the compute pool must start");
-        let operation = offload(strategy, 1, Span::none(), move |_| {
+        let operation = offload(Tether::default(), strategy, 1, Span::none(), move |_| {
             crypto_probe.block_crypto()
         });
         let crypto = context.child("crypto").spawn(move |_| operation);

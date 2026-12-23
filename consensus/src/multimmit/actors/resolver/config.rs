@@ -1,6 +1,9 @@
 //! Resolver actor configuration.
 
-use crate::multimmit::scheme::{Generic, Scheme};
+use crate::multimmit::{
+    actors::util::Tether,
+    scheme::{Generic, Scheme},
+};
 use commonware_utils::NonZeroDuration;
 use std::num::NonZeroUsize;
 
@@ -21,4 +24,6 @@ pub(crate) struct Config<S: Scheme, B, T> {
     pub(crate) fetch_timeout: NonZeroDuration,
     /// Request mailbox capacity.
     pub(crate) mailbox_size: NonZeroUsize,
+    /// Held by the actor's tasks and every job it offloads.
+    pub(crate) tether: Tether,
 }

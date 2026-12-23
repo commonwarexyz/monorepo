@@ -4,7 +4,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::{
-            util::WorkerPanicked,
+            util::{Tether, WorkerPanicked},
             verifier::{
                 Config, Fatal, Mailbox, Message, Verifier,
                 actor::{Event, deliver},
@@ -45,6 +45,7 @@ fn verifier(
             strategy: Sequential,
             critical_strategy: Sequential,
             mailbox_size: NonZeroUsize::new(4).unwrap(),
+            tether: Tether::default(),
         },
     )
 }

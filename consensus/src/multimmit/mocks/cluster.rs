@@ -1141,9 +1141,6 @@ impl<S: Fixture> Cluster<S> {
             self.observe_running_finality().await;
         }
         engine.join().await;
-
-        // Let cancelled children release their storage handles before a restart or seal.
-        self.context.sleep(Duration::from_millis(1)).await;
         #[cfg(test)]
         {
             let remaining = count_running_tasks(&self.context, &task_prefix);

@@ -10,6 +10,7 @@ use crate::{
                 lanes::{Group, LaneId},
                 receiver::{IngressOutcome, InvalidIngress},
             },
+            util::Tether,
             voter::{self, Inbox},
         },
         mocks::{Committee, FnDsa},
@@ -74,6 +75,7 @@ fn ingress_actor<H: Hasher<Digest = <Sha256 as Hasher>::Digest>, T: Strategy>(
                 ..IngressLimits::TEST
             },
             mailbox_size: NonZeroUsize::new(4).unwrap(),
+            tether: Tether::default(),
         },
     )
     .0

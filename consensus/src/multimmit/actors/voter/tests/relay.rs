@@ -100,7 +100,6 @@ fn mutable_journal_sync_failure_stops_production_engine() {
             inspector.inspect().await.is_none(),
             "the failed engine must close its diagnostic mailbox"
         );
-        context.sleep(Duration::from_millis(1)).await;
         assert_eq!(
             count_running_tasks(&context, &task_prefix),
             0,
