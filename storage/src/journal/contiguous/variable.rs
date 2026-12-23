@@ -2514,10 +2514,10 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 
         // Keep the blob that receives the next append. If every blob is empty,
         // leave the oldest for `align_empty` to reconcile with the offsets.
-        let tail_blob = match data_size {
-            Some(size) => position_to_blob(size, items_per_blob),
-            None => pending.keys().next().copied().unwrap_or(0),
-        };
+        let tail_blob = data_size.map_or_else(
+            || pending.keys().next().copied().unwrap_or(0),
+            |size| position_to_blob(size, items_per_blob),
+        );
         for &blob in &scanned {
             if blob <= tail_blob {
                 break;
