@@ -1280,10 +1280,17 @@ mod tests {
             }
         }
 
-        // Data that does not start on a block boundary can be read directly but not written.
+        // Reading an existing header leaves the new open direct.
+        let (blob, _) = storage.open("opened", &[0]).await.unwrap();
+        assert_eq!(blob.shared.access.is_direct(), cfg!(target_os = "linux"));
+        drop(blob);
+
+        // Data that does not start on a block boundary can be read directly but not written, and
+        // neither can the header before it.
         let unaligned = directory.join("v0");
         let v0 = Storage::new(Config::new(unaligned, Layout::V0..=Layout::V0));
         let (blob, _) = v0.open("partition", b"blob").await.unwrap();
+        assert!(!blob.shared.access.is_direct());
         blob.write_at(0, vec![9; BLOCK], WriteOptions::DONT_CACHE)
             .await
             .unwrap();
@@ -2045,7 +2052,8 @@ mod tests {
         let (storage, directory) =
             storage_for_reopen_test("header_shrink", Layout::V0..=Layout::V0);
         let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        let mut file = File::open(directory.join("partition").join(hex(b"blob"))).unwrap();
+        let file = File::open(directory.join("partition").join(hex(b"blob"))).unwrap();
+        let access = Access::request(&file).unwrap();
 
         // Capture the raw length before shrinking, then resolve the header with that stale
         // length. The original sizes put the stale length below and above the header read
@@ -2056,7 +2064,8 @@ mod tests {
                 let raw_len = file.metadata().unwrap().len();
                 blob.resize(retained).await.unwrap();
                 let (size, _, offset) = crate::storage::resolve_header(
-                    &mut file,
+                    &file,
+                    &access,
                     raw_len,
                     &Layout::ALL,
                     &(BlobVersion::new(0)..=BlobVersion::new(0)),

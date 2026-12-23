@@ -4,9 +4,13 @@
 //! requires every offset, length, and buffer address to be a multiple of a block. [Access] tracks
 //! whether an open's descriptor uses it, and [Span] widens a byte range to the blocks that hold it.
 
-use crate::BLOB_PAGE_SIZE;
-use commonware_utils::sync::{RwLock, RwLockReadGuard};
-use std::{fs::File, io};
+use crate::{BLOB_PAGE_SIZE, IoBufMut};
+use bytes::BufMut as _;
+use commonware_utils::{
+    NZUsize,
+    sync::{RwLock, RwLockReadGuard},
+};
+use std::{fs::File, io, os::unix::fs::FileExt as _};
 
 /// The unit of direct I/O. It is the largest logical block size of supported devices, so it
 /// satisfies the alignment they require of offsets, lengths, and buffers.
@@ -28,49 +32,64 @@ impl Access {
         Self(RwLock::new(direct))
     }
 
-    /// Switch `file` to direct I/O if its filesystem and device allow it.
+    /// Switch `file` to direct I/O if its filesystem allows it.
     ///
-    /// The caller must have read or written the file's header, which need not be aligned, before
-    /// this call.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn negotiate(file: &File) -> io::Result<Self> {
-        use crate::IoBufMut;
-        use commonware_utils::NZUsize;
-        use std::os::fd::AsRawFd as _;
-
+    /// The filesystem can accept the switch and still reject the I/O, for example when the device's
+    /// logical block is larger than [BLOCK]. The caller must read or write the file's first bytes
+    /// with [Self::read_start] or [Self::write_start], which settle that, before any other I/O.
+    pub(crate) fn request(file: &File) -> io::Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Ok(Self::new(false));
+        }
         match set_direct(file, true) {
-            Ok(()) => {}
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-                return Ok(Self::new(false));
-            }
-            Err(error) => return Err(error),
+            Ok(()) => Ok(Self::new(true)),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(Self::new(false)),
+            Err(error) => Err(error),
         }
-
-        // A filesystem can accept the flag and still reject the I/O, for example when the device's
-        // logical block is larger than ours.
-        let mut block = IoBufMut::with_alignment(BLOCK, NZUsize!(BLOCK));
-        loop {
-            // SAFETY: `file` owns a valid fd for this call, and `block` is an exclusive allocation
-            // of BLOCK bytes that outlives it.
-            let ret = unsafe { libc::pread(file.as_raw_fd(), block.as_mut_ptr().cast(), BLOCK, 0) };
-            if ret >= 0 {
-                return Ok(Self::new(true));
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EINVAL) => break,
-                _ => return Err(error),
-            }
-        }
-        set_direct(file, false)?;
-        Ok(Self::new(false))
     }
 
-    /// Direct I/O is only requested on Linux.
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) const fn negotiate(_: &File) -> io::Result<Self> {
-        Ok(Self::new(false))
+    /// Read the first `len` bytes of `file`, or all of them if the file is shorter.
+    ///
+    /// The read leaves the descriptor direct unless the device rejects direct I/O.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` is more than [BLOCK].
+    pub(crate) fn read_start(&self, file: &File, len: usize) -> io::Result<IoBufMut> {
+        assert!(len <= BLOCK, "the start of a file is at most one block");
+        let mut block = IoBufMut::zeroed_with_alignment(BLOCK, NZUsize!(BLOCK));
+        loop {
+            match file.read_at(block.as_mut(), 0) {
+                // A read can stop early anywhere, so only the file's length shows that it ended.
+                Ok(read) if read >= len || file.metadata()?.len() <= read as u64 => {
+                    block.truncate(read.min(len));
+                    return Ok(block);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) && self.is_direct() => {
+                    self.leave(file)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Write `bytes` at the start of `file`.
+    ///
+    /// The write leaves the descriptor direct if `bytes` fills whole blocks, unless the device
+    /// rejects direct I/O.
+    pub(crate) fn write_start(&self, file: &File, bytes: &[u8]) -> io::Result<()> {
+        if self.is_direct() && bytes.len().is_multiple_of(BLOCK) {
+            let mut blocks = IoBufMut::with_alignment(bytes.len(), NZUsize!(BLOCK));
+            blocks.put_slice(bytes);
+            match file.write_all_at(blocks.as_ref(), 0) {
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
+                result => return result,
+            }
+        }
+        self.leave(file)?;
+        file.write_all_at(bytes, 0)
     }
 
     /// Return whether the descriptor uses direct I/O. Once this returns `false` it always does.
@@ -171,6 +190,54 @@ impl Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, fs, process};
+
+    /// Reading the start of a file returns every byte asked for, up to the end of the file, and
+    /// leaves the descriptor as it was.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_read_start() {
+        let path = env::temp_dir().join(format!("storage_read_start_{}", process::id()));
+        let data: Vec<u8> = (0..BLOCK + 100).map(|i| (i % 251) as u8).collect();
+        for file_len in [0, 5, BLOCK - 1, BLOCK, BLOCK + 100] {
+            fs::write(&path, &data[..file_len]).unwrap();
+            let file = File::open(&path).unwrap();
+            for direct in [false, true] {
+                for len in [0, 8, BLOCK - 1, BLOCK] {
+                    let access = Access::new(direct);
+                    let start = access.read_start(&file, len).unwrap();
+                    assert_eq!(start.as_ref(), &data[..len.min(file_len)]);
+                    assert_eq!(access.is_direct(), direct);
+                }
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Writing whole blocks at the start of a file keeps a direct descriptor direct. Any other
+    /// write switches it to buffered I/O.
+    #[test]
+    fn test_write_start() {
+        let path = env::temp_dir().join(format!("storage_write_start_{}", process::id()));
+        for (len, whole) in [(8, false), (BLOCK, true), (BLOCK + 8, false)] {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            let access = Access::request(&file).unwrap();
+            let direct = access.is_direct();
+            assert_eq!(direct, cfg!(target_os = "linux"));
+
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            access.write_start(&file, &data).unwrap();
+            assert_eq!(access.is_direct(), direct && whole);
+            assert_eq!(fs::read(&path).unwrap(), data);
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_span() {
