@@ -331,7 +331,7 @@ impl<B: CertifiableBlock, C: Scheme, H: Hasher> CodedBlock<B, C, H> {
                 ExpectedCommitment::Untrusted(_) => {
                     let encoding = inner.clone();
                     let (root, shards) = strategy
-                        .spawn(inner.encode_size(), move |strategy| {
+                        .try_spawn(inner.encode_size(), move |strategy| {
                             Self::encode_shards(encoding.inner(), config, &strategy)
                         })
                         .await
