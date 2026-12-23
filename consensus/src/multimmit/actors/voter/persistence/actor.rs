@@ -478,6 +478,9 @@ where
         let span = checkpoint_span!(None, "multimmit.voter.checkpoint.store", origin);
         let write = span.clone();
         let tether = self.tether.clone();
+
+        // The store encodes the whole snapshot on this task, so it runs off the async workers. On
+        // io_uring a blocking task adds about 50 us to a write and sync that take milliseconds.
         let task = self
             .snapshot_tasks
             .child("checkpoint")
