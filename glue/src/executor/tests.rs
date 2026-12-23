@@ -51,6 +51,8 @@ use std::{
     time::Duration,
 };
 
+const CHECKPOINT_NAMESPACE: &[u8] = b"_COMMONWARE_GLUE_EXECUTOR_CHECKPOINT_TEST";
+
 /// A finalized input: an amount to add.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Input {
@@ -709,6 +711,32 @@ fn execution_sees_the_executed_chain_newest_first() {
 }
 
 #[test]
+fn restart_resumes_a_proofless_sync_at_height_zero() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let mut parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        parts.adder.reach = Reach::Ignore;
+        let genesis = Digested::<Total>::compute(parts.adder.genesis().await, &Sequential).await;
+        let (executor, _inbox, mailbox) = parts.start(&context).await;
+        assert!(mailbox.sync_to(genesis).await);
+        until(&context, || *parts.adder.synced.lock() == vec![0]).await;
+        executor.abort();
+        let _ = executor.await;
+        assert!(parts.adder.resumed.lock().is_empty());
+
+        // The persisted target takes precedence over the new start setting.
+        parts.checkpoint = false;
+        parts.adder.reach = Reach::Target;
+        let (_executor, _inbox, _mailbox) = parts.start(&context.child("restarted")).await;
+        until(&context, || !parts.adder.resumed.lock().is_empty()).await;
+        assert_eq!(*parts.adder.synced.lock(), vec![0, 0]);
+        assert_eq!(*parts.adder.resumed.lock(), vec![0]);
+    });
+}
+
+#[test]
 fn a_crash_before_recording_genesis_resumes_from_it() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts::default();
@@ -755,7 +783,7 @@ fn a_crash_before_recording_genesis_resumes_from_it_even_with_a_checkpoint_start
 #[test]
 fn restart_redelivers_unapplied_blocks_and_restores_the_proof_ahead_of_them() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut waiters = report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
@@ -885,7 +913,7 @@ fn a_dropped_acknowledgement_halts_the_executor() {
 #[test]
 fn ledger_reads_the_executed_chain_and_prunes_behind_applied() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut waiters = report(&mut inbox, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
@@ -927,7 +955,7 @@ fn ledger_reads_the_executed_chain_and_prunes_behind_applied() {
 #[test]
 fn restart_restores_the_newest_proof_and_its_pruning_boundary() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut waiters = report(&mut inbox, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
@@ -975,7 +1003,7 @@ fn restart_restores_the_newest_proof_and_its_pruning_boundary() {
 #[should_panic(expected = "stored checkpoint does not certify the retained block")]
 fn restore_rejects_a_proof_from_another_committee() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts {
             checkpoint: true,
             ..Parts::default()
@@ -985,7 +1013,7 @@ fn restore_rejects_a_proof_from_another_committee() {
         let proof = certificate(&schemes, 1, base.digest());
         assert!(mailbox.sync_to_with_proof(base, proof.encode()).await);
 
-        let other = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let other = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
         checkpoints
             .restore(&mut context, &other.schemes[0], &Sequential)
@@ -1003,7 +1031,7 @@ fn early_evidence_halts_before_the_executor_delivers_the_block(#[case] proof: bo
             participants,
             schemes,
             ..
-        } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let genesis = mailbox.block_at(Height::zero()).await.unwrap();
@@ -1119,7 +1147,7 @@ fn the_executor_rechecks_evidence_after_storage_before_delivery() {
 #[test]
 fn a_checkpoint_of_an_executed_block_that_diverges_halts_the_executor() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         report(&mut inbox, &[(1, 5)]);
@@ -1135,7 +1163,7 @@ fn a_checkpoint_of_an_executed_block_that_diverges_halts_the_executor() {
 type TestScheme = ed25519::Scheme<PublicKey>;
 type TestCheckpoints = Checkpoints<TestScheme, Total>;
 
-/// Returns a certificate of `digest` as checkpoint `checkpoint`, signed by a quorum of four.
+/// Returns a certificate of `digest` as checkpoint `checkpoint`, signed by three of the four validators.
 fn certificate(
     schemes: &[TestScheme],
     checkpoint: u64,
@@ -1228,7 +1256,7 @@ fn overflow_preserves_input_order_and_skips_abandoned_reads() {
 #[test]
 fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_heights() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
@@ -1314,7 +1342,7 @@ fn checkpoints_answer_once_the_block_is_executed() {
 #[test]
 fn certified_checkpoints_are_retained() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
@@ -1396,8 +1424,7 @@ fn checkpoint_start_executes_after_the_synced_block() {
 fn checkpoint_voting_starts_at_the_installed_base_even_after_restart() {
     for restart in [false, true] {
         deterministic::Runner::default().start(move |mut context| async move {
-            let Fixture { schemes, .. } =
-                ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+            let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
             let parts = Parts {
                 adder: Adder {
                     reach: Reach::Update,
@@ -1619,7 +1646,7 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
 #[test]
 fn join_progress_tracks_the_recorded_target_until_restart() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let mut parts = Parts {
             adder: Adder {
                 reach: Reach::Ignore,
@@ -2025,7 +2052,7 @@ fn a_floor_jump_after_the_base_redelivers_the_inputs_it_holds() {
 #[test]
 fn a_replayed_checkpoint_below_the_synced_base_is_ignored_after_restart() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts {
             checkpoint: true,
             ..Parts::default()
@@ -2065,7 +2092,7 @@ fn a_replayed_checkpoint_below_the_synced_base_is_ignored_after_restart() {
 #[test]
 fn a_target_above_the_synced_block_is_checked_once_executed() {
     deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, CHECKPOINT_NAMESPACE, 4);
         let parts = Parts {
             adder: Adder {
                 reach: Reach::Stale,

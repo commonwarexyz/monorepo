@@ -699,7 +699,7 @@ where
             height >= syncing.recorded,
             "state sync reached a block below a target it recorded"
         );
-        let (offered, proof) = self
+        let (offered, target) = self
             .store
             .entry(height)
             .await
@@ -711,6 +711,7 @@ where
             base.digest(),
             "state sync reached a block other than the one offered at its height"
         );
+        let proof = target.expect("state sync reached a locally executed block");
         self.store.install(height, proof.clone()).await;
         for request in mem::take(&mut self.restores) {
             self.restored(request, proof.clone().map(|proof| (base.clone(), proof)));
@@ -988,7 +989,7 @@ where
         // execution produces. A crash may lose any unsynced block, not only a suffix, so each
         // height is checked on its own.
         let archived_proof = match self.store.entry(height).await {
-            Some((archived, proof)) => {
+            Some((archived, target)) => {
                 assert_eq!(
                     Digested::<X::Block>::compute(archived, &self.strategy)
                         .await
@@ -996,7 +997,7 @@ where
                     block.digest(),
                     "execution is not deterministic, or diverges from a certified target"
                 );
-                proof
+                target.flatten()
             }
             None => {
                 self.store.put(&block, None).await;

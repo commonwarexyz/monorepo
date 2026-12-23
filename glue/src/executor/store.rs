@@ -33,8 +33,9 @@ const MATCHED: FixedBytes<1> = fixed_bytes!("01");
 /// The block at which state sync started the executed chain.
 const BASE: FixedBytes<1> = fixed_bytes!("02");
 
-/// Only sync targets carry proofs in the archive. A target and its proof must survive together.
-type Archived<B> = (Arc<B>, Option<Bytes>);
+/// The outer option marks a sync target, even at height zero. The inner option holds
+/// its proof when the caller supplied one.
+type Archived<B> = (Arc<B>, Option<Option<Bytes>>);
 
 /// The applied height, the installed base height, or a matched height with its certificate.
 type Cursor = (Height, Option<Bytes>);
@@ -141,47 +142,39 @@ where
                 Opened::Applied(Digested::compute(tip, strategy).await),
             );
         }
-        // Without an applied cursor, the archive holds the genesis block a crash left before
-        // recording it, or the blocks offered as sync targets, the newest of which resumes the
-        // sync.
+        // Resume an interrupted sync even if the caller now requests a genesis start.
         let archived = match store.archive().last_index() {
             Some(height) => {
-                let (block, proof) = store
+                let (block, target) = store
                     .entry(Height::new(height))
                     .await
                     .expect("archived block is retained");
                 let block = Digested::<B>::compute(block, strategy).await;
-                if proof.is_some() {
+                if target.is_some() {
                     return (store, Opened::Syncing(Some(block)));
                 }
                 Some(block)
             }
+            None if start == Start::Checkpoint => return (store, Opened::Syncing(None)),
             None => None,
         };
-        // A chain holding only genesis started from genesis before a crash, whatever the start now.
-        let from_genesis = archived
-            .as_ref()
-            .map_or_else(|| start == Start::Genesis, |block| block.height().is_zero());
-        match (from_genesis, archived) {
-            (true, archived) => {
-                let genesis = Digested::<B>::compute(genesis().await, strategy).await;
-                assert!(
-                    genesis.height().is_zero(),
-                    "genesis block must be at height zero"
-                );
-                match archived {
-                    None => store.put(&genesis, None).await,
-                    Some(archived) => assert_eq!(
-                        archived.digest(),
-                        genesis.digest(),
-                        "executed chain holds a block other than genesis without an applied cursor"
-                    ),
-                }
-                store.apply(Height::zero()).await;
-                (store, Opened::Applied(genesis))
-            }
-            (false, target) => (store, Opened::Syncing(target)),
+
+        // A crash can leave local genesis in the archive before its cursor is durable.
+        let genesis = Digested::<B>::compute(genesis().await, strategy).await;
+        assert!(
+            genesis.height().is_zero(),
+            "genesis block must be at height zero"
+        );
+        match archived {
+            None => store.put(&genesis, None).await,
+            Some(archived) => assert_eq!(
+                archived.digest(),
+                genesis.digest(),
+                "executed chain holds a block other than genesis without an applied cursor"
+            ),
         }
+        store.apply(Height::zero()).await;
+        (store, Opened::Applied(genesis))
     }
 
     const fn archive(&self) -> &prunable::Archive<T, E, B::Digest, Archived<B>> {
@@ -229,13 +222,13 @@ where
     }
 
     /// Buffers `block` at its height. A block already archived at that height is kept.
-    pub(super) async fn put(&mut self, block: &Digested<B>, proof: Option<Bytes>) {
+    pub(super) async fn put(&mut self, block: &Digested<B>, target: Option<Option<Bytes>>) {
         let archive = self.archive.take().expect("executed chain is open");
         let archive = archive
             .put(
                 block.height().get(),
                 block.digest(),
-                &(block.inner_shared(), proof),
+                &(block.inner_shared(), target),
             )
             .await
             .expect("failed to archive executed block");
@@ -295,7 +288,7 @@ where
 
     /// Persist a sync target and its proof as one archive entry.
     pub(super) async fn persist_target(&mut self, target: &Digested<B>, proof: Option<Bytes>) {
-        self.put(target, proof).await;
+        self.put(target, Some(proof)).await;
         self.sync_archive().await;
     }
 
