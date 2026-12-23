@@ -357,8 +357,8 @@ impl<K: Keys, I: Stream> crate::Receiver for Receiver<K, I> {
             .ok_or(Error::VerifyFailed)?;
         validate_record_body(body.as_ref(), self.max_message_size)?;
 
-        // Return one message and keep only the unread entries. A message alone in its record stays a
-        // view of the frame. A view into a packed record would keep the other messages alive.
+        // Return one message and keep only the unread entries. A view into a packed record would keep
+        // its other messages alive, so those leave as copies.
         let mut message = pop_pending_message(&mut body);
         if !body.is_empty() {
             message = IoBuf::copy_from_slice(message.as_ref());
