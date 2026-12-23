@@ -217,6 +217,36 @@ fn parked_callers_have_separate_key_fanout_and_custody_budgets() {
 }
 
 #[test]
+fn a_full_hot_cache_answers_a_subscription_with_one_read() {
+    runner(64).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 64, 1).await;
+        let first = harness.script.certify([2, 0]).blocks[0].clone();
+        let later = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+
+        // One acknowledgement is held, so the next block stays pinned in a cache of one.
+        let size = first[1].encode_size();
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_hot_bytes = NZUsize!(size);
+        harness.limits.max_pending_acks = NZUsize!(1);
+        harness.applications[0].set_auto(false);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        mailbox.put_block(Arc::clone(&later)).await.unwrap();
+        harness.script.stage(&mailbox, 0).await;
+        harness.script.prove(&mailbox, 0);
+        harness.wait_delivered(0, 1).await;
+        harness.settle(Duration::from_millis(100)).await;
+
+        let turns = counter(&context, "ledger_turns_total");
+        let mut subscription = Box::pin(mailbox.subscribe_block(later.reference()));
+        assert!(futures::poll!(&mut subscription).is_pending());
+        harness.settle(Duration::from_millis(100)).await;
+        assert_eq!(subscription.now_or_never().unwrap().unwrap(), later);
+        assert!(counter(&context, "ledger_turns_total") - turns < 5);
+    });
+}
+
+#[test]
 fn canceling_a_missing_fetch_returns_its_last_credit() {
     runner(47).start(|context| async move {
         let mut harness = Harness::new(context, 47, 2).await;
