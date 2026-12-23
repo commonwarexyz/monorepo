@@ -1108,6 +1108,8 @@ journaled DA reservations independently. The [properties guide] lists additional
 
 - **Identity.** Check an L-QC against its certificate ID, a record against its commitment,
   and a block against its complete `BlockRef`. A body digest alone cannot identify a block.
+  A reference authenticates everything except the epoch and chain a copy is labelled with, so
+  relabel each copy from the broadcast buffer or a peer as its reader names it.
 - **Delivery.** The target L-QC, connected records from the acknowledged cut, path from the
   authenticated tip, and body must be durable before dispatch. A placement hint or local
   finality observation alone cannot authorize delivery.

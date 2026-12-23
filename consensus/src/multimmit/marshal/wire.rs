@@ -19,7 +19,7 @@ use crate::{
         ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
         artifact_digest,
     },
-    types::View,
+    types::{Epoch, View},
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
@@ -198,9 +198,11 @@ pub(crate) fn encode_blocks<H: Hasher, B: Body<H>>(blocks: &[Block<H, B>]) -> By
 
 /// Decodes and authenticates blocks answering a request for `len` blocks from `head`.
 ///
-/// Returns the blocks newest first: a non-empty, parent-linked prefix ending at `head`.
+/// Returns the blocks newest first, as `epoch` names them: a non-empty, parent-linked prefix
+/// ending at `head`.
 pub(crate) fn decode_blocks<H: Hasher, B: Body<H>>(
     mut bytes: Bytes,
+    epoch: Epoch,
     head: BlockRef<H::Digest>,
     len: NonZeroU16,
     codec: &B::Cfg,
@@ -210,9 +212,7 @@ pub(crate) fn decode_blocks<H: Hasher, B: Body<H>>(
     let mut expected = head;
     for _ in 0..count {
         let block = Arc::new(TransactionBlock::<H, B>::read_cfg(&mut bytes, codec).ok()?);
-        if block.reference() != expected {
-            return None;
-        }
+        let block = block.labelled(epoch, expected)?;
         expected = block.header().parent_ref();
         blocks.push(block);
     }
@@ -352,6 +352,7 @@ pub(crate) mod fuzz {
         Key, MAX_BLOCKS, Proof, Records, authenticate_records, decode_blocks, encode_blocks,
     };
     use crate::{
+        Epochable as _,
         multimmit::{
             fuzz::ByteSchedule,
             mocks::FnDsa,
@@ -369,6 +370,9 @@ pub(crate) mod fuzz {
     use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256::Digest as D};
     use core::{fmt::Debug, num::NonZeroU16};
     use std::sync::Arc;
+
+    /// Epoch of the reader and of every linked block.
+    const EPOCH: Epoch = Epoch::new(7);
 
     /// A small opaque body.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,14 +440,9 @@ pub(crate) mod fuzz {
         for i in 1..=count {
             let body = Body(schedule.take::<8>().to_vec());
             let height = Height::new(i as u64);
-            let header = TransactionBlockHeader::new(
-                Epoch::new(7),
-                ChainId::new(0),
-                height,
-                parent,
-                body.digest(),
-            )
-            .unwrap();
+            let header =
+                TransactionBlockHeader::new(EPOCH, ChainId::new(0), height, parent, body.digest())
+                    .unwrap();
             let block = Arc::new(TransactionBlock::<Sha256, Body>::new(header, body).unwrap());
             let tips = vec![
                 block.reference(),
@@ -462,7 +461,7 @@ pub(crate) mod fuzz {
         let prefix = 1 + schedule.index() % count;
         let bytes = encode_blocks(&blocks[..prefix]);
         assert_eq!(
-            decode_blocks::<Sha256, Body>(bytes, head, len, &()).unwrap(),
+            decode_blocks::<Sha256, Body>(bytes, EPOCH, head, len, &()).unwrap(),
             blocks[..prefix]
         );
         let valid = authenticate_records::<Sha256>(records[..prefix].to_vec(), history).unwrap();
@@ -471,7 +470,9 @@ pub(crate) mod fuzz {
         let other = (index + 1 + schedule.index() % (count - 1)) % count;
         blocks[index] = blocks[other].clone();
         records[index] = records[other].clone();
-        assert!(decode_blocks::<Sha256, Body>(encode_blocks(&blocks), head, len, &()).is_none());
+        assert!(
+            decode_blocks::<Sha256, Body>(encode_blocks(&blocks), EPOCH, head, len, &()).is_none()
+        );
         let wire = super::encode(&Records::Records(records));
         let Records::Records(decoded) = Records::<D>::decode_cfg(wire, config).unwrap() else {
             unreachable!()
@@ -489,14 +490,13 @@ pub(crate) mod fuzz {
         let Ok(first) = TransactionBlock::<Sha256, Body>::read_cfg(&mut peek, &()) else {
             return;
         };
-        let head = first.reference();
+        let (epoch, head) = (first.header().epoch(), first.reference());
         let lens = [count, usize::from(MAX_BLOCKS)];
         for len in lens {
             let len = NonZeroU16::new(len as u16)
                 .expect("lengths must be positive and at most MAX_BLOCKS");
-            let Some(blocks) =
-                decode_blocks::<Sha256, Body>(Bytes::copy_from_slice(input), head, len, &())
-            else {
+            let decode = |bytes| decode_blocks::<Sha256, Body>(bytes, epoch, head, len, &());
+            let Some(blocks) = decode(Bytes::copy_from_slice(input)) else {
                 continue;
             };
             assert!(!blocks.is_empty() && blocks.len() <= usize::from(len.get()));
@@ -504,7 +504,11 @@ pub(crate) mod fuzz {
             for pair in blocks.windows(2) {
                 assert_eq!(pair[0].header().parent_ref(), pair[1].reference());
             }
-            assert_eq!(encode_blocks(&blocks).as_ref(), input);
+
+            // Whatever labels the input carried, the blocks bear the reader's and stay the same
+            // when served again.
+            assert!(blocks.iter().all(|block| block.header().epoch() == epoch));
+            assert_eq!(decode(encode_blocks(&blocks)).unwrap(), blocks);
         }
     }
 
@@ -577,13 +581,15 @@ mod tests {
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
     use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest as D};
 
+    const EPOCH: Epoch = Epoch::new(1);
+
     fn chain(len: u64) -> Vec<Block<Sha256, TestBody>> {
         let mut parent = Sha256::hash(&[b"genesis"]);
         (1..=len)
             .map(|height| {
                 let body = TestBody::new(Sha256::hash(&[b"app"]), Height::new(height), 0);
                 let header = TransactionBlockHeader::new(
-                    Epoch::new(1),
+                    EPOCH,
                     ChainId::new(2),
                     Height::new(height),
                     parent,
@@ -634,54 +640,57 @@ mod tests {
         let blocks = chain(4);
         let newest_first = blocks.iter().rev().cloned().collect::<Vec<_>>();
         let head = newest_first[0].reference();
-        let len = NonZeroU16::new(4).unwrap();
-        let encoded = encode_blocks::<Sha256, TestBody>(&newest_first);
+        let decode = |bytes, epoch, head, len| {
+            let len = NonZeroU16::new(len).unwrap();
+            decode_blocks::<Sha256, TestBody>(bytes, epoch, head, len, &())
+        };
+        let encoded = encode_blocks(&newest_first);
         assert_eq!(
-            decode_blocks::<Sha256, TestBody>(encoded.clone(), head, len, &()),
+            decode(encoded.clone(), EPOCH, head, 4),
             Some(newest_first.clone())
         );
 
         // A prefix is accepted, but more blocks than requested are not.
-        let prefix = encode_blocks::<Sha256, TestBody>(&newest_first[..2]);
-        assert_eq!(
-            decode_blocks::<Sha256, TestBody>(prefix, head, len, &()).map(|b| b.len()),
-            Some(2)
-        );
-        assert!(
-            decode_blocks::<Sha256, TestBody>(
-                encoded.clone(),
-                head,
-                NonZeroU16::new(3).unwrap(),
-                &()
-            )
-            .is_none()
-        );
+        let prefix = encode_blocks(&newest_first[..2]);
+        assert_eq!(decode(prefix, EPOCH, head, 4).map(|b| b.len()), Some(2));
+        assert!(decode(encoded.clone(), EPOCH, head, 3).is_none());
+
+        // A reader takes the same blocks under its own label, whichever one the server sent. No
+        // earlier epoch has them.
+        let slot = ChainId::new(0);
+        let relabel = |blocks: &[Block<Sha256, TestBody>], epoch, chain| {
+            blocks
+                .iter()
+                .map(|block| {
+                    let header = block.header().carry(epoch, chain).unwrap();
+                    Arc::new(TransactionBlock::new(header, block.body().clone()).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let carried = relabel(&newest_first, EPOCH.next(), slot);
+        let elsewhere = relabel(&newest_first, Epoch::new(9), ChainId::new(5));
+        for sent in [&newest_first, &carried, &elsewhere] {
+            let sent = encode_blocks(sent);
+            assert_eq!(
+                decode(sent.clone(), EPOCH, head, 4),
+                Some(newest_first.clone())
+            );
+            let head = carried[0].reference();
+            assert_eq!(
+                decode(sent.clone(), EPOCH.next(), head, 4),
+                Some(carried.clone())
+            );
+            assert!(decode(sent, Epoch::zero(), head, 4).is_none());
+        }
 
         // Another head, a gap, trailing bytes, or no blocks at all are rejected.
-        assert!(
-            decode_blocks::<Sha256, TestBody>(
-                encoded.clone(),
-                newest_first[1].reference(),
-                len,
-                &()
-            )
-            .is_none()
-        );
-        let gapped =
-            encode_blocks::<Sha256, TestBody>(&[newest_first[0].clone(), newest_first[2].clone()]);
-        assert!(decode_blocks::<Sha256, TestBody>(gapped, head, len, &()).is_none());
+        assert!(decode(encoded.clone(), EPOCH, newest_first[1].reference(), 4).is_none());
+        let gapped = encode_blocks(&[newest_first[0].clone(), newest_first[2].clone()]);
+        assert!(decode(gapped, EPOCH, head, 4).is_none());
         let mut trailing = encoded.to_vec();
         trailing.push(0);
-        assert!(decode_blocks::<Sha256, TestBody>(trailing.into(), head, len, &()).is_none());
-        assert!(
-            decode_blocks::<Sha256, TestBody>(
-                encode_blocks::<Sha256, TestBody>(&[]),
-                head,
-                len,
-                &()
-            )
-            .is_none()
-        );
+        assert!(decode(trailing.into(), EPOCH, head, 4).is_none());
+        assert!(decode(encode_blocks::<Sha256, TestBody>(&[]), EPOCH, head, 4).is_none());
     }
 
     #[test]
