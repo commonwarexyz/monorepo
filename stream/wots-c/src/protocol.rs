@@ -381,13 +381,13 @@ mod tests {
 
             // Packing must preserve order and empty entries.
             let batch: Vec<&[u8]> = vec![b"one", b"", b"two", b"three", b"four"];
-            d_tx.send_many(batch.clone()).await.unwrap();
+            d_tx.send_many(batch.clone(), u32::MAX).await.unwrap();
             for expected in batch {
                 assert_eq!(l_rx.recv().await.unwrap().coalesce().as_ref(), expected);
             }
 
             // An empty batch must add no message to the stream.
-            d_tx.send_many(Vec::<&[u8]>::new()).await.unwrap();
+            d_tx.send_many(Vec::<&[u8]>::new(), u32::MAX).await.unwrap();
             d_tx.send(b"after-empty-batch".as_slice()).await.unwrap();
             assert_eq!(
                 l_rx.recv().await.unwrap().coalesce().as_ref(),

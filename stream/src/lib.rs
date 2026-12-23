@@ -410,17 +410,23 @@ commonware_macros::stability_scope!(BETA {
 
         /// Sends messages in order, preserving each message's boundary.
         ///
-        /// An empty batch succeeds without sending data.
+        /// `limit` is a message limit the peer is known to accept, which can be lower than the
+        /// connection's own. An implementation may pack several messages into one record only if a
+        /// receiver with that limit accepts the record. `limit` rejects no message. One that
+        /// exceeds it shares no record.
         ///
-        /// Implementations may pack a batch into one record. A receiver with a limit of `L` bytes
-        /// must accept that record if the messages, counting 5 extra bytes for each, total at most
-        /// `L`. A larger batch may be rejected even if every message fits.
-        fn send_many<I>(&mut self, messages: I) -> impl Future<Output = Result<(), Self::Error>> + Send
+        /// An empty batch succeeds without sending data.
+        fn send_many<I>(
+            &mut self,
+            messages: I,
+            limit: u32,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send
         where
             I: IntoIterator + Send,
             I::Item: Into<IoBufs> + Send,
             I::IntoIter: Send,
         {
+            let _ = limit;
             async move {
                 for message in messages {
                     self.send(message).await?;
