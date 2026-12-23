@@ -1228,6 +1228,7 @@ pub(super) mod tests {
             raw_bytes,
             required_containers: 2,
             degraded_network: false,
+            degraded_victim: N4F0C4.n as usize - 1,
             configuration: N4F0C4,
             term_length: TermLength::ONE,
             optimistic_views: commonware_consensus::types::ViewDelta::zero(),

@@ -230,6 +230,7 @@ fn input(row: &Row) -> FuzzInput {
         slow_certifiers: false,
         handoff: row.handoff,
         degraded_network: false,
+        degraded_victim: configuration.n as usize - 1,
         configuration,
         partition,
         strategy: StrategyChoice::AnyScope,

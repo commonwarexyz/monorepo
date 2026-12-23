@@ -21,10 +21,10 @@
 //!   it lasts 1 to 5 s, and the heal would release clogs drawn over 30 s
 //!   before most of them start;
 //! - the Byzantine nodes are persistent faults; a cut makes every node
-//!   [`Fault::Partitioned`] and degraded links make the last node
-//!   [`Fault::Slowed`] until GST; the clogs and slow links go through
-//!   [`FaultEnvelope::admit`], the clogs until their end or GST, the slow links
-//!   until GST.
+//!   [`Fault::Partitioned`] and degraded links make the victim
+//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`] until GST; the clogs
+//!   and slow links go through [`FaultEnvelope::admit`], the clogs until their
+//!   end or GST, the slow links until GST.
 //!
 //! The Standard runner then heals at GST and opens the budget's measured
 //! window ([`open_window`]), which panics if a temporary fault is still
@@ -174,7 +174,12 @@ pub(crate) fn prepare(
         }
     }
     if input.degraded_links_active() {
-        grant(&mut budget, n - 1, Fault::Slowed, temporary(gst));
+        grant(
+            &mut budget,
+            input.degraded_victim,
+            Fault::Slowed,
+            temporary(gst),
+        );
     }
     envelope.fit_clogs(gst);
     envelope.admit(

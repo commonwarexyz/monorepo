@@ -540,6 +540,7 @@ fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
         slow_certifiers: false,
         handoff,
         degraded_network: false,
+        degraded_victim: N4F0C4.n as usize - 1,
         configuration: N4F0C4,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,

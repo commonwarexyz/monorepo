@@ -182,7 +182,6 @@ pub(crate) fn start_standard<P: simplex::Simplex>(
     let byzantine = (input.configuration.faults > 0).then_some(0);
     let term_length = P::effective_term_length(input.term_length);
     let links = input.clone();
-    let n = participants.len();
     Runner::start(
         hook,
         context,
@@ -197,7 +196,7 @@ pub(crate) fn start_standard<P: simplex::Simplex>(
             epoch: Epoch::new(EPOCH),
             relay: Some(relay.clone()),
             oracle: oracle.clone(),
-            base_link: Box::new(move |from, to| continuation::standard_link(&links, n, from, to)),
+            base_link: Box::new(move |from, to| continuation::standard_link(&links, from, to)),
         },
         P::elector(term_length, input.optimistic_views),
     )
@@ -363,6 +362,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: configuration.n as usize - 1,
             strategy: StrategyChoice::AnyScope,
             mailbox_size: DEFAULT_MAILBOX_SIZE,
             forwarding: ForwardPolicy::Disabled,

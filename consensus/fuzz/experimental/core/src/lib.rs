@@ -233,7 +233,8 @@ pub const N7F0C7: Configuration = Configuration::new(7, 0, 7);
 /// 7 nodes, 5 faulty, 2 correct (adversarial majority, no liveness)
 pub const N7F5C2: Configuration = Configuration::new(7, 5, 2);
 
-/// The link a degraded network gives every edge of its last participant.
+/// The link a degraded network gives every edge of its victim
+/// ([`FuzzInput::degraded_victim`]).
 pub fn degraded_link() -> Link {
     Link {
         latency: Duration::from_millis(50),
@@ -242,44 +243,48 @@ pub fn degraded_link() -> Link {
     }
 }
 
-/// Degrades the links of the last participant (the victim): each directed edge
-/// between it and a peer that `baseline` has and `partition` (the cut active
-/// now, if any) leaves connected gets [`degraded_link`], through [`slow::link`].
+/// Degrades the links of participant `victim`: each directed edge between it
+/// and a peer that `baseline` has and `partition` (the cut active now, if any)
+/// leaves connected gets [`degraded_link`], through [`slow::link`].
+///
+/// # Panics
+///
+/// Panics if `victim` is not an index of `participants`.
 pub async fn setup_degraded_network<P: Array, E: Clock>(
     oracle: &Oracle<P, E>,
     participants: &[P],
+    victim: usize,
     baseline: &BaselineTopology,
     partition: Option<&SetPartition>,
 ) {
-    let Some(victim) = participants.last() else {
-        return;
-    };
-    let victim_idx = participants.len() - 1;
+    let victim_key = participants
+        .get(victim)
+        .expect("the degraded victim is a participant");
     let degraded = degraded_link();
     let linked = |sender: usize, receiver: usize| {
         baseline.contains(sender, receiver)
             && partition.is_none_or(|p| p.connected(sender, receiver))
     };
     for (peer_idx, peer) in participants.iter().enumerate() {
-        if peer_idx == victim_idx {
+        if peer_idx == victim {
             continue;
         }
-        if linked(victim_idx, peer_idx) {
+        if linked(victim, peer_idx) {
             utils::set_link(
                 oracle,
-                victim.clone(),
+                victim_key.clone(),
                 peer.clone(),
-                slow::link(victim_idx, peer_idx, &degraded),
+                slow::link(victim, peer_idx, &degraded),
             )
             .await
             .unwrap();
         }
-        if linked(peer_idx, victim_idx) {
+        if linked(peer_idx, victim) {
             utils::set_link(
                 oracle,
                 peer.clone(),
-                victim.clone(),
-                slow::link(peer_idx, victim_idx, &degraded),
+                victim_key.clone(),
+                slow::link(peer_idx, victim, &degraded),
             )
             .await
             .unwrap();
@@ -468,6 +473,10 @@ pub struct FuzzInput {
     /// proposal whose parent is not yet certified.
     pub handoff: Handoff<()>,
     pub degraded_network: bool,
+    /// The participant whose links a degraded network degrades
+    /// ([`setup_degraded_network`]). An honest node in a valid configuration;
+    /// the last node (`n - 1`) for inputs that do not draw it.
+    pub degraded_victim: usize,
     pub configuration: Configuration,
     pub partition: Partition,
     pub strategy: StrategyChoice,
@@ -569,7 +578,7 @@ impl Arbitrary<'_> for HarshFuzzInput {
 
 impl FuzzInput {
     /// Whether the run has degraded links ([`degraded_link`] on every edge of
-    /// its last participant): `degraded_network` on a connected network. The
+    /// [`Self::degraded_victim`]): `degraded_network` on a connected network. The
     /// one predicate for network setup, GST and fault-budget admission.
     pub fn degraded_links_active(&self) -> bool {
         self.degraded_network && self.partition.is_connected()
@@ -766,6 +775,7 @@ impl FuzzInput {
             partition,
             configuration,
             degraded_network,
+            degraded_victim: configuration.n as usize - 1,
             required_containers,
             term_length,
             optimistic_views,
@@ -905,7 +915,14 @@ pub async fn setup_network_with_keys<P: simplex::Simplex>(
 
     if input.degraded_links_active() {
         let baseline = BaselineTopology::full_mesh(participants.len(), &link);
-        setup_degraded_network(&oracle, &participants, &baseline, None).await;
+        setup_degraded_network(
+            &oracle,
+            &participants,
+            input.degraded_victim,
+            &baseline,
+            None,
+        )
+        .await;
     }
 
     (oracle, participants, schemes, registrations)
@@ -3897,6 +3914,27 @@ mod tests {
             assert!(input.tape.is_empty());
             assert!(input.raw_bytes.is_empty());
             assert!(input.runtime_tape().is_empty());
+        }
+    }
+
+    /// The positional decoder draws no victim: every input names the last node,
+    /// the one the degraded links always had.
+    #[test]
+    fn the_decoder_names_the_last_node_as_the_degraded_victim() {
+        use rand::Rng as _;
+
+        let mut rng = commonware_utils::test_rng();
+        for polarity in POLARITIES {
+            for len in 0..=64 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = decode(&bytes, polarity);
+                assert_eq!(
+                    input.degraded_victim,
+                    input.configuration.n as usize - 1,
+                    "{polarity:?}: {bytes:?}"
+                );
+            }
         }
     }
 

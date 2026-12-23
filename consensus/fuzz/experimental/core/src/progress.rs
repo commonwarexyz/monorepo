@@ -788,7 +788,14 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                 // {{0, 1, 3}, {2}}
                 let cut = SetPartition::n4(2);
                 apply_partition_over_topology(&oracle, &participants, &baseline, Some(&cut)).await;
-                setup_degraded_network(&oracle, &participants, &baseline, Some(&cut)).await;
+                setup_degraded_network(
+                    &oracle,
+                    &participants,
+                    participants.len() - 1,
+                    &baseline,
+                    Some(&cut),
+                )
+                .await;
                 slow::start(
                     &context,
                     &oracle,
@@ -828,7 +835,14 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
             // {{0, 1, 3}, {2}}: cuts the victim, 3, from 2.
             let cut = SetPartition::n4(2);
             apply_partition_over_topology(&oracle, &participants, &baseline, Some(&cut)).await;
-            setup_degraded_network(&oracle, &participants, &baseline, Some(&cut)).await;
+            setup_degraded_network(
+                &oracle,
+                &participants,
+                participants.len() - 1,
+                &baseline,
+                Some(&cut),
+            )
+            .await;
             for (sender, receiver, linked) in [
                 (3, 0, true),
                 (0, 3, true),
@@ -844,6 +858,40 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                 assert_eq!(had, linked, "{sender} -> {receiver}");
             }
         });
+    }
+
+    /// The degraded links go to every edge of the named victim, which need not
+    /// be the last node, and to no other edge.
+    #[test]
+    fn degraded_links_follow_the_named_victim() {
+        let victim = 1;
+        let calls = Slowed {
+            inner: (),
+            plan: every_pair_slowed(),
+        }
+        .run(|()| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let baseline = BaselineTopology::full_mesh(4, &default_link());
+                let (oracle, participants, _, _registrations) = setup_baseline_network::<
+                    SimplexCertificateMock,
+                >(
+                    &mut context, N4F1C3, &baseline
+                )
+                .await;
+                setup_degraded_network(&oracle, &participants, victim, &baseline, None).await;
+                slow::log()
+            })
+        });
+        let degraded: std::collections::BTreeSet<_> = calls
+            .iter()
+            .filter(|call| call.success_rate == degraded_link().success_rate)
+            .map(|call| (call.sender, call.receiver))
+            .collect();
+        let expected: std::collections::BTreeSet<_> = (0..4)
+            .filter(|peer| *peer != victim)
+            .flat_map(|peer| [(victim, peer), (peer, victim)])
+            .collect();
+        assert_eq!(degraded, expected);
     }
 
     /// In a run whose slow links start after a lead-in, the heal under either

@@ -734,7 +734,14 @@ where
         *cut.lock() = Some(input.partition.clone());
     }
     if input.degraded_links_active() {
-        setup_degraded_network(oracle, participants, baseline, initial.as_ref()).await;
+        setup_degraded_network(
+            oracle,
+            participants,
+            input.degraded_victim,
+            baseline,
+            initial.as_ref(),
+        )
+        .await;
     }
     slow::start(
         context,
@@ -5334,6 +5341,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: N4F0C4.n as usize - 1,
             configuration: N4F0C4,
             partition: Partition::Connected,
             strategy: StrategyChoice::AnyScope,
@@ -7796,6 +7804,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Vote(()),
             degraded_network: false,
+            degraded_victim: N4F1C3.n as usize - 1,
             configuration: N4F1C3,
             partition: Partition::Adaptive(Vec::new()),
             strategy: StrategyChoice::SmallScope {
@@ -8188,6 +8197,7 @@ mod tests {
             slow_certifiers: true,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: N4F1C3.n as usize - 1,
             strategy: StrategyChoice::AnyScope,
             mailbox_size: DEFAULT_MAILBOX_SIZE,
             forwarding: ForwardPolicy::Disabled,
