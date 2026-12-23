@@ -331,7 +331,6 @@ impl X86V4C for EmulatedX86V4C {
         value.map(|v| u64::from(v.leading_zeros()))
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn zero_upper(self) {}
 }
