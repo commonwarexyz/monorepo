@@ -26,6 +26,7 @@ use commonware_cryptography_ml_kem::MlKem1024;
 use commonware_cryptography_slh_dsa::{self as slh_dsa, SlhDsaSha2_128f};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
+use commonware_parallel::Sequential;
 use commonware_stream::{
     Entry as _, SakeSips, cups,
     sake::{self, Sake},
@@ -147,7 +148,12 @@ impl Keys {
             .with::<Sha3_256>(self.rekeyed.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024)
             .with::<Blake3>(self.slh_dsa.clone(), Authentication::<Chains>::default());
-        Handshake::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
+        Handshake::new(Sake::new(
+            identity,
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+            Sequential,
+        ))
     }
 }
 

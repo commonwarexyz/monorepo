@@ -30,6 +30,7 @@
 //!     handshake::sake::authentication::Authentication,
 //! };
 //! use commonware_cryptography_slh_dsa::{PrivateKey, PublicKey, SlhDsaSha2_128f};
+//! use commonware_parallel::Sequential;
 //! use commonware_stream::{Entry as _, SakeSips, cups, sake::{self, Identity, Sake}};
 //! use commonware_stream_wots_c::Chains;
 //! use commonware_utils::ordered::{Map, Set};
@@ -44,7 +45,7 @@
 //!     let identity = Identity::new(old.public_key())
 //!         .with::<Blake3>(old, sake::X25519)
 //!         .with::<Sha3_256>(new, Authentication::<Chains>::default());
-//!     let sake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+//!     let sake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10), Sequential);
 //!     let upgrader = SakeSips::<_, ChaCha20Poly1305, Chains>::new(sake);
 //!
 //!     // Each entry covers a whole peer set.

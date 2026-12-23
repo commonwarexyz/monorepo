@@ -25,6 +25,7 @@ pub enum TimeoutError<E> {
 ///
 /// ```
 /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519::PrivateKey};
+/// use commonware_parallel::Sequential;
 /// use commonware_stream::{
 ///     SakeCups,
 ///     sake::{self, Identity, Sake},
@@ -40,6 +41,7 @@ pub enum TimeoutError<E> {
 ///             Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
 ///             Duration::from_secs(5),
 ///             Duration::from_secs(10),
+///             Sequential,
 ///         ),
 ///     ),
 ///     NZDuration!(Duration::from_secs(5)),
