@@ -66,7 +66,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             reports: self.retention_floor(),
         };
         let durable = &self.durable;
-        let unread = self.views.retire(floors, |id| durable.pins_vqc(id));
+        let finality = &self.finality;
+        let unread = self.views.retire(floors, |id| {
+            durable.pins_vqc(id) || finality.pins_vqc(ArtifactId::new(id.get()))
+        });
         self.finality.retire_proofs_through(finality_floor);
         self.forget_vqcs(unread);
         Ok(())
@@ -88,9 +91,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let floor = self.parent_floor();
         while let Some(view) = self.views.take_changed_parents() {
             let durable = &self.durable;
-            let unread = self
-                .views
-                .bound_parents(view, floor, |id| durable.pins_vqc(id));
+            let finality = &self.finality;
+            let unread = self.views.bound_parents(view, floor, |id| {
+                durable.pins_vqc(id) || finality.pins_vqc(ArtifactId::new(id.get()))
+            });
             self.forget_vqcs(unread);
         }
     }
