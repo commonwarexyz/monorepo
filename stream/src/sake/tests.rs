@@ -263,6 +263,7 @@ fn test_v2_rehashed_claim_fails_signature<H: Hasher>(#[case] _dialer: PhantomDat
         dialed.handshake().clone(),
         listener.handshake,
         vec![accepted.handshake().clone()],
+        0,
         |prelude| {
             let claim = Claim {
                 scheme: 7,
@@ -495,6 +496,7 @@ fn test_a_relay_cannot_change_the_scheme() {
         Suite::named::<_, _, Blake3>(key(1), X25519, 7),
         multi(label(1), 1, &kinds),
         vec![scheme(3), scheme(7)],
+        0,
         |prelude| {
             assert_eq!(prelude[Name::SIZE], 7);
             prelude[Name::SIZE] = 3;
@@ -642,11 +644,11 @@ fn test_v2_claim_ignores_a_keyed_suite_that_cannot_resolve() {
 
 /// Wraps a signer and counts the `Syn`s it is asked to check.
 struct Counting {
-    inner: Arc<dyn Mode>,
+    inner: Arc<dyn Mode<Secret>>,
     listens: Arc<AtomicUsize>,
 }
 
-impl Mode for Counting {
+impl Mode<Secret> for Counting {
     fn key(&self) -> &Key {
         self.inner.key()
     }
@@ -672,7 +674,7 @@ impl Mode for Counting {
         rng: &mut dyn CryptoRng,
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
-    ) -> (IoBuf, DialEnd) {
+    ) -> (IoBuf, DialEnd<Secret>) {
         self.inner.dial(rng, session, key)
     }
 
@@ -682,7 +684,7 @@ impl Mode for Counting {
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
-    ) -> Result<(ListenEnd, IoBuf), Error> {
+    ) -> Result<(ListenEnd<Secret>, IoBuf), Error> {
         self.listens.fetch_add(1, Ordering::Relaxed);
         self.inner.listen(rng, session, key, syn)
     }
@@ -1095,7 +1097,7 @@ fn test_key_hash<H: Hasher>(#[case] _hasher: PhantomData<H>) {
     assert_ne!(expected, hash(Framing::V0));
 
     // Register the same key as a held signer and as a peer under a named entry.
-    let identity = Identity::new(0u64).with::<H>(signer, X25519);
+    let identity: Identity<_> = Identity::new(0u64).with::<H>(signer, X25519);
     let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
     let suite = sake.named::<_, _, H>(X25519, 7).suite(&key);
     let mode = sake.identity().default_signer(&suite.id).unwrap();
@@ -1251,6 +1253,7 @@ fn test_a_relay_cannot_change_a_key_hash(
         labeled(1, 7),
         listener,
         vec![labeled(0, 7), labeled(10, 7)],
+        0,
         move |prelude| {
             assert_eq!(prelude.len(), Name::SIZE + 65);
             assert_eq!(prelude[..Name::SIZE], *label(0).encode());
@@ -1263,6 +1266,32 @@ fn test_a_relay_cannot_change_a_key_hash(
     );
     assert_rejected(outcome);
     assert_eq!(checked.load(Ordering::Relaxed), 1);
+}
+
+/// Checks that the listener verifies the dialer's confirmation. The signatures of a replayed `Syn`
+/// are valid, so only this check shows that the dialer holds the shared secret of this session.
+#[rstest]
+#[case::keyed(key(0), key(1), keyed(V1), keyed(V1))]
+#[case::named(label(0), label(1), labeled(1, 7), labeled(0, 7))]
+fn test_listener_rejects_a_changed_confirmation(
+    #[case] dialer: Name,
+    #[case] listener: Name,
+    #[case] dialed: Suite,
+    #[case] accepted: Suite,
+) {
+    let (_, listened) = relayed(
+        holding(dialer, &[0]),
+        listener.clone(),
+        dialed,
+        holding(listener, &[1]),
+        vec![accepted],
+        2,
+        |ack| ack[0] ^= 1,
+    );
+    assert!(matches!(
+        listened,
+        Err(Error::HandshakeError(HandshakeError::InvalidConfirmation))
+    ));
 }
 
 /// Checks that a dialer that holds two keys authenticates with the one its own suite names and
@@ -1621,6 +1650,7 @@ fn relay(relay: Relay) -> Outcome<(), Name> {
         toward,
         stock(listener, 1),
         vec![from],
+        0,
         rewrite,
     );
     (
@@ -1947,9 +1977,7 @@ mod ml_kem_tests {
             let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
 
             // Send the name and the prefix of the Syn, and keep the channel open.
-            send_handshake_frame(&mut dialer_sink, key(0))
-                .await
-                .unwrap();
+            send_claim(&mut dialer_sink, &key(0), None).await.unwrap();
             let size = Syn::<ed25519::Signature, MlKem768>::SIZE;
             dialer_sink
                 .send(IoBuf::from(UInt(frame_size(size)).encode()))
@@ -2245,7 +2273,7 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     type MlDsa = ml_dsa::PrivateKey<ml_dsa::MlDsa65>;
     let ed25519_signer = ed25519::PrivateKey::from_seed(0);
     let ml_dsa_signer = MlDsa::from_seed(0);
-    let identity = Identity::new(label(0));
+    let identity: Identity<_> = Identity::new(label(0));
     let identity = if ml_dsa_first {
         identity
             .with::<Blake3>(ml_dsa_signer.clone(), X25519)
