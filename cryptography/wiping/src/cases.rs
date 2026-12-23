@@ -6,7 +6,7 @@
 //! Each case also needs the call without its scrub, to show how much the scrub has to cover. A
 //! hasher supplies the size of its scrub, so [Bare] can replace it. A call with a constant size
 //! cannot do that. Its crate keeps the work in an unscrubbed function and exports that function
-//! under its test feature `fuzz`. The shipped call then has no branch that turns the scrub off.
+//! under a test feature such as `fuzz`. The shipped call then has no branch that turns the scrub off.
 //!
 //! A case wipes an output in the place where the call returned it. Passing the output to a function
 //! such as [drop] would move it and leave a copy in the frame of the case.
