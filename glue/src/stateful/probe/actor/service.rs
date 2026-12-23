@@ -1,8 +1,11 @@
-use crate::stateful::probe::{mailbox::Message, sample, wire};
+use crate::stateful::probe::{mailbox::Message, wire};
 use commonware_actor::mailbox::Receiver as ActorReceiver;
 use commonware_codec::{Encode, ReadExt as _};
 use commonware_consensus::simplex::{
-    marshal::core::{Mailbox as MarshalMailbox, Variant},
+    marshal::{
+        Identifier,
+        core::{Mailbox as MarshalMailbox, Variant},
+    },
     scheme::CertificateVerifier,
     types::Finalization,
 };
@@ -88,7 +91,10 @@ where
                 if tag != wire::Tag::Request {
                     continue;
                 }
-                let Some(finalization) = sample::latest_finalization(&self.marshal).await else {
+                let Some((height, _)) = self.marshal.get_info(Identifier::Latest).await else {
+                    continue;
+                };
+                let Some(finalization) = self.marshal.get_finalization(height).await else {
                     continue;
                 };
                 sender.send(

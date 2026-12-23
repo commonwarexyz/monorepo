@@ -1,5 +1,8 @@
 use super::service::Service;
-use crate::stateful::probe::{mailbox::Message, sample::Sample, wire};
+use crate::{
+    probe::sample::Sample,
+    stateful::probe::{mailbox::Message, wire},
+};
 use commonware_actor::mailbox::Receiver as ActorReceiver;
 use commonware_codec::{Buf, Decode, Encode, Error as CodecError, Read, ReadExt};
 use commonware_consensus::{
@@ -17,7 +20,7 @@ use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner};
 use commonware_utils::{
-    Array, NonZeroDuration,
+    Array, N3f1, NonZeroDuration,
     channel::{fallible::OneshotExt, oneshot},
 };
 use futures::future::{self, Either};
@@ -45,7 +48,8 @@ where
     pub(super) strategy: T,
     pub(super) blocker: B,
     pub(super) retry_timeout: NonZeroDuration,
-    pub(super) sample: Sample<S, V::Commitment, N>,
+    pub(super) minimum_epoch: Epoch,
+    pub(super) sample: Sample<N, Finalization<S, V::Commitment>>,
     pub(super) subscribers: Vec<oneshot::Sender<Finalization<S, V::Commitment>>>,
 }
 
@@ -178,7 +182,7 @@ where
             return Ok(None);
         }
         let proposal = Proposal::<V::Commitment>::read(&mut message)?;
-        if proposal.epoch() < self.sample.minimum_epoch() {
+        if proposal.epoch() < self.minimum_epoch {
             return Ok(None);
         }
         let Some(scoped) = self.provider.scoped(proposal.epoch()) else {
@@ -209,7 +213,7 @@ where
         peer: &N,
         finalization: &Finalization<S, V::Commitment>,
     ) -> bool {
-        let Some(verifier) = self.provider.verifier(self.sample.minimum_epoch()) else {
+        let Some(verifier) = self.provider.verifier(self.minimum_epoch) else {
             return false;
         };
         if verifier.participants().position(peer).is_none() {
@@ -233,13 +237,15 @@ where
 
     /// Selects the floor once the sample resolves and delivers it to every waiting subscriber.
     fn select(&mut self) {
-        let Some(verifier) = self.provider.verifier(self.sample.minimum_epoch()) else {
+        let Some(verifier) = self.provider.verifier(self.minimum_epoch) else {
             return;
         };
         let provider = &self.provider;
-        let Some(floor) = self.sample.select(verifier.participants(), |finalization| {
-            provider.scoped(finalization.epoch()).is_some()
-        }) else {
+        let Some(floor) = self.sample.select::<N3f1, _>(
+            verifier.participants().len(),
+            |finalization| provider.scoped(finalization.epoch()).is_some(),
+            |finalization| finalization.round(),
+        ) else {
             return;
         };
 
@@ -252,7 +258,7 @@ where
     /// (nothing is sent if that epoch has no known verifier).
     fn request_latest(&mut self, sender: &mut impl Sender<Name = N>) {
         self.sample.reset();
-        let Some(verifier) = self.provider.verifier(self.sample.minimum_epoch()) else {
+        let Some(verifier) = self.provider.verifier(self.minimum_epoch) else {
             return;
         };
         sender.send(

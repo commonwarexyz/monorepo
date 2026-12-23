@@ -1,3 +1,4 @@
+pub(crate) use crate::probe::wire::Tag;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
 use commonware_consensus::{
@@ -5,41 +6,6 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
-
-/// The first byte of a probe wire message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub(crate) enum Tag {
-    /// A request for the receiver's latest finalization.
-    Request,
-    /// A response carrying a finalization payload.
-    Response,
-}
-
-impl FixedSize for Tag {
-    const SIZE: usize = u8::SIZE;
-}
-
-impl Write for Tag {
-    fn write(&self, writer: &mut impl BufMut) {
-        match self {
-            Self::Request => 0u8.write(writer),
-            Self::Response => 1u8.write(writer),
-        }
-    }
-}
-
-impl Read for Tag {
-    type Cfg = ();
-
-    fn read_cfg(reader: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
-        match u8::read(reader)? {
-            0 => Ok(Self::Request),
-            1 => Ok(Self::Response),
-            n => Err(Error::InvalidEnum(n)),
-        }
-    }
-}
 
 /// A message exchanged with peers over the probe p2p channel.
 pub(crate) enum Message<S, V>

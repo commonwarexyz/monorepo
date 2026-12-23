@@ -103,6 +103,7 @@
 //! - [`scheme`] describes the signing roles and certificate formats.
 //! - [`marshal`] describes block custody, ordering, and delivery.
 
+pub mod checkpoint;
 pub mod config;
 pub mod epoch;
 pub mod faults;

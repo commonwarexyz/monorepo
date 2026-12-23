@@ -936,6 +936,10 @@ impl ExactSizeIterator for HeightRange {
 /// Re-export [Participant] from commonware_utils for convenience.
 pub use commonware_utils::Participant;
 
+commonware_macros::stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
+    pub use crate::multimmit::marshal::OutputIndex;
+});
+
 /// Provides access to the participant that signed a value.
 pub trait Attributable {
     /// Returns the index of the participant that produced this value.
