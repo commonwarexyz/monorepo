@@ -29,7 +29,8 @@
 //!    It seeds the resolver and submits the first producer wake before reporting ready.
 //! 2. Each cycle admits ready inputs and runs at most one unit of machine work before yielding.
 //!    The first process generation starts the chain tasks. Later generations reconfigure them.
-//! 3. The voter and its child tasks stop on runtime shutdown, a closed input, or a fatal error.
+//! 3. The voter and its child tasks stop on runtime shutdown or when an actor, the application, or
+//!    the signing service stops. A task that finds a failure panics with its cause.
 
 mod actor;
 mod chain_plane;

@@ -39,14 +39,16 @@ use std::{marker::PhantomData, num::NonZeroUsize, ops::ControlFlow, sync::Arc};
 use tracing::{debug, debug_span, error};
 
 /// Why the ingress actor stopped before shutdown.
+///
+/// Every reason but a stopped voter is a failure, and the ingress task panics with it.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Fatal {
-    #[error("ingress worker panicked")]
-    WorkerPanicked,
     #[error("received more observation credits than artifacts in flight")]
     ExcessCredits,
-    #[error("voter observation path failed")]
-    ObservationPath,
+    #[error("voter rejected a cohort sent within its credits")]
+    CohortRejected,
+    #[error("voter observation path closed")]
+    VoterClosed,
     #[error(transparent)]
     Verifier(#[from] verifier::Fatal),
 }
@@ -122,7 +124,7 @@ where
     ///
     /// The loop serves the verifier's job messages and finished jobs before credits and network
     /// traffic, so a verification job the voter issues waits for at most the ingress turn already
-    /// in progress. The task stops when either side stops.
+    /// in progress. The task stops when either side stops, and panics when either side fails.
     pub(crate) fn start(
         mut self,
         verifier: Verifier<E, H, S, T, C>,
@@ -161,19 +163,21 @@ where
         E: CryptoRng,
     {
         let mut ingress = self.ingress(data, consensus, certificates, observations.credits());
-        match self
+        let Err(fatal) = self
             .serve(&mut ingress, &mut verifier, &completions, &observations)
             .await
-        {
-            Ok(()) => {}
-            Err(Fatal::Verifier(verifier::Fatal::VoterClosed)) => {
-                debug!("voter stopped, stopping ingress and verifier");
-            }
-            Err(Fatal::Verifier(verifier::Fatal::WorkerPanicked(span))) => {
-                span.in_scope(|| error!("verification worker panicked"));
-            }
-            Err(fatal) => error!(%fatal, "ingress stopped"),
+        else {
+            return;
+        };
+        if matches!(
+            fatal,
+            Fatal::VoterClosed | Fatal::Verifier(verifier::Fatal::VoterClosed)
+        ) {
+            debug!("voter stopped, stopping ingress and verifier");
+            return;
         }
+        error!(%fatal, "ingress failed");
+        panic!("ingress failed: {fatal}");
     }
 
     async fn serve<DR, CR, RR>(
@@ -204,7 +208,7 @@ where
                 }
             },
             Some(first) = ingress.recv() else break => {
-                ingress.drain_ready(first, budget, &self.metrics)?;
+                ingress.drain_ready(first, budget, &self.metrics);
                 self.metrics.buffered_items.record_peak(ingress.lanes.items());
                 self.metrics.buffered_bytes.record_peak(ingress.lanes.bytes());
                 self.metrics.peaks(ingress.lanes.lane_peak, ingress.lanes.peer_peak);
@@ -401,7 +405,7 @@ where
         first: Arrival<P, S, H::Digest>,
         budget: usize,
         metrics: &ActorMetrics,
-    ) -> Result<(), Fatal> {
+    ) {
         let mut ready = Some(first);
         for _ in 0..budget {
             let Some(Arrival { plane, outcome }) = ready.take().or_else(|| self.try_ready()) else {
@@ -409,7 +413,6 @@ where
             };
             self.next = plane.next();
             match outcome {
-                IngressOutcome::Panicked => return Err(Fatal::WorkerPanicked),
                 IngressOutcome::Invalid {
                     reason: InvalidIngress::Decode,
                 } => {}
@@ -458,7 +461,6 @@ where
                 }
             }
         }
-        Ok(())
     }
 
     /// Buffers one identified group whole, or drops it whole and counts the drop by cause.
@@ -536,14 +538,9 @@ where
                 span,
                 forwarded_at: now,
             }) {
-                Unreliable::Rejected => {
-                    metrics.dropped_voter_cohorts.inc();
-                    return Err(Fatal::ObservationPath);
-                }
-                Unreliable::Outcome(Feedback::Closed | Feedback::Backoff) => {
-                    return Err(Fatal::ObservationPath);
-                }
-                Unreliable::Outcome(Feedback::Ok) => {
+                Unreliable::Rejected => return Err(Fatal::CohortRejected),
+                Unreliable::Outcome(Feedback::Closed) => return Err(Fatal::VoterClosed),
+                Unreliable::Outcome(_) => {
                     self.inflight += items;
                     metrics.forwarded.inc_by(items as u64);
                 }

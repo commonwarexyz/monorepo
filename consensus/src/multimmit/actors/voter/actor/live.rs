@@ -6,7 +6,6 @@ use super::{
     chains::ChainTasks,
     crypto::{CryptoExecutor, CryptoOutcome, CryptoResult},
     persist::Persistence,
-    record_fatal,
     sources::{Arm, ObservedBatch, Probe, ReadinessCursor, RuntimeEvent, Source},
     timers::{ArmedProduction, Timers},
     verification::{PendingVerification, VerificationQueue},
@@ -63,13 +62,6 @@ pub(crate) enum PendingInspection<D: Digest> {
     Due(Query<D>),
 }
 
-/// Whether the voter keeps running after an input.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Disposition {
-    Continue,
-    Stop,
-}
-
 /// All state owned by one running voter.
 pub(crate) struct Live<T: VoterTypes, S> {
     pub(crate) context: T::Context,
@@ -123,9 +115,15 @@ where
     T: VoterTypes,
     S: Sender<Name = T::Name>,
 {
-    /// Admits runtime inputs and drives the core until the runtime stops, an input closes, or a
-    /// fatal error occurs.
-    pub(crate) async fn run(mut self) {
+    /// Admits runtime inputs and drives the core until the runtime stops or the voter cannot
+    /// continue.
+    pub(crate) async fn run(mut self) -> Result<(), Failure> {
+        let stopped = self.serve().await;
+        self.shutdown_tasks();
+        stopped
+    }
+
+    async fn serve(&mut self) -> Result<(), Failure> {
         let mut cursor = ReadinessCursor::default();
         select_loop! {
             self.context,
@@ -134,22 +132,12 @@ where
             },
             event = self.next_event(&mut cursor) => {
                 if let Some(event) = event {
-                    match self.handle_runtime_burst(event, &mut cursor) {
-                        Ok(Disposition::Continue) => {}
-                        Ok(Disposition::Stop) => break,
-                        Err((root, fatal)) => {
-                            record_fatal(&self.telemetry.metrics, &root, &fatal);
-                            break;
-                        }
-                    }
+                    self.handle_runtime_burst(event, &mut cursor)?;
                 }
-                if let Err((root, fatal)) = self.drive_core_cycle().await {
-                    record_fatal(&self.telemetry.metrics, &root, &fatal);
-                    break;
-                }
+                self.drive_core_cycle().await?;
             },
         }
-        self.shutdown_tasks();
+        Ok(())
     }
 
     /// Returns the current view's root span.
@@ -165,15 +153,13 @@ where
         &mut self,
         first: RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>,
         cursor: &mut ReadinessCursor,
-    ) -> Result<Disposition, Failure> {
+    ) -> Result<(), Failure> {
         let mut next = Some(first);
         let mut first_lane = None;
         let mut competing_lanes = false;
         while let Some(event) = next {
             let lane = event.core_lane();
-            if self.handle_runtime_event(event)? == Disposition::Stop {
-                return Ok(Disposition::Stop);
-            }
+            self.handle_runtime_event(event)?;
             let Some(lane) = lane else {
                 break;
             };
@@ -188,19 +174,17 @@ where
             }
             next = self.scan(cursor, (!competing_lanes).then_some(initial));
         }
-        Ok(Disposition::Continue)
+        Ok(())
     }
 
     /// Applies one runtime input to the core.
     pub(crate) fn handle_runtime_event(
         &mut self,
         event: RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>,
-    ) -> Result<Disposition, Failure> {
+    ) -> Result<(), Failure> {
         match event {
             RuntimeEvent::Persistence(output) => self.persisted(output)?,
-            RuntimeEvent::PersistenceCapacity(result) => {
-                result.at(self.telemetry.round_span())?;
-            }
+            RuntimeEvent::PersistenceCapacity => {}
             RuntimeEvent::Application(finished) => self.application_completed(finished)?,
             RuntimeEvent::Crypto(finished) => self.crypto_completed(finished)?,
             RuntimeEvent::SigningFailed(error) => return Err((self.round_span(), error)),
@@ -242,9 +226,9 @@ where
                 self.ingest_observed(observed)
                     .at(self.telemetry.round_span())?;
             }
-            RuntimeEvent::InputClosed => return Ok(Disposition::Stop),
+            RuntimeEvent::InputClosed => return Err((self.round_span(), Fatal::Closed)),
         }
-        Ok(Disposition::Continue)
+        Ok(())
     }
 
     /// Serves staged inputs and at most one unit of machine work, then yields to other tasks.
@@ -579,7 +563,7 @@ where
             if !self.finish_task(permit)? {
                 return Ok(());
             }
-            return Err(Fatal::Automaton);
+            return Err(Fatal::Closed);
         };
         match outcome {
             AppOutcome::Built {
@@ -634,8 +618,10 @@ where
                     )?;
                     return Ok(());
                 }
-                if verdict != Some(true) {
-                    return Err(Fatal::Automaton);
+                match verdict {
+                    Some(true) => {}
+                    Some(false) => return Err(Fatal::Automaton),
+                    None => return Err(Fatal::Closed),
                 }
                 let completed = info_span!(parent: &trace.span, "multimmit.voter.custody.complete");
                 completed.in_scope(|| {
@@ -677,12 +663,6 @@ where
             outcome,
         } = finished;
         let root = &trace.root;
-        let Ok(outcome) = outcome else {
-            if !self.finish_task(permit).at(root)? {
-                return Ok(());
-            }
-            return Err((root.clone(), Fatal::CryptoTaskPanicked));
-        };
         if !self.finish_task(permit).at(root)? {
             return Ok(());
         }

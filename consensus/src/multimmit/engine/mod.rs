@@ -6,8 +6,15 @@
 //! four network [`Planes`] and returns a [`Running`] handle.
 //!
 //! The engine is ready once the journal acknowledges startup or recovery and the voter submits
-//! the initial producer wake. If a required actor exits, the engine stops. [`Running::join`]
-//! returns once every task and offloaded job of the engine has dropped its state.
+//! the initial producer wake. If a required actor exits, the engine stops.
+//!
+//! # Stopping
+//!
+//! The task that finds a failure panics with its cause: a failed store, a broken invariant, or an
+//! application that rejects its own block. A task that finds a dependency gone stops quietly. That
+//! covers another actor, the network, the application, and a storage operation the runtime
+//! interrupted. [`Running::join`] returns once every task and offloaded job of the engine has
+//! dropped its state.
 //!
 //! Recovery checks custody of every payload still needed for signing or publication. Before
 //! starting any actor, the engine waits for `Automaton::verify` to return `true` for each distinct

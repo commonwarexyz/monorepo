@@ -77,24 +77,16 @@ impl<K, S, O> Policy for HandlerMessage<K, S, O> {
 pub(crate) struct Handler<K, S, O> {
     sender: mailbox::Sender<HandlerMessage<K, S, O>>,
     /// Held through each clone by the tasks the p2p engine spawns itself.
-    tether: Option<Tether>,
+    tether: Tether,
 }
 
 impl<K, S, O> Handler<K, S, O> {
-    /// Returns a handler that forwards to `sender`.
-    pub(crate) const fn new(sender: mailbox::Sender<HandlerMessage<K, S, O>>) -> Self {
-        Self {
-            sender,
-            tether: None,
-        }
-    }
-
-    /// Makes every clone of the handler hold `tether`.
-    pub(crate) fn tethered(self, tether: Tether) -> Self {
-        Self {
-            tether: Some(tether),
-            ..self
-        }
+    /// Returns a handler that forwards to `sender` and holds `tether`.
+    pub(crate) const fn new(
+        sender: mailbox::Sender<HandlerMessage<K, S, O>>,
+        tether: Tether,
+    ) -> Self {
+        Self { sender, tether }
     }
 }
 

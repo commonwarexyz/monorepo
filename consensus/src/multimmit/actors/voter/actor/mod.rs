@@ -55,7 +55,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 #[cfg(test)]
 pub(crate) use test_hooks::{TestDurableAttempt, TestEvent, TestHooks};
-use tracing::{Span, debug, error, info};
+use tracing::{Span, error, info, warn};
 
 /// The types one voter runs over, named once so every item shares their bounds.
 ///
@@ -186,7 +186,11 @@ pub(crate) struct Finished<O> {
     pub(crate) outcome: O,
 }
 
-/// A fatal epoch error: the voter stops and the engine must tear down.
+/// Why the voter cannot continue. The engine tears down with it.
+///
+/// The task that finds a failure panics with its cause. A task that finds a dependency gone stops
+/// quietly, because whoever stopped reports why. [`Self::Closed`] is the second kind, and every
+/// other variant is the first.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Fatal {
     /// The machine rejected a step or an effect the voter was asked to execute.
@@ -198,24 +202,15 @@ pub(crate) enum Fatal {
     /// The core's task permit accounting failed.
     #[error("core task admission failed: {0}")]
     Task(#[from] TaskError),
-    /// The persistence actor failed or closed.
-    #[error("persistence failed: {0}")]
-    Persistence(#[from] persistence::Error),
     /// A local signature or certificate could not be produced.
     #[error("signing or certificate assembly failed: {0}")]
     Scheme(#[source] SchemeError),
-    /// The application declined or failed a mandatory build or custody check.
-    #[error("the automaton failed a mandatory application operation")]
+    /// The application rejected a block it built.
+    #[error("the application rejected its own block")]
     Automaton,
-    /// A worker panicked while signing, assembling, or recovering.
-    #[error("a cryptographic worker panicked")]
-    CryptoTaskPanicked,
-    /// A mandatory peer actor or the signing service stopped.
+    /// An actor, the application, or the signing service stopped.
     #[error("a dependency stopped")]
     Closed,
-    /// The verifier stopped accepting verification jobs.
-    #[error("the verifier closed")]
-    VerificationClosed,
 }
 
 impl From<SchemeError> for Fatal {
@@ -227,13 +222,19 @@ impl From<SchemeError> for Fatal {
     }
 }
 
+impl From<persistence::Closed> for Fatal {
+    fn from(_: persistence::Closed) -> Self {
+        Self::Closed
+    }
+}
+
 impl<T> From<Admission<T>> for Fatal {
     fn from(admission: Admission<T>) -> Self {
         match admission {
             // The voter checks capacity before core work that may stage a command, so a full
             // queue here breaks a scheduler invariant.
             Admission::Full(_) => CoreError::SchedulerInvariant.into(),
-            Admission::Closed(_) => persistence::Error::Closed.into(),
+            Admission::Closed(_) => Self::Closed,
         }
     }
 }
@@ -252,16 +253,18 @@ fn assert_skip_timeout<T: VoterTypes>(config: &ConfigOf<T>) {
 /// A fatal error paired with the root span of the work that failed.
 pub(crate) type Failure = (Span, Fatal);
 
-/// Records one terminal failure on the root of the work that failed.
+/// Ends the voter over `fatal`, which the work under `root` hit.
 ///
-/// A stopped dependency is not a failure of this voter.
-pub(crate) fn record_fatal(metrics: &Metrics, root: &Span, fatal: &Fatal) {
+/// # Panics
+///
+/// Panics unless a dependency stopped.
+fn conclude((root, fatal): Failure) {
     if matches!(fatal, Fatal::Closed) {
-        root.in_scope(|| debug!("a dependency stopped, stopping voter"));
+        root.in_scope(|| warn!("a dependency stopped, stopping voter"));
         return;
     }
-    metrics.fatal.inc();
     root.in_scope(|| error!(?fatal, "voter failed"));
+    panic!("voter failed: {fatal}");
 }
 
 /// Attaches the root span that records a fatal error.
@@ -420,7 +423,6 @@ impl<T: VoterTypes> Actor<T> {
                     flushes,
                     ..
                 } = self;
-                let failures = metrics.clone();
                 let starting = Starting::<T, Sn>::new(Parts {
                     context,
                     config,
@@ -434,16 +436,15 @@ impl<T: VoterTypes> Actor<T> {
                     journal_capacity,
                     flushes,
                 });
-                let live = match starting.run().await {
-                    Ok(live) => live,
-                    Err((root, fatal)) => {
-                        record_fatal(&failures, &root, &fatal);
-                        return;
-                    }
+                let stopped = async {
+                    let live = starting.run().await?;
+                    info!(epoch = live.epoch.get(), "voter is live");
+                    let _ = ready.send(());
+                    live.run().await
                 };
-                info!(epoch = live.epoch.get(), "voter is live");
-                let _ = ready.send(());
-                live.run().await;
+                if let Err(failure) = stopped.await {
+                    conclude(failure);
+                }
             })
         })
     }

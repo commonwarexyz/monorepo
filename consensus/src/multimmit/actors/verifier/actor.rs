@@ -11,7 +11,7 @@ use super::{
 use crate::{
     multimmit::{
         actors::{
-            util::{Tether, WorkerPanicked, offload},
+            util::{Tether, offload},
             voter::{Completed, Completions},
         },
         machine::{VerificationCompletion, VerifyJob},
@@ -35,7 +35,7 @@ use std::{future::Future, marker::PhantomData, sync::Arc};
 use tracing::{Span, debug_span, info_span};
 
 /// One finished job with the span of the caller that issued it.
-type VerifyResult<S, D> = (Span, Result<VerificationCompletion<S, D>, WorkerPanicked>);
+type VerifyResult<S, D> = (Span, VerificationCompletion<S, D>);
 
 /// Immediate jobs have no coalescing lane.
 type VerifyBatchResult<S, D> = (Option<Lane>, Vec<VerifyResult<S, D>>);
@@ -43,12 +43,10 @@ type VerifyBatchResult<S, D> = (Option<Lane>, Vec<VerifyResult<S, D>>);
 /// Batches in flight, completed in any order.
 type VerifyResults<S, D> = Pool<'static, VerifyBatchResult<S, D>>;
 
-/// Why the verifier stopped the loop that drives it.
+/// Why the verifier stopped the loop that drives it. Every reason but [`Self::VoterClosed`] is a
+/// failure.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Fatal {
-    /// Carries the span of the job whose worker panicked.
-    #[error("verification worker panicked")]
-    WorkerPanicked(Span),
     /// The voter's completion path closed.
     #[error("voter completion path closed")]
     VoterClosed,
@@ -187,7 +185,7 @@ where
                     .verification_dispatch_wait
                     .observe_between(entry.issued_at, self.context.current());
                 let completion = precheck_da_votes(&self.scheme, &entry.job);
-                deliver(voter, (entry.span, Ok(completion)))?;
+                deliver(voter, (entry.span, completion))?;
             }
             Dispatch::Immediate(entry) => {
                 self.metrics
@@ -257,31 +255,23 @@ where
                 rounds.push(entry.round);
                 jobs.push(entry.job);
             }
-            let (_, outcome) = offload(tether, strategy, weight, worker, move |strategy: St| {
-                queue.observe_between(submitted, clock.current());
-                let timer = metrics.kinds[kind].latency.timer(clock.as_ref());
-                let completions = verify_many::<H, _>(&jobs, &mut rng, &scheme, &strategy);
-                if has_vote {
-                    let mut cache = verified_votes.lock();
-                    for ((job, completion), round) in jobs.iter().zip(&completions).zip(&rounds) {
-                        cache.record_job(job, completion, *round, &metrics.verified_vote_lag);
+            let (_, completions) =
+                offload(tether, strategy, weight, worker, move |strategy: St| {
+                    queue.observe_between(submitted, clock.current());
+                    let timer = metrics.kinds[kind].latency.timer(clock.as_ref());
+                    let completions = verify_many::<H, _>(&jobs, &mut rng, &scheme, &strategy);
+                    if has_vote {
+                        let mut cache = verified_votes.lock();
+                        for ((job, completion), round) in jobs.iter().zip(&completions).zip(&rounds)
+                        {
+                            cache.record_job(job, completion, *round, &metrics.verified_vote_lag);
+                        }
                     }
-                }
-                timer.observe(clock.as_ref());
-                completions
-            })
-            .await;
-            let results = match outcome {
-                Ok(completions) => spans
-                    .into_iter()
-                    .zip(completions)
-                    .map(|(span, completion)| (span, Ok(completion)))
-                    .collect(),
-                Err(WorkerPanicked) => spans
-                    .into_iter()
-                    .map(|span| (span, Err(WorkerPanicked)))
-                    .collect(),
-            };
+                    timer.observe(clock.as_ref());
+                    completions
+                })
+                .await;
+            let results = spans.into_iter().zip(completions).collect();
             (Some(lane), results)
         })
     }
@@ -340,7 +330,7 @@ where
         async move {
             let submitted = clock.current();
             dispatch.observe_between(issued_at, submitted);
-            let (_, outcome) = offload(tether, strategy, weight, worker, move |strategy: St| {
+            let (_, completion) = offload(tether, strategy, weight, worker, move |strategy: St| {
                 queue.observe_between(submitted, clock.current());
                 let timer = metrics.kinds[kind].latency.timer(clock.as_ref());
                 let mut job = job;
@@ -364,7 +354,7 @@ where
                 completion
             })
             .await;
-            (span, outcome)
+            (span, completion)
         }
     }
 }
@@ -429,12 +419,8 @@ fn observe_transcripts<S: Scheme, D: Digest>(metrics: &ActorMetrics, job: &Verif
 /// Forwards one completion to the voter.
 pub(super) fn deliver<S: Scheme, D: Digest>(
     voter: &Completions<S, D>,
-    (span, outcome): VerifyResult<S, D>,
+    (span, completion): VerifyResult<S, D>,
 ) -> Result<(), Fatal> {
-    let completion = match outcome {
-        Ok(completion) => completion,
-        Err(WorkerPanicked) => return Err(Fatal::WorkerPanicked(span)),
-    };
     if voter.completed(Completed { span, completion }).accepted() {
         Ok(())
     } else {

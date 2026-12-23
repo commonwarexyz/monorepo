@@ -32,8 +32,12 @@ use commonware_p2p::{
 };
 use commonware_parallel::{Rayon, Sequential, Strategy, mocks};
 use commonware_runtime::{
-    Clock as _, IoBuf, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
-    deterministic::{Context as DeterministicContext, Runner as DeterministicRunner},
+    Clock as _, Error as RuntimeError, IoBuf, Metrics as _, Runner as _, Spawner as _,
+    Supervisor as _,
+    deterministic::{
+        Config as DeterministicConfig, Context as DeterministicContext,
+        Runner as DeterministicRunner,
+    },
     telemetry::metrics::metric_sum,
 };
 use commonware_utils::probability;
@@ -263,7 +267,11 @@ impl ReadyHarness {
 
 #[test_traced]
 fn stalled_ingress_worker_does_not_block_control() {
-    let executor = DeterministicRunner::timed(Duration::from_secs(1));
+    let executor = DeterministicRunner::new(
+        DeterministicConfig::new()
+            .with_timeout(Some(Duration::from_secs(1)))
+            .with_catch_panics(true),
+    );
     executor.start(move |context| async move {
         let committee = Committee::<FnDsa>::builder(84, 6).build();
         let epoch = committee.config.epoch();
@@ -316,16 +324,17 @@ fn stalled_ingress_worker_does_not_block_control() {
         // Let the actor take the frame and hand its decode to the stalled pool.
         context.sleep(Duration::from_millis(1)).await;
 
-        // One credit more than the artifacts in flight is fatal, so servicing it stops the actor.
+        // One credit more than the artifacts in flight is a failure, so servicing it ends the
+        // actor.
         assert!(mailbox.consumed(1).accepted());
-        expect_within(
+        let stopped = expect_within(
             &context,
             Duration::from_millis(10),
             &mut task,
             "a stalled worker must not block the ingress control mailbox",
         )
-        .await
-        .expect("ingress must exit after servicing control");
+        .await;
+        assert!(matches!(stopped, Err(RuntimeError::Exited)));
     });
 }
 
@@ -1197,12 +1206,6 @@ fn saturated_observation_handoff_preserves_bounded_ingress() {
         }
         context.sleep(Duration::from_millis(100)).await;
         let metrics = context.encode();
-        assert!(
-            metrics
-                .lines()
-                .any(|line| line == "batcher_dropped_voter_cohorts_total 0"),
-            "a saturated handoff must drop no cohort: {metrics}"
-        );
         assert!(
             metrics
                 .lines()

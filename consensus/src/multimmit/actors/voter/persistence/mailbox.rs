@@ -11,6 +11,7 @@ use crate::{
 };
 use commonware_cryptography::{Digest, Hasher};
 use commonware_runtime::Error as RuntimeError;
+use commonware_storage::Error as _;
 use commonware_utils::channel::mpsc;
 use tracing::Span;
 
@@ -71,13 +72,6 @@ pub(crate) enum Output<S: Scheme, D: Digest> {
     Stored,
     /// The journal sections covered by the stored snapshot were pruned.
     Pruned,
-    /// A storage operation failed and the actor stopped.
-    Failed {
-        /// The root span that owns the failed work.
-        root: Span,
-        /// Why the actor stopped.
-        error: Error,
-    },
 }
 
 // The voter bounds the unconsumed outputs: one durability per append it has outstanding, plus at
@@ -96,7 +90,11 @@ pub(crate) struct Durable<S: Scheme, D: Digest> {
     pub(crate) ack: BarrierAck,
 }
 
-/// Fatal persistence failure.
+/// The persistence actor stopped. It reports why itself.
+#[derive(Debug)]
+pub(crate) struct Closed;
+
+/// Why the persistence actor stopped.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// The journal rejected or failed a storage operation.
@@ -114,9 +112,18 @@ pub(crate) enum Error {
     /// A checkpoint arrived while appends were pending or a checkpoint was in progress.
     #[error("checkpoint requested while persistence was busy")]
     Busy,
-    /// The persistence actor stopped without reporting a failure.
-    #[error("persistence actor closed")]
-    Closed,
+}
+
+impl Error {
+    /// Returns whether the runtime interrupted the operation, which says nothing about storage.
+    pub(super) fn interrupted(&self) -> bool {
+        match self {
+            Self::Journal(JournalError::Storage(error)) => error.is_closed_or_aborted(),
+            Self::Checkpoint(SnapshotError::Storage(error)) => error.is_closed_or_aborted(),
+            Self::Sync(error) | Self::StoreTask(error) => error.is_closed_or_aborted(),
+            Self::Journal(_) | Self::Checkpoint(_) | Self::Busy => false,
+        }
+    }
 }
 
 /// Requests durability for every append admitted to one persistence actor.
@@ -129,10 +136,10 @@ pub(crate) struct Flusher {
 
 impl Flusher {
     /// Requests durability for every append admitted before this call.
-    pub(crate) fn flush(&self) -> Result<(), Error> {
+    pub(crate) fn flush(&self) -> Result<(), Closed> {
         match self.flushes.try_send(()) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(())) => Err(Error::Closed),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(Closed),
         }
     }
 }
@@ -231,7 +238,7 @@ impl<H: Hasher, S: Scheme> Mailbox<H, S> {
     /// Requests durability for every append admitted before this call.
     ///
     /// Requests collapse into one and never take command capacity.
-    pub(crate) fn flush(&self) -> Result<(), Error> {
+    pub(crate) fn flush(&self) -> Result<(), Closed> {
         self.flusher.flush()
     }
 
@@ -244,8 +251,8 @@ impl<H: Hasher, S: Scheme> Mailbox<H, S> {
     }
 
     /// Waits until one command slot can be reserved, then releases it without sending.
-    pub(crate) async fn wait_for_capacity(&self) -> Result<(), Error> {
-        let permit = self.commands.reserve().await.map_err(|_| Error::Closed)?;
+    pub(crate) async fn wait_for_capacity(&self) -> Result<(), Closed> {
+        let permit = self.commands.reserve().await.map_err(|_| Closed)?;
         drop(permit);
         Ok(())
     }

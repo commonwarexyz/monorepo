@@ -187,7 +187,7 @@ impl<H: Hasher, S: Scheme> Persistence<H, S> {
     }
 
     /// Requests durability for every admitted append.
-    pub(crate) fn flush(&self) -> Result<(), persistence::Error> {
+    pub(crate) fn flush(&self) -> Result<(), persistence::Closed> {
         self.mailbox.flush()
     }
 
@@ -270,22 +270,13 @@ where
                 .ledger
                 .pruned()
                 .at(self.telemetry.round_span()),
-            Output::Failed { root, error } => Err((root, error.into())),
-        }
-    }
-
-    /// Returns the failure a closed output stands for. The actor stopped without reporting why.
-    pub(crate) fn persistence_closed(&self) -> Output<T::Scheme, DigestOf<T>> {
-        Output::Failed {
-            root: self.round_span(),
-            error: persistence::Error::Closed,
         }
     }
 
     /// Returns whether the persistence output can be received now.
     ///
     /// A durability acknowledgement takes a persistence-completion slot in the core. Checkpoint
-    /// progress and failures take none, so they are received even while that lane is full.
+    /// progress takes none, so it is received even while that lane is full.
     pub(crate) fn persistence_receivable(&self) -> bool {
         let ledger = self.persistence.ledger();
         ledger.expects_output()

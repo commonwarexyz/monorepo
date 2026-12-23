@@ -22,13 +22,13 @@ use commonware_runtime::{
 use commonware_storage::Context as StorageContext;
 use commonware_utils::channel::mpsc;
 use std::{collections::VecDeque, future::pending, num::NonZeroUsize, time::SystemTime};
-use tracing::{Instrument as _, Span};
+use tracing::{Instrument as _, Span, debug, error};
 
 /// The journal is taken only for the duration of one storage operation, and a failed operation
 /// stops the actor.
 const JOURNAL_PRESENT: &str = "the journal must be present between storage operations";
 
-/// A storage failure and the root span that owns it.
+/// Why the actor stopped and the root span that owns it.
 struct Fault {
     root: Span,
     error: Error,
@@ -181,17 +181,24 @@ where
 
     /// Starts the actor.
     ///
-    /// It stops once every mailbox is dropped and its pending appends are durable, when the
-    /// runtime stops, or after reporting a failure.
+    /// It stops once every mailbox is dropped and its pending appends are durable, or when the
+    /// runtime stops. It panics when a store fails.
     pub(crate) fn start(mut self) -> Handle<()> {
         let tether = self.tether.clone();
         spawn_cell!(self.context, tether.hold(self.run()))
     }
 
     async fn run(mut self) {
-        if let Err(fault) = self.serve().await {
-            self.fail(fault);
+        let Err(Fault { root, error }) = self.serve().await else {
+            return;
+        };
+        let _root = root.enter();
+        if error.interrupted() {
+            debug!(%error, "storage interrupted, stopping persistence");
+            return;
         }
+        error!(%error, "persistence failed");
+        panic!("persistence failed: {error}");
     }
 
     async fn serve(&mut self) -> Result<(), Fault> {
@@ -540,19 +547,6 @@ where
             covered_barriers,
             covered_bytes,
         );
-    }
-
-    /// Discards all retained work and reports the failure.
-    fn fail(&mut self, fault: Fault) {
-        self.commands.close();
-        self.sync = None;
-        self.metrics.sync_in_flight.set(0);
-        self.pending.clear();
-        self.pending_bytes = 0;
-        self.update_depth_metrics();
-        self.journal = None;
-        let Fault { root, error } = fault;
-        self.emit(Output::Failed { root, error });
     }
 }
 

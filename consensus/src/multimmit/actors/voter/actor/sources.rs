@@ -272,8 +272,8 @@ pub(crate) enum Arm {
 /// One ready runtime input, before it is admitted to the core.
 pub(crate) enum RuntimeEvent<P: Array, S: Scheme, D: Digest> {
     Persistence(Output<S, D>),
-    /// A persistence command slot freed, or the persistence actor closed.
-    PersistenceCapacity(Result<(), persistence::Error>),
+    /// A persistence command slot freed.
+    PersistenceCapacity,
     Application(Finished<AppResult<D>>),
     Crypto(Finished<CryptoResult<S, D>>),
     SigningFailed(super::Fatal),
@@ -287,6 +287,7 @@ pub(crate) enum RuntimeEvent<P: Array, S: Scheme, D: Digest> {
     Resolution(Message<S, D>),
     Inspection(Query<D>),
     Observation(ObservedBatch<P, S, D>),
+    /// An actor the voter depends on stopped.
     InputClosed,
 }
 
@@ -302,7 +303,7 @@ impl<P: Array, S: Scheme, D: Digest> RuntimeEvent<P, S, D> {
             Self::Resolution(_) => Some(Lane::ResolverResult),
             Self::Observation(_) => Some(Lane::PeerObservation),
             Self::Persistence(_)
-            | Self::PersistenceCapacity(_)
+            | Self::PersistenceCapacity
             | Self::Publication
             | Self::SigningFailed(_)
             | Self::Heartbeat
@@ -383,6 +384,15 @@ fn poll_optional<F: Future>(future: Pin<&mut Option<F>>, cx: &mut Context<'_>) -
     future
         .as_pin_mut()
         .map_or(Poll::Pending, |future| future.poll(cx))
+}
+
+/// Returns the event for a finished wait for a persistence command slot.
+fn persistence_capacity<P: Array, S: Scheme, D: Digest>(
+    slot: Result<(), persistence::Closed>,
+) -> RuntimeEvent<P, S, D> {
+    slot.map_or(RuntimeEvent::InputClosed, |()| {
+        RuntimeEvent::PersistenceCapacity
+    })
 }
 
 /// How [`Live::poll_arm`] treats an input with nothing ready.
@@ -522,7 +532,7 @@ where
                 .wait_for_capacity()
                 .now_or_never()
         {
-            return Some(RuntimeEvent::PersistenceCapacity(result));
+            return Some(persistence_capacity(result));
         }
         let gates = self.gates();
         let now = self.context.current();
@@ -584,9 +594,9 @@ where
         // requests durability for the outstanding appends directly.
         if self.persistence.ledger().fenced()
             && self.persistence.ledger().outstanding() > 0
-            && let Err(error) = self.persistence.flush()
+            && self.persistence.flush().is_err()
         {
-            return RuntimeEvent::PersistenceCapacity(Err(error));
+            return RuntimeEvent::InputClosed;
         }
         let mut capacity = pin!((!self.persistence.has_capacity()).then(|| {
             let mailbox = self.persistence.mailbox().clone();
@@ -613,7 +623,7 @@ where
                 return Poll::Ready((Some(Source::Persistence), event));
             }
             if let Poll::Ready(result) = poll_optional(capacity.as_mut(), cx) {
-                return Poll::Ready((None, RuntimeEvent::PersistenceCapacity(result)));
+                return Poll::Ready((None, persistence_capacity(result)));
             }
             if gates.allows(Source::Completion, None) {
                 for arm in [Arm::Application, Arm::Crypto, Arm::ChainTask] {
@@ -655,9 +665,9 @@ where
         probe: &mut Probe<'_, '_>,
     ) -> Poll<RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>> {
         match arm {
-            Arm::Persistence => probe.recv(self.persistence.output()).map(|output| {
-                RuntimeEvent::Persistence(output.unwrap_or_else(|| self.persistence_closed()))
-            }),
+            Arm::Persistence => probe
+                .recv(self.persistence.output())
+                .map(|output| output.map_or(RuntimeEvent::InputClosed, RuntimeEvent::Persistence)),
             Arm::Application => probe
                 .poll(|cx| self.app.poll_completed(cx))
                 .map(RuntimeEvent::Application),

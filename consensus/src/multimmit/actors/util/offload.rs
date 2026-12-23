@@ -1,17 +1,9 @@
-//! Offloads CPU-bound work to a strategy's worker pool and catches worker panics.
+//! Offloads CPU-bound work to a strategy's worker pool.
 
 use super::Tether;
 use commonware_parallel::Strategy;
-use futures::FutureExt as _;
-use std::{
-    future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
-};
+use std::future::Future;
 use tracing::{Instrument as _, Span};
-
-/// Offloaded work panicked while it was submitted or while it ran.
-#[derive(Debug)]
-pub(crate) struct WorkerPanicked;
 
 /// Submits `op` to `strategy` with `weight` and returns a future that resolves to its result.
 ///
@@ -19,8 +11,9 @@ pub(crate) struct WorkerPanicked;
 ///
 /// Submission happens before this returns, so an inline strategy runs `op` immediately. Call it
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
-/// `span`, and the returned future is instrumented with `span` and hands it back. A panic during
-/// submission or inside `op` resolves to [`WorkerPanicked`].
+/// `span`, and the returned future is instrumented with `span` and hands it back.
+///
+/// A panic inside `op` is a defect of this node and reaches the caller with its cause.
 #[track_caller]
 pub(crate) fn offload<S, T, O>(
     tether: Tether,
@@ -28,7 +21,7 @@ pub(crate) fn offload<S, T, O>(
     weight: usize,
     span: Span,
     op: O,
-) -> impl Future<Output = (Span, Result<T, WorkerPanicked>)> + Send
+) -> impl Future<Output = (Span, T)> + Send
 where
     S: Strategy,
     O: FnOnce(S) -> T + Send + 'static,
@@ -39,23 +32,13 @@ where
     // Tuple fields drop in order, so the tether goes last wherever the job or its result is
     // dropped.
     let held = (op, tether);
-    let submitted = catch_unwind(AssertUnwindSafe(|| {
-        strategy.spawn(weight, move |strategy| {
-            let (op, tether) = held;
-            (worker.in_scope(|| op(strategy)), tether)
-        })
-    }));
+    let running = strategy.spawn(weight, move |strategy| {
+        let (op, tether) = held;
+        (worker.in_scope(|| op(strategy)), tether)
+    });
     async move {
-        let outcome = match submitted {
-            Ok(running) => AssertUnwindSafe(running)
-                .catch_unwind()
-                .instrument(span.clone())
-                .await
-                .map(|(output, _tether)| output)
-                .map_err(|_| WorkerPanicked),
-            Err(_) => Err(WorkerPanicked),
-        };
-        (span, outcome)
+        let (output, _tether) = running.instrument(span.clone()).await;
+        (span, output)
     }
 }
 
@@ -128,7 +111,7 @@ mod tests {
                     pool.current_thread_index().is_some()
                 })
                 .await;
-            assert!(on_strategy.expect("worker must complete"));
+            assert!(on_strategy);
         });
     }
 
@@ -156,10 +139,7 @@ mod tests {
                 probe.service_async();
             });
 
-            work.await
-                .expect("work task must complete")
-                .1
-                .expect("worker must complete");
+            work.await.expect("work task must complete");
             service.await.expect("async service must complete");
             observer.join().expect("observer must complete");
         });
@@ -171,13 +151,13 @@ mod tests {
     #[case(Sequential)]
     #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::MIN)).unwrap())]
     #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())).unwrap())]
-    fn worker_panic_is_reconciled(#[case] strategy: impl Strategy) {
+    #[should_panic(expected = "worker panic")]
+    fn a_worker_panic_reaches_the_caller_with_its_cause(#[case] strategy: impl Strategy) {
         tokio::Runner::default().start(|_| async move {
-            let (_, outcome) = offload(Tether::default(), strategy, 1, Span::none(), |_| -> () {
+            offload(Tether::default(), strategy, 1, Span::none(), |_| -> () {
                 panic!("worker panic")
             })
             .await;
-            assert!(matches!(outcome, Err(WorkerPanicked)));
         });
     }
 }
