@@ -396,7 +396,7 @@ where
                     .as_mut()
                     .and_then(|install| install.proof.take())
                 {
-                    self.accept_proof(proof, fact);
+                    self.accept_proof(proof, Some(fact));
                 }
                 if self.proofs.insert_record(
                     commitment,
@@ -415,12 +415,9 @@ where
                 // record that publishes it.
                 let index = self.proofs.index();
                 let id = install.id;
-                let stored = |stored: Option<crate::multimmit::marshal::store::proofs::Stored>| {
-                    stored.is_some_and(|stored| self.proofs.durable(stored))
-                };
-                let parts = stored(index.lqc(&id).map(|entry| entry.stored))
-                    && stored(index.record(&install.commitment).map(|entry| entry.stored))
-                    && stored(index.cut_of(&id).map(|(_, row)| row.stored));
+                let parts = index.lqc(&id).is_some()
+                    && index.record(&install.commitment).is_some()
+                    && index.cut_of(&id).is_some();
                 let bodies = install
                     .floor
                     .emitted()
@@ -482,7 +479,7 @@ where
                     .ok_or_else(|| {
                         Fatal::Safety("a published floor is not the install in progress")
                     })?;
-                self.apply_base(&durable)?;
+                self.apply_base(&durable);
 
                 // Delivery restarts at the floor and stops awaiting acknowledgements of outputs
                 // delivered before it.
@@ -526,7 +523,7 @@ where
                 if replies.is_empty() {
                     return Err(Fatal::Safety("a published prune has no waiting request"));
                 }
-                self.apply_base(&durable)?;
+                self.apply_base(&durable);
                 self.metrics.prunes.inc();
                 for reply in replies {
                     let _ = reply.send(Ok(()));
@@ -538,18 +535,17 @@ where
     }
 
     /// Drops what the durable progress record's base and retention make obsolete.
-    fn apply_base(&mut self, durable: &State<H::Digest>) -> Result<(), Fatal> {
-        self.proofs
-            .rebase(durable.base, durable.floor)
-            .map_err(Fatal::from)?;
+    fn apply_base(&mut self, durable: &State<H::Digest>) {
         self.blocks.prune(&durable.retained);
+        let named = self.blocks.named();
+        self.proofs
+            .rebase(durable.base, durable.floor, |id| named.contains(id));
         self.prune_waiters();
         self.retry_parked();
 
         // Bodies held in memory go with their blocks.
         let index = self.blocks.index();
         self.hot.retain(|block| index.admits(block.reference()));
-        Ok(())
     }
 
     /// Starts pruning to the newest floor at or below `below`.
@@ -581,12 +577,9 @@ where
     fn newest_floor(&self, at: u64) -> Option<(u64, CertificateId<H::Digest>, H::Digest)> {
         let index = self.proofs.index();
         index.cuts_at_most(at).find_map(|(cut, row)| {
-            let lqc = index.lqc(&row.lqc)?;
-            let record = index.record(&row.history);
-            (index.ordinal(&row.history).is_some()
-                && self.proofs.durable(row.stored)
-                && self.proofs.durable(lqc.stored)
-                && record.is_some_and(|record| self.proofs.durable(record.stored)))
+            (index.lqc(&row.lqc).is_some()
+                && index.record(&row.history).is_some()
+                && index.ordinal(&row.history).is_some())
             .then_some((cut, row.lqc, row.history))
         })
     }

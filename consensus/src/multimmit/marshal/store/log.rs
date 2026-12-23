@@ -15,8 +15,8 @@
 //! - [`Log::start_cut`] flushes every dirty segment and the manifest, closes segments that filled,
 //!   and captures snapshot readers. The returned [`Durability`] completes with the cut's syncs.
 //!   Waiting on it does not hold the log, so appends and later cuts continue. Only the first cut
-//!   after a segment opens syncs the manifest naming it, so positions become durable in cut
-//!   order, whatever order the syncs complete in.
+//!   after a segment opens syncs the manifest naming it, unless a reclamation named it before, so
+//!   positions become durable in cut order, whatever order the syncs complete in.
 //! - [`Log::start_reclaim`] removes segments with no live row, after the manifest stops naming
 //!   them.
 //!
@@ -903,8 +903,8 @@ where
             unreachable!("the manifest must be held while no job runs");
         };
 
-        // The cut that names a segment precedes any reclamation of it, so this write never
-        // unnames a staged segment early.
+        // This write also names a segment opened since the last cut. It completes before the next
+        // cut starts, so that cut finds the segment named.
         self.manifest_dirty = false;
         self.busy = true;
         Some(ReclaimJob {

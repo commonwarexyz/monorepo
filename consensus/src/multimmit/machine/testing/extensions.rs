@@ -97,7 +97,7 @@ pub(crate) trait CapabilitiesExt<S: Scheme, D: Digest> {
     /// Panics if no build job was issued.
     fn build_job(&self) -> BuildJob<D> {
         self.find(|effect| match effect {
-            Capability::Application(AppJob::Build(job)) => Some(job.clone()),
+            Capability::Application(AppJob::Build(job, _)) => Some(job.clone()),
             _ => None,
         })
         .expect("ready work must emit a build job")

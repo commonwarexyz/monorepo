@@ -232,6 +232,7 @@ where
         state.retained.clone(),
     ))
     .await?;
+    let named = blocks.named();
     let mut proofs = Box::pin(Proofs::open(
         context.child("proofs"),
         proofs::Config {
@@ -242,6 +243,7 @@ where
         },
         state.base,
         state.floor,
+        |id| named.contains(id),
     ))
     .await?;
 
@@ -307,9 +309,9 @@ where
 
     /// Starts marshal after the bridge is attached to the network resolver.
     ///
-    /// The task ends quietly once the mailbox or the application is gone, or when the runtime
-    /// interrupts it. It owns the stores, so it panics with the cause when one fails or stored
-    /// state contradicts itself.
+    /// The task ends quietly once the mailbox, the application or the resolver with its bridge is
+    /// gone, or when the runtime interrupts it. It owns the stores, so it panics with the cause
+    /// when one fails or stored state contradicts itself.
     pub fn start<R, V, A>(
         self,
         resolver: R,

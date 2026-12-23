@@ -600,6 +600,18 @@ impl Script {
     /// each chain's proposal: a weaker L-QC for the same leader.
     #[cfg(test)]
     pub(super) fn weaker(&self, view: usize, positions: [u32; CHAINS]) -> Certified {
+        self.recertify(view, positions, self.codec().view_quorum())
+    }
+
+    /// Returns an L-QC for view `view`'s leader from the votes of every signer but `absent`, each
+    /// supporting `positions` of each chain's proposal.
+    #[cfg(test)]
+    pub(super) fn recertify(
+        &self,
+        view: usize,
+        positions: [u32; CHAINS],
+        absent: usize,
+    ) -> Certified {
         let certified = &self.views[view];
         let leader = certified.lqc.leader().clone();
         let vote = VoteBody::for_leader(
@@ -612,7 +624,8 @@ impl Script {
             self.codec(),
         )
         .unwrap();
-        let votes = (0..self.codec().view_quorum())
+        let votes = (0..self.codec().participants())
+            .filter(|signer| *signer != absent)
             .map(|signer| {
                 self.committee.signers[signer]
                     .sign_vote(vote.clone())
@@ -1093,6 +1106,31 @@ impl<C: Fixture> Harness<C> {
             self.context.sleep(WAIT_STEP).await;
         }
         panic!("node {index} must reach the expected progress, last saw {last:?}");
+    }
+
+    /// Holds `block` durably on node `index`.
+    #[cfg(test)]
+    pub(super) async fn hold(&self, index: usize, block: impl Into<Arc<TestBlock>>) {
+        self.mailbox(index).put_block(block.into()).await.unwrap();
+    }
+
+    /// Hands node `index` a peer's `value` for `key`, returning its verdict.
+    #[cfg(test)]
+    pub(super) fn supply(
+        &self,
+        index: usize,
+        key: Key<D>,
+        value: Bytes,
+    ) -> commonware_utils::channel::oneshot::Receiver<commonware_resolver::Outcome> {
+        use commonware_resolver::Consumer as _;
+        let node = self.nodes[index].as_ref().expect("node must be running");
+        node.bridge.clone().deliver(
+            commonware_resolver::Delivery {
+                key,
+                subscribers: commonware_utils::vec::NonEmptyVec::new(((), tracing::Span::none())),
+            },
+            value,
+        )
     }
 
     /// Broadcasts `block` from node `index` to every peer.

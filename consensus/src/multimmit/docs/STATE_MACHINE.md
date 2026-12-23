@@ -172,7 +172,7 @@ application log    frozen prefix | B's payment tail | end | new blocks
    even when a later committee switches back to the same signature scheme.
 
    That segment missed what the opening engine reported. On recovery the engine reports each
-   L-QC its journal retains once more, so Marshal can serve the one the next payment names. Keep
+   L-QC its journal retains once more, so Marshal has a proof without waiting for the next. Keep
    the opening engine's `Proven` and `HistoryAccepted` activities and report them to the segment
    once it opens. Peers can then fetch the rest of the history too. Marshal ignores repeats.
 
@@ -364,11 +364,13 @@ through a current DA certificate. Only native headers can be reconstructed from 
 commitments in proposals and extensions.
 
 Payment production waits for a current-epoch L-QC. The application context and signed header
-include its ID. Every reference is an L-QC the producer's engine has reported, again after a
-restart, so the producer's Marshal can serve it. The first payment parent commits to the adopted
-cut. Verify the proof and ancestry, acquire the full path, and validate transactions against the
-state at that reference even if the application has executed further. The protocol omits the
-optional prospective payment lane.
+include its ID. The build `Request` carries that exact L-QC, once the node's journal protects the
+certificate, and the application stages it in Marshal together with the block. Their custody
+completes together, so a producer signs a payment only once its Marshal can serve what the payment
+names. The first payment parent commits to the adopted cut. Verify the
+proof and ancestry, acquire the full path, and validate transactions against the state at that
+reference even if the application has executed further. The protocol omits the optional
+prospective payment lane.
 
 ## Transition system
 
@@ -528,8 +530,13 @@ record's tip.
 
 When a proof lacks a connection to stored history, fetch records backward from the commitment
 in the L-QC. Each record authenticates its parent. During a gap in consensus reports, Marshal
-can ask peers for a proof after its delivered history. Only a proof that moves the order answers
-that request. A stale one costs its sender nothing and leaves the request open.
+can ask peers for a newer proof once the order has taken everything the stored ones prove. A server
+answers with the L-QC that proves the most, and the node walks to it. A server at the history the
+node names answers that it is level, without a certificate. Only a proof that moves the order
+answers the request, and the node asks again at once until it is level. Any other answer costs its
+sender nothing and leaves the request open, and the next peer is asked two seconds after the last.
+Peers cannot make a node queue anything: it asks for more history only once the last answer is
+durable.
 
 Nodes choose their own response limit, and a server cannot know the requester's. A request
 therefore names no more blocks or records than fit the requester's limit at their largest
@@ -1434,9 +1441,11 @@ Every byte Marshal holds has one owner, one bound, and one event that releases i
 
 | Held | Bound | Released by |
 | --- | --- | --- |
-| Reported history records | `max_record_backlog_bytes`, at least one full release of the engine | A cut that makes them durable |
+| Reported history records | `max_record_backlog_bytes`, at least 512 records | A cut that makes them durable |
 | Reported L-QCs | 16 in the feed, which keeps the newest views, and 16 on their way to storage | A cut that makes them durable |
-| Durable records and finality facts | The newest proven history and the next 32 | Delivery, or their distance from it |
+| L-QCs that staged payments name | One per block in the producer's pipeline | A cut that makes them durable |
+| History or a proof that peers supplied | One response | A cut that makes it durable |
+| Durable records and finality facts | The newest proven history, the next 32, and the 32 newest records no L-QC proves | Delivery, or their distance from it |
 | Boundaries and the cuts they open | One order window waiting for dispatch and `max_pending_acks` for acknowledgement | Acknowledgement |
 | Certificates being verified, read, or collected for a floor | A fixed number and `max_serving` | The answer |
 | Bodies ahead of delivery or a reply, and those being read | `max_hot_bytes` and one read for a caller | Dispatch or eviction |
@@ -1450,17 +1459,21 @@ stops Marshal instead of growing a queue. What is durable leaves memory unless t
 to use it, and is read back when the order approaches. The relay holds nothing. It publishes a
 block by asking for it by digest, and custody keeps every block the engine may still publish.
 
-Any view quorum forms its own L-QC, so a leader can have any number. All of them prove prefixes
-of one order. Marshal stores one that reaches further than the others, up to four other ends,
-and no more once delivery has passed the leader. Closing leaders share one frozen history, which
-each of their L-QCs proves in full, so they count as one leader.
+Any view quorum forms its own L-QC, so a leader can have any number. All of them prove prefixes of
+one order, and a newer leader's history covers everything older ones prove. Marshal therefore
+stores an L-QC of a newer leader than any before, or one that reaches further for the newest
+leader. The same rule holds for consensus and for peers. Closing leaders share one frozen history,
+which each of their L-QCs proves in full, so they count as one leader. The first L-QC that closes
+the epoch is stored even if it reaches no further, as in an idle epoch, and answers every observer
+that asks for one. While the newest leader's record is missing nobody can compare its L-QCs, and
+Marshal stores up to four.
 
-A node can still fetch any identifier an honest node names:
+A node can still fetch any identifier an honest node names, because whoever names one hands the
+L-QC to its Marshal first:
 
-- A payment names the producer's signing floor, the first L-QC its engine reported in a new view.
-  Marshal stores that one whatever else it holds, unless an installed floor passed it or a
-  stalled store left more views waiting than the feed keeps. A restarted engine reports the L-QCs
-  it retains again, in view order.
+- A payment names the producer's signing floor. The build request carries that L-QC, and the
+  application stages it with the block, whose custody waits until both are durable. A prune keeps
+  it for as long as Marshal holds a block that names it.
 - An opening leader names a closing candidate. The leader and each honest voter stored it through
   `Closing::recover` before the successor opened.
 - A floor or a caller names an L-QC by identifier. Marshal stores what it installs or fetches.

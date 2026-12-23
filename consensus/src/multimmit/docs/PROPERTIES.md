@@ -405,6 +405,7 @@ for delivery.
 
 - `multimmit::machine::tests::durability::barrier_acknowledgements_are_exact_and_ordered`
 - `multimmit::machine::tests::durability::receipt_reports_follow_the_covering_signature_barrier`
+- `multimmit::machine::tests::carry::a_payment_build_carries_an_l_qc_only_once_it_may_be_exposed`
 - `multimmit::machine::tests::da::producer_recovers_the_canonical_da_quorum_and_retains_the_certificate`
 - `multimmit::machine::tests::durability::a_peer_proof_cannot_overtake_an_earlier_withheld_history`
 
@@ -770,8 +771,9 @@ retained row and no active reader needs it. The stores and their manifests recor
 
 For a block range, check the head, up to `len - 1` parent links, and body commitments. For
 records, walk backward from the requested commitment. For a proof after a history, verify the
-record commitment and the certificate. If the peer pruned that history, it can return a
-connected proof. For an L-QC by ID, check the digest of the encoded certificate.
+record commitment and the certificate. The peer returns the proof that covers the most of the
+order, or says without one that it is level with that history. For an L-QC by ID, check the digest
+of the encoded certificate.
 
 The resolver bridge decodes bounded responses. Peer service reads snapshots of held data without
 fetching. Local subscriptions start no network work. Durable data comes from the Blocks and
@@ -870,7 +872,7 @@ records the retention floors.
 - `multimmit::marshal::store::blocks::tests::appends_respect_the_byte_bound_but_always_take_one_block`
 - `multimmit::marshal::store::log::tests::history_does_not_grow_the_open_segments`
 - `multimmit::marshal::ledger::requests::tests::budget_yields_from_the_weakest_claim_up`
-- `multimmit::marshal::ledger::hot::tests::reads_share_the_byte_bound_but_one_always_starts`
+- `multimmit::marshal::ledger::hot::tests::reads_share_the_byte_bound_but_one_caller_always_starts`
 - `multimmit::machine::placement::tests::retained_views_are_bounded`
 - `multimmit::machine::placement::tests::leaders_and_facts_of_one_view_are_bounded`
 
@@ -881,11 +883,16 @@ records the retention floors.
 - `multimmit::marshal::tests::owner::local_custody_returns_the_last_order_fetch_credit`
 - `multimmit::marshal::tests::owner::stalled_delivery_holds_a_constant_amount`
 - `multimmit::marshal::tests::owner::a_stalled_proof_store_holds_the_feed_to_its_budget`
-- `multimmit::marshal::tests::owner::every_valid_backlog_fits_one_full_release`
+- `multimmit::marshal::tests::owner::a_valid_backlog_carries_the_records_it_must`
 - `multimmit::marshal::tests::owner::records_that_emit_nothing_wait_for_acknowledgements`
 - `multimmit::marshal::tests::owner::unacknowledged_outputs_do_not_stop_the_fetches_behind_them`
-- `multimmit::marshal::tests::owner::only_l_qcs_that_prove_something_new_are_stored`
-- `multimmit::marshal::tests::owner::a_flood_of_repeats_leaves_the_first_l_qc_of_every_view_in_the_feed`
+- `multimmit::marshal::tests::owner::only_l_qcs_that_prove_more_of_the_order_are_stored`
+- `multimmit::marshal::tests::owner::custody_of_a_payment_includes_the_l_qc_it_names`
+- `multimmit::marshal::tests::owner::redundant_l_qcs_leave_their_room_in_the_store_to_others`
+- `multimmit::marshal::tests::owner::a_peer_is_asked_again_only_once_its_answer_is_durable`
+- `multimmit::marshal::tests::owner::a_quiet_node_paces_unhelpful_answers_and_follows_a_server_that_is_ahead`
+- `multimmit::marshal::tests::owner::a_backlog_read_from_disk_does_not_hold_up_a_subscription`
+- `multimmit::marshal::tests::owner::every_open_wakes_its_requests_and_counts_until_it_ends`
 - `multimmit::marshal::tests::owner::the_relay_publishes_what_custody_holds`
 - `multimmit::marshal::tests::owner::only_a_parked_request_opens_a_segment`
 - `multimmit::marshal::tests::scenarios::a_floor_install_takes_back_budget_from_unanswerable_requests`

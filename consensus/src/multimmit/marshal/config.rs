@@ -211,7 +211,8 @@ impl Limits {
 
     /// Returns the memory the bounds hold regardless of the budget: delivered blocks awaiting
     /// acknowledgement, responses being served with the block each encodes, the copies running
-    /// block appends encode, one read of a body beyond the hot bodies, and journal buffers.
+    /// block appends encode, one read of a body beyond the hot bodies, one response of history a
+    /// peer supplied, and journal buffers.
     const fn fixed_memory(&self) -> usize {
         let block = self.max_block_bytes.get();
         let delivered = self.max_pending_acks.get().saturating_mul(block);
@@ -233,6 +234,7 @@ impl Limits {
             .saturating_add(serving)
             .saturating_add(append.saturating_mul(STREAMS))
             .saturating_add(block)
+            .saturating_add(self.max_response_bytes.get())
             .saturating_add(buffers)
     }
 }
@@ -315,7 +317,11 @@ impl<D: Digest, C> Config<D, C> {
         let codec = self.protocol.codec_config();
         let record = TipRecord::<D>::max_encode_size(codec)?;
         let proof = codec.max_proof_bytes::<S, D>()?.get();
-        let proofs = HELD_LQCS.checked_add(self.limits.max_serving.get())?;
+
+        // Each payment in the producer's pipeline may hand over an L-QC.
+        let proofs = HELD_LQCS
+            .checked_add(self.limits.max_serving.get())?
+            .checked_add(codec.pipeline_window())?;
 
         // Each boundary waiting for dispatch or acknowledgement holds the two frontiers of the
         // cut its record opens.

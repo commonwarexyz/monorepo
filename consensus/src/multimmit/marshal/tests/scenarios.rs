@@ -4,7 +4,7 @@ use super::harness::*;
 use crate::{
     Epochable as _, Reporter as _,
     multimmit::{
-        marshal::{Error, OutputIndex, epochs::Epochs},
+        marshal::{Error, Key, OutputIndex, epochs::Epochs, wire},
         testing::metric_total,
         types::{
             Activity, BlockRef, ChainId, DigestedLeader, Extension, Position, TipRecord,
@@ -1118,7 +1118,7 @@ fn every_end_proven_before_a_restart_becomes_a_floor_after_it() {
             harness.script.certify([3, 3]);
         }
 
-        // Two weaker proofs of the first history, proven between later views so they share a
+        // Two weaker proofs of the first history, asked for between later views so they share a
         // segment that holds neither that history's record nor the target, and that no read
         // has opened when the history is.
         let weak = [[1, 2], [2, 3]].map(|positions| harness.script.weaker(0, positions));
@@ -1129,7 +1129,13 @@ fn every_end_proven_before_a_restart_becomes_a_floor_after_it() {
             harness.script.prove(&mailbox, view);
         }
         for certified in &weak {
-            harness.script.prove_certified(&mailbox, certified);
+            let id = certified.lqc.id::<Sha256>();
+            let mut fetch = Box::pin(mailbox.fetch_certificate(id));
+            assert!(futures::poll!(&mut fetch).is_pending());
+            harness.settle(Duration::from_millis(10)).await;
+            let value = wire::encode(certified.lqc.as_ref());
+            let _ = harness.supply(0, Key::Lqc { id }, value).await;
+            fetch.await.unwrap();
         }
         for view in 8..VIEWS {
             harness.script.prove(&mailbox, view);

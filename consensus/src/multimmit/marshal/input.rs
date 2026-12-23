@@ -43,9 +43,10 @@ pub(crate) type FloorReply<S, D> = Reply<Option<(OutputIndex, Floor<S, D>)>>;
 
 /// A public request.
 pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
-    /// Hold a block durably in custody.
+    /// Hold a block durably in custody, with the L-QC it names if the caller hands it over.
     Stage {
         block: Block<H, B>,
+        reference: Option<LqcProof<S, H::Digest>>,
         reply: Reply<Custody>,
     },
     /// Return a held block, optionally fetching it from peers.
@@ -101,8 +102,8 @@ pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
     },
 }
 
-/// Most verified L-QCs the feed holds, and most the owner takes ahead of the proof store. A newer
-/// one beyond this drops the one of the lowest view.
+/// Most verified L-QCs the feed holds, and most the owner stores ahead of a cut. A newer one
+/// beyond this drops the one of the lowest view.
 pub(super) const LANE_PROOFS: usize = 16;
 
 /// Most placement runs the feed holds. A newer one beyond this drops the oldest.
@@ -318,6 +319,11 @@ pub(crate) enum Delivered<H: Hasher, S: Scheme, B: Body<H>> {
         record: Arc<TipRecord<H::Digest>>,
         verdict: oneshot::Sender<Outcome>,
     },
+    /// The server is level with the history `after` and knows no later proof.
+    Level {
+        after: H::Digest,
+        verdict: oneshot::Sender<Outcome>,
+    },
     /// The unverified L-QC with `id`.
     Lqc {
         id: CertificateId<H::Digest>,
@@ -431,6 +437,9 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
                     Err(_) => Err(verdict),
                 }
             }
+            Key::Proofs { after: Some(after) } if value.is_empty() => {
+                Ok(Delivered::Level { after, verdict })
+            }
             Key::Proofs { after } => {
                 match wire::Proof::<S, H::Digest>::decode_cfg(value, &self.codec) {
                     Ok(proof) => {
@@ -501,6 +510,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> crate::repair::Repairable for Bridge<H, S
                         | Delivered::Records { verdict, .. }
                         | Delivered::Pruned { verdict, .. }
                         | Delivered::Proof { verdict, .. }
+                        | Delivered::Level { verdict, .. }
                         | Delivered::Lqc { verdict, .. } => verdict,
                     };
                     let _ = verdict.send(Outcome::Unresolved);
