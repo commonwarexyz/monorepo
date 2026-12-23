@@ -405,6 +405,121 @@ fn nodes_with_different_limits_fetch_from_each_other(
     });
 }
 
+/// Returns node 0 of `harness` reopened over `blocks`, each in a closed segment of its own, with
+/// one serving slot.
+#[cfg(test)]
+async fn reopened_over(harness: &mut Harness, blocks: &[Arc<TestBlock>]) {
+    harness.limits.blocks_per_segment = NZU64!(1);
+    harness.limits.max_serving = NZUsize!(1);
+    harness.start(0).await;
+    for block in blocks {
+        let mailbox = harness.mailbox(0);
+        mailbox.put_block(Arc::clone(block)).await.unwrap();
+    }
+    harness.crash(0).await;
+    harness.start(0).await;
+}
+
+#[test]
+fn every_open_wakes_its_requests_and_counts_until_it_ends() {
+    runner(68).start(|context| async move {
+        let mut harness = Harness::new(context, 68, 1).await;
+        let blocks = harness.script.certify([4, 0]).blocks[0].clone();
+        reopened_over(&mut harness, &blocks).await;
+        let node = harness.nodes[0].as_ref().unwrap();
+        let mut bridge = node.bridge.clone();
+        let mut request = |block: &TestBlock| {
+            bridge.produce(Key::Blocks {
+                head: block.reference(),
+                len: NonZeroU16::MIN,
+            })
+        };
+        let served = |block| wire::encode_blocks::<Sha256, TestBody>(std::slice::from_ref(block));
+
+        // A peer asks for a block whose segment a local read is opening. Nothing else happens.
+        let gate = node.opens.arm();
+        let reader = node.mailbox.clone();
+        let mut local = Box::pin(reader.get_block(blocks[0].reference()));
+        assert!(futures::poll!(&mut local).is_pending());
+        gate.blocked.await.unwrap();
+        let joined = request(&blocks[0]);
+        harness.settle(Duration::from_millis(10)).await;
+        gate.release.send(()).unwrap();
+        assert_eq!(joined.await.unwrap(), served(&blocks[0]));
+        assert!(local.await.unwrap().is_some());
+
+        // A request that left keeps its open charged, so the next one waits its turn.
+        let first = node.opens.arm();
+        let mut second = node.opens.arm();
+        let left = request(&blocks[1]);
+        first.blocked.await.unwrap();
+        drop(left);
+        let waiting = request(&blocks[2]);
+        harness.settle(Duration::from_millis(10)).await;
+        assert!(second.blocked.try_recv().is_err());
+        first.release.send(()).unwrap();
+        second.blocked.await.unwrap();
+        second.release.send(()).unwrap();
+        assert_eq!(waiting.await.unwrap(), served(&blocks[2]));
+    });
+}
+
+#[test]
+fn only_a_parked_request_opens_a_segment() {
+    runner(67).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 67, 1).await;
+        let blocks = harness.script.certify([4, 0]).blocks[0].clone();
+        reopened_over(&mut harness, &blocks[..3]).await;
+        harness
+            .mailbox(0)
+            .put_block(Arc::clone(&blocks[3]))
+            .await
+            .unwrap();
+
+        // Three requests each need another closed segment, and only one may wait.
+        let node = harness.nodes[0].as_ref().unwrap();
+        let mut gates = [node.opens.arm(), node.opens.arm(), node.opens.arm()];
+        let mut bridge = node.bridge.clone();
+        let mut request = |block: &TestBlock| {
+            bridge.produce(Key::Blocks {
+                head: block.reference(),
+                len: NonZeroU16::new(4).unwrap(),
+            })
+        };
+        let mut replies = blocks[..3]
+            .iter()
+            .map(|block| request(block))
+            .collect::<Vec<_>>();
+        harness.settle(Duration::from_millis(10)).await;
+        let mut started = gates.iter_mut().map(|gate| gate.blocked.try_recv().is_ok());
+        assert_eq!(
+            [(); 3].map(|()| started.next().unwrap()),
+            [true, false, false]
+        );
+        assert_eq!(counter(&context, "ledger_serve_dropped_total"), 2);
+
+        // A block in memory is still served, and its range ends before the closed segment.
+        let served = request(&blocks[3]).await.unwrap();
+        assert_eq!(
+            served,
+            wire::encode_blocks::<Sha256, TestBody>(&blocks[3..])
+        );
+
+        // The parked request is served once its segment opens.
+        for gate in gates {
+            let _ = gate.release.send(());
+        }
+        let served = replies.remove(0).await.unwrap();
+        assert_eq!(
+            served,
+            wire::encode_blocks::<Sha256, TestBody>(&blocks[..1])
+        );
+        for dropped in replies {
+            assert!(dropped.await.is_err());
+        }
+    });
+}
+
 #[rstest::rstest]
 #[case::blocks(|first: &Certified| Key::Blocks {
     head: first.blocks[0][0].reference(),

@@ -12,7 +12,7 @@
 
 use super::{
     Buffers, Error,
-    log::{self, Access, Durability, Log},
+    log::{self, Durability, Log, OpenJob, ReadJob, Reader},
 };
 use crate::{
     Epochable as _,
@@ -115,12 +115,6 @@ impl<D: Digest> Record for Row<D> {
 
 /// A complete block.
 pub(crate) type Block<H, B> = Arc<TransactionBlock<H, B>>;
-
-/// The offset and size of a stored frame within its segment.
-pub(crate) type Location = (u64, u32);
-
-/// How a held block can be read, and where its frame is.
-pub(crate) type Located<E, H, B> = (Access<E, Block<H, B>>, Location);
 
 /// The log of one stream.
 type StreamLog<E, H, B> = Log<E, Row<<H as Hasher>::Digest>, Block<H, B>>;
@@ -543,13 +537,32 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
         }
     }
 
-    /// Returns how the exact block can be read, with its frame location, or `None` when it is
-    /// not held.
-    pub(crate) fn access(&mut self, reference: BlockRef<H::Digest>) -> Option<Located<E, H, B>> {
-        let held = self.index.get(reference)?;
-        let location = held.location();
-        let access = self.logs[held.stream.index()].access(held.position);
-        Some((access, location))
+    /// Returns a reader of the held block at `position` of `stream` when its segment is open.
+    pub(crate) fn reader(
+        &mut self,
+        stream: Stream,
+        position: u64,
+    ) -> Option<Reader<E, Block<H, B>>> {
+        self.logs[stream.index()].reader(position)
+    }
+
+    /// Starts opening the segment holding `position` of `stream`, unless it is open or opening.
+    pub(crate) fn start_open(
+        &mut self,
+        stream: Stream,
+        position: u64,
+    ) -> Option<OpenJob<E, Block<H, B>>> {
+        self.logs[stream.index()].start_open(position)
+    }
+
+    /// Starts reading the held block at `position` of `stream`, unless it must wait for its
+    /// segment.
+    pub(crate) fn start_read(
+        &mut self,
+        stream: Stream,
+        position: u64,
+    ) -> Option<ReadJob<E, Block<H, B>>> {
+        self.logs[stream.index()].start_read(position)
     }
 
     /// Installs an opened segment of `stream`.
@@ -642,19 +655,12 @@ mod tests {
     /// Reads the exact block, opening its segment when needed.
     async fn read(blocks: &mut TestBlocks, reference: BlockRef<Sha256Digest>) -> TestBlock {
         let held = blocks.index().get(reference).unwrap().clone();
-        let (access, (offset, size)) = blocks.access(reference).unwrap();
-        let reader = match access {
-            Access::Ready(reader) => reader,
-            Access::Open(job) => {
-                blocks.finish_open(held.stream, job.run().await.unwrap());
-                let Some((Access::Ready(reader), _)) = blocks.access(reference) else {
-                    panic!("an opened segment must be readable");
-                };
-                reader
-            }
-            Access::Opening | Access::Uncut => panic!("a flushed block must be readable"),
-        };
-        reader.get(offset, size).await.unwrap()
+        let job = blocks.start_read(held.stream, held.position).unwrap();
+        let read = job.run(held.location()).await.unwrap();
+        if let Some(opened) = read.opened {
+            blocks.finish_open(held.stream, opened);
+        }
+        read.value
     }
 
     #[test]

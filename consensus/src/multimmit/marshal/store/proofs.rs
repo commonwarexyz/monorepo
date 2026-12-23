@@ -18,7 +18,7 @@
 
 use super::{
     Buffers, Error,
-    log::{self, Access, Durability, Log},
+    log::{self, Durability, Log, OpenJob, ReadJob, Reader},
 };
 use crate::{
     Viewable as _,
@@ -933,9 +933,19 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         Ok(())
     }
 
-    /// Returns how the part at `stored` can be read.
-    pub(crate) fn access(&mut self, stored: Stored) -> Access<E, Part<S, D>> {
-        self.log.access(stored.position)
+    /// Returns a reader of the part at `stored` when its segment is open.
+    pub(crate) fn reader(&mut self, stored: Stored) -> Option<Reader<E, Part<S, D>>> {
+        self.log.reader(stored.position)
+    }
+
+    /// Starts opening the segment holding the part at `stored`, unless it is open or opening.
+    pub(crate) fn start_open(&mut self, stored: Stored) -> Option<OpenJob<E, Part<S, D>>> {
+        self.log.start_open(stored.position)
+    }
+
+    /// Starts reading the part at `stored`, unless it must wait for its segment.
+    pub(crate) fn start_read(&mut self, stored: Stored) -> Option<ReadJob<E, Part<S, D>>> {
+        self.log.start_read(stored.position)
     }
 
     /// Installs an opened segment.
@@ -1287,21 +1297,12 @@ mod tests {
 
     /// Reads the part at `stored`, opening its segment when needed.
     async fn read(proofs: &mut TestProofs, stored: Stored) -> Part<FnDsa, D> {
-        let reader = match proofs.access(stored) {
-            Access::Ready(reader) => reader,
-            Access::Open(job) => {
-                proofs.finish_open(job.run().await.unwrap());
-                let Access::Ready(reader) = proofs.access(stored) else {
-                    panic!("an opened segment must be readable");
-                };
-                reader
-            }
-            Access::Opening | Access::Uncut => panic!("a flushed part must be readable"),
-        };
-        reader
-            .get(stored.location.0, stored.location.1)
-            .await
-            .unwrap()
+        let job = proofs.start_read(stored).unwrap();
+        let read = job.run(stored.location).await.unwrap();
+        if let Some(opened) = read.opened {
+            proofs.finish_open(opened);
+        }
+        read.value
     }
 
     /// Delivery acknowledges what is connected, so nothing connects through a part that a crash can

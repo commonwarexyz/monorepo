@@ -554,8 +554,9 @@ requests need no block credit.
 
 The owner's event loop favors local inputs. Each iteration also serves up to eight peer
 responses and eight requests before driving the machines. A request for data in a segment
-that is opening, or in rows awaiting a durable cut, can wait within the serving limit.
-Storage progress wakes it.
+that is opening, or in rows awaiting a durable cut, can wait within the serving limit. Any
+storage progress wakes it, including an open that a local read started. An open that peers caused
+counts against the same limit until it completes, even if every request for it has gone.
 
 #### Floors and pruning
 
