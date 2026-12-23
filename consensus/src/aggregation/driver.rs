@@ -399,6 +399,11 @@ where
     /// against the archive too. Keep a completed driver running to serve lagging
     /// peers until another source takes over.
     ///
+    /// If a pending height is already in the archive, check that the stored proof
+    /// has the expected epoch and height before starting. Pass it to
+    /// [History::certificate] and stop on error or divergence. Confirm each
+    /// matching item with [History::durable].
+    ///
     /// On cancellation or error, reopen the archive and recreate the history.
     pub async fn drive<S, D, A>(
         &mut self,
@@ -463,6 +468,7 @@ where
     /// execution stops packet processing and retries.
     /// The progress callback sees the durable prefix even when another batch is
     /// ready. Return true to stop when no writes remain.
+    /// Reconcile pending proofs with the archive as described in [Driver::drive].
     /// The archive must have one writer. Reopen it after interruption or failure.
     /// Returning drops pending reply reads. Peers retry unanswered requests.
     pub async fn drive<S, D, A, L>(
