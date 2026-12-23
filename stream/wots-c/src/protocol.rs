@@ -123,6 +123,7 @@ mod tests {
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock as _, Error as RuntimeError, IoBufs, Runner as _, Sink, Supervisor as _,
         deterministic, mocks,
@@ -166,7 +167,7 @@ mod tests {
     ) {
         let identity = Identity::new(signer.public_key())
             .with::<H>(signer, Authentication::<Chains<V>>::default());
-        let node = Node::new(Sake::new(identity, bound, bound));
+        let node = Node::new(Sake::new(identity, bound, bound, Sequential));
         let entry = node.sips::<S::PublicKey, H>(1);
         (node, entry)
     }
@@ -210,7 +211,7 @@ mod tests {
             let key = ed25519::PrivateKey::random(rng);
             let bound = Duration::from_secs(30);
             let identity = Identity::new(key.public_key()).with::<Blake3>(key, X25519);
-            Self(Sake::new(identity, bound, bound))
+            Self(Sake::new(identity, bound, bound, Sequential))
         }
     }
 

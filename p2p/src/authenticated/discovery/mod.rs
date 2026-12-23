@@ -503,6 +503,7 @@
 //! # Example
 //!
 //! ```rust
+//! use commonware_parallel::Sequential;
 //! use commonware_p2p::{authenticated::discovery::{self, Network}, Ingress, Manager, Sender, Recipients};
 //! use commonware_cryptography::{
 //!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
@@ -539,6 +540,7 @@
 //!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
+//!         Sequential,
 //!     ),
 //! );
 //! let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
@@ -610,7 +612,7 @@ use commonware_runtime::IoBuf;
 #[commonware_macros::stability(ALPHA)]
 use commonware_stream::{SakeSips, sips::Material};
 use commonware_stream::{
-    Upgrader as StreamUpgrader,
+    Secret, Upgrader as StreamUpgrader,
     cups::Cups,
     sake::{self, Identity, Sake},
 };
@@ -734,7 +736,7 @@ impl<U> Upgrader for U where
 {
 }
 
-impl<N: Clone> HasIdentity for Sake<N> {
+impl<N: Clone, T> HasIdentity for Sake<N, Secret, T> {
     type Identity = Identity<N>;
 
     fn identity(&self) -> &Self::Identity {
@@ -751,7 +753,7 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<N: Clone, C, R: Keys> HasIdentity for SakeSips<N, C, R> {
+impl<N: Clone, C, R: Keys, T> HasIdentity for SakeSips<N, C, R, T> {
     type Identity = Identity<N, Material<R>>;
 
     fn identity(&self) -> &Self::Identity {
@@ -824,6 +826,7 @@ mod tests {
     };
     use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
     use commonware_macros::{select, select_loop, test_group, test_traced};
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink as _,
         Spawner, Supervisor as _, deterministic,
@@ -3486,6 +3489,7 @@ mod tests {
                     Identity::new(names[i].clone()).with::<Blake3>(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
                 let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
@@ -3586,7 +3590,12 @@ mod tests {
             if secp256r1 {
                 identity = identity.with::<Blake3>(self.secp256r1[i].clone(), sake::X25519);
             }
-            Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10))
+            Sake::new(
+                identity,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Sequential,
+            )
         }
 
         /// Returns the transport of peer `i` with its Ed25519 configuration and `keys` for
@@ -3601,7 +3610,12 @@ mod tests {
             for key in keys {
                 identity = identity.with::<Blake3>(key, Authentication::<Chains>::default());
             }
-            let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+            let handshake = Sake::new(
+                identity,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Sequential,
+            );
             SakeSips::new(handshake)
         }
 
@@ -3764,6 +3778,7 @@ mod tests {
                         identity,
                         Duration::from_secs(5),
                         Duration::from_secs(10),
+                        Sequential,
                     ));
                 }
                 let entry = transport.sips::<_, Blake3>(3);
@@ -3964,6 +3979,7 @@ mod tests {
                 .with::<Blake3>(Secp256r1::from_seed(0), sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
+            Sequential,
         ));
         let suite = keyed_suite();
         let types::Signed::Keyed(stock_record) = types::Myself {
@@ -4093,6 +4109,7 @@ mod tests {
                     Identity::new(names[i].clone()).with::<Blake3>(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
                 let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(

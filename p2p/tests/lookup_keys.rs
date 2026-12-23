@@ -26,6 +26,7 @@ use commonware_p2p::{
     Address, AddressableManager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
     authenticated::lookup::{Config, Network, Oracle},
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Handle, Listener as _, Metrics as _, Network as _, Quota, Runner as _,
     Spawner as _, Supervisor as _, deterministic,
@@ -259,8 +260,12 @@ impl Net {
         for held in &self.held[index] {
             identity = identity.with::<Blake3>(key(index, *held), sake::X25519);
         }
-        let handshake: Handshake =
-            Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
+        let handshake: Handshake = Cups::new(Sake::new(
+            identity,
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+            Sequential,
+        ));
 
         // Start the network.
         let context = self.context.child("node").with_attribute("index", index);

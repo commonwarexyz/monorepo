@@ -22,6 +22,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::from_hex;
 use commonware_p2p::{Manager as _, authenticated, max_message_size};
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Network, Quota, Runner, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio,
 };
@@ -111,6 +112,7 @@ fn main() {
         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ));
     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
         upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
@@ -182,6 +184,7 @@ fn main() {
             Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(1),
             Duration::from_secs(60),
+            Sequential,
         )),
         NZDuration!(Duration::from_secs(5)),
     );

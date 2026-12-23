@@ -156,6 +156,7 @@ impl From<Version> for Mode {
 ///
 /// ```
 /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
+/// use commonware_parallel::Sequential;
 /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// use std::time::Duration;
 ///
@@ -166,6 +167,7 @@ impl From<Version> for Mode {
 ///         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 ///         Duration::from_secs(5),
 ///         Duration::from_secs(10),
+///         Sequential,
 ///     ),
 /// );
 /// let entry: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
@@ -179,6 +181,7 @@ impl From<Version> for Mode {
 ///
 /// ```compile_fail,E0616
 /// # use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_parallel::Sequential;
 /// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// # use std::time::Duration;
 /// #
@@ -189,6 +192,7 @@ impl From<Version> for Mode {
 /// #         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 /// #         Duration::from_secs(5),
 /// #         Duration::from_secs(10),
+/// #         Sequential,
 /// #     ),
 /// # );
 /// # let entry: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
@@ -201,6 +205,7 @@ impl From<Version> for Mode {
 ///
 /// ```compile_fail,E0451
 /// # use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_parallel::Sequential;
 /// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// # use std::time::Duration;
 /// #
@@ -211,6 +216,7 @@ impl From<Version> for Mode {
 /// #         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 /// #         Duration::from_secs(5),
 /// #         Duration::from_secs(10),
+/// #         Sequential,
 /// #     ),
 /// # );
 /// # let entry: cups::Entry<sake::Named<ed25519::PublicKey, _>> =

@@ -15,6 +15,7 @@ use commonware_cryptography::{
     transcript::{self, Hasher, Summary, Transcript},
 };
 use commonware_formatting::hex;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{Buf as _, BufMut, Clock, IoBuf, IoBufMut, IoBufs, Sink, Stream};
 use commonware_utils::{DurationExt, NonEmptyBytes, SystemTimeExt};
 use rand_core::CryptoRng;
@@ -72,12 +73,18 @@ impl From<HandshakeError> for Error {
 ///
 /// ```
 /// use commonware_cryptography::{Blake3, Signer as _, ed25519};
+/// use commonware_parallel::Sequential;
 /// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
-/// let handshake: Sake<_> = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+/// let handshake: Sake<_> = Sake::new(
+///     identity,
+///     Duration::from_secs(5),
+///     Duration::from_secs(10),
+///     Sequential,
+/// );
 /// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::KeyedVersion::V1);
 /// ```
 ///
@@ -85,12 +92,18 @@ impl From<HandshakeError> for Error {
 ///
 /// ```compile_fail
 /// use commonware_cryptography::{Blake3, Signer as _, ed25519};
+/// use commonware_parallel::Sequential;
 /// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
-/// let handshake: Sake<_> = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+/// let handshake: Sake<_> = Sake::new(
+///     identity,
+///     Duration::from_secs(5),
+///     Duration::from_secs(10),
+///     Sequential,
+/// );
 /// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::Version::V2(1));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -471,13 +484,21 @@ impl<P: PublicKey, K: Kem, H: Hasher> crate::Entry for Keyed<P, K, H> {
 }
 
 /// Inputs of one handshake: the application namespace, the local time in milliseconds, the peer
-/// timestamps accepted around it, the SAKE version, and the names of both peers.
-struct Session<'a> {
-    namespace: &'a [u8],
+/// timestamps accepted around it, the SAKE version, and the encoded names of both peers. A job
+/// owns it.
+struct Session {
+    namespace: Vec<u8>,
     current_time: u64,
     ok_timestamps: Range<u64>,
     version: Version,
-    names: Names<'a>,
+    local: IoBuf,
+    peer: IoBuf,
+}
+
+impl Session {
+    fn names(&self) -> Names<'_> {
+        Names::new(self.local.as_ref(), self.peer.as_ref())
+    }
 }
 
 /// Checks the encoded SynAck and returns the encoded Ack and the session it confirms.
@@ -521,7 +542,7 @@ trait Mode<M>: Send + Sync {
     fn dial(
         &self,
         rng: &mut dyn CryptoRng,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
     ) -> (IoBuf, DialEnd<M>);
 
@@ -534,7 +555,7 @@ trait Mode<M>: Send + Sync {
     fn listen(
         &self,
         rng: &mut dyn CryptoRng,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
     ) -> Result<(ListenEnd<M>, IoBuf), Error>;
@@ -585,16 +606,16 @@ impl<S: Signer, K: Exchange, H: Hasher> Pair<S, K, H> {
     /// Returns the SAKE context for `session` with the holder of `key`.
     fn context(
         &self,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
     ) -> Context<S, S::PublicKey, K, H> {
         let key = key
             .downcast_ref::<S::PublicKey>()
             .expect("key must be of the public key type of its configuration");
         Context::new(
-            session.namespace,
+            &session.namespace,
             session.current_time,
-            session.ok_timestamps,
+            session.ok_timestamps.clone(),
             self.signer.clone(),
             key.clone(),
             K::Version::try_from(session.version)
@@ -628,11 +649,10 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
     fn dial(
         &self,
         rng: &mut dyn CryptoRng,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
     ) -> (IoBuf, DialEnd<M>) {
-        let names = session.names;
-        let (state, syn) = dial_start(rng, self.context(session, key), names);
+        let (state, syn) = dial_start(rng, self.context(session, key), session.names());
         let end = move |syn_ack: IoBufs| {
             let syn_ack = SynAck::<S::Signature, K>::decode(syn_ack)?;
             let (ack, material) = dial_end(state, syn_ack)?;
@@ -644,13 +664,12 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
     fn listen(
         &self,
         rng: &mut dyn CryptoRng,
-        session: Session<'_>,
+        session: &Session,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
     ) -> Result<(ListenEnd<M>, IoBuf), Error> {
         let syn = Syn::<S::Signature, K>::decode(syn)?;
-        let names = session.names;
-        let (state, syn_ack) = listen_start(rng, self.context(session, key), names, syn)?;
+        let (state, syn_ack) = listen_start(rng, self.context(session, key), session.names(), syn)?;
         let end = ListenEnd {
             size: frame_size(K::Ack::SIZE),
             finish: Box::new(move |frame| {
@@ -839,6 +858,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
 ///
 /// ```
 /// use commonware_cryptography::{Blake3, Signer as _, ed25519};
+/// use commonware_parallel::Sequential;
 /// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
@@ -846,45 +866,82 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
 /// let identity = Identity::new(signer.public_key())
 ///     .with::<Blake3>(signer, sake::X25519)
 ///     .with::<Blake3>(ed25519::PrivateKey::from_seed(1), sake::X25519);
-/// let handshake: Sake<_> = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+/// let handshake: Sake<_> = Sake::new(
+///     identity,
+///     Duration::from_secs(5),
+///     Duration::from_secs(10),
+///     Sequential,
+/// );
 /// ```
 ///
 /// `M` is what a handshake establishes. The default [Secret] admits only KEMs and implements
 /// [crate::Handshake].
-pub struct Sake<N, M = Secret> {
+///
+/// # Execution
+///
+/// Signatures and key generation can take many milliseconds. Each side runs them as jobs on the
+/// strategy `T`, and keeps its reads, writes and clock on the calling task:
+///
+/// ```text
+///   listener   read Syn, sample clock                              write SynAck, read Ack
+///                        |                                           ^
+///   strategy             +--> verify Syn --> generate Y --> sign ----+
+///
+///   dialer     sample clock              write Syn, read SynAck                write Ack
+///                   |                      ^               |                     ^
+///   strategy        +--> generate, sign ---+               +--> verify, prove ---+
+/// ```
+///
+/// The strategy decides where a job runs. [Sequential] runs it on the calling task. Dropping the
+/// handshake cancels a job that has not started. A job that has started runs to its end.
+pub struct Sake<N, M = Secret, T = Sequential> {
     identity: Identity<N, M>,
     synchrony_bound: Duration,
     max_handshake_age: Duration,
+
+    /// One fork for each configuration, since signatures of different schemes differ in cost.
+    strategies: Arc<[(TypeId, T)]>,
 }
 
 // Manual implementation avoids the `M: Clone` bound a derive would add.
-impl<N: Clone, M> Clone for Sake<N, M> {
+impl<N: Clone, M, T> Clone for Sake<N, M, T> {
     fn clone(&self) -> Self {
         Self {
             identity: self.identity.clone(),
             synchrony_bound: self.synchrony_bound,
             max_handshake_age: self.max_handshake_age,
+            strategies: self.strategies.clone(),
         }
     }
 }
 
-impl<N, M> Sake<N, M> {
+impl<N, M, T: Strategy> Sake<N, M, T> {
     /// Authenticates connections with the keys registered on `identity`.
     ///
     /// `synchrony_bound` limits clock drift into the future. `max_handshake_age` limits
-    /// the age of handshake messages.
-    pub const fn new(
+    /// the age of handshake messages. `strategy` runs the signing work of each handshake.
+    pub fn new(
         identity: Identity<N, M>,
         synchrony_bound: Duration,
         max_handshake_age: Duration,
+        strategy: T,
     ) -> Self {
+        let mut strategies: Vec<(TypeId, T)> = Vec::new();
+        for (types, _) in identity.signers.iter() {
+            if strategies.iter().all(|(known, _)| known != types) {
+                strategies.push((*types, strategy.fork()));
+            }
+        }
         Self {
             identity,
             synchrony_bound,
             max_handshake_age,
+            strategies: strategies.into(),
         }
     }
+}
 
+impl<N, M, T> Sake<N, M, T> {
     /// The identity used to authenticate this node.
     pub const fn identity(&self) -> &Identity<N, M> {
         &self.identity
@@ -916,7 +973,7 @@ impl<N, M> Sake<N, M> {
     }
 }
 
-impl<N: Encode, M> Sake<N, M> {
+impl<N: Encode, M, T> Sake<N, M, T> {
     /// Creates a [Keyed] entry for the given `version` and transcript hasher `H`.
     ///
     /// The local name can have any type `N` whose encoding matches a public key of type `P`. For
@@ -1288,7 +1345,7 @@ fn frame_size(size: usize) -> u32 {
     u32::try_from(size).expect("handshake frame size must fit in u32")
 }
 
-impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
+impl<N: CodecFixedShared + Clone + 'static, S: Strategy> crate::Handshake for Sake<N, Secret, S> {
     type Name = N;
     type Suite = Suite;
     type Error = Error;
@@ -1340,10 +1397,52 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, M: Send + 'static> Sake<N, M> {
+impl<N: CodecFixedShared + Clone + 'static, M: Send + 'static, S: Strategy> Sake<N, M, S> {
+    /// Returns the strategy of the configuration `id` names, which the identity must hold.
+    fn strategy(&self, id: &Id) -> &S {
+        self.strategies
+            .iter()
+            .find_map(|(types, strategy)| (*types == id.types).then_some(strategy))
+            .expect("a held configuration has a strategy")
+    }
+
+    /// Runs `job` with the context and `session` on the strategy of `id`, and returns the context
+    /// with the output. Moving the context keeps the order of its random draws.
+    fn offload<E, F, R>(
+        &self,
+        id: &Id,
+        mode: &Arc<dyn Mode<M>>,
+        mut context: E,
+        session: Session,
+        job: F,
+    ) -> impl Future<Output = Result<(E, R), (E, Error)>> + Send + use<E, F, R, N, M, S>
+    where
+        E: Clock + CryptoRng,
+        F: FnOnce(&dyn Mode<M>, &mut E, Session) -> Result<R, Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let mode = mode.clone();
+        self.strategy(id).try_spawn(1, move |_| {
+            match job(mode.as_ref(), &mut context, session) {
+                Ok(output) => Ok((context, output)),
+                Err(err) => Err((context, err)),
+            }
+        })
+    }
+
+    /// Runs `end` on the strategy of `id`: checks the SynAck and makes the Ack.
+    fn finish_dial(
+        &self,
+        id: &Id,
+        end: DialEnd<M>,
+        syn_ack: IoBufs,
+    ) -> impl Future<Output = Result<(IoBuf, M), Error>> + Send + use<N, M, S> {
+        self.strategy(id).try_spawn(1, move |_| end(syn_ack))
+    }
+
     pub(crate) async fn connect<E, I, O>(
         self,
-        mut context: E,
+        context: E,
         namespace: &[u8],
         peer: N,
         (suite, own): (Suite, Option<Suite>),
@@ -1388,18 +1487,28 @@ impl<N: CodecFixedShared + Clone + 'static, M: Send + 'static> Sake<N, M> {
         let (current_time, ok_timestamps) =
             window(&context, self.synchrony_bound, self.max_handshake_age);
         let session = Session {
-            namespace,
+            namespace: namespace.to_vec(),
             current_time,
             ok_timestamps,
             version,
-            names: Names::new(&dialer, &listener),
+            local: dialer.into(),
+            peer: listener.into(),
         };
-        let (syn, end) = mode.dial(&mut context, session, key.as_ref());
+        let (_, (syn, end)) = self
+            .offload(
+                &suite.id,
+                mode,
+                context,
+                session,
+                move |mode, context, session| Ok(mode.dial(context, &session, key.as_ref())),
+            )
+            .await
+            .map_err(|(_, err)| err)?;
         send_frame(sink, syn, frame_size(mode.syn_size())).await?;
 
-        // Check the SynAck and answer with the Ack.
+        // Check the SynAck and answer with the Ack, which can take another signature.
         let syn_ack = recv_frame(stream, frame_size(mode.syn_ack_size())).await?;
-        let (ack, material) = end(syn_ack)?;
+        let (ack, material) = self.finish_dial(&suite.id, end, syn_ack).await?;
         let size = frame_size(ack.len());
         send_frame(sink, ack, size).await?;
         Ok((own, material))
@@ -1503,13 +1612,23 @@ impl<N: CodecFixedShared + Clone + 'static, M: Send + 'static> Sake<N, M> {
             let (current_time, ok_timestamps) =
                 window(&context, self.synchrony_bound, self.max_handshake_age);
             let session = Session {
-                namespace,
+                namespace: namespace.to_vec(),
                 current_time,
                 ok_timestamps,
                 version: Version::V2(claim.scheme),
-                names: Names::new(&listener, &dialer),
+                local: listener.into(),
+                peer: dialer.into(),
             };
-            let start = mode.listen(&mut context, session, key.as_ref(), syn)?;
+            let (_, start) = self
+                .offload(
+                    &suite.id,
+                    mode,
+                    context,
+                    session,
+                    move |mode, context, session| mode.listen(context, &session, key.as_ref(), syn),
+                )
+                .await
+                .map_err(|(_, err)| err)?;
             (suite, value, own, start)
         } else {
             // V0 and V1 carry no scheme byte in the prelude. Filter to keyed suites, then
@@ -1557,19 +1676,33 @@ impl<N: CodecFixedShared + Clone + 'static, M: Send + 'static> Sake<N, M> {
                     continue;
                 }
                 let session = Session {
-                    namespace,
+                    namespace: namespace.to_vec(),
                     current_time,
                     ok_timestamps: ok_timestamps.clone(),
                     version,
-                    names: Names::new(&listener, &dialer),
+                    local: listener.clone().into(),
+                    peer: dialer.clone().into(),
                 };
                 tried.push(attempt);
-                match mode.listen(&mut context, session, key.as_ref(), syn.clone()) {
-                    Ok(start) => {
+                let syn = syn.clone();
+                match self
+                    .offload(
+                        &suite.id,
+                        mode,
+                        context,
+                        session,
+                        move |mode, context, session| {
+                            mode.listen(context, &session, key.as_ref(), syn)
+                        },
+                    )
+                    .await
+                {
+                    Ok((_, start)) => {
                         started = Some((suite, value, own, start));
                         break;
                     }
-                    Err(err) => {
+                    Err((returned, err)) => {
+                        context = returned;
                         rejected.get_or_insert(err);
                     }
                 }
@@ -1616,6 +1749,7 @@ mod test {
         handshake::sake::{Context, Names, X25519, dial_start, listen_start},
         sha256::Digest,
     };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
@@ -1751,6 +1885,7 @@ mod test {
             Identity::new(name).with::<Blake3>(signer, X25519),
             Duration::from_secs(1),
             Duration::from_secs(1),
+            Sequential,
         )
     }
 

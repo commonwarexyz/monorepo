@@ -7,6 +7,7 @@ use commonware_cryptography::{
     transcript::{Hasher, Transcript},
 };
 use commonware_macros::boxed;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{Clock, IoBufs, Sink, Stream};
 use rand_core::CryptoRng;
 use std::{future::Future, marker::PhantomData};
@@ -150,23 +151,23 @@ impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
 ///
 /// Like [cups::Cups], panics if a caller supplies an own suite that does not pair with the
 /// suite of the peer.
-pub struct SakeSips<N, C, R: Keys> {
+pub struct SakeSips<N, C, R: Keys, S = Sequential> {
     /// Handshake shared by all entries.
-    pub handshake: sake::Sake<N, Material<R>>,
+    pub handshake: sake::Sake<N, Material<R>, S>,
 
     // `fn()` keeps the upgrader `Send` and `Sync` for any cipher.
     cipher: PhantomData<fn() -> C>,
 }
 
-impl<N: Clone, C, R: Keys> Clone for SakeSips<N, C, R> {
+impl<N: Clone, C, R: Keys, S: Clone> Clone for SakeSips<N, C, R, S> {
     fn clone(&self) -> Self {
         Self::new(self.handshake.clone())
     }
 }
 
-impl<N, C, R: Keys> SakeSips<N, C, R> {
+impl<N, C, R: Keys, S> SakeSips<N, C, R, S> {
     /// Runs `handshake`, then the records of the selected entry.
-    pub const fn new(handshake: sake::Sake<N, Material<R>>) -> Self {
+    pub const fn new(handshake: sake::Sake<N, Material<R>, S>) -> Self {
         Self {
             handshake,
             cipher: PhantomData,
@@ -174,7 +175,7 @@ impl<N, C, R: Keys> SakeSips<N, C, R> {
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys> SakeSips<N, C, R> {
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys, S> SakeSips<N, C, R, S> {
     /// Creates a CUPS entry at SAKE V2, as [SakeCups::named] does.
     ///
     /// # Panics
@@ -308,7 +309,9 @@ impl<A: Receiver<Error = cups::Error>, B: Receiver<Error = protocol::Error>> Rec
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys> Upgrader for SakeSips<N, C, R> {
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Keys, S: Strategy> Upgrader
+    for SakeSips<N, C, R, S>
+{
     const MAX_SIZE: u32 = if SakeCups::<N, C>::MAX_SIZE < max_size::<R>() {
         SakeCups::<N, C>::MAX_SIZE
     } else {
@@ -451,9 +454,14 @@ mod tests {
     use commonware_cryptography::{
         Blake3, ChaCha20Poly1305, Sha3_256, Signer as _, ed25519, secp256r1::standard as secp256r1,
     };
-    use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
+    use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks, tokio};
+    use commonware_utils::{NZUsize, sync::Mutex};
     use futures::join;
-    use std::time::Duration;
+    use std::{
+        thread::{self, ThreadId},
+        time::Duration,
+    };
 
     type Name = ed25519::PublicKey;
     type Node = SakeSips<Name, ChaCha20Poly1305, Counted>;
@@ -472,7 +480,7 @@ mod tests {
         let identity = Identity::new(name(seed))
             .with::<Blake3>(ed25519::PrivateKey::from_seed(seed), X25519)
             .with::<Sha3_256>(signing(seed), Authentication::<Counted>::default());
-        Node::new(Sake::new(identity, BOUND, BOUND))
+        Node::new(Sake::new(identity, BOUND, BOUND, Sequential))
     }
 
     /// Dials `listener` under `dialed` while it admits `accepted`, and exchanges a batch and a reply.
@@ -516,6 +524,94 @@ mod tests {
         suite
     }
 
+    static SIGNED_ON: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+
+    /// Signs slowly and records the threads that sign.
+    struct Slow;
+
+    impl Keys for Slow {
+        const DOMAIN: &'static [u8] = Counted::DOMAIN;
+        const PARAMETERS: &'static [u8] = Counted::PARAMETERS;
+        type Signer = <Counted as Keys>::Signer;
+        type Verifier = <Counted as Keys>::Verifier;
+        type Key = <Counted as Keys>::Key;
+        type Signature = <Counted as Keys>::Signature;
+
+        fn generate(rng: impl CryptoRng) -> (Self::Signer, Self::Key) {
+            Counted::generate(rng)
+        }
+
+        fn verifier(key: Self::Key) -> Self::Verifier {
+            Counted::verifier(key)
+        }
+
+        fn sign(
+            signer: Self::Signer,
+            namespace: &[u8],
+            parts: &[&[u8]],
+        ) -> Option<(Self::Signer, Self::Signature)> {
+            SIGNED_ON.lock().push(thread::current().id());
+            thread::sleep(Duration::from_millis(20));
+            Counted::sign(signer, namespace, parts)
+        }
+
+        fn verify(
+            verifier: Self::Verifier,
+            namespace: &[u8],
+            message: &[u8],
+            signature: &Self::Signature,
+        ) -> Option<Self::Verifier> {
+            Counted::verify(verifier, namespace, message, signature)
+        }
+    }
+
+    /// The dialer's proof is the first signature of its fresh key. A slow one must not hold the
+    /// thread that runs other tasks.
+    #[test]
+    fn the_dialer_signs_its_proof_on_the_strategy() {
+        let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+        tokio::Runner::default().start(|context| async move {
+            let [dialer, listener] = [0, 1].map(|seed| {
+                let identity = Identity::new(name(seed))
+                    .with::<Blake3>(signing(seed), Authentication::<Slow>::default());
+                let sake = Sake::new(identity, BOUND, BOUND, pool.clone());
+                SakeSips::<Name, ChaCha20Poly1305, Slow, _>::new(sake)
+            });
+            let suite = |seed| {
+                dialer
+                    .sips::<_, Blake3>(1)
+                    .suite(&signing(seed).public_key())
+            };
+            let (dialed, accepted) = (suite(1), suite(0));
+            let (d_sink, l_stream) = mocks::Channel::init();
+            let (l_sink, d_stream) = mocks::Channel::init();
+            let (dialed, accepted) = join!(
+                dialer.clone().dial(
+                    context.child("dialer"),
+                    b"sips",
+                    1024,
+                    listener.name(),
+                    dialed,
+                    None,
+                    d_stream,
+                    d_sink
+                ),
+                listener.clone().listen(
+                    context.child("listener"),
+                    b"sips",
+                    1024,
+                    |_| async move { vec![accepted].into() },
+                    l_stream,
+                    l_sink
+                )
+            );
+            assert!(dialed.is_ok() && accepted.is_ok());
+            let signed_on = SIGNED_ON.lock();
+            assert_eq!(signed_on.len(), 1);
+            assert_ne!(signed_on[0], thread::current().id());
+        });
+    }
+
     /// One listener admits a peer under a CUPS entry and a SIPS entry, and runs the dialed one.
     #[test]
     fn one_listener_serves_both_protocols() {
@@ -547,7 +643,9 @@ mod tests {
             // A peer that knows only CUPS connects under the same entry.
             let identity =
                 Identity::new(name(0)).with::<Blake3>(ed25519::PrivateKey::from_seed(0), X25519);
-            let plain = SakeCups::<Name, ChaCha20Poly1305>::new(Sake::new(identity, BOUND, BOUND));
+            let plain = SakeCups::<Name, ChaCha20Poly1305>::new(Sake::new(
+                identity, BOUND, BOUND, Sequential,
+            ));
             let dialed = plain
                 .keyed::<Name, _, Blake3>(X25519, KeyedVersion::V1, cups::Version::V1)
                 .suite(&());

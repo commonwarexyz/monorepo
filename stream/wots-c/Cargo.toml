@@ -29,6 +29,7 @@ commonware-conformance.workspace = true
 commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
 commonware-cryptography-slh-dsa.workspace = true
 commonware-math.workspace = true
+commonware-parallel.workspace = true
 commonware-stream.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
