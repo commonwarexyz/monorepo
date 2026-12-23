@@ -466,14 +466,7 @@ impl Read for CodingBlock {
 
 impl BoundedBlock for CodingBlock {
     fn max_encode_size(_: &Self::Cfg) -> usize {
-        Epoch::MAX_ENCODE_SIZE
-            + View::MAX_ENCODE_SIZE
-            + PublicKey::SIZE
-            + View::MAX_ENCODE_SIZE
-            + CodingCommitment::SIZE
-            + CodingDigest::SIZE
-            + Height::MAX_ENCODE_SIZE
-            + u64::SIZE
+        CodingContext::MAX_ENCODE_SIZE + CodingDigest::SIZE + Height::MAX_ENCODE_SIZE + u64::SIZE
     }
 }
 
@@ -580,6 +573,20 @@ mod tests {
             assert_eq!(block, decoded);
             assert_eq!(block.encode().len(), block.encode_size());
             assert!(block.encode_size() <= CodingBlock::max_encode_size(&()));
+
+            // A block whose variable-width fields hold their largest values fills the bound.
+            let context = CodingContext {
+                round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
+                leader: block.context.leader.clone(),
+                parent: (View::new(u64::MAX), block.context.parent.1),
+            };
+            let widest = CodingBlock::new(
+                context,
+                block.parent,
+                Height::new(u64::MAX),
+                block.timestamp,
+            );
+            assert_eq!(widest.encode().len(), CodingBlock::max_encode_size(&()));
         });
     }
 }
