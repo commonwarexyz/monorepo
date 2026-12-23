@@ -185,6 +185,9 @@ pub enum Error {
     /// Stop the validator.
     #[error("signing authority unavailable")]
     Fenced,
+    /// The signer has used every forest that the epoch allows.
+    #[error("no signing keys left in this epoch")]
+    Exhausted,
     /// The partition holds keys or manifests for a different [`Catalog`].
     #[error("partition belongs to a different committee, epoch, protocol or WOTS+C variant")]
     Partition,

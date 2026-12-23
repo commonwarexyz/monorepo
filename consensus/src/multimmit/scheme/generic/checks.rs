@@ -437,6 +437,13 @@ impl<S: Scheme> Generic<S> {
             .then(|| certificate.id::<H>())
     }
 
+    /// Returns whether any role can need public material beyond the committee's keys.
+    pub(crate) fn requires_external_evidence() -> bool {
+        S::Ordinary::requires_external_evidence()
+            || S::Da::requires_external_evidence()
+            || S::Nullify::requires_external_evidence()
+    }
+
     /// Returns whether `artifact` could fail verification only for lack of public material.
     ///
     /// Ask before verifying, since the material can arrive during the attempt. Suites that never
@@ -445,7 +452,7 @@ impl<S: Scheme> Generic<S> {
         &self,
         artifact: impl FnOnce() -> Artifact<S, H::Digest>,
     ) -> bool {
-        S::Ordinary::requires_external_evidence() && S::lacks_evidence::<H>(self, &artifact())
+        Self::requires_external_evidence() && S::lacks_evidence::<H>(self, &artifact())
     }
 
     /// Authenticates an L-QC's exact signer transcripts once and returns its expanded votes.

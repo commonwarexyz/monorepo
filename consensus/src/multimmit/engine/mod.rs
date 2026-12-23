@@ -30,7 +30,7 @@ use crate::{
     },
     wots_c,
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Attester as _};
+use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
@@ -459,10 +459,7 @@ where
         context: E,
         config: Config<H, S, A, R, F, T, C, B>,
     ) -> Result<Self, OpenError> {
-        if S::Ordinary::requires_external_evidence()
-            || S::Da::requires_external_evidence()
-            || S::Nullify::requires_external_evidence()
-        {
+        if Generic::<S>::requires_external_evidence() {
             return Err(ConfigError::Refresh.into());
         }
         // Boxed so callers can await `open` without boxing a large future themselves.

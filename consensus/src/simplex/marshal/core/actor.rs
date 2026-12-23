@@ -2222,15 +2222,14 @@ where
         for indices in by_epoch.values() {
             let scoped = delivers[indices[0]].scoped();
             let group: Vec<_> = indices.iter().map(|&i| certs[i]).collect();
-            let verdicts: Vec<_> = group
-                .iter()
-                .map(|(_, certificate)| crate::repair::refusal(scoped, certificate))
-                .collect();
+            for &i in indices {
+                refusals[i] = Some(crate::repair::refusal(scoped, certs[i].1));
+            }
             let results =
                 verify_certificates(self.context.as_mut(), scoped, &group, &self.strategy);
             for (j, &idx) in indices.iter().enumerate() {
-                if !results[j] {
-                    refusals[idx] = Some(verdicts[j]);
+                if results[j] {
+                    refusals[idx] = None;
                 }
             }
         }

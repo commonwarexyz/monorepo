@@ -169,18 +169,22 @@ struct Waiting<S: Scheme, D: Digest> {
 
 impl<S: Scheme, D: Digest> Waiting<S, D> {
     /// Wait for keys before taking worker capacity. Keep the same keys if a
-    /// smaller job fits while this one is waiting for the pool to drain.
+    /// smaller job fits while this one is waiting for the pool to drain. Once
+    /// the epoch's keys are spent the job waits until its effect is retired.
     fn poll_ready(
         &mut self,
         cx: &mut Context<'_>,
         tasks: &mut TaskReservations,
     ) -> Poll<Result<ReadySigner<S>, Fatal>> {
         ready!(self.keys.poll_unpin(cx));
-        let scheme = Pin::new(&mut self.keys)
+        let reservation = Pin::new(&mut self.keys)
             .output_mut()
-            .expect("completed reservation")
-            .as_ref()
-            .map_err(Clone::clone)?;
+            .expect("completed reservation");
+        let scheme = match reservation {
+            Ok(scheme) => scheme,
+            Err(SchemeError::Exhausted) => return Poll::Pending,
+            Err(error) => return Poll::Ready(Err(error.clone().into())),
+        };
         match tasks.reserve_units(TaskClass::LocalSigning, self.job.requests.len()) {
             Ok(permit) => Poll::Ready(Ok((permit, Arc::clone(scheme)))),
             Err(TaskError::ClassFull) => Poll::Pending,

@@ -1208,7 +1208,8 @@ fn a_member_cannot_outgrow_its_generations() {
         let service = actor.start_local();
         assert!(matches!(mailbox.install(excess).await, Err(Error::Invalid)));
 
-        // The signer spends its only replacement completely, then waits.
+        // The signer spends its only replacement completely. Later reservations
+        // fail, whichever class runs out.
         let data = E::SLOTS - 2;
         let spent = session.issuer.reserve(2 * data, false).await.unwrap();
         assert_eq!(
@@ -1219,14 +1220,11 @@ fn a_member_cannot_outgrow_its_generations() {
                 .len(),
             2
         );
-        assert!(session.issuer.can_reserve(2) && !session.issuer.can_reserve(3));
-        assert_eq!(session.issuer.reserve(2, true).await.unwrap().len(), 2);
-        assert!(!session.issuer.can_reserve(1));
-        for control in [false, true] {
-            select! {
-                _ = session.issuer.reserve(1, control) => panic!("issued a third generation"),
-                _ = ctx.sleep(Duration::from_secs(1)) => {},
-            }
+        for (count, control) in [(1, false), (3, true)] {
+            assert!(matches!(
+                session.issuer.reserve(count, control).await,
+                Err(Error::Exhausted)
+            ));
         }
         assert!(service.now_or_never().is_none());
     });
