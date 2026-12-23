@@ -84,8 +84,7 @@ fn config(
         mailbox_size: NonZeroUsize::new(subscriptions.max(MAILBOX_SIZE.get())).unwrap(),
         max_pending_acks: DELIVERY_ACK_WINDOW,
         ..response_limits(codec, Body::max_block_size(tuning.body_size))
-    }
-    .within_memory(tuning.marshal_memory_bytes);
+    };
     Config::new(
         &committee.config,
         PARTITION_PREFIX.into(),
@@ -93,6 +92,7 @@ fn config(
         Body::codec_config(tuning.body_size),
     )
     .with_limits(limits)
+    .within_memory::<Suite>(tuning.marshal_memory_bytes)
 }
 
 /// Handles of marshal and the transport services it runs on.
