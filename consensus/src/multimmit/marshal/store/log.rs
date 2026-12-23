@@ -552,7 +552,6 @@ where
             context.child("manifest"),
             format!("{prefix}_manifest"),
             max_segments.get(),
-            None,
         )
         .await?;
         let named = match manifest.get()?.cloned() {
