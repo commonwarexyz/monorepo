@@ -1,3 +1,11 @@
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W1024,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "c1169ff6a0d148427db943d16cd2973e71347e0f3ec1d2a075ca8f145f4e723b"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W2048,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "809bf38ebb03806f96c8d3b6198c971a4607f7f804d26f14c4909b0527f8c0d2"
+
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W256,Epoch2p4Roots2>>"]
 n_cases = 64
 hash = "2f542c4e827e82c4713dc3992e27067a03eefab4f8c4c35c12d6fb9e7b2c01c8"
@@ -38,6 +46,14 @@ hash = "48c8c28d0613543d45232e2458472c8a9538229c455b7784811ac4912516b1eb"
 n_cases = 64
 hash = "1d300e492d5ebf3525caca0323acd255566607ea2e4db960d3d87697f58f2b80"
 
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<VoteSignature<WotsCBlake3W1024,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "c1a7733f0a067a73b810d5b692c4563afab8ed2e85fae5ced2612f3967978c51"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<VoteSignature<WotsCBlake3W2048,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "e2a86b6ace7f0674004125f8e14a34ab99930f8bb4f4766573bb9dce00c7d3dc"
+
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<VoteSignature<WotsCBlake3W256,Epoch2p4Roots2>>"]
 n_cases = 64
 hash = "3275d46b6035bc7847cfc596b5353c33a550d9939dc22e5851045867c4efc320"
@@ -46,9 +62,17 @@ hash = "3275d46b6035bc7847cfc596b5353c33a550d9939dc22e5851045867c4efc320"
 n_cases = 64
 hash = "0c2df14605ec7c47c85ee60f901a2948d4b6deb704c8c44f4541363e7bcef783"
 
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<ChainedSignature<WotsCBlake3W1024>>"]
+n_cases = 64
+hash = "af4acf12c790e8cd99d77401d33a69fa24bcc12eecf37e51dc021ea584dad388"
+
 ["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<ChainedSignature<WotsCBlake3W16>>"]
 n_cases = 64
 hash = "353991e9c6be6a513c4978520f8747135ec5693e0a16822b800568c0954444f7"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<ChainedSignature<WotsCBlake3W2048>>"]
+n_cases = 64
+hash = "8d36cd25d3c008487f22042ba43bceebb2e85f473d4673a98716c8f1764510b3"
 
 ["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<ChainedSignature<WotsCBlake3W256>>"]
 n_cases = 64
@@ -58,7 +82,15 @@ hash = "463eefb76d691cff5d1f99b101a14d9f7adb22cc04870e22384b9193c800cb88"
 n_cases = 64
 hash = "d6f2668755d7c7e007225716a47f20854d6837d18e7a7cc77aa35f7b093b1c86"
 
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCBlake3W1024>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
 ["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCBlake3W16>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCBlake3W2048>>"]
 n_cases = 64
 hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
 
@@ -78,9 +110,17 @@ hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
 n_cases = 64
 hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
 
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCBlake3W1024>>"]
+n_cases = 64
+hash = "8d36cd25d3c008487f22042ba43bceebb2e85f473d4673a98716c8f1764510b3"
+
 ["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCBlake3W16>>"]
 n_cases = 64
 hash = "7a7e599c27496f51bd24c12401a981d3546084eade2abcca6d304b01dbfc2543"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCBlake3W2048>>"]
+n_cases = 64
+hash = "133f0e7a6e6a595fa915de0158a6e94cf7a946f2bcd3c64e65cf21363bf0d2b3"
 
 ["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCBlake3W256>>"]
 n_cases = 64
