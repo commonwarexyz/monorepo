@@ -16,6 +16,7 @@ use crate::{
     multimmit::{
         marshal::{
             input::LANE_PROOFS,
+            store::proofs::LqcEntry,
             types::{LqcVerifier, Update},
             wire::Key,
         },
@@ -44,6 +45,9 @@ pub(super) struct Walk<D: commonware_cryptography::Digest> {
     since: SystemTime,
 }
 
+/// A stored L-QC.
+type Proof<D> = (CertificateId<D>, LqcEntry<D>);
+
 /// One batch taken from the feed, from its insertion until it is durable.
 pub(super) struct Batch {
     /// The proof store's end after the batch.
@@ -54,8 +58,16 @@ pub(super) struct Batch {
     proofs: usize,
 }
 
-/// Records read ahead of the openings that need them.
-const RECORD_READ_AHEAD: u64 = 8;
+/// Openings whose records and L-QCs are read ahead of the order.
+const READ_AHEAD: u64 = 8;
+
+/// Openings ahead of the order whose records and facts stay in memory once they are durable, so
+/// an application a few views behind causes no reads.
+const KEEP_AHEAD: u64 = 32;
+
+/// Views below the newest reported record for which records no L-QC proves yet stay in memory.
+/// A record usually arrives just before its proof.
+const KEEP_UNPROVEN: u64 = 8;
 
 impl<E, H, S, B, P, R, V, A> Ledger<E, H, S, B, P, R, V, A>
 where
@@ -86,6 +98,7 @@ where
                 self.metrics.records.inc();
             }
             self.records.insert(commitment, record);
+            self.newest_record = self.newest_record.max(view);
         }
         if !fed.proofs.is_empty() {
             self.last_proof = self.context.current();
@@ -243,41 +256,23 @@ where
             return Ok(());
         }
         self.settle_ends();
-        let floor = self.order.queued();
-        let mut best: Option<(Target<H::Digest>, crate::types::View)> = None;
-        let mut extract = Vec::new();
-        let mut read = Vec::new();
-        let index = self.proofs.index();
-        for (ordinal, ids) in index.connected_from(floor).rev() {
-            let durable = ids
-                .iter()
-                .filter_map(|id| index.lqc(id).map(|entry| (*id, *entry)))
-                .filter(|(_, entry)| self.proofs.durable(entry.stored))
-                .collect::<Vec<_>>();
-            let Some((_, first)) = durable.first() else {
-                continue;
-            };
-
+        let mut best: Option<(Target<H::Digest>, View)> = None;
+        let mut missing = Vec::new();
+        if let Some((ordinal, durable)) = self.newest_proven() {
             // Every L-QC here shares one leader history, so one record scores them all.
-            let history = first.history;
+            let history = durable[0].1.history;
             let tips = match self.records.get(&history) {
                 Some(record) => Some(record.tips()),
                 None if history == self.order.cut().history() => Some(self.order.cut().ordered()),
                 None => None,
             };
             let Some(tips) = tips else {
-                if let Some(entry) = index.record(&history) {
-                    read.push((PartKey::Record(history), entry.stored));
-                }
-                break;
+                self.want_record(history);
+                return Ok(());
             };
             for (id, entry) in durable {
                 let Some(fact) = self.facts.get(&id) else {
-                    if self.lqcs.contains_key(&id) {
-                        extract.push(id);
-                    } else {
-                        read.push((PartKey::Lqc(id), entry.stored));
-                    }
+                    missing.push(id);
                     continue;
                 };
                 let strength = FinalSweep::placed(
@@ -304,13 +299,9 @@ where
                     best = Some((candidate, entry.view));
                 }
             }
-            break;
         }
-        for id in extract {
-            self.extract(id);
-        }
-        for (key, stored) in read {
-            self.read_part(key, stored);
+        for id in missing {
+            self.want_fact(id);
         }
         let Some((best, _)) = best else {
             return Ok(());
@@ -333,19 +324,19 @@ where
             fed = self.feed_toward(&best);
         }
 
-        // Read the records the next openings need, a few at a time.
+        // Read what the next openings need, a few at a time.
         if matches!(fed, Feed::Record(_) | Feed::Ahead | Feed::Unprojected(_)) {
             let from = self.order.queued() + 1;
-            let through = best.ordinal.min(from + RECORD_READ_AHEAD - 1);
+            let through = best.ordinal.min(from + READ_AHEAD - 1);
             for ordinal in from..=through {
-                let Some(commitment) = self.proofs.index().at(ordinal) else {
+                let index = self.proofs.index();
+                let Some(commitment) = index.at(ordinal) else {
                     break;
                 };
-                if self.records.contains_key(&commitment) {
-                    continue;
-                }
-                if let Some(entry) = self.proofs.index().record(&commitment).copied() {
-                    self.read_part(PartKey::Record(commitment), entry.stored);
+                let ids = index.connected_at(ordinal).to_vec();
+                self.want_record(commitment);
+                for id in ids {
+                    self.want_fact(id);
                 }
             }
         }
@@ -354,6 +345,94 @@ where
         // Openings just queued place new ends. Project them before anything is dispatched.
         self.settle_ends();
         Ok(())
+    }
+
+    /// Returns the highest connected ordinal at or above the queued one with a durable L-QC, and
+    /// its durable L-QCs.
+    fn newest_proven(&self) -> Option<(u64, Vec<Proof<H::Digest>>)> {
+        let index = self.proofs.index();
+        let mut levels = index.connected_from(self.order.queued()).rev();
+        levels.find_map(|(ordinal, ids)| {
+            let durable = ids
+                .iter()
+                .filter_map(|id| index.lqc(id).map(|entry| (*id, *entry)))
+                .filter(|(_, entry)| self.proofs.durable(entry.stored))
+                .collect::<Vec<_>>();
+            (!durable.is_empty()).then_some((ordinal, durable))
+        })
+    }
+
+    /// Reads the record `commitment` unless it is in memory.
+    fn want_record(&mut self, commitment: H::Digest) {
+        if self.records.contains_key(&commitment) {
+            return;
+        }
+        if let Some(entry) = self.proofs.index().record(&commitment).copied() {
+            self.read_part(PartKey::Record(commitment), entry.stored);
+        }
+    }
+
+    /// Derives the finality L-QC `id` proves unless it is in memory, reading the L-QC first when
+    /// that is not either.
+    fn want_fact(&mut self, id: CertificateId<H::Digest>) {
+        if self.facts.contains_key(&id) {
+            return;
+        }
+        if self.lqcs.contains_key(&id) {
+            self.extract(id);
+        } else if let Some(entry) = self.proofs.index().lqc(&id).copied() {
+            self.read_part(PartKey::Lqc(id), entry.stored);
+        }
+    }
+
+    /// Drops every part from memory that storage can return and nobody is about to use:
+    ///
+    /// - Parts that are not durable stay, and so do those of the floor being collected.
+    /// - The newest proven ordinal stays, since every turn scores its L-QCs against its record.
+    /// - Records and facts of the openings [`KEEP_AHEAD`] of the order stay, and facts of opened
+    ///   ordinals until their ends are projected.
+    /// - An L-QC goes once its fact is known. Callers were answered when it arrived.
+    ///
+    /// The index stays in memory whatever is dropped, and [`Self::drive_feed`] reads parts back
+    /// as the order approaches them.
+    pub(super) fn evict(&mut self) {
+        let proofs = &self.proofs;
+        let index = proofs.index();
+        let queued = self.order.queued();
+        let newest = self.newest_proven().map(|(ordinal, _)| ordinal);
+        let near = |ordinal: u64| {
+            Some(ordinal) == newest || (queued < ordinal && ordinal <= queued + KEEP_AHEAD)
+        };
+        let collecting = self.collecting;
+        let recent = self.newest_record.get().saturating_sub(KEEP_UNPROVEN);
+        self.records.retain(|commitment, _| {
+            let Some(entry) = index.record(commitment) else {
+                return proofs.known(commitment);
+            };
+            !proofs.durable(entry.stored)
+                || collecting.is_some_and(|(_, history)| history == *commitment)
+                || index
+                    .ordinal(commitment)
+                    .map_or_else(|| entry.view.get() > recent, near)
+        });
+        let ends = &self.ends;
+        let used = |id: &CertificateId<H::Digest>, fact: bool| {
+            let Some(entry) = index.lqc(id) else {
+                return proofs.known(&id.get());
+            };
+            !proofs.durable(entry.stored)
+                || (fact
+                    && index.ordinal(&entry.history).is_some_and(|ordinal| {
+                        near(ordinal) || (ordinal <= queued && ends.needs(id, ordinal))
+                    }))
+        };
+        self.facts.retain(|id, _| used(id, true));
+        let facts = &self.facts;
+        self.lqcs.retain(|id, _| {
+            used(id, !facts.contains_key(id)) || collecting.is_some_and(|(held, _)| held == *id)
+        });
+        self.cuts
+            .retain(|id, _| collecting.is_some_and(|(held, _)| held == *id));
     }
 
     /// Feeds the order toward `target`, opening no record past an ordinal whose L-QCs' ends
@@ -391,11 +470,7 @@ where
         for id in missing {
             // Reads and derivations already in flight are not started again. A read the store
             // cannot start yet is retried on a later call.
-            if self.lqcs.contains_key(&id) {
-                self.extract(id);
-            } else if let Some(entry) = self.proofs.index().lqc(&id).copied() {
-                self.read_part(PartKey::Lqc(id), entry.stored);
-            }
+            self.want_fact(id);
         }
         for closed in closed {
             self.proofs.insert_cut(closed.history, closed.entry);

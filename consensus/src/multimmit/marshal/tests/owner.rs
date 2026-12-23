@@ -12,7 +12,7 @@ use crate::{
             ledger::order,
             wire,
         },
-        types::{BlockRef, ChainId, TipRecord, genesis_history},
+        types::{Activity, Artifact, BlockRef, ChainId, TipRecord, genesis_history},
     },
     types::{Height, View},
 };
@@ -32,7 +32,7 @@ use futures::FutureExt as _;
 use std::{
     num::NonZeroU16,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -1385,6 +1385,81 @@ fn newer_proofs_keep_the_fetch_and_timer_for_the_same_missing_record() {
             stream(&harness.applications[0].delivered()),
             numbered(1, &harness.script.ordered())
         );
+    });
+}
+
+/// What one marshal keeps alive of what consensus and the application handed it, by owner: L-QCs,
+/// history records, bodies, finality facts, boundaries and undurable record bytes.
+fn census(harness: &Harness, lqcs: &[Weak<Artifact<S, D>>]) -> [u64; 6] {
+    let views = &harness.script.views;
+    let blocks = views.iter().flat_map(|view| view.blocks.iter().flatten());
+    let live = |alive: usize| alive as u64;
+    let context = &harness.context;
+    [
+        live(lqcs.iter().filter(|lqc| lqc.strong_count() > 0).count()),
+        live(
+            views
+                .iter()
+                .filter(|view| Arc::strong_count(&view.history) > 1)
+                .count(),
+        ),
+        live(blocks.filter(|block| Arc::strong_count(block) > 1).count()),
+        counter(context, "ledger_held_facts"),
+        counter(context, "ledger_queued_boundaries"),
+        counter(context, "record_backlog_bytes"),
+    ]
+}
+
+/// Delivery stands still behind a missing history record or a slow application while consensus
+/// goes on. What marshal holds must not depend on for how long.
+#[rstest::rstest]
+fn stalled_delivery_holds_a_constant_amount(#[values(false, true)] withheld: bool) {
+    // Enough to fill the window and everything read ahead of it.
+    const VIEWS: usize = 72;
+
+    runner(910).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 910, 1).await;
+        harness.limits.max_block_bytes = NZUsize!(128);
+        harness.limits.max_hot_bytes = NZUsize!(1024);
+        harness.limits.max_pending_acks = NZUsize!(4);
+        harness.applications[0].set_auto(false);
+        harness.start(0).await;
+        let mut mailbox = harness.mailbox(0);
+        let mut lqcs = Vec::new();
+        let mut samples = Vec::new();
+        for view in 0..2 * VIEWS {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&mailbox, view).await;
+            let certified = &harness.script.views[view];
+            let proven = certified.proven(harness.script.codec());
+            let Activity::Proven { proof, .. } = &proven else {
+                unreachable!()
+            };
+            lqcs.push(Arc::downgrade(proof.artifact()));
+            if view > 0 || !withheld {
+                let _ = mailbox.report(certified.accepted());
+                let _ = mailbox.report(proven);
+            }
+            harness.settle(Duration::from_millis(5)).await;
+            if view % VIEWS == VIEWS - 1 {
+                harness.settle(Duration::from_millis(500)).await;
+                samples.push(census(&harness, &lqcs));
+            }
+        }
+        assert_eq!(samples[0], samples[1]);
+
+        // Delivery resumes from storage alone and lets go of what it passed.
+        harness.applications[0].set_auto(true);
+        if withheld {
+            let _ = mailbox.report(harness.script.views[0].accepted());
+        }
+        let delivered = harness.wait_delivered(0, 2 * VIEWS).await;
+        assert_eq!(stream(&delivered), numbered(1, &harness.script.ordered()));
+        harness.settle(Duration::from_millis(500)).await;
+        harness.applications[0].clear();
+        drop(delivered);
+        let left = census(&harness, &lqcs);
+        assert!(left.iter().all(|held| *held <= 1), "{left:?}");
     });
 }
 
