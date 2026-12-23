@@ -1,8 +1,10 @@
 //! Marshal configuration.
 
+use super::store::blocks::Stream;
 use crate::multimmit::config::Protocol;
 use commonware_cryptography::Digest;
 use commonware_runtime::buffer::paged::CacheRef;
+use commonware_storage::journal::segmented::oversized::write_buffer_size;
 use commonware_utils::{NZU64, NZUsize};
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -59,8 +61,8 @@ impl Default for Limits {
 /// Default memory budget passed to [`Limits::within_memory`].
 const DEFAULT_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
 
-/// Number of journal writers: the custody and bulk block streams and the proofs log.
-const WRITERS: usize = 3;
+/// Logs marshal appends to: one for each block stream, and the proofs log.
+const LOGS: usize = Stream::ALL.len() + 1;
 
 impl Limits {
     /// Returns the default bounds for blocks of at most `max_block_bytes`, sized by
@@ -172,10 +174,8 @@ impl Limits {
             .max_serving
             .get()
             .saturating_mul(self.max_response_bytes.get());
-        let buffers = self
-            .write_buffer
-            .get()
-            .saturating_mul(WRITERS)
+        let buffers = write_buffer_size(self.write_buffer, self.write_buffer)
+            .saturating_mul(LOGS)
             .saturating_add(self.replay_buffer.get());
         delivered.saturating_add(serving).saturating_add(buffers)
     }
@@ -266,6 +266,17 @@ impl<D: Digest, C> Config<D, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_log_buffers_rows_and_values() {
+        let limits = Limits::default();
+        let mut larger = limits;
+        larger.write_buffer = limits.write_buffer.checked_add(1).unwrap();
+
+        // Both block streams and the proofs log hold an index buffer and a value buffer.
+        assert_eq!(larger.memory_bound(), limits.memory_bound() + 6);
+    }
+
     #[test]
     fn budgets_fit_the_memory_they_are_sized_within() {
         for block in [64 * 1024, 300 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
