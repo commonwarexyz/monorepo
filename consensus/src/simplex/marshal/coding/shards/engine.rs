@@ -949,11 +949,23 @@ where
             .sum();
         let cfg = self.block_codec_config.clone();
         let start = self.context.current();
-        let job = self.strategy.spawn(len, move |strategy| {
-            reconstruct(commitment, start, checked, pending, &cfg, &strategy)
+
+        // Both outcomes carry the same value, so a smaller error would not shrink the result.
+        #[allow(clippy::result_large_err)]
+        let job = self.strategy.try_spawn(len, move |strategy| {
+            // Peers can cut a job short with invalid shards. Only a decoded block shows its cost.
+            let done = reconstruct(commitment, start, checked, pending, &cfg, &strategy);
+            if matches!(done.outcome, Outcome::Decoded(Ok(_))) {
+                Ok(done)
+            } else {
+                Err(done)
+            }
         });
         state.job = Some(ReconstructionJob {
-            _aborter: self.jobs.push(job),
+            _aborter: self.jobs.push(async move {
+                let (Ok(done) | Err(done)) = job.await;
+                done
+            }),
             recovery_waiters: Vec::new(),
         });
     }
@@ -1511,7 +1523,8 @@ where
     checked_shards: Vec<SizedShard<C>>,
     /// Shards pending batch validation, keyed by sender.
     pending_shards: BTreeMap<N, IndexedShard<C>>,
-    /// The in-flight reconstruction job. Dropping it discards the job's result.
+    /// The in-flight reconstruction job. Dropping it discards the job's result. A worker skips the
+    /// job if its future is dropped before it starts.
     job: Option<ReconstructionJob>,
 }
 
