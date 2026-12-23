@@ -153,8 +153,11 @@ impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
                     let _ = sender.send(Ok(rx));
                 }
                 Control::Deregister { subchannel } => {
-                    // Remove the route.
-                    self.routes.remove(&subchannel);
+                    // A frame can retire the closed route before this request arrives.
+                    // A live receiver belongs to a newer registration.
+                    if self.routes.get(&subchannel).is_some_and(mpsc::Sender::is_closed) {
+                        self.routes.remove(&subchannel);
+                    }
                 }
             },
             // Process network messages.
@@ -237,7 +240,7 @@ impl<S: Sender> MuxHandle<S> {
             },
             SubReceiver {
                 receiver,
-                control_tx: Some(self.control_tx.clone()),
+                control_tx: self.control_tx.clone(),
                 subchannel,
                 capacity: self.capacity,
             },
@@ -269,7 +272,7 @@ impl<S: Sender> LimitedSender for SubSender<S> {
 /// Receiver that yields messages for a specific subchannel.
 pub struct SubReceiver<N: Array> {
     receiver: mpsc::Receiver<Message<N>>,
-    control_tx: Option<mpsc::UnboundedSender<Control<N>>>,
+    control_tx: mpsc::UnboundedSender<Control<N>>,
     subchannel: Channel,
     capacity: NonZeroUsize,
 }
@@ -295,14 +298,9 @@ impl<N: Array> Debug for SubReceiver<N> {
 
 impl<N: Array> Drop for SubReceiver<N> {
     fn drop(&mut self) {
-        // Take the control channel to avoid cloning.
-        let control_tx = self
-            .control_tx
-            .take()
-            .expect("SubReceiver::drop called twice");
-
-        // Deregister the subchannel immediately.
-        control_tx.send_lossy(Control::Deregister {
+        // The muxer can process the request before Rust drops the receiver field.
+        self.receiver.close();
+        self.control_tx.send_lossy(Control::Deregister {
             subchannel: self.subchannel,
         });
     }
@@ -542,14 +540,16 @@ mod tests {
     use crate::{
         Manager as _, Provider as _, Recipients,
         simulated::{self, Link, Network, Oracle},
-        utils::mocks::inert_channel,
+        utils::mocks::{InertSender, inert_channel},
     };
     use commonware_cryptography::{
         Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::{select, test_traced};
-    use commonware_runtime::{Clock as _, IoBuf, Quota, Runner, Supervisor as _, deterministic};
+    use commonware_runtime::{
+        Clock as _, IoBuf, Quota, Runner, Supervisor as _, deterministic, poll_once,
+    };
     use commonware_utils::{NZU32, NZUsize, Widen, ordered::Set, probability};
     use rstest::rstest;
     use std::time::{Duration, SystemTime};
@@ -569,24 +569,38 @@ mod tests {
     /// Largest payload the simulated network carries.
     const MAX_SIZE: u32 = 1024 * 1024;
 
+    // Build each frame inside the receive poll, after the muxer has polled its control queue.
+    type Frame = Box<dyn FnOnce() -> Message<PublicKey> + Send>;
+
     /// A receiver with an unbounded input queue and a fixed reported capacity.
     #[derive(Debug)]
-    struct MockReceiver {
-        receiver: mpsc::UnboundedReceiver<Message<PublicKey>>,
-        capacity: NonZeroUsize,
-    }
+    struct MockReceiver(mpsc::UnboundedReceiver<Frame>);
 
     impl Receiver for MockReceiver {
         type Error = Error;
         type Name = PublicKey;
 
         async fn recv(&mut self) -> Result<Message<PublicKey>, Error> {
-            self.receiver.recv().await.ok_or(Error::RecvFailed)
+            let frame = self.0.recv().await.ok_or(Error::RecvFailed)?;
+            Ok(frame())
         }
 
         fn capacity(&self) -> NonZeroUsize {
-            self.capacity
+            NZUsize!(CAPACITY)
         }
+    }
+
+    fn start_mock_mux(
+        context: deterministic::Context,
+    ) -> (
+        mpsc::UnboundedSender<Frame>,
+        MuxHandle<InertSender<PublicKey>>,
+    ) {
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (sender, _) = inert_channel([pk(0)]);
+        let (mux, handle) = Muxer::new(context, sender, MockReceiver(receiver));
+        mux.start();
+        (tx, handle)
     }
 
     /// Start the network and return the oracle.
@@ -881,14 +895,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Subchannels report the capacity of the receiver the muxer wraps.
-            let (tx, receiver) = mpsc::unbounded_channel();
-            let receiver = MockReceiver {
-                receiver,
-                capacity: NZUsize!(CAPACITY),
-            };
-            let (sender, _) = inert_channel([pk(0)]);
-            let (mux, mut handle) = Muxer::new(context.child("mux"), sender, receiver);
-            mux.start();
+            let (tx, mut handle) = start_mock_mux(context.child("mux"));
             let (_, mut rx1) = handle.register(99).await.unwrap();
             let (_, mut rx2) = handle.register(100).await.unwrap();
             assert_eq!(rx1.capacity(), NZUsize!(CAPACITY));
@@ -899,7 +906,8 @@ mod tests {
                 for subchannel in [99u64, 100] {
                     let mut frame = UInt(subchannel).encode().to_vec();
                     frame.push(i as u8);
-                    tx.send((pk(1), IoBuf::from(frame))).unwrap();
+                    tx.send(Box::new(move || (pk(1), IoBuf::from(frame))))
+                        .unwrap();
                 }
             }
 
@@ -1120,6 +1128,38 @@ mod tests {
             assert!(futures::poll!(&mut registration).is_pending());
             drop(muxer);
             assert!(matches!(registration.await, Err(Error::Closed)));
+        });
+    }
+
+    #[test]
+    fn stale_deregistration_preserves_the_replacement_receiver() {
+        deterministic::Runner::default().start(|context| async move {
+            let (tx, mut handle) = start_mock_mux(context);
+            let (_, first) = handle.register(7).await.unwrap();
+
+            // The frame finds the old receiver closed before the muxer handles either request.
+            //
+            //   control queue    register second -> deregister first
+            //   in-flight frame  remove first
+            let mut other = handle.clone();
+            let (queued, pending) = oneshot::channel();
+            tx.send(Box::new(move || {
+                let mut second = Box::pin(async move { other.register(7).await });
+                assert!(poll_once(&mut second).is_none());
+                drop(first);
+                assert!(queued.send(second).is_ok());
+                (pk(1), IoBuf::from(&[7, 1]))
+            }))
+            .unwrap();
+
+            // The accepted registration owns the next frame and excludes another receiver.
+            let (_, mut second) = pending.await.unwrap().await.unwrap();
+            tx.send(Box::new(|| (pk(1), IoBuf::from(&[7, 2])))).unwrap();
+            assert_eq!(second.recv().await.unwrap(), (pk(1), IoBuf::from(&[2])));
+            assert!(matches!(
+                handle.register(7).await,
+                Err(Error::AlreadyRegistered(7))
+            ));
         });
     }
 
