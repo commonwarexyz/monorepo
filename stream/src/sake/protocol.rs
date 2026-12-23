@@ -597,7 +597,9 @@ impl<S: Signer, K: Exchange, H: Hasher> Pair<S, K, H> {
             session.ok_timestamps,
             self.signer.clone(),
             key.clone(),
-            session.version,
+            K::Version::try_from(session.version)
+                .ok()
+                .expect("an entry runs only a version of its exchange"),
         )
     }
 }
