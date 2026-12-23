@@ -1038,7 +1038,7 @@ pub struct Signers {
 impl Signers {
     /// Returns the largest encoded size of a signer bitmap over at most `participants`
     /// participants.
-    pub(crate) fn max_encode_size(participants: u32) -> usize {
+    pub fn max_encode_size(participants: u32) -> usize {
         BitMap::<1>::max_encode_size(u64::from(participants))
     }
 
