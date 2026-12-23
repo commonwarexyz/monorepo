@@ -112,6 +112,64 @@ impl<T: Blocks> Blocks for Recording<T> {
     }
 }
 
+/// Wraps a certificate store so it lists its ranges from the highest to the lowest.
+pub struct DescendingRanges<T>(pub T);
+
+impl<T: Certificates> Certificates for DescendingRanges<T> {
+    type BlockDigest = T::BlockDigest;
+    type Commitment = T::Commitment;
+    type Verifier = T::Verifier;
+    type Reader = T::Reader;
+    type Error = T::Error;
+
+    fn reader(&self) -> Self::Reader {
+        self.0.reader()
+    }
+
+    async fn put(
+        self,
+        height: Height,
+        digest: Self::BlockDigest,
+        finalization: &Finalization<Self::Verifier, Self::Commitment>,
+    ) -> Result<Self, Self::Error> {
+        self.0.put(height, digest, finalization).await.map(Self)
+    }
+
+    async fn sync(self) -> Result<Self, Self::Error> {
+        self.0.sync().await.map(Self)
+    }
+
+    async fn start_sync(self) -> Result<(Self, Handle<()>), Self::Error> {
+        let (inner, handle) = self.0.start_sync().await?;
+        Ok((Self(inner), handle))
+    }
+
+    async fn get(
+        &self,
+        id: Identifier<'_, Self::BlockDigest>,
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
+        self.0.get(id).await
+    }
+
+    async fn has(&self, height: Height) -> Result<bool, Self::Error> {
+        self.0.has(height).await
+    }
+
+    async fn prune(self, min: Height) -> Result<Self, Self::Error> {
+        self.0.prune(min).await.map(Self)
+    }
+
+    fn last_index(&self) -> Option<Height> {
+        self.0.last_index()
+    }
+
+    fn ranges_from(&self, from: Height) -> impl Iterator<Item = (Height, Height)> {
+        let mut ranges: Vec<_> = self.0.ranges_from(from).collect();
+        ranges.sort_unstable();
+        ranges.into_iter().rev()
+    }
+}
+
 /// Wraps a certificate store so its syncs never complete. A crash then loses every
 /// finalization it buffered, and the block store keeps its synced writes.
 pub(crate) struct WithheldSync<T> {

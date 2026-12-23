@@ -826,6 +826,41 @@ where
             .expect("failed to get verified block")
     }
 
+    /// Returns the rounds above `round` that have a cached finalization, in ascending order.
+    pub(super) fn finalized_rounds_above(&self, round: Round) -> Vec<Round> {
+        self.caches
+            .range(round.epoch()..)
+            .flat_map(|(&epoch, cache)| {
+                // Views restart with each epoch, so only the epoch of `round` has a lower bound.
+                let from = if epoch == round.epoch() {
+                    round.view().get().checked_add(1)
+                } else {
+                    Some(0)
+                };
+                from.into_iter().flat_map(move |from| {
+                    cache
+                        .finalizations
+                        .ranges_from(from)
+                        .flat_map(move |(first, last)| first.max(from)..=last)
+                        .map(move |view| Round::new(epoch, View::new(view)))
+                })
+            })
+            .collect()
+    }
+
+    /// Get a finalization from the prunable archive by round.
+    pub(super) async fn get_finalization(
+        &self,
+        round: Round,
+    ) -> Option<Finalization<S, V::Commitment>> {
+        let cache = self.caches.get(&round.epoch())?;
+        cache
+            .finalizations
+            .get(Identifier::Index(round.view().get()))
+            .await
+            .expect("failed to get finalization")
+    }
+
     /// Get a finalization from the prunable archive by block digest.
     ///
     /// SAFETY: For blocks/certificates admitted by marshal verification, a block digest
