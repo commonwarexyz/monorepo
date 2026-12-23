@@ -8,6 +8,24 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Hasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Who a body is read for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// The next positions to dispatch.
+    Delivery,
+    /// A subscription, a lookup or a publication.
+    Caller,
+}
+
+/// What a running read holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// Bytes of the bound.
+    Bounded(usize),
+    /// The one read allowed beyond the bound.
+    Extra,
+}
+
 /// Bodies by reference, each with the sequence number of its insertion.
 type Bodies<H, B> = HashMap<BlockRef<<H as Hasher>::Digest>, (u64, Block<H, B>)>;
 
@@ -16,14 +34,20 @@ type Bodies<H, B> = HashMap<BlockRef<<H as Hasher>::Digest>, (u64, Block<H, B>)>
 /// Bodies are evicted oldest first beyond the byte bound. The pinned bodies of the next positions
 /// to dispatch are kept, so other inserts never evict what delivery is about to need. At most as
 /// many bodies are pinned as maximum-size blocks fit the bound (at least one), so pinned bodies
-/// alone exceed it only when the bound is below one maximum-size block. Removal is O(1) and
-/// leaves a stale queue entry that eviction skips.
+/// alone exceed it only when the bound is below one maximum-size block. Bodies being read from
+/// storage count too. One read for a caller is always allowed beyond the bound, so neither pinned
+/// bodies nor a delivery that reads all the time can keep callers from their blocks. Removal is
+/// O(1) and leaves a stale queue entry that eviction skips.
 pub(super) struct Hot<H: Hasher, B: Body<H>> {
     pub(super) blocks: Bodies<H, B>,
     pub(super) order: VecDeque<(u64, BlockRef<H::Digest>)>,
     pinned: HashSet<BlockRef<H::Digest>>,
     max_pinned: usize,
     next: u64,
+    /// Bytes of the bodies being read within the bound.
+    reading: usize,
+    /// Whether a caller's read beyond the bound is running.
+    extra: bool,
     pub(super) bytes: usize,
     max_bytes: usize,
 }
@@ -37,6 +61,8 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
             pinned: HashSet::new(),
             max_pinned: (max_bytes / max_block_bytes.max(1)).max(1),
             next: 0,
+            reading: 0,
+            extra: false,
             bytes: 0,
             max_bytes,
         }
@@ -56,10 +82,43 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
         self.next += 1;
         self.blocks.insert(reference, (self.next, block));
         self.order.push_back((self.next, reference));
+        self.shrink(self.max_bytes.saturating_sub(self.reading), 1);
+    }
 
+    /// Makes room for a read of a body of `bytes`, returning what it holds if it may start. The
+    /// caller returns that with [`Self::finish_read`].
+    pub(super) fn start_read(&mut self, bytes: usize, reader: Reader) -> Option<Reading> {
+        let pinned = self
+            .pinned
+            .iter()
+            .filter_map(|block| self.blocks.get(block));
+        let pinned = pinned.map(|(_, block)| block.encode_size()).sum::<usize>();
+        let held = pinned + self.reading;
+        if held > 0 && held + bytes > self.max_bytes {
+            if reader == Reader::Delivery || self.extra {
+                return None;
+            }
+            self.extra = true;
+            return Some(Reading::Extra);
+        }
+        self.reading += bytes;
+        self.shrink(self.max_bytes.saturating_sub(self.reading), 0);
+        Some(Reading::Bounded(bytes))
+    }
+
+    /// Ends a read.
+    pub(super) const fn finish_read(&mut self, reading: Reading) {
+        match reading {
+            Reading::Bounded(bytes) => self.reading -= bytes,
+            Reading::Extra => self.extra = false,
+        }
+    }
+
+    /// Evicts the oldest unpinned bodies beyond `max_bytes`, down to `keep` of them.
+    fn shrink(&mut self, max_bytes: usize, keep: usize) {
         // Visit each queued entry at most once, since pinned entries return to the back.
         let mut budget = self.order.len();
-        while self.bytes > self.max_bytes && self.blocks.len() > 1 && budget > 0 {
+        while self.bytes > max_bytes && self.blocks.len() > keep && budget > 0 {
             budget -= 1;
             let (seq, oldest) = self
                 .order
@@ -127,7 +186,7 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::Hot;
+    use super::{Hot, Reader, Reading};
     use crate::{
         multimmit::{
             testing::TestBody,
@@ -198,6 +257,37 @@ mod tests {
         // A bound below one block still pins the next body.
         let hot = Hot::<Sha256, TestBody>::new(size / 2, size);
         assert_eq!(hot.max_pinned(), 1);
+    }
+
+    #[test]
+    fn reads_share_the_byte_bound_but_one_caller_always_starts() {
+        let blocks = (1..=3).map(block).collect::<Vec<_>>();
+        let size = blocks[0].encode_size();
+        let mut hot = Hot::<Sha256, TestBody>::new(2 * size, size);
+        hot.insert(Arc::clone(&blocks[0]));
+        hot.insert(Arc::clone(&blocks[1]));
+
+        // A read takes the room of the oldest unpinned body, and a second one does not fit
+        // beside the pinned body.
+        hot.pin([blocks[1].reference()]);
+        let bounded = hot.start_read(size, Reader::Delivery).unwrap();
+        assert_eq!(bounded, Reading::Bounded(size));
+        assert_eq!(hot.bytes, size);
+        assert_eq!(hot.start_read(size, Reader::Delivery), None);
+
+        // Whether reads or pinned bodies fill the bound, one read for a caller still starts.
+        for full in [false, true] {
+            if full {
+                hot.finish_read(bounded);
+                hot.insert(Arc::clone(&blocks[2]));
+                hot.pin(blocks[1..].iter().map(|block| block.reference()));
+                assert_eq!(hot.start_read(size, Reader::Delivery), None);
+            }
+            assert_eq!(hot.start_read(size, Reader::Caller), Some(Reading::Extra));
+            assert_eq!(hot.start_read(size, Reader::Caller), None);
+            hot.finish_read(Reading::Extra);
+        }
+        assert_eq!(hot.bytes, 2 * size);
     }
 
     #[test]

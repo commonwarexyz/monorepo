@@ -1,6 +1,9 @@
 //! Marshal configuration.
 
-use super::wire::{self, MAX_BLOCKS, MAX_RECORDS};
+use super::{
+    ledger::{HELD_LQCS, HELD_RECORDS, order},
+    wire::{self, MAX_BLOCKS, MAX_RECORDS},
+};
 use crate::multimmit::{
     config::Protocol,
     scheme::Scheme,
@@ -68,8 +71,16 @@ impl Default for Limits {
 /// Default memory budget passed to [`Limits::within_memory`].
 const DEFAULT_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
 
-/// Number of journal writers: the custody and bulk block streams and the proofs log.
-const WRITERS: usize = 3;
+/// Number of journal writers: one for the index and one for the values of the custody and bulk
+/// block streams and the proofs log.
+const WRITERS: usize = 6;
+
+/// Block streams, each of which runs one append at a time.
+const STREAMS: usize = 2;
+
+/// Most bytes of blocks one append takes, unless it takes a single larger one. A running append
+/// holds an encoded copy of its blocks.
+pub(super) const APPEND_BYTES: usize = 32 * 1024 * 1024;
 
 /// History records the backlog must carry at least, about one per view. A smaller backlog could
 /// fill during one slow append and stop marshal.
@@ -106,12 +117,12 @@ impl Limits {
     /// Returns these bounds with the memory budgets sized so that [`Self::memory_bound`] is at
     /// most `memory_bytes`, or as close to it as one block per budget allows.
     ///
-    /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, and
-    /// journal buffers) are taken first. Of the rest, bodies held ahead of delivery and fetches
-    /// in flight take three eighths each, and staged blocks and the record backlog one eighth
-    /// each. Each budget holds at least what one block or one response needs. A budget raised to
-    /// that floor takes it from the others in proportion, so the bound is exceeded only when the
-    /// fixed parts and the floors alone exceed `memory_bytes`.
+    /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, block
+    /// appends, one read of a body and journal buffers) are taken first. Of the rest, bodies held
+    /// ahead of delivery and fetches in flight take three eighths each, and staged blocks and the
+    /// record backlog one eighth each. Each budget holds at least what one block or one response
+    /// needs. A budget raised to that floor takes it from the others in proportion, so the bound is
+    /// exceeded only when the fixed parts and the floors alone exceed `memory_bytes`.
     pub fn within_memory(self, memory_bytes: NonZeroUsize) -> Self {
         self.sized(memory_bytes, 0)
     }
@@ -168,11 +179,13 @@ impl Limits {
         self
     }
 
-    /// Returns the most bytes of blocks, responses, records and buffers these bounds let one
-    /// marshal hold in memory at once.
+    /// Returns the most bytes of blocks, responses, undurable records and buffers these bounds let
+    /// one marshal hold in memory at once. [`Config::memory_bound`] adds what depends on the
+    /// epoch's committee.
     ///
     /// Indexes of retained blocks and records come on top and grow with what the application
-    /// retains (about 130 bytes per held block).
+    /// retains (about 130 bytes per held block). So does what callers queue in the mailbox or ask
+    /// it for.
     pub const fn memory_bound(&self) -> usize {
         self.fixed_memory()
             .saturating_add(self.max_hot_bytes.get())
@@ -197,22 +210,30 @@ impl Limits {
     }
 
     /// Returns the memory the bounds hold regardless of the budget: delivered blocks awaiting
-    /// acknowledgement, responses being served, and journal buffers.
+    /// acknowledgement, responses being served with the block each encodes, the copies running
+    /// block appends encode, one read of a body beyond the hot bodies, and journal buffers.
     const fn fixed_memory(&self) -> usize {
-        let delivered = self
-            .max_pending_acks
-            .get()
-            .saturating_mul(self.max_block_bytes.get());
+        let block = self.max_block_bytes.get();
+        let delivered = self.max_pending_acks.get().saturating_mul(block);
         let serving = self
             .max_serving
             .get()
-            .saturating_mul(self.max_response_bytes.get());
+            .saturating_mul(self.max_response_bytes.get().saturating_add(block));
+        let append = if block > APPEND_BYTES {
+            block
+        } else {
+            APPEND_BYTES
+        };
         let buffers = self
             .write_buffer
             .get()
             .saturating_mul(WRITERS)
             .saturating_add(self.replay_buffer.get());
-        delivered.saturating_add(serving).saturating_add(buffers)
+        delivered
+            .saturating_add(serving)
+            .saturating_add(append.saturating_mul(STREAMS))
+            .saturating_add(block)
+            .saturating_add(buffers)
     }
 }
 
@@ -280,16 +301,44 @@ impl<D: Digest, C> Config<D, C> {
         self
     }
 
+    /// Returns the most bytes these limits let marshal hold in memory at once in this epoch with
+    /// the signature suite `S`: [`Limits::memory_bound`] and the certificates, history records
+    /// and ordering state it works on.
+    pub fn memory_bound<S: Scheme>(&self) -> usize {
+        let proofs = self.proof_memory::<S>().unwrap_or(usize::MAX);
+        self.limits.memory_bound().saturating_add(proofs)
+    }
+
+    /// Returns the most bytes of certificates, durable history records and ordering state held at
+    /// once, or `None` when the bound overflows.
+    fn proof_memory<S: Scheme>(&self) -> Option<usize> {
+        let codec = self.protocol.codec_config();
+        let record = TipRecord::<D>::max_encode_size(codec)?;
+        let proof = codec.max_proof_bytes::<S, D>()?.get();
+        let proofs = HELD_LQCS.checked_add(self.limits.max_serving.get())?;
+
+        // Each boundary waiting for dispatch or acknowledgement holds the two frontiers of the
+        // cut its record opens.
+        let boundaries = order::window(codec).checked_add(self.limits.max_pending_acks.get())?;
+        let frontiers = boundaries.checked_mul(2)?;
+        let records = HELD_RECORDS.checked_add(frontiers)?;
+        proofs
+            .checked_mul(proof)?
+            .checked_add(records.checked_mul(record)?)
+    }
+
     /// Raises the response limit to what the epoch's committee needs with the signature suite
-    /// `S`, then sizes the memory budgets as [`Limits::within_memory`] does, with a record
-    /// backlog that validates.
+    /// `S`, then sizes the memory budgets as [`Limits::within_memory`] does so that
+    /// [`Self::memory_bound`] fits `memory_bytes`, with a record backlog that validates.
     pub fn within_memory<S: Scheme>(mut self, memory_bytes: NonZeroUsize) -> Self {
         let codec = self.protocol.codec_config();
         if let Some(proof) = codec.max_proof_bytes::<S, D>() {
             self.limits.max_response_bytes = self.limits.max_response_bytes.max(proof);
         }
+        let proofs = self.proof_memory::<S>().unwrap_or(usize::MAX);
+        let rest = NonZeroUsize::new(memory_bytes.get().saturating_sub(proofs));
         let backlog = min_backlog_bytes::<D>(codec).unwrap_or(usize::MAX);
-        self.limits = self.limits.sized(memory_bytes, backlog);
+        self.limits = self.limits.sized(rest.unwrap_or(NZUsize!(1)), backlog);
         self
     }
 

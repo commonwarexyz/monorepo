@@ -33,8 +33,8 @@ mod waiters;
 mod window;
 
 use super::{
-    config::Limits,
-    input::{Delivered, Feed, Message, Request},
+    config::{APPEND_BYTES, Limits},
+    input::{Delivered, Feed, LANE_PROOFS, Message, Request},
     metrics::Metrics,
     store::{
         Error as StoreError,
@@ -92,15 +92,21 @@ const TICK: Duration = Duration::from_millis(250);
 /// How long marshal waits for consensus to report a proof before asking peers.
 const QUIET: Duration = Duration::from_secs(2);
 
-/// Most bytes one block append takes.
-const APPEND_BYTES: u64 = 32 * 1024 * 1024;
-
 /// Appends to one log after which a cut starts even while more appends are queued, so a steady
 /// stream of appends cannot postpone durability indefinitely.
 const MAX_UNCUT_APPENDS: u32 = 4;
 
 /// Most stored parts being read, or L-QCs being read for the finality they prove, at once.
 const PART_READS: usize = 16;
+
+/// Most whole L-QCs the owner holds: reported ones in the feed and on their way to storage, ones
+/// being read, and one each for a peer's proof, a floor install and a floor query. Those it
+/// verifies for callers are extra.
+pub(super) const HELD_LQCS: usize = 2 * LANE_PROOFS + PART_READS + 3;
+
+/// Most durable history records and finality facts the owner holds, each about one record's size,
+/// when leaders have one L-QC each.
+pub(super) const HELD_RECORDS: usize = (feed::KEEP_AHEAD as usize + 1) * 2 + PART_READS + 1;
 
 /// Why the ledger stops while its mailbox is open.
 ///
@@ -295,7 +301,7 @@ where
     /// Stored parts being read.
     reading: HashSet<PartKey<H::Digest>>,
     /// Stored bodies being read.
-    reading_bodies: HashSet<BlockRef<H::Digest>>,
+    reading_bodies: HashMap<BlockRef<H::Digest>, hot::Reading>,
     /// Bodies held in memory.
     hot: hot::Hot<H, B>,
 
@@ -469,7 +475,7 @@ where
             proofs_uncut: 0,
             durability_wanted: false,
             reading: HashSet::new(),
-            reading_bodies: HashSet::new(),
+            reading_bodies: HashMap::new(),
             hot: hot::Hot::new(limits.max_hot_bytes.get(), limits.max_block_bytes.get()),
             records: HashMap::new(),
             lqcs: HashMap::new(),
@@ -732,11 +738,10 @@ where
             let dirty = self.blocks.dirty(stream);
             let cut_first = dirty
                 && (self.uncut[stream.index()] >= MAX_UNCUT_APPENDS || self.durability_wanted);
-            let max_bytes = (self.limits.max_fetch_bytes.get() as u64).max(APPEND_BYTES);
             let job = if cut_first {
                 self.blocks.start_cut(stream).map_err(Fatal::from)?
             } else {
-                match self.blocks.start_append(stream, max_bytes) {
+                match self.blocks.start_append(stream, APPEND_BYTES as u64) {
                     Some(job) => Some(job),
                     None if dirty => self.blocks.start_cut(stream).map_err(Fatal::from)?,
                     None => self.blocks.start_reclaim(stream),
@@ -831,7 +836,11 @@ where
                 self.on_meta_durable(writer)?;
             }
             Event::Body(reference, stream, read) => {
-                self.reading_bodies.remove(&reference);
+                let reading = self
+                    .reading_bodies
+                    .remove(&reference)
+                    .expect("a finished read must be recorded");
+                self.hot.finish_read(reading);
                 let Loaded { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.blocks.finish_open(stream, opened);
@@ -899,19 +908,25 @@ where
         Ok(())
     }
 
-    /// Reads the body of a held block, unless it is being read.
-    fn read_body(&mut self, reference: BlockRef<H::Digest>) {
-        if self.reading_bodies.contains(&reference) {
+    /// Reads the body of a held block, unless it is being read or the hot budget has no room for
+    /// it. Whoever wants it asks again on the next turn.
+    fn read_body(&mut self, reference: BlockRef<H::Digest>, reader: hot::Reader) {
+        if self.reading_bodies.contains_key(&reference) {
             return;
         }
         let Some(held) = self.blocks.index().get(reference) else {
             return;
         };
         let (stream, location) = (held.stream, held.location());
-        let Some(job) = self.blocks.start_read(stream, held.position) else {
+        let (position, bytes) = (held.position, held.encoded_len() as usize);
+        let Some(reading) = self.hot.start_read(bytes, reader) else {
             return;
         };
-        self.reading_bodies.insert(reference);
+        let Some(job) = self.blocks.start_read(stream, position) else {
+            self.hot.finish_read(reading);
+            return;
+        };
+        self.reading_bodies.insert(reference, reading);
         self.spawn("read_body", job.run(location), move |read| {
             Event::Body(reference, stream, read)
         });

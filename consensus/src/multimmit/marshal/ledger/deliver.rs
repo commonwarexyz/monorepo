@@ -5,7 +5,7 @@
 //! order. Each progress-record write takes every acknowledgement drained since the previous one,
 //! and one write runs at a time.
 
-use super::{Event, Fatal, Ledger, Probe, order::Slot, requests::Owner};
+use super::{Event, Fatal, Ledger, Probe, hot::Reader, order::Slot, requests::Owner};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
@@ -109,7 +109,7 @@ where
             };
             let block = slot.block.expect("a ready position must be resolved");
             let Some(body) = self.hot.get(block).cloned() else {
-                self.read_body(block);
+                self.read_body(block, Reader::Delivery);
                 break;
             };
             let slot = self
@@ -141,7 +141,7 @@ where
             .filter_map(|slot| slot.block);
         self.hot.pin(next);
         for block in ahead {
-            self.read_body(block);
+            self.read_body(block, Reader::Delivery);
         }
         Ok(())
     }
