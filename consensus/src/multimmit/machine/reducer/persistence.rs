@@ -12,6 +12,7 @@ use crate::{
                 BarrierAck, BatchId, Change, Cursor, DomainEvent, DurableEffect, DurableJob,
                 EffectId, PersistDirective, PersistJob, ReplayError, SendRequest, TransitionReason,
             },
+            finality::FinalityUpdate,
             input::{Step, StepError, StepStatus},
             job::{Generation, Issued},
             scheduler::{ProtocolComponent, WorkKey},
@@ -24,7 +25,10 @@ use crate::{
 };
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest, Hasher};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 /// Emitted-but-unacknowledged barriers allowed before ordinary batches stop entering the
 /// journal pipeline. The journal must flush by this limit to release the core's capacity.
@@ -813,12 +817,23 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         // Recovery never reports, so a restarted engine reports once more the history of the
-        // leaders its retained state still proves.
+        // leaders its retained state still proves, and the L-QCs it retains. A producer's next
+        // payment names the signing-floor L-QC, and the first report of it may have reached no
+        // Marshal.
         self.report_finality_histories();
         let histories = self.views.take_histories();
-        let placed = self.place_facts(&histories, &[]);
+        let mut certified = self.finality.drain_updates();
+        let mut seen = BTreeSet::new();
+        certified.retain(|update| {
+            matches!(update, FinalityUpdate::Certified(_, proof) if seen.insert(proof.id()))
+        });
+        let placed = self.place_facts(&histories, &certified);
         activities.extend(histories.into_iter().map(history_accepted));
         activities.extend(placed);
+        activities.extend(certified.into_iter().filter_map(|update| match update {
+            FinalityUpdate::Certified(fact, proof) => Some(Activity::Proven { proof, fact }),
+            _ => None,
+        }));
         let _ = self.placement.take_halts();
         Ok(activities)
     }

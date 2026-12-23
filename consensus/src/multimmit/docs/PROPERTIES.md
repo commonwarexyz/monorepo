@@ -706,6 +706,7 @@ Consensus does not wait for the feed.
 - `multimmit::machine::tests::placement::certificate_finality_places_only_once_the_leaders_history_is_known`
 - `multimmit::machine::tests::placement::direct_finality_places_the_final_sweep_above_the_leaders_history`
 - `multimmit::machine::tests::placement::every_record_of_a_long_unproven_run_is_reported`
+- `multimmit::machine::tests::placement::recovery_reports_the_signing_floor_proof`
 - `multimmit::marshal::store::proofs::tests::only_proven_records_join_the_chain`
 
 **Integration tests**
@@ -892,6 +893,8 @@ participation history. See `epoch/transition.rs` and `marshal/{boundary,handoff,
 - `multimmit::epoch::tests::checkpoint::resume_rejects_mismatched_parameters_and_suite_confusion`
 - `multimmit::epoch::tests::handoff::successor_selects_the_exact_quorum_after_transfer`
 - `multimmit::epoch::tests::handoff::the_first_successor_lqc_can_itself_be_a_closing_proof`
+- `multimmit::machine::tests::opening::an_opener_votes_for_leaders_that_carry_certificates`
+- `multimmit::machine::tests::opening::an_adopted_engine_makes_no_new_choice_on_the_losing_predecessor`
 - `multimmit::epoch::tests::handoff::a_closing_report_extends_the_named_candidate_regardless_of_local_preference`
 
 **Integration tests**
@@ -906,6 +909,7 @@ participation history. See `epoch/transition.rs` and `marshal/{boundary,handoff,
 - `multimmit::storage::recovery::carry_tests::losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_from_zero`
 - `multimmit::epoch::tests::handoff::boundary_reopens_with_the_same_prefix_and_new_keys`
 - `multimmit::epoch::tests::handoff::a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint`
+- `multimmit::epoch::fuzz::live::members_adopt_one_at_a_time_while_payments_build`
 - `multimmit::marshal::tests::scenarios::indexed_certificates_survive_peer_fetch_and_cold_reopen`
 - `multimmit::marshal::tests::engine::successor_delivery_keeps_the_departed_chains_indices_after_restart`
 

@@ -3,13 +3,16 @@
 use super::{
     fixtures::{
         Harness, TestMachine, attestation, digest, leader, leader_extending_vqc, lqc, observe,
-        start_profile, symbolic_nullification, view_messages, vqc,
+        start_profile, symbolic_nullification, view_messages, view_vote, vqc,
     },
     history::admit,
 };
 use crate::{
     multimmit::{
-        machine::testing::{Drive as _, SymbolicPersistence, Until},
+        machine::{
+            input::Input,
+            testing::{Drive as _, SymbolicPersistence, Until},
+        },
         mocks::FnDsa,
         types::{
             Activity, Artifact, CertificateId, DigestedLeader, Extension, FinalityId, LeaderBlock,
@@ -210,6 +213,45 @@ fn every_record_of_a_long_unproven_run_is_reported() {
         )));
         admit(&mut machine, Artifact::Vqc(parent.clone()));
         (block, _) = leader_extending_vqc(&machine, view + 1, &parent);
+    }
+}
+
+/// A payment names the signing-floor L-QC, so a restarted engine reports that proof again, however
+/// far its view has moved on.
+#[test]
+fn recovery_reports_the_signing_floor_proof() {
+    for behind in [0, 6] {
+        let profile = Harness::observer()
+            .participants(6)
+            .retention(ViewDelta::new(2))
+            .profile();
+        let (mut machine, _) = start_profile(profile.clone());
+        let block = leader(&machine, 5);
+        let votes = (0..5)
+            .map(|signer| view_vote(&machine, &block, signer))
+            .collect::<Vec<_>>();
+        let certificate = Artifact::Lqc(lqc(&machine, block, &votes));
+        let id = certificate.id::<Sha256>().certificate();
+        assert_eq!(proven(&admit(&mut machine, certificate)).len(), 1);
+        for view in 6..6 + behind {
+            let exit = symbolic_nullification(&machine, View::new(view), view);
+            admit(&mut machine, Artifact::Nullification(exit));
+        }
+
+        let mut restored =
+            TestMachine::restore(profile, machine.checkpoint_cut().unwrap()).unwrap();
+        let recovery = restored.step(Input::RecoveryComplete).unwrap();
+        let (effects, mut activities) = recovery.into_parts();
+        restored.drain_reporting(
+            &mut SymbolicPersistence,
+            effects,
+            Until::CursorAdvance,
+            &mut activities,
+        );
+        let [(reported, _)] = proven(&activities)[..] else {
+            panic!("recovery must report the proof once: {activities:?}");
+        };
+        assert_eq!(reported, id);
     }
 }
 

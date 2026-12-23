@@ -15,7 +15,7 @@ use crate::{
         epoch::Sealed,
         machine::{Generation, Inspection},
         mocks::{Committee, Fixture, MockApplication},
-        types::{Activity, PathLimits, ViewProof, genesis_history},
+        types::{Activity, CertificateId, PathLimits, ViewProof, genesis_history},
     },
     types::{Participant, View, ViewDelta},
 };
@@ -45,7 +45,7 @@ use commonware_runtime::{
 use commonware_utils::{NZU32, NZUsize, probability, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::{self, Future},
     num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, LazyLock},
@@ -65,6 +65,10 @@ const PROGRESS_POLL: Duration = Duration::from_millis(100);
 
 /// How often [`Cluster::wait_view`] polls view progress.
 const VIEW_POLL: Duration = Duration::from_millis(10);
+
+/// How long a cluster's applications look for the L-QC a payment references.
+#[cfg(any(test, feature = "fuzz"))]
+const REFERENCE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Returns the page cache for cluster journals, so opening and sealing one share a logical page
 /// size.
@@ -142,6 +146,8 @@ struct Stored {
 struct ClusterReporter<S: Fixture> {
     callback: Arc<Mutex<Option<ActivityCallback<S>>>>,
     stored: Arc<Mutex<Stored>>,
+    /// The identifiers of the L-QCs Marshals can serve, unless this engine has no Marshal.
+    served: Option<Arc<Mutex<BTreeSet<CertificateId<Sha256Digest>>>>>,
 }
 
 impl<S: Fixture> ClusterReporter<S> {
@@ -149,6 +155,7 @@ impl<S: Fixture> ClusterReporter<S> {
         Self {
             callback: Arc::new(Mutex::new(Some(callback))),
             stored: Arc::default(),
+            served: None,
         }
     }
 
@@ -178,6 +185,9 @@ impl<S: Fixture> Reporter for ClusterReporter<S> {
                 let proven = Some((leader.view(), leader.history()));
                 let mut stored = self.stored.lock();
                 stored.proven = stored.proven.max(proven);
+                if let Some(served) = &self.served {
+                    served.lock().insert(proof.id());
+                }
             }
             Activity::HistoryAccepted {
                 commitment, record, ..
@@ -406,6 +416,8 @@ pub struct Cluster<S: Fixture> {
     oracle: Oracle<ed25519::PublicKey, deterministic::Context>,
     identities: Vec<ed25519::PublicKey>,
     nodes: Vec<Node<S>>,
+    /// Every L-QC an engine reported while its epoch's Marshal existed.
+    served: Arc<Mutex<BTreeSet<CertificateId<Sha256Digest>>>>,
     block_callback: Option<Arc<Mutex<BlockCallback>>>,
     overrides: Overrides,
     #[cfg(test)]
@@ -597,6 +609,7 @@ impl<S: Fixture> Cluster<S> {
             oracle,
             identities,
             nodes: Vec::new(),
+            served: Arc::default(),
             block_callback: None,
             overrides: Overrides::default(),
             #[cfg(test)]
@@ -902,6 +915,12 @@ impl<S: Fixture> Cluster<S> {
         } = spec;
         self.ensure_slot(slot);
         reporter.stored = Arc::clone(&self.nodes[slot].stored);
+
+        // A successor's Marshal opens with the adopted epoch, so it misses what an opening engine
+        // reported.
+        reporter.served = (!self.committee.config.opening()).then(|| Arc::clone(&self.served));
+        #[cfg(any(test, feature = "fuzz"))]
+        self.check_payment_references(slot);
         let reporter_handle = reporter.clone();
         let committee = &self.committee;
 
@@ -980,6 +999,38 @@ impl<S: Fixture> Cluster<S> {
                 Launch::Interrupted(interrupted)
             }
         }
+    }
+
+    /// Makes `slot`'s application accept a payment only once a Marshal can serve the L-QC it
+    /// references, as a real application must, and refuse it when none can in time. A test's own
+    /// check takes precedence.
+    #[cfg(any(test, feature = "fuzz"))]
+    fn check_payment_references(&self, slot: usize) {
+        let context = Arc::new(self.context.child("references"));
+        let served = Arc::clone(&self.served);
+        self.nodes[slot]
+            .app
+            .log()
+            .lock()
+            .validate
+            .get_or_insert_with(|| {
+                Arc::new(move |payment, _| {
+                    let context = Arc::clone(&context);
+                    let served = Arc::clone(&served);
+                    Box::pin(async move {
+                        let Some(reference) = payment.reference() else {
+                            return true;
+                        };
+                        for _ in 0..polls(REFERENCE_TIMEOUT, VIEW_POLL) {
+                            if served.lock().contains(&reference) {
+                                return true;
+                            }
+                            context.sleep(VIEW_POLL).await;
+                        }
+                        false
+                    })
+                })
+            });
     }
 
     /// Opens and starts one engine, unless `interrupt` resolves first.
