@@ -124,6 +124,22 @@ pub struct Config<C> {
     pub codec_config: C,
 }
 
+/// Returns the bytes the write buffers of one open section are configured to hold, given
+/// [Config::index_write_buffer] and [Config::value_write_buffer].
+///
+/// A section buffers its index entries and its values separately. The index buffer may round up
+/// to whole pages of [Config::index_page_cache], which this size leaves out. Saturates at
+/// [`usize::MAX`].
+#[commonware_macros::stability(ALPHA)]
+pub const fn write_buffer_size(
+    index_write_buffer: NonZeroUsize,
+    value_write_buffer: NonZeroUsize,
+) -> usize {
+    index_write_buffer
+        .get()
+        .saturating_add(value_write_buffer.get())
+}
+
 /// Only a new flush makes buffered writes readable. An interrupted flush can still
 /// return the earlier writes whose failure stopped it.
 #[derive(Default)]
@@ -1418,6 +1434,15 @@ mod tests {
             self.value_size = size;
             self
         }
+    }
+
+    #[test]
+    fn test_write_buffer_size_covers_both_journals() {
+        assert_eq!(write_buffer_size(NZUsize!(3), NZUsize!(5)), 8);
+        assert_eq!(
+            write_buffer_size(NonZeroUsize::MAX, NZUsize!(1)),
+            usize::MAX
+        );
     }
 
     /// Aligning value tails to the index truncates independent sections concurrently, so each
