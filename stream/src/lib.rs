@@ -9,6 +9,11 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+commonware_macros::stability_scope!(ALPHA {
+    pub mod sips;
+    pub use sips::SakeSips;
+});
+
 commonware_macros::stability_scope!(BETA {
     use commonware_codec::CodecFixedShared;
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Hasher};
@@ -67,6 +72,12 @@ commonware_macros::stability_scope!(BETA {
     /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
     /// and the SAKE and CUPS versions to run with it.
     pub type SakeCupsSuite = cups::Suite<sake::Suite>;
+
+    impl AsRef<sake::Suite> for SakeCupsSuite {
+        fn as_ref(&self) -> &sake::Suite {
+            self.handshake()
+        }
+    }
 
     #[cfg(any(test, feature = "test-utils"))]
     impl SakeCupsSuite {
