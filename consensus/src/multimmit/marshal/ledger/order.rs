@@ -19,7 +19,7 @@
 use crate::{
     multimmit::{
         order::{Cut, Error as OrderError, Expansion, Lanes, Position, SweepFact},
-        types::{BlockRef, CertificateId, TipRecord},
+        types::{BlockRef, CertificateId, CodecConfig, TipRecord},
     },
     types::Height,
 };
@@ -112,6 +112,12 @@ pub(crate) struct Need<D: Digest> {
 /// are consumed, so a far target costs bounded work and memory per turn.
 const AHEAD: usize = 4;
 
+/// Returns how many positions, and how many boundaries, the order of an epoch with `codec`
+/// resolves ahead of dispatch: four full proposals.
+pub(crate) fn window(codec: CodecConfig) -> usize {
+    4 * codec.chains() * codec.pipeline_depth().max(1)
+}
+
 /// What feeding the order needs next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Feed {
@@ -143,7 +149,8 @@ pub(crate) struct Order<D: Digest> {
     window: VecDeque<Slot<D>>,
     /// Boundaries of queued openings not yet dispatched, in record order.
     boundaries: VecDeque<Boundary<D>>,
-    /// Most undispatched positions the window holds.
+    /// Most undispatched positions, and most undispatched boundaries, since a record that emits
+    /// nothing takes no position.
     capacity: usize,
     /// Paths walked from the tips of positions not yet delivered.
     paths: HashMap<BlockRef<D>, Path<D>>,
@@ -151,7 +158,7 @@ pub(crate) struct Order<D: Digest> {
 
 impl<D: Digest> Order<D> {
     /// Starts at `cut` with the payment chains in `lanes` and room for `capacity` pending
-    /// positions. The cut's history has local ordinal `ordinal`.
+    /// positions and as many pending boundaries. The cut's history has local ordinal `ordinal`.
     pub(crate) fn new(cut: Cut<D>, ordinal: u64, capacity: usize, lanes: Lanes) -> Self {
         Self {
             opened: BTreeMap::from([(ordinal, cut.clone())]),
@@ -223,6 +230,16 @@ impl<D: Digest> Order<D> {
         self.boundaries.pop_front()
     }
 
+    /// Returns how many boundaries wait for dispatch.
+    pub(crate) fn boundaries(&self) -> usize {
+        self.boundaries.len()
+    }
+
+    /// Returns the most positions, and the most boundaries, that wait for dispatch.
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Returns the undispatched positions.
     pub(crate) const fn window(&self) -> &VecDeque<Slot<D>> {
         &self.window
@@ -237,8 +254,8 @@ impl<D: Digest> Order<D> {
     /// ([`Feed::Unprojected`]).
     ///
     /// A target behind the queued history proves nothing new and is ignored. At most `AHEAD`
-    /// openings are queued ahead of the step being expanded ([`Feed::Ahead`]), and calling again
-    /// once they are consumed continues.
+    /// openings are queued ahead of the step being expanded, and at most a window of boundaries
+    /// waits for dispatch ([`Feed::Ahead`]). Calling again once they are consumed continues.
     pub(crate) fn feed(
         &mut self,
         target: &Target<D>,
@@ -254,7 +271,7 @@ impl<D: Digest> Order<D> {
             self.expansion.abandon_sweep();
         }
         while self.queued < target.ordinal {
-            if self.expansion.pending_steps() >= AHEAD {
+            if self.expansion.pending_steps() >= AHEAD || self.boundaries.len() >= self.capacity {
                 return Feed::Ahead;
             }
             if !projected(self.queued) {
@@ -270,7 +287,7 @@ impl<D: Digest> Order<D> {
             if let Some(cut) = cut {
                 self.boundaries.push_back(Boundary {
                     record: commitment,
-                    tips: opened.tips().into(),
+                    tips: cut.shared_ordered(),
                     through: cut.index(),
                 });
                 self.opened.insert(self.queued + 1, cut);

@@ -30,6 +30,8 @@ pub(crate) struct Metrics {
     pub(crate) parked_requests: BudgetMetrics,
     /// Delivered outputs awaiting acknowledgement.
     pub(crate) pending_acks: BudgetMetrics,
+    /// Record boundaries awaiting dispatch.
+    pub(crate) queued_boundaries: BudgetMetrics,
     /// Distinct targets across public request classes.
     pub(crate) waiter_keys: BudgetMetrics,
     /// Additional replies parked on existing targets.
@@ -131,6 +133,11 @@ impl Metrics {
                 context,
                 "pending_acks",
                 "outputs awaiting acknowledgement",
+            ),
+            queued_boundaries: BudgetMetrics::new(
+                context,
+                "queued_boundaries",
+                "record boundaries awaiting dispatch",
             ),
             waiter_keys: BudgetMetrics::new(
                 context,

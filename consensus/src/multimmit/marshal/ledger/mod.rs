@@ -408,8 +408,7 @@ where
             .index()
             .ordinal(&state.ack.history)
             .ok_or_else(|| Fatal::Safety("the acknowledged history is not stored"))?;
-        let capacity = 4 * codec.chains() * codec.pipeline_depth().max(1);
-        let mut order = Order::new(cut, ordinal, capacity, lanes);
+        let mut order = Order::new(cut, ordinal, order::window(codec), lanes);
         if !state.ack.closed {
             // The acknowledged position completed its record's opening, and the application has
             // not acknowledged the boundary that follows it.
@@ -642,6 +641,9 @@ where
         metrics
             .pending_acks
             .observe(self.delivery.outstanding(), limits.max_pending_acks.get());
+        metrics
+            .queued_boundaries
+            .observe(self.order.boundaries(), self.order.capacity());
         metrics.inflight_requests.observe(self.asked.len());
         let classes = [
             self.custody.counts(),
