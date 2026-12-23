@@ -139,8 +139,10 @@ pub(crate) use resolution::{
 pub(crate) use scheduler::Lane;
 pub use verification::JobId;
 #[cfg(test)]
+pub(crate) use verification::VerificationItem;
+#[cfg(test)]
 pub(crate) use verification::{Observation, VerificationTicket};
-pub(crate) use verification::{Verdict, VerificationCompletion, VerificationItem, VerifyJob};
+pub(crate) use verification::{Verdict, VerificationCompletion, VerifyJob};
 pub(crate) use view::{
     NullificationRecoveryCompletion, NullificationRecoveryJob, ViewTimer, VqcAggregateCompletion,
     VqcAggregateJob,

@@ -46,9 +46,6 @@ type VerifyResults<S, D> = Pool<'static, VerifyBatchResult<S, D>>;
 /// Why the verifier stopped the loop that drives it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Fatal {
-    /// The voter sent more jobs than the configured in-flight bound.
-    #[error("verification job accounting exceeded its configured bound")]
-    JobBound,
     /// Carries the span of the job whose worker panicked.
     #[error("verification worker panicked")]
     WorkerPanicked(Span),
@@ -114,7 +111,7 @@ where
                 scheme: Arc::new(config.scheme),
                 strategy: config.strategy,
                 critical_strategy: config.critical_strategy,
-                scheduler: Scheduler::new(config.inflight_jobs),
+                scheduler: Scheduler::new(),
                 mailbox: receiver,
                 jobs: VerifyResults::default(),
                 metrics,
@@ -145,7 +142,9 @@ where
         match event {
             Event::Message(message) => self.dispatch(voter, message)?,
             Event::Completed((lane, completions)) => {
-                self.scheduler.complete(lane, completions.len());
+                if let Some(lane) = lane {
+                    self.scheduler.complete(lane);
+                }
                 for completion in completions {
                     deliver(voter, completion)?;
                 }
@@ -154,10 +153,7 @@ where
 
         // Coalesce only work already available in this turn. Never wait for
         // a fuller batch when a worker can start.
-        while self.scheduler.has_capacity() {
-            let Ok(message) = self.mailbox.try_recv() else {
-                break;
-            };
+        while let Ok(message) = self.mailbox.try_recv() {
             self.dispatch(voter, message)?;
         }
         while let Some((lane, batch)) = self.scheduler.next_batch() {
@@ -180,7 +176,7 @@ where
         voter: &Completions<S, H::Digest>,
         message: Message<S, H::Digest>,
     ) -> Result<(), Fatal> {
-        match self.scheduler.admit(message).ok_or(Fatal::JobBound)? {
+        match self.scheduler.admit(message) {
             Dispatch::Inline(entry) => {
                 self.metrics
                     .batch_size

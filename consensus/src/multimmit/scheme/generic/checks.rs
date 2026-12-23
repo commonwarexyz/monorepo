@@ -117,12 +117,11 @@ impl<S: Scheme> Generic<S> {
         &self,
         vote: &'k DaVote<S, D>,
     ) -> Option<Checks<'k, S>> {
-        let header = vote.header();
-        if self.ensure_header(header).is_err() || !self.known_signer(vote.signer()) {
+        if !self.precheck_da_vote(vote) {
             return None;
         }
         Some(Checks::da(RoleCheck::Attestation(
-            DaSubject::new(header),
+            DaSubject::new(vote.header()),
             vote.attestation(),
         )))
     }
@@ -328,9 +327,8 @@ impl<S: Scheme> Generic<S> {
     }
 
     /// Returns whether a data-availability vote passes every check short of its signature.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn precheck_da_vote<D: Digest>(&self, vote: &DaVote<S, D>) -> bool {
-        self.da_vote_checks(vote).is_some()
+        self.ensure_header(vote.header()).is_ok() && self.known_signer(vote.signer())
     }
 
     /// Verifies a signed leader block and every DA certificate it anchors on.

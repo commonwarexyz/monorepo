@@ -44,7 +44,6 @@ fn verifier(
             scheme: committee.verifier.clone(),
             strategy: Sequential,
             critical_strategy: Sequential,
-            inflight_jobs: NonZeroUsize::new(2).unwrap(),
             mailbox_size: NonZeroUsize::new(4).unwrap(),
         },
     )

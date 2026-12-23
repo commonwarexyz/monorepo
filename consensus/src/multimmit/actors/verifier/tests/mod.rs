@@ -79,7 +79,6 @@ impl Harness {
                 scheme: committee.verifier.clone(),
                 strategy: strategy.clone(),
                 critical_strategy: critical_strategy.clone(),
-                inflight_jobs: NonZeroUsize::new(2).unwrap(),
                 mailbox_size: NonZeroUsize::new(16).unwrap(),
             },
         );

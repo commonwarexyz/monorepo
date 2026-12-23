@@ -15,7 +15,6 @@ use crate::{
     types::{Epoch, Participant, Round, View},
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
-use commonware_utils::NZUsize;
 use std::{sync::Arc, time::SystemTime};
 use tracing::Span;
 
@@ -38,7 +37,7 @@ fn message(id: u64, artifact: &Artifact<Mock, Digest>, count: u32) -> Message<Mo
 }
 
 #[test]
-fn admission_counts_queued_and_running_jobs_once() {
+fn admission_runs_structural_checks_inline_and_queues_the_rest() {
     let committee = Committee::<Mock>::builder(11, 6).build();
     let block = committee.signed_block(ChainId::new(0), Digest([1; 32]));
     let share = Artifact::DaVote(committee.da_vote(Participant::new(0), block.header().clone()));
@@ -46,34 +45,29 @@ fn admission_counts_queued_and_running_jobs_once() {
     let vote = Artifact::NoVote(committee.novote(Participant::new(0), View::new(1)));
     let proposal = Artifact::LeaderBlock(committee.leader_block(View::new(1)));
 
-    // Only a job of at most one batch may run on the caller's task.
-    for (count, inline) in [(1, true), (64, true), (65, false)] {
-        let admitted = Scheduler::new(NZUsize!(1)).admit(message(1, &share, count));
-        assert_eq!(matches!(admitted, Some(Dispatch::Inline(_))), inline);
-        assert_eq!(matches!(admitted, Some(Dispatch::Queued)), !inline);
+    // Shares without evidence need no worker, whatever their number.
+    let mut scheduler = Scheduler::new();
+    for count in [1, 65] {
+        assert!(matches!(
+            scheduler.admit(message(1, &share, count)),
+            Dispatch::Inline(_)
+        ));
     }
-
-    let mut scheduler = Scheduler::new(NZUsize!(3));
+    assert!(scheduler.next_batch().is_none());
     assert!(matches!(
         scheduler.admit(message(2, &bulk, 1)),
-        Some(Dispatch::Queued)
+        Dispatch::Queued
     ));
     assert!(matches!(
         scheduler.admit(message(3, &vote, 1)),
-        Some(Dispatch::Queued)
+        Dispatch::Queued
     ));
     assert!(matches!(
         scheduler.admit(message(4, &proposal, 1)),
-        Some(Dispatch::Immediate(_))
+        Dispatch::Immediate(_)
     ));
-    assert!(!scheduler.has_capacity());
     assert_eq!(scheduler.next_batch().unwrap().0, Lane::Vote);
     assert_eq!(scheduler.next_batch().unwrap().0, Lane::Bulk);
-    assert!(scheduler.admit(message(5, &proposal, 1)).is_none());
-    scheduler.complete(None, 1);
-    assert!(scheduler.has_capacity());
-    scheduler.complete(Some(Lane::Bulk), 1);
-    scheduler.complete(Some(Lane::Vote), 1);
     assert!(scheduler.next_batch().is_none());
 }
 
@@ -81,29 +75,28 @@ fn admission_counts_queued_and_running_jobs_once() {
 fn vote_backlog_unlocks_a_second_batch_without_splitting_jobs() {
     let committee = Committee::<Mock>::builder(11, 6).build();
     let vote = Artifact::NoVote(committee.novote(Participant::new(0), View::new(1)));
-    let mut scheduler = Scheduler::new(NZUsize!(5));
-    scheduler.admit(message(1, &vote, 1)).unwrap();
+    let mut scheduler = Scheduler::new();
+    scheduler.admit(message(1, &vote, 1));
     let first = scheduler.next_batch().unwrap();
-    scheduler.admit(message(2, &vote, 31)).unwrap();
+    scheduler.admit(message(2, &vote, 31));
     assert!(scheduler.next_batch().is_none());
-    scheduler.admit(message(3, &vote, 1)).unwrap();
+    scheduler.admit(message(3, &vote, 1));
     let (lane, second) = scheduler.next_batch().unwrap();
     assert_eq!(lane, Lane::Vote);
     assert_eq!(second.len(), 2);
     assert_eq!(second[0].job.issued().id(), JobId::new(2));
     assert_eq!(second[1].job.issued().id(), JobId::new(3));
 
-    scheduler.admit(message(4, &vote, 65)).unwrap();
-    scheduler.admit(message(5, &vote, 1)).unwrap();
-    assert!(!scheduler.has_capacity());
+    scheduler.admit(message(4, &vote, 65));
+    scheduler.admit(message(5, &vote, 1));
     assert!(scheduler.next_batch().is_none());
-    scheduler.complete(Some(lane), second.len());
+    scheduler.complete(lane);
     let (lane, large) = scheduler.next_batch().unwrap();
     assert_eq!(large.len(), 1);
     assert_eq!(large[0].job.items().len(), 65);
-    scheduler.complete(Some(first.0), first.1.len());
+    scheduler.complete(first.0);
     assert!(scheduler.next_batch().is_none());
-    scheduler.complete(Some(lane), large.len());
+    scheduler.complete(lane);
     let (_, last) = scheduler.next_batch().unwrap();
     assert_eq!(last[0].job.issued().id(), JobId::new(5));
 }
@@ -113,21 +106,21 @@ fn bulk_bursts_require_a_full_batch_of_backlog() {
     let committee = Committee::<Mock>::builder(11, 6).build();
     let block =
         Artifact::TransactionBlock(committee.signed_block(ChainId::new(0), Digest([1; 32])));
-    let mut scheduler = Scheduler::new(NZUsize!(6));
+    let mut scheduler = Scheduler::new();
     for id in 1..=2 {
-        scheduler.admit(message(id, &block, 1)).unwrap();
+        scheduler.admit(message(id, &block, 1));
         assert_eq!(scheduler.next_batch().unwrap().0, Lane::Bulk);
     }
-    scheduler.admit(message(3, &block, 63)).unwrap();
+    scheduler.admit(message(3, &block, 63));
     assert!(scheduler.next_batch().is_none());
-    scheduler.admit(message(4, &block, 1)).unwrap();
+    scheduler.admit(message(4, &block, 1));
     let (lane, batch) = scheduler.next_batch().unwrap();
     assert_eq!(lane, Lane::Bulk);
     assert_eq!(batch.len(), 2);
-    scheduler.admit(message(5, &block, 64)).unwrap();
+    scheduler.admit(message(5, &block, 64));
     assert_eq!(scheduler.next_batch().unwrap().0, Lane::Bulk);
-    scheduler.admit(message(6, &block, 64)).unwrap();
+    scheduler.admit(message(6, &block, 64));
     assert!(scheduler.next_batch().is_none());
-    scheduler.complete(Some(lane), batch.len());
+    scheduler.complete(lane);
     assert_eq!(scheduler.next_batch().unwrap().0, Lane::Bulk);
 }

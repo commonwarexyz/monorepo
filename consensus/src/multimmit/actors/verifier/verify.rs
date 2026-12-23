@@ -8,7 +8,7 @@
 use crate::{
     multimmit::{
         algebra::{ValidatedLqc, ValidatedVqc, validate_lqc, validate_vqc_with_votes},
-        machine::{Verdict, VerificationCompletion, VerificationItem, VerifyJob},
+        machine::{Verdict, VerificationCompletion, VerifyJob},
         scheme::{CertificateVotes, Generic, Scheme, Verified},
         types::{Artifact, CodecConfig, DaVote},
     },
@@ -78,14 +78,9 @@ fn complete<H: Hasher, S: Scheme>(
                     if !scheme.precheck_da_vote(vote) {
                         return Verdict::new(item.ticket(), false);
                     }
-                    if let Some(signer) = da_equivocator(
-                        &mut *rng,
-                        scheme,
-                        vote,
-                        item.known(),
-                        &items[..index],
-                        strategy,
-                    ) {
+                    if let Some(signer) =
+                        da_equivocator(&mut *rng, scheme, vote, item.known(), strategy)
+                    {
                         derivations.da_equivocators.push((index, signer));
                     }
                     true
@@ -162,25 +157,13 @@ fn batch_verdicts<H: Hasher, S: Scheme>(
     scheme.verify_artifacts_expanded::<_, H, H::Digest>(rng, &artifacts, &known, strategy)
 }
 
-/// DA votes can complete inline when there is no evidence to authenticate.
+/// DA votes can complete inline when the machine attached no evidence to authenticate.
 pub(super) fn structural_da_votes<S: Scheme, D: Digest>(job: &VerifyJob<S, D>) -> bool {
     let items = job.items();
-    for (index, item) in items.iter().enumerate() {
-        let Artifact::DaVote(vote) = item.artifact() else {
-            return false;
-        };
-        if !item.known().is_empty() {
-            return false;
-        }
-        for previous in &items[..index] {
-            if let Artifact::DaVote(other) = previous.artifact()
-                && conflicting(vote, other)
-            {
-                return false;
-            }
-        }
-    }
     !items.is_empty()
+        && items
+            .iter()
+            .all(|item| matches!(item.artifact(), Artifact::DaVote(_)) && item.known().is_empty())
 }
 
 /// Complete a job classified by [structural_da_votes] on the ingress task.
@@ -201,32 +184,30 @@ pub(super) fn precheck_da_votes<S: Scheme, D: Digest>(
     VerificationCompletion::new(job.issued(), verdicts)
 }
 
-fn conflicting<S: Scheme, D: Digest>(vote: &DaVote<S, D>, other: &DaVote<S, D>) -> bool {
-    other.signer() == vote.signer()
-        && other.header().chain() == vote.header().chain()
-        && other.header().height() == vote.header().height()
-        && other.header() != vote.header()
-}
-
 /// Returns the signer of `vote` if a conflicting share proves it equivocated.
 ///
-/// A conflicting share has the same signer, chain, and height but another header. Candidates are
-/// the shares `vote`'s item already knew, then the shares of `earlier` items in job order.
+/// The machine attaches every share by the same signer at the same position under another header.
+/// It holds one share per position above the durable tip, so two shares of one job never conflict
+/// there.
 fn da_equivocator<S: Scheme, D: Digest>(
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     vote: &DaVote<S, D>,
     known: &[Arc<Artifact<S, D>>],
-    earlier: &[VerificationItem<S, D>],
     strategy: &impl Strategy,
 ) -> Option<Participant> {
-    let prior = known
-        .iter()
-        .chain(earlier.iter().map(VerificationItem::shared_artifact))
-        .filter_map(|candidate| match candidate.as_ref() {
-            Artifact::DaVote(candidate) if conflicting(vote, candidate) => Some(candidate),
-            _ => None,
-        });
+    let prior = known.iter().map(|known| {
+        let Artifact::DaVote(other) = known.as_ref() else {
+            unreachable!("only DA votes are evidence about a DA vote")
+        };
+        debug_assert!(
+            other.signer() == vote.signer()
+                && other.header().chain() == vote.header().chain()
+                && other.header().height() == vote.header().height()
+                && other.header() != vote.header()
+        );
+        other
+    });
     proves_da_equivocation(vote, prior, |vote| {
         scheme.verify_da_vote(&mut *rng, vote, strategy)
     })
@@ -284,7 +265,7 @@ fn validate_certificate<S: Scheme, H: Hasher>(
 mod tests {
     use super::*;
     use crate::multimmit::{
-        machine::{Generation, Issued, JobId, Observation, VerificationTicket},
+        machine::{Generation, Issued, JobId, Observation, VerificationItem, VerificationTicket},
         mocks::{Committee, FnDsa},
         types::ChainId,
     };
@@ -347,7 +328,7 @@ mod tests {
         let second = share(&committee, 0, b"second");
         let jobs = [
             job(1, vec![(first.clone(), vec![])]),
-            job(2, vec![(second, vec![]), (first, vec![])]),
+            job(2, vec![(second.clone(), vec![]), (first, vec![second])]),
         ];
         let mut rng = test_rng();
         let results = verify_many::<Sha256, _>(&jobs, &mut rng, &committee.verifier, &Sequential);
@@ -406,41 +387,14 @@ mod tests {
     }
 
     #[test]
-    fn a_conflicting_share_is_charged_to_the_later_item() {
+    fn a_known_conflicting_share_proves_equivocation() {
         let committee = committee();
+        let first = share(&committee, 1, b"first");
+        let conflict = vec![share(&committee, 1, b"second")];
         let job = job(
             1,
-            vec![
-                (share(&committee, 1, b"first"), Vec::new()),
-                (share(&committee, 2, b"second"), Vec::new()),
-                (share(&committee, 1, b"second"), Vec::new()),
-                (share(&committee, 1, b"first"), Vec::new()),
-            ],
+            vec![(first, conflict), (share(&committee, 2, b"first"), vec![])],
         );
-
-        // Signer 2 never conflicts, and a repeated header is not a conflict.
-        let signer = Some(Participant::new(1));
-        assert_eq!(equivocators(&job), [None, None, signer, signer]);
-    }
-
-    #[test]
-    fn a_known_conflicting_share_proves_equivocation_on_the_first_item() {
-        let committee = committee();
-        let job = job(
-            1,
-            vec![
-                (
-                    share(&committee, 1, b"first"),
-                    vec![share(&committee, 1, b"second")],
-                ),
-                (
-                    share(&committee, 2, b"first"),
-                    vec![share(&committee, 1, b"second")],
-                ),
-            ],
-        );
-
-        // A known share from another signer does not implicate this one.
         assert_eq!(equivocators(&job), [Some(Participant::new(1)), None]);
     }
 }

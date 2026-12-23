@@ -93,7 +93,6 @@ fn verifier<T: Strategy, C: Strategy>(
             scheme: committee.verifier.clone(),
             strategy,
             critical_strategy,
-            inflight_jobs: NonZeroUsize::new(4).unwrap(),
             mailbox_size: NonZeroUsize::new(4).unwrap(),
         },
     )

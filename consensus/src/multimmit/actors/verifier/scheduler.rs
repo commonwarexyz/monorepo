@@ -1,11 +1,10 @@
-//! Admission and batching policy for the verifier. Jobs count against the
-//! voter's bound from admission through completion, including time in a queue.
-//! Small structural checks complete inline and consume no asynchronous capacity.
+//! Batching policy for the verifier. The machine bounds the jobs it issues, so
+//! the queues need no bound of their own. Structural checks complete inline.
 
 use super::{mailbox::Message, verify::structural_da_votes};
 use crate::multimmit::{scheme::Scheme, types::Artifact};
 use commonware_cryptography::Digest;
-use std::{collections::VecDeque, num::NonZeroUsize};
+use std::collections::VecDeque;
 
 /// Target for a coalesced batch. A single larger job travels intact.
 const BATCH_ITEMS: usize = 64;
@@ -73,38 +72,24 @@ impl<S: Scheme, D: Digest> Queue<S, D> {
 }
 
 pub(super) struct Scheduler<S: Scheme, D: Digest> {
-    limit: NonZeroUsize,
-    active: usize,
     votes: Queue<S, D>,
     bulk: Queue<S, D>,
 }
 
 impl<S: Scheme, D: Digest> Scheduler<S, D> {
-    pub(super) const fn new(limit: NonZeroUsize) -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            limit,
-            active: 0,
             votes: Queue::new(),
             bulk: Queue::new(),
         }
     }
 
-    pub(super) const fn has_capacity(&self) -> bool {
-        self.active < self.limit.get()
-    }
-
     /// Proposals, certificates and mixed critical jobs bypass both queues.
     /// Only pure view messages may share a critical verification batch.
-    pub(super) fn admit(&mut self, entry: Message<S, D>) -> Option<Dispatch<S, D>> {
-        if !self.has_capacity() {
-            return None;
+    pub(super) fn admit(&mut self, entry: Message<S, D>) -> Dispatch<S, D> {
+        if structural_da_votes(&entry.job) {
+            return Dispatch::Inline(entry);
         }
-        // The conflict scan compares every pair of votes, so leave larger jobs to a worker.
-        if entry.job.items().len() <= BATCH_ITEMS && structural_da_votes(&entry.job) {
-            return Some(Dispatch::Inline(entry));
-        }
-
-        self.active += 1;
         if !entry.job.view_critical() {
             self.bulk.push(entry);
         } else if entry.job.items().iter().all(|item| {
@@ -115,9 +100,9 @@ impl<S: Scheme, D: Digest> Scheduler<S, D> {
         }) {
             self.votes.push(entry);
         } else {
-            return Some(Dispatch::Immediate(entry));
+            return Dispatch::Immediate(entry);
         }
-        Some(Dispatch::Queued)
+        Dispatch::Queued
     }
 
     /// Dispatch votes before bulk traffic. Votes may start a second batch
@@ -131,14 +116,11 @@ impl<S: Scheme, D: Digest> Scheduler<S, D> {
             .map(|batch| (Lane::Bulk, batch))
     }
 
-    /// Release every job in a completion, but only one batch slot. Immediate
-    /// jobs count against the global bound without occupying a queue slot.
-    pub(super) fn complete(&mut self, lane: Option<Lane>, jobs: usize) {
-        self.active -= jobs;
+    /// Release the slot of a finished batch.
+    pub(super) const fn complete(&mut self, lane: Lane) {
         match lane {
-            Some(Lane::Vote) => self.votes.running -= 1,
-            Some(Lane::Bulk) => self.bulk.running -= 1,
-            None => debug_assert_eq!(jobs, 1),
+            Lane::Vote => self.votes.running -= 1,
+            Lane::Bulk => self.bulk.running -= 1,
         }
     }
 }
