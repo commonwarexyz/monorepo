@@ -27,6 +27,18 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
+## Secret wiping invariants
+
+Apply these rules wherever code handles a key, a seed or anything derived from one. The entry points that meet them are the ones listed in `cryptography/wiping/src/cases.rs`. Wrap any other entry point in a change made for that purpose. Raise any proposed exception with a maintainer.
+
+- **Secret entry points leave a clean stack.** A secret entry point is a public function that works on a secret, apart from two kinds of call whose docs name the scrub that the caller adds: hooks that a provider implements, such as `SecretHasher::snapshot` and `transcript::Hasher::noise`, and calls that a caller repeats for each piece of data, such as `Transcript::commit`. Wrap the work of an entry point once in `secret::scrubbed` and add it to `cryptography/wiping/src/cases.rs`. A helper that only runs inside a scrubbed call needs no scrub of its own. An entry point that calls another one is still correct but pays for both scrubs, so share an unscrubbed helper where the cost matters. The guarantee covers builds with `opt-level` 1 and above.
+- **Size the scrub above the measured depth.** Use at least 1.35 times the deepest stack use across `opt-level` 1 to 3, every SIMD backend, the MSRV and stable. Measure on both sides of every length that selects another size, with the whole input in one slice and in several. Keep the size close to the minimum, since a short operation can spend more time on the scrub than on its own work.
+- **Run the check on Linux.** `just test -p commonware-cryptography-wiping` runs every case with several secrets. It fails if a byte on the stack differs between secrets at a position that repeats, or if less than a quarter of a scrub is spare over the estimated depth of the call. Add `--no-capture` to print both. Calls use the most stack at low levels, so also run it with `--release --config profile.release.opt-level=1` and again with 2. It is a regression test for the listed cases, not a proof for every input.
+- **State that outlives a call is wiped on drop.** This covers keys, hasher state, transcripts, output readers and heap buffers. Allocate a heap buffer at its final size, because growing it can leave a copy behind.
+- **Do not move secrets out of reach of a wipe.** Capture them by reference in the closure passed to `scrubbed`. Wipe an output in the place where the call returned it, because a move leaves a copy with the caller.
+- **Keep wiping out of kernels and public paths.** Do not add wiping or a secret mode inside a kernel, and do not add either to an operation on public data. Hashing for Merkle trees must cost the same as it would without this section. A `Transcript` always counts as secret, whatever it absorbs.
+- **Measure the cost in wall time.** Processors clear memory with instructions that take one step for many bytes, so instruction counts do not show what a scrub costs.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).

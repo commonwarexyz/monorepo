@@ -2,7 +2,8 @@ use crate::{sha256, sha512};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, sha256::Digest, strided,
+    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, secret::Stack, sha256::Digest,
+    strided,
 };
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
@@ -137,6 +138,10 @@ impl Zeroize for Sha256 {
 }
 
 impl SecretHasher for Sha256 {
+    fn stack(_: usize) -> Stack {
+        Stack::bytes::<{ 3 << 10 }>()
+    }
+
     fn snapshot(&self) -> Self::Digest {
         let mut tail = Zeroizing::new([[0; 64]; 2]);
         Digest(self.0.finalize_in(&mut tail))

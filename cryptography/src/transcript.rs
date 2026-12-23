@@ -8,7 +8,10 @@
 //! constructor, as in `Transcript::<Blake3>::new`. Other built-in hashers include [crate::Sha3_256]
 //! and [crate::Keccak256].
 
-use crate::{Blake3, Signer, Verifier};
+use crate::{
+    Blake3, Secret, Signer, Verifier,
+    secret::{Stack, WipeOnDrop, scrubbed, updates},
+};
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
@@ -37,6 +40,10 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     ///
     /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
     /// absorbing a secret parent, the hasher must clear the partial state on unwind.
+    ///
+    /// This leaves the stack as it is. Call it inside [scrubbed] with the size that
+    /// [SecretHasher::stack](crate::SecretHasher::stack) returns for the 33 bytes of both, which it
+    /// must not exceed.
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         let mut hasher = Self::default();
         hasher.update(&[tag]).update(parent);
@@ -48,11 +55,23 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     ///
     /// The stream must be unpredictable for a secret, random parent summary. Integer
     /// draws consume the next four or eight bytes in little-endian order.
+    ///
+    /// Implementations must split the label with [updates]. This leaves the stack as it is. Call it
+    /// inside [scrubbed] with the size that [Self::label_stack] returns.
     fn noise(
         tag: u8,
         parent: &[u8; 32],
         label: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<Self>;
+
+    /// Returns the stack that a fork or a noise stream with a label of `len` bytes may use.
+    ///
+    /// The size must also cover the summary of the parent, whose open packet may end at any point,
+    /// and a read of any length from the stream. The default covers every hasher of this workspace,
+    /// and a hasher that uses more must return more.
+    fn label_stack(_len: usize) -> Stack {
+        Stack::bytes::<{ 48 << 10 }>()
+    }
 }
 
 /// The packet bytes are already hashed. Append the encoded byte count to close the packet.
@@ -194,13 +213,36 @@ impl Version {
 ///
 /// Distinct tags separate new transcripts, resumptions, forks and noise streams. Dropping
 /// a transcript or noise reader clears its running state.
-#[derive(ZeroizeOnDrop)]
+///
+/// A transcript is always treated as secret. Every operation clears the stack that it used, with
+/// two exceptions that a caller repeats for each piece of data:
+///
+/// - [Transcript::commit] and [Transcript::append]
+/// - reads from the stream that [Transcript::noise] returns
+///
+/// To commit a secret packet of `len` bytes, wrap the call in [scrubbed]. Pass
+/// [SecretHasher::stack](crate::SecretHasher::stack) the length plus [MAX_U64_VARINT_SIZE], because
+/// a packet also absorbs its length. Append a packet of more than
+/// [MAX_UPDATE](crate::secret::MAX_UPDATE) bytes in pieces of at most that size.
+///
+/// To read a secret from a noise stream, wrap the read in [scrubbed] with [Hasher::label_stack] of
+/// 0, which covers a read of any length.
 pub struct Transcript<H: Hasher = Blake3> {
-    hasher: H,
+    /// The padding of a returned hasher can hold bytes of an earlier frame. [Secret] clears it.
+    hasher: Secret<H>,
     pending: u64,
-    #[zeroize(skip)]
     version: Version,
 }
+
+impl<H: Hasher> Drop for Transcript<H> {
+    fn drop(&mut self) {
+        // A hasher can own memory outside its storage, which only the hasher can clear.
+        self.hasher.expose_mut(Zeroize::zeroize);
+        self.pending.zeroize();
+    }
+}
+
+impl<H: Hasher> ZeroizeOnDrop for Transcript<H> {}
 
 impl<H: Hasher> Transcript<H> {
     /// Start a transcript in the application's namespace.
@@ -216,15 +258,18 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(first.summarize(), second.summarize());
     /// ```
     pub fn new(namespace: &[u8], version: Version) -> Self {
-        let mut hasher = H::default();
-        hasher.update(&[StartTag::New as u8]);
-        let mut out = Self {
-            hasher,
-            pending: 0,
-            version,
-        };
-        out.commit(namespace);
-        out
+        let len = namespace.len().saturating_add(1 + MAX_U64_VARINT_SIZE);
+        scrubbed(H::stack(len), || {
+            let mut hasher = H::default();
+            hasher.update(&[StartTag::New as u8]);
+            let mut out = Self {
+                hasher: Secret::new(hasher),
+                pending: 0,
+                version,
+            };
+            out.commit_pieces(namespace);
+            out
+        })
     }
 
     /// Start a new transcript from a summary using the same hasher and framing.
@@ -240,14 +285,19 @@ impl<H: Hasher> Transcript<H> {
     /// let resumed = Transcript::<Blake3>::resume(summary, Version::V1);
     /// assert_ne!(summary, resumed.summarize());
     /// ```
-    pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, &summary, version)
+    #[inline(never)]
+    pub fn resume(mut summary: Summary, version: Version) -> Self {
+        // The caller cannot reach the argument, which is a copy. Inlining could add another.
+        let summary = WipeOnDrop(&mut summary);
+        scrubbed(H::stack(1 + Summary::SIZE), || {
+            Self::derive(StartTag::Resume, summary.0, version)
+        })
     }
 
     /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
     fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
         Self {
-            hasher: H::derive(tag as u8, &summary.hash),
+            hasher: Secret::new(H::derive(tag as u8, &summary.hash)),
             pending: 0,
             version,
         }
@@ -255,8 +305,17 @@ impl<H: Hasher> Transcript<H> {
 
     /// Close the current packet, even if empty, and reset the byte count for the next one.
     fn flush(&mut self) {
-        flush(&mut self.hasher, self.pending, self.version);
+        self.hasher
+            .expose_mut(|hasher| flush(hasher, self.pending, self.version));
         self.pending = 0;
+    }
+
+    /// Commits a packet for a caller that clears the stack, in updates of a bounded size.
+    fn commit_pieces(&mut self, data: &[u8]) {
+        for piece in updates(&[data]) {
+            self.append(piece);
+        }
+        self.flush();
     }
 
     /// Append `data` and close the current packet, even if it is empty.
@@ -307,7 +366,9 @@ impl<H: Hasher> Transcript<H> {
 
         while data.has_remaining() {
             let chunk = data.chunk();
-            self.hasher.update(chunk);
+            self.hasher.expose_mut(|hasher| {
+                hasher.update(chunk);
+            });
             data.advance(chunk.len());
         }
         self.pending = pending;
@@ -330,9 +391,11 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = self.start_fork();
-        out.commit(label);
-        out
+        scrubbed(H::label_stack(label.len()), || {
+            let mut out = self.start_fork();
+            out.commit_pieces(label);
+            out
+        })
     }
 
     /// Derive a deterministic byte stream from the current history and label.
@@ -340,6 +403,11 @@ impl<H: Hasher> Transcript<H> {
     /// Anyone with the summary, label and protocol parameters can reproduce the stream.
     /// Deriving secret keys requires a secret, unpredictable summary.
     pub fn noise(&self, label: &'static [u8]) -> impl CryptoRng + use<H> {
+        scrubbed(H::label_stack(label.len()), || self.stream(label))
+    }
+
+    /// Starts a noise stream for a caller that clears the stack.
+    fn stream(&self, label: &'static [u8]) -> impl CryptoRng + use<H> {
         let mut buf = [0; MAX_U64_VARINT_SIZE];
         let length = self
             .version
@@ -349,7 +417,7 @@ impl<H: Hasher> Transcript<H> {
 
     /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
     fn parent(&self) -> Zeroizing<Summary> {
-        Zeroizing::new(self.summarize())
+        Zeroizing::new(self.summary())
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -370,11 +438,13 @@ impl<H: Hasher> Transcript<H> {
     /// ```
     #[commonware_macros::stability(ALPHA)]
     pub fn shuffle<T>(&self, label: &'static [u8], items: &mut [T]) {
-        let mut rng = self.noise(label);
-        for i in (1..items.len()).rev() {
-            let j = sample(&mut rng, NZU64!(i as u64 + 1));
-            items.swap(i, j as usize);
-        }
+        scrubbed(H::label_stack(label.len()), || {
+            let mut rng = self.stream(label);
+            for i in (1..items.len()).rev() {
+                let j = sample(&mut rng, NZU64!(i as u64 + 1));
+                items.swap(i, j as usize);
+            }
+        });
     }
 
     /// Sample a uniform value in `0..bound`, based on this transcript.
@@ -390,7 +460,13 @@ impl<H: Hasher> Transcript<H> {
     /// ```
     #[commonware_macros::stability(ALPHA)]
     pub fn sample(&self, label: &'static [u8], bound: NonZeroU64) -> u64 {
-        sample(self.noise(label), bound)
+        // The compiler can save a returned value in this frame while the scrub runs, so use a place
+        // that is wiped.
+        let mut value = Zeroizing::new(0);
+        scrubbed(H::label_stack(label.len()), || {
+            *value = sample(self.stream(label), bound);
+        });
+        *value
     }
 
     /// Return a commitment to the history so far without closing the current packet.
@@ -407,15 +483,32 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(open.summarize(), closed.summarize());
     /// ```
     pub fn summarize(&self) -> Summary {
-        let hash = if self.pending == 0 {
-            self.hasher.snapshot()
+        scrubbed(self.summary_stack(), || self.summary())
+    }
+
+    /// Returns the stack that [Self::summary] may use.
+    fn summary_stack(&self) -> Stack {
+        // Closing an open packet absorbs its length, which can complete a block.
+        H::stack(if self.pending == 0 {
+            0
         } else {
-            // Frame the open packet on a copy so the caller can keep appending.
-            let mut hasher = Zeroizing::new(self.hasher.clone());
-            flush(&mut *hasher, self.pending, self.version);
-            hasher.snapshot()
-        };
-        Summary { hash: hash.into() }
+            MAX_U64_VARINT_SIZE
+        })
+    }
+
+    /// Computes the summary for a caller that clears the stack.
+    fn summary(&self) -> Summary {
+        self.hasher.expose(|hasher| {
+            let hash = if self.pending == 0 {
+                hasher.snapshot()
+            } else {
+                // Frame the open packet on a copy so the caller can keep appending.
+                let mut hasher = Zeroizing::new(hasher.clone());
+                flush(&mut *hasher, self.pending, self.version);
+                hasher.snapshot()
+            };
+            Summary { hash: hash.into() }
+        })
     }
 
     /// Use a signer to create a signature over this transcript.
@@ -423,13 +516,17 @@ impl<H: Hasher> Transcript<H> {
     /// Conceptually, this is the same as:
     /// - signing the operations that have been performed on the transcript,
     /// - or, equivalently, signing randomness or a summary extracted from the transcript.
+    ///
+    /// This clears the stack that the transcript used. The signer is responsible for its own.
     pub fn sign<S: Signer>(&self, s: &S) -> <S as Signer>::Signature {
-        self.summarize().sign(s)
+        scrubbed(self.summary_stack(), || self.summary().sign(s))
     }
 
     /// Verify a signature produced by [Transcript::sign].
+    ///
+    /// This clears the stack that the transcript used. The verifier is responsible for its own.
     pub fn verify<V: Verifier>(&self, v: &V, sig: &<V as Verifier>::Signature) -> bool {
-        self.summarize().verify(v, sig)
+        scrubbed(self.summary_stack(), || self.summary().verify(v, sig))
     }
 }
 
@@ -698,7 +795,7 @@ mod test {
     fn test_append_overflow_does_not_hash() {
         let mut transcript = v1(b"test");
         transcript.pending = u64::MAX - 1;
-        let before = transcript.hasher.snapshot();
+        let before = transcript.hasher.expose(|hasher| hasher.snapshot());
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             transcript.append(b"A".as_slice().chain(b"B".as_slice()));
@@ -706,7 +803,7 @@ mod test {
 
         assert!(result.is_err());
         assert_eq!(transcript.pending, u64::MAX - 1);
-        assert_eq!(transcript.hasher.snapshot(), before);
+        assert_eq!(transcript.hasher.expose(|hasher| hasher.snapshot()), before);
     }
 
     #[test]

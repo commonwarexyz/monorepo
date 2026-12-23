@@ -17,21 +17,114 @@ use core::{
     mem::MaybeUninit,
 };
 use ctutils::CtEq;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier, zeroize_stack};
+
+/// Wipes a borrowed value on drop. Moving the value into a guard would leave a copy behind.
+pub struct WipeOnDrop<'a, T: Zeroize>(pub &'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 // Wipe the storage even if the inner destructor unwinds.
-struct WipeOnDrop<T>(*mut T);
+struct WipeStorage<T>(*mut T);
 
-impl<T> Drop for WipeOnDrop<T> {
+impl<T> Drop for WipeStorage<T> {
     fn drop(&mut self) {
-        // SAFETY: The guard drops before the enclosing Secret releases its storage.
-        // Only this pointer accesses the slot after the value is moved or dropped.
-        // Padding and unused buffer bytes may be uninitialized.
+        // SAFETY: The guard drops before the enclosing Secret releases its storage, so the pointer
+        // is valid for a write of `size_of::<T>()` bytes. Only this pointer accesses the slot after
+        // the value is moved or dropped. The slot is then read as [MaybeUninit], which any bytes
+        // satisfy.
         unsafe {
-            core::slice::from_raw_parts_mut(self.0.cast::<MaybeUninit<u8>>(), size_of::<T>())
-                .zeroize();
+            self.0.write_bytes(0, 1);
+            optimization_barrier(&*self.0.cast::<MaybeUninit<T>>());
         }
     }
+}
+
+/// Largest update that a secret operation may pass to a hasher. Use [updates] to apply it.
+///
+/// Some hashers recurse once for every doubling of an update. The limit bounds the stack that they
+/// use for a message of any length.
+pub const MAX_UPDATE: usize = 1 << 20;
+
+/// Splits the parts of a secret message into updates of at most [MAX_UPDATE] bytes.
+#[inline]
+pub fn updates<'a>(parts: &[&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
+    parts.iter().flat_map(|part| part.chunks(MAX_UPDATE))
+}
+
+/// The amount of stack that a secret operation may use.
+#[derive(Clone, Copy)]
+pub struct Stack {
+    size: usize,
+    clear: fn(),
+}
+
+impl Stack {
+    /// Covers operations that use less than `N` bytes of stack.
+    pub const fn bytes<const N: usize>() -> Self {
+        Self {
+            size: N,
+            clear: zeroize_stack::<N>,
+        }
+    }
+
+    /// Returns the number of bytes that a scrub clears.
+    pub const fn size(self) -> usize {
+        self.size
+    }
+}
+
+/// Clears the stack below the frame that owns it, even if the operation unwinds.
+struct ScrubOnDrop(Stack);
+
+impl Drop for ScrubOnDrop {
+    #[inline(always)]
+    fn drop(&mut self) {
+        (self.0.clear)();
+
+        // Without a use of the guard after the clear, the compiler can release the frame of the
+        // caller first and jump to the clear. It would then start higher and miss the lowest bytes.
+        optimization_barrier(&self.0.size);
+    }
+}
+
+/// Runs a secret operation, then clears the stack that it used.
+///
+/// Nothing that the operation left on the stack remains when this function returns or unwinds. This
+/// includes copies that the compiler made. The caller owns the captures and the returned value, and
+/// wipes them itself.
+///
+/// ```text
+///             during      after
+///     high    caller      caller      captures and returned value
+///             operation   zeros   \
+///             unused      zeros   /   `stack`
+///     low     unused      unused
+/// ```
+///
+/// `stack` must cover the deepest frame of `operation` on every SIMD backend, or the bytes below it
+/// remain. Unoptimized builds use far more stack, so this holds for `opt-level` 1 and above.
+///
+/// The caller needs `stack` bytes of free stack, even if the operation uses less. The scrub
+/// overflows the stack of a thread that has less left, which aborts the process.
+///
+/// Capture secrets by reference, because a moved capture leaves a copy with the caller. Return the
+/// result directly for the same reason. Write a secret of a few words to a place that the caller
+/// wipes, because the compiler can save such a result in the frame of the caller during the scrub.
+#[inline(always)]
+pub fn scrubbed<R>(stack: Stack, operation: impl FnOnce() -> R) -> R {
+    // An inlined operation would keep its values in the frame of the caller, above the scrub.
+    #[inline(never)]
+    fn run<R>(operation: impl FnOnce() -> R) -> R {
+        operation()
+    }
+
+    let _scrub = ScrubOnDrop(stack);
+    run(operation)
 }
 
 /// A secret that redacts formatted output and wipes its storage on drop.
@@ -86,7 +179,7 @@ impl<T> Secret<T> {
     /// Moving the secret before this call or the returned value afterwards may leave copies.
     #[inline]
     pub fn expose_unwrap(mut self) -> T {
-        let slot = WipeOnDrop(self.0.as_mut_ptr());
+        let slot = WipeStorage(self.0.as_mut_ptr());
         // SAFETY: Read the initialized value once, then wipe through the same pointer.
         let value = unsafe { slot.0.read() };
         drop(slot);
@@ -99,7 +192,7 @@ impl<T> Secret<T> {
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let slot = WipeOnDrop(self.0.as_mut_ptr());
+        let slot = WipeStorage(self.0.as_mut_ptr());
         // SAFETY: Drop the initialized value once, then wipe through the same pointer.
         unsafe { slot.0.drop_in_place() };
     }
@@ -139,7 +232,18 @@ mod tests {
     use super::*;
     use crate::{Hasher as _, SecretHasher as _, Sha3_256};
     use core::cell::Cell;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    #[test]
+    fn scrubbed_returns_and_unwinds() {
+        let secret = [7u8; 32];
+        let stack = Stack::bytes::<{ 4 << 10 }>();
+        assert_eq!(scrubbed(stack, || secret.map(|byte| byte + 1)), [8; 32]);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            scrubbed(stack, || resume_unwind(Box::new(secret[0])))
+        }));
+        assert_eq!(*unwound.unwrap_err().downcast::<u8>().unwrap(), 7);
+    }
 
     /// Counts how many times it is dropped.
     struct CountsDrops<'a>(&'a Cell<u32>);

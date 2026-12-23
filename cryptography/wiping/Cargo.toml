@@ -1,0 +1,26 @@
+[package]
+name = "commonware-cryptography-wiping"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Checks that secret operations leave nothing on the stack or the heap."
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+commonware-codec.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
+commonware-cryptography-keccak = { workspace = true, features = ["std"] }
+commonware-cryptography-sha2 = { workspace = true, features = ["std"] }
+commonware-math.workspace = true
+commonware-parallel.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
+rand_core.workspace = true
+zeroize.workspace = true
+
+[lib]
+bench = false

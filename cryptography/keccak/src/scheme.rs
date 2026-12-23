@@ -18,8 +18,8 @@ use crate::sha3_256::{LANES, strided_layout};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, sha3_256::Digest, strided,
-    transcript,
+    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, secret::Stack, sha3_256::Digest,
+    strided, transcript,
 };
 use commonware_parallel::Strategy;
 use core::num::NonZeroUsize;
@@ -31,12 +31,20 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub struct Sha3_256(crate::Hasher);
 
 impl SecretHasher for Sha3_256 {
+    fn stack(len: usize) -> Stack {
+        crate::sha3_256::stack(len)
+    }
+
     fn snapshot(&self) -> Self::Digest {
         Digest(self.0.finalize())
     }
 }
 
 impl transcript::Hasher for Sha3_256 {
+    fn label_stack(_: usize) -> Stack {
+        crate::sha3_256::label_stack()
+    }
+
     fn noise(
         tag: u8,
         parent: &[u8; 32],
@@ -99,6 +107,7 @@ mod tests {
     use crate::Keccak256;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{
+        secret::MAX_UPDATE,
         test,
         transcript::{Summary, Transcript, Version},
     };
@@ -165,6 +174,26 @@ mod tests {
         rng.fill_bytes(&mut []);
         actual[137..145].copy_from_slice(&rng.next_u64().to_le_bytes());
         rng.fill_bytes(&mut actual[145..]);
+        assert_eq!(actual, expected);
+    }
+
+    /// Splitting a label into bounded updates must not change the stream.
+    #[rstest]
+    #[case::sha3_256(PhantomData::<commonware_cryptography::Sha3_256>)]
+    #[case::keccak256(PhantomData::<commonware_cryptography::Keccak256>)]
+    #[case::native_sha3_256(PhantomData::<Sha3_256>)]
+    #[case::native_keccak256(PhantomData::<Keccak256>)]
+    fn long_label_matches_reference<H: transcript::Hasher>(#[case] _hasher: PhantomData<H>) {
+        let label: Vec<_> = (0..MAX_UPDATE + 1).map(|i| (i % 251) as u8).collect();
+        let mut reference = sha3::Shake256::default();
+        reference.update(&[3]);
+        reference.update(&[9; 32]);
+        reference.update(&label);
+        reference.update(b"length");
+        let mut expected = [0; 200];
+        reference.finalize_xof().read(&mut expected);
+        let mut actual = [0; 200];
+        H::noise(3, &[9; 32], [&label, b"length"]).fill_bytes(&mut actual);
         assert_eq!(actual, expected);
     }
 

@@ -29,6 +29,7 @@ members = [
     "cryptography/ml-kem",
     "cryptography/sha2",
     "cryptography/slh-dsa",
+    "cryptography/wiping",
     "cryptography/wots-c",
     "deployer",
     "formatting",
@@ -374,6 +375,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-slh-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-wiping]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-wots-c]

@@ -7,6 +7,7 @@ use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
     hash::hash_many_bytes,
+    secret::{Stack, updates},
     strided, transcript,
 };
 use commonware_parallel::Strategy;
@@ -50,12 +51,28 @@ pub struct Blake3 {
 }
 
 impl SecretHasher for Blake3 {
+    fn stack(len: usize) -> Stack {
+        // Kernels for more chunks at once keep more chaining values on the stack.
+        match len {
+            0..=1024 => Stack::bytes::<{ 10 << 10 }>(),
+            1025..=32768 => Stack::bytes::<{ 18 << 10 }>(),
+            _ => Stack::bytes::<{ 42 << 10 }>(),
+        }
+    }
+
     fn snapshot(&self) -> Self::Digest {
         Digest(*self.hasher.finalize().as_bytes())
     }
 }
 
 impl transcript::Hasher for Blake3 {
+    fn label_stack(len: usize) -> Stack {
+        match len {
+            0..=1024 => Stack::bytes::<{ 15 << 10 }>(),
+            _ => Stack::bytes::<{ 42 << 10 }>(),
+        }
+    }
+
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
         let mut state = Self {
@@ -71,7 +88,9 @@ impl transcript::Hasher for Blake3 {
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
         let mut state = Zeroizing::new(Self::derive(tag, parent));
-        state.update(label).update(length);
+        for piece in updates(&[label, length]) {
+            state.update(piece);
+        }
         state.hasher.finalize_xof().into_rng()
     }
 }
@@ -179,6 +198,7 @@ mod tests {
     use super::*;
     use crate::{BLOCK_LEN, CHUNK_LEN};
     use commonware_cryptography::{
+        secret::MAX_UPDATE,
         test,
         transcript::{Transcript, Version},
     };
@@ -186,6 +206,7 @@ mod tests {
     use commonware_simd::emulated::{
         EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C,
     };
+    use core::marker::PhantomData;
     use rand_core::Rng as _;
     use rstest::rstest;
 
@@ -221,6 +242,21 @@ mod tests {
         rng.fill_bytes(&mut []);
         actual[65..73].copy_from_slice(&rng.next_u64().to_le_bytes());
         rng.fill_bytes(&mut actual[73..]);
+        assert_eq!(actual, expected);
+    }
+
+    /// Splitting a label into bounded updates must not change the stream.
+    #[rstest]
+    #[case(PhantomData::<commonware_cryptography::Blake3>)]
+    #[case(PhantomData::<Blake3>)]
+    fn long_label_matches_reference<H: transcript::Hasher>(#[case] _hasher: PhantomData<H>) {
+        let label: Vec<_> = (0..MAX_UPDATE + 1).map(|i| (i % 251) as u8).collect();
+        let mut reference = ::blake3::Hasher::new_keyed(&[9; 32]);
+        reference.update(&[3]).update(&label).update(b"length");
+        let mut expected = [0; 100];
+        reference.finalize_xof().fill(&mut expected);
+        let mut actual = [0; 100];
+        H::noise(3, &[9; 32], [&label, b"length"]).fill_bytes(&mut actual);
         assert_eq!(actual, expected);
     }
 
