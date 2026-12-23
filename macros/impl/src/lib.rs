@@ -28,16 +28,43 @@ const MAX_LEVEL: u8 = 5;
 const LEVEL_NAME_ERROR: &str =
     "expected stability level: WIP, ALPHA, BETA, GAMMA, DELTA, or EPSILON";
 
-/// Stability level input: one of the named levels (WIP, ALPHA, BETA, GAMMA, DELTA, EPSILON).
+/// Error reported for an invalid stability cfg prefix.
+const PREFIX_ERROR: &str = "stability prefix must be a lowercase ASCII identifier starting with a letter (e.g. `app::BETA`)";
+
+/// Stability level input: `[prefix::]LEVEL` where `LEVEL` is one of WIP, ALPHA, BETA, GAMMA,
+/// DELTA, or EPSILON.
+///
+/// The level is gated by `<prefix>_stability_*` cfgs. Omitting `prefix::` selects `commonware`.
 ///
 /// Integer levels are not accepted, so inserting a level can never silently change what an
 /// existing annotation means.
 struct StabilityLevel {
+    prefix: String,
     value: u8,
 }
 
 impl Parse for StabilityLevel {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let prefix = if input.peek2(Token![::]) {
+            let prefix_ident: Ident = input.parse()?;
+            let prefix = prefix_ident.to_string();
+
+            // `format_ident!` panics on some text `Ident` accepts, such as `$crate`.
+            let valid_prefix = prefix
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase())
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !valid_prefix {
+                return Err(Error::new(prefix_ident.span(), PREFIX_ERROR));
+            }
+            input.parse::<Token![::]>()?;
+            prefix
+        } else {
+            "commonware".to_string()
+        };
         let ident: Ident = input
             .parse()
             .map_err(|err| Error::new(err.span(), LEVEL_NAME_ERROR))?;
@@ -50,7 +77,7 @@ impl Parse for StabilityLevel {
             "EPSILON" => 5,
             _ => return Err(Error::new(ident.span(), LEVEL_NAME_ERROR)),
         };
-        Ok(Self { value })
+        Ok(Self { prefix, value })
     }
 }
 
@@ -85,12 +112,12 @@ fn level_name(level: u8) -> &'static str {
 ///
 /// `RESERVED` is a special level used by `scripts/find_unstable_public.sh` to exclude ALL
 /// stability-marked items, leaving only unmarked public items visible in rustdoc output.
-fn exclusion_cfg_names(level: u8) -> Vec<proc_macro2::Ident> {
+fn exclusion_cfg_names(prefix: &str, level: u8) -> Vec<proc_macro2::Ident> {
     let mut names: Vec<_> = ((level + 1)..=MAX_LEVEL)
-        .map(|l| format_ident!("commonware_stability_{}", level_name(l)))
+        .map(|l| format_ident!("{prefix}_stability_{}", level_name(l)))
         .collect();
 
-    names.push(format_ident!("commonware_stability_RESERVED"));
+    names.push(format_ident!("{prefix}_stability_RESERVED"));
     names
 }
 
@@ -99,13 +126,13 @@ fn exclusion_cfg_names(level: u8) -> Vec<proc_macro2::Ident> {
 /// Levels at or above `ALPHA` are subtractive: they are compiled unless a higher level is
 /// selected, so a build that selects no level compiles them (ALPHA is the default).
 ///
-/// `WIP` is additive: it is compiled only when `commonware_stability_WIP` is set (the
-/// monorepo does so in `.cargo/config.toml`) and no other level is selected. Consumers of the
-/// library select nothing and therefore never compile `WIP` items.
-fn inclusion_cfg(level: u8) -> proc_macro2::TokenStream {
-    let exclude_names = exclusion_cfg_names(level);
+/// `WIP` is additive: it is compiled only when `<prefix>_stability_WIP` is set (the
+/// monorepo sets `commonware_stability_WIP` in `.cargo/config.toml`) and no other level is
+/// selected. Consumers of the library select nothing and therefore never compile `WIP` items.
+fn inclusion_cfg(prefix: &str, level: u8) -> proc_macro2::TokenStream {
+    let exclude_names = exclusion_cfg_names(prefix, level);
     if level == 0 {
-        let wip = format_ident!("commonware_stability_{}", level_name(0));
+        let wip = format_ident!("{prefix}_stability_{}", level_name(0));
         quote! { all(#wip, not(any(#(#exclude_names),*))) }
     } else {
         quote! { not(any(#(#exclude_names),*)) }
@@ -115,7 +142,7 @@ fn inclusion_cfg(level: u8) -> proc_macro2::TokenStream {
 #[proc_macro_attribute]
 pub fn stability(attr: TokenStream, item: TokenStream) -> TokenStream {
     let level = parse_macro_input!(attr as StabilityLevel);
-    let cfg = inclusion_cfg(level.value);
+    let cfg = inclusion_cfg(&level.prefix, level.value);
 
     let item2: proc_macro2::TokenStream = item.into();
     let expanded = quote! {
@@ -126,7 +153,7 @@ pub fn stability(attr: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// Input for the `stability_mod!` macro: `level, visibility mod name`
+/// Input for the `stability_mod!` macro: `[prefix::]level, visibility mod name`
 struct StabilityModInput {
     level: StabilityLevel,
     visibility: Visibility,
@@ -156,7 +183,7 @@ pub fn stability_mod(input: TokenStream) -> TokenStream {
         name,
     } = parse_macro_input!(input as StabilityModInput);
 
-    let cfg = inclusion_cfg(level.value);
+    let cfg = inclusion_cfg(&level.prefix, level.value);
 
     let expanded = quote! {
         #[cfg(#cfg)]
@@ -166,7 +193,7 @@ pub fn stability_mod(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// Input for the `stability_scope!` macro: `level [, cfg(predicate)] { items... }`
+/// Input for the `stability_scope!` macro: `[prefix::]level [, cfg(predicate)] { items... }`
 struct StabilityScopeInput {
     level: StabilityLevel,
     predicate: Option<syn::Meta>,
@@ -217,7 +244,7 @@ pub fn stability_scope(input: TokenStream) -> TokenStream {
         items,
     } = parse_macro_input!(input as StabilityScopeInput);
 
-    let cfg = inclusion_cfg(level.value);
+    let cfg = inclusion_cfg(&level.prefix, level.value);
 
     let cfg_attr = predicate.map_or_else(
         || quote! { #[cfg(#cfg)] },
@@ -875,14 +902,14 @@ mod tests {
 
     const LEVELS: [&str; 6] = ["WIP", "ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"];
 
-    /// Evaluates a cfg predicate against the set of stability cfgs that are enabled.
-    fn eval(meta: &Meta, enabled: &[&str]) -> bool {
+    /// Evaluates a cfg predicate against the `prefix` stability cfgs that are enabled.
+    fn eval(meta: &Meta, prefix: &str, enabled: &[&str]) -> bool {
         match meta {
             Meta::Path(path) => {
                 let ident = path.get_ident().expect("cfg name").to_string();
                 enabled
                     .iter()
-                    .any(|level| ident == format!("commonware_stability_{level}"))
+                    .any(|level| ident == format!("{prefix}_stability_{level}"))
             }
             Meta::List(list) => {
                 let args = list
@@ -895,11 +922,11 @@ mod tests {
                     .to_string()
                     .as_str()
                 {
-                    "all" => args.iter().all(|arg| eval(arg, enabled)),
-                    "any" => args.iter().any(|arg| eval(arg, enabled)),
+                    "all" => args.iter().all(|arg| eval(arg, prefix, enabled)),
+                    "any" => args.iter().any(|arg| eval(arg, prefix, enabled)),
                     "not" => {
                         assert_eq!(args.len(), 1);
-                        !eval(&args[0], enabled)
+                        !eval(&args[0], prefix, enabled)
                     }
                     other => panic!("unexpected cfg operator: {other}"),
                 }
@@ -908,49 +935,97 @@ mod tests {
         }
     }
 
-    /// Returns whether an item marked `level` compiles with the `enabled` stability cfgs.
-    fn compiled(level: &str, enabled: &[&str]) -> bool {
+    /// Returns whether an item marked `level` compiles with the `enabled` stability cfgs of
+    /// `prefix`.
+    fn compiled(level: &str, prefix: &str, enabled: &[&str]) -> bool {
         let level: StabilityLevel = syn::parse_str(level).expect("valid level");
-        let cfg: Meta = syn::parse2(inclusion_cfg(level.value)).expect("valid cfg");
-        eval(&cfg, enabled)
+        let cfg: Meta = syn::parse2(inclusion_cfg(&level.prefix, level.value)).expect("valid cfg");
+        eval(&cfg, prefix, enabled)
     }
 
     #[test]
     fn test_inclusion_cfg() {
-        for (rank, level) in LEVELS.iter().enumerate() {
-            // Consumers set no stability cfg: every level but WIP compiles.
-            assert_eq!(compiled(level, &[]), rank > 0, "{level} with no cfg");
+        // An omitted prefix selects the `commonware` cfgs.
+        for (annotation, prefix) in [("", "commonware"), ("app::", "app")] {
+            for (rank, level) in LEVELS.iter().enumerate() {
+                let level = &format!("{annotation}{level}");
 
-            // The monorepo sets only WIP: every level compiles.
-            assert!(compiled(level, &["WIP"]), "{level} with WIP");
-
-            // An explicit level excludes lower levels, with or without WIP.
-            for (selected_rank, selected) in LEVELS.iter().enumerate().skip(1) {
-                let expected = rank >= selected_rank;
+                // Consumers set no stability cfg: every level but WIP compiles.
                 assert_eq!(
-                    compiled(level, &[selected]),
-                    expected,
-                    "{level} with {selected}"
+                    compiled(level, prefix, &[]),
+                    rank > 0,
+                    "{level} with no cfg"
                 );
-                assert_eq!(
-                    compiled(level, &["WIP", selected]),
-                    expected,
-                    "{level} with WIP and {selected}"
+
+                // Setting only WIP compiles every level.
+                assert!(compiled(level, prefix, &["WIP"]), "{level} with WIP");
+
+                // An explicit level excludes lower levels, with or without WIP.
+                for (selected_rank, selected) in LEVELS.iter().enumerate().skip(1) {
+                    let expected = rank >= selected_rank;
+                    assert_eq!(
+                        compiled(level, prefix, &[selected]),
+                        expected,
+                        "{level} with {selected}"
+                    );
+                    assert_eq!(
+                        compiled(level, prefix, &["WIP", selected]),
+                        expected,
+                        "{level} with WIP and {selected}"
+                    );
+                }
+
+                // RESERVED excludes every marked item.
+                assert!(
+                    !compiled(level, prefix, &["RESERVED"]),
+                    "{level} with RESERVED"
+                );
+                assert!(
+                    !compiled(level, prefix, &["WIP", "RESERVED"]),
+                    "{level} with WIP and RESERVED"
                 );
             }
-
-            // RESERVED excludes every marked item.
-            assert!(!compiled(level, &["RESERVED"]), "{level} with RESERVED");
-            assert!(
-                !compiled(level, &["WIP", "RESERVED"]),
-                "{level} with WIP and RESERVED"
-            );
         }
+    }
+
+    #[test]
+    fn test_prefixes_are_independent() {
+        // `commonware` cfgs neither enable `app::WIP` nor exclude `app::ALPHA`.
+        assert!(!compiled("app::WIP", "commonware", &["WIP"]));
+        assert!(compiled("app::ALPHA", "commonware", &["BETA"]));
+        assert!(compiled("app::ALPHA", "commonware", &["RESERVED"]));
+    }
+
+    #[test]
+    fn test_mod_parses_prefixed_level() {
+        let input: StabilityModInput =
+            syn::parse_str("my_app2::BETA, pub mod example").expect("valid stability_mod input");
+        assert_eq!(input.level.prefix, "my_app2");
     }
 
     #[test]
     fn test_rejects_unnamed_levels() {
         for input in ["0", "1", "5", "alpha", "RESERVED", "UNKNOWN", ""] {
+            assert!(
+                syn::parse_str::<StabilityLevel>(input).is_err(),
+                "accepted {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rejects_malformed_prefixed_levels() {
+        for input in [
+            "::BETA",
+            "app::",
+            "app::beta",
+            "aPP::BETA",
+            "_app::BETA",
+            "r#app::BETA",
+            "self::BETA",
+            "123::BETA",
+            "a::b::BETA",
+        ] {
             assert!(
                 syn::parse_str::<StabilityLevel>(input).is_err(),
                 "accepted {input:?}"
