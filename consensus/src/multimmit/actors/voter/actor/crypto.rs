@@ -5,7 +5,7 @@ use crate::{
     Viewable as _,
     multimmit::{
         actors::{
-            util::{Tether, WorkerPanicked, offload},
+            util::{Tether, offload},
             voter::{
                 tasks::{TaskClass, TaskError, TaskPermit, TaskReservations},
                 telemetry::{TraceContext, metrics::Metrics},
@@ -70,9 +70,8 @@ pub(crate) enum CryptoOutcome<S: Scheme, D: Digest> {
     },
 }
 
-/// An operation's result as it returns from the pool: its outcome, or a worker panic.
-pub(crate) type CryptoResult<S, D> =
-    Result<Result<CryptoOutcome<S, D>, SchemeError>, WorkerPanicked>;
+/// An operation's result as it returns from the pool.
+pub(crate) type CryptoResult<S, D> = Result<CryptoOutcome<S, D>, SchemeError>;
 
 /// A leader-path certificate assembled from a machine-selected, preverified quorum.
 pub(crate) trait QuorumJob<H: Hasher, P: Array, S: Scheme>: Send + 'static {

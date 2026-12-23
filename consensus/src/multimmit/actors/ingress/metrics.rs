@@ -45,8 +45,6 @@ pub(super) struct Metrics {
     pub(crate) dropped_peer: Counter,
     /// Data-availability votes dropped because the sending peer is not the claimed signer.
     pub(crate) dropped_misattributed: Counter,
-    /// Observation cohorts the voter's queue rejected.
-    pub(crate) dropped_voter_cohorts: Counter,
     /// Time from network receipt to voter hand-off of one artifact.
     ///
     /// This is the ingress share of a round's critical path.
@@ -118,10 +116,6 @@ impl Metrics {
             dropped_misattributed: context.counter(
                 "dropped_misattributed",
                 "data-availability votes dropped because the sender is not the signer",
-            ),
-            dropped_voter_cohorts: context.counter(
-                "dropped_voter_cohorts",
-                "observation cohorts rejected by the voter mailbox",
             ),
             ingress_dwell: context.histogram(
                 "ingress_dwell",

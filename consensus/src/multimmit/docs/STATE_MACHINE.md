@@ -423,7 +423,14 @@ let _stopped = running.join().await;
 ```
 
 `ready()` waits for startup or recovery to become durable. Use `inspect()` for diagnostics.
-To stop, call `abort()` and wait for `join()`. An aborted root task returns a runtime error.
+To stop, call `abort()` and wait for `join()`. It returns once every task and every job on a compute
+pool has dropped its signing material and storage handles, so the partition can be sealed or
+reopened at once. An aborted engine returns a runtime error.
+
+The task that finds a failure panics with its cause: a failed store, a broken invariant, a crashed
+worker, or an application that rejects a block it built. A task stops quietly when another task,
+the network, or the application is gone, or when the runtime interrupts its storage operation. The
+engine stops with the first actor that ends.
 
 The [multilog example] passes both Marshal and the application to `Reporters::from`. Marshal uses
 `Activity::CertificateRecorded` to decide which bodies the engine can release. Missing a
@@ -1092,8 +1099,9 @@ the transition waits before changing state.
 The journal appends contiguous cursor ranges in order. One sync can cover several ranges.
 Each `Input::Persisted` must match the oldest issued batch's generation, barrier ID, and last
 cursor. Ignore a duplicate of the last acknowledgement or a result from an older generation.
-Any other mismatch is an invariant error. A failed append, sync, checkpoint, or prune stops
-the engine. Discard the failed storage instance.
+Any other mismatch is an invariant error. The persistence actor owns the journal and the
+checkpoints, so it panics with the cause when an append, sync, checkpoint, or prune fails, and the
+engine ends with it. An operation the runtime interrupts stops the actor quietly.
 
 #### What can leave the node
 

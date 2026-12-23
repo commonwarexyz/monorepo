@@ -18,20 +18,22 @@ use crate::{
 };
 use commonware_actor::mailbox;
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+use commonware_macros::test_collect_traces;
 use commonware_runtime::{
-    Clock as _, Handle, Metrics as _, Runner as _, Spawner, Storage, Supervisor as _,
+    Clock as _, Error as RuntimeError, Handle, Metrics as _, Runner as _, Spawner, Storage,
+    Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
     mocks::{
         DeferredSync, DelayedSyncContext, PendingSyncs, drive_pending_syncs, next_pending_sync,
     },
-    telemetry::metrics::metric_sum,
+    telemetry::{metrics::metric_sum, traces::collector::TraceStorage},
     utils::reschedule,
 };
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{NZU16, NZUsize};
 use std::{num::NonZeroUsize, time::Duration};
-use tracing::Span;
+use tracing::{Level, Span};
 use tracing_subscriber::prelude::*;
 
 type TestJob = PersistJob<FnDsa, Sha256Digest>;
@@ -1320,137 +1322,106 @@ fn checkpoint_prunes_only_once_no_append_is_pending() {
     });
 }
 
-#[test]
-fn checkpoint_with_pending_appends_is_terminal() {
-    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
-    deterministic::Runner::default().start(|context| async move {
+/// Returns a runner that keeps the test alive when the actor panics.
+fn catching() -> deterministic::Runner {
+    deterministic::Runner::new(deterministic::Config::new().with_catch_panics(true))
+}
+
+/// Requires that the actor failed once, with `cause` recorded directly on `root`.
+fn assert_failed(traces: &TraceStorage, root: &str, cause: &str) {
+    let failures = traces
+        .get_by_level(Level::ERROR)
+        .iter()
+        .filter(|event| event.metadata.content == "persistence failed")
+        .cloned()
+        .collect::<Vec<_>>();
+    let [failure] = failures.as_slice() else {
+        panic!("the actor must fail once: {failures:?}");
+    };
+    failure
+        .metadata
+        .expect_field_contains("error", cause)
+        .unwrap();
+    assert_eq!(failure.spans.len(), 1);
+    assert_eq!(failure.spans[0].content, root);
+}
+
+#[test_collect_traces]
+fn checkpoint_with_pending_appends_is_terminal(traces: TraceStorage) {
+    catching().start(|context| async move {
         let epoch = Epoch::new(8);
         let stores = open_delayed(context, "voter-journal-busy-checkpoint", epoch).await;
         let pending = stores.pending.clone();
         let baseline = stores.baseline;
-        let running = stores.start(NZUsize!(8), TestGates::default());
-        let Running {
-            client,
-            mut outputs,
-            handle,
-            ..
-        } = running;
-        client
+        let mut running = stores.start(NZUsize!(8), TestGates::default());
+        running
+            .client
             .append(Span::none(), Span::none(), job(epoch, 1, 0, true))
             .unwrap();
         wait_for_starts(&pending, baseline + 1).await;
         let roll = tracing::info_span!("test.busy_roll");
-        client.checkpoint(cut(), origin(), roll.clone()).unwrap();
+        running.client.checkpoint(cut(), origin(), roll).unwrap();
 
-        let Some(Output::Failed {
-            root,
-            error: Error::Busy,
-        }) = outputs.recv().await
-        else {
-            panic!("a busy checkpoint must fail the actor");
-        };
-        assert!(root.id().is_some());
-        assert_eq!(
-            root.id(),
-            roll.id(),
-            "the checkpoint's span must own the failure"
-        );
-        handle.await.unwrap();
-        assert!(
-            outputs.recv().await.is_none(),
-            "the failed actor must report once"
-        );
+        assert!(running.outputs.recv().await.is_none());
+        assert!(matches!(running.handle.await, Err(RuntimeError::Exited)));
+        assert_failed(&traces, "test.busy_roll", "busy");
         assert!(matches!(
-            client.append(Span::none(), Span::none(), job(epoch, 2, 1, true)),
+            running
+                .client
+                .append(Span::none(), Span::none(), job(epoch, 2, 1, true)),
             Err(Admission::Closed(_))
         ));
     });
 }
 
-#[test]
-fn append_failure_is_reported_once() {
-    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
-    deterministic::Runner::default().start(|context| async move {
+#[test_collect_traces]
+fn a_failed_append_panics_on_its_own_root(traces: TraceStorage) {
+    catching().start(|context| async move {
         let epoch = Epoch::new(8);
         let journal = open_empty(&context, "voter-journal-append-fail", epoch).await;
         let checkpoints = open_checkpoints(&context, "voter-journal-append-fail").await;
-        let Running {
-            client,
-            mut outputs,
-            handle,
-            ..
-        } = start(
+        let mut running = start(
             context,
             journal,
             checkpoints,
             NZUsize!(2),
             TestGates::default(),
         );
-        let failing = tracing::info_span!("test.failing_root");
-        client
-            .append(failing.clone(), Span::none(), job(epoch, 1, 7, true))
-            .unwrap();
-        client
-            .append(
-                tracing::info_span!("test.later_root"),
-                Span::none(),
-                job(epoch, 2, 1, true),
-            )
-            .unwrap();
+        for (root, id, cursor) in [
+            (tracing::info_span!("test.failing_root"), 1, 7),
+            (tracing::info_span!("test.later_root"), 2, 1),
+        ] {
+            running
+                .client
+                .append(root, Span::none(), job(epoch, id, cursor, true))
+                .unwrap();
+        }
 
-        let Some(Output::Failed {
-            root,
-            error: Error::Journal(_),
-        }) = outputs.recv().await
-        else {
-            panic!("the invalid append must fail the journal");
-        };
-        assert!(root.id().is_some());
-        assert_eq!(
-            root.id(),
-            failing.id(),
-            "the failed barrier's root must own the failure"
-        );
-        handle.await.unwrap();
-        assert!(outputs.recv().await.is_none());
-        drop(client);
+        assert!(running.outputs.recv().await.is_none());
+        assert!(matches!(running.handle.await, Err(RuntimeError::Exited)));
+        assert_failed(&traces, "test.failing_root", "cursor is not contiguous");
     });
 }
 
-#[test]
-fn sync_failure_is_reported_once() {
-    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
-    deterministic::Runner::default().start(|context| async move {
+#[test_collect_traces]
+fn a_failed_sync_panics_on_the_root_it_covers(traces: TraceStorage) {
+    catching().start(|context| async move {
         let epoch = Epoch::new(8);
         let stores = open_delayed(context, "voter-journal-sync-fail", epoch).await;
         stores.pending.arm_fail();
         stores.pending.unblock();
-        let running = stores.start(NZUsize!(2), TestGates::default());
-        let Running {
-            client,
-            mut outputs,
-            handle,
-            ..
-        } = running;
-        let synced = tracing::info_span!("test.synced_root");
-        client
-            .append(synced.clone(), Span::none(), job(epoch, 1, 0, true))
+        let mut running = stores.start(NZUsize!(2), TestGates::default());
+        running
+            .client
+            .append(
+                tracing::info_span!("test.synced_root"),
+                Span::none(),
+                job(epoch, 1, 0, true),
+            )
             .unwrap();
 
-        let Some(Output::Failed {
-            root,
-            error: Error::Sync(_),
-        }) = outputs.recv().await
-        else {
-            panic!("the failed sync must fail the actor");
-        };
-        assert!(root.id().is_some());
-        assert_eq!(
-            root.id(),
-            synced.id(),
-            "the covered barrier's root must own the failure"
-        );
-        handle.await.unwrap();
-        drop(client);
+        assert!(running.outputs.recv().await.is_none());
+        assert!(matches!(running.handle.await, Err(RuntimeError::Exited)));
+        assert_failed(&traces, "test.synced_root", "injected sync failure");
     });
 }

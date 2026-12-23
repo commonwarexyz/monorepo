@@ -36,7 +36,7 @@
 use super::actor::ChainUpdate;
 use crate::{
     multimmit::{
-        actors::util::{Tether, WorkerPanicked, offload},
+        actors::util::{Tether, offload},
         machine::{ChainCommand, Generation},
         scheme::{DaRecoveryError, Generic, Scheme},
         types::{BlockRef, ChainId, DaCertificate, DaVote, TransactionBlockHeader},
@@ -889,8 +889,7 @@ where
         let mut rng = StdRng::from_rng(self.context.as_mut());
         let started_at = self.context.current();
         recoveries.push(async move {
-            // The group check runs on the shared pool, and a worker panic becomes an unattributed
-            // failure inside the task.
+            // The group check runs on the shared pool.
             let weight = votes.len();
             let (_, outcome) = offload(tether, strategy, weight, Span::none(), move |strategy| {
                 if kind == RecoveryKind::Receipt {
@@ -901,13 +900,11 @@ where
             })
             .await;
             let outcome = match outcome {
-                Ok(Ok(certificate)) => Ok(certificate),
-                Ok(Err(DaRecoveryError::InvalidShares(invalid))) => {
+                Ok(certificate) => Ok(certificate),
+                Err(DaRecoveryError::InvalidShares(invalid)) => {
                     Err(RecoveryFailure::Invalid(invalid))
                 }
-                Ok(Err(DaRecoveryError::Scheme(_))) | Err(WorkerPanicked) => {
-                    Err(RecoveryFailure::Unattributed)
-                }
+                Err(DaRecoveryError::Scheme(_)) => Err(RecoveryFailure::Unattributed),
             };
             Recovery {
                 header: digest,

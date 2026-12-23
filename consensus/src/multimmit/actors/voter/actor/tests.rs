@@ -7,7 +7,6 @@ use super::{
     crypto::{CryptoExecutor, CryptoOutcome},
     live::Live,
     persist::{Ledger, Persistence},
-    record_fatal,
     sources::{Arm, ObservedBatch, Probe, ReadinessCursor, RuntimeEvent, Source},
     timers::Timers,
     verification::VerificationQueue,
@@ -26,7 +25,7 @@ use crate::{
                 mailbox::{Completed, Endpoints, Mailbox, Observed},
                 persistence::{self, CheckpointOrigin, Output, checkpoint_span},
                 tasks::{TaskClass, TaskLimits, TaskReservations},
-                telemetry::{Correlation, PeerActivity, Telemetry, TraceContext, metrics::Metrics},
+                telemetry::{Correlation, PeerActivity, Telemetry, metrics::Metrics},
             },
         },
         config::{Parameters, Profile, Role, Tuning},
@@ -434,7 +433,7 @@ fn retired_timeout_cannot_consume_a_refilled_signing_key() {
             crypto.poll_completed(cx)
         })
         .await;
-        let CryptoOutcome::Signed { id, artifact, .. } = completed.outcome.unwrap().unwrap() else {
+        let CryptoOutcome::Signed { id, artifact, .. } = completed.outcome.unwrap() else {
             panic!("only the live vote should be signed");
         };
         assert_eq!(id, live);
@@ -519,7 +518,7 @@ fn released_signing_is_submitted_before_completion_poll() {
                 .any(|line| line == "metrics_crypto_submit_wait_aggregation_count 0"),
             "no aggregation must be submitted: {encoded}"
         );
-        let (id, generation) = match finished.outcome.unwrap().unwrap() {
+        let (id, generation) = match finished.outcome.unwrap() {
             CryptoOutcome::Signed { id, generation, .. }
             | CryptoOutcome::SignedBatch { id, generation, .. } => (id, generation),
             _ => panic!("the released job must return its signed artifacts"),
@@ -530,7 +529,7 @@ fn released_signing_is_submitted_before_completion_poll() {
 }
 
 #[test]
-fn closed_persistence_output_with_outstanding_appends_is_fatal() {
+fn closed_persistence_output_with_outstanding_appends_stops_the_voter() {
     with_ready_journal(false, async |fixture| {
         let ReadyFixture {
             mut driver,
@@ -547,12 +546,9 @@ fn closed_persistence_output_with_outstanding_appends_is_fatal() {
         assert!(driver.persistence.ledger().outstanding() > 0);
         let event = poll_fn(|cx| driver.poll_arm(Arm::Persistence, &mut Probe::Register(cx))).await;
         let Err((root, fatal)) = driver.handle_runtime_event(event) else {
-            panic!("a closed persistence output must be fatal");
+            panic!("a closed persistence output must stop the voter");
         };
-        assert!(matches!(
-            fatal,
-            Fatal::Persistence(persistence::Error::Closed)
-        ));
+        assert!(matches!(fatal, Fatal::Closed));
         assert_eq!(root.id(), driver.round_span().id());
     });
 }
@@ -672,7 +668,7 @@ fn accepted_inspection_loses_to_at_most_one_ready_event() {
         // cannot advance the counter before the test reads it.
         select! {
             reply = endpoints.inspector.inspect() => assert!(reply.is_some()),
-            () = driver.run() => panic!("the voter must answer the inspection before stopping"),
+            _ = driver.run() => panic!("the voter must answer the inspection before stopping"),
         }
 
         // One resolution can win the initial scan, and one can follow acceptance.
@@ -948,7 +944,7 @@ fn closed_verifier_returns_the_dispatch_permit() {
         let job = verification_job(&committee, driver.tasks.generation(), 1);
         assert!(matches!(
             driver.execute_capabilities(vec![Capability::Verify(job)], &Span::none()),
-            Err((_, Fatal::VerificationClosed))
+            Err((_, Fatal::Closed))
         ));
         assert!(driver.verification_tasks.is_empty());
 
@@ -1846,54 +1842,6 @@ fn pending_checkpoint_does_not_retain_originating_round_span() {
     });
 }
 
-#[test]
-fn terminal_context_owns_errors_until_the_failed_work_is_released() {
-    for queued_verification in [false, true] {
-        let round_closed = Arc::new(AtomicBool::new(false));
-        let traces = TraceStorage::default();
-        let subscriber = tracing_subscriber::registry()
-            .with(CollectingLayer::new(traces.clone()))
-            .with(CloseLayer {
-                round_closed: Arc::clone(&round_closed),
-            });
-        tracing::subscriber::with_default(subscriber, || {
-            deterministic::Runner::default().start(|context| async move {
-                let metrics = Metrics::new(&context, 1);
-                let root = info_span!(parent: None, "test.task_round");
-                let operation = info_span!(parent: &root, "test.task");
-                let completed = TraceContext::new(operation, root);
-                let later = info_span!(parent: None, "test.later_round");
-                let (root, fatal) = if queued_verification {
-                    (completed.root.clone(), Fatal::VerificationClosed)
-                } else {
-                    let (_, outcome) = offload(
-                        Tether::default(),
-                        Sequential,
-                        1,
-                        completed.span.clone(),
-                        |_| -> () {
-                            panic!("the offloaded worker must panic");
-                        },
-                    )
-                    .await;
-                    assert!(outcome.is_err());
-                    (completed.root.clone(), Fatal::CryptoTaskPanicked)
-                };
-                assert!(!round_closed.load(Ordering::Relaxed));
-                later.in_scope(|| record_fatal(&metrics, &root, &fatal));
-                let errors = traces.get_by_level(tracing::Level::ERROR);
-                assert_eq!(errors.len(), 1);
-                assert_eq!(errors[0].spans.len(), 1);
-                assert_eq!(errors[0].spans[0].content, "test.task_round");
-                assert_eq!(metrics.fatal.get(), 1);
-                drop(root);
-                drop(completed);
-                assert!(round_closed.load(Ordering::Relaxed));
-            });
-        });
-    }
-}
-
 #[derive(Default)]
 struct CryptoServiceProbe {
     state: Mutex<CryptoServiceState>,
@@ -2027,11 +1975,7 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
             .await
             .expect("the runtime must shut down after crypto returns");
 
-        crypto
-            .await
-            .expect("the crypto task must complete")
-            .1
-            .expect("the crypto worker must complete");
+        crypto.await.expect("the crypto task must complete");
         control.await.expect("the control task must complete");
         resolver.await.expect("the resolver task must complete");
         journal.await.expect("the journal task must complete");

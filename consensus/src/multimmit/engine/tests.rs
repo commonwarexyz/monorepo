@@ -25,28 +25,35 @@ use crate::{
 };
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{Sha256, ed25519, sha256::Digest as Sha256Digest};
-use commonware_macros::{select, test_traced};
+use commonware_macros::{select, test_collect_traces, test_traced};
 use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
     simulated::{Oracle, Receiver as SimulatedReceiver, Sender as SimulatedSender},
-    utils::mocks::NoopBlocker,
+    utils::mocks::{NoopBlocker, inert_channel},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Runner as _, Storage as _, Supervisor as _,
+    Clock as _, Error as RuntimeError, Runner as _, Spawner, Storage as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     deterministic::{self, Runner as DeterministicRunner},
-    mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs},
-    telemetry::metrics::count_running_tasks,
+    mocks::{
+        DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
+        drive_pending_syncs, next_pending_sync,
+    },
+    telemetry::{metrics::count_running_tasks, traces::collector::TraceStorage},
 };
+use commonware_storage::Context as StorageContext;
 use commonware_utils::{NZU64, NZUsize, channel::oneshot, test_rng};
+use rand_core::CryptoRng;
 use rstest::rstest;
 use std::{
     collections::BTreeSet,
     num::{NonZeroU64, NonZeroUsize},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::Duration,
 };
+use tracing::Level;
 
 type TestBlocker = NoopBlocker<ed25519::PublicKey>;
 
@@ -388,6 +395,128 @@ fn a_joined_engine_reopens_at_once() {
                 .await
                 .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         });
+    }
+}
+
+/// Starts validator zero alone on `context` over idle planes and waits until it is ready.
+///
+/// Every durable event is followed by a checkpoint, so storage work of each kind keeps coming.
+async fn start_alone<E: CryptoRng + Spawner + StorageContext>(
+    context: E,
+    pending: &PendingSyncs,
+    application: MockApplication,
+) -> Running<Sha256Digest> {
+    let committee = Committee::<FnDsa>::builder(83, 6).build();
+    let mut config = config(&committee, 0, "alone");
+    config.automaton = application.clone();
+    config.relay = application;
+    let overrides = Overrides {
+        checkpoint_interval: NZU64!(1),
+        ..Overrides::default()
+    };
+    let engine = drive_pending_syncs(pending, Engine::open_with(context, config, overrides))
+        .await
+        .expect("engine must open");
+    let peers = &committee.identities;
+    let mut running = engine.start(Planes {
+        data: inert_channel(peers),
+        consensus: inert_channel(peers),
+        certificates: inert_channel(peers),
+        resolver: inert_channel(peers),
+    });
+    drive_pending_syncs(pending, running.ready())
+        .await
+        .expect("engine must become ready");
+    running
+}
+
+/// Whichever storage operation fails, the panic carries its cause to the runner.
+#[test]
+fn every_storage_fault_panics_with_its_cause() {
+    let mut causes = BTreeSet::new();
+    for allowed in 0..16 {
+        let run = AssertUnwindSafe(|| {
+            DeterministicRunner::timed(Duration::from_secs(120)).start(|context| async move {
+                let faults = MutationFaults::default();
+                let faulty = MutationFaultContext {
+                    inner: context.child("engine"),
+                    faults: faults.clone(),
+                };
+                let application = MockApplication::new();
+                let running = start_alone(faulty, &PendingSyncs::default(), application).await;
+                faults.allow(allowed);
+                let _ = running.join().await;
+            });
+        });
+        let panic = catch_unwind(run).expect_err("a storage fault must panic");
+        let cause = *panic
+            .downcast::<String>()
+            .expect("the panic must name its cause");
+        assert!(cause.contains("injected mutation failure"), "{cause}");
+        causes.insert(cause);
+    }
+
+    // The sweep reaches appends, syncs, snapshot writes, and prunes.
+    for operation in [
+        "segmented journal failed",
+        "sync failed",
+        "checkpoint store failed",
+    ] {
+        assert!(
+            causes.iter().any(|cause| cause.contains(operation)),
+            "{operation}: {causes:?}"
+        );
+    }
+}
+
+/// What ends a running engine without a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Runtime,
+    Caller,
+    StorageInterrupted,
+    ApplicationGone,
+}
+
+#[test_collect_traces]
+fn an_engine_stops_quietly_without_a_failure(traces: TraceStorage) {
+    for stop in [
+        Stop::Runtime,
+        Stop::Caller,
+        Stop::StorageInterrupted,
+        Stop::ApplicationGone,
+    ] {
+        DeterministicRunner::timed(Duration::from_secs(120)).start(|context| async move {
+            let verdict = (stop != Stop::ApplicationGone).then_some(true);
+            let application = MockApplication::builder().verify_result(verdict).build();
+            application.pause_building();
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context.child("engine"),
+                pending: pending.clone(),
+            };
+            let running = start_alone(delayed, &pending, application.clone()).await;
+            match stop {
+                Stop::Runtime => context.child("stop").stop(0, None).await.unwrap(),
+                Stop::Caller => running.abort(),
+                Stop::StorageInterrupted => {
+                    application.permit_builds(1);
+                    while pending.lock().is_empty() {
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                    let sync = next_pending_sync(&pending);
+                    sync.release.send(Err(RuntimeError::Closed)).unwrap();
+                }
+                Stop::ApplicationGone => application.permit_builds(1),
+            }
+            let joined = drive_pending_syncs(&pending, running.join()).await;
+            assert_eq!(
+                joined.is_err(),
+                stop == Stop::Caller,
+                "{stop:?}: {joined:?}"
+            );
+        });
+        assert!(traces.get_by_level(Level::ERROR).is_empty(), "{stop:?}");
     }
 }
 

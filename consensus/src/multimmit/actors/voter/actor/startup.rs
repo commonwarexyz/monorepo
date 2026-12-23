@@ -5,7 +5,7 @@
 //! resolver and submits the initial producer wake, returning the [`Live`] voter.
 
 use super::{
-    AtRoot as _, ConfigOf, DigestOf, Failure, Planes, VoterTypes,
+    AtRoot as _, ConfigOf, DigestOf, Failure, Fatal, Planes, VoterTypes,
     app::AppExecutor,
     chains::ChainTasks,
     crypto::CryptoExecutor,
@@ -219,8 +219,9 @@ where
                 break;
             }
             live.persistence.flush().at(live.telemetry.round_span())?;
-            let output = live.persistence.output().recv().await;
-            let output = output.unwrap_or_else(|| live.persistence_closed());
+            let Some(output) = live.persistence.output().recv().await else {
+                return Err((live.round_span(), Fatal::Closed));
+            };
             live.persisted(output)?;
         }
         let span = live.round_span();

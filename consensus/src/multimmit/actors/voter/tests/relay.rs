@@ -1,18 +1,13 @@
 //! Relay, reporter, and publication retry tests.
 
 use super::harness::{
-    Attachments, NodeBuilder, TestRelay, TestReporter, da_certificate, next_block, tuning,
-    voter_limits,
+    Attachments, NodeBuilder, TestRelay, TestReporter, da_certificate, next_block, voter_limits,
 };
 use crate::{
     multimmit::{
         actors::voter::VoterLimits,
         config::Role,
-        engine::{Config as EngineConfig, Engine, Planes},
-        mocks::{
-            Committee, FnDsa, MockApplication,
-            cluster::{QUOTA, start_network},
-        },
+        mocks::{FnDsa, MockApplication},
         testing::{expect_before, expect_within},
         types::{Activity, Artifact, ChainId},
         wire::{ConsensusMessage, DataMessage, Envelope},
@@ -23,90 +18,13 @@ use commonware_actor::Feedback;
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
-use commonware_p2p::{Receiver as _, Recipients, Sender as _, utils::mocks::NoopBlocker};
+use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Supervisor as _,
-    buffer::paged::{self, CacheRef},
-    deterministic::Runner as DeterministicRunner,
-    telemetry::metrics::count_running_tasks,
+    Clock as _, Metrics as _, Runner as _, deterministic::Runner as DeterministicRunner,
 };
-use commonware_utils::{NZUsize, probability, test_rng};
-use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc, time::Duration};
-
-#[test_traced]
-fn mutable_journal_sync_failure_stops_production_engine() {
-    let seed = 82;
-    DeterministicRunner::timed(Duration::from_secs(10)).start(move |context| async move {
-        let committee = Committee::<FnDsa>::builder(seed, 6).build();
-        let me = committee.identities[0].clone();
-        let oracle = start_network(&context, committee.identities.clone(), 1024 * 1024).await;
-        let control = oracle.control(me);
-        let planes = Planes {
-            data: control.register(0, QUOTA).await.unwrap(),
-            consensus: control.register(1, QUOTA).await.unwrap(),
-            certificates: control.register(2, QUOTA).await.unwrap(),
-            resolver: control.register(3, QUOTA).await.unwrap(),
-        };
-        let application = MockApplication::new();
-        application.pause_building();
-        let engine_context = context.child("storage_failure_engine");
-        let task_prefix = engine_context.name().label;
-        let engine = Engine::<_, Sha256, _, _, _, _, _, _, _, _>::open(
-            engine_context,
-            EngineConfig {
-                scheme: committee.signers[0].clone(),
-                protocol: committee.config.clone(),
-                tuning: tuning(),
-                automaton: application.clone(),
-                relay: application.clone(),
-                reporter: TestReporter::default(),
-                strategy: Sequential,
-                critical_strategy: Sequential,
-                blocker: NoopBlocker::default(),
-                partition_prefix: "storage_failure_engine".to_owned(),
-                page_cache: CacheRef::new(paged::page_size(4_096), NZUsize!(8)),
-                mailbox_size: NonZeroUsize::new(64).unwrap(),
-            },
-        )
-        .await
-        .expect("the production engine must open");
-        let mut running = engine.start(planes);
-        assert!(
-            running.ready().await.is_ok(),
-            "the production engine must become ready"
-        );
-        assert!(
-            count_running_tasks(&context, &task_prefix) > 0,
-            "the production engine must run supervised tasks before fault injection"
-        );
-        let inspector = running.inspector().clone();
-
-        // Fail every storage sync, then let the node produce a block.
-        context.storage().set_sync_rate(Some(probability!(1.0)));
-        application.permit_builds(1);
-
-        // The engine root stops on its own and leaves no diagnostic mailbox or supervised task.
-        let mut joined = Box::pin(running.join());
-        select! {
-            result = &mut joined => {
-                assert!(result.is_ok(), "the engine root must stop on its own after the failure");
-            },
-            () = context.sleep(Duration::from_secs(2)) => {
-                panic!("the engine root must stop after the mutable journal failure");
-            },
-        }
-        assert!(
-            inspector.inspect().await.is_none(),
-            "the failed engine must close its diagnostic mailbox"
-        );
-        assert_eq!(
-            count_running_tasks(&context, &task_prefix),
-            0,
-            "the joined engine must stop every supervised descendant"
-        );
-    });
-}
+use commonware_utils::test_rng;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 #[test_traced]
 fn dependency_blocked_artifact_is_not_reported_before_admission() {

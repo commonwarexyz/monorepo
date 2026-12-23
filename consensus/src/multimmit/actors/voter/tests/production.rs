@@ -21,8 +21,10 @@ use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Diges
 use commonware_macros::{select, test_collect_traces, test_traced};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Spawner as _, Storage as _, Supervisor as _,
-    deterministic::Runner as DeterministicRunner, telemetry::traces::collector::TraceStorage,
+    Clock as _, Error as RuntimeError, Metrics as _, Runner as _, Spawner as _, Storage as _,
+    Supervisor as _,
+    deterministic::{Config as DeterministicConfig, Runner as DeterministicRunner},
+    telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::NZU64;
 use std::time::Duration;
@@ -346,35 +348,12 @@ fn fresh_validator_builds_signs_and_publishes_a_block() {
     });
 }
 
-#[test_traced]
-fn local_custody_failure_stops_the_voter() {
-    let executor = DeterministicRunner::default();
-    executor.start(|context| async move {
-        for (seed, result, instance) in [
-            (141, Some(false), "custody_false"),
-            (142, None, "custody_dropped"),
-        ] {
-            let mut node = NodeBuilder::new(seed, Role::Validator(Participant::new(0)), instance)
-                .attachments(Attachments {
-                    application: MockApplication::builder().verify_result(result).build(),
-                    ..Attachments::default()
-                })
-                .start(&context)
-                .await;
-            let voter = node.tasks.remove(1);
-            select! {
-                _ = voter => {},
-                () = context.sleep(Duration::from_secs(1)) => {
-                    panic!("the voter must stop after local custody result {result:?}");
-                },
-            }
-        }
-    });
-}
-
 #[test_collect_traces]
 fn delayed_custody_failure_is_recorded_once_on_its_original_root(traces: TraceStorage) {
-    DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
+    let config = DeterministicConfig::new()
+        .with_timeout(Some(Duration::from_secs(10)))
+        .with_catch_panics(true);
+    DeterministicRunner::new(config).start(|context| async move {
         let application = MockApplication::builder()
             .verify_result(Some(false))
             .build();
@@ -403,20 +382,20 @@ fn delayed_custody_failure_is_recorded_once_on_its_original_root(traces: TraceSt
             context.sleep(Duration::from_millis(1)).await;
         }
 
-        // The failed custody stops the voter with one error on its original view-1 root.
+        // The failed custody ends the voter with one error on its original view-1 root.
         custody.release();
-        node.tasks
-            .remove(1)
-            .await
-            .expect("the voter must stop after the failure");
-        let errors = traces.get_by_level(Level::ERROR);
+        assert!(matches!(
+            node.tasks.remove(1).await,
+            Err(RuntimeError::Exited)
+        ));
+        let mut errors = traces.get_by_level(Level::ERROR);
+        errors.retain(|event| event.metadata.content == "voter failed");
         assert_eq!(
             errors.len(),
             1,
             "exactly one terminal error must be recorded: {errors:?}"
         );
         let error = &errors[0];
-        assert_eq!(error.metadata.content, "voter failed");
         assert_eq!(
             error.spans.len(),
             1,

@@ -182,8 +182,6 @@ pub(crate) struct Metrics {
     pub(crate) ready_work: Depth,
     /// Peer artifacts rejected by local capacity limits.
     pub(crate) resource_rejections: Counter,
-    /// Fatal errors that stopped this voter.
-    pub(crate) fatal: Counter,
     /// Publications still scheduled for retry.
     pub(crate) publications: Gauge,
     /// Acknowledged journal events since the latest checkpoint cut.
@@ -337,7 +335,6 @@ impl Metrics {
             ready_work: Depth::new(context, "ready_work", "scheduled reducer work keys"),
             resource_rejections: context.counter("resource_rejections", "peer artifacts rejected by local capacity limits"),
             stale: context.counter("stale", "stale completions observed by the machine"),
-            fatal: context.counter("fatal", "fatal epoch failures"),
             publications: context.gauge(
                 "publications",
                 "outstanding durable publications under retry",

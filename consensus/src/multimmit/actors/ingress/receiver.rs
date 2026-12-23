@@ -46,8 +46,6 @@ pub(super) enum IngressOutcome<P, S: Scheme, D: Digest> {
     },
     /// A frame dropped before reaching a lane.
     Invalid { reason: InvalidIngress },
-    /// The decode worker panicked.
-    Panicked,
 }
 
 /// Finds the signing evidence an artifact from a peer still needs, if its scheme can need any.
@@ -172,7 +170,7 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
                         outcome
                     })
                     .await;
-                    outcome.unwrap_or(IngressOutcome::Panicked)
+                    outcome
                 });
                 ControlFlow::Continue(())
             },
