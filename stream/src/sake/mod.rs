@@ -3,7 +3,7 @@
 //!
 //! [Sake] authenticates the peer and the ephemeral exchange selected by its [Suite].
 //! Its [crate::Handshake] implementation returns a confirmed KEM secret for CUPS.
-//! Signed streams use the same handshake to authenticate fresh verification keys.
+//! SIPS uses the same handshake to authenticate fresh signing keys.
 //!
 //! # Protocol
 //!
