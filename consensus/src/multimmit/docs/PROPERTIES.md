@@ -669,10 +669,11 @@ transactions within opaque bodies.
 
 ### From consensus to Marshal
 
-The core reports each verified L-QC through `Activity::Proven` with its independent finality and
-available history records. `Placed` supplies fetch hints. `CertificateRecorded` reports durable
-DA advances and seeds the latest ones at startup. A lost certificate report can delay
-reclamation.
+The core reports each verified L-QC through `Activity::Proven` with its independent finality. It
+reports a leader's history record through `HistoryAccepted` as soon as it can reconstruct it, so
+the correct nodes' Marshals hold the finalized history between them. `Placed` supplies fetch
+hints. `CertificateRecorded` reports durable DA advances and seeds the latest ones at startup. A
+lost certificate report can delay reclamation.
 
 The feed can discard hints and older proofs under pressure. Exceeding its record budget stops
 Marshal. The proofs store connects records by commitment and fetches missing links from peers.
@@ -682,13 +683,15 @@ Consensus does not wait for the feed.
 
 - `multimmit::machine::tests::placement::certificate_finality_places_only_once_the_leaders_history_is_known`
 - `multimmit::machine::tests::placement::direct_finality_places_the_final_sweep_above_the_leaders_history`
-- `multimmit::machine::placement::tests::placed_records_are_proven_once_oldest_first`
-- `multimmit::machine::placement::tests::unproven_records_are_bounded`
+- `multimmit::machine::tests::placement::every_record_of_a_long_unproven_run_is_reported`
+- `multimmit::marshal::store::proofs::tests::only_proven_records_join_the_chain`
 
 **Integration tests**
 
 - `multimmit::actors::voter::tests::relay::reporter_feedback_does_not_block_remote_block_admission`
 - `multimmit::marshal::tests::scenarios::a_proof_without_records_walks_the_history_from_peers`
+- `multimmit::marshal::tests::scenarios::an_unproven_record_fills_a_peers_gap`
+- `multimmit::tests::a_withheld_vote_cannot_stop_proven_finality`
 
 ### Durable storage
 
@@ -801,15 +804,16 @@ Only the contiguous acknowledged prefix advances the cut, one Meta write at a ti
 ### Marshal resource limits
 
 The order window holds `4 * chains * max(maximum proposal depth, 1)` positions. Marshal
-separately limits hot bodies, fetches, peer service, and the consensus feed. Consensus queues up
-to 1,024 placed records for the next proof report. Marshal bounds the record backlog by bytes.
+separately limits hot bodies, fetches, peer service, and the consensus feed. It bounds the record
+backlog by bytes.
 Retained indexes grow with stored blocks and proofs until the application prunes them. Meta
 records the retention floors.
 
 **Focused tests**
 
 - `multimmit::marshal::store::blocks::tests::appends_respect_the_byte_bound_but_always_take_one_block`
-- `multimmit::machine::placement::tests::unproven_records_are_bounded`
+- `multimmit::machine::placement::tests::retained_views_are_bounded`
+- `multimmit::machine::placement::tests::leaders_and_facts_of_one_view_are_bounded`
 
 **Integration tests**
 

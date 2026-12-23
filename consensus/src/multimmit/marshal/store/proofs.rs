@@ -63,7 +63,8 @@ impl Kind {
 /// An index row: a part's kind, key, link and number, and its location.
 ///
 /// - L-QC: key = certificate identifier, link = leader history, number = view.
-/// - Record: key = commitment, link = parent commitment, number = zero.
+/// - Record: key = commitment, link = parent commitment, number = the newest view known to commit
+///   to it, or zero when a peer or the epoch's genesis supplied it.
 /// - Cut entry: key = the L-QC's identifier, link = the L-QC's leader history, number = the
 ///   output index the cut closes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +274,8 @@ pub(crate) struct Stored {
 pub(crate) struct RecordEntry<D: Digest> {
     /// The parent commitment.
     pub(crate) parent: D,
+    /// The newest view known to commit to it, or zero.
+    pub(crate) view: View,
     /// Where it is stored.
     pub(crate) stored: Stored,
 }
@@ -299,12 +302,17 @@ pub(crate) struct CutRow<D: Digest> {
     pub(crate) stored: Stored,
 }
 
-/// Two connected records claim one ordinal, so the finalized history forked.
+/// L-QCs prove two different records that extend one, so the finalized history forked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("finalized history forked at ordinal {0}")]
-pub(crate) struct Fork(pub(crate) u64);
+#[error("finalized history forked")]
+pub(crate) struct Fork;
 
 /// The index of stored parts.
+///
+/// A record is content-addressed but proves nothing: consensus also reports records of leaders
+/// that never became final. An L-QC proves its leader's history record and every ancestor of it.
+/// A record is connected once it is proven and its proven ancestors reach the base, so an
+/// unproven record is stored but never joins the chain.
 pub(crate) struct Index<D: Digest> {
     /// The record (or genesis history) every connected record descends from.
     base: D,
@@ -312,8 +320,8 @@ pub(crate) struct Index<D: Digest> {
     first: u64,
     /// Stored records by commitment.
     records: HashMap<D, RecordEntry<D>>,
-    /// Stored records by parent commitment.
-    children: HashMap<D, Vec<D>>,
+    /// The proven child of a commitment, where one is known. Its record is stored.
+    successors: HashMap<D, D>,
     /// Connected records in ordinal order: `chain[k]` has ordinal `first + k + 1`.
     chain: Vec<D>,
     /// Ordinals of the base and every connected record.
@@ -339,7 +347,7 @@ impl<D: Digest> Index<D> {
             base,
             first: 0,
             records: HashMap::new(),
-            children: HashMap::new(),
+            successors: HashMap::new(),
             chain: Vec::new(),
             ordinals: HashMap::from([(base, 0)]),
             lqcs: HashMap::new(),
@@ -439,7 +447,7 @@ impl<D: Digest> Index<D> {
             .map(|row| (index, row))
     }
 
-    /// Indexes a record, connecting it and every stored descendant it completes.
+    /// Indexes a record, connecting what it completes when an L-QC already proves it.
     ///
     /// Returns the commitments newly connected, oldest first, or `None` when the record is
     /// already indexed. The base's own record is indexed but connects nothing, since the base is
@@ -453,68 +461,71 @@ impl<D: Digest> Index<D> {
             return Ok(None);
         }
         self.records.insert(commitment, entry);
-        if commitment == self.base {
+        let proven =
+            self.by_history.contains_key(&commitment) || self.successors.contains_key(&commitment);
+        if !proven || commitment == self.base {
             return Ok(Some(Vec::new()));
         }
-        self.children
-            .entry(entry.parent)
-            .or_default()
-            .push(commitment);
-        if self.ordinals.contains_key(&entry.parent) {
-            self.connect_from(entry.parent).map(Some)
-        } else {
-            Ok(Some(Vec::new()))
-        }
+        self.prove(commitment).map(Some)
     }
 
-    /// Connects the stored descendants of the connected `from`.
-    fn connect_from(&mut self, from: D) -> Result<Vec<D>, Fork> {
+    /// Follows the proven `commitment` back through stored records and connects them once they
+    /// reach the chain, returning the commitments newly connected, oldest first.
+    ///
+    /// The walk ends at the first link proven before, so each record is visited once.
+    fn prove(&mut self, commitment: D) -> Result<Vec<D>, Fork> {
+        let mut cursor = commitment;
+        while !self.ordinals.contains_key(&cursor) {
+            let Some(record) = self.records.get(&cursor) else {
+                return Ok(Vec::new());
+            };
+            match self.successors.insert(record.parent, cursor) {
+                Some(known) if known != cursor => return Err(Fork),
+                Some(_) => return Ok(Vec::new()),
+                None => cursor = record.parent,
+            }
+        }
+        Ok(self.connect_from(cursor))
+    }
+
+    /// Connects the proven descendants of the connected `from`.
+    fn connect_from(&mut self, from: D) -> Vec<D> {
         let mut connected = Vec::new();
         let mut cursor = from;
-        loop {
-            let ordinal = self.ordinals[&cursor];
-            let mut next = None;
-            for child in self.children.get(&cursor).into_iter().flatten() {
-                if self.ordinals.contains_key(child) {
-                    continue;
-                }
-
-                // Only the newest connected record may gain a child, and only one.
-                if ordinal != self.tip() || next.is_some() {
-                    return Err(Fork(ordinal + 1));
-                }
-                next = Some(*child);
-            }
-            let Some(next) = next else {
-                return Ok(connected);
-            };
+        while let Some(next) = self.successors.get(&cursor).copied() {
+            let ordinal = self.tip() + 1;
             self.chain.push(next);
-            self.ordinals.insert(next, ordinal + 1);
+            self.ordinals.insert(next, ordinal);
             for id in self.by_history.get(&next).into_iter().flatten() {
                 if let Some(entry) = self.lqcs.get(id) {
                     self.unconnected.remove(&(entry.view, *id));
-                    self.by_ordinal.entry(ordinal + 1).or_default().push(*id);
+                    self.by_ordinal.entry(ordinal).or_default().push(*id);
                 }
             }
             connected.push(next);
             cursor = next;
         }
+        connected
     }
 
-    /// Indexes an L-QC, returning whether it was not indexed yet.
-    fn insert_lqc(&mut self, id: CertificateId<D>, entry: LqcEntry<D>) -> bool {
+    /// Indexes an L-QC and connects the records it proves, returning the commitments newly
+    /// connected, oldest first, or `None` when the L-QC is already indexed.
+    fn insert_lqc(
+        &mut self,
+        id: CertificateId<D>,
+        entry: LqcEntry<D>,
+    ) -> Result<Option<Vec<D>>, Fork> {
         if self.lqcs.contains_key(&id) {
-            return false;
+            return Ok(None);
         }
         self.lqcs.insert(id, entry);
         self.by_history.entry(entry.history).or_default().push(id);
-        match self.ordinals.get(&entry.history) {
-            Some(ordinal) => self.by_ordinal.entry(*ordinal).or_default().push(id),
-            None => {
-                self.unconnected.insert((entry.view, id));
-            }
+        if let Some(ordinal) = self.ordinals.get(&entry.history) {
+            self.by_ordinal.entry(*ordinal).or_default().push(id);
+            return Ok(Some(Vec::new()));
         }
-        true
+        self.unconnected.insert((entry.view, id));
+        self.prove(entry.history).map(Some)
     }
 
     /// Rebuilds the L-QC indexes by connection after the connected chain changed wholesale.
@@ -546,22 +557,22 @@ impl<D: Digest> Index<D> {
     ///
     /// A connected base keeps its ordinal. A base that is not connected starts above every
     /// ordinal used so far.
-    fn rebase(&mut self, base: D, floor_view: Option<View>) -> Result<Vec<u64>, Fork> {
+    fn rebase(&mut self, base: D, floor_view: Option<View>) -> Vec<u64> {
         self.first = self.ordinal(&base).unwrap_or(self.tip() + 1);
         self.base = base;
         self.chain.clear();
         self.ordinals = HashMap::from([(base, self.first)]);
-        self.connect_from(base)?;
-        let dropped = self.drop_obsolete(floor_view);
-        Ok(dropped)
+        self.connect_from(base);
+        self.drop_obsolete(floor_view)
     }
 
     /// Drops every part the base makes obsolete, returning their log positions:
     ///
     /// - L-QCs whose leader history is not connected, unless newer than the floor's L-QC (a
     ///   repair may still connect them), and their cut entries.
-    /// - records that are not connected, unless a kept L-QC's history reaches them through parent
-    ///   links (a repair in progress).
+    /// - records that are not connected, unless they are newer than the floor's L-QC (an L-QC may
+    ///   still prove them) or a kept L-QC's history reaches them through parent links (a repair
+    ///   in progress).
     fn drop_obsolete(&mut self, floor_view: Option<View>) -> Vec<u64> {
         let mut dropped = Vec::new();
         let ordinals = &self.ordinals;
@@ -586,17 +597,17 @@ impl<D: Digest> Index<D> {
             }
         }
         self.records.retain(|commitment, entry| {
-            let keep = ordinals.contains_key(commitment) || reached.contains(commitment);
+            let keep = ordinals.contains_key(commitment)
+                || reached.contains(commitment)
+                || floor_view.is_none_or(|floor| entry.view > floor);
             if !keep {
                 dropped.push(entry.stored.position);
             }
             keep
         });
-        let records = &self.records;
         let base = self.base;
-        self.children.retain(|_, children| {
-            children.retain(|child| *child != base && records.contains_key(child));
-            !children.is_empty()
+        self.successors.retain(|_, child| {
+            *child != base && (ordinals.contains_key(child) || reached.contains(child))
         });
         self.by_history.retain(|_, ids| {
             ids.retain(|id| !gone.contains(id));
@@ -751,11 +762,18 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
     }
 
     /// Queues a record whose commitment is `commitment`, returning whether it was new.
-    pub(crate) fn insert_record(&mut self, commitment: D, record: Arc<TipRecord<D>>) -> bool {
+    ///
+    /// `view` is the newest view known to commit to it, or zero.
+    pub(crate) fn insert_record(
+        &mut self,
+        commitment: D,
+        view: View,
+        record: Arc<TipRecord<D>>,
+    ) -> bool {
         if self.known(&commitment) {
             return false;
         }
-        let row = Row::new(Kind::Record, commitment, record.parent(), 0);
+        let row = Row::new(Kind::Record, commitment, record.parent(), view.get());
         self.enqueue(commitment, row, Part::Record(record));
         true
     }
@@ -874,10 +892,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         let floor_view = floor
             .and_then(|floor| self.index.lqc(&floor))
             .map(|entry| entry.view);
-        let dropped = self
-            .index
-            .rebase(base, floor_view)
-            .map_err(|_| Error::Inconsistent("finalized history forked"))?;
+        let dropped = self.index.rebase(base, floor_view);
         for position in dropped {
             self.log.release(position);
         }
@@ -912,19 +927,18 @@ fn index_row<D: Digest>(
             row.key,
             RecordEntry {
                 parent: row.link,
+                view: View::new(row.number),
                 stored,
             },
         ),
-        Kind::Lqc => Ok(index
-            .insert_lqc(
-                CertificateId::new(row.key),
-                LqcEntry {
-                    history: row.link,
-                    view: View::new(row.number),
-                    stored,
-                },
-            )
-            .then(Vec::new)),
+        Kind::Lqc => index.insert_lqc(
+            CertificateId::new(row.key),
+            LqcEntry {
+                history: row.link,
+                view: View::new(row.number),
+                stored,
+            },
+        ),
         Kind::Cut => Ok(index
             .insert_cut(
                 row.number,
@@ -943,16 +957,17 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::FnDsa,
+            mocks::{Committee, FnDsa},
             types::{ChainId, PathLimits},
         },
-        types::Height,
+        types::{Height, Participant},
     };
     use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize};
+    use commonware_utils::{NZU16, NZU64, NZUsize, test_rng};
 
     type D = Sha256Digest;
     type TestProofs = Proofs<deterministic::Context, FnDsa, D>;
@@ -985,74 +1000,114 @@ mod tests {
     fn entry(parent: D, position: u64) -> RecordEntry<D> {
         RecordEntry {
             parent,
-            stored: Stored {
-                position,
-                location: (0, 0),
-            },
+            view: View::zero(),
+            stored: stored(position),
         }
+    }
+
+    const fn stored(position: u64) -> Stored {
+        Stored {
+            position,
+            location: (0, 0),
+        }
+    }
+
+    /// Returns the L-QC `name` of a leader in `view` that commits to `history`, stored at
+    /// `position`.
+    fn lqc(name: &[u8], history: D, view: u64, position: u64) -> (CertificateId<D>, LqcEntry<D>) {
+        (
+            CertificateId::new(Sha256::hash(&[name])),
+            LqcEntry {
+                history,
+                view: View::new(view),
+                stored: stored(position),
+            },
+        )
+    }
+
+    /// Indexes `chain` from `position` on, returning the records it connected.
+    fn store(index: &mut Index<D>, chain: &[(D, Arc<TipRecord<D>>)], position: u64) -> Vec<D> {
+        (position..)
+            .zip(chain)
+            .flat_map(|(position, (commitment, record))| {
+                index
+                    .insert_record(*commitment, entry(record.parent(), position))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn commitments(chain: &[(D, Arc<TipRecord<D>>)]) -> Vec<D> {
+        chain.iter().map(|(commitment, _)| *commitment).collect()
     }
 
     #[test]
     fn records_connect_in_any_arrival_order() {
-        let chain = records(base(), 4);
-        let mut index = Index::new(base());
+        // Store the newest records first, as a walk does, with their L-QC before each of them and
+        // after them all.
+        let mut chain = records(base(), 4);
+        let expected = commitments(&chain);
+        chain.reverse();
+        let (id, proof) = lqc(b"proof", expected[3], 9, 9);
+        for before in 0..=chain.len() {
+            let mut index = Index::new(base());
+            let mut connected = store(&mut index, &chain[..before], 0);
+            assert!(connected.is_empty());
+            connected.extend(index.insert_lqc(id, proof).unwrap().unwrap());
+            connected.extend(store(&mut index, &chain[before..], 0));
 
-        // Store the newest records first, as a walk does. Nothing connects until the oldest
-        // arrives.
-        for (position, (commitment, record)) in chain.iter().enumerate().rev().take(3) {
+            // The last arrival connects the whole chain, oldest first.
+            assert_eq!(connected, expected);
+            assert_eq!(index.tip(), 4);
+            assert_eq!(index.at(0), Some(base()));
+            for (ordinal, commitment) in (1..).zip(&expected) {
+                assert_eq!(index.ordinal(commitment), Some(ordinal));
+                assert_eq!(index.at(ordinal), Some(*commitment));
+            }
+
+            // Re-inserting indexes nothing.
+            let (first, record) = &chain[3];
             assert_eq!(
                 index
-                    .insert_record(*commitment, entry(record.parent(), position as u64))
+                    .insert_record(*first, entry(record.parent(), 9))
                     .unwrap(),
-                Some(Vec::new())
+                None
             );
+            assert_eq!(index.insert_lqc(id, proof).unwrap(), None);
         }
-
-        // The oldest record connects the whole chain.
-        let (first, record) = &chain[0];
-        let connected = index
-            .insert_record(*first, entry(record.parent(), 9))
-            .unwrap();
-        assert_eq!(
-            connected,
-            Some(chain.iter().map(|(c, _)| *c).collect::<Vec<_>>())
-        );
-        assert_eq!(index.tip(), 4);
-        for (ordinal, (commitment, _)) in chain.iter().enumerate() {
-            assert_eq!(index.ordinal(commitment), Some(ordinal as u64 + 1));
-            assert_eq!(index.at(ordinal as u64 + 1), Some(*commitment));
-        }
-        assert_eq!(index.at(0), Some(base()));
-
-        // Re-inserting indexes nothing.
-        assert_eq!(index.insert_record(*first, entry(base(), 9)).unwrap(), None);
     }
 
+    /// Consensus reports the records of leaders that never became final too.
     #[test]
-    fn a_second_child_of_a_connected_record_forks() {
+    fn only_proven_records_join_the_chain() {
         let chain = records(base(), 2);
-        let mut index = Index::new(base());
-        for (position, (commitment, record)) in chain.iter().enumerate() {
-            index
-                .insert_record(*commitment, entry(record.parent(), position as u64))
-                .unwrap();
+        let rival = |parent| {
+            let record = TipRecord::at_tips(parent, vec![tip(0, 9), tip(1, 9)]).unwrap();
+            (record.commitment::<Sha256>(), Arc::new(record))
+        };
+        let rivals = [rival(base()), rival(chain[0].0)];
+        for rivals_first in [false, true] {
+            let mut index = Index::new(base());
+            let [early, late] = if rivals_first {
+                [&rivals[..], &chain[..]]
+            } else {
+                [&chain[..], &rivals[..]]
+            };
+            assert!(store(&mut index, early, 0).is_empty());
+            let (id, entry) = lqc(b"proof", chain[1].0, 2, 2);
+            let mut connected = index.insert_lqc(id, entry).unwrap().unwrap();
+            connected.extend(store(&mut index, late, 3));
+            assert_eq!(connected, commitments(&chain));
+            assert_eq!(index.tip(), 2);
+
+            // Every record stays stored, so a peer can still fetch it.
+            assert!(rivals.iter().all(|(c, _)| index.record(c).is_some()));
+
+            // An L-QC for a rival forks the finalized history.
+            let (id, entry) = lqc(b"rival", rivals[1].0, 3, 5);
+            assert_eq!(index.insert_lqc(id, entry), Err(Fork));
         }
-
-        // A rival of the second record, also extending the first.
-        let rival = TipRecord::at_tips(chain[0].0, vec![tip(0, 9), tip(1, 9)]).unwrap();
-        assert_eq!(
-            index.insert_record(rival.commitment::<Sha256>(), entry(chain[0].0, 5)),
-            Err(Fork(2))
-        );
-
-        // A rival of the first record forks at ordinal one.
-        let mut index = Index::new(base());
-        index.insert_record(chain[0].0, entry(base(), 0)).unwrap();
-        let rival = TipRecord::at_tips(base(), vec![tip(0, 7), tip(1, 7)]).unwrap();
-        assert_eq!(
-            index.insert_record(rival.commitment::<Sha256>(), entry(base(), 1)),
-            Err(Fork(1))
-        );
     }
 
     #[test]
@@ -1060,33 +1115,26 @@ mod tests {
         let chain = records(base(), 4);
         let stray = records(Sha256::hash(&[b"unknown"]), 1);
         let mut index = Index::new(base());
-        for (position, (commitment, record)) in chain.iter().chain(&stray).enumerate() {
-            index
-                .insert_record(*commitment, entry(record.parent(), position as u64))
-                .unwrap();
+        store(&mut index, &chain, 0);
+        store(&mut index, &stray, 4);
+        let (old, old_entry) = lqc(b"old", chain[0].0, 1, 10);
+        let (kept, kept_entry) = lqc(b"kept", chain[1].0, 2, 11);
+        let (newest, newest_entry) = lqc(b"newest", chain[3].0, 4, 14);
+        for (id, entry) in [(old, old_entry), (kept, kept_entry), (newest, newest_entry)] {
+            index.insert_lqc(id, entry).unwrap();
         }
-        let stored = |position| Stored {
-            position,
-            location: (0, 0),
-        };
-        let old = CertificateId::new(Sha256::hash(&[b"old"]));
-        let kept = CertificateId::new(Sha256::hash(&[b"kept"]));
-        index.insert_lqc(
-            old,
-            LqcEntry {
-                history: chain[0].0,
-                view: View::new(1),
-                stored: stored(10),
-            },
-        );
-        index.insert_lqc(
-            kept,
-            LqcEntry {
-                history: chain[1].0,
-                view: View::new(2),
-                stored: stored(11),
-            },
-        );
+
+        // No L-QC proves this record yet, but a leader above the floor commits to it.
+        let next = records(chain[3].0, 1);
+        index
+            .insert_record(
+                next[0].0,
+                RecordEntry {
+                    view: View::new(5),
+                    ..entry(chain[3].0, 20)
+                },
+            )
+            .unwrap();
         index.insert_cut(
             3,
             CutRow {
@@ -1105,7 +1153,7 @@ mod tests {
         );
 
         // Rebasing at the second record drops what lies below it and what cannot connect.
-        let mut dropped = index.rebase(chain[1].0, Some(View::new(2))).unwrap();
+        let mut dropped = index.rebase(chain[1].0, Some(View::new(2)));
         dropped.sort_unstable();
 
         // Dropped are the first record, the stray, the old L-QC and its cut entry.
@@ -1127,28 +1175,50 @@ mod tests {
         );
 
         // Records keep connecting above the new base.
-        let next = records(chain[3].0, 1);
-        assert_eq!(
-            index
-                .insert_record(next[0].0, entry(chain[3].0, 20))
-                .unwrap(),
-            Some(vec![next[0].0])
-        );
+        assert_eq!(index.tip(), 4);
+        let (id, entry) = lqc(b"next", next[0].0, 5, 21);
+        assert_eq!(index.insert_lqc(id, entry).unwrap(), Some(vec![next[0].0]));
         assert_eq!(index.tip(), 5);
 
         // A base that is not connected starts a fresh range above every ordinal used so far.
         let unrelated = records(Sha256::hash(&[b"elsewhere"]), 2);
-        for (position, (commitment, record)) in unrelated.iter().enumerate() {
-            index
-                .insert_record(*commitment, entry(record.parent(), 30 + position as u64))
-                .unwrap();
-        }
-        let dropped = index.rebase(unrelated[0].0, Some(View::new(2))).unwrap();
+        store(&mut index, &unrelated, 30);
+        let (id, entry) = lqc(b"jump", unrelated[1].0, 9, 32);
+        index.insert_lqc(id, entry).unwrap();
+        let mut dropped = index.rebase(unrelated[0].0, Some(View::new(8)));
+        dropped.sort_unstable();
 
-        // Dropped are the four records of the old chain, its L-QC and its cut entry.
-        assert_eq!(dropped.len(), 6);
+        // Dropped are the four records left of the old chain, its three L-QCs and its cut entry.
+        assert_eq!(dropped, vec![1, 2, 3, 11, 13, 14, 20, 21]);
         assert_eq!(index.ordinal(&unrelated[0].0), Some(6));
         assert_eq!(index.ordinal(&unrelated[1].0), Some(7));
+    }
+
+    fn committee() -> Committee<FnDsa> {
+        Committee::builder(0, 6)
+            .producers((0..2).map(Participant::new).collect())
+            .limits(PathLimits::new(2, 1))
+            .build()
+    }
+
+    /// Returns the L-QC of a leader in view 9 that commits to `history`.
+    fn prove(history: D) -> LqcProof<FnDsa, D> {
+        let committee = committee();
+        let parent = committee.config.genesis().vqc();
+        let leader = committee.empty_leader_block(View::new(9), parent, history);
+        let votes = (0..5)
+            .map(|signer| committee.vote(Participant::new(signer), &leader))
+            .collect::<Vec<_>>();
+        let lqc = committee
+            .verifier
+            .assemble_lqc::<_, Sha256, _>(
+                &mut test_rng(),
+                leader.block().clone(),
+                &votes,
+                &Sequential,
+            )
+            .unwrap();
+        LqcProof::new(lqc.id::<Sha256>(), Arc::new(Artifact::Lqc(lqc))).unwrap()
     }
 
     fn config() -> Config {
@@ -1160,7 +1230,7 @@ mod tests {
                 value_write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
             },
-            codec: CodecConfig::new(4, 2, PathLimits::new(2, 1)).unwrap(),
+            codec: committee().codec(),
             segment_capacity: NZU64!(2),
             max_segments: NZUsize!(1024),
         }
@@ -1216,11 +1286,14 @@ mod tests {
                 .unwrap();
 
             // Records stored newest first connect once flushed, and duplicates are refused.
+            let proof = prove(chain[2].0);
+            assert!(proofs.insert_lqc(&proof));
+            assert!(!proofs.insert_lqc(&proof));
             for (commitment, record) in chain.iter().rev() {
-                assert!(proofs.insert_record(*commitment, record.clone()));
-                assert!(!proofs.insert_record(*commitment, record.clone()));
+                assert!(proofs.insert_record(*commitment, View::zero(), record.clone()));
+                assert!(!proofs.insert_record(*commitment, View::zero(), record.clone()));
             }
-            let lqc = CertificateId::new(Sha256::hash(&[b"lqc"]));
+            let lqc = proof.id();
             let cut = CutEntry {
                 lqc,
                 boundary: vec![tip(0, 3), tip(1, 2)],
@@ -1228,7 +1301,7 @@ mod tests {
             assert!(proofs.insert_cut(chain[2].0, cut.clone()));
             assert!(!proofs.insert_cut(chain[2].0, cut.clone()));
             let connected = flush(&mut proofs).await;
-            assert_eq!(connected, chain.iter().map(|(c, _)| *c).collect::<Vec<_>>());
+            assert_eq!(connected, commitments(&chain));
             let entry = *proofs.index().record(&chain[1].0).unwrap();
             assert!(proofs.durable(entry.stored));
             assert_eq!(
@@ -1252,13 +1325,13 @@ mod tests {
             );
 
             // Rebasing drops the older records from disk, durably once the caller cuts.
-            proofs.rebase(chain[1].0, None).unwrap();
+            proofs.rebase(chain[1].0, Some(lqc)).unwrap();
             assert!(proofs.index().record(&chain[0].0).is_none());
             if let Some(job) = proofs.start_reclaim() {
                 proofs.finish(job.run().await.unwrap()).unwrap();
             }
             drop(proofs);
-            let proofs = TestProofs::open(context.child("third"), config(), chain[1].0, None)
+            let proofs = TestProofs::open(context.child("third"), config(), chain[1].0, Some(lqc))
                 .await
                 .unwrap();
             assert_eq!(proofs.index().tip(), 1);
@@ -1273,40 +1346,22 @@ mod tests {
     fn lqcs_are_indexed_by_their_historys_ordinal_once_it_connects() {
         let chain = records(base(), 3);
         let mut index = Index::new(base());
-        let lqc = |name: &[u8], history, view| {
-            (
-                CertificateId::new(Sha256::hash(&[name])),
-                LqcEntry {
-                    history,
-                    view: View::new(view),
-                    stored: Stored {
-                        position: view,
-                        location: (0, 0),
-                    },
-                },
-            )
-        };
-
         // An L-QC whose history is not stored yet is unconnected.
-        let (late, late_entry) = lqc(b"late", chain[2].0, 9);
-        assert!(index.insert_lqc(late, late_entry));
+        let (late, late_entry) = lqc(b"late", chain[2].0, 9, 9);
+        index.insert_lqc(late, late_entry).unwrap();
         assert_eq!(
             index.unconnected().map(|(id, _)| id).collect::<Vec<_>>(),
             vec![late]
         );
-        for (position, (commitment, record)) in chain.iter().enumerate() {
-            index
-                .insert_record(*commitment, entry(record.parent(), position as u64))
-                .unwrap();
-        }
+        store(&mut index, &chain, 0);
 
         // Connecting its history moves it to that ordinal.
         assert_eq!(index.unconnected().count(), 0);
         assert_eq!(index.connected_at(3), &[late]);
 
         // An L-QC of a connected history is indexed at once, and levels come in ordinal order.
-        let (early, early_entry) = lqc(b"early", chain[0].0, 4);
-        assert!(index.insert_lqc(early, early_entry));
+        let (early, early_entry) = lqc(b"early", chain[0].0, 4, 4);
+        index.insert_lqc(early, early_entry).unwrap();
         assert_eq!(
             index
                 .connected_from(0)
@@ -1326,40 +1381,25 @@ mod tests {
 
         // The index rebuilt at open after a floor at the second record.
         let mut index = Index::new(chain[1].0);
-        for (position, (commitment, record)) in chain.iter().chain(&repair).enumerate() {
-            index
-                .insert_record(*commitment, entry(record.parent(), position as u64))
-                .unwrap();
-        }
+        store(&mut index, &chain, 0);
+        store(&mut index, &repair, 4);
         assert!(
             index.record(&chain[1].0).is_some(),
             "the base record must be indexed"
         );
-        assert_eq!(index.ordinal(&chain[3].0), Some(2));
-        let stored = |position| Stored {
-            position,
-            location: (0, 0),
-        };
-        let lqc = |name: &[u8], history, view, position| {
-            (
-                CertificateId::new(Sha256::hash(&[name])),
-                LqcEntry {
-                    history,
-                    view: View::new(view),
-                    stored: stored(position),
-                },
-            )
-        };
         let (old, old_entry) = lqc(b"old", chain[0].0, 1, 10);
         let (floor, floor_entry) = lqc(b"floor", chain[1].0, 2, 11);
         let (ahead, ahead_entry) = lqc(b"ahead", repair[1].0, 5, 12);
-        assert!(index.insert_lqc(old, old_entry));
-        assert!(index.insert_lqc(floor, floor_entry));
-        assert!(index.insert_lqc(ahead, ahead_entry));
-        assert!(
-            !index.insert_lqc(ahead, ahead_entry),
-            "a duplicate row must not be indexed"
-        );
+        let (newest, newest_entry) = lqc(b"newest", chain[3].0, 4, 13);
+        for (id, entry) in [
+            (old, old_entry),
+            (floor, floor_entry),
+            (ahead, ahead_entry),
+            (newest, newest_entry),
+        ] {
+            index.insert_lqc(id, entry).unwrap();
+        }
+        assert_eq!(index.ordinal(&chain[3].0), Some(2));
 
         let mut dropped = index.drop_obsolete(Some(View::new(2)));
         dropped.sort_unstable();

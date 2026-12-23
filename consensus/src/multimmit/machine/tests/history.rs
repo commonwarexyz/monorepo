@@ -3,7 +3,7 @@
 
 use super::fixtures::{
     Harness, TestMachine, attestation, leader, leader_extending_view_one_vqc, lqc, observe,
-    start_profile, symbolic_nullification, view_one_vqc, view_vote,
+    start_profile, symbolic_nullification, view_messages, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Viewable as _,
@@ -11,6 +11,7 @@ use crate::{
         config::Profile,
         machine::{
             input::{Input, ObservationStatus, StepStatus},
+            reducer::machine::Machine,
             testing::{CapabilitiesExt as _, Drive, Driver, SymbolicPersistence, Until, cohort},
         },
         mocks::FnDsa,
@@ -143,6 +144,7 @@ fn history_is_reported_for_a_leader_finalized_from_a_vqc_and_votes() {
     let block = parent.leader().clone();
     let mut activities = admit(&mut machine, Artifact::Vqc(parent));
     assert!(finalized(&activities).is_empty());
+    assert_eq!(histories(&activities), [key(&block)]);
     for signer in [3, 4] {
         let vote = Artifact::Vote(view_vote(&machine, &block, signer));
         activities.extend(admit(&mut machine, vote));
@@ -197,6 +199,67 @@ fn history_is_reported_before_the_finality_floor_retires_the_parent() {
 }
 
 #[test]
+fn history_is_reported_for_a_leader_only_a_vqc_designates() {
+    // The V-QC has too few votes to finalize its leader, whose proposal never arrives. Its parent
+    // arrives before it or after.
+    for parent_first in [true, false] {
+        let (mut machine, _) = start_profile(observer());
+        let parent = view_one_vqc(&machine);
+        let (block, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+        let messages = view_messages(&machine, &block, &[1, 2, 3], &[4, 5]);
+        let child = Artifact::Vqc(vqc(&machine, block.clone(), &messages));
+        let mut artifacts = [Artifact::Vqc(parent), child];
+        if !parent_first {
+            artifacts.reverse();
+        }
+        let mut activities = Vec::new();
+        for artifact in artifacts {
+            activities.extend(admit(&mut machine, artifact));
+        }
+        assert!(finalized(&activities).is_empty());
+        assert!(histories(&activities).contains(&key(&block)));
+    }
+}
+
+/// Recovery reports the leaders its retained V-QCs prove again, also when the generation it starts
+/// compacts to a smaller window.
+#[test]
+fn history_is_reported_again_after_recovery_under_a_smaller_retention() {
+    let retaining = |views| {
+        Harness::observer()
+            .participants(6)
+            .retention(ViewDelta::new(views))
+            .profile()
+    };
+    let (mut machine, _) = start_profile(retaining(6));
+    let blocks = (1..=6)
+        .map(|view| {
+            let block = leader(&machine, view);
+            let messages = view_messages(&machine, &block, &[0, 1, 2, 3, 4], &[]);
+            let exit = Artifact::Vqc(vqc(&machine, block.clone(), &messages));
+            admit(&mut machine, exit);
+            block
+        })
+        .collect::<Vec<_>>();
+    for retention in [6, 2] {
+        let mut restored = Machine::<Sha256, FnDsa>::restore(
+            retaining(retention),
+            machine.live_snapshot_for_test(),
+        )
+        .unwrap();
+        let recovery = restored.step(Input::RecoveryComplete).unwrap();
+        let retained = blocks
+            .iter()
+            .filter(|block| block.view() > restored.retired_view())
+            .map(key)
+            .collect::<Vec<_>>();
+        let mut reported = histories(recovery.activities());
+        reported.sort_unstable();
+        assert_eq!(reported, retained);
+    }
+}
+
+#[test]
 fn history_waits_for_a_late_parent() {
     let (mut machine, _) = start_profile(observer());
     let parent = view_one_vqc(&machine);
@@ -206,8 +269,9 @@ fn history_waits_for_a_late_parent() {
     assert_eq!(finalized(&activities), [key(&block)]);
     assert!(histories(&activities).is_empty());
 
+    let first = parent.leader().clone();
     let mut activities = admit(&mut machine, Artifact::Vqc(parent));
-    assert_eq!(histories(&activities), [key(&block)]);
+    assert_eq!(histories(&activities), [key(&first), key(&block)]);
 
     // The proposal arriving afterwards offers a leader already reported.
     let signed = proposal(&machine, &block);

@@ -1185,10 +1185,6 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
         let fact = self
             .finality_fact(leader, config)?
             .expect("the pool must be finalized above");
-        let PoolPhase::Finalized { tips, .. } = &self.phase else {
-            unreachable!("the pool must be finalized above");
-        };
-        let _ = tips;
         Ok(Some(if first {
             FinalityUpdate::Finalized(fact)
         } else {

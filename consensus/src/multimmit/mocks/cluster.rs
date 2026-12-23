@@ -7,7 +7,7 @@
 #[cfg(test)]
 use crate::multimmit::storage::partitions;
 use crate::{
-    Reporter,
+    Reporter, Viewable as _,
     multimmit::{
         actors::{resolver, voter},
         config::{LeaderSchedule, Tuning},
@@ -15,7 +15,7 @@ use crate::{
         epoch::Sealed,
         machine::{Generation, Inspection},
         mocks::{Committee, Fixture, MockApplication},
-        types::{Activity, PathLimits, ViewProof},
+        types::{Activity, PathLimits, ViewProof, genesis_history},
     },
     types::{Participant, View, ViewDelta},
 };
@@ -45,7 +45,7 @@ use commonware_runtime::{
 use commonware_utils::{NZU32, NZUsize, probability, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::{self, Future},
     num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, LazyLock},
@@ -124,23 +124,35 @@ impl commonware_p2p::Blocker for ClusterBlocker {
     }
 }
 
-/// Forwards one engine's activity to a test callback until the engine crashes.
+/// What one slot's engines reported for Marshal to store, across restarts.
+#[derive(Default)]
+struct Stored {
+    /// The view and history commitment of the newest verified L-QC.
+    proven: Option<(View, Sha256Digest)>,
+    /// The parent of every reported history record, by commitment.
+    records: BTreeMap<Sha256Digest, Sha256Digest>,
+}
+
+/// Records what one engine reports for Marshal and forwards its activity to a test callback until
+/// the engine crashes.
 ///
 /// Every clone shares one callback slot, so detaching through the cluster's clone silences the
 /// clones the engine's tasks hold.
 #[derive(Clone)]
 struct ClusterReporter<S: Fixture> {
     callback: Arc<Mutex<Option<ActivityCallback<S>>>>,
+    stored: Arc<Mutex<Stored>>,
 }
 
 impl<S: Fixture> ClusterReporter<S> {
     fn attached(callback: ActivityCallback<S>) -> Self {
         Self {
             callback: Arc::new(Mutex::new(Some(callback))),
+            stored: Arc::default(),
         }
     }
 
-    /// Drops the callback, so later engine reports never reach the test.
+    /// Drops the callback, so later engine reports are neither recorded nor reach the test.
     fn detach(&self) {
         self.callback.lock().take();
     }
@@ -148,9 +160,7 @@ impl<S: Fixture> ClusterReporter<S> {
 
 impl<S: Fixture> Default for ClusterReporter<S> {
     fn default() -> Self {
-        Self {
-            callback: Arc::new(Mutex::new(None)),
-        }
+        Self::attached(Box::new(|_| Feedback::Ok))
     }
 }
 
@@ -158,10 +168,28 @@ impl<S: Fixture> Reporter for ClusterReporter<S> {
     type Activity = Activity<S, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        self.callback
-            .lock()
-            .as_mut()
-            .map_or(Feedback::Ok, |callback| callback(activity))
+        let mut callback = self.callback.lock();
+        let Some(callback) = callback.as_mut() else {
+            return Feedback::Ok;
+        };
+        match &activity {
+            Activity::Proven { proof, .. } => {
+                let leader = proof.lqc().leader();
+                let proven = Some((leader.view(), leader.history()));
+                let mut stored = self.stored.lock();
+                stored.proven = stored.proven.max(proven);
+            }
+            Activity::HistoryAccepted {
+                commitment, record, ..
+            } => {
+                self.stored
+                    .lock()
+                    .records
+                    .insert(*commitment, record.parent());
+            }
+            _ => {}
+        }
+        callback(activity)
     }
 }
 
@@ -276,6 +304,7 @@ struct Node<S: Fixture> {
     app: MockApplication,
     engine: Option<RunningEngine<S>>,
     finality: FinalityHistory,
+    stored: Arc<Mutex<Stored>>,
     generation: usize,
     #[cfg(test)]
     hooks: TestHooks,
@@ -291,6 +320,7 @@ impl<S: Fixture> Node<S> {
             app,
             engine: None,
             finality: FinalityHistory::new(),
+            stored: Arc::default(),
             generation: 0,
             #[cfg(test)]
             hooks: TestHooks::default(),
@@ -867,11 +897,12 @@ impl<S: Fixture> Cluster<S> {
             slot,
             signer,
             label,
-            reporter,
+            mut reporter,
             transfer,
         } = spec;
-        let reporter_handle = reporter.clone();
         self.ensure_slot(slot);
+        reporter.stored = Arc::clone(&self.nodes[slot].stored);
+        let reporter_handle = reporter.clone();
         let committee = &self.committee;
 
         // Both halves of a twin share the signing participant's one network identity. That makes
@@ -1404,8 +1435,23 @@ impl<S: Fixture> Cluster<S> {
         );
     }
 
-    /// Waits until every listed node finalizes `height` on every listed chain.
+    /// Waits until every listed node finalizes `height` on every listed chain, and then until
+    /// their finality is [proven](Self::wait_proven).
     pub async fn wait_finalized(
+        &mut self,
+        nodes: &[usize],
+        chains: &[u32],
+        height: u64,
+        timeout: Duration,
+    ) {
+        self.wait_finalized_locally(nodes, chains, height, timeout)
+            .await;
+        self.wait_proven(nodes, timeout).await;
+    }
+
+    /// Waits until every listed node finalizes `height` on every listed chain, without waiting for
+    /// proofs of it.
+    pub async fn wait_finalized_locally(
         &mut self,
         nodes: &[usize],
         chains: &[u32],
@@ -1429,6 +1475,61 @@ impl<S: Fixture> Cluster<S> {
             reached,
             "nodes {nodes:?} must finalize height {height} on every chain in {chains:?} in time"
         );
+    }
+
+    /// Waits until every listed node reported and adopted an L-QC at or above the view its
+    /// committee is in now, and the history records the nodes reported lead from the newest one
+    /// back to genesis.
+    ///
+    /// Local finality alone satisfies neither: Marshal delivers only what portable proofs and
+    /// records establish, and no Marshal can fetch what every engine kept to itself.
+    pub async fn wait_proven(&mut self, nodes: &[usize], timeout: Duration) {
+        let mut target = View::zero();
+        for &index in nodes {
+            let inspection = self
+                .inspect(index)
+                .await
+                .unwrap_or_else(|| panic!("engine {index} must be running"));
+            target = target.max(inspection.view());
+        }
+        let genesis = genesis_history::<Sha256>(self.committee.config.genesis());
+        for _ in 0..polls(timeout, PROGRESS_POLL) {
+            self.refresh();
+            self.context.sleep(PROGRESS_POLL).await;
+            self.observe_finality(nodes).await;
+            if nodes
+                .iter()
+                .any(|&index| self.nodes[index].finality.finality_floor < target)
+            {
+                continue;
+            }
+            let stored = nodes
+                .iter()
+                .map(|&index| self.nodes[index].stored.lock())
+                .collect::<Vec<_>>();
+            if stored
+                .iter()
+                .any(|stored| stored.proven.is_none_or(|(view, _)| view < target))
+            {
+                continue;
+            }
+            let (_, mut history) = stored
+                .iter()
+                .filter_map(|stored| stored.proven)
+                .max()
+                .expect("a node must be listed");
+            while history != genesis
+                && let Some(parent) = stored
+                    .iter()
+                    .find_map(|stored| stored.records.get(&history))
+            {
+                history = *parent;
+            }
+            if history == genesis {
+                return;
+            }
+        }
+        panic!("nodes {nodes:?} must prove view {target} and its history in time");
     }
 
     /// Waits until every committee engine finalizes `height` on every chain.

@@ -12,9 +12,6 @@
 //! the heights already placed, exactly as Marshal reconciles them. An anchor may jump to a rival
 //! branch, so the run an opening adds is known only when every opening since the last placed one
 //! is known. The state then names the run. Otherwise it only advances its heights.
-//!
-//! The records whose order the state places are queued for the next verified L-QC to report as
-//! [`Activity::Proven`]. Marshal stores them as the links between portable proofs.
 
 use crate::{
     multimmit::{
@@ -25,10 +22,7 @@ use crate::{
     types::{Height, View},
 };
 use commonware_cryptography::Digest;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// The most views whose history records or waiting facts are retained.
 ///
@@ -56,16 +50,6 @@ const RETAINED_FACTS: usize = 4;
 /// waits, so the gap is named once the record arrives. Past this span the newest waiting fact is
 /// placed without naming the gap, so a record that never arrives cannot stall placement.
 const STALLED_VIEWS: usize = 8;
-
-/// The most placed history records queued for the next proof report.
-///
-/// Every finalized leader yields an L-QC, so the queue drains every view while finality is live.
-/// Past this bound the oldest records are dropped, and Marshal then fetches them from peers. At 64
-/// chains a record is about 4 KiB.
-const RETAINED_UNPROVEN: usize = 1024;
-
-/// A history record and its commitment.
-type Committed<D> = (D, Arc<TipRecord<D>>);
 
 /// A retained history opening.
 #[derive(Clone, Debug)]
@@ -123,8 +107,6 @@ pub(crate) struct PlacementState<D: Digest> {
     stalled: BTreeMap<View, Vec<FinalityFact<D>>>,
     /// Newest view whose leader's finality placed the order.
     floor: Option<View>,
-    /// Placed records no proof report took yet, oldest first, by commitment.
-    unproven: VecDeque<Committed<D>>,
     /// The epoch's payment chains. Every sweep places them first.
     lanes: Lanes,
     /// Sweep halts accumulated since the last drain, for actor telemetry.
@@ -148,7 +130,6 @@ impl<D: Digest> PlacementState<D> {
             waiting: BTreeMap::new(),
             stalled: BTreeMap::new(),
             floor: None,
-            unproven: VecDeque::new(),
             lanes,
             halts: PlacementHalts::default(),
             proposal_halt_view: None,
@@ -313,10 +294,9 @@ impl<D: Digest> PlacementState<D> {
             .copied()
     }
 
-    /// Returns the retained openings after the ordered one up to `commitment`, newest first,
-    /// with their commitments, and whether they reach the ordered one. The walk stops early at
-    /// the first opening not retained.
-    fn openings_since(&self, commitment: D) -> (Vec<Committed<D>>, bool) {
+    /// Returns the retained openings after the ordered one up to `commitment`, newest first, and
+    /// whether they reach the ordered one. The walk stops early at the first opening not retained.
+    fn openings_since(&self, commitment: D) -> (Vec<Arc<TipRecord<D>>>, bool) {
         let mut openings = Vec::new();
         let mut cursor = commitment;
         while cursor != self.ordered {
@@ -327,26 +307,10 @@ impl<D: Digest> PlacementState<D> {
             let Some(opening) = self.openings.get(&cursor) else {
                 return (openings, false);
             };
-            openings.push((cursor, Arc::clone(&opening.record)));
+            openings.push(Arc::clone(&opening.record));
             cursor = opening.record.parent();
         }
         (openings, true)
-    }
-
-    /// Takes the queued records through the one with commitment `history`, oldest first, or
-    /// none when `history` is not queued.
-    pub(crate) fn proven(&mut self, history: D) -> Arc<[Arc<TipRecord<D>>]> {
-        let Some(position) = self
-            .unproven
-            .iter()
-            .position(|(commitment, _)| *commitment == history)
-        else {
-            return Arc::new([]);
-        };
-        self.unproven
-            .drain(..=position)
-            .map(|(_, record)| record)
-            .collect()
     }
 
     /// Places the order `fact` fixes: its leader's history openings, then its final sweep.
@@ -402,7 +366,7 @@ impl<D: Digest> PlacementState<D> {
             }
         }
         if connected {
-            for (_, opening) in openings.iter().rev() {
+            for opening in openings.iter().rev() {
                 for (tip, current) in opening.tips().iter().zip(&mut self.placed) {
                     if tip.height() > *current {
                         runs.push(Placement::new(*tip, *current, tip.height()));
@@ -416,10 +380,6 @@ impl<D: Digest> PlacementState<D> {
             for (tip, current) in record.tips().iter().zip(&mut self.placed) {
                 *current = (*current).max(tip.height());
             }
-        }
-        self.unproven.extend(openings.into_iter().rev());
-        if let Some(excess) = self.unproven.len().checked_sub(RETAINED_UNPROVEN) {
-            self.unproven.drain(..excess);
         }
         self.ordered = commitment;
 
@@ -1057,68 +1017,6 @@ mod tests {
         assert_eq!(runs(&placed), vec![(reference(0, 1), 0, 1)]);
     }
 
-    /// Returns the commitments of the records proven through `history`.
-    fn proven(
-        placement: &mut PlacementState<Sha256Digest>,
-        history: Sha256Digest,
-    ) -> Vec<Sha256Digest> {
-        placement
-            .proven(history)
-            .iter()
-            .map(|record| commitment(record))
-            .collect()
-    }
-
-    #[test]
-    fn placed_records_are_proven_once_oldest_first() {
-        let mut placement = state(2);
-        let first = record(genesis(), frontier(&[1, 1]));
-        let second = record(commitment(&first), frontier(&[2, 1]));
-        history(&mut placement, 2, leader(2), &first);
-        history(&mut placement, 3, leader(3), &second);
-
-        // Nothing is queued before its order is placed.
-        assert!(proven(&mut placement, commitment(&first)).is_empty());
-        finality(
-            &mut placement,
-            &fact(3, leader(3), &[2, 1], &[2, 1], &[true, true]),
-        );
-
-        // An unknown history takes nothing.
-        assert!(proven(&mut placement, Sha256::hash(&[b"unknown"])).is_empty());
-        assert_eq!(placement.unproven.len(), 2);
-
-        // A proof of the older leader takes only its own record, then the newer proof the rest.
-        assert_eq!(
-            proven(&mut placement, commitment(&first)),
-            vec![commitment(&first)]
-        );
-        assert!(proven(&mut placement, commitment(&first)).is_empty());
-        assert_eq!(
-            proven(&mut placement, commitment(&second)),
-            vec![commitment(&second)]
-        );
-        assert!(placement.unproven.is_empty());
-    }
-
-    #[test]
-    fn a_disconnected_opening_queues_the_suffix_it_holds() {
-        let mut placement = state(2);
-        let unseen = record(genesis(), frontier(&[1, 1]));
-        let held = record(commitment(&unseen), frontier(&[2, 2]));
-        let next = record(commitment(&held), frontier(&[3, 2]));
-        history(&mut placement, 4, leader(4), &held);
-        history(&mut placement, 5, leader(5), &next);
-        finality(
-            &mut placement,
-            &fact(5, leader(5), &[3, 2], &[3, 2], &[true, true]),
-        );
-        assert_eq!(
-            proven(&mut placement, commitment(&next)),
-            vec![commitment(&held), commitment(&next)]
-        );
-    }
-
     #[test]
     fn a_late_intermediate_opening_is_placed_once_it_arrives() {
         let mut placement = state(1);
@@ -1139,8 +1037,7 @@ mod tests {
         assert!(early.is_empty());
         assert_eq!(placement.heights(), heights(&[2]));
 
-        // Once the record arrives, the gap and everything held after it are placed and queued for
-        // proof.
+        // Once the record arrives, the gap and everything held after it are placed.
         let late = history(&mut placement, 11, leader(11), &second);
         assert_eq!(
             runs(&late),
@@ -1150,10 +1047,6 @@ mod tests {
                 (reference(0, 5), 4, 5),
                 (reference(0, 6), 5, 6),
             ]
-        );
-        assert_eq!(
-            proven(&mut placement, commitment(&third)),
-            vec![commitment(&first), commitment(&second), commitment(&third)]
         );
     }
 
@@ -1213,28 +1106,6 @@ mod tests {
             &fact(view, leader(view), &[view], &[view], &[true]),
         );
         assert_eq!(runs(&next), vec![(reference(0, view), view - 1, view)]);
-    }
-
-    #[test]
-    fn unproven_records_are_bounded() {
-        let mut placement = state(1);
-        let mut parent = genesis();
-        let mut first = None;
-        for view in 1..=(RETAINED_UNPROVEN as u64 + 5) {
-            let opening = record(parent, frontier(&[view]));
-            history(&mut placement, view, leader(view), &opening);
-            finality(
-                &mut placement,
-                &fact(view, leader(view), &[view], &[view], &[true]),
-            );
-            parent = commitment(&opening);
-            first.get_or_insert(parent);
-        }
-        assert_eq!(placement.unproven.len(), RETAINED_UNPROVEN);
-
-        // The oldest records were dropped, so the newest proof takes every retained one.
-        assert!(proven(&mut placement, first.unwrap()).is_empty());
-        assert_eq!(proven(&mut placement, parent).len(), RETAINED_UNPROVEN);
     }
 
     #[test]

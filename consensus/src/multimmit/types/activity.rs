@@ -158,16 +158,6 @@ pub enum Activity<S: Scheme, D: Digest> {
         proof: LqcProof<S, D>,
         /// The leader finality the certificate proves on its own.
         fact: FinalityFact<D>,
-        /// Records of the finalized history chain, oldest first, through the record the proof's
-        /// leader commits to (`LeaderBlock::history`), that no earlier `Proven` reported.
-        ///
-        /// The engine reports a record once it has placed the order the record opens. Empty when
-        /// the engine does not hold the leader's record or reported it already. Records may skip
-        /// past those reported before. An engine that restarted, or that dropped records while no
-        /// proof arrived for a long time, reports only the suffix it holds.
-        ///
-        /// [`LeaderBlock::history`]: crate::multimmit::types::LeaderBlock::history
-        records: Arc<[Arc<TipRecord<D>>]>,
     },
     /// An authenticated artifact entered the ready set.
     ///
@@ -185,6 +175,10 @@ pub enum Activity<S: Scheme, D: Digest> {
     /// A proposal, a vote, or a certificate can identify the leader. The engine needs the
     /// parent V-QC to reconstruct the record. A missing parent can prevent a report, and
     /// a restart or a change in the retained parents can cause a repeat.
+    ///
+    /// This is not evidence of finality, because the leader may never become final. A consumer that
+    /// stores proofs must still keep the record. A later proof links to its ancestors through these
+    /// records, and peers may not hold this one.
     HistoryAccepted {
         /// View of the leader that committed the opening.
         view: View,
