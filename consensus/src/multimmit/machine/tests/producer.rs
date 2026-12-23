@@ -212,13 +212,13 @@ fn divergent_certificate_discards_the_prepared_suffix() {
         Artifact::DaCertificate(symbolic_da_certificate(sibling.clone(), 2)),
     );
     let advanced = machine.verify(&verification, true, Until::CursorAdvance);
-    let persisted = machine.persist(&advanced.persist_job(), Until::CursorAdvance);
-    let cancellation = persisted
+    let cancellation = advanced
         .find(|capability| match capability {
             Capability::Application(AppJob::CancelCustody(cancellation)) => Some(*cancellation),
             _ => None,
         })
         .expect("the divergent certificate must cancel orphaned custody");
+    let persisted = machine.persist(&advanced.persist_job(), Until::CursorAdvance);
     let cancelled = machine.step(Input::CustodyCancelled(cancellation)).unwrap();
     let cancelled = machine.settle(cancelled, Until::CursorAdvance);
     let first_late = complete_custody(&mut machine, &first_custody);
@@ -249,6 +249,73 @@ fn divergent_certificate_discards_the_prepared_suffix() {
         })
         .expect("the divergent certificate must wake production on its own tip");
     assert_eq!(replacement.parent(), sibling.block_ref::<Sha256>());
+}
+
+#[test]
+fn queued_custody_completion_settles_pending_cancellation_and_resumes_production() {
+    let mut machine = active_machine(Role::Validator(Participant::new(0)));
+    let ready = machine.step(Input::ProducerWake).unwrap();
+    let first_build = (machine.settle(ready, Until::CursorAdvance)).build_job();
+    let first = prepare_block(&mut machine, &first_build, digest(b"orphaned first"));
+    let first_custody = first.custody_job();
+    let second_build = first.build_job();
+    let second = prepare_block(&mut machine, &second_build, digest(b"orphaned second"));
+    let second_custody = second.custody_job();
+    complete_custody(&mut machine, &second_custody);
+
+    // A certificate for a sibling cancels the orphaned custody before BlockCustodied runs.
+    let sibling = TransactionBlockHeader::new(
+        machine.profile().protocol().epoch(),
+        first_build.parent().chain(),
+        Height::new(first_build.parent().height().get() + 1),
+        first_build.parent().digest(),
+        digest(b"certified sibling"),
+    )
+    .unwrap();
+    let verification = observe(
+        &mut machine,
+        Artifact::DaCertificate(symbolic_da_certificate(sibling.clone(), 2)),
+    );
+    let advanced = machine.verify(&verification, true, Until::CursorAdvance);
+    // CancelCustody must be emitted in the same turn that stages DaCertificateAdvanced,
+    // before CoreState can interleave a queued BlockCustodied completion.
+    let cancellation = advanced
+        .find(|capability| match capability {
+            Capability::Application(AppJob::CancelCustody(cancellation)) => Some(*cancellation),
+            _ => None,
+        })
+        .expect("the divergent certificate must cancel orphaned custody immediately");
+    assert_eq!(cancellation.issued(), first_custody.issued());
+    let persisted = machine.persist(&advanced.persist_job(), Until::CursorAdvance);
+    assert!(persisted.capabilities().iter().all(|capability| !matches!(
+        capability,
+        Capability::Application(AppJob::CancelCustody(_))
+    )));
+
+    // The already-queued BlockCustodied completion settles the pending cancellation without a
+    // separate CustodyCancelled input and wakes production on the certified sibling.
+    let settled = complete_custody(&mut machine, &first_custody);
+    assert_eq!(settled.status(), &StepStatus::StaleCompletion);
+    assert!(settled.capabilities().iter().all(|capability| {
+        !matches!(
+            durable_effect(capability).and_then(EffectExt::sign_one),
+            Some(SignRequest::TransactionBlock(header))
+                if header == first_custody.header() || header == second_custody.header()
+        )
+    }));
+    let replacement = settled
+        .find(|capability| match capability {
+            Capability::Application(AppJob::Build(job, _)) => Some(job.clone()),
+            _ => None,
+        })
+        .expect("settling the raced custody completion must resume production on the sibling");
+    assert_eq!(replacement.parent(), sibling.block_ref::<Sha256>());
+
+    // Duplicate completions after settlement remain stale.
+    let duplicate_cancel = machine.step(Input::CustodyCancelled(cancellation)).unwrap();
+    assert_eq!(duplicate_cancel.status(), &StepStatus::StaleCompletion);
+    let duplicate_custody = complete_custody(&mut machine, &first_custody);
+    assert_eq!(duplicate_custody.status(), &StepStatus::StaleCompletion);
 }
 
 #[test]
