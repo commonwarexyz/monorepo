@@ -14,7 +14,7 @@ use super::{
 use crate::{
     multimmit::{
         config::{Profile, Role},
-        machine::{job::Generation, scheduler::DA_VOTE_RUN},
+        machine::{job::Generation, nullified::NullifiedViews, scheduler::DA_VOTE_RUN},
         scheme::Scheme,
         types::{
             Artifact, ArtifactBatch, ArtifactId, ArtifactKind, ChainId, CodecConfig, DaCertificate,
@@ -265,6 +265,21 @@ impl<S: Scheme, D: Digest> Write for Change<S, D> {
                 retired_publications.write(buf);
                 artifact.write(buf);
             }
+            Self::ViewSkipped {
+                exit,
+                floor,
+                retired_publications,
+            } => {
+                8u8.write(buf);
+                exit.write(buf);
+                floor.write(buf);
+                retired_publications.write(buf);
+            }
+            Self::RunExtended { anchor, nullified } => {
+                9u8.write(buf);
+                anchor.write(buf);
+                nullified.write(buf);
+            }
         }
     }
 }
@@ -310,6 +325,15 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
                 retired_publications: Vec::read_cfg(buf, &config.retired_cfg())?,
                 artifact: Arc::read_cfg(buf, config)?,
             },
+            8 => Self::ViewSkipped {
+                exit: Arc::read_cfg(buf, config)?,
+                floor: View::read(buf)?,
+                retired_publications: Vec::read_cfg(buf, &config.retired_cfg())?,
+            },
+            9 => Self::RunExtended {
+                anchor: Option::read_cfg(buf, config)?,
+                nullified: NullifiedViews::read(buf)?,
+            },
             tag => return Err(Error::InvalidEnum(tag)),
         };
         Ok(change)
@@ -343,6 +367,14 @@ impl<S: Scheme, D: Digest> EncodeSize for Change<S, D> {
                 floor,
                 retired_publications,
             } => proof.encode_size() + floor.encode_size() + retired_publications.encode_size(),
+            Self::ViewSkipped {
+                exit,
+                floor,
+                retired_publications,
+            } => exit.encode_size() + floor.encode_size() + retired_publications.encode_size(),
+            Self::RunExtended { anchor, nullified } => {
+                anchor.encode_size() + nullified.encode_size()
+            }
             Self::FinalityFloorAdvanced {
                 proof,
                 retired_signing,
@@ -1042,7 +1074,7 @@ impl<S: Scheme, D: Digest> Write for DurableState<S, D> {
         self.retired_view.write(buf);
         self.signing_floor.write(buf);
         self.proposal_anchor.write(buf);
-        self.proposal_nullified_through.write(buf);
+        self.nullified.write(buf);
         self.local.write(buf);
         self.signing_reservations.write(buf);
         self.outbox.write(buf);
@@ -1068,7 +1100,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         let retired_view = View::read(buf)?;
         let signing_floor = Option::read_cfg(buf, &config.event)?;
         let proposal_anchor = Option::read_cfg(buf, &config.event)?;
-        let proposal_nullified_through = View::read(buf)?;
+        let nullified = NullifiedViews::read(buf)?;
         let local = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
 
         // Signing reservations and publications share one outbox bound.
@@ -1100,7 +1132,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
             retired_view,
             signing_floor,
             proposal_anchor,
-            proposal_nullified_through,
+            nullified,
             local,
             signing_reservations,
             outbox,
@@ -1125,7 +1157,7 @@ impl<S: Scheme, D: Digest> EncodeSize for DurableState<S, D> {
             + self.retired_view.encode_size()
             + self.signing_floor.encode_size()
             + self.proposal_anchor.encode_size()
-            + self.proposal_nullified_through.encode_size()
+            + self.nullified.encode_size()
             + self.local.encode_size()
             + self.signing_reservations.encode_size()
             + self.outbox.encode_size()
@@ -1571,6 +1603,15 @@ mod tests {
                 retired_publications: Vec::new(),
                 artifact: proof(3),
             },
+            Change::ViewSkipped {
+                exit: proof(3),
+                floor: View::new(1),
+                retired_publications: Vec::new(),
+            },
+            Change::RunExtended {
+                anchor: None,
+                nullified: NullifiedViews::starting(View::new(1)),
+            },
         ];
         for (tag, change) in changes.iter().enumerate() {
             let encoded = change.encode();
@@ -1870,9 +1911,9 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     impl<V: Variant> DomainEvent<FnDsa<V>, Sha256Digest> {
         pub(crate) fn conformance(seed: u64, cursor: Cursor) -> Self {
-            let lane = seed / 8 % 13;
+            let lane = seed / 10 % 13;
             let retired = || vec![EffectId(lane + 1), EffectId(lane + 2)];
-            let change = match seed % 8 {
+            let change = match seed % 10 {
                 0 => Change::GenerationAdvanced {
                     generation: Generation::new(seed),
                     floor: View::new(seed / 2),
@@ -1912,6 +1953,21 @@ mod tests {
                     proof: conformance_artifact(seed, 9),
                     retired_signing: retired(),
                     retired_publications: vec![EffectId(seed + 3)],
+                },
+                8 => Change::ViewSkipped {
+                    exit: conformance_artifact(seed, 7 + lane % 2),
+                    floor: View::new(seed),
+                    retired_publications: retired(),
+                },
+                9 => Change::RunExtended {
+                    anchor: lane
+                        .is_multiple_of(2)
+                        .then(|| conformance_artifact(seed, 8)),
+                    nullified: {
+                        let mut nullified = NullifiedViews::starting(View::new(seed + 1));
+                        nullified.skip(View::new(seed), View::new(seed + 2), View::new(seed + 5));
+                        nullified
+                    },
                 },
                 _ => unreachable!("change arm must be reduced modulo the complete union"),
             };
@@ -1970,7 +2026,6 @@ mod tests {
             2,
             NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(16).unwrap(),
             NonZeroUsize::new(16).unwrap(),
         );
         Profile::with_limits(
@@ -2262,7 +2317,7 @@ mod tests {
             state.retired_view = View::new(1);
             state.signing_floor = Some(floor);
             state.proposal_anchor = Some(Arc::clone(&anchor));
-            state.proposal_nullified_through = View::new(1);
+            state.nullified = NullifiedViews::starting(View::new(1));
             state
                 .forwarded_vqcs
                 .insert(View::new(1), Arc::clone(&anchor));
@@ -2394,9 +2449,11 @@ mod tests {
                 }
                 Change::ViewAdvanced { .. } => changes |= 1 << 6,
                 Change::FinalityFloorAdvanced { .. } => changes |= 1 << 7,
+                Change::ViewSkipped { .. } => changes |= 1 << 8,
+                Change::RunExtended { .. } => changes |= 1 << 9,
             }
         }
-        assert_eq!(changes, 0b1111_1111);
+        assert_eq!(changes, 0b11_1111_1111);
         assert_eq!(signed, 0b11);
         assert_eq!(effects, 0b0111_1111);
         assert_eq!(requests, 0b11_1111);

@@ -3,14 +3,15 @@ use crate::{
     multimmit::{
         actors::verifier::verify as verify_job,
         config::LeaderSchedule,
-        machine::{Capability, Input, Machine},
+        machine::{Capability, Input, Machine, Refusal, ResolutionCompletion, ResolverCommand},
         marshal::boundary::Request,
-        types::{Artifact, Tally, ViewMessage, Vote, Vqc},
+        types::{Artifact, Tally, ViewMessage, ViewProof, Vote, Vqc},
     },
     types::Attributable as _,
 };
 use commonware_cryptography::certificate::Bundler as _;
 use commonware_utils::iter::NonEmpty;
+use core::num::NonZeroUsize;
 
 /// A successor opens only with every candidate held, selects the candidate its L-QC names once
 /// acquired, and adopts it with the imported transfer.
@@ -775,12 +776,11 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
         .unwrap();
     machine.step(Input::Persisted(ack)).unwrap();
 
-    let mut feed = |artifact: Artifact<Old, D>| {
-        let step = machine
-            .step(Input::Observe(vec![
-                artifact.identify::<Sha256>(&mut Vec::new()),
-            ]))
-            .unwrap();
+    let observe = |artifact: Artifact<Old, D>| {
+        Input::Observe(vec![artifact.identify::<Sha256>(&mut Vec::new())])
+    };
+    let mut feed = |input| {
+        let step = machine.step(input).unwrap();
         let job = step
             .capabilities
             .into_iter()
@@ -791,15 +791,42 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
             .expect("observing an artifact must issue a verify job");
         let completion =
             verify_job::<Sha256, _>(&job, &mut test_rng(), &next.verifier, &Sequential);
-        machine
+        let (mut capabilities, activities) = machine
             .step(Input::Verified(completion))
             .unwrap()
-            .activities
+            .into_parts();
+        while machine.work_remaining() {
+            capabilities.extend(machine.poll(NonZeroUsize::MIN).unwrap().into_parts().0);
+        }
+        (activities, capabilities)
     };
+
+    // An exit of a later view makes the machine ask for its own. A covering L-QC that it cannot use
+    // yet leaves the request open without blame for the peer.
+    let (_, capabilities) = feed(observe(Artifact::Nullification(
+        next.nullification(View::new(2)),
+    )));
+    let request = capabilities
+        .iter()
+        .find_map(|capability| match capability {
+            Capability::Resolver(ResolverCommand::Resolve(job)) => Some(*job),
+            _ => None,
+        })
+        .expect("a stranded machine must ask for its exit");
+    for _ in 0..2 {
+        let proof = ViewProof::Lqc(Box::new(valid_lqc.clone()));
+        let (_, capabilities) = feed(Input::ResolutionCompleted(ResolutionCompletion::new(
+            request, proof,
+        )));
+        assert!(capabilities.iter().any(|capability| matches!(
+            capability,
+            Capability::Resolver(ResolverCommand::Reject(job, Refusal::Unusable)) if *job == request
+        )));
+    }
 
     // Valid closing L-QC and V-QC naming an unknown predecessor request acquisition.
     for artifact in [Artifact::Lqc(valid_lqc), Artifact::Vqc(valid_vqc)] {
-        let activities = feed(artifact);
+        let (activities, _) = feed(observe(artifact));
         assert!(activities.iter().any(|activity| matches!(
             activity,
             Activity::CandidateRequired { id, view, certified: true }
@@ -814,7 +841,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
 
     // A well-signed closing L-QC with malformed reports fails verification and never
     // emits `CandidateRequired`.
-    let malformed_activities = feed(Artifact::Lqc(malformed_lqc));
+    let (malformed_activities, _) = feed(observe(Artifact::Lqc(malformed_lqc)));
     assert!(
         !malformed_activities
             .iter()
@@ -822,7 +849,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
     );
 
     // Individual votes do not signal `CandidateRequired`.
-    let vote_activities = feed(Artifact::Vote(valid_votes[0].clone()));
+    let (vote_activities, _) = feed(observe(Artifact::Vote(valid_votes[0].clone())));
     assert!(
         !vote_activities
             .iter()

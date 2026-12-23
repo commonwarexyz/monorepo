@@ -135,7 +135,6 @@ fn producer_saturation_preserves_critical_and_proof_admission() {
                 NonZeroUsize::new(8).unwrap(),
                 NonZeroUsize::new(8).unwrap(),
                 NonZeroUsize::new(32).unwrap(),
-                NonZeroUsize::new(64).unwrap(),
             );
             let (mut machine, _) = Harness::observer()
                 .participants(6)
@@ -236,7 +235,6 @@ fn artifact_capacity_does_not_starve_self_certifying_view_proofs() {
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
     for proof in 0..3 {
         let (mut machine, _) = Harness::validator(5)
@@ -307,7 +305,6 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
     let (mut machine, _) = Harness::validator(5)
         .participants(6)

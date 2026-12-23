@@ -28,11 +28,11 @@ hash = "4ad68525beb1aaa60b7f28f622f96a77a78e0ab4010da3df4647ee6ec327511e"
 
 ["commonware_consensus::multimmit::machine::durability::codec::tests::SnapshotFnDsa1024Conformance"]
 n_cases = 128
-hash = "f510d4dea6fc1341db62cae2f6ed0d33864073426829276000c21b557e249009"
+hash = "0f86a1c1c4b98cb2ee642ae0ab849a3a057d6cb4281760892924e63bd2be847c"
 
 ["commonware_consensus::multimmit::machine::durability::codec::tests::SnapshotFnDsa512Conformance"]
 n_cases = 128
-hash = "f36e154c091fdd623c5b2016cad9f3df6c25884bbfb5f6775daba137f39ebe95"
+hash = "0087fff327d7135e8a299f30be5cf38011645ad5997aa138b64b7ae767460c74"
 
 ["commonware_consensus::multimmit::marshal::store::blocks::tests::conformance::RowConformance"]
 n_cases = 256
@@ -76,11 +76,11 @@ hash = "c821ef1907ab671fcad93fb707bd62f0f951a92b3d4d5ad4f84faadecfc383f8"
 
 ["commonware_consensus::multimmit::storage::journal::tests::conformance::JournalRecordFnDsa1024Conformance"]
 n_cases = 128
-hash = "219f28c903ce5588648380ac2a95b5227f9e77ef765bfb8ad7b4add1345cc1c5"
+hash = "73387131581fabdd229021f628c35a89952dcf43fbdddbcddf1271c595cad104"
 
 ["commonware_consensus::multimmit::storage::journal::tests::conformance::JournalRecordFnDsa512Conformance"]
 n_cases = 128
-hash = "8898926182c9c01399cf9b4c788eaa2c21b4c4f5fb48084eca010d0a758cedff"
+hash = "ac0ea843e2f6183ac98716b7f4c3a2e5f6012c9c19ff6961bbbe60b1348ef53d"
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<\nSignedTransactionBlock<FnDsa<FnDsa1024>,Sha256Digest>>"]
 n_cases = 128

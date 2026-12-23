@@ -10,15 +10,16 @@ use crate::{
         algebra::{CertificateDerivations, ValidatedLqc, ValidatedVqc},
         config::EARLY_ARTIFACTS_PER_SIGNER,
         machine::{
-            ViewRequirement,
+            Refusal, ViewRequirement,
             accountability::Standing,
             artifact::Dependency,
-            capability::Capability,
+            capability::{Capabilities, Capability},
             durability::Retained,
             input::{Step, StepError, StepStatus},
             scheduler::{ProtocolComponent, WorkKey},
             util::remove_indexed,
-            verification::{Observation, Verdict},
+            verification::{JobId, Observation, Verdict, VerificationTicket},
+            view::ParkedExit,
         },
         scheme::Scheme,
         types::{Activity, Anchor, Artifact, ArtifactId, CertificateId, LeaderBlock},
@@ -182,82 +183,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
         }
         if verdict.valid() {
-            let (observation, artifact, provisions) = {
-                let entry = &self.store.artifacts[&ticket.artifact()];
-                (
-                    entry.observation,
-                    Arc::clone(&entry.artifact),
-                    Arc::clone(&entry.provisions),
-                )
-            };
-
-            // The compute pool already expanded and hashed every attested vote. The finality pool
-            // reuses those derivations, so this thread does not compute them again.
-            let ValidatedParts {
-                derivations: prepared,
-                vqc: validated_vqc,
-            } = validated.into();
-            let (standing, mut proven) = self.accountability.observe::<H, S>(
-                ticket.artifact(),
-                &artifact,
-                &provisions,
-                prepared.as_ref(),
-            );
-            if let Some(participant) = da_equivocator
-                && self.accountability.record_fault(participant)
-            {
-                proven.push(participant);
-            }
-            self.quarantine.extend(proven);
-
-            // Copies of one statement can verify together, so the first verdict keeps its copy and
-            // the others add nothing. The held copy answers any request this one was fetched for.
-            let repeated = match artifact.as_ref() {
-                Artifact::Nullification(certificate) => {
-                    self.views.has_nullification(certificate.view())
-                }
-                Artifact::TransactionBlock(block) => {
-                    self.store.holds_verified_header(block.header())
-                }
-                _ => standing != Standing::New,
-            };
-            if repeated {
-                self.settle_requests(ticket.artifact());
-                self.remove_terminal_artifact(ticket.artifact())?;
-                return Ok(Some(true));
-            }
-            if self.exceeds_fork_bound(&artifact) {
-                self.remove_terminal_artifact(ticket.artifact())?;
-                return Ok(Some(true));
-            }
-            self.validate_finality(ticket.artifact(), observation, &artifact, prepared)?;
-            if matches!(artifact.as_ref(), Artifact::Vote(_)) {
-                self.views
-                    .observe::<H>(ticket.artifact(), observation, &artifact, None)?;
-                self.store
-                    .artifacts
-                    .get_mut(&ticket.artifact())
-                    .expect("a verified artifact must remain retained")
-                    .view_observed = true;
-            }
-            self.authenticate(ticket.artifact(), validated_vqc)?;
-
-            // A signer over its share of early messages loses one of its own, which it can send
-            // again.
-            if let Some(signer) = artifact.signer()
-                && let Some(surplus) = self.store.surplus_early(
-                    signer,
-                    self.durable.state.view,
-                    EARLY_ARTIFACTS_PER_SIGNER,
-                )
-            {
-                self.remove_terminal_artifact(surplus)?;
-            }
+            self.admit_verified(ticket.artifact(), validated, da_equivocator)?;
             return Ok(Some(true));
         }
 
         // An invalid artifact fails its resolutions and leaves the store.
-        let failed = self.fail_resolution_verification(ticket.artifact());
+        self.refuse_answer(ticket.artifact(), Refusal::Invalid);
         let artifact = Arc::clone(
             &self
                 .store
@@ -269,8 +200,124 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.chain
             .reject_unverified::<H>(ticket.artifact(), &artifact)?;
         self.remove_terminal_artifact(ticket.artifact())?;
-        self.rearm_failed_resolutions(failed)?;
         Ok(Some(false))
+    }
+
+    /// Admits the retained artifact `id`, which passed verification.
+    fn admit_verified(
+        &mut self,
+        id: ArtifactId<H::Digest>,
+        validated: Option<ValidatedCertificate<S, H::Digest>>,
+        da_equivocator: Option<Participant>,
+    ) -> Result<(), StepError> {
+        let entry = &self.store.artifacts[&id];
+        let observation = entry.observation;
+        let artifact = Arc::clone(&entry.artifact);
+        let provisions = Arc::clone(&entry.provisions);
+
+        if self.far_exit(&artifact) {
+            let validated = match validated {
+                Some(ValidatedCertificate::Vqc(validated)) => Some(validated),
+                _ => None,
+            };
+            self.views.park(ParkedExit {
+                artifact,
+                validated,
+            });
+            return self.remove_terminal_artifact(id);
+        }
+
+        // The compute pool already expanded and hashed every attested vote. The finality pool
+        // reuses those derivations, so this thread does not compute them again.
+        let ValidatedParts {
+            derivations: prepared,
+            vqc: validated_vqc,
+        } = validated.into();
+        let (standing, mut proven) =
+            self.accountability
+                .observe::<H, S>(id, &artifact, &provisions, prepared.as_ref());
+        if let Some(participant) = da_equivocator
+            && self.accountability.record_fault(participant)
+        {
+            proven.push(participant);
+        }
+        self.quarantine.extend(proven);
+
+        // Copies of one statement can verify together, so the first verdict keeps its copy and
+        // the others add nothing. The held copy answers any request this one was fetched for.
+        let repeated = match artifact.as_ref() {
+            Artifact::Nullification(certificate) => {
+                self.views.has_nullification(certificate.view())
+            }
+            Artifact::TransactionBlock(block) => self.store.holds_verified_header(block.header()),
+            _ => standing != Standing::New,
+        };
+        if repeated {
+            self.settle_requests(id);
+            return self.remove_terminal_artifact(id);
+        }
+        if self.exceeds_fork_bound(&artifact) {
+            return self.remove_terminal_artifact(id);
+        }
+        if matches!(artifact.as_ref(), Artifact::Vqc(_)) {
+            // The view of an exit can come within the horizon while the exit is verified.
+            self.claim_finality(id, observation, Arc::clone(&artifact))?;
+        }
+        self.validate_finality(id, observation, &artifact, prepared)?;
+        if matches!(artifact.as_ref(), Artifact::Vote(_)) {
+            self.views.observe::<H>(id, observation, &artifact, None)?;
+            self.store
+                .artifacts
+                .get_mut(&id)
+                .expect("a verified artifact must remain retained")
+                .view_observed = true;
+        }
+        self.authenticate(id, validated_vqc)?;
+
+        // A signer over its share of early messages loses one of its own, which it can send again.
+        if let Some(signer) = artifact.signer()
+            && let Some(surplus) = self.store.surplus_early(
+                signer,
+                self.durable.state.view,
+                EARLY_ARTIFACTS_PER_SIGNER,
+            )
+        {
+            self.remove_terminal_artifact(surplus)?;
+        }
+        Ok(())
+    }
+
+    /// Admits the parked exit like any verified artifact once the node reached its view and there
+    /// is room for it.
+    pub(super) fn admit_parked_exit(&mut self) -> Result<(), StepError> {
+        let Some(parked) = self.views.take_parked() else {
+            return Ok(());
+        };
+        self.make_room_for_view_proof(false)?;
+        if self.view_proof_artifact_slots() == 0 {
+            self.views.park(parked);
+            return Ok(());
+        }
+        let ParkedExit {
+            artifact,
+            validated,
+        } = parked;
+        let id = self.validate_self_admission(&artifact, None)?;
+        // A peer can have sent the same exit again.
+        if self.retired(&artifact) || self.store.artifacts.contains_key(&id) {
+            return Ok(());
+        }
+        let observation = self.next_observation();
+        let ticket =
+            VerificationTicket::new(JobId::new(self.completions.next_job), id, observation);
+        let provisions = artifact.provisions::<H>();
+        self.insert_pending(ticket, observation, &artifact, provisions, false)?;
+        self.admit_verified(id, validated.map(ValidatedCertificate::Vqc), None)
+    }
+
+    /// Takes the command that quarantines the participants newly proven faulty, if any.
+    pub(super) fn take_quarantine(&mut self) -> Option<Capability<S, H::Digest>> {
+        (!self.quarantine.is_empty()).then(|| Capability::Quarantine(take(&mut self.quarantine)))
     }
 
     pub(super) fn finish_verification_prefix(
@@ -281,11 +328,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.discard_chain_artifacts()?;
         self.wake_components();
         self.forget_retired_artifacts()?;
-        let capabilities = if self.quarantine.is_empty() {
-            Vec::new()
-        } else {
-            vec![Capability::Quarantine(take(&mut self.quarantine))]
-        };
+        let capabilities = Capabilities::from_iter(self.take_quarantine());
         Ok(Step::new(
             StepStatus::Verified { valid, invalid },
             capabilities,
@@ -327,7 +370,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ///
     /// The farthest-ahead gossip goes first because it is the least likely to become actionable
     /// before redelivery. When only view proofs remain, the lowest-view proof goes, since every
-    /// higher retained proof re-anchors at least as far. Returns whether an entry was evicted.
+    /// higher retained proof re-anchors at least as far. A verified exit is parked instead of lost,
+    /// so the node still knows that the committee left its view. Returns whether an entry was
+    /// evicted.
     pub(super) fn evict_future_gossip(&mut self) -> Result<bool, StepError> {
         let victim = self
             .store
@@ -345,6 +390,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Some(id) = victim else {
             return Ok(false);
         };
+        let entry = &self.store.artifacts[&id];
+        if matches!(entry.state, ArtifactState::Ready)
+            && matches!(
+                entry.artifact.as_ref(),
+                Artifact::Vqc(_) | Artifact::Nullification(_)
+            )
+        {
+            self.views.park(ParkedExit {
+                artifact: Arc::clone(&entry.artifact),
+                validated: None,
+            });
+        }
         self.remove_terminal_artifact(id)?;
         Ok(true)
     }
@@ -353,7 +410,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         id: ArtifactId<H::Digest>,
     ) -> Result<(), StepError> {
-        let failed = self.fail_resolution_verification(id);
+        self.refuse_answer(id, Refusal::Unusable);
         if let Some(entry) = self.remove_entry(id) {
             self.reject_finality(id, entry.observation, &entry.artifact)?;
             self.views.reject(id, &entry.artifact);
@@ -378,7 +435,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         self.retract_unneeded_resolutions();
         self.bound_vqcs();
-        self.rearm_failed_resolutions(failed)
+        Ok(())
     }
 
     /// Promotes every proposal that waits on the V-QC `parent`, which this node now holds.
@@ -466,10 +523,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Ends the requests that waited for the verdict on `id`, once it is valid.
     fn settle_requests(&mut self, id: ArtifactId<H::Digest>) {
-        for key in self.resolution.verification_ready(id) {
+        for key in self.resolution.views.answered_by(id) {
             self.cancel_resolution(key);
         }
-        for chain in self.resolution.certificate_verification_ready(id) {
+        for chain in self.resolution.certificates.answered_by(id) {
             self.cancel_certificate_resolution(chain);
         }
     }
@@ -501,6 +558,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.carry_certificates(certificate.leader());
                 let covered = self
                     .resolution
+                    .views
                     .keys()
                     .filter(|view| *view <= certificate.view())
                     .collect::<Vec<_>>();
@@ -670,14 +728,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let Some(existing) = self.store.artifacts.get(&id) {
             return self.self_admit_at(artifact, id, existing.observation, None);
         }
+        let observation = self.next_observation();
+        self.self_admit_at(artifact, id, observation, None)
+    }
+
+    /// Opens an admission cohort for one artifact that [`Self::validate_self_admission`] accepted.
+    const fn next_observation(&mut self) -> Observation {
         let cohort = self.store.next_cohort;
-        self.store.next_cohort = self
-            .store
-            .next_cohort
+        self.store.next_cohort = cohort
             .checked_add(1)
             .expect("self-admission validation must have checked the admission cohort");
-        let observation = Observation::new(cohort, 0);
-        self.self_admit_at(artifact, id, observation, None)
+        Observation::new(cohort, 0)
     }
 
     pub(super) fn self_admit_at(

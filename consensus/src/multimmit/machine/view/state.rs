@@ -24,6 +24,7 @@ use crate::{
             capability::{Capabilities, Capability, CryptoJob},
             durability::SignRequest,
             job::{Generation, IdSequence, JobTable},
+            nullified::NullifiedViews,
             util::{Observed, ObservedList, drain_prefix, same_encoding},
             verification::Observation,
             vote_body::VoteBuilds,
@@ -38,7 +39,7 @@ use commonware_cryptography::{Digest, Hasher};
 use core::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    ops::RangeBounds,
+    ops::{Range, RangeBounds},
     sync::Arc,
 };
 
@@ -99,10 +100,11 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     pub(super) epoch: Epoch,
     /// Views at or below this one are retired.
     pub(super) retired_transitions: View,
-    /// The view of the V-QC this node's next proposal builds on.
-    pub(super) proposal_anchor_view: View,
-    /// Every view above the anchor's view and at or below this one is nullified.
-    pub(super) proposal_nullified_through: View,
+    /// The current view.
+    pub(super) current: View,
+    /// The views proven nullified. The current run reaches down as far as this node's evidence has
+    /// no break.
+    pub(super) nullified: NullifiedViews,
     /// Proposal parents by certificate identifier.
     pub(super) parents: BTreeMap<CertificateId<D>, ParentRecord<S, D>>,
     /// Proposal parent identifiers by the view their V-QC certified.
@@ -118,11 +120,13 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     pub(super) claims: ClaimIndex<D>,
     /// Certificate jobs in flight.
     pub(super) certificate_jobs: JobTable<ViewCertificateId, ViewCertificateJob<S, D>>,
-    /// Views whose nullification needs no record, because it was forwarded or its view was already
-    /// retired when it arrived.
+    /// Live views whose nullification was forwarded.
     pub(super) forwarded_nullifications: BTreeSet<View>,
     /// The V-QC forwarded for each view.
     pub(super) forwarded_vqcs: BTreeMap<View, CertificateId<D>>,
+    /// A verified exit the artifact cache does not hold. It moves there once the node reaches its
+    /// view.
+    pub(super) parked_exit: Option<ParkedExit<S, D>>,
     /// Live views holding a nullification not yet forwarded that no earlier unresolved exit
     /// holds back. Whether a local assembly holds it back is decided when forwarding is tried.
     pub(super) forwardable_nullifications: BTreeSet<View>,
@@ -155,6 +159,13 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     pub(super) capabilities: Capabilities<S, D>,
     /// Leader history records reported, awaiting their parent, or not yet drained.
     pub(super) history: HistoryReports<D>,
+}
+
+/// A verified V-QC or nullification outside the artifact cache.
+pub(crate) struct ParkedExit<S: Scheme, D: Digest> {
+    pub(crate) artifact: Arc<Artifact<S, D>>,
+    /// What its verification derived, unless an earlier admission used it.
+    pub(crate) validated: Option<ValidatedVqc<D>>,
 }
 
 /// Everything retained for one view.
@@ -360,8 +371,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             me,
             epoch: profile.protocol().epoch(),
             retired_transitions: View::zero(),
-            proposal_anchor_view: View::zero(),
-            proposal_nullified_through: View::zero(),
+            current: View::new(1),
+            nullified: NullifiedViews::starting(View::new(1)),
             parents,
             named: BTreeMap::new(),
             changed_parents: BTreeSet::new(),
@@ -371,6 +382,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             certificate_jobs: JobTable::new(),
             forwarded_nullifications: BTreeSet::new(),
             forwarded_vqcs: BTreeMap::new(),
+            parked_exit: None,
             forwardable_nullifications: BTreeSet::new(),
             forwardable_vqcs: BTreeSet::new(),
             forward_scans: BTreeMap::new(),
@@ -465,7 +477,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     }
 
     /// Returns whether this node voted in `view`.
-    pub(super) fn has_voted(&self, view: View) -> bool {
+    pub(crate) fn has_voted(&self, view: View) -> bool {
         self.entry(view).is_some_and(|entry| entry.slot.has_voted())
     }
 
@@ -580,7 +592,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         read: impl Fn(&CertificateId<D>) -> bool,
     ) -> Vec<CertificateId<D>> {
         let held = self.parents_by_view.get(&view).map_or(0, Vec::len);
-        let collects = view == floor || view > self.retired_transitions;
+        let collects = view > self.retired_transitions || self.anchors(view, floor);
         if collects && held <= self.config.participants() {
             return Vec::new();
         }
@@ -589,15 +601,21 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Returns whether `view` still collects V-QCs that nothing names yet.
     ///
-    /// The next proposals build on the parent `floor`, whether or not its view is retired, or on a
-    /// later live view. A live view below it still has its first V-QC to forward.
+    /// The next proposals build on a view that [`Self::anchors`] them, or on a later live view. A
+    /// live view below the floor still has its first V-QC to forward.
     fn collects_parents(&self, view: View, floor: View) -> bool {
         let live = view > self.retired_transitions;
         let forwards = !self.vqc_forwarded(view)
             && self
                 .entry(view)
                 .is_some_and(|entry| !entry.vqc.records.is_empty());
-        view == floor || live && (view > floor || forwards)
+        self.anchors(view, floor) || live && (view > floor || forwards)
+    }
+
+    /// Returns whether the next proposal can build on a V-QC of `view` even if the view is retired:
+    /// it is the parent `floor` or lies just below the nullified run.
+    fn anchors(&self, view: View, floor: View) -> bool {
+        view == floor || view.next() == self.nullified.reach()
     }
 
     /// Drops the V-QCs in `range` that nothing reads, with their records, and returns their
@@ -658,15 +676,28 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.parents.contains_key(id)
     }
 
-    /// Sets the proposal anchor's view and the view through which the views above it are
-    /// nullified.
-    pub(crate) const fn restore_proposal_frontier(
-        &mut self,
-        anchor: View,
-        nullified_through: View,
-    ) {
-        self.proposal_anchor_view = anchor;
-        self.proposal_nullified_through = nullified_through;
+    /// Returns the views proven nullified.
+    pub(crate) const fn nullified(&self) -> &NullifiedViews {
+        &self.nullified
+    }
+
+    /// Moves to the view `current` with `nullified` known.
+    pub(crate) fn observe_nullified(&mut self, nullified: NullifiedViews, current: View) {
+        self.nullified = nullified;
+        self.current = current;
+        self.extend_nullified();
+    }
+
+    /// Extends the current run down over the views with a recorded nullification.
+    fn extend_nullified(&mut self) {
+        while self
+            .nullified
+            .reach()
+            .previous()
+            .is_some_and(|below| self.nullification_recorded(below))
+        {
+            self.nullified.extend();
+        }
     }
 
     /// Installs the local view choices of a restored snapshot.
@@ -679,9 +710,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         }
     }
 
-    /// Records that a durable transition exited `view`.
-    pub(crate) fn observe_exit(&mut self, view: View) {
-        self.slot_mut(view).observe_exit();
+    /// Records that a durable transition left every view in `views`.
+    pub(crate) fn observe_exits(&mut self, views: Range<View>) {
+        for view in views.start.get()..views.end.get() {
+            self.slot_mut(View::new(view)).observe_exit();
+        }
     }
 
     /// Returns whether a V-QC for `view` was forwarded.
@@ -771,8 +804,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 Artifact::Vqc(_) => {
                     self.retain_vqc::<H>(artifact, validated_vqc)?;
                 }
-                Artifact::Nullification(certificate) => {
-                    self.forwarded_nullifications.insert(certificate.view());
+                Artifact::Nullification(certificate)
+                    if certificate.view().next() == self.nullified.reach() =>
+                {
+                    self.nullified.extend();
+                    self.extend_nullified();
                 }
                 _ => {}
             }
@@ -788,6 +824,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             self.observe_nullify(observation, share);
         } else if let Some(certificate) = Held::<NullificationKind, S, D>::try_new(artifact) {
             self.observe_nullification(id, observation, certificate);
+            self.extend_nullified();
         } else if let Some(certificate) = Held::<VqcKind, S, D>::try_new(artifact) {
             self.observe_vqc::<H>(id, observation, certificate, validated_vqc)?;
         }
@@ -866,6 +903,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             }
             Artifact::Nullification(certificate) => {
                 self.forwarded_nullifications.insert(certificate.view());
+                self.extend_nullified();
                 certificate.view()
             }
             _ => return,

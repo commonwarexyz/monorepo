@@ -223,7 +223,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok((projection, safe_ordered))
     }
 
-    /// Checks entry counts, effect ownership, artifact occupancy, and produced height.
+    /// Checks artifact occupancy, entry counts, effect ownership, and produced height.
     fn check_bounds<H: Hasher<Digest = D>>(
         &self,
         profile: &Profile<H::Digest>,
@@ -407,7 +407,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(())
     }
 
-    /// Checks forwarded certificates: kind, view, epoch, size, and the forwarding history bound.
+    /// Checks forwarded certificates: kind, view, epoch, and size.
     fn check_forwarded(&self, profile: &Profile<D>) -> Result<(), ReplayError> {
         let resources = profile.resources();
         let forwarded_maps = [
@@ -431,14 +431,12 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
                 }
             }
         }
-        if self.state.forwarded_count() > resources.max_forwarded_certificates() {
-            return Err(invalid(SnapshotReason::Forwarded));
-        }
         Ok(())
     }
 
-    /// Checks that the retired view lies below the current one and that this node forwarded the
-    /// certificate it exited each retained view with.
+    /// Checks that the retired view lies below the current one, and that this node forwarded every
+    /// nullification it left a view through. It left the other retained views through a forwarded
+    /// V-QC or skipped them, and it skips views only to one whose exit it retains.
     ///
     /// A snapshot written under a larger retention retains more views, so the retired view is
     /// checked only against the current view. Replay applies the floor each journaled view exit
@@ -447,13 +445,14 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         let state = &self.state;
         let retained = |view: &View| state.retired_view < *view && *view < state.view;
         if state.retired_view >= state.view
-            || !state.nullified_exits.iter().all(retained)
-            || !state.exited().all(|view| {
-                if state.nullified_exits.contains(&view) {
-                    state.nullification_forwarded(view)
-                } else {
-                    state.vqc_forwarded(view)
-                }
+            || !state
+                .nullified_exits
+                .iter()
+                .all(|view| retained(view) && state.nullification_forwarded(*view))
+            || state.exited().last().is_some_and(|last| {
+                !state.nullified_exits.contains(&last)
+                    && !state.vqc_forwarded(last)
+                    && !state.holds_exit(state.view)
             })
         {
             return Err(invalid(SnapshotReason::Exits));
@@ -461,7 +460,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(())
     }
 
-    /// Checks the signing floor, the proposal anchor, and the nullified suffix above it.
+    /// Checks the signing floor, the proposal anchor, and the nullified views.
     fn check_proposal_anchor(&self, profile: &Profile<D>) -> Result<(), ReplayError> {
         let max_artifact_bytes = profile.resources().max_artifact_bytes();
         let state = &self.state;
@@ -489,11 +488,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
             Some(_) => return Err(invalid(SnapshotReason::ProposalAnchor)),
             None => View::zero(),
         };
-        if anchor_view < signing_floor_view
-            || state.proposal_nullified_through < anchor_view
-            || state.proposal_nullified_through > state.view
-            || state.proposal_nullified_through == state.view && anchor_view != state.view
-        {
+        if anchor_view < signing_floor_view || !state.nullified.valid(state.view) {
             return Err(invalid(SnapshotReason::ProposalAnchor));
         }
         if signing_floor_view == anchor_view
@@ -701,7 +696,7 @@ pub enum SnapshotReason {
     /// A queued publication's discharges do not match its items.
     #[error("publication obligation is invalid")]
     Obligation,
-    /// A forwarded certificate is invalid or the forwarding history exceeds its bound.
+    /// A forwarded certificate is invalid.
     #[error("forwarded certificate is invalid")]
     Forwarded,
     /// A retained view's exit names a certificate this node did not forward.

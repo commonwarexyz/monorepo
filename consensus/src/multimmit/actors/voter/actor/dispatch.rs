@@ -335,7 +335,7 @@ where
                 })
             }
             ResolverCommand::Cancel(job) => self.resolver.cancel(job),
-            ResolverCommand::Reject(job) => self.resolver.reject(job),
+            ResolverCommand::Reject(job, refusal) => self.resolver.reject(job, refusal),
             ResolverCommand::ResolveCertificate(job) => {
                 let span = info_span!(
                     "multimmit.voter.resolve_certificate",
@@ -352,7 +352,9 @@ where
                 })
             }
             ResolverCommand::CancelCertificate(job) => self.resolver.cancel_certificate(job),
-            ResolverCommand::RejectCertificate(job) => self.resolver.reject_certificate(job),
+            ResolverCommand::RejectCertificate(job, refusal) => {
+                self.resolver.reject_certificate(job, refusal)
+            }
             ResolverCommand::Prune(through) => self.resolver.prune(through),
         };
         if !feedback.accepted() {

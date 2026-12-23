@@ -644,7 +644,9 @@ impl<S: Scheme, D: Digest> CapabilityExt for Capability<S, D> {
         matches!(
             self,
             Self::Resolver(
-                ResolverCommand::Cancel(_) | ResolverCommand::Reject(_) | ResolverCommand::Prune(_)
+                ResolverCommand::Cancel(_)
+                    | ResolverCommand::Reject(..)
+                    | ResolverCommand::Prune(_)
             )
         )
     }

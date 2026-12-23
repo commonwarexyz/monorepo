@@ -15,6 +15,7 @@ use crate::{
                 Publication, ReplayError, SignEffect, SignRequest, TransitionReason,
             },
             job::{Generation, Issued},
+            nullified::NullifiedViews,
             reducer::machine::{Lifecycle, Machine},
         },
         scheme::Scheme,
@@ -111,6 +112,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 floor,
                 retired_publications,
             } => self.apply_view_advanced(*proof, *floor, retired_publications),
+            Change::ViewSkipped {
+                exit,
+                floor,
+                retired_publications,
+            } => self.apply_view_skipped(exit, *floor, retired_publications),
+            Change::RunExtended { anchor, nullified } => {
+                self.apply_run_extended(anchor.as_ref(), nullified)
+            }
             Change::FinalityFloorAdvanced {
                 proof,
                 retired_signing,
@@ -468,8 +477,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Checks that a signed proposal's parent matches any held copy and that forwarding an
-    /// attached parent fits the forwarding history.
+    /// Checks that a signed proposal's parent matches any held copy.
     fn check_signed_parent(
         &self,
         parent: Option<&SignedParent<S, H::Digest>>,
@@ -484,14 +492,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .get(&parent.id)
                 .is_none_or(|existing| existing == &parent.artifact),
             ProposalParent
-        );
-        let adds_forwarding_fact =
-            parent.attached && !self.durable.state.forwarded_vqcs.contains_key(&parent.view);
-        ensure!(
-            !adds_forwarding_fact
-                || self.durable.state.forwarded_count()
-                    < self.profile.resources().max_forwarded_certificates(),
-            ForwardingFull
         );
         Ok(())
     }
@@ -681,11 +681,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 }),
             OutboxFull
         );
-        ensure!(
-            self.durable.state.forwarded_count()
-                < self.profile.resources().max_forwarded_certificates(),
-            ForwardingFull
-        );
         self.check_occupancy(self.durable_occupancy_after_retiring(&[artifact_id], 0, retired))?;
         ensure!(effect.authorized::<H>(&self.profile), Unauthorized);
         ensure!(retired == expected, Retirement);
@@ -705,7 +700,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.queue_publication(publication, effect, vec![artifact_id])
     }
 
-    /// Exits the current view with its forwarded V-QC or nullification and compacts history to
+    /// Leaves the current view through its forwarded V-QC or nullification and compacts history to
     /// `floor`.
     fn apply_view_advanced(
         &mut self,
@@ -713,17 +708,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         floor: View,
         retired: &[EffectId],
     ) -> Result<(), ReplayError> {
-        let view = self.durable.state.view;
-        let proof = self
-            .durable
-            .state
-            .forwarded_vqcs
-            .get(&view)
-            .into_iter()
-            .chain(self.durable.state.forwarded_nullifications.get(&view))
-            .find(|artifact| artifact.id::<H>() == proof_id)
-            .cloned()
-            .ok_or(reject(TransitionReason::Exit))?;
+        let state = &self.durable.state;
+        let view = state.view;
+        let proof = [
+            state.forwarded_vqcs.get(&view),
+            state.forwarded_nullifications.get(&view),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|artifact| artifact.id::<H>() == proof_id)
+        .cloned()
+        .ok_or(reject(TransitionReason::Exit))?;
         let next = view
             .get()
             .checked_add(1)
@@ -742,29 +737,96 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         );
 
         self.retire_publication_obligations(retired)?;
+        self.durable.state.view = next;
         match proof.as_ref() {
-            Artifact::Vqc(_) => self.advance_proposal_anchor(&proof)?,
+            Artifact::Vqc(_) => {
+                self.advance_proposal_anchor(&proof)?;
+
+                // The V-QC is the anchor from here, so no older gap matters.
+                self.update_nullified(|nullified| nullified.skip(view, view, next));
+            }
             Artifact::Nullification(_) => {
-                ensure!(
-                    self.durable
-                        .state
-                        .proposal_nullified_through
-                        .get()
-                        .checked_add(1)
-                        == Some(view.get()),
-                    Exit
-                );
                 self.durable.state.nullified_exits.insert(view);
-                self.durable.state.proposal_nullified_through = view;
-                let anchor = self.durable.state.proposal_anchor_view();
-                self.views.restore_proposal_frontier(anchor, view);
+                self.update_nullified(|_| {});
             }
             _ => return Err(reject(TransitionReason::ArtifactKind)),
         }
-        self.views.observe_exit(view);
-        self.durable.state.view = next;
+        self.views.observe_exits(view..next);
         self.release_future_through(next);
         self.compact_view_history(floor)
+    }
+
+    /// Enters the view of the later `exit` and compacts history to `floor`.
+    ///
+    /// The exit is retained like one this node assembled, so the node leaves the entered view as it
+    /// leaves any other. It signed nothing in the views it skips. They are marked exited, so it
+    /// never will.
+    fn apply_view_skipped(
+        &mut self,
+        exit: &Arc<Artifact<S, H::Digest>>,
+        floor: View,
+        retired: &[EffectId],
+    ) -> Result<(), ReplayError> {
+        ensure!(
+            matches!(exit.as_ref(), Artifact::Vqc(_) | Artifact::Nullification(_)),
+            ArtifactKind
+        );
+        let current = self.durable.state.view;
+        let view = exit.view().ok_or(reject(TransitionReason::Exit))?;
+        ensure!(view > current, Exit);
+        ensure!(
+            floor >= self.durable.state.retired_view && floor < view,
+            Retirement
+        );
+        ensure!(
+            retired == self.obligations_retired_by_floor(floor),
+            Retirement
+        );
+        let id = self.check_local_artifact(exit)?;
+        self.check_occupancy(self.durable_occupancy_after_retiring(&[id], 0, retired))?;
+
+        self.retire_publication_obligations(retired)?;
+        if !self.durable.state.local.contains_key(&id) {
+            self.insert_local(id, exit)?;
+        }
+        self.durable.state.view = view;
+        let anchor = self.durable.state.proposal_anchor_view();
+        self.update_nullified(|nullified| nullified.skip(anchor, current, view));
+        self.views.observe_exits(current.max(floor.next())..view);
+        self.release_future_through(view);
+        self.compact_view_history(floor)?;
+        self.views
+            .observe_durable_artifact(exit)
+            .map_err(|_| reject(TransitionReason::ViewState))
+    }
+
+    /// Records `nullified`, whose current run reaches further down than the recorded one, after
+    /// installing the later `anchor` it reached, if any. Afterwards the run reaches the anchor.
+    fn apply_run_extended(
+        &mut self,
+        anchor: Option<&Arc<Artifact<S, H::Digest>>>,
+        nullified: &NullifiedViews,
+    ) -> Result<(), ReplayError> {
+        let state = &self.durable.state;
+        ensure!(
+            nullified.valid(state.view) && nullified.reach() <= state.nullified.reach(),
+            ProposalParent
+        );
+        if let Some(anchor) = anchor {
+            ensure!(
+                anchor
+                    .view()
+                    .is_some_and(|view| view > state.proposal_anchor_view() && view < state.view),
+                ProposalParent
+            );
+            let id = self.check_local_artifact(anchor)?;
+            self.check_occupancy(self.durable_occupancy_after(&[id], 0, 0))?;
+            self.set_proposal_anchor(anchor, None)?;
+        }
+        let anchor = self.durable.state.proposal_anchor_view();
+        ensure!(!nullified.open_above(anchor), ProposalParent);
+        self.update_nullified(|known| *known = nullified.clone());
+        Ok(())
     }
 
     /// Raises the signing floor to an L-QC and retires the signing and publications it makes
@@ -912,6 +974,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         if !late {
             self.durable.state.view = next;
+            self.update_nullified(|nullified| *nullified = NullifiedViews::starting(next));
         }
         if anchor_installs {
             self.set_proposal_anchor(&anchor, Some(validated))?;

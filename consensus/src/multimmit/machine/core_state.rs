@@ -949,11 +949,7 @@ mod tests {
                     Nullification::new(Round::new(epoch, proof_view), keys::certificate(0, 6))
                         .unwrap(),
                 ));
-                Input::ResolutionCompleted(ResolutionCompletion::new(
-                    job.issued(),
-                    job.view(),
-                    proof,
-                ))
+                Input::ResolutionCompleted(ResolutionCompletion::new(job, proof))
             }
             Lane::PeerObservation => Input::Observe(Vec::new()),
         }

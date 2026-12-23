@@ -8,7 +8,7 @@ use crate::{
     multimmit::{
         algebra::FinalTips,
         config::Profile,
-        machine::job::Generation,
+        machine::{job::Generation, nullified::NullifiedViews},
         scheme::Scheme,
         types::{
             Artifact, ArtifactId, BlockRef, ChainId, SignedTransactionBlock,
@@ -250,9 +250,9 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) signing_floor: Option<Arc<Artifact<S, D>>>,
     /// The V-QC this node's next proposal builds on.
     pub(in crate::multimmit::machine) proposal_anchor: Option<Arc<Artifact<S, D>>>,
-    /// Every view above the proposal anchor's view and at or below this one is nullified, so a
-    /// leader of the next view may build on the anchor.
-    pub(in crate::multimmit::machine) proposal_nullified_through: View,
+    /// The views proven nullified. A leader may build on the anchor if the current run reaches down
+    /// to it.
+    pub(in crate::multimmit::machine) nullified: NullifiedViews,
     /// Artifacts this node signed or assembled, retained until compaction or a newer certificate
     /// releases them.
     pub(in crate::multimmit::machine) local: BTreeMap<ArtifactId<D>, Arc<Artifact<S, D>>>,
@@ -266,7 +266,8 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     /// The nullification forwarded for each view.
     pub(in crate::multimmit::machine) forwarded_nullifications: BTreeMap<View, Arc<Artifact<S, D>>>,
     /// The retained views this node exited with their forwarded nullification. It exited every
-    /// other view above the retired one and below the current one with its forwarded V-QC.
+    /// other view above the retired one and below the current one with its forwarded V-QC, or
+    /// skipped it.
     pub(in crate::multimmit::machine) nullified_exits: BTreeSet<View>,
     /// Whether this state belongs only to successor-epoch opening consensus, before predecessor
     /// adoption and before any data-plane activity.
@@ -294,7 +295,7 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
             retired_view: View::zero(),
             signing_floor: None,
             proposal_anchor: None,
-            proposal_nullified_through: View::zero(),
+            nullified: NullifiedViews::starting(View::new(1)),
             local: BTreeMap::new(),
             signing_reservations: BTreeMap::new(),
             outbox: BTreeMap::new(),
@@ -442,7 +443,20 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
         self.forwarded_vqcs.contains_key(&view)
     }
 
+    /// Returns whether this state retains a V-QC or nullification of `view`.
+    pub(crate) fn holds_exit(&self, view: View) -> bool {
+        self.vqc_forwarded(view)
+            || self.nullification_forwarded(view)
+            || self.local.values().any(|artifact| {
+                matches!(
+                    artifact.as_ref(),
+                    Artifact::Vqc(_) | Artifact::Nullification(_)
+                ) && artifact.view() == Some(view)
+            })
+    }
+
     /// Returns how many exit certificates are durably marked forwarded.
+    #[cfg(test)]
     pub(crate) fn forwarded_count(&self) -> usize {
         self.forwarded_vqcs.len() + self.forwarded_nullifications.len()
     }

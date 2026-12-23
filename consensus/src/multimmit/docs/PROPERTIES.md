@@ -235,8 +235,19 @@ only designated votes contribute payment reports. The core records the first V-Q
 for that view. A proposal must include its chosen parent if that exact broadcast has expired or
 covered a different certificate.
 
+A node that holds a later exit but not its own enters the view of the furthest one once it voted or
+timed out in its view, and leaves that view like any other. It never signs in a view it skipped or
+before it entered, and does not vote or propose across views it cannot prove nullified. The result
+of a repair is durable. See [Catching up from a later exit].
+
 **Focused tests**
 
+- `multimmit::machine::nullified::tests::one_open_gap_loses_no_proof`
+- `multimmit::machine::tests::stranded::a_node_never_loses_what_it_proved`
+- `multimmit::machine::tests::stranded::a_node_never_loses_what_it_proved_over_many_gaps`
+- `multimmit::machine::tests::stranded::a_node_skips_to_the_furthest_vqc_and_votes_for_it`
+- `multimmit::machine::tests::stranded::later_exits_between_the_steps_of_a_skip_do_not_exhaust_the_duties`
+- `multimmit::machine::tests::stranded::a_skip_into_a_closing_view_fences_da_votes_before_the_closing_vote`
 - `multimmit::epoch::tests::handoff::a_conflicting_vote_does_not_require_the_losing_candidate`
 - `multimmit::machine::tests::crypto::inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips`
 - `multimmit::machine::tests::view::local_vqc_emits_quorum_then_grows_to_the_full_sticky_transcript`
@@ -278,6 +289,7 @@ index is volatile.
 **Focused tests**
 
 - `multimmit::scheme::tests::signing::ordinary_signatures_are_role_and_domain_bound_for_both_variants`
+- `multimmit::machine::tests::stranded::an_exit_from_beyond_the_horizon_still_proves_equivocation`
 - `multimmit::machine::tests::crypto::objective_equivocation_is_attributed_for_fn_dsa_512`
 - `multimmit::machine::tests::crypto::objective_equivocation_is_attributed_for_fn_dsa_1024`
 - `multimmit::machine::tests::crypto::objective_equivocation_is_attributed_for_ml_dsa_65`
@@ -364,7 +376,6 @@ Recovery rebuilds outstanding work from the durable events.
 **Focused tests**
 
 - `multimmit::machine::tests::admission::mismatched_completion_does_not_consume_job`
-- `multimmit::machine::tests::durability::replay_accepts_reordered_future_exit_forwarding`
 - `multimmit::machine::tests::producer::recovered_chain_signing_reservations_use_global_capacity`
 
 **Integration tests**
@@ -409,7 +420,6 @@ durable event supersedes it. Neither a send nor its transport feedback retires t
 
 - `multimmit::machine::tests::durability::durable_broadcast_replays_with_stable_id`
 - `multimmit::machine::tests::view::vqc_forwarding_waits_for_the_earliest_observation_cohort`
-- `multimmit::machine::tests::durability::replay_accepts_reordered_future_exit_forwarding`
 - `multimmit::machine::tests::chain_limits::a_producer_does_not_forward_its_own_certificate`
 
 **Integration tests**
@@ -472,6 +482,7 @@ replay before beginning a new generation. See [Resource bounds].
 - `multimmit::machine::tests::admission::a_same_view_flood_of_certificates_keeps_one_vote_per_signer`
 - `multimmit::machine::tests::admission::a_retired_vqc_lives_only_while_something_names_it`
 - `multimmit::machine::tests::admission::an_evicted_future_certificate_leaves_no_record`
+- `multimmit::machine::tests::stranded::exits_beyond_the_horizon_leave_only_the_furthest`
 - `multimmit::machine::tests::admission::a_resigned_block_does_not_take_the_slot_of_a_conflicting_one`
 - `multimmit::machine::tests::admission::forged_certificates_do_not_drop_early_votes`
 - `multimmit::actors::ingress::tests::unit::frame_credit_limits_data_and_reserves_a_critical_worker`
@@ -511,8 +522,10 @@ retained set.
 ### Proof recovery
 
 The resolver keeps requesting missing view exits and DA certificates until a proof, certificate,
-or finality floor satisfies the request. Old exits can retire. Catch-up assumes at most `f`
-unavailable or faulty participants.
+or finality floor satisfies the request. A refused answer leaves the same request and fetch open,
+so a faulty peer can delay it but not end it. A stranded node always has a request open. Old exits
+can retire. A node that needs one catches up through a later exit or a covering L-QC. After a gap of
+nullifications only, `2f + 1` correct nodes must still be able to prove it.
 
 On a chain with `d = 0` and `e = 0`, an anchor above all locally held certificates implies a
 missing certificate. If the gap lasts a view, the node requests a newer certificate. Peers serve
@@ -523,7 +536,10 @@ their highest durable one. Request and retry state is volatile.
 - `multimmit::machine::tests::certificate_resolution::a_placement_with_extensions_does_not_imply_a_certificate`
 - `multimmit::machine::tests::carry::exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc`
 - `multimmit::actors::resolver::tests::floor_probe_bypasses_local_exits_and_fetches_a_covering_lqc`
-- `multimmit::actors::resolver::tests::control_overflow_coalesces_only_between_job_barriers`
+- `multimmit::actors::resolver::tests::control_overflow_keeps_live_jobs_and_the_final_retention`
+- `multimmit::machine::tests::stranded::a_node_repairs_a_long_gap_from_the_proofs_it_asks_for`
+- `multimmit::machine::tests::view::a_request_outlives_an_invalid_exit_and_accepts_a_valid_one`
+- `multimmit::machine::testing::world::tests::a_stranded_machine_asks_before_its_journal_acknowledges`
 - `multimmit::actors::resolver::tests::wrong_view_response_is_rejected_without_blocking_its_peer`
 - `multimmit::actors::resolver::tests::a_fetched_certificate_must_lie_above_the_requested_height`
 - `multimmit::actors::resolver::tests::a_retained_certificate_is_served_only_above_the_requested_height`
@@ -535,6 +551,10 @@ their highest durable one. Request and retry state is volatile.
 **Integration tests**
 
 - `multimmit::actors::resolver::tests::stalled_codec_worker_keeps_control_and_queries_live`
+- `multimmit::actors::voter::tests::resolver::a_faulty_peer_does_not_starve_recovery`
+- `multimmit::tests::a_nullified_gap_does_not_strand_the_committee`
+- `multimmit::tests::validators_that_skipped_views_still_prove_the_run_before_them`
+- `multimmit::tests::a_validator_away_past_retention_restores_finality`
 - `multimmit::tests::resolver_recovers_exact_view_proof_after_rearmed_restart`
 - `multimmit::tests::a_validator_recovers_the_certificate_of_a_placed_payment_tip`
 - `multimmit::tests::validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstrap`
@@ -939,7 +959,7 @@ validator can observe.
 | Lemma 7, safe extension | [P-DA-1], [P-TIPS-1], [P-LEAD-1] | The rank and extension rules preserve tip dominance. See [Leader finality] for the additional argument about settlement. |
 | Lemma 8, emission is a prefix | [P-CONS-1], [P-TIPS-1], [P-MSYNC-1] | The algebra tests compare final tips with a reference computation. Ordering tests compare sweeps and replay with an explicit sequence. |
 | Theorem 1, consistency | [P-CONS-1], [P-LEAD-1], [P-MSYNC-1], [P-MDEL-1] | Twins checks that finalized leaders and evidence agree. Marshal tests compare ordered prefixes across delivery and restart. |
-| Lemmas 9-10 and Corollary 1, view synchronization and exit | [P-PUB-1], [P-RES-1], [P-VIEW-1], [P-VQC-1], [P-LIVE-1] | Forwarding and resolution supply exit proofs. Timers and evidence against a vote allow nullification. Normal exits advance one view at a time. |
+| Lemmas 9-10 and Corollary 1, view synchronization and exit | [P-PUB-1], [P-RES-1], [P-VIEW-1], [P-VQC-1], [P-LIVE-1] | Forwarding and resolution supply exit proofs. Timers and evidence against a vote allow nullification. Normal exits advance one view at a time. A stranded node skips to the furthest exit it verified. |
 | Lemma 11, correct-leader views | [P-PIPE-1], [P-PUB-1], [P-VIEW-1], [P-VQC-1], [P-LEAD-1], [P-LIVE-1] | After communication stabilizes, a correct leader can disseminate its parent and proposal. Either voting route can contribute to finality. |
 | Theorem 2, liveness | [P-AUTO-1], [P-CUST-1], [P-PIPE-1], [P-DA-1], [P-VIEW-1], [P-LEAD-1], [P-LIVE-1], [P-MRES-1], [P-MSYNC-1], [P-MDEL-1] | Progress requires repeated views, correct-leader finality, production, certification, custody, and retrieval. See [Assumptions and evidence](#assumptions-and-evidence) for the network and proposal conditions. |
 | Lemma 12, availability | [P-AUTO-1], [P-CUST-1], [P-DA-1], [P-TIPS-1], [P-LEAD-1], [P-MRES-1] | DA votes establish holders. Tip extraction determines the applicable holder bound. Marshal retrieves blocks by authenticated reference. |
@@ -1068,6 +1088,7 @@ code and checks the stated result.
 [terminology]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#terminology
 [Proposal]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#proposal
 [Direct vote]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#direct-vote
+[Catching up from a later exit]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#catching-up-from-a-later-exit
 [Leader finality]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#leader-finality
 [equivocation]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#objective-equivocation
 [Resource bounds]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#steady-state-resource-proof

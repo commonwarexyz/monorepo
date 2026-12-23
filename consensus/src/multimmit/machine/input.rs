@@ -374,9 +374,6 @@ pub(crate) enum StepError {
     /// The bounded persistence pipeline was driven without first receiving an acknowledgement.
     #[error("persistence pipeline is full")]
     PersistenceCapacity,
-    /// First-forwarding history reached its configured ceiling.
-    #[error("certificate forwarding history is full")]
-    ForwardingHistoryFull,
     /// Authenticated chain facts contradict a local protocol invariant.
     #[error("authenticated transaction-chain facts violate a protocol invariant")]
     ChainInvariant,

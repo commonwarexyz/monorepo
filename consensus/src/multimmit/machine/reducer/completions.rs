@@ -12,22 +12,25 @@ use crate::{
         algebra::ValidatedLqc,
         config::Role,
         machine::{
-            capability::{Capabilities, Capability, ChainCommand, ResolverCommand},
+            capability::{Capabilities, Capability, ChainCommand},
             durability::{Change, DurableEffect, EffectId, SigningCompletion},
             finality::PreparedLqc,
-            input::{CryptoCompletion, ObservationStatus, Step, StepError, StepStatus},
+            input::{CryptoCompletion, ObservationStatus, Rejection, Step, StepError, StepStatus},
             job::Issued,
             producer::{
                 BuildCompletion, BuildOutcome, CustodyCancellation, CustodyCompletion,
                 ProductionTimer,
             },
-            resolution::{CertificateCompletion, ResolutionCompletion},
+            resolution::{CertificateCompletion, Refusal, ResolutionCompletion, ViewRequirement},
             scheduler::WorkKey,
             verification::{JobId, Observation, VerificationTicket},
             view::{NullificationRecoveryCompletion, ViewTimer, VqcAggregateCompletion},
         },
         scheme::Scheme,
-        types::{Activity, Artifact, ArtifactBatch, ArtifactId, BlockRef, ChainId, DaCertificate},
+        types::{
+            Activity, Artifact, ArtifactBatch, ArtifactId, BlockRef, ChainId, DaCertificate,
+            ViewProof,
+        },
     },
     types::{Round, View},
 };
@@ -48,6 +51,18 @@ pub(crate) enum PendingSigningCompletion<S: Scheme, D: Digest> {
         artifacts: ArtifactBatch<S, D>,
         ids: Vec<ArtifactId<D>>,
     },
+}
+
+/// What admitting a fetched answer means for its request.
+enum Answer<D: Digest> {
+    /// The answer waits for the verdict on this artifact.
+    Verifying(ArtifactId<D>),
+    /// Local admission has no room for the answer yet.
+    Full,
+    /// The answer is of no use, so the request stays open for another.
+    Refused(Refusal),
+    /// The node already has what the answer brings, or no longer needs it.
+    Settled(ArtifactId<D>),
 }
 
 /// Work the machine issued whose completions are outstanding or parked.
@@ -133,144 +148,134 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         completion: ResolutionCompletion<S, H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
-        if !self.resolution.matches(&completion) {
+        let job = completion.job();
+        if !self.resolution.views.awaits(job.view(), job) {
             return Ok(Step::stale());
         }
-
-        let view = completion.view();
-        if !self
-            .resolution
-            .requirement(view)
-            .is_some_and(|requirement| requirement.accepts(view, completion.proof()))
-        {
+        if !job.requirement.accepts(job.view(), completion.value()) {
             return Err(StepError::CompletionMismatch);
         }
-        self.observe_resolution(view, completion.into_proof().into_artifact())
+        let admission = self.observe_view_proof(job.view(), completion.into_value())?;
+        Ok(Step::from(StepStatus::ResolutionCompleted { admission }))
     }
 
-    fn observe_resolution(
+    /// Admits the proof fetched for `view` like any observed certificate.
+    pub(super) fn observe_view_proof(
         &mut self,
         view: View,
-        artifact: Artifact<S, H::Digest>,
-    ) -> Result<Step<S, H::Digest>, StepError> {
-        let artifact = artifact.identify::<H>(&mut self.store.id_scratch);
-        let id = artifact.id;
-        let step = self.observe_artifacts([artifact].into_iter())?;
-        let status = match step.status() {
-            StepStatus::Observed(results) => match results.as_slice() {
-                [result] => result.status(),
-                _ => return Err(StepError::CompletionMismatch),
-            },
-            _ => {
-                self.cancel_resolution(view);
-                return Ok(step);
-            }
-        };
-        match status {
-            ObservationStatus::Scheduled => {
-                self.resolution.begin_verification(view, id);
-            }
-            ObservationStatus::Duplicate => {
-                let held = self.store.artifacts.get(&id);
-                if held.is_some_and(|entry| !matches!(entry.state, ArtifactState::Ready)) {
-                    self.resolution.begin_verification(view, id);
-                } else {
-                    // Retirement can drop a gap witness while the outbox still pins its verified
-                    // artifact. A cache hit skips promotion, so restore the view record at its
-                    // original observation. Without a cache entry, the view state already holds
-                    // another proof of the same fact.
-                    if let Some(entry) = held
-                        && matches!(entry.artifact.as_ref(), Artifact::Nullification(_))
-                    {
-                        self.views
-                            .observe::<H>(id, entry.observation, &entry.artifact, None)?;
-                    }
-                    self.cancel_resolution(view);
-                    self.wake_components();
+        proof: ViewProof<S, H::Digest>,
+    ) -> Result<ObservationStatus, StepError> {
+        if self.resolution.requirement(view) == Some(ViewRequirement::FloorProbe)
+            && !matches!(proof, ViewProof::Lqc(_))
+        {
+            // The peer is not ahead of this node's floor. That ends this view's probe without
+            // credit, so a peer cannot attract later probes with old exits.
+            self.refuse_view_proof(view, Refusal::Unusable);
+            self.cancel_resolution(view);
+            return Ok(ObservationStatus::Rejected(Rejection::RetiredView));
+        }
+        let (status, answer) = self.observe_answer(proof.clone().into_artifact())?;
+        match answer {
+            Answer::Verifying(id) => self.resolution.views.verify(view, id),
+            Answer::Full => self.resolution.views.hold(view, proof),
+            Answer::Refused(refusal) => self.refuse_view_proof(view, refusal),
+            Answer::Settled(id) => {
+                // Retirement can drop a gap witness while the outbox still pins its verified
+                // artifact. A cache hit skips promotion, so restore the view record at its
+                // original observation. Without a cache entry, the view state already holds
+                // another proof of the same fact. A copy of a retired view can still await its
+                // verdict, and then it proves nothing.
+                if let Some(entry) = self.store.artifacts.get(&id)
+                    && matches!(entry.state, ArtifactState::Ready)
+                    && matches!(entry.artifact.as_ref(), Artifact::Nullification(_))
+                {
+                    self.views
+                        .observe::<H>(id, entry.observation, &entry.artifact, None)?;
                 }
-            }
-            ObservationStatus::Rejected(_) => {
                 self.cancel_resolution(view);
                 self.wake_components();
             }
         }
-        Ok(Step::new(
-            StepStatus::ResolutionCompleted { admission: status },
-            step.into_capabilities(),
-        ))
+        Ok(status)
     }
 
     pub(super) fn complete_certificate_resolution(
         &mut self,
         completion: CertificateCompletion<S, H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
-        if !self.resolution.certificate_matches(&completion) {
+        let job = completion.job();
+        if !self.resolution.certificates.awaits(job.chain(), job) {
             return Ok(Step::stale());
         }
-        let job = completion.job();
-        let header = completion.certificate().header();
+        let header = completion.value().header();
         if header.chain() != job.chain() || header.height() <= job.after() {
             return Err(StepError::CompletionMismatch);
         }
-        let capabilities =
-            self.observe_certificate_resolution(job.chain(), completion.into_certificate())?;
-        Ok(Step::new(StepStatus::Accepted, capabilities))
+        self.observe_certificate_resolution(job.chain(), completion.into_value())?;
+        Ok(Step::from(StepStatus::Accepted))
     }
 
-    /// Admits a certificate fetched for `chain` like any observed certificate.
-    ///
-    /// The request stays open while the certificate is verified. When local admission has no room
-    /// for it, the certificate is held and offered again on the next drive without another fetch. A
-    /// rejected certificate rejects the request, and the next drive issues a new one if the chain
-    /// is still behind.
+    /// Admits the certificate fetched for `chain` like any observed certificate.
     pub(super) fn observe_certificate_resolution(
         &mut self,
         chain: ChainId,
         certificate: DaCertificate<S, H::Digest>,
-    ) -> Result<Capabilities<S, H::Digest>, StepError> {
-        let artifact =
-            Artifact::DaCertificate(certificate.clone()).identify::<H>(&mut self.store.id_scratch);
-        let id = artifact.id;
-        let step = self.observe_artifacts([artifact].into_iter())?;
-        let status = match step.status() {
-            StepStatus::Observed(results) => match results.as_slice() {
-                [result] => Some(result.status()),
-                _ => return Err(StepError::CompletionMismatch),
-            },
-            _ => None,
-        };
-        match status {
-            Some(ObservationStatus::Scheduled) => {
-                self.resolution.begin_certificate_verification(chain, id);
-            }
-            Some(ObservationStatus::Duplicate)
-                if self
-                    .store
-                    .artifacts
-                    .get(&id)
-                    .is_some_and(|entry| !matches!(entry.state, ArtifactState::Ready)) =>
-            {
-                self.resolution.begin_certificate_verification(chain, id);
-            }
-            Some(ObservationStatus::Rejected(rejection)) if rejection.is_capacity() => {
-                self.resolution.hold_certificate(chain, certificate);
-            }
-            Some(ObservationStatus::Rejected(_)) => {
-                if let Some(job) = self.resolution.resolved_certificate(chain) {
-                    self.resolution.capabilities.push(Capability::Resolver(
-                        ResolverCommand::RejectCertificate(job),
-                    ));
-                }
-                self.wake_components();
-            }
-
-            // Already verified, or settled by a certificate at or above it.
-            Some(ObservationStatus::Duplicate) | None => {
+    ) -> Result<(), StepError> {
+        let (_, answer) = self.observe_answer(Artifact::DaCertificate(certificate.clone()))?;
+        match answer {
+            Answer::Verifying(id) => self.resolution.certificates.verify(chain, id),
+            Answer::Full => self.resolution.certificates.hold(chain, certificate),
+            Answer::Refused(refusal) => self.refuse_certificate(chain, refusal),
+            Answer::Settled(_) => {
                 self.cancel_certificate_resolution(chain);
                 self.wake_components();
             }
         }
-        Ok(step.into_capabilities())
+        Ok(())
+    }
+
+    /// Admits a fetched `artifact` and says what that means for the request it answers.
+    ///
+    /// The request stays open while the answer is verified. An answer without room is held and
+    /// offered again on the next drive, without another fetch.
+    fn observe_answer(
+        &mut self,
+        artifact: Artifact<S, H::Digest>,
+    ) -> Result<(ObservationStatus, Answer<H::Digest>), StepError> {
+        let artifact = artifact.identify::<H>(&mut self.store.id_scratch);
+        let id = artifact.id;
+        let step = self.observe_artifacts([artifact].into_iter())?;
+        let StepStatus::Observed(results) = step.status() else {
+            return Err(StepError::CompletionMismatch);
+        };
+        let [result] = results.as_slice() else {
+            return Err(StepError::CompletionMismatch);
+        };
+        let status = result.status();
+        let answer = match status {
+            ObservationStatus::Scheduled => Answer::Verifying(id),
+            ObservationStatus::Duplicate => {
+                let verified = self
+                    .store
+                    .artifacts
+                    .get(&id)
+                    .is_none_or(|entry| matches!(entry.state, ArtifactState::Ready));
+                if verified {
+                    Answer::Settled(id)
+                } else {
+                    Answer::Verifying(id)
+                }
+            }
+            ObservationStatus::Rejected(rejection) if rejection.is_capacity() => Answer::Full,
+            ObservationStatus::Rejected(
+                Rejection::Context | Rejection::Participant | Rejection::ArtifactTooLarge,
+            ) => Answer::Refused(Refusal::Invalid),
+            ObservationStatus::Rejected(_) => Answer::Refused(Refusal::Unusable),
+        };
+        self.resolution
+            .capabilities
+            .extend(step.into_capabilities());
+        Ok((status, answer))
     }
 
     pub(super) fn fire_production_timer(

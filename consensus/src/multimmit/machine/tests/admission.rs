@@ -2,8 +2,8 @@
 
 use super::fixtures::{
     Harness, TEST_RESOURCES, TestConfig, TestMachine, active_machine, admit, attestation,
-    da_run_headers, digest, durable_effect, leader, leader_artifact, leader_extending_view_one_vqc,
-    lqc, no_vote, nullify, observe, resigned, retention_for, role_attestation, start_profile,
+    da_run_headers, digest, durable_effect, leader, leader_artifact, leader_extending_vqc, lqc,
+    no_vote, nullify, observe, resigned, retention_for, role_attestation, start_profile,
     symbolic_da_certificate, symbolic_nullification, view_messages, view_one_vqc, view_vote,
     vote_artifact, vqc, vqc_variant,
 };
@@ -265,7 +265,6 @@ fn invalid_parents_settle_the_same_in_every_completion_order() {
             NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::MIN,
             NonZeroUsize::new(32).unwrap(),
-            NonZeroUsize::new(64).unwrap(),
         );
         let profile = Harness::observer()
             .participants(6)
@@ -1111,7 +1110,7 @@ fn a_displaced_parent_returns_when_a_proposal_names_it() {
     assert!(!machine.views.holds_parent(&id));
 
     // The proposal waits for it. The next copy is admitted, stays, and lets the node vote.
-    let (block, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+    let (block, _) = leader_extending_vqc(&machine, 2, &parent);
     let owner = machine.profile().protocol().leader(View::new(2));
     let block = Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(owner.get())));
     admit(&mut machine, block);
@@ -1132,12 +1131,12 @@ fn a_displaced_parent_returns_when_a_proposal_names_it() {
 #[test]
 fn an_evicted_future_certificate_leaves_no_record() {
     let resources = TEST_RESOURCES.with_max_future_artifacts(NZUsize!(4));
-    let (mut machine, _) = Harness::observer()
+    let (mut machine, _) = Harness::validator(0)
         .participants(6)
         .resources(resources)
         .start();
     let baseline = machine.views.retained_records();
-    let ahead = [5, 6].map(|view| leader(&machine, view));
+    let ahead = [2, 3].map(|view| leader(&machine, view));
     for coins in 0..40 {
         for block in &ahead {
             let certificate = vqc_variant(&machine, block, coins);

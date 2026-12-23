@@ -88,6 +88,12 @@ impl LeaderSchedule {
 
     /// Returns an explicit rotation over a committee of `participants` members.
     ///
+    /// Every correct validator should lead at some point. After more than
+    /// [`view_retention`](crate::multimmit::config::Tuning::view_retention) nullified views, the
+    /// committee can depend on a proposal by a validator that holds the latest V-QC and can prove
+    /// that every later view was nullified, because peers no longer serve what the others lack. If
+    /// no such validator ever leads, the epoch cannot finalize again.
+    ///
     /// # Errors
     ///
     /// Returns an error if `participants` is zero or exceeds `u32::MAX`, or if `order` has a

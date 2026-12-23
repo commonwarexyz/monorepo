@@ -24,6 +24,7 @@ use crate::{
             },
             input::{Input, StepError, StepStatus},
             job::Generation,
+            nullified::NullifiedViews,
             reducer::{DeferredRelease, machine::Machine},
             scheduler::CORE_BUDGET,
             testing::{
@@ -1056,7 +1057,6 @@ fn deferred_view_certificate_scan_survives_current_view_drives() {
         NonZeroUsize::new(512).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
     let profile = Harness::observer()
         .participants(PARTICIPANTS)
@@ -1661,45 +1661,6 @@ fn replay_bounds_forwarded_certificate_outbox_growth() {
 }
 
 #[test]
-fn replay_accepts_reordered_future_exit_forwarding() {
-    let limits = TEST_RESOURCES
-        .with_max_cached_artifacts(NZUsize!(9))
-        .with_max_inflight_verifications(NZUsize!(3))
-        .with_max_outbox_effects(NZUsize!(16));
-    let profile = Harness::observer()
-        .participants(6)
-        .resources(limits)
-        .profile();
-    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
-    let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
-    let mut cursor = Cursor::zero();
-
-    // Future certificates can finish verification before the current view. Every publication
-    // remains within the global outbox, artifact, and forwarding-history bounds.
-    for view in [3, 2, 1] {
-        cursor = cursor.next().unwrap();
-        let artifact = Arc::new(Artifact::Nullification(symbolic_nullification(
-            &restored,
-            View::new(view),
-            0,
-        )));
-        restored
-            .replay(DomainEvent::new(
-                restored.profile().protocol().epoch(),
-                cursor,
-                Change::ArtifactForwarded {
-                    publication: EffectId::from_cursor(cursor),
-                    retired_publications: Vec::new(),
-                    artifact,
-                },
-            ))
-            .unwrap();
-    }
-
-    assert_eq!(restored.inspect().outbox().len(), 3);
-}
-
-#[test]
 fn successor_forwarding_reuses_retired_artifact_capacity() {
     let limits = TEST_RESOURCES
         .with_max_cached_artifacts(NZUsize!(9))
@@ -2188,7 +2149,7 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
     let mut state = TestMachine::new(profile.clone()).durable.state;
     state.view = View::new(3);
     state.retired_view = View::new(2);
-    state.proposal_nullified_through = View::new(2);
+    state.nullified = NullifiedViews::starting(View::new(2));
     state.proposal_anchor = Some(Arc::new(Artifact::Vqc(
         certificate.derive_vqc(profile.codec()).unwrap(),
     )));
@@ -2202,16 +2163,16 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
     };
     restore(state.clone()).unwrap();
 
-    // A floor newer than the anchor, or a nullified-through view inconsistent with them, fails.
+    // A floor newer than the anchor, or a nullified range beyond the current view, fails.
     let mut newer_floor = state.clone();
     newer_floor.signing_floor = Some(Arc::new(Artifact::Lqc(committee.lqc(View::new(2)))));
     assert_eq!(
         snapshot_reason(restore(newer_floor)),
         SnapshotReason::ProposalAnchor
     );
-    for through in [0, 3, 4] {
+    for from in [0, 4] {
         let mut inconsistent = state.clone();
-        inconsistent.proposal_nullified_through = View::new(through);
+        inconsistent.nullified = NullifiedViews::starting(View::new(from));
         assert_eq!(
             snapshot_reason(restore(inconsistent)),
             SnapshotReason::ProposalAnchor
@@ -2251,7 +2212,6 @@ fn recovery_compacts_a_snapshot_written_under_a_larger_retention() {
     let mut state = machine.durable.state.clone();
     state.view = View::new(5);
     state.retired_view = View::new(1);
-    state.proposal_nullified_through = View::new(4);
     for view in (2..5).map(View::new) {
         let proof = Arc::new(Artifact::Nullification(symbolic_nullification(
             &machine, view, 0,
@@ -2362,7 +2322,7 @@ fn a_full_window_restores_under_a_smaller_retention() {
 
 /// Drives `capabilities` until the machine quiesces, acknowledging every persistence barrier in
 /// emission order and appending its events to `journal`. Returns every other capability.
-fn drive_journaled(
+pub(super) fn drive_journaled(
     machine: &mut TestMachine,
     capabilities: Vec<Capability<FnDsa, Digest>>,
     journal: &mut Vec<DomainEvent<FnDsa, Digest>>,
@@ -2374,7 +2334,7 @@ fn drive_journaled(
 }
 
 /// Returns the timer `effects` armed for `view`.
-fn view_timer(effects: &[Capability<FnDsa, Digest>], view: View) -> ViewTimer {
+pub(super) fn view_timer(effects: &[Capability<FnDsa, Digest>], view: View) -> ViewTimer {
     effects
         .iter()
         .rev()
@@ -3128,7 +3088,6 @@ fn oversized_profile(role: Role) -> Profile<Digest> {
         NZUsize!(8),
         NZUsize!(8),
         NZUsize!(32),
-        NZUsize!(64),
     );
     Harness::builder(role)
         .participants(6)

@@ -10,8 +10,8 @@ use crate::{
         machine::{
             capability::{Capabilities, Capability, ResolverCommand},
             input::Input,
-            resolution::{CertificateCompletion, CertificateJob},
-            testing::{Drive as _, Until},
+            resolution::{CertificateCompletion, CertificateJob, Refusal},
+            testing::{CapabilitiesExt as _, Drive as _, Until},
             verification::VerifyJob,
         },
         mocks::FnDsa,
@@ -243,7 +243,7 @@ fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
             .iter()
             .all(|effect| !matches!(effect, Capability::Verify(_) | Capability::Resolver(_)))
     );
-    assert_eq!(machine.resolution.certificate_job(CHAIN), Some(request));
+    assert_eq!(machine.resolution.certificates.job(CHAIN), Some(request));
 
     // Settling the no-vote frees a slot, and the held certificate enters verification without a
     // new fetch. A repeated answer adds nothing.
@@ -265,7 +265,7 @@ fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
         machine.durable.state.certified_height(CHAIN),
         Some(header.height())
     );
-    assert_eq!(machine.resolution.certificate_job(CHAIN), None);
+    assert_eq!(machine.resolution.certificates.job(CHAIN), None);
     assert!(certificate_request(&effects).is_none());
     assert_eq!(
         effects
@@ -284,7 +284,7 @@ fn a_fetched_copy_joins_pending_verification_and_rejects_an_invalid_answer() {
     let (mut machine, header, request) = open_request();
 
     // A gossiped copy is already pending, so the fetched copy joins its verification.
-    let certificate = symbolic_da_certificate(header, 2);
+    let certificate = symbolic_da_certificate(header.clone(), 2);
     let pending = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
     let copy = machine
         .step(Input::CertificateResolved(CertificateCompletion::new(
@@ -295,13 +295,11 @@ fn a_fetched_copy_joins_pending_verification_and_rejects_an_invalid_answer() {
     assert!(certificate_verification(copy.capabilities()).is_none());
     assert_eq!(machine.inspect().verification_jobs().len(), 1);
 
-    // Rejecting the certificate rejects the answer and issues a replacement request.
+    // Rejecting the certificate refuses the answer, and the same request accepts another.
     let rejected = machine.verify(&pending, false, Until::Quiesce);
-    assert!(rejected.capabilities().iter().any(|effect| matches!(effect,
-        Capability::Resolver(ResolverCommand::RejectCertificate(job)) if *job == request)));
-    let replacement = certificate_request(rejected.capabilities()).unwrap();
-    assert_ne!(replacement, request);
-    assert_eq!(replacement.chain(), CHAIN);
+    assert!(rejected.has(|effect| matches!(effect,
+        Capability::Resolver(ResolverCommand::RejectCertificate(job, Refusal::Invalid)) if *job == request)));
+    assert_open(&mut machine, request, header);
 }
 
 #[test]
@@ -312,14 +310,14 @@ fn a_ready_gossip_copy_retires_the_exact_certificate_request() {
     let _ = machine.verify(&pending, true, Until::Step);
 
     // Before driving the durable advance, the answer is already in the ready set.
-    assert_eq!(machine.resolution.certificate_job(CHAIN), Some(request));
+    assert_eq!(machine.resolution.certificates.job(CHAIN), Some(request));
     let copy = machine
         .step(Input::CertificateResolved(CertificateCompletion::new(
             request,
             certificate,
         )))
         .unwrap();
-    assert_eq!(machine.resolution.certificate_job(CHAIN), None);
+    assert_eq!(machine.resolution.certificates.job(CHAIN), None);
     let effects = machine.drain_persisting(copy);
     assert!(certificate_verification(&effects).is_none());
     assert!(certificate_request(&effects).is_none());
@@ -347,8 +345,23 @@ fn an_out_of_epoch_certificate_is_rejected_before_verification() {
     let effects = machine.drain_persisting(step);
     assert!(certificate_verification(&effects).is_none());
     assert!(effects.iter().any(|effect| matches!(effect,
-        Capability::Resolver(ResolverCommand::RejectCertificate(job)) if *job == request)));
-    let next = certificate_request(&effects).expect("an invalid peer response must be retried");
-    assert_ne!(next, request);
-    assert_eq!(next.chain(), CHAIN);
+        Capability::Resolver(ResolverCommand::RejectCertificate(job, Refusal::Invalid)) if *job == request)));
+    assert_open(&mut machine, request, header);
+}
+
+/// Checks that `request` was neither replaced nor closed and still takes a certificate.
+fn assert_open(
+    machine: &mut TestMachine,
+    request: CertificateJob,
+    header: TransactionBlockHeader<Digest>,
+) {
+    let step = machine
+        .step(Input::CertificateResolved(CertificateCompletion::new(
+            request,
+            symbolic_da_certificate(header, 3),
+        )))
+        .unwrap();
+    assert!(certificate_request(step.capabilities()).is_none());
+    assert!(certificate_verification(step.capabilities()).is_some());
+    assert_eq!(machine.resolution.certificates.job(CHAIN), Some(request));
 }

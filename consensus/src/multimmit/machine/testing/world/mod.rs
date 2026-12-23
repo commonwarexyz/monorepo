@@ -714,9 +714,7 @@ impl<'a> World<'a> {
                         .driver
                         .runner
                         .submit(Input::ResolutionCompleted(ResolutionCompletion::new(
-                            job.issued(),
-                            job.view(),
-                            result,
+                            job, result,
                         )))
                         .unwrap(),
                 )
@@ -1039,6 +1037,22 @@ impl<'a> World<'a> {
         assert!(
             state.driver.acknowledged_cursor <= state.driver.appended_cursor,
             "{}: acknowledgement must not pass the durable journal cut",
+            coordinate()
+        );
+
+        // Only an answer moves a machine the committee left behind, so an idle one must have asked,
+        // even while the journal withholds its acknowledgements.
+        let machine = runner.machine();
+        assert!(
+            !machine.inspect().is_live()
+                || machine.work_remaining()
+                || !machine.stranded()
+                || machine
+                    .resolution
+                    .views
+                    .keys()
+                    .any(|view| view == machine.view()),
+            "{}: an idle stranded machine must have a request open",
             coordinate()
         );
 
@@ -1565,6 +1579,8 @@ impl<'a> World<'a> {
                 | Change::DaCertificateAdvanced { .. }
                 | Change::ArtifactForwarded { .. }
                 | Change::ViewAdvanced { .. }
+                | Change::ViewSkipped { .. }
+                | Change::RunExtended { .. }
                 | Change::FinalityFloorAdvanced { .. }
                 | Change::ViewCertificateCreated { .. } => {}
             }

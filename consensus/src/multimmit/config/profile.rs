@@ -24,9 +24,6 @@ const TIMEOUT_CHOICE_SLOTS: usize = 2;
 /// block, and the certificate those messages assemble.
 const LIVE_VIEW_SLOTS: usize = 3;
 
-/// Exit-certificate classes forwarded per view: one V-QC and one nullification.
-const EXIT_CERTIFICATE_CLASSES: usize = 2;
-
 /// Cache slots one participant can fill in each retained view: two conflicting view messages, a
 /// nullify share, and the V-QC it forwards.
 const VIEW_SLOTS_PER_PARTICIPANT: u64 = 4;
@@ -208,8 +205,9 @@ pub struct Tuning {
     pub production_interval: Duration,
     /// How many views below the current view stay retained.
     ///
-    /// The window bounds recent view state even when finality stalls. A peer farther behind
-    /// may need a covering L-QC to catch up.
+    /// The window bounds recent view state even when finality stalls. A peer farther behind no
+    /// longer finds the exits it missed. It catches up through a later exit or a covering L-QC, and
+    /// stays silent in the views it skips.
     ///
     /// A restart may lower this. Recovery then retires what the smaller window no longer covers.
     /// The artifact cache shrinks with the window, so the node does not open if the cache cannot
@@ -349,7 +347,6 @@ pub struct ResourceLimits {
     max_future_artifacts: NonZeroUsize,
     max_proof_requests: NonZeroUsize,
     max_outbox_effects: NonZeroUsize,
-    max_forwarded_certificates: NonZeroUsize,
 }
 
 impl ResourceLimits {
@@ -364,7 +361,6 @@ impl ResourceLimits {
         max_future_artifacts: NonZeroUsize,
         max_proof_requests: NonZeroUsize,
         max_outbox_effects: NonZeroUsize,
-        max_forwarded_certificates: NonZeroUsize,
     ) -> Self {
         Self {
             max_artifact_bytes,
@@ -376,7 +372,6 @@ impl ResourceLimits {
             max_future_artifacts,
             max_proof_requests,
             max_outbox_effects,
-            max_forwarded_certificates,
         }
     }
     /// Returns the largest encoded artifact accepted for verification.
@@ -509,23 +504,6 @@ impl ResourceLimits {
         self.max_outbox_effects = max_outbox_effects;
         self
     }
-
-    /// Returns the number of per-view certificate forwarding facts retained at once.
-    pub const fn max_forwarded_certificates(self) -> usize {
-        self.max_forwarded_certificates.get()
-    }
-
-    /// Sets the ceiling for V-QC and nullification forwarding facts.
-    ///
-    /// A retained view can hold one first-forwarding fact of each certificate class.
-    #[cfg(test)]
-    pub(crate) const fn with_max_forwarded_certificates(
-        mut self,
-        max_forwarded_certificates: NonZeroUsize,
-    ) -> Self {
-        self.max_forwarded_certificates = max_forwarded_certificates;
-        self
-    }
 }
 
 /// The validated local profile of one machine instance: the epoch's [`Protocol`], this node's
@@ -609,16 +587,6 @@ impl<D: Digest> Profile<D> {
         if actual < required {
             return Err(Error::ArtifactCacheTooSmall { required, actual });
         }
-        let forwarded = retained
-            .checked_mul(EXIT_CERTIFICATE_CLASSES)
-            .ok_or(Error::Overflow)?;
-        if resources.max_forwarded_certificates() < forwarded {
-            return Err(Error::ForwardingHistoryTooSmall {
-                required: forwarded,
-                actual: resources.max_forwarded_certificates(),
-            });
-        }
-
         // One pinned slot covers each locally retained or admissible future view. The remaining
         // protected partition holds one liveness primary for each of f faulty owners plus one
         // correct owner.
@@ -685,10 +653,9 @@ impl<D: Digest> Profile<D> {
     /// Derives every internal bound from the committee size and the operator's resolved tuning.
     ///
     /// The derived values satisfy the relationships [`Self::validate`] enforces. The artifact cache
-    /// covers live work plus a slot per retained view, and the forwarding history covers one V-QC
-    /// and one nullification per retained view. Deriving them together keeps every expressible
-    /// manifest sustainable. The derived values exceed those minima because a retained view holds a
-    /// whole view's working set.
+    /// covers live work plus a slot per retained view. Deriving them together keeps every
+    /// expressible manifest sustainable. The derived values exceed those minima because a retained
+    /// view holds a whole view's working set.
     fn derive(protocol: &Protocol<D>, tuning: ResolvedTuning) -> ResourceLimits {
         let codec = protocol.codec_config();
         let retained = tuning.view_retention.get().saturating_add(1);
@@ -724,13 +691,6 @@ impl<D: Digest> Profile<D> {
             nonzero_usize(future),
             nonzero_usize(committee.saturating_mul(PROOF_REQUESTS_PER_PARTICIPANT)),
             nonzero_usize(live),
-            // A certificate for a view above the current one is forwarded before that view is
-            // reached, so the bounded future-view index needs its own room here.
-            nonzero_usize(
-                retained
-                    .saturating_add(future)
-                    .saturating_mul(EXIT_CERTIFICATE_CLASSES as u64),
-            ),
         )
     }
 
@@ -1113,22 +1073,6 @@ mod tests {
             .unwrap()
             .resources();
 
-        // Two forwarded exit certificates per retained view overflow usize.
-        let resources = ResourceLimits {
-            max_cached_artifacts: NonZeroUsize::new(usize::MAX).unwrap(),
-            ..derived
-        };
-        assert_eq!(
-            Profile::with_limits(
-                protocol.clone(),
-                Role::Observer,
-                tuning((usize::MAX / 2) as u64),
-                resources,
-            )
-            .unwrap_err(),
-            Error::Overflow
-        );
-
         // Pinned finality pools for the retained and future views overflow usize.
         let resources = ResourceLimits {
             max_future_view_distance: u64::MAX,
@@ -1142,10 +1086,9 @@ mod tests {
 
     #[test]
     fn derived_bounds_cover_the_retention_window() {
-        // The machine depends on three relationships. The cache holds one slot per retained view on
-        // top of a quorum of live work. The forwarding history holds one V-QC and one nullification
-        // per retained view. The forward horizon for uncertified traffic is proportionate to the
-        // window kept behind.
+        // The machine depends on two relationships. The cache holds one slot per retained view on
+        // top of a quorum of live work. The forward horizon for uncertified traffic is
+        // proportionate to the window kept behind.
         for participants in [1u32, 6, 11, 32] {
             for view_retention in [1u64, 64, 10_000] {
                 let profile =
@@ -1156,11 +1099,6 @@ mod tests {
                 assert!(
                     resources.max_cached_artifacts() >= quorum + 3 + retained,
                     "cache must cover live work plus the retention window \
-                     (participants={participants}, retention={view_retention})"
-                );
-                assert!(
-                    resources.max_forwarded_certificates() >= 2 * retained,
-                    "forwarding history must cover the retention window \
                      (participants={participants}, retention={view_retention})"
                 );
                 assert_eq!(

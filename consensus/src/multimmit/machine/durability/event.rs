@@ -3,7 +3,7 @@
 use super::{BatchId, Cursor, DurableEffect, DurableJob, EffectId, SnapshotReason};
 use crate::{
     multimmit::{
-        machine::job::Generation,
+        machine::{job::Generation, nullified::NullifiedViews},
         scheme::Scheme,
         types::{Artifact, ArtifactBatch, ArtifactId},
     },
@@ -113,6 +113,24 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
         /// Own-message obligations ended by the new retention floor.
         retired_publications: Vec<EffectId>,
     },
+    /// Enters the view of a later exit and retains that exit. The node never signs in the views it
+    /// skips.
+    ViewSkipped {
+        /// Authenticated V-QC or nullification of the entered view.
+        exit: Arc<Artifact<S, D>>,
+        /// The retention floor the transition applied.
+        floor: View,
+        /// Own-message obligations ended by the new retention floor.
+        retired_publications: Vec<EffectId>,
+    },
+    /// Records that the current run of nullified views reaches further down, and that it reaches
+    /// the proposal anchor.
+    RunExtended {
+        /// The later V-QC the node builds on from here, if the run reached one.
+        anchor: Option<Arc<Artifact<S, D>>>,
+        /// The views now proven nullified.
+        nullified: NullifiedViews,
+    },
     /// Raises the signing view through an independently authenticated finalization.
     FinalityFloorAdvanced {
         /// L-QC proving finality at the skipped-through view.
@@ -144,6 +162,8 @@ impl<S: Scheme, D: Digest> Change<S, D> {
             Self::DaCertificateAdvanced { publication, .. } => *publication,
             Self::GenerationAdvanced { .. }
             | Self::ViewAdvanced { .. }
+            | Self::ViewSkipped { .. }
+            | Self::RunExtended { .. }
             | Self::FinalityFloorAdvanced { .. }
             | Self::ViewCertificateCreated { .. } => None,
         }
@@ -158,6 +178,8 @@ impl<S: Scheme, D: Digest> Change<S, D> {
             Self::DaCertificateAdvanced { .. } => ChangeKind::DaCertificateAdvanced,
             Self::ArtifactForwarded { .. } => ChangeKind::ArtifactForwarded,
             Self::ViewAdvanced { .. } => ChangeKind::ViewAdvanced,
+            Self::ViewSkipped { .. } => ChangeKind::ViewSkipped,
+            Self::RunExtended { .. } => ChangeKind::RunExtended,
             Self::FinalityFloorAdvanced { .. } => ChangeKind::FinalityFloorAdvanced,
         }
     }
@@ -180,6 +202,10 @@ pub(crate) enum ChangeKind {
     ArtifactForwarded,
     /// [`Change::ViewAdvanced`].
     ViewAdvanced,
+    /// [`Change::ViewSkipped`].
+    ViewSkipped,
+    /// [`Change::RunExtended`].
+    RunExtended,
     /// [`Change::FinalityFloorAdvanced`].
     FinalityFloorAdvanced,
 }
@@ -194,6 +220,8 @@ impl fmt::Display for ChangeKind {
             Self::DaCertificateAdvanced => "DA certificate advance",
             Self::ArtifactForwarded => "artifact forward",
             Self::ViewAdvanced => "view advance",
+            Self::ViewSkipped => "view skip",
+            Self::RunExtended => "nullified run extension",
             Self::FinalityFloorAdvanced => "finality floor advance",
         })
     }
@@ -347,9 +375,6 @@ pub enum TransitionReason {
     /// [`Tuning::view_retention`](crate::multimmit::config::Tuning::view_retention) sizes.
     #[error("retained artifacts exceed the artifact cache, view_retention is too small for them")]
     ArtifactCapacity,
-    /// The forwarding history would exceed its ceiling.
-    #[error("forwarding history is full")]
-    ForwardingFull,
     /// The local profile cannot authorize the effect.
     #[error("profile cannot authorize the effect")]
     Unauthorized,

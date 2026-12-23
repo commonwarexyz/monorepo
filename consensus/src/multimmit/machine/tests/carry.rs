@@ -48,7 +48,11 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Builds a finite-epoch protocol with ordinary chains 0 and 1, plus optional payment chain 2.
-fn finite_protocol(participants: usize, closing_view: u64, with_payment: bool) -> Protocol<Digest> {
+pub(super) fn finite_protocol(
+    participants: usize,
+    closing_view: u64,
+    with_payment: bool,
+) -> Protocol<Digest> {
     let mut builder = Harness::validator(0)
         .participants(participants)
         .producers(if with_payment {
@@ -706,8 +710,7 @@ fn exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc() {
     assert_eq!(machine.inspect().resolution_jobs(), 1);
 
     // The peer's L-QC answers the probe, cancels it, and restores the chain's DA credit.
-    let response =
-        ResolutionCompletion::new(probe.issued(), probe.view(), ViewProof::Lqc(Box::new(lqc)));
+    let response = ResolutionCompletion::new(probe, ViewProof::Lqc(Box::new(lqc)));
     let resolving = machine.step(Input::ResolutionCompleted(response)).unwrap();
     let [Capability::Verify(job)] = resolving.capabilities() else {
         panic!("the peer L-QC must be authenticated");

@@ -2,8 +2,8 @@
 
 use super::fixtures::{
     Harness, TEST_RESOURCES, TestMachine, admit, assert_lqc_floors_restore, attestation, digest,
-    drive_unanimous_votes, durable_effect, leader, leader_extending_view_one_vqc, lqc, no_vote,
-    observe, queued_effect_id, self_certifying_view_proofs, start_profile, symbolic_nullification,
+    drive_unanimous_votes, durable_effect, leader, leader_extending_vqc, lqc, no_vote, observe,
+    queued_effect_id, self_certifying_view_proofs, start_profile, symbolic_nullification,
     view_messages, view_one_vqc, view_vote, vqc, vqc_completion,
 };
 use crate::{
@@ -15,8 +15,9 @@ use crate::{
             durability::{Change, DurableEffect, SignEffect, SignRequest},
             finality::LqcAggregateCompletion,
             input::{CryptoCompletion, Input, ObservationStatus, Rejection},
+            nullified::NullifiedViews,
             reducer::machine::Machine,
-            resolution::ResolutionCompletion,
+            resolution::{Refusal, ResolutionCompletion},
             testing::{CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, Until},
             verification::Observation,
             view::{RetireFloors, VqcAggregateCompletion},
@@ -193,7 +194,7 @@ fn a_node_votes_on_the_anchor_an_lqc_proves() {
             .collect::<Vec<_>>();
         let certificate = lqc(&machine, finalized, &votes);
         let anchor = certificate.derive_vqc(machine.profile().codec()).unwrap();
-        let (next, _) = leader_extending_view_one_vqc(&machine, 3, &anchor);
+        let (next, _) = leader_extending_vqc(&machine, 3, &anchor);
         let owner = machine.profile().protocol().leader(View::new(3));
         let mut artifacts = [
             Artifact::Lqc(certificate),
@@ -312,7 +313,7 @@ fn lqc_released_by_retirement_keeps_its_leader_parent() {
     // The view-one V-QC is a proposal parent kept alive only by the view-two leader extending
     // it, and the view-three V-QC raises the anchor above it.
     let parent = view_one_vqc(&machine);
-    let (extending, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+    let (extending, _) = leader_extending_vqc(&machine, 2, &parent);
     let extending =
         Artifact::LeaderBlock(SignedLeaderBlock::new(extending, attestation(owner.get())));
     let nullification = Artifact::Nullification(symbolic_nullification(&machine, View::new(2), 2));
@@ -334,7 +335,7 @@ fn lqc_released_by_retirement_keeps_its_leader_parent() {
         attestation(owner.get()),
     ));
     let _pending = observe(&mut machine, equivocation);
-    let (finalized, history) = leader_extending_view_one_vqc(&machine, 8, &parent);
+    let (finalized, history) = leader_extending_vqc(&machine, 8, &parent);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &finalized, signer))
         .collect::<Vec<_>>();
@@ -369,7 +370,7 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     machine.drain_persisting(admitted);
 
-    let (leader, history) = leader_extending_view_one_vqc(&machine, 2, &parent);
+    let (leader, history) = leader_extending_vqc(&machine, 2, &parent);
     let signer = LeaderSchedule::round_robin(6).unwrap().leader(View::new(2));
     let verification = observe(
         &mut machine,
@@ -381,7 +382,11 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     machine.drain_persisting(admitted);
 
-    // The retained view-two leader keeps its parent through parent retirement.
+    // The node left view two through another V-QC. The retained view-two leader keeps its parent
+    // through parent retirement.
+    machine
+        .views
+        .observe_nullified(NullifiedViews::starting(View::new(3)), View::new(3));
     let retire = |machine: &mut TestMachine, floor, anchor| {
         let floors = RetireFloors {
             transitions: View::zero(),
@@ -555,8 +560,7 @@ fn floor_pull_retries_once_per_view_until_lqc_advances_the_floor() {
     // The resolved exit cancels the pull and reissues nothing in the same view.
     let completed = machine
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-            floor_pull.issued(),
-            floor_pull.view(),
+            floor_pull,
             ViewProof::Nullification(Box::new(exit)),
         )))
         .unwrap();
@@ -803,18 +807,19 @@ fn local_finality_suppresses_the_floor_pull() {
 
 #[test]
 fn an_exit_above_the_current_view_pulls_a_covering_lqc() {
-    let profile = Harness::observer().participants(6).profile();
+    let profile = Harness::validator(0).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
 
     // The committee left views whose exit proofs peers have already retired, so nothing this
     // node can receive advances it one view at a time.
     let ahead = symbolic_nullification(&machine, View::new(5), 5);
     let verification = observe(&mut machine, Artifact::Nullification(ahead));
-    let admitted = machine.verify(&verification, true, Until::CursorAdvance);
-    let effects = machine.drain_persisting(admitted);
+    let admitted = machine.verify(&verification, true, Until::Quiesce);
     assert_eq!(machine.inspect().view(), View::new(1));
-    assert!(machine.durable.state.nullification_forwarded(View::new(5)));
-    let pulls = effects
+
+    // The request leaves with the verdict. It waits for no journal acknowledgement or timer.
+    let pulls = admitted
+        .effects()
         .iter()
         .filter_map(|effect| match effect {
             Capability::Resolver(ResolverCommand::Resolve(job)) => Some(*job),
@@ -836,8 +841,7 @@ fn an_exit_above_the_current_view_pulls_a_covering_lqc() {
     let certificate = lqc(&machine, finalized, &votes);
     let resolved = machine
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-            pulls[0].issued(),
-            pulls[0].view(),
+            pulls[0],
             ViewProof::Lqc(Box::new(certificate.clone())),
         )))
         .unwrap();
@@ -921,8 +925,7 @@ fn floor_pull_accepts_a_resolved_lqc() {
     let certificate = lqc(&machine, finalized, &votes);
     let resolved = machine
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-            pull.issued(),
-            pull.view(),
+            pull,
             ViewProof::Lqc(Box::new(certificate.clone())),
         )))
         .unwrap();
@@ -1120,6 +1123,47 @@ fn late_old_view_vote_assembles_lqc_after_view_advance() {
     assert_eq!(machine.inspect().view(), View::new(2));
 }
 
+/// A forged nullification waits for its verdict while its view retires. Fetching the same bytes for
+/// an open floor probe must not make the view count as nullified.
+#[test]
+fn a_fetched_copy_of_an_unverified_nullification_proves_nothing() {
+    let (mut machine, _) = Harness::observer()
+        .participants(6)
+        .resources(TEST_RESOURCES.with_max_cached_artifacts(NZUsize!(64)))
+        .retention(ViewDelta::new(4))
+        .start();
+    let mut probe = None;
+    let mut leave = |machine: &mut TestMachine, exit| {
+        let (_, effects) = admit(machine, exit);
+        probe = probe.or(effects.find(|effect| match effect {
+            Capability::Resolver(ResolverCommand::Resolve(job)) => Some(*job),
+            _ => None,
+        }));
+    };
+    let exit = Artifact::Vqc(view_one_vqc(&machine));
+    leave(&mut machine, exit);
+    let forged = symbolic_nullification(&machine, View::new(1), 7);
+    let pending = observe(&mut machine, Artifact::Nullification(forged.clone()));
+    for view in 2..=5 {
+        let exit = symbolic_nullification(&machine, View::new(view), 0);
+        leave(&mut machine, Artifact::Nullification(exit));
+    }
+    let probe = probe.expect("a lagging floor must be probed");
+    assert_eq!(probe.view(), View::new(1));
+    assert_eq!(machine.durable.state.retired_view, View::new(1));
+
+    let answer = ViewProof::Nullification(Box::new(forged));
+    let answered = machine
+        .step(Input::ResolutionCompleted(ResolutionCompletion::new(
+            probe, answer,
+        )))
+        .unwrap();
+    machine.drain_persisting(answered);
+    let rejected = machine.verify(&pending, false, Until::CursorAdvance);
+    machine.drain_persisting(rejected);
+    assert!(!machine.views.has_nullification(View::new(1)));
+}
+
 /// An L-QC supplies its V-QC, and a peer's copy of that V-QC still awaits its verdict when nothing
 /// reads it any more. The copy stays until the verdict, which releases what it claimed.
 #[test]
@@ -1157,7 +1201,7 @@ fn an_unread_vqc_keeps_the_copy_that_awaits_its_verdict() {
 }
 
 #[test]
-fn a_floor_probe_accepts_another_proof_of_a_nullified_view() {
+fn a_floor_probe_ends_with_an_exit_that_cannot_raise_the_floor() {
     // Views leave by nullification until the finality floor lags, and the node asks a peer for its
     // floor with the first view above its own.
     let (mut machine, _) = Harness::observer()
@@ -1177,18 +1221,30 @@ fn a_floor_probe_accepts_another_proof_of_a_nullified_view() {
     let probe = probe.expect("a lagging floor must be probed");
     assert_eq!(probe.view(), View::new(1));
 
-    // A peer without a higher floor answers with its own nullification of the view. It states what
-    // the node already knows, so the probe ends without another verification.
+    // A peer without a higher floor answers with its own nullification of the view. It cannot raise
+    // the floor, so the probe ends without another verification and without credit to the peer.
     let proof = symbolic_nullification(&machine, probe.view(), 7);
     let answered = machine
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-            probe.issued(),
-            probe.view(),
+            probe,
             ViewProof::Nullification(Box::new(proof)),
         )))
         .unwrap();
     assert!(!answered.has(|effect| matches!(effect, Capability::Verify(_))));
-    assert!(answered.has(
-        |effect| matches!(effect, Capability::Resolver(ResolverCommand::Cancel(job)) if *job == probe)
-    ));
+    let commands = answered
+        .capabilities()
+        .iter()
+        .filter_map(|effect| match effect {
+            Capability::Resolver(command) => Some(command),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            commands[..],
+            [ResolverCommand::Reject(refused, Refusal::Unusable), ResolverCommand::Cancel(ended)]
+                if *refused == probe && *ended == probe
+        ),
+        "{commands:?}"
+    );
 }

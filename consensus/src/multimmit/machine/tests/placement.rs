@@ -2,8 +2,8 @@
 
 use super::{
     fixtures::{
-        Harness, TestMachine, attestation, digest, leader, leader_extending_view_one_vqc, lqc,
-        observe, start_profile, symbolic_nullification, view_messages, vqc,
+        Harness, TestMachine, attestation, digest, leader, leader_extending_vqc, lqc, observe,
+        start_profile, symbolic_nullification, view_messages, vqc,
     },
     history::admit,
 };
@@ -209,7 +209,7 @@ fn every_record_of_a_long_unproven_run_is_reported() {
             Activity::HistoryAccepted { commitment, .. } if *commitment == history
         )));
         admit(&mut machine, Artifact::Vqc(parent.clone()));
-        (block, _) = leader_extending_view_one_vqc(&machine, view + 1, &parent);
+        (block, _) = leader_extending_vqc(&machine, view + 1, &parent);
     }
 }
 

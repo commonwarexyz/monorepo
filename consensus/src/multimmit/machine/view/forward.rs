@@ -3,9 +3,10 @@
 use super::{
     certificate::CertificateScan,
     claims::{Claim, ClaimKind},
-    state::ViewState,
+    state::{ParkedExit, ViewState},
 };
 use crate::{
+    Viewable as _,
     multimmit::{
         machine::verification::Observation,
         scheme::Scheme,
@@ -49,13 +50,6 @@ impl ExitKey {
     }
 }
 
-/// A certificate that exits the current view.
-#[derive(Clone, Debug)]
-pub(crate) struct Exit<S: Scheme, D: Digest> {
-    pub(crate) proof: Arc<Artifact<S, D>>,
-    pub(crate) rescue: Option<LeaderBlock<S, D>>,
-}
-
 /// The earliest unforwarded V-QC and nullification of one view, with their observations.
 #[derive(Clone)]
 pub(super) struct ForwardCandidates<S: Scheme, D: Digest> {
@@ -73,38 +67,48 @@ pub(super) fn set_member(set: &mut BTreeSet<View>, view: View, member: bool) {
 }
 
 impl<S: Scheme, D: Digest> ViewState<S, D> {
-    /// Returns the exit `proof` provides for `view`, or `None` if it certifies another view.
-    ///
-    /// A V-QC exit carries its leader when this validator can still vote in the view, so the node
-    /// votes for it before leaving.
-    pub(crate) fn exit(&self, view: View, proof: Arc<Artifact<S, D>>) -> Option<Exit<S, D>> {
-        if proof.view() != Some(view) {
+    /// Returns the leader this validator votes for before it leaves through `exit`: the one a V-QC
+    /// designates, if the validator can still vote in that view.
+    pub(crate) fn rescue<'a>(&self, exit: &'a Artifact<S, D>) -> Option<&'a LeaderBlock<S, D>> {
+        let Artifact::Vqc(certificate) = exit else {
             return None;
-        }
-        let rescue = match proof.as_ref() {
-            Artifact::Vqc(certificate) if self.me.is_some() && self.can_vote(view) => {
-                Some(certificate.leader().clone())
-            }
-            _ => None,
         };
-        Some(Exit { proof, rescue })
+        self.undecided(certificate.view())
+            .then(|| certificate.leader())
     }
 
     /// Returns the next certificate to forward: the earliest unforwarded V-QC or nullification of
     /// the lowest view that can forward one, by cohort.
     ///
+    /// Only `current`, the views this node left through an exit of their own, and the `target` view
+    /// qualify. A certificate of any other later view moves nobody yet, and one of a skipped view
+    /// only repairs this node's own evidence, so both stay records.
+    ///
     /// A view's certificate scan runs here, once per change of the view, and only for views up
     /// to the first that can forward each kind.
-    pub(crate) fn next_forward(&mut self) -> Option<Arc<Artifact<S, D>>> {
-        let vqc_views = self.forwardable_vqcs.iter().copied().collect::<Vec<_>>();
+    pub(crate) fn next_forward(
+        &mut self,
+        current: View,
+        target: Option<View>,
+    ) -> Option<Arc<Artifact<S, D>>> {
+        let views = |forwardable: &BTreeSet<View>| {
+            let target = target.filter(|view| *view > current && forwardable.contains(view));
+            forwardable
+                .range(..=current)
+                .copied()
+                .filter(|view| {
+                    *view == current
+                        || self.vqc_forwarded(*view)
+                        || self.nullification_forwarded(*view)
+                })
+                .chain(target)
+                .collect::<Vec<_>>()
+        };
+        let vqc_views = views(&self.forwardable_vqcs);
+        let nullification_views = views(&self.forwardable_nullifications);
         let vqc = vqc_views
             .into_iter()
             .find_map(|view| self.scanned_candidates(view).vqc.clone());
-        let nullification_views = self
-            .forwardable_nullifications
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
         let nullification = nullification_views
             .into_iter()
             .find_map(|view| self.scanned_candidates(view).nullification.clone());
@@ -125,6 +129,58 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .flatten()
             .min_by_key(|(observation, _)| observation.cohort())
             .map(|(_, artifact)| artifact)
+    }
+
+    /// Returns whether this node holds an exit for `view`, forwarded or not.
+    pub(crate) fn holds_exit(&self, view: View) -> bool {
+        self.vqc_forwarded(view)
+            || self.nullification_forwarded(view)
+            || self.held_exit(view, false, false).is_some()
+    }
+
+    /// Returns the furthest verified exit of a view after the current one. It tells the node that
+    /// the committee left its view behind, and the node may leave through it.
+    pub(crate) fn later_exit(&self) -> Option<&Arc<Artifact<S, D>>> {
+        let parked = self.parked_exit.as_ref().map(|exit| &exit.artifact);
+        let held = self
+            .views
+            .range(self.current.next()..)
+            .rev()
+            .find_map(|(_, entry)| {
+                let vqc = entry.vqc.records.first();
+                let nullification = entry.nullification.records.as_ref();
+                vqc.map(|(_, record)| record.value.arc())
+                    .or_else(|| nullification.map(|(_, record)| record.value.arc()))
+            });
+        parked
+            .into_iter()
+            .chain(held)
+            .max_by_key(|exit| exit.view())
+            .filter(|exit| exit.view() > Some(self.current))
+    }
+
+    /// Returns whether `view` is further ahead than the parked exit.
+    pub(crate) fn beyond_parked(&self, view: View) -> bool {
+        self.parked_exit
+            .as_ref()
+            .is_none_or(|parked| parked.artifact.view() < Some(view))
+    }
+
+    /// Parks the verified `exit` unless the parked one is as far ahead.
+    pub(crate) fn park(&mut self, exit: ParkedExit<S, D>) {
+        if exit
+            .artifact
+            .view()
+            .is_some_and(|view| self.beyond_parked(view))
+        {
+            self.parked_exit = Some(exit);
+        }
+    }
+
+    /// Takes the parked exit once the node reached its view.
+    pub(crate) fn take_parked(&mut self) -> Option<ParkedExit<S, D>> {
+        self.parked_exit
+            .take_if(|parked| parked.artifact.view() <= Some(self.current))
     }
 
     /// Returns the forwarding candidates of `view`, scanning it if it changed since its last scan.
