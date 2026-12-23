@@ -9,16 +9,16 @@
 use crate::multimmit::{
     machine::durability::SignRequest,
     scheme::Scheme,
-    types::{Artifact, ArtifactId, LeaderBlock, VoteBody},
+    types::{Artifact, LeaderBlock, VoteBody},
 };
 use commonware_cryptography::Digest;
 
-/// Whether this node has left one view, and the proof that exited it.
+/// Whether this node has left one view.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ViewTransition<D: Digest> {
+pub(crate) enum ViewTransition {
     #[default]
     Active,
-    Exited(ArtifactId<D>),
+    Exited,
 }
 
 /// This node's voting choice in one view.
@@ -56,13 +56,12 @@ enum SlotInput<S: Scheme, D: Digest> {
     Vote(VoteBody<D>),
     NoVote,
     Nullify,
-    Exit(ArtifactId<D>),
 }
 
 /// The local choices for one retained view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ViewSlotSnapshot<S: Scheme, D: Digest> {
-    pub(crate) transition: ViewTransition<D>,
+    pub(crate) transition: ViewTransition,
     pub(crate) stance: ViewStance<D>,
     pub(crate) nullification: ViewNullification,
     pub(crate) proposal: Option<LeaderBlock<S, D>>,
@@ -83,10 +82,9 @@ impl<S: Scheme, D: Digest> ViewSlotSnapshot<S, D> {
     /// Applies one input and returns whether the slot changed.
     ///
     /// Repeating an earlier choice changes nothing. Proposing, voting and abstaining require an
-    /// active view. A nullify after the view exited changes nothing, and the first exit proof is
-    /// kept.
+    /// active view. A nullify after the view exited changes nothing.
     fn apply(&mut self, input: SlotInput<S, D>) -> Result<bool, SlotError> {
-        let active = matches!(self.transition, ViewTransition::Active);
+        let active = !self.exited();
         match input {
             SlotInput::Propose(block) => match &self.proposal {
                 Some(existing) if *existing == block => Ok(false),
@@ -122,12 +120,6 @@ impl<S: Scheme, D: Digest> ViewSlotSnapshot<S, D> {
                     self.nullification = ViewNullification::Signed;
                 }
                 Ok(changed)
-            }
-            SlotInput::Exit(proof) => {
-                if active {
-                    self.transition = ViewTransition::Exited(proof);
-                }
-                Ok(active)
             }
         }
     }
@@ -167,9 +159,9 @@ impl<S: Scheme, D: Digest> ViewSlotSnapshot<S, D> {
         }
     }
 
-    /// Records the proof that exited the view, keeping the first one.
-    pub(crate) fn observe_exit(&mut self, proof: ArtifactId<D>) -> bool {
-        matches!(self.apply(SlotInput::Exit(proof)), Ok(true))
+    /// Records that this node exited the view.
+    pub(crate) const fn observe_exit(&mut self) {
+        self.transition = ViewTransition::Exited;
     }
 
     /// Returns the vote this node cast, if any.
@@ -180,9 +172,14 @@ impl<S: Scheme, D: Digest> ViewSlotSnapshot<S, D> {
         }
     }
 
+    /// Returns whether this node exited the view.
+    pub(crate) const fn exited(&self) -> bool {
+        matches!(self.transition, ViewTransition::Exited)
+    }
+
     /// Returns whether this node may still vote, abstain or time out in the view.
     pub(crate) const fn can_vote(&self) -> bool {
-        matches!(self.transition, ViewTransition::Active)
+        !self.exited()
             && matches!(self.stance, ViewStance::Unchosen)
             && matches!(self.nullification, ViewNullification::Unsigned)
     }
@@ -218,7 +215,6 @@ mod tests {
         },
         mocks::FnDsa,
     };
-    use commonware_cryptography::{Hasher, Sha256};
 
     #[test]
     fn slot_transition_table_is_exhaustive() {
@@ -227,8 +223,6 @@ mod tests {
         let other_block = leader(&machine, 2);
         let body = view_vote(&machine, &block, 0).body().clone();
         let other_body = view_vote(&machine, &other_block, 0).body().clone();
-        let proof = ArtifactId::new(Sha256::hash(&[b"exit"]));
-        let other_proof = ArtifactId::new(Sha256::hash(&[b"other exit"]));
         let inputs = [
             SlotInput::Propose(block.clone()),
             SlotInput::Propose(other_block),
@@ -236,14 +230,12 @@ mod tests {
             SlotInput::Vote(other_body),
             SlotInput::NoVote,
             SlotInput::Nullify,
-            SlotInput::Exit(proof),
-            SlotInput::Exit(other_proof),
         ];
 
         // Apply every input to every combination of slot fields and check each result against
         // the rule that allows it.
         let mut cases = 0;
-        for transition in [ViewTransition::Active, ViewTransition::Exited(proof)] {
+        for transition in [ViewTransition::Active, ViewTransition::Exited] {
             for stance in [
                 ViewStance::Unchosen,
                 ViewStance::Voted(body.clone()),
@@ -317,11 +309,6 @@ mod tests {
                                 (SlotInput::Nullify, Ok(false)) => {
                                     assert!(!active || nullification == ViewNullification::Signed);
                                 }
-                                (SlotInput::Exit(proof), Ok(true)) => {
-                                    assert!(active);
-                                    expected.transition = ViewTransition::Exited(*proof);
-                                }
-                                (SlotInput::Exit(_), Ok(false)) => assert!(!active),
                                 (input, result) => {
                                     panic!("transitions must match a rule: {input:?} -> {result:?}")
                                 }
@@ -333,7 +320,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 192);
+        assert_eq!(cases, 144);
     }
 
     #[test]

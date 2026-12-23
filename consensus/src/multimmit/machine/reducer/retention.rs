@@ -12,7 +12,7 @@ use crate::{
             artifact::Dependency,
             durability::{ReplayError, TransitionReason},
             input::StepError,
-            util::{drain_prefix, retire_prefix},
+            util::drain_prefix,
             view::RetireFloors,
         },
         scheme::Scheme,
@@ -228,7 +228,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         for id in forwarded {
             self.release_durable_artifact(id)?;
         }
-        retire_prefix(&mut self.durable.state.exits, |view| *view <= floor);
+        self.durable
+            .state
+            .nullified_exits
+            .retain(|view| *view > floor);
 
         self.retire_view_history()?;
         self.forget_retired_artifacts()

@@ -709,7 +709,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .find(|artifact| artifact.id::<H>() == proof_id)
             .cloned()
             .ok_or(reject(TransitionReason::Exit))?;
-        ensure!(!self.durable.state.exits.contains_key(&view), Exit);
         let next = view
             .get()
             .checked_add(1)
@@ -740,14 +739,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         == Some(view.get()),
                     Exit
                 );
+                self.durable.state.nullified_exits.insert(view);
                 self.durable.state.proposal_nullified_through = view;
                 let anchor = self.durable.state.proposal_anchor_view();
                 self.views.restore_proposal_frontier(anchor, view);
             }
             _ => return Err(reject(TransitionReason::ArtifactKind)),
         }
-        self.durable.state.exits.insert(view, proof);
-        self.views.observe_exit(view, proof_id);
+        self.views.observe_exit(view);
         self.durable.state.view = next;
         self.release_future_through(next);
         self.compact_view_history(floor)

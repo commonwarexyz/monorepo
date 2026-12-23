@@ -301,14 +301,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// serves it, so publishing its own messages for the view helps no peer.
     fn view_nullified(&self, view: View, successor: Successor) -> bool {
         matches!(successor, Successor::Advance { exited, nullified: true, .. } if exited == view)
-            || matches!(
-                self.durable
-                    .state
-                    .exits
-                    .get(&view)
-                    .map(|proof| proof.as_ref()),
-                Some(Artifact::Nullification(_))
-            )
+            || self.durable.state.nullified_exits.contains(&view)
     }
 
     /// Returns the discharges of `publication`'s outstanding items, in item order, or `None`

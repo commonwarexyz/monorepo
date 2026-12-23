@@ -65,4 +65,4 @@ pub(crate) use state::{DurableState, OrdinaryCarry, ProducedCarry};
 /// Durable event and snapshot schema version.
 ///
 /// This version is independent of the network wire version.
-pub(crate) const DURABILITY_SCHEMA_VERSION: u8 = 1;
+pub(crate) const DURABILITY_SCHEMA_VERSION: u8 = 2;

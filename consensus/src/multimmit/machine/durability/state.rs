@@ -18,7 +18,10 @@ use crate::{
     types::{Height, View},
 };
 use commonware_cryptography::{Digest, Hasher};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// The part of durable state that holds a retained artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +34,6 @@ pub(crate) enum Holder {
     ProposalAnchor,
     /// A forwarded exit certificate.
     Forwarded,
-    /// The proof a view was exited with.
-    Exit,
     /// A queued publication.
     Outbox,
     /// A reserved signing request.
@@ -259,12 +260,14 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) signing_reservations: BTreeMap<EffectId, SignEffect<S, D>>,
     /// Publications waiting for the durable fact that discharges them.
     pub(in crate::multimmit::machine) outbox: BTreeMap<EffectId, OutboxEntry<S, D>>,
-    /// The V-QC forwarded for each view.
+    /// The V-QC forwarded for each view. Signing a proposal on another V-QC of the view replaces
+    /// it.
     pub(in crate::multimmit::machine) forwarded_vqcs: BTreeMap<View, Arc<Artifact<S, D>>>,
     /// The nullification forwarded for each view.
     pub(in crate::multimmit::machine) forwarded_nullifications: BTreeMap<View, Arc<Artifact<S, D>>>,
-    /// The certificate each view was exited with.
-    pub(in crate::multimmit::machine) exits: BTreeMap<View, Arc<Artifact<S, D>>>,
+    /// The retained views this node exited with their forwarded nullification. It exited every
+    /// other view above the retired one and below the current one with its forwarded V-QC.
+    pub(in crate::multimmit::machine) nullified_exits: BTreeSet<View>,
     /// Whether this state belongs only to successor-epoch opening consensus, before predecessor
     /// adoption and before any data-plane activity.
     pub(in crate::multimmit::machine) opening_only: bool,
@@ -297,7 +300,7 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
             outbox: BTreeMap::new(),
             forwarded_vqcs: BTreeMap::new(),
             forwarded_nullifications: BTreeMap::new(),
-            exits: BTreeMap::new(),
+            nullified_exits: BTreeSet::new(),
             opening_only,
             carry: OrdinaryCarry::default(),
         }
@@ -410,9 +413,6 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
         {
             visit(Holder::Forwarded, Retained::Artifact(artifact));
         }
-        for artifact in self.exits.values() {
-            visit(Holder::Exit, Retained::Artifact(artifact));
-        }
         for entry in self.outbox.values() {
             entry
                 .publication
@@ -428,6 +428,13 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
         let mut proofs = Vec::new();
         self.visit_retained(|_, retained| proofs.extend(retained.view_proof()));
         proofs
+    }
+
+    /// Returns the retained views this node exited, oldest first.
+    pub(crate) fn exited(&self) -> impl Iterator<Item = View> + use<S, D> {
+        (self.retired_view.get()..self.view.get())
+            .skip(1)
+            .map(View::new)
     }
 
     /// Returns whether a V-QC for `view` is durably marked forwarded.
@@ -460,17 +467,15 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
 
     /// Counts the artifact cache references durable state holds, per artifact.
     ///
-    /// An exit shares its proof with the forwarded certificate that holds its reference. A block
-    /// awaiting a DA vote holds none, since its signing reservation's slot covers it.
+    /// A block awaiting a DA vote holds none, since its signing reservation's slot covers it.
     pub(crate) fn artifact_references<H: Hasher<Digest = D>>(
         &self,
     ) -> BTreeMap<ArtifactId<D>, usize> {
         let mut references = BTreeMap::new();
-        self.visit_retained(|holder, retained| {
-            if holder == Holder::Exit || matches!(retained, Retained::DaVoteBlock(_)) {
-                return;
+        self.visit_retained(|_, retained| {
+            if !matches!(retained, Retained::DaVoteBlock(_)) {
+                *references.entry(retained.id::<H>()).or_default() += 1;
             }
-            *references.entry(retained.id::<H>()).or_default() += 1;
         });
         references
     }

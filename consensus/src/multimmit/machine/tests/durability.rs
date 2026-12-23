@@ -170,7 +170,6 @@ fn durable_custody_and_references_share_one_retained_set() {
     state
         .forwarded_nullifications
         .insert(View::new(1), Arc::clone(&exit));
-    state.exits.insert(View::new(1), Arc::clone(&exit));
 
     // A proposal carries its block and parent.
     let leader_block = Artifact::LeaderBlock(block);
@@ -199,7 +198,7 @@ fn durable_custody_and_references_share_one_retained_set() {
         ViewProof::Vqc(proof) if proof.as_ref() == &parent
     )));
 
-    // References count the same set, less exits and blocks awaiting a vote.
+    // References count the same set, less blocks awaiting a vote.
     let references = state.artifact_references::<Sha256>();
     assert_eq!(references.get(&leader_block.id::<Sha256>()), Some(&1));
     assert_eq!(references.get(&parent_vqc.id::<Sha256>()), Some(&1));
@@ -1836,8 +1835,10 @@ fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
         symbolic_nullification(&machine, view, 0),
     ));
 
-    // The same certificate is both forwarded and the view's exit proof, held by separate
-    // allocations as it is after a snapshot decode.
+    let id = nullification.id::<Sha256>();
+
+    // The same certificate is both forwarded and held locally, in separate allocations as it is
+    // after a snapshot decode.
     machine
         .durable
         .state
@@ -1846,10 +1847,9 @@ fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
     machine
         .durable
         .state
-        .exits
-        .insert(view, Arc::new(nullification.as_ref().clone()));
+        .local
+        .insert(id, Arc::new(nullification.as_ref().clone()));
 
-    let id = nullification.id::<Sha256>();
     let cut = machine
         .checkpoint_cut()
         .expect("a fresh machine must be quiescent");
@@ -2042,10 +2042,8 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         view,
         view.get(),
     )));
-    exited
-        .forwarded_nullifications
-        .insert(view, Arc::clone(&exit));
-    exited.exits.insert(view, exit);
+    exited.forwarded_nullifications.insert(view, exit);
+    exited.nullified_exits.insert(view);
     exited.view = view.next();
     Machine::<Sha256, FnDsa>::restore(profile, Snapshot::new(epoch, role, exited)).unwrap();
 }
@@ -2258,10 +2256,8 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
         let proof = Arc::new(Artifact::Nullification(symbolic_nullification(
             &machine, view, 0,
         )));
-        state
-            .forwarded_nullifications
-            .insert(view, Arc::clone(&proof));
-        state.exits.insert(view, proof);
+        state.forwarded_nullifications.insert(view, proof);
+        state.nullified_exits.insert(view);
     }
 
     // At view 5 a retention of 2 retires through view 2, one view above the snapshot's floor,
@@ -2281,13 +2277,7 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
     assert_eq!(restored.inspect().view(), View::new(6));
     assert_eq!(restored.retired_view(), View::new(3));
     assert_eq!(
-        restored
-            .durable
-            .state
-            .exits
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
+        restored.durable.state.exited().collect::<Vec<_>>(),
         [View::new(4), View::new(5)]
     );
     assert!(
@@ -2645,18 +2635,16 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     )));
     let mut valid = machine.durable.state.clone();
     valid.view = View::new(2);
-    valid
-        .forwarded_nullifications
-        .insert(View::new(1), Arc::clone(&proof));
-    valid.exits.insert(View::new(1), proof);
+    valid.forwarded_nullifications.insert(View::new(1), proof);
+    valid.nullified_exits.insert(View::new(1));
     let snapshot =
         |state| Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
     Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot(valid.clone())).unwrap();
 
-    // A view zero, a missing exit, or an empty exit map fails.
+    // A view zero, a missing certificate, or an exit through the other certificate fails.
     let mut zero = valid.clone();
     zero.view = View::zero();
-    zero.exits.clear();
+    zero.nullified_exits.clear();
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
@@ -2676,7 +2664,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     );
 
     let mut sparse = valid.clone();
-    sparse.exits.clear();
+    sparse.nullified_exits.clear();
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
@@ -2685,7 +2673,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
         SnapshotReason::Exits
     );
 
-    // An exit for the current view fails as a view error.
+    // An exit of the current view fails.
     let future_proof = Arc::new(Artifact::Nullification(symbolic_nullification(
         &machine,
         View::new(2),
@@ -2693,11 +2681,11 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     )));
     valid
         .forwarded_nullifications
-        .insert(View::new(2), Arc::clone(&future_proof));
-    valid.exits.insert(View::new(2), future_proof);
+        .insert(View::new(2), future_proof);
+    valid.nullified_exits.insert(View::new(2));
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot(valid))),
-        SnapshotReason::View
+        SnapshotReason::Exits
     );
 }
 

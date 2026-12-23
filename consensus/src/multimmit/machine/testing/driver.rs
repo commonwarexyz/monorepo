@@ -396,6 +396,8 @@ pub(in crate::multimmit::machine) struct Driver<H: Hasher, S: Scheme> {
     machine: Machine<H, S>,
     checkpoint: Snapshot<S, H::Digest>,
     journal: Vec<DomainEvent<S, H::Digest>>,
+    /// The newest cut a checkpoint could have stored, with the journal events it covers.
+    cut: Option<(Snapshot<S, H::Digest>, usize)>,
     persistence: BTreeMap<BatchId, PersistJob<S, H::Digest>>,
 }
 
@@ -409,6 +411,7 @@ impl<H: Hasher, S: Scheme> Driver<H, S> {
             machine,
             checkpoint,
             journal: Vec::new(),
+            cut: None,
             persistence: BTreeMap::new(),
         }
     }
@@ -482,14 +485,31 @@ impl<H: Hasher, S: Scheme> Driver<H, S> {
         }
         let step = self.submit(Input::Persisted(job.ack()))?;
         self.persistence.remove(&job.id());
+        if let Some(cut) = self.machine.checkpoint_cut() {
+            self.cut = Some((cut, self.journal.len()));
+        }
         Ok(step)
     }
 
     /// Discards volatile state, silently replays durable state, and requests recovery completion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the newest checkpoint cut and the events after it recover another state than the
+    /// whole journal does.
     pub fn crash_and_restore(&mut self) -> Result<Step<S, H::Digest>, DriverError> {
-        let mut machine = Machine::restore(self.profile.clone(), self.checkpoint.clone())?;
-        for event in &self.journal {
-            machine.replay(event.clone())?;
+        let replay = |checkpoint: &Snapshot<S, H::Digest>, covered| {
+            let mut machine = Machine::<H, S>::restore(self.profile.clone(), checkpoint.clone())?;
+            for event in &self.journal[covered..] {
+                machine.replay(event.clone())?;
+            }
+            Ok::<_, ReplayError>(machine)
+        };
+        let mut machine = replay(&self.checkpoint, 0)?;
+        if let Some((cut, covered)) = &self.cut {
+            let compacted = replay(cut, *covered)?;
+            assert!(compacted.live_snapshot_for_test() == machine.live_snapshot_for_test());
+            machine = compacted;
         }
         self.machine = machine;
         self.persistence.clear();

@@ -849,6 +849,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         )
     }
 
+    /// Checks that the checkpoint this machine would cut now, if any, restores unchanged.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(in crate::multimmit::machine) fn assert_cut_restores(&self) {
+        let Some(cut) = self.checkpoint_cut() else {
+            return;
+        };
+        let restored = Self::restore(self.profile.clone(), cut)
+            .unwrap_or_else(|error| panic!("a checkpoint cut must restore: {error}"));
+        assert!(restored.durable.state == self.durable.state);
+    }
+
     /// Returns the durable transition floor and the retained view proofs, from which the resolver
     /// rebuilds its volatile custody after startup.
     pub(crate) fn resolver_seed(&self) -> (View, Vec<ViewProof<S, H::Digest>>) {

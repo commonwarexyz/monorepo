@@ -480,6 +480,12 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
                 .ok_or(CoreError::SchedulerInvariant)?;
         }
 
+        // An acknowledgement is the only input that can make a checkpoint cut available.
+        #[cfg(any(test, feature = "fuzz"))]
+        if lane == Lane::PersistenceCompletion {
+            self.machine.assert_cut_restores();
+        }
+
         if self.service.remaining_core() == 0 && self.has_pending_inputs() {
             self.yield_required = true;
         }

@@ -537,7 +537,7 @@ heights in Meta before deleting obsolete data.
 
 ### Startup and recovery
 
-1. **Restore the journal.** Open the newest complete version-1 checkpoint, if present, and
+1. **Restore the journal.** Open the newest complete version-2 checkpoint, if present, and
    replay the contiguous suffix. Reject the wrong epoch or profile, noncanonical encodings,
    gaps, conflicting duplicates, invalid retained artifacts, and transitions that violate the
    [invariants](#invariants). Each view advance records its retention floor. Replay uses the
@@ -1027,6 +1027,11 @@ journal                                      |                  |
 checkpoint                                   +--> store and sync --> prune through C
 ```
 
+The snapshot stores each exit and forwarding certificate once. It records which certificate kind
+exited each retained view and takes the certificate from the forwarded ones, so replacing a
+forwarded V-QC cannot leave an exit that names another. Every state at which a cut is possible
+restores unchanged. Test builds check this at each such state the voter reaches.
+
 1. When a checkpoint is due, stop admitting transitions that would stage more events.
    Bounded ingress and private work can continue. Results that require writes wait in
    their reserved completion slots. This lets the prefix drain under continuous load.
@@ -1044,11 +1049,11 @@ A crash before the checkpoint is durable leaves the old checkpoint and journal a
 After the sync, recovery needs only the new checkpoint and the suffix above its cursor.
 Pruning therefore never removes the only durable copy of a required event.
 
-Snapshots and journal events use schema version 1. The snapshot includes the opening phase
-and ordinary choices to carry across epochs. Readers reject unsupported versions, including
-version 0. They enforce encoded size limits before allocation and decoding. Malformed,
-noncanonical, or oversized records fail the open even with a valid checksum. Preserve
-private signing history when upgrading an active validator.
+Snapshots and journal events use schema version 2. The snapshot includes the opening phase and
+ordinary choices to carry across epochs. Readers reject any other version. They enforce encoded
+size limits before allocation and decoding. Malformed, noncanonical, or oversized records fail
+the open even with a valid checksum. Preserve private signing history when upgrading an active
+validator.
 
 ## Async boundaries and correlations
 

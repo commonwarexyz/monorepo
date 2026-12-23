@@ -2196,13 +2196,7 @@ fn view_retention_retires_history_while_finality_stalls() {
         vec![View::new(4), View::new(5)]
     );
     assert_eq!(
-        machine
-            .durable
-            .state
-            .exits
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
+        machine.durable.state.exited().collect::<Vec<_>>(),
         vec![View::new(4), View::new(5)]
     );
     assert!(
@@ -2214,13 +2208,13 @@ fn view_retention_retires_history_while_finality_stalls() {
             .all(|artifact| artifact.view().is_none_or(|view| view > View::new(3)))
     );
 
-    let expected_exits = machine.views.retained_exit_proofs();
+    let expected_exits = machine.views.retained_exits();
 
     // The retired suffix is exactly what the snapshot carries, and it restores unchanged.
     let restored =
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     assert_eq!(restored.durable.state, machine.durable.state);
-    assert_eq!(restored.views.retained_exit_proofs(), expected_exits);
+    assert_eq!(restored.views.retained_exits(), expected_exits);
 }
 
 #[test]

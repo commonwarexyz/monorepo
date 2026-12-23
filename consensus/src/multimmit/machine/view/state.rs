@@ -1,7 +1,5 @@
 //! View state: per-view entries, retirement, and the dispatch of observed facts.
 
-#[cfg(test)]
-use super::slot::ViewTransition;
 use super::{
     certificate::{CertificateScan, ViewCertificateId, ViewCertificateJob},
     claims::{Claim, ClaimIndex, ClaimKind},
@@ -681,9 +679,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         }
     }
 
-    /// Records the proof whose durable transition exited `view`.
-    pub(crate) fn observe_exit(&mut self, view: View, proof: ArtifactId<D>) {
-        self.slot_mut(view).observe_exit(proof);
+    /// Records that a durable transition exited `view`.
+    pub(crate) fn observe_exit(&mut self, view: View) {
+        self.slot_mut(view).observe_exit();
     }
 
     /// Returns whether a V-QC for `view` was forwarded.
@@ -903,14 +901,12 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .sum()
     }
 
-    /// Returns the exit proof of every retained exited view.
-    pub(crate) fn retained_exit_proofs(&self) -> BTreeMap<View, ArtifactId<D>> {
+    /// Returns every retained exited view.
+    pub(crate) fn retained_exits(&self) -> Vec<View> {
         self.views
             .iter()
-            .filter_map(|(view, entry)| match entry.slot.transition {
-                ViewTransition::Exited(proof) => Some((*view, proof)),
-                ViewTransition::Active => None,
-            })
+            .filter(|(_, entry)| entry.slot.exited())
+            .map(|(view, _)| *view)
             .collect()
     }
 

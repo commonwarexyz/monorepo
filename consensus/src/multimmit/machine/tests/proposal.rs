@@ -24,8 +24,8 @@ use crate::{
             reducer::machine::Machine,
             scheduler,
             testing::{
-                CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, Until,
-                VerifyJobExt as _, cohort,
+                CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, SymbolicPersistence,
+                Until, VerifyJobExt as _, cohort,
             },
             view::ViewState,
             vote_body::{VoteBodyProgress, VoteBuild, VoteBuildStats, VoteBuilds},
@@ -400,6 +400,69 @@ fn proposal_frontier_survives_retention_and_restart() {
             Some(SignRequest::LeaderBlock(_))
         )
     }));
+}
+
+/// A leader exits view one with one V-QC and proposes on another, at once or past a nullified
+/// view. The checkpoint after its signature restores.
+#[test]
+fn a_proposal_on_another_vqc_than_the_exit_leaves_a_restorable_checkpoint() {
+    for target in [2, 3].map(View::new) {
+        let me = LeaderSchedule::round_robin(6).unwrap().leader(target);
+        let (mut machine, _) = Harness::builder(Role::Validator(me))
+            .participants(6)
+            .start();
+        let block = leader(&machine, 1);
+        let [first, fuller] = [&[3, 4][..], &[3, 4, 5]].map(|abstaining| {
+            let messages = view_messages(&machine, &block, &[0, 1, 2], abstaining);
+            Artifact::Vqc(vqc(&machine, block.clone(), &messages))
+        });
+        let fuller_id = fuller.id::<Sha256>();
+
+        // Both certificates verify before the view exits, and the first one is forwarded.
+        let jobs = [first, fuller].map(|certificate| observe(&mut machine, certificate));
+        let steps = jobs.map(|job| machine.verify(&job, true, Until::Step).into_capabilities());
+        let mut effects = machine.drain(
+            &mut SymbolicPersistence,
+            steps.into_iter().flatten(),
+            Until::CursorAdvance,
+        );
+        for view in 2..target.get() {
+            let exit = symbolic_nullification(&machine, View::new(view), view);
+            let exit = observe(&mut machine, Artifact::Nullification(exit));
+            let step = machine.verify(&exit, true, Until::CursorAdvance);
+            effects.extend(machine.drain_persisting(step));
+        }
+        assert_eq!(machine.view(), target);
+        let forwarded = &machine.durable.state.forwarded_vqcs[&View::new(1)];
+        assert_ne!(forwarded.id::<Sha256>(), fuller_id);
+        machine.assert_cut_restores();
+
+        // The proposal attaches the V-QC with more messages.
+        let (signing, request) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Capability::Released(job) => match job.request().sign_one() {
+                    Some(SignRequest::LeaderBlock(request)) => {
+                        Some((job.issued(), request.block().clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the leader must reserve its proposal");
+        let signed = SignedLeaderBlock::new(request, attestation(me.get()));
+        let step = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                signing,
+                vec![Arc::new(Artifact::LeaderBlock(signed))],
+            )))
+            .unwrap();
+        machine.drain_persisting(step);
+        let forwarded = &machine.durable.state.forwarded_vqcs[&View::new(1)];
+        assert_eq!(forwarded.id::<Sha256>(), fuller_id);
+        assert!(machine.checkpoint_cut().is_some());
+        machine.assert_cut_restores();
+    }
 }
 
 #[test]
