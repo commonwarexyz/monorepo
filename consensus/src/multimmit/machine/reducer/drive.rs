@@ -96,7 +96,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.apply_finality_outputs(outputs)
     }
 
-    fn apply_finality_outputs(
+    pub(super) fn apply_finality_outputs(
         &mut self,
         outputs: Vec<FinalityOutput<S, H::Digest>>,
     ) -> Result<(), StepError> {

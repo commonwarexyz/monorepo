@@ -746,6 +746,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 );
             }
         }
+
+        // The finality pool tiers hold slots only for pools in use.
+        self.finality.assert_capacity();
         for (id, entry) in &self.store.artifacts {
             if let ArtifactState::Waiting(missing) = &entry.state {
                 assert!(

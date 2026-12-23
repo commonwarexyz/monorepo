@@ -710,6 +710,40 @@ impl<D: Digest> FinalityPoolCapacity<D> {
             primary.observation = primary.observation.min(observation);
         }
     }
+
+    /// Checks that the tiers are within their limits, index each pool once, and hold a slot only
+    /// for a pool that `used` accepts.
+    #[cfg(any(test, feature = "mocks"))]
+    fn assert_consistent(&self, used: impl Fn(&PoolKey<D>) -> bool) {
+        assert!(
+            self.primary_by_owner.len() <= self.primary_limit,
+            "primary pools must fit their tier"
+        );
+        assert!(
+            self.best_effort.len() <= self.best_effort_limit,
+            "best-effort pools must fit their tier"
+        );
+        assert_eq!(
+            self.primary_by_owner.len(),
+            self.primary_by_key.len(),
+            "the primary indexes must name the same pools"
+        );
+        for (owner, primary) in &self.primary_by_owner {
+            assert_eq!(
+                self.primary_by_key.get(&primary.key),
+                Some(owner),
+                "the primary indexes must agree on the owner of {:?}",
+                primary.key
+            );
+        }
+        for key in self.primary_by_key.keys().chain(&self.best_effort) {
+            let tiers = usize::from(self.primary_by_key.contains_key(key))
+                + usize::from(self.best_effort.contains(key))
+                + usize::from(self.pinned.contains(key));
+            assert_eq!(tiers, 1, "pool {key:?} must hold a slot in one tier");
+            assert!(used(key), "pool {key:?} must not hold a slot nothing uses");
+        }
+    }
 }
 
 /// Identifies one L-QC aggregation request within a process generation.
@@ -1511,6 +1545,33 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         })
     }
 
+    /// Emits and removes a parked, already-verified L-QC evicted from the future cache.
+    ///
+    /// Returns `None` if `id` is still pending, already drained, or not an L-QC.
+    pub(super) fn evict_verified_lqc<H: Hasher<Digest = D>>(
+        &mut self,
+        id: ArtifactId<D>,
+    ) -> Result<Option<FinalityOutputs<S, D>>, FinalityError> {
+        let is_valid_lqc = self.claims.get(&id).is_some_and(|claim| {
+            matches!(claim.verdict, ClaimVerdict::Valid)
+                && matches!(claim.artifact.as_ref(), Artifact::Lqc(_))
+        });
+        if !is_valid_lqc {
+            return Ok(None);
+        }
+        let claim = self.claims.remove(&id).expect("checked valid L-QC claim");
+        let owner = claim.owner();
+        let observation = claim.observation;
+        self.remove_claim_order(owner, observation, id);
+        self.reject_finality::<H>(id, &claim.artifact)?;
+        Ok(Some(vec![self.emit_retired_lqc::<H>(
+            id,
+            observation,
+            &claim.artifact,
+            claim.derivations,
+        )]))
+    }
+
     /// Resolves a claim whose artifact failed verification, releasing its reservations.
     pub(super) fn reject_finality_claim<H: Hasher<Digest = D>>(
         &mut self,
@@ -1540,16 +1601,8 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         derivations: Option<CertificateDerivations<S, D>>,
     ) -> Result<FinalityOutputs<S, D>, FinalityError> {
         if matches!(artifact.as_ref(), Artifact::Lqc(_)) && self.is_retired(artifact) {
-            // Diagnostic retention may discard an L-QC claim before verification completes. The
-            // verified certificate remains portable consensus evidence and must still reach the
-            // durable signing-floor transition, and its fact may still advance placement.
-            let fact = self.lqc_fact::<H>(id, artifact, derivations.as_ref());
-            if let Some((fact, proof)) =
-                fact.zip(LqcProof::new(id.certificate(), Arc::clone(artifact)))
-            {
-                self.updates.push(FinalityUpdate::Certified(fact, proof));
-            }
-            return Ok(vec![FinalityOutput::lqc(
+            return Ok(vec![self.emit_retired_lqc::<H>(
+                id,
                 observation,
                 artifact,
                 derivations,
@@ -1563,6 +1616,26 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             profile,
             derivations,
         )
+    }
+
+    /// Records the placement update and output for a verified L-QC whose view has already retired.
+    ///
+    /// Diagnostic retention discards pools and claims through `retired_through`, but a verified
+    /// L-QC remains portable consensus evidence and must still reach the durable signing-floor
+    /// transition and advance placement.
+    fn emit_retired_lqc<H: Hasher<Digest = D>>(
+        &mut self,
+        id: ArtifactId<D>,
+        observation: Observation,
+        artifact: &Arc<Artifact<S, D>>,
+        derivations: Option<CertificateDerivations<S, D>>,
+    ) -> FinalityOutput<S, D> {
+        let fact = self.lqc_fact::<H>(id, artifact, derivations.as_ref());
+        if let Some((fact, proof)) = fact.zip(LqcProof::new(id.certificate(), Arc::clone(artifact)))
+        {
+            self.updates.push(FinalityUpdate::Certified(fact, proof));
+        }
+        FinalityOutput::lqc(observation, artifact, derivations)
     }
 
     /// Returns the finality fact of a verified L-QC, reusing its validation's derivations.
@@ -1926,6 +1999,8 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         self.release_unretained_finality::<H, _>(id, artifact, leader, |key| claim.retains(key))
     }
 
+    /// Releases what `id` claims in every pool `retained` rejects, and the slot of each of those
+    /// pools that nothing uses any longer.
     fn release_unretained_finality<H, F>(
         &mut self,
         id: ArtifactId<D>,
@@ -1945,6 +2020,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             self.release_pool_claim(key, id);
             self.settle_pool::<H>(key)?;
             self.prune(key);
+            self.release_capacity_if_unused(key);
         }
 
         self.for_each_distinct_pool::<H, _>(
@@ -1964,6 +2040,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 }
                 state.settle_pool::<H>(claim.pool)?;
                 state.prune(claim.pool);
+                state.release_capacity_if_unused(claim.pool);
                 Ok(())
             },
         )
@@ -2248,8 +2325,14 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             })
             .collect::<Vec<_>>();
         let mut released_owners = BTreeSet::new();
+        let mut retired_lqcs = Vec::new();
         for (id, observation, owner) in retired_claims {
-            self.claims.remove(&id);
+            if let Some(claim) = self.claims.remove(&id)
+                && matches!(claim.verdict, ClaimVerdict::Valid)
+                && matches!(claim.artifact.as_ref(), Artifact::Lqc(_))
+            {
+                retired_lqcs.push((observation, id, claim));
+            }
             released_owners.insert(owner);
             self.remove_claim_order(owner, observation, id);
         }
@@ -2267,7 +2350,18 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             )
         });
 
-        let mut outputs = Vec::new();
+        if retired_lqcs.len() > 1 {
+            retired_lqcs.sort_by_key(|(observation, id, _)| (*observation, *id));
+        }
+        let mut outputs = Vec::with_capacity(retired_lqcs.len());
+        for (observation, id, claim) in retired_lqcs {
+            outputs.push(self.emit_retired_lqc::<H>(
+                id,
+                observation,
+                &claim.artifact,
+                claim.derivations,
+            ));
+        }
         for owner in released_owners {
             outputs.extend(self.drain_finality_claims::<H>(owner, profile)?);
         }
@@ -2685,12 +2779,26 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
     }
 
     fn release_capacity_if_unused(&mut self, key: PoolKey<D>) {
-        if self.pools.get(&key).is_some_and(|entry| {
-            entry.direct.is_some() || !entry.claims.is_empty() || !entry.pending.is_empty()
-        }) {
+        if self.pool_in_use(key) {
             return;
         }
         self.capacity.release_unfinalized(key);
+    }
+
+    /// Returns whether the pool of `key` holds votes or claims.
+    fn pool_in_use(&self, key: PoolKey<D>) -> bool {
+        self.pools.get(&key).is_some_and(|entry| {
+            entry.direct.is_some() || !entry.claims.is_empty() || !entry.pending.is_empty()
+        })
+    }
+
+    /// Checks that every slot of a bounded pool tier belongs to a pool that holds votes or claims,
+    /// or to an artifact whose verdict is pending.
+    #[cfg(any(test, feature = "mocks"))]
+    pub(crate) fn assert_capacity(&self) {
+        self.capacity.assert_consistent(|key| {
+            self.pool_in_use(*key) || self.claims.values().any(|claim| claim.retains(*key))
+        });
     }
 }
 
