@@ -677,7 +677,6 @@ where
     }
 
     /// Returns the next position.
-    #[cfg(test)]
     pub(crate) const fn next(&self) -> u64 {
         self.next
     }

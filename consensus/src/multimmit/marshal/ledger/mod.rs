@@ -72,7 +72,7 @@ use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
 use requests::Owner;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU16,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -266,6 +266,10 @@ where
 
     mailbox: mpsc::Receiver<Message<H, S, B>>,
     feed: Feed<S, H::Digest>,
+    /// What each batch taken from the feed holds until the proof store makes it durable.
+    storing: VecDeque<feed::Batch>,
+    /// Whether the feed kept L-QCs back for lack of room.
+    feed_waiting: bool,
     deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     requests: mpsc::Receiver<Request<H::Digest>>,
     jobs: Pool<'static, Event<E, H, S, B>>,
@@ -438,6 +442,8 @@ where
             proofs,
             mailbox: inputs.mailbox,
             feed: inputs.feed,
+            storing: VecDeque::new(),
+            feed_waiting: false,
             deliveries: inputs.deliveries,
             requests: inputs.requests,
             jobs: Pool::default(),
@@ -778,6 +784,10 @@ where
                 let indexed = self.proofs.mark_durable(end).map_err(Fatal::from)?;
                 self.on_connected(&indexed.connected);
                 self.on_indexed(&indexed.lqcs);
+                self.settle_feed();
+                if self.feed_waiting {
+                    self.on_feed()?;
+                }
                 self.retry_parked();
             }
             Event::Meta(written) => {
