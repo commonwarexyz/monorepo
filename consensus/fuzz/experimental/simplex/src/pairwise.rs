@@ -239,6 +239,7 @@ fn input(row: &Row) -> FuzzInput {
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     }
 }
 

@@ -3627,6 +3627,7 @@ mod tests {
             certify: CertifyChoice::SingleCancel { target_idx: 1 },
             block_filter: crate::BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
+            sizes_enable: true,
         }
     }
 
@@ -3748,6 +3749,7 @@ mod tests {
                 target_idx: 0,
             },
             reporting: ReporterWiring::Solo,
+            sizes_enable: true,
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

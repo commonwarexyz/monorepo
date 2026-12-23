@@ -380,6 +380,7 @@ fn plan_twins<P: Simplex>(
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     };
     let hook = Hook::plan_marshal(prefix, observer, &mut scratch, true);
     input.raw_bytes = scratch.raw_bytes;
@@ -454,6 +455,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     }
 }
 

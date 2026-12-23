@@ -219,6 +219,7 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
             certify: CertifyChoice::Always,
             block_filter: BlockFilterChoice::None,
             reporting,
+            sizes_enable: true,
             tape,
             raw_bytes,
         },
@@ -982,6 +983,7 @@ mod tests {
                 certify: CertifyChoice::Always,
                 block_filter: BlockFilterChoice::None,
                 reporting: ReporterWiring::Solo,
+                sizes_enable: true,
             },
         }
     }

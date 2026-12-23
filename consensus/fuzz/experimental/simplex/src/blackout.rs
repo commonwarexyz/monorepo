@@ -549,6 +549,7 @@ fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     }
 }
 

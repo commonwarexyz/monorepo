@@ -494,6 +494,9 @@ pub struct FuzzInput {
     /// Per-iteration reporter wiring threaded into every honest engine
     /// the harness spawns.
     pub reporting: ReporterWiring,
+    /// Whether the run may arm fuzzed store and buffer sizes
+    /// ([`sizes::arm`]); `true` on every input that does not draw it.
+    pub sizes_enable: bool,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -787,6 +790,7 @@ impl FuzzInput {
             certify,
             block_filter,
             reporting,
+            sizes_enable: true,
         })
     }
 }
@@ -3932,6 +3936,25 @@ mod tests {
                 assert_eq!(
                     input.degraded_victim,
                     input.configuration.n as usize - 1,
+                    "{polarity:?}: {bytes:?}"
+                );
+            }
+        }
+    }
+
+    /// The positional decoder draws no size gate: every input may arm the
+    /// fuzzed sizes, as every run did before the gate existed.
+    #[test]
+    fn the_decoder_enables_the_fuzzed_sizes() {
+        use rand::Rng as _;
+
+        let mut rng = commonware_utils::test_rng();
+        for polarity in POLARITIES {
+            for len in 0..=64 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                assert!(
+                    decode(&bytes, polarity).sizes_enable,
                     "{polarity:?}: {bytes:?}"
                 );
             }
