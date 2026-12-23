@@ -16,7 +16,7 @@ use super::{
     Ballot, ChainId, Error, Extension, Position, VoteBody,
     bounds::{
         checked_product, checked_sum, encoded_index_sum, encoded_len, encoded_vec,
-        largest_index_width_sum, signers_size,
+        largest_index_width_sum,
     },
 };
 use crate::{
@@ -351,7 +351,7 @@ impl<D: Digest> Tally<D> {
         checked_sum(&[
             checked_product(votes, codec.report_size()?)?,
             encoded_vec(chains, extension)?,
-            signers_size(codec.participants())?,
+            Signers::max_encode_size(u32::try_from(codec.participants()).ok()?),
             encoded_vec(paths, extension)?,
             encoded_len(votes)?,
             checked_product(votes, checked_sum(&[position_deviation, 1])?)?,
