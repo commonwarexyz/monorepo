@@ -334,14 +334,16 @@ impl Grind<'_> {
                         if !simd_any_u8_zero(simd, top, hi_ff, zero) {
                             continue;
                         }
-                        let diff = simd_digit_diff(simd, &out[start..start + words], self.w, target);
+                        let diff =
+                            simd_digit_diff(simd, &out[start..start + words], self.w, target);
                         any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
                         *dst = diff;
                     }
                 } else {
                     for (slot, dst) in diffs.iter_mut().enumerate() {
                         let start = slot * stride;
-                        let diff = simd_digit_diff(simd, &out[start..start + words], self.w, target);
+                        let diff =
+                            simd_digit_diff(simd, &out[start..start + words], self.w, target);
                         any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
                         *dst = diff;
                     }
@@ -2156,7 +2158,7 @@ where
     C: Fn(&[[S::U32; 8]; GROUPS], [[S::U32; 16]; GROUPS]) -> [[S::U32; 8]; GROUPS],
 {
     #[inline(always)]
-    fn new(simd: S, mid_cache: &'c mut Sha256MidCache<[u32; 8]>, compress: C) -> Self {
+    const fn new(simd: S, mid_cache: &'c mut Sha256MidCache<[u32; 8]>, compress: C) -> Self {
         Self {
             simd,
             compress,
@@ -2981,8 +2983,12 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
                     let w2 = extra[i];
                     out64[i] = [w0, w1, w2];
                     out32[2 * i] = simd.u32_load(&[w0 as u32, w1 as u32, w2 as u32, 0]);
-                    out32[2 * i + 1] =
-                        simd.u32_load(&[(w0 >> 32) as u32, (w1 >> 32) as u32, (w2 >> 32) as u32, 0]);
+                    out32[2 * i + 1] = simd.u32_load(&[
+                        (w0 >> 32) as u32,
+                        (w1 >> 32) as u32,
+                        (w2 >> 32) as u32,
+                        0,
+                    ]);
                 }
                 let diff = simd_digit_diff(simd, &out32[..words32], op.w, target);
                 let eq = simd.u32_and(simd.u32_eq(diff, zero32), lane_mask);
@@ -4371,7 +4377,13 @@ mod tests {
                     )
                 },
             );
-            let rem32 = run_gear_lpt(&mut wide, &mut jobs, &mut active, count, SHA256_X32_MIN_LIVE);
+            let rem32 = run_gear_lpt(
+                &mut wide,
+                &mut jobs,
+                &mut active,
+                count,
+                SHA256_X32_MIN_LIVE,
+            );
             assert_eq!(rem32, 16);
             assert_eq!([jobs[active[0]].steps, jobs[active[1]].steps], [32, 32]);
             for &idx in &active[2..rem32] {
@@ -4389,8 +4401,13 @@ mod tests {
                     )
                 },
             );
-            let rem16 =
-                run_gear_lpt(&mut gear16, &mut jobs, &mut active, rem32, SHA256_X16_MIN_LIVE);
+            let rem16 = run_gear_lpt(
+                &mut gear16,
+                &mut jobs,
+                &mut active,
+                rem32,
+                SHA256_X16_MIN_LIVE,
+            );
             assert_eq!(rem16, 2);
             assert_eq!([jobs[active[0]].steps, jobs[active[1]].steps], [16, 16]);
         }

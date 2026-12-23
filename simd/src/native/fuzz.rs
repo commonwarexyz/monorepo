@@ -812,10 +812,9 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
             where
                 S: X86V4C,
             {
-                let vw = simd.u32_rotate_right::<7>(simd.u32_add(
-                    simd.u32_load(&self.w0),
-                    simd.u32_load(&self.w1),
-                ));
+                let vw = simd.u32_rotate_right::<7>(
+                    simd.u32_add(simd.u32_load(&self.w0), simd.u32_load(&self.w1)),
+                );
                 let vl = simd.u64_xor(simd.u64_load(&self.l0), simd.u64_load(&self.l1));
                 let vq = simd.u32x4_add(simd.u32x4_load(&self.q0), simd.u32x4_load(&self.q1));
                 simd.zero_upper();

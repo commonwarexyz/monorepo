@@ -185,10 +185,8 @@ impl<S: X86V4C, const PREFIX: usize> PreparedBlock<S, PREFIX> {
         &self,
         mut blocks: [[S::U32; 16]; GROUPS],
     ) -> [[S::U32; 8]; GROUPS] {
-        for g in 0..GROUPS {
-            for i in 0..PREFIX {
-                blocks[g][i] = self.prefix[i];
-            }
+        for block in &mut blocks {
+            block[..PREFIX].copy_from_slice(&self.prefix);
         }
         let mids = [self.mid; GROUPS];
         let states = [self.state; GROUPS];
@@ -654,8 +652,7 @@ mod tests {
 
     fn check_prepared<S: X86V4C, const PREFIX: usize, const GROUPS: usize>(simd: S) {
         let mid = state(3);
-        let prefix: [u32; PREFIX] =
-            array::from_fn(|i| 0x1357_9bdfu32.wrapping_mul((i + 1) as u32));
+        let prefix: [u32; PREFIX] = array::from_fn(|i| 0x1357_9bdfu32.wrapping_mul((i + 1) as u32));
         let prepared = PreparedBlock::<S, PREFIX>::new(simd, mid, prefix);
 
         // Put mismatched sentinels in blocks[g][..PREFIX] to verify compress overwrites them.

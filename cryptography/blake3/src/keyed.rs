@@ -157,10 +157,7 @@ impl<S: Simd, const PREFIX: usize> KeyedCounterBlocks<S, PREFIX> {
 
     /// Returns the first 64 output bytes per message for `GROUPS` vectors of counter words.
     #[inline(always)]
-    pub fn hash<const GROUPS: usize>(
-        &self,
-        counters: &[S::U32; GROUPS],
-    ) -> [[S::U32; 16]; GROUPS] {
+    pub fn hash<const GROUPS: usize>(&self, counters: &[S::U32; GROUPS]) -> [[S::U32; 16]; GROUPS] {
         self.simd
             .execute(CompressCounter::<S, PREFIX, GROUPS>(self, counters))
     }
@@ -435,7 +432,8 @@ mod tests {
 
     fn compare_counter<S: Simd, const P: usize, const G: usize>(simd: S) {
         let key_words: [u32; 8] = array::from_fn(|i| 0x1122_3344u32.wrapping_mul((i + 1) as u32));
-        let prefix_words: [u32; P] = array::from_fn(|i| 0x5566_7788u32.wrapping_mul((i + 3) as u32));
+        let prefix_words: [u32; P] =
+            array::from_fn(|i| 0x5566_7788u32.wrapping_mul((i + 3) as u32));
         let key_vecs = key_words.map(|w| simd.u32_splat(w));
         let prefix_vecs = prefix_words.map(|w| simd.u32_splat(w));
         let kernel = KeyedCounterBlocks::<S, P>::new(simd, key_vecs, prefix_vecs);
