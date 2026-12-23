@@ -2,7 +2,10 @@
 //!
 //! The impl blocks in this file define shared functionality across all Any QMDB variants.
 
-use super::operation::{Operation, update::Update};
+use super::{
+    batch::MerkleizedBatch,
+    operation::{Operation, update::Update},
+};
 use crate::{
     Context,
     index::Unordered as UnorderedIndex,
@@ -441,8 +444,8 @@ where
     /// operations to be read. Unapplied batches are ignored.
     ///
     /// Only the keys' own operations are read. The neighbor an ordered index reads when a key is
-    /// created or deleted is not, and [Self::prefetch_floor] warms the operations read by raising
-    /// the inactivity floor.
+    /// created or deleted is not, and [Self::prefetch_child_floor] warms the operations read by
+    /// raising the inactivity floor.
     ///
     /// The future does not borrow the database, so it can run alongside any database operation,
     /// and it can be dropped at any point. The first read error ends the prefetch.
@@ -451,10 +454,10 @@ where
     ///
     /// With the built-in [fixed](crate::journal::contiguous::fixed) and
     /// [variable](crate::journal::contiguous::variable) journals, each call to `prefetch`,
-    /// `prefetch_floor`, or `prefetch_neighbors` gets its own page budget, even for the same
-    /// block. Warmed pages are not pinned. Together the calls can warm more pages than Main
-    /// holds, evicting each other's pages before they are read and potentially costing more
-    /// reads than skipping prefetch.
+    /// `prefetch_child_floor`, `prefetch_floor`, or `prefetch_neighbors` gets its own page
+    /// budget, even for the same block. Warmed pages are not pinned. Together the calls can warm
+    /// more pages than Main holds, evicting each other's pages before they are read and
+    /// potentially costing more reads than skipping prefetch.
     /// Warmed pages can also displace Main residents not read since the eviction sweep last
     /// passed them, so prefetching many cold keys evicts the existing working set faster than
     /// reading them on demand would.
@@ -467,10 +470,38 @@ where
         self.log.prefetch(&positions)
     }
 
+    /// Return a future that reads the operations a child of `batch` is likely to read when it
+    /// raises the inactivity floor into the page cache, so merkleizing the child can avoid storage
+    /// I/O.
+    ///
+    /// The child's [walk](crate::qmdb::floor) starts at the floor of `batch`. The operations read
+    /// are those it can pass if the child appends no more operations than `batch` did, including
+    /// the ones superseded by `batch` or by an ancestor this database has not applied. The walk of
+    /// a child that appends more can go further. Otherwise behaves like [Self::prefetch].
+    pub fn prefetch_child_floor(
+        &self,
+        batch: &MerkleizedBatch<F, H, U, S>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
+        // Each operation the walk passes that this database counts as active was superseded by an
+        // operation past the database's tip, or is decided by the walk, which appends at least one
+        // operation for it. The operations past the database's tip therefore bound the count.
+        //
+        //   database's tip                      tip of `batch`
+        //        | unapplied ancestors | `batch` | child, sized as `batch` |
+        //        |<---------- pending ---------->|<------ appended ------->|
+        let bounds = batch.bounds();
+        let pending = (*bounds.tip.size).saturating_sub(*self.log.size());
+        let appended = *bounds.tip.size - *bounds.base.size;
+        let candidates = usize::try_from(pending.saturating_add(appended)).unwrap_or(usize::MAX);
+        self.prefetch_floor(bounds.inactivity_floor, candidates)
+    }
+
     /// Return a future that reads the first `candidates` operations at or above `floor` that this
     /// database counts as active, and possibly the inactive operations between them, into the page
     /// cache, so a later batch can raise the floor without storage I/O. A `floor` below the
-    /// inactivity floor reads from the inactivity floor.
+    /// inactivity floor reads from the inactivity floor. For a child of a merkleized batch,
+    /// [Self::prefetch_child_floor] chooses both.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
     /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
