@@ -832,10 +832,14 @@ struct VoteRecord<S: Scheme, D: Digest> {
 
 /// Unverified vote claims and authenticated votes not yet settled into a pool, in arrival
 /// order.
+///
+/// Certificates repeat votes without end, so a pool keeps one record of each vote: its earliest
+/// observation, with the signer's own artifact once a copy brings it. Two different votes prove the
+/// signer faulty, so a third is not kept.
 pub(super) struct PendingPool<S: Scheme, D: Digest> {
     claims: BTreeMap<Participant, BTreeMap<ArtifactId<D>, Observation>>,
     claim_order: BTreeSet<(Observation, Participant, ArtifactId<D>)>,
-    candidates: BTreeMap<Participant, BTreeMap<ArtifactId<D>, VoteRecord<S, D>>>,
+    candidates: BTreeMap<Participant, Vec<VoteRecord<S, D>>>,
     candidate_order: BTreeSet<(Observation, Participant, ArtifactId<D>)>,
 }
 
@@ -872,65 +876,49 @@ impl<S: Scheme, D: Digest> PendingPool<S, D> {
     }
 
     fn insert_candidate(&mut self, signer: Participant, candidate: VoteRecord<S, D>) {
-        let candidates = self.candidates.entry(signer).or_default();
-        if let Some(previous) = candidates.get(&candidate.id) {
-            if previous.observation <= candidate.observation {
-                return;
+        let held = self.candidates.entry(signer).or_default();
+        if let Some(same) = held.iter_mut().find(|held| held.body == candidate.body) {
+            if same.artifact.is_none() {
+                same.artifact = candidate.artifact;
             }
-            self.candidate_order
-                .remove(&(previous.observation, signer, candidate.id));
+            if candidate.observation < same.observation {
+                self.candidate_order
+                    .remove(&(same.observation, signer, same.id));
+                same.observation = candidate.observation;
+                same.id = candidate.id;
+                self.candidate_order
+                    .insert((same.observation, signer, same.id));
+            }
+            return;
+        }
+        if held.len() == 2 {
+            return;
         }
         self.candidate_order
             .insert((candidate.observation, signer, candidate.id));
-        candidates.insert(candidate.id, candidate);
+        held.push(candidate);
     }
 
-    fn remove_candidate(&mut self, signer: Participant, id: ArtifactId<D>) {
-        let Some(candidates) = self.candidates.get_mut(&signer) else {
-            return;
-        };
-        if let Some(candidate) = candidates.remove(&id) {
-            self.candidate_order
-                .remove(&(candidate.observation, signer, id));
-        }
-        if candidates.is_empty() {
-            self.candidates.remove(&signer);
-        }
-    }
-
-    fn pop_candidate(
+    fn take_candidate(
         &mut self,
         signer: Participant,
         id: ArtifactId<D>,
     ) -> Option<VoteRecord<S, D>> {
-        let candidates = self.candidates.get_mut(&signer)?;
-        let selected = candidates.remove(&id)?;
-        self.candidate_order
-            .remove(&(selected.observation, signer, id));
-        if candidates.is_empty() {
+        let held = self.candidates.get_mut(&signer)?;
+        let index = held.iter().position(|candidate| candidate.id == id)?;
+        let candidate = held.swap_remove(index);
+        if held.is_empty() {
             self.candidates.remove(&signer);
         }
-        Some(selected)
-    }
-
-    fn witness(&self, signer: Participant, body: &VoteBody<D>) -> Option<Held<VoteKind, S, D>> {
-        self.candidates
-            .get(&signer)?
-            .values()
-            .find_map(|candidate| {
-                if candidate.body != *body {
-                    return None;
-                }
-                candidate.artifact.clone()
-            })
+        self.candidate_order
+            .remove(&(candidate.observation, signer, id));
+        Some(candidate)
     }
 
     fn clear_signer(&mut self, signer: Participant) {
-        if let Some(candidates) = self.candidates.remove(&signer) {
-            for (candidate_id, candidate) in candidates {
-                self.candidate_order
-                    .remove(&(candidate.observation, signer, candidate_id));
-            }
+        for candidate in self.candidates.remove(&signer).unwrap_or_default() {
+            self.candidate_order
+                .remove(&(candidate.observation, signer, candidate.id));
         }
         if let Some(claims) = self.claims.remove(&signer) {
             for (claim_id, observation) in claims {
@@ -1007,15 +995,12 @@ struct DirectPool<S: Scheme, D: Digest> {
     extractor: PoolExtractor<D>,
     /// The pool's lifecycle phase.
     phase: PoolPhase<S, D>,
-    /// The artifacts that carried the leader block.
-    sources: BTreeSet<ArtifactId<D>>,
 }
 
 impl<S: Scheme, D: Digest> DirectPool<S, D> {
     fn new<H: Hasher<Digest = D>>(
         leader: LeaderBlock<S, D>,
         observation: Observation,
-        source: ArtifactId<D>,
         config: CodecConfig,
     ) -> Result<Self, FinalityError> {
         let extractor =
@@ -1027,7 +1012,6 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
             signers: Vec::with_capacity(config.view_quorum()),
             extractor,
             phase: PoolPhase::Collecting { certified: false },
-            sources: BTreeSet::from([source]),
         })
     }
 
@@ -1862,7 +1846,6 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 return Ok(());
             }
             self.release_pool_claim(key, id);
-            self.remove_source(key, id);
             self.settle_pool::<H>(key)?;
             self.prune(key);
         }
@@ -1880,7 +1863,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             |state, claim| {
                 if let Some(entry) = state.pools.get_mut(&claim.pool) {
                     entry.pending.remove_claim(claim.signer, id);
-                    entry.pending.remove_candidate(claim.signer, id);
+                    entry.pending.take_candidate(claim.signer, id);
                 }
                 state.settle_pool::<H>(claim.pool)?;
                 state.prune(claim.pool);
@@ -2232,12 +2215,11 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             // The pool key binds the leader's digest, which commits to its whole encoding.
             debug_assert!(super::util::same_encoding(&pool.leader, leader));
             pool.leader_observation = pool.leader_observation.min(observation);
-            pool.sources.insert(source);
             self.release_pool_claim(key, source);
             return Ok(());
         }
 
-        let direct = DirectPool::new::<H>(leader.clone(), observation, source, self.config)?;
+        let direct = DirectPool::new::<H>(leader.clone(), observation, self.config)?;
         let entry = self.pools.entry(key).or_default();
         entry.direct = Some(Box::new(direct));
         entry.claims.remove(&source);
@@ -2338,9 +2320,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 artifact: None,
             },
         );
-        if entry.direct.is_some() {
-            entry.claims.remove(&id);
-        }
+        entry.claims.remove(&id);
         self.settle_pool::<H>(key)
     }
 
@@ -2467,8 +2447,8 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 break;
             }
             let (_, signer, id) = next;
-            let mut candidate = pending
-                .pop_candidate(signer, id)
+            let candidate = pending
+                .take_candidate(signer, id)
                 .expect("the candidate must exist, as checked above");
             let signer_index = usize::from(signer);
             let selected = pool
@@ -2484,9 +2464,6 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 _ => {}
             }
             let witnessing = selected.is_some();
-            if candidate.artifact.is_none() {
-                candidate.artifact = pending.witness(signer, &candidate.body);
-            }
             if witnessing {
                 if let Some(witness) = candidate.artifact {
                     pool.votes[signer_index]
@@ -2591,33 +2568,12 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         }
     }
 
-    fn remove_source(&mut self, key: PoolKey<D>, source: ArtifactId<D>) {
-        let remove = self.direct_pool_mut(key).is_some_and(|pool| {
-            pool.sources.remove(&source);
-            pool.sources.is_empty() && !pool.holds_evidence()
-        });
-        if remove {
-            self.remove_direct_pool(key);
-        }
-    }
-
     fn direct_pool(&self, key: PoolKey<D>) -> Option<&DirectPool<S, D>> {
         self.pools.get(&key)?.direct.as_deref()
     }
 
     fn direct_pool_mut(&mut self, key: PoolKey<D>) -> Option<&mut DirectPool<S, D>> {
         self.pools.get_mut(&key)?.direct.as_deref_mut()
-    }
-
-    fn remove_direct_pool(&mut self, key: PoolKey<D>) {
-        let Some(entry) = self.pools.get_mut(&key) else {
-            return;
-        };
-        entry.direct = None;
-        if entry.certified.is_none() && entry.claims.is_empty() {
-            self.capacity.release_unfinalized(key);
-        }
-        self.prune(key);
     }
 
     /// Returns whether the pool of `key` holds finality evidence or owes an L-QC.
@@ -2658,6 +2614,16 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
     /// Returns the number of retained finality proofs, zero or one.
     pub(crate) fn retained_finality_proofs(&self) -> usize {
         usize::from(self.proof.is_some())
+    }
+
+    /// Returns how many claims and pending votes the pools hold.
+    pub(crate) fn retained_votes(&self) -> usize {
+        let held = self.pools.values().map(|entry| {
+            entry.claims.len()
+                + entry.pending.candidate_order.len()
+                + entry.pending.claim_order.len()
+        });
+        held.sum::<usize>() + self.claims.len()
     }
 
     /// Returns how many pools retain any state.

@@ -969,7 +969,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                     .is_some_and(|entry| entry.nullification.assembled)
                 && !self
                     .entry(view)
-                    .and_then(|entry| entry.nullification.records.first())
+                    .and_then(|entry| entry.nullification.records.as_ref())
                     .is_some_and(|(_, record)| {
                         record.observation.cohort() < prepared.observation.cohort()
                     })

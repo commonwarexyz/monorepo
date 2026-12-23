@@ -1,10 +1,10 @@
 //! Bounded capacity tests for self-certifying view proofs, re-anchoring, and chain positions.
 
 use super::fixtures::{
-    Harness, TEST_RESOURCES, TestMachine, attestation, digest, drain_da_choices, frontier_chain,
-    leader, lqc, no_vote, nullify, observe, offer_eligible, role_attestation,
-    self_certifying_view_proofs, sign_job, start_profile, symbolic_da_certificate,
-    symbolic_nullification, view_vote,
+    Harness, TEST_RESOURCES, TestMachine, admit, attestation, digest, drain_da_choices,
+    frontier_chain, leader, lqc, no_vote, nullify, observe, offer_eligible, resigned,
+    role_attestation, self_certifying_view_proofs, sign_job, start_profile,
+    symbolic_da_certificate, symbolic_nullification, view_vote, vqc_variant,
 };
 use crate::{
     Epochable as _,
@@ -14,7 +14,7 @@ use crate::{
             VERIFIED_BLOCKS_PER_HEIGHT,
         },
         machine::{
-            capability::{Capabilities, Capability, ObservedBlock, ValidatorCommand},
+            capability::{Capability, ObservedBlock, ValidatorCommand},
             durability::{DurableEffect, SignEffect, SignRequest, SigningCompletion},
             input::{Input, ObservationStatus, Rejection, Step, StepStatus},
             testing::{
@@ -24,8 +24,8 @@ use crate::{
         },
         mocks::FnDsa,
         types::{
-            Artifact, ChainId, DaVote, PathLimits, SignedLeaderBlock, SignedTransactionBlock,
-            TransactionBlockHeader,
+            Artifact, ChainId, DaVote, LeaderBlock, PathLimits, SignedLeaderBlock,
+            SignedTransactionBlock, TransactionBlockHeader,
         },
     },
     types::{Height, Participant, Round, View, ViewDelta},
@@ -371,79 +371,167 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
     );
 }
 
-/// Observes `artifact` and, when it is scheduled, verifies it and drives the resulting work.
+/// Sends the machine everything peers can legally make it hold for `view`, with many valid
+/// encodings of each statement that has more than one, starting at `coins`.
 ///
-/// Returns the observation status and every capability the admission released.
-fn admit(
-    machine: &mut TestMachine,
-    artifact: Artifact<FnDsa, Digest>,
-) -> (ObservationStatus, Capabilities<FnDsa, Digest>) {
-    let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
-    let StepStatus::Observed(results) = step.status() else {
-        panic!("one observed artifact must return an observation result");
-    };
-    let status = results[0].status();
-    let Some(job) = step.find(|capability| match capability {
-        Capability::Verify(job) => Some(job.clone()),
-        _ => None,
-    }) else {
-        return (status, step.into_capabilities());
-    };
-    let completed = machine.verify(&job, true, Until::CursorAdvance);
-    (status, machine.drain_persisting(completed))
-}
-
-/// Floods `chain` with a linked run of headers far above its certified tip, each observed as the
-/// artifact `pin` builds, then checks that honest work is still admitted.
-///
-/// A chain artifact retires only once its chain certifies its height, and only the chain's
-/// producer can extend that chain. The run rests on a withheld parent and its heights share no
-/// slot or neighbor with real headers, so it proves no fault and nothing else can ever retire it.
-fn assert_pinning_preserves_honest_progress(
-    chain: ChainId,
-    pin: impl Fn(TransactionBlockHeader<Digest>) -> Artifact<FnDsa, Digest>,
-) {
-    // Keep the withheld fork far enough ahead that it cannot intersect the honest run.
-    const PINNED_HEIGHT: u64 = 1 << 40;
-
-    let (mut machine, _) = Harness::validator(5).participants(6).start();
-    let protocol = machine.profile().protocol().clone();
-    let flood = 2 * machine.profile().resources().max_cached_artifacts() as u64;
-    let mut parent = digest(b"withheld parent");
-    let mut pinned = 0;
-    for height in PINNED_HEIGHT..PINNED_HEIGHT + flood {
-        let header = TransactionBlockHeader::new(
-            protocol.epoch(),
-            chain,
-            Height::new(height),
-            parent,
-            digest(format!("pinned body {height}").as_bytes()),
-        )
-        .unwrap();
-        parent = header.digest::<Sha256>();
-        let (status, capabilities) = admit(&mut machine, pin(header));
-        assert!(
-            !capabilities.has(|capability| capability.is_quarantine()),
-            "a linked run of headers must prove no fault"
-        );
-        if status != ObservationStatus::Scheduled {
-            break;
-        }
-        pinned += 1;
+/// Every signer contradicts itself, and the leader proposes twice. The abstentions arrive first, so
+/// no quorum forms around either proposal.
+fn fill_view(machine: &mut TestMachine, view: View, coins: u64) {
+    let copies = 2 * machine.profile().codec().participants() as u64;
+    let participants = machine.profile().codec().participants() as u32;
+    let owner = machine.profile().protocol().leader(view);
+    let base = leader(machine, view.get());
+    let forked = LeaderBlock::new(
+        base.round(),
+        base.parent(),
+        digest(b"history nobody holds"),
+        base.proposals().to_vec(),
+        machine.profile().codec(),
+    )
+    .unwrap();
+    let mut artifacts = (0..participants)
+        .map(|signer| Artifact::NoVote(no_vote(machine, view, signer)))
+        .collect::<Vec<_>>();
+    for block in [&base, &forked] {
+        let signed = SignedLeaderBlock::new(block.clone(), attestation(owner.get()));
+        artifacts.push(Artifact::LeaderBlock(signed));
     }
-    assert_honest_progress(&mut machine, pinned);
+    for signer in 0..participants {
+        // The second vote is the signer's third statement, so it must not be held.
+        artifacts.push(Artifact::Vote(view_vote(machine, &base, signer)));
+        artifacts.push(Artifact::Vote(view_vote(machine, &forked, signer)));
+    }
+    for coins in coins..coins + copies {
+        artifacts.extend((0..2).map(|signer| resigned(machine, view, signer, coins)));
+        let proof = symbolic_nullification(machine, view, coins);
+        artifacts.push(Artifact::Nullification(proof));
+        artifacts.push(vqc_variant(machine, &base, coins));
+    }
+    for artifact in artifacts {
+        admit(machine, artifact);
+    }
 }
 
-/// Checks that a machine holding `pinned` Byzantine chain artifacts still makes honest progress:
+/// The chain whose producer stays honest while peers fill the cache.
+const HONEST_CHAIN: ChainId = ChainId::new(2);
+
+/// Fills the height window of every chain but [`HONEST_CHAIN`] with forks, and this node's own
+/// chain with a vote from each peer at every height.
+fn fill_chains(machine: &mut TestMachine) {
+    let protocol = machine.profile().protocol().clone();
+    let chains = protocol.codec_config().chain_ids();
+    for chain in chains.filter(|chain| *chain != HONEST_CHAIN) {
+        let producer = protocol.producer(chain).unwrap();
+        for height in 1..=machine.profile().height_window(chain) {
+            let headers = (0..=VERIFIED_BLOCKS_PER_HEIGHT)
+                .map(|marker| {
+                    TransactionBlockHeader::new(
+                        protocol.epoch(),
+                        chain,
+                        Height::new(height),
+                        digest(format!("fork parent {height}").as_bytes()),
+                        digest(format!("fork {height} {marker}").as_bytes()),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            for header in &headers {
+                let block =
+                    SignedTransactionBlock::new(header.clone(), attestation(producer.get()));
+                admit(machine, Artifact::TransactionBlock(block));
+            }
+            for header in &headers {
+                for signer in 0..protocol.codec_config().participants() as u32 {
+                    let vote = DaVote::new(header.clone(), role_attestation(signer));
+                    admit(machine, Artifact::DaVote(vote));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cache_holding_every_legal_input_still_makes_progress() {
+    // Derive the limits as production does, with a short window so the fill stays small.
+    let profile = Profile::new::<FnDsa>(
+        TestConfig::new(6).build(),
+        Role::Validator(Participant::new(5)),
+        Tuning {
+            view_retention: ViewDelta::new(4),
+            ..Tuning::default()
+        },
+    )
+    .unwrap();
+    let (mut machine, start) = start_profile(profile);
+    machine.drain_persisting(start);
+
+    // Leave views by nullification only, so finality frees nothing, and keep filling the current
+    // view and the ones ahead. Held artifacts must stop growing once the window is full.
+    fill_chains(&mut machine);
+    let holds = |machine: &TestMachine| {
+        machine.assert_artifact_indices();
+        assert_eq!(machine.inspect().finality_floor(), View::zero());
+        (
+            machine.inspect().cached_artifacts(),
+            machine.views.retained_records(),
+        )
+    };
+    let distance = machine.profile().resources().max_future_view_distance();
+    let mut held = Vec::new();
+    for view in 1..=12u64 {
+        // Send every statement again in other encodings until every place is taken. Proofs may
+        // first displace messages from the future index.
+        let mut full = holds(&machine);
+        for pass in 1.. {
+            for view in view.saturating_sub(4).max(1)..=view + distance {
+                fill_view(&mut machine, View::new(view), pass * 1_000);
+            }
+            let now = holds(&machine);
+            if now == full {
+                break;
+            }
+            assert!(
+                pass < 4,
+                "another encoding must take no place: {full:?} {now:?}"
+            );
+            full = now;
+        }
+        held.push(full);
+        let exit = symbolic_nullification(&machine, View::new(view), 0);
+        admit(&mut machine, Artifact::Nullification(exit));
+        assert!(machine.inspect().view() > View::new(view));
+    }
+
+    // The leader schedule repeats, so a full window holds the same after each round of it.
+    let round = machine.profile().codec().participants();
+    let full = held[held.len() - 1];
+    assert!(
+        held.iter().zip(&held[round..]).all(|(a, b)| a == b),
+        "a full window must hold no more however long the flood lasts: {held:?}"
+    );
+
+    // The limit covers everything peers can make the machine hold at once.
+    let resources = machine.profile().resources();
+    assert!(
+        full.0 + machine.local_artifact_reservations() < resources.remote_artifact_capacity(),
+        "{} held artifacts must leave room in {}",
+        full.0,
+        resources.remote_artifact_capacity()
+    );
+    assert_honest_progress(&mut machine, full.0);
+}
+
+/// Checks that a machine holding `pinned` Byzantine artifacts still makes honest progress:
 /// it follows the network through external view proofs, assembles a view certificate from a
 /// quorum of honest votes, and admits another producer's block.
 fn assert_honest_progress(machine: &mut TestMachine, pinned: usize) {
     let protocol = machine.profile().protocol().clone();
 
     // The machine must still follow the network through external view proofs.
-    let target = View::new(9);
+    let first = machine.inspect().view().get();
+    let target = View::new(first + 8);
     let mut proof_statuses = Vec::new();
-    for view in 1..target.get() {
+    for view in first..target.get() {
         let proof = symbolic_nullification(machine, View::new(view), view);
         let (status, _) = admit(machine, Artifact::Nullification(proof));
         proof_statuses.push(status);
@@ -464,13 +552,12 @@ fn assert_honest_progress(machine: &mut TestMachine, pinned: usize) {
     }
 
     // Another producer's chain must still make progress.
-    let honest_chain = ChainId::new(2);
-    let honest_producer = protocol.producer(honest_chain).unwrap();
+    let honest_producer = protocol.producer(HONEST_CHAIN).unwrap();
     let honest = TransactionBlockHeader::new(
         protocol.epoch(),
-        honest_chain,
+        HONEST_CHAIN,
         Height::new(1),
-        protocol.genesis().tips()[honest_chain.index()].digest(),
+        protocol.genesis().tips()[HONEST_CHAIN.index()].digest(),
         digest(b"honest body"),
     )
     .unwrap();
@@ -488,7 +575,7 @@ fn assert_honest_progress(machine: &mut TestMachine, pinned: usize) {
          nullifications {proof_statuses:?} reach view {view}, view {view} proposal \
          {proposal_status:?}, votes {vote_statuses:?}, V-QC aggregation {aggregated}, chain {} \
          block {honest_status:?}",
-        honest_chain.get(),
+        HONEST_CHAIN.get(),
     );
 }
 
@@ -583,42 +670,6 @@ fn a_deep_pipeline_producer_holds_at_most_its_height_window() {
     let pinned = machine.inspect().cached_artifacts();
     assert_eq!(pinned, window as usize);
     assert_honest_progress(&mut machine, pinned);
-}
-
-#[test]
-fn byzantine_producer_cannot_pin_the_artifact_cache() {
-    let chain = ChainId::new(1);
-    let producer = Harness::observer()
-        .participants(6)
-        .profile()
-        .protocol()
-        .producer(chain)
-        .unwrap();
-    assert_pinning_preserves_honest_progress(chain, |header| {
-        Artifact::TransactionBlock(SignedTransactionBlock::new(
-            header,
-            attestation(producer.get()),
-        ))
-    });
-}
-
-#[test]
-fn byzantine_da_voter_cannot_pin_the_artifact_cache() {
-    // Any participant may DA-vote on any chain. The flood targets chain 5 because validator 5
-    // produces it and keeps DA votes only for its own chain.
-    let chain = ChainId::new(5);
-    let voter = 3;
-    assert_ne!(
-        Harness::observer()
-            .participants(6)
-            .profile()
-            .protocol()
-            .producer(chain),
-        Some(Participant::new(voter))
-    );
-    assert_pinning_preserves_honest_progress(chain, |header| {
-        Artifact::DaVote(DaVote::new(header, role_attestation(voter)))
-    });
 }
 
 #[test]

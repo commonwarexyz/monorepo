@@ -16,7 +16,7 @@ use crate::{
             view::RetireFloors,
         },
         scheme::Scheme,
-        types::{Artifact, ArtifactId},
+        types::{Artifact, ArtifactId, CertificateId},
     },
     types::View,
 };
@@ -47,7 +47,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     pub(crate) fn retire_view_history(&mut self) -> Result<(), ReplayError> {
         let transition_floor = self.durable.state.retired_view;
         let finality_floor = self.signing_floor_view();
-        let (anchor_view, anchor) = self.proposal_anchor();
 
         // Retiring finality can release a queued L-QC whose derived leader keeps its proposal
         // parent alive, so it runs before the views retire parents.
@@ -59,19 +58,59 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.retract_unneeded_resolutions();
         self.dependencies.available.retain(|dependency| {
             !matches!(dependency, Dependency::Leader { round, .. }
-                if !round.view().is_zero() && round.view() <= transition_floor)
+                if round.view() <= transition_floor)
         });
-        let retired_parents = self.views.retire(RetireFloors {
+        let floors = RetireFloors {
             transitions: transition_floor,
-            parents: finality_floor.max(anchor_view),
-            anchor,
+            parents: self.parent_floor(),
             reports: self.retention_floor(),
-        });
+        };
+        let durable = &self.durable;
+        let unread = self.views.retire(floors, |id| durable.pins_vqc(id));
         self.finality.retire_proofs_through(finality_floor);
-        for id in retired_parents {
-            self.dependencies.forget(&Dependency::Vqc(id));
-        }
+        self.forget_vqcs(unread);
         Ok(())
+    }
+
+    /// Returns the view whose V-QCs the next proposal can build on whether or not it is retired.
+    pub(super) fn parent_floor(&self) -> View {
+        self.signing_floor_view()
+            .max(self.durable.state.proposal_anchor_view())
+    }
+
+    /// Drops the V-QCs nothing reads, and the oldest beyond one per validator, in every view where
+    /// one arrived or lost its last reader.
+    ///
+    /// The view state owns the lifetime of a V-QC: it lives in the cache and the view records for
+    /// the same time. If it left only one of them, the cached copy would still answer as a
+    /// duplicate and a proposal that names it would wait forever.
+    pub(super) fn bound_vqcs(&mut self) {
+        let floor = self.parent_floor();
+        while let Some(view) = self.views.take_changed_parents() {
+            let durable = &self.durable;
+            let unread = self
+                .views
+                .bound_parents(view, floor, |id| durable.pins_vqc(id));
+            self.forget_vqcs(unread);
+        }
+    }
+
+    /// Forgets the cache entries of V-QCs the view state dropped.
+    fn forget_vqcs(&mut self, ids: Vec<CertificateId<H::Digest>>) {
+        for id in ids {
+            // A V-QC derived from an L-QC is held without a cache entry, and a peer's copy of it
+            // can still await its verdict. That copy leaves with the verdict, which ends its
+            // claims.
+            let id = ArtifactId::new(id.get());
+            let verified = self
+                .store
+                .artifacts
+                .get(&id)
+                .is_some_and(|entry| matches!(entry.state, ArtifactState::Ready));
+            if verified {
+                self.forget(id);
+            }
+        }
     }
 
     pub(crate) fn advance_proposal_anchor(
@@ -103,7 +142,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         match validated {
-            Some(validated) => self.views.retain_validated_vqc_parent(artifact, validated),
+            Some(validated) => self.views.retain_vqc::<H>(artifact, Some(validated)),
             None => self.views.retain_vqc_parent::<H>(artifact),
         }
         .map_err(|_| ReplayError::Transition(TransitionReason::ViewState))?;
@@ -185,6 +224,36 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
+    /// Returns whether any state still reads an artifact of this kind from its view.
+    ///
+    /// Equivocation claims and finality pools read proposals, votes and abstentions down to the
+    /// retention floor, which an L-QC does not raise. Only a live view collects nullify shares. A
+    /// nullification of a retired view matters only while a proposal of the current view skips that
+    /// view. An L-QC at or below the signing floor proves nothing the floor does not cover. No
+    /// honest peer sends one, because L-QCs only answer requests that end with the floor.
+    pub(super) fn readable(&self, artifact: &Artifact<S, H::Digest>) -> bool {
+        let Some(view) = artifact.view() else {
+            return true;
+        };
+        match artifact {
+            Artifact::LeaderBlock(_) | Artifact::Vote(_) | Artifact::NoVote(_) => {
+                view > self.retention_floor()
+            }
+            Artifact::Nullify(_) => view > self.durable.state.retired_view,
+            Artifact::Nullification(_) => {
+                view > self.durable.state.retired_view
+                    || view > self.signing_floor_view()
+                        && self.views.skips(
+                            view,
+                            self.durable.state.view,
+                            self.leads_current_view(),
+                        )
+            }
+            Artifact::Lqc(_) => view > self.signing_floor_view(),
+            _ => true,
+        }
+    }
+
     /// Returns whether `artifact` sits at or below a retention floor because its view is retired
     /// or its chain position is certified.
     pub(super) fn retired(&self, artifact: &Artifact<S, H::Digest>) -> bool {
@@ -223,13 +292,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Returns whether retirement may forget a retained artifact once its state allows.
     ///
-    /// Future-view artifacts and artifacts pinned by durable state stay retained.
+    /// Future-view artifacts, artifacts pinned by durable state and V-QCs still held as proposal
+    /// parents stay retained.
     pub(super) fn forgettable(
         &self,
         id: &ArtifactId<H::Digest>,
         entry: &ArtifactEntry<S, H::Digest>,
     ) -> bool {
-        !entry.future && !self.durable.artifact_references.contains_key(id)
+        !entry.future
+            && !self.durable.artifact_references.contains_key(id)
+            && !(matches!(entry.artifact.as_ref(), Artifact::Vqc(_))
+                && self.views.holds_parent(&id.certificate()))
     }
 
     /// Forgets the retired, ready, unreferenced artifacts among `candidates`.
@@ -244,19 +317,23 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             })
             .collect::<Vec<_>>();
         for id in ids {
-            // Candidates may repeat because a queued artifact can also sit in a freshly swept
-            // range.
-            let Some(entry) = self.remove_entry(id) else {
-                continue;
-            };
-            self.store.forget_vqcs(id, &entry.provisions);
-            for provision in entry.provisions.iter() {
-                if self.dependencies.remove_provider(provision, &id)
-                    && matches!(provision, Dependency::Leader { round, .. }
-                        if !round.view().is_zero() && round.view() <= self.durable.state.retired_view)
-                {
-                    self.dependencies.available.remove(provision);
-                }
+            self.forget(id);
+        }
+        self.bound_vqcs();
+    }
+
+    /// Drops one verified artifact from the cache, keeping what other state derived from it.
+    fn forget(&mut self, id: ArtifactId<H::Digest>) {
+        // Candidates may repeat because a queued artifact can also sit in a freshly swept range.
+        let Some(entry) = self.remove_entry(id) else {
+            return;
+        };
+        for provision in entry.provisions.iter().filter(|held| held.is_leader()) {
+            if self.dependencies.remove_provider(provision, &id)
+                && matches!(provision, Dependency::Leader { round, .. }
+                    if round.view() <= self.durable.state.retired_view)
+            {
+                self.dependencies.available.remove(provision);
             }
         }
     }

@@ -24,7 +24,7 @@ use crate::{
                 MachineExt as _, SymbolicPersistence, SymbolicVerifier, Until, cohort,
             },
             verification::Observation,
-            view::{ViewState, VqcAggregateCompletion},
+            view::{RetireFloors, ViewState, VqcAggregateCompletion},
         },
         mocks::FnDsa,
         scheme::CertificateVotes,
@@ -92,7 +92,12 @@ fn vqc_parent_hashes_each_large_value_once() {
     assert_eq!(CountingHasher::count(), 3);
 
     // A retired parent hashes again when it returns.
-    assert_eq!(views.retire_parents_through(View::new(2), None), [id]);
+    let floors = RetireFloors {
+        transitions: View::zero(),
+        parents: View::new(2),
+        reports: View::zero(),
+    };
+    assert_eq!(views.retire(floors, |_| false), [id]);
     CountingHasher::reset();
     assert_eq!(
         views.retain_vqc_parent::<CountingHasher>(&parent).unwrap(),

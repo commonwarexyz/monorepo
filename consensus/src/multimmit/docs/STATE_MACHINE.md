@@ -569,6 +569,42 @@ heights in Meta before deleting obsolete data.
    its exact parent again because a later exit can retire the original broadcast.
 5. The core updates the affected DA, view, finality, durability, and retention indexes together.
 
+#### One copy per statement
+
+Signatures are randomized and a quorum has many signer subsets, so one statement has any number
+of valid encodings with distinct artifact IDs. The core recognizes a statement by its meaning,
+and only once a verified artifact made it. A forged copy therefore neither blocks nor replaces
+an honest one. The check runs before verification, and again at the verdict because copies can
+verify together.
+
+| Artifact | Same statement | Kept |
+| --- | --- | --- |
+| Producer block | Header | One copy, plus one for another header at its height |
+| DA vote | Header and signer | One at its height. At or below the certified tip, plus one for another header |
+| Leader block, vote or novote, nullify | View, signer, and content | One copy, plus one that contradicts it |
+| Nullification | View | One |
+| V-QC | Exact certificate, since a proposal names its parent by ID | One per validator for a view that can still supply a parent, plus any a retained proposal or an accepted leader names |
+| L-QC | Exact certificate. It retires its own view | Until the signing floor reaches it |
+
+A vote that only a certificate vouched for is still new, because assembling an L-QC needs the
+signer's own signature.
+
+A V-QC leaves the cache, the view records, the finality pools, and the parent index together, once
+nothing names it and its view needs no more parents. A proposal can build on a V-QC exactly while
+the parent index holds it. A proposal whose parent proves forged waits in its leader's share until
+its view retires.
+
+Each signer has its own share of the messages that arrive early, meaning those that wait for a
+dependency or belong to a future view. A signer over its share loses one of its own and can send
+it again.
+
+An artifact is worth verifying while some state reads its view. Equivocation claims and leader
+pools read proposals, votes, and novotes down to the retention floor, which an L-QC does not
+raise. Only a live view collects nullify shares. A nullification of a retired view matters while
+a proposal for the current view skips that view. A V-QC of a retired view matters while a proposal
+can build on it, something names it, or a request waits for it. An L-QC matters above the signing
+floor.
+
 Observation order determines which competing messages a pool keeps. If the validator verifies
 two different proposals from the leader before reserving a [direct vote](#direct-vote), it
 withholds that vote. A later proposal cannot undo a signing choice it already made.
@@ -1126,17 +1162,21 @@ peer from creating a growing backlog.
   chain by at most that chain's `e`.
 - Let `w` be a chain's pipeline window. Admit remote blocks and DA votes at most `2 * w`
   heights above the higher of the durable certified tip and the newest held DA certificate.
-  Keep at most two verified blocks at a height. The per-participant cache budget covers
-  `w <= W + 13`. Each extra height of window adds four slots for that chain.
+  Keep at most two verified blocks at a height. The artifact cache has room for every chain's
+  full window on top of everything the retained views can hold.
 - Only the producer pools DA votes for its chain. For an uncertified header it holds the
-  verified block and at most one share per signer. Honest senders retry dropped publications
-  until a certificate supersedes them.
+  verified block and at most one share per signer. Within one window at or below the certified
+  tip it holds at most two votes per signer and height, for different headers. Honest senders
+  retry dropped publications until a certificate supersedes them.
 - On payment chains, recovery keeps a window of pools above the anchor and another of
   certified headers awaiting receipts. Certificates have priority over receipts in the
   shared assembly slots.
-- `ResourceLimits` bounds cached and future artifacts, dependency waiters, finality pools,
-  forwarding history, and the outbox. Profile validation reserves capacity for the live view
-  set and quorum evidence.
+- Each retained view holds at most two conflicting messages and a nullify share per signer, two
+  leader blocks, one nullification, and one unnamed V-QC per validator. Each signer has at most
+  eight early messages. A finality pool holds at most two unsettled votes per signer, however
+  many certificates carry them.
+- `ResourceLimits` bounds cached and future artifacts, finality pools, forwarding history, and
+  the outbox. Profile validation reserves capacity for the live view set and quorum evidence.
 - Accountability claims expire with the view and certified-height windows. Producer claims
   use first-in, first-out eviction at the artifact limit. At most `n` identities can be
   quarantined.

@@ -692,12 +692,14 @@ fn finality_retains_one_certificate_witness_per_pool() {
     let (mut machine, _) = start_profile(profile);
     let proposed = leader(&machine, 2);
 
-    for signers in [0..5, 1..6] {
+    let pending = [0..5, 1..6].map(|signers| {
         let votes = signers
             .map(|signer| view_vote(&machine, &proposed, signer))
             .collect::<Vec<_>>();
         let certificate = Artifact::Lqc(lqc(&machine, proposed.clone(), &votes));
-        let verification = observe(&mut machine, certificate);
+        observe(&mut machine, certificate)
+    });
+    for verification in pending {
         machine.verify(&verification, true, Until::CursorAdvance);
     }
 
@@ -1463,9 +1465,10 @@ fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
     const MAX_POOLS: usize = 19;
 
     let limits = TEST_RESOURCES
+        .with_max_cached_artifacts(NZUsize!(64))
         .with_max_inflight_verifications(NZUsize!(3))
         .with_max_future_view_distance(12)
-        .with_max_future_artifacts(NZUsize!(16))
+        .with_max_future_artifacts(NZUsize!(24))
         .with_max_finality_pools(NonZeroUsize::new(MAX_POOLS).unwrap());
     let profile = Harness::observer()
         .participants(6)
@@ -1475,12 +1478,12 @@ fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
     let (mut machine, _) = start_profile(profile);
     let protocol = machine.profile().protocol().clone();
 
-    // The owner of views one and seven verifies more distinct proposals than there are finality
-    // pools, and the pool count stays within the limit.
+    // Every participant votes for two leader digests nobody proposed, in the view the faulty leader
+    // owns and in the next view it owns. That names more pools than there are.
     let byzantine = protocol.leader(View::new(1));
     let mut byzantine_digests = BTreeSet::new();
-    for index in 0..=MAX_POOLS {
-        let view = if index == MAX_POOLS { 7 } else { 1 };
+    let variants = (0..24u32).map(|index| (if index < 12 { 1 } else { 7 }, index, index % 6));
+    for (view, index, voter) in variants {
         assert_eq!(protocol.leader(View::new(view)), byzantine);
         let base = leader(&machine, view);
         let mut proposals = base.proposals().to_vec();
@@ -1500,24 +1503,12 @@ fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
         )
         .unwrap();
         assert!(byzantine_digests.insert(proposed.digest::<Sha256>()));
-        let proposal = observe(
-            &mut machine,
-            Artifact::LeaderBlock(SignedLeaderBlock::new(
-                proposed,
-                attestation(byzantine.get()),
-            )),
-        );
-        let completed = machine.verify(&proposal, true, Until::CursorAdvance);
-        assert_eq!(
-            completed.status(),
-            &StepStatus::Verified {
-                valid: 1,
-                invalid: 0,
-            }
-        );
-        assert!(machine.inspect().pools().len() <= MAX_POOLS);
+        let vote = Artifact::Vote(view_vote(&machine, &proposed, voter));
+        let vote = observe(&mut machine, vote);
+        machine.verify(&vote, true, Until::CursorAdvance);
+        assert!(machine.finality.retained_pools() <= MAX_POOLS);
     }
-    assert_eq!(byzantine_digests.len(), MAX_POOLS + 1);
+    assert!(byzantine_digests.len() > MAX_POOLS);
     assert!(View::new(7) > machine.inspect().view());
 
     // A correct owner's view-two proposal still gets a pool, and its votes finalize it.

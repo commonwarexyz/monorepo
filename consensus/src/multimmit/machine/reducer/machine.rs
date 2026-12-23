@@ -21,6 +21,8 @@ use super::{
     persistence::Pipeline,
     store::{ArtifactState, ArtifactStore},
 };
+#[cfg(any(test, feature = "mocks"))]
+use crate::multimmit::config::EARLY_ARTIFACTS_PER_SIGNER;
 #[cfg(test)]
 use crate::multimmit::machine::durability::OrdinaryCarry;
 use crate::{
@@ -29,7 +31,6 @@ use crate::{
         config::{Profile, Role},
         machine::{
             accountability::AccountabilityState,
-            artifact::Dependency,
             chain::ChainState,
             da::DaChoice,
             durability::{
@@ -54,10 +55,9 @@ use crate::{
             PoolSummary, ViewProof, genesis_history,
         },
     },
-    types::{Epoch, Height, Participant, Round, View},
+    types::{Epoch, Height, Participant, View},
 };
 use commonware_cryptography::{Digest, Hasher};
-use std::collections::BTreeSet;
 
 /// One producer chain's local progress for diagnostics.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -120,6 +120,7 @@ pub struct Inspection<D: Digest> {
     finality: Vec<FinalityFact<D>>,
     retained_artifact_references: usize,
     nullification_suffix: u64,
+    view_records: usize,
 }
 
 /// Lightweight operational projection for actor-owned metrics.
@@ -170,6 +171,11 @@ impl<D: Digest> Inspection<D> {
     /// Returns the length of the nullification suffix above the proposal anchor.
     pub const fn nullification_suffix(&self) -> u64 {
         self.nullification_suffix
+    }
+
+    /// Returns the number of messages, certificates and parents held in view records.
+    pub const fn view_records(&self) -> usize {
+        self.view_records
     }
 
     /// Returns the view through which the machine has retired old view state.
@@ -374,20 +380,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     pub(crate) fn new(profile: Profile<H::Digest>) -> Self {
         let resources = profile.resources();
         let genesis = profile.protocol().genesis();
-        let mut available = BTreeSet::from([
-            Dependency::Vqc(genesis.vqc()),
-            Dependency::Leader {
-                round: Round::new(genesis.epoch(), View::zero()),
-                digest: genesis.leader(),
-            },
-        ]);
-
-        available.extend(
-            profile
-                .protocol()
-                .opening_bases()
-                .map(|base| Dependency::Vqc(base.vqc())),
-        );
         let chain = ChainState::new(&profile);
         let views = ViewState::new::<H>(&profile);
         let finality = FinalityState::new(&profile);
@@ -417,7 +409,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 safe_ordered_heights,
             ),
             store: ArtifactStore::new(),
-            dependencies: DependencyIndex::new(available),
+            dependencies: DependencyIndex::new(),
             pipeline: Pipeline::new(),
             completions: Completions::new(),
             accountability: AccountabilityState::new(resources.max_cached_artifacts()),
@@ -653,7 +645,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         );
 
         // The verified-block index lists exactly the ready producer blocks at each position, and
-        // the vote-slot index exactly the network votes retained above the durable certified tip.
+        // the vote-slot index exactly the votes retained from peers.
         for (position, blocks) in &self.store.verified_blocks {
             assert!(
                 blocks.iter().any(Option::is_some),
@@ -676,16 +668,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 );
             }
         }
-        for (key, id) in &self.store.vote_slots {
-            let entry = self
-                .store
-                .artifacts
-                .get(id)
-                .expect("a slotted vote must be retained");
-            assert!(
-                matches!(entry.artifact.as_ref(), Artifact::DaVote(vote) if vote_slot_key(vote) == *key),
-                "vote-slot index entry at {key:?} must be a vote for that slot"
-            );
+        for (key, slot) in &self.store.vote_slots {
+            for id in [Some(slot.first), slot.conflicting].into_iter().flatten() {
+                let entry = self
+                    .store
+                    .artifacts
+                    .get(&id)
+                    .expect("a slotted vote must be retained");
+                assert!(
+                    matches!(entry.artifact.as_ref(), Artifact::DaVote(vote) if vote_slot_key(vote) == *key),
+                    "vote-slot index entry at {key:?} must be a vote for that slot"
+                );
+            }
         }
         for (id, entry) in &self.store.artifacts {
             match entry.artifact.as_ref() {
@@ -701,34 +695,58 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         "ready producer block {id:?} must be in the verified-block index"
                     );
                 }
-                Artifact::DaVote(vote)
-                    if entry.local_exposure.is_none()
-                        && vote.header().height()
-                            > self.durable.state.certified_tips[vote.header().chain().index()]
-                                .height() =>
-                {
-                    assert_eq!(
-                        self.store.vote_slots.get(&vote_slot_key(vote)),
-                        Some(id),
-                        "network vote {id:?} above the durable tip must hold its slot"
+                Artifact::DaVote(vote) if entry.local_exposure.is_none() => {
+                    assert!(
+                        self.store
+                            .vote_slots
+                            .get(&vote_slot_key(vote))
+                            .is_some_and(|slot| slot.first == *id || slot.conflicting == Some(*id)),
+                        "peer vote {id:?} must hold its slot"
                     );
                 }
                 _ => {}
             }
         }
 
-        // Dependency-waiter slots are held exactly by the entries flagged for one, and the waiter
-        // index lists exactly the entries waiting on each dependency.
-        let slots = self
+        // The waiter index lists exactly the entries waiting on each dependency.
+        let waiting = self
             .store
             .artifacts
             .values()
-            .filter(|entry| entry.dependency_slot)
+            .filter(|entry| matches!(entry.state, ArtifactState::Waiting(_)))
             .count();
         assert_eq!(
-            slots, self.dependencies.slots,
-            "dependency slot count must match the entries flagged for a slot"
+            waiting, self.dependencies.waiting,
+            "the waiting count must match the entries waiting on a dependency"
         );
+
+        // A signer holds at most its share of early messages, each of them retained.
+        for (signer, held) in &self.store.early {
+            assert!(!held.is_empty(), "the share of {signer} must not be empty");
+            assert!(
+                held.len() <= EARLY_ARTIFACTS_PER_SIGNER,
+                "{signer} must hold at most its share of early messages"
+            );
+            assert!(
+                held.iter()
+                    .all(|(_, id)| self.store.artifacts.contains_key(id)),
+                "every early message of {signer} must be retained"
+            );
+        }
+
+        // A ready V-QC is cached exactly while the view state holds it as a proposal parent, so a
+        // duplicate can never answer for a parent that is gone.
+        for (id, entry) in &self.store.artifacts {
+            if matches!(entry.artifact.as_ref(), Artifact::Vqc(_))
+                && matches!(entry.state, ArtifactState::Ready)
+                && self.lifecycle == Lifecycle::Live
+            {
+                assert!(
+                    self.views.holds_parent(&id.certificate()),
+                    "ready V-QC {id:?} must be a retained parent"
+                );
+            }
+        }
         for (id, entry) in &self.store.artifacts {
             if let ArtifactState::Waiting(missing) = &entry.state {
                 assert!(
@@ -759,7 +777,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Every retained artifact that retirement could currently forget is queued for the next
         // pass or sits in a retired range the sweep has not reached yet.
         for (id, entry) in &self.store.artifacts {
-            if entry.future || self.durable.artifact_references.contains_key(id) {
+            if !self.forgettable(id, entry) {
                 continue;
             }
             let view = entry.artifact.view();
@@ -1103,7 +1121,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .values()
                 .map(Vec::len)
                 .sum(),
-            dependency_waiters: self.dependencies.slots,
+            dependency_waiters: self.dependencies.waiting,
             outbox_occupancy: self.outbox_occupancy(),
             ready_work: self.scheduler.len(),
             verification_job_capacity: resources.max_inflight_verifications(),
@@ -1169,6 +1187,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             outbox,
             retained_artifact_references: self.durable.artifact_references.len(),
             nullification_suffix: self.nullification_suffix(),
+            view_records: self.views.retained_records(),
             resolution_jobs: self.resolution.len(),
             chain_progress,
             pools: self.finality.pools(),

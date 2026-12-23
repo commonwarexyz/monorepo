@@ -327,7 +327,7 @@ const ENCODED_BYTES: [f64; 12] = [
 impl Metrics {
     pub(crate) fn new<E: MetricsTrait>(context: &E, chain_count: usize) -> Self {
         Self {
-            dependency_waiters: BudgetMetrics::new(context, "dependency_waiters", "dependency slots held by artifacts"),
+            dependency_waiters: BudgetMetrics::new(context, "dependency_waiters", "artifacts waiting for a dependency"),
             outbox_effects: BudgetMetrics::new(context, "outbox_effects", "outbox entries including reservations"),
             verification_artifacts: BudgetMetrics::new(context, "verification_artifacts", "tickets in outstanding verification jobs"),
             peer_input_bytes: BudgetMetrics::new(context, "peer_input_bytes", "resident bytes charged to the peer input lane"),
