@@ -5,14 +5,17 @@ use super::{
     block::{Block, Body},
     mailbox::{Mailbox, Message},
 };
-use crate::bench::{ProposalLatency, Workload};
+use crate::{
+    bench::{ProposalLatency, Workload},
+    committee::Suite,
+};
 use commonware_actor::mailbox::{self, Receiver};
 use commonware_consensus::{
     Heightable as _,
     multimmit::{
         WAN_LATENCY,
         marshal::{Custody, Error as MarshalError},
-        types::{ChainId, Context, TransactionBlockHeader},
+        types::{ChainId, Context, LqcProof, Request, TransactionBlockHeader},
     },
 };
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
@@ -44,6 +47,8 @@ enum Completion {
     /// A proposal's block was built and is ready to stage.
     Built {
         block: Arc<Block>,
+        /// The L-QC the block names, if it is a payment.
+        reference: Option<LqcProof<Suite, Sha256Digest>>,
         construction_at: SystemTime,
         input_ready_at: Option<SystemTime>,
         response: oneshot::Sender<Sha256Digest>,
@@ -222,7 +227,7 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
 
     fn handle(&mut self, marshal: &Marshal, message: Message) {
         match message {
-            Message::Propose { context, response } => self.propose(context, response),
+            Message::Propose { request, response } => self.propose(request, response),
             Message::Verify {
                 context,
                 body,
@@ -248,13 +253,13 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
 
     fn propose(
         &mut self,
-        context: Context<Sha256Digest>,
+        request: Request<Suite, Sha256Digest>,
         mut response: oneshot::Sender<Sha256Digest>,
     ) {
         // The optional block interval and the availability of a full input batch independently
         // constrain the build. Neither moves the input arrival schedule under backpressure.
         let now = self.context.current();
-        let input = self.input(context.height().get(), now);
+        let input = self.input(request.height().get(), now);
         let earliest = self
             .last_build
             .map_or(now, |last| last + self.production.interval)
@@ -292,12 +297,14 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
                     return Completion::Done;
                 }
                 let construction_at = runtime.current();
+                let context = request.context();
                 let block = Arc::new(Block::from_context(
                     context,
                     Body::junk(seed, context, body_size),
                 ));
                 Completion::Built {
                     block,
+                    reference: request.into_reference(),
                     construction_at,
                     input_ready_at,
                     response,
@@ -330,6 +337,7 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
         match completion {
             Completion::Built {
                 block,
+                reference,
                 construction_at,
                 input_ready_at,
                 mut response,
@@ -353,10 +361,8 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
                     let mut backoff = Duration::from_millis(1);
                     let mut attempts = 0u32;
                     let custody = loop {
-                        let Some(result) =
-                            or_canceled(&mut response, marshal.stage_block(Arc::clone(&block)))
-                                .await
-                        else {
+                        let staged = marshal.stage_block(Arc::clone(&block), reference.clone());
+                        let Some(result) = or_canceled(&mut response, staged).await else {
                             return Completion::Done;
                         };
                         match result {
@@ -421,7 +427,6 @@ mod tests {
     use crate::{
         application::{OutputReporter, Relay},
         bench::Schedule,
-        committee::Suite,
     };
     use commonware_actor::Feedback;
     use commonware_broadcast::buffered;
@@ -601,7 +606,7 @@ mod tests {
         async fn propose_in(&mut self, context: Context<Sha256Digest>) -> BlockRef<Sha256Digest> {
             let body = self
                 .mailbox
-                .propose(context)
+                .propose(context.into())
                 .await
                 .await
                 .expect("proposal must be answered");
@@ -701,7 +706,7 @@ mod tests {
             let block_context = harness.context(0);
             let body = harness
                 .mailbox
-                .propose(block_context)
+                .propose(block_context.into())
                 .await
                 .await
                 .expect("proposal must be answered");
@@ -718,7 +723,11 @@ mod tests {
             // Every verification subscribes to marshal's durable copy. Waits on this node's own
             // blocks are not recorded.
             for _ in 0..2 {
-                let verdict = harness.mailbox.verify(block_context, body).await.await;
+                let verdict = harness
+                    .mailbox
+                    .verify(block_context.into(), body)
+                    .await
+                    .await;
                 assert_eq!(verdict, Ok(true));
             }
             assert_eq!(metric(&context, "application_verify_body_wait_count"), 0);
@@ -743,7 +752,7 @@ mod tests {
                 Body::junk(11, block_context, BODY_SIZE),
             ));
             let body = block.header().body_digest();
-            let mut verdict = harness.mailbox.verify(block_context, body).await;
+            let mut verdict = harness.mailbox.verify(block_context.into(), body).await;
             select! {
                 _ = &mut verdict => panic!("verification must wait for the block"),
                 _ = context.sleep(Duration::from_secs(1)) => {},
@@ -765,12 +774,12 @@ mod tests {
 
             // A verification of a block that never arrives fills marshal's subscription table.
             let remote = harness.context(1);
-            let first = harness.mailbox.verify(remote, Sha256::hash(&[b"missing"])).await;
+            let first = harness.mailbox.verify(remote.into(), Sha256::hash(&[b"missing"])).await;
             context.sleep(Duration::from_millis(10)).await;
 
             // A second verification stays pending while the table is busy.
             let block = Arc::new(Block::from_context(remote, Body::junk(11, remote, BODY_SIZE)));
-            let mut verdict = harness.mailbox.verify(remote, block.header().body_digest()).await;
+            let mut verdict = harness.mailbox.verify(remote.into(), block.header().body_digest()).await;
             select! {
                 _ = &mut verdict => panic!("a busy subscriber table must leave verification pending"),
                 _ = context.sleep(Duration::from_millis(50)) => {},
@@ -794,7 +803,7 @@ mod tests {
             };
             let mut harness = Harness::new(&context, production).await;
             let first = harness.context(0);
-            let body = harness.mailbox.propose(first).await.await.unwrap();
+            let body = harness.mailbox.propose(first.into()).await.await.unwrap();
             let next = Context::new(
                 first.epoch(),
                 first.chain(),
@@ -804,10 +813,10 @@ mod tests {
             .unwrap();
 
             // Dropping the request cancels the next build while it waits out the interval.
-            drop(harness.mailbox.propose(next).await);
+            drop(harness.mailbox.propose(next.into()).await);
             context.sleep(Duration::from_secs(120)).await;
             assert_eq!(metric(&context, "application_proposal_started_total"), 1);
-            assert!(harness.mailbox.propose(next).await.await.is_ok());
+            assert!(harness.mailbox.propose(next.into()).await.await.is_ok());
             assert_eq!(metric(&context, "application_proposal_started_total"), 2);
         });
     }
@@ -825,7 +834,7 @@ mod tests {
                 ..saturated()
             };
             let mut harness = Harness::new(&context, production).await;
-            let mut proposal = harness.mailbox.propose(harness.context(0)).await;
+            let mut proposal = harness.mailbox.propose(harness.context(0).into()).await;
             select! {
                 _ = &mut proposal => panic!("an exhausted schedule must not answer"),
                 _ = context.sleep(Duration::from_secs(10)) => {},
@@ -839,7 +848,12 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(&context, saturated()).await;
             let block_context = harness.context(0);
-            let body = harness.mailbox.propose(block_context).await.await.unwrap();
+            let body = harness
+                .mailbox
+                .propose(block_context.into())
+                .await
+                .await
+                .unwrap();
             let block = harness
                 .marshal
                 .get_block(reference(block_context, body))

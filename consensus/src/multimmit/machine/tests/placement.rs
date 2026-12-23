@@ -216,8 +216,8 @@ fn every_record_of_a_long_unproven_run_is_reported() {
     }
 }
 
-/// A payment names the signing-floor L-QC, so a restarted engine reports that proof again, however
-/// far its view has moved on.
+/// The first report of a proof may have reached no Marshal, so a restarted engine reports the one
+/// it retains again, however far its view has moved on.
 #[test]
 fn recovery_reports_the_signing_floor_proof() {
     for behind in [0, 6] {

@@ -10,7 +10,9 @@
 //!   is `before` and following parent links, or [`Records::Pruned`] when the server has pruned
 //!   that part of the history.
 //! - [`Key::Proofs`]: an L-QC with the history record its leader commits to. The requester
-//!   verifies the certificate before using it.
+//!   verifies the certificate before using it. A server that is level with the history the key
+//!   names answers with an empty value instead. A key that names no history asks for an L-QC that
+//!   closes the epoch, which may prove nothing else that is new.
 //! - [`Key::Lqc`]: the L-QC with exactly that identifier.
 
 use super::store::blocks::Block;
@@ -71,11 +73,11 @@ pub enum Key<D: Digest> {
         /// Most records requested.
         len: NonZeroU16,
     },
-    /// A durable L-QC and its leader's history record. The server chooses the highest view at
-    /// the latest connected record with a proof, or the nearest such record after `after`.
-    /// If `after` is unknown, only a server with a floor can answer with its latest proof.
+    /// A durable L-QC and its leader's history record: the one that proves the most of the server's
+    /// order, or an empty value when the server's history is `after`.
     Proofs {
-        /// The last history known to the requester.
+        /// The last history known to the requester, or `None` when it wants an L-QC that closes
+        /// the epoch.
         after: Option<D>,
     },
     /// The L-QC with exactly this identifier.
@@ -254,12 +256,19 @@ pub(crate) enum Records<D: Digest> {
     Pruned,
 }
 
+impl<D: Digest> Records<D> {
+    /// Writes what precedes `count` records, so a server can encode each one as it reads it.
+    pub(crate) fn write_prefix(count: usize, buf: &mut impl BufMut) {
+        0u8.write(buf);
+        count.write(buf);
+    }
+}
+
 impl<D: Digest> Write for Records<D> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
             Self::Records(records) => {
-                0u8.write(buf);
-                records.len().write(buf);
+                Self::write_prefix(records.len(), buf);
                 for record in records {
                     record.write(buf);
                 }

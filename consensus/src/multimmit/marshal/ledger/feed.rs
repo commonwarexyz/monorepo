@@ -1,7 +1,8 @@
 //! Proofs: what consensus and peers report, the order's target, and record walks.
 //!
 //! Every L-QC consensus verifies arrives with the finality it proves, after the history records
-//! consensus reports. Records are stored at once, proven or not. The order is fed up
+//! consensus reports. Records are stored at once, proven or not. An L-QC is stored when it proves
+//! more than the stored ones, whoever sent it, or when somebody named it. The order is fed up
 //! to its target, the strongest durable L-QC whose leader history is durable and connected. An
 //! L-QC whose history does not connect starts a walk. Records are fetched backward from its
 //! history, each authenticated by the one after it, until they meet the stored chain.
@@ -15,14 +16,15 @@ use crate::{
     Reporter, Viewable as _,
     multimmit::{
         marshal::{
-            input::LANE_PROOFS,
-            store::proofs::LqcEntry,
+            input::{Fed, LANE_PROOFS},
             types::{LqcVerifier, Update},
             wire::Key,
         },
         order::{FinalSweep, SweepFact},
         scheme::Scheme,
-        types::{Artifact, Body, CertificateId, Lqc, LqcProof, TransactionBlock},
+        types::{
+            Artifact, BlockRef, Body, CertificateId, Lqc, LqcProof, TipRecord, TransactionBlock,
+        },
     },
     types::{Height, View},
 };
@@ -45,9 +47,6 @@ pub(super) struct Walk<D: commonware_cryptography::Digest> {
     since: SystemTime,
 }
 
-/// A stored L-QC.
-type Proof<D> = (CertificateId<D>, LqcEntry<D>);
-
 /// One batch taken from the feed, from its insertion until it is durable.
 pub(super) struct Batch {
     /// The proof store's end after the batch.
@@ -65,9 +64,9 @@ const READ_AHEAD: u64 = 8;
 /// an application a few views behind causes no reads.
 pub(super) const KEEP_AHEAD: u64 = 32;
 
-/// Views below the newest reported record for which records no L-QC proves yet stay in memory.
-/// A record usually arrives just before its proof.
-const KEEP_UNPROVEN: u64 = 8;
+/// Newest records that stay in memory though no L-QC proves them yet, since a record arrives before
+/// its proof.
+pub(super) const KEEP_UNPROVEN: usize = 32;
 
 impl<E, H, S, B, P, R, V, A> Ledger<E, H, S, B, P, R, V, A>
 where
@@ -82,40 +81,43 @@ where
 {
     /// Takes what consensus reported, except L-QCs beyond what the proof store may hold.
     pub(super) fn on_feed(&mut self) -> Result<(), Fatal> {
-        let storing = self.storing.iter().map(|batch| batch.proofs).sum::<usize>();
-        let fed = self
-            .feed
-            .lane
-            .take(LANE_PROOFS - storing)
-            .ok_or(Fatal::Backlog)?;
-        let proofs = fed.proofs.len();
-        self.feed_waiting = storing + proofs == LANE_PROOFS;
-        for (view, commitment, record) in fed.records {
-            if self
-                .proofs
-                .insert_record(commitment, view, Arc::clone(&record))
-            {
-                self.metrics.records.inc();
+        loop {
+            let room = LANE_PROOFS.saturating_sub(self.storing_proofs);
+            let fed = self.feed.lane.take(room).ok_or(Fatal::Backlog)?;
+            let taken = fed.proofs.len();
+            let stored = self.take_feed(fed);
+            self.feed_waiting = taken == room;
+
+            // What was dropped as redundant left its room to the next.
+            if !self.feed_waiting || stored == taken {
+                return Ok(());
             }
-            self.records.insert(commitment, record);
-            self.newest_record = self.newest_record.max(view);
         }
-        if !fed.proofs.is_empty() {
-            self.last_proof = self.context.current();
+    }
+
+    /// Takes one part of the feed, returning how many of its L-QCs were stored.
+    fn take_feed(&mut self, fed: Fed<S, H::Digest>) -> usize {
+        for (view, commitment, record) in fed.records {
+            self.hold_record(view, commitment, record);
         }
+        let mut stored = 0;
         for (proof, fact) in fed.proofs {
             // Consensus extracted the fact from the verified certificate, so nothing is hashed
             // or verified again here.
             let Ok(fact) = SweepFact::try_from(&fact) else {
                 continue;
             };
-            self.accept_proof(proof, Arc::new(fact));
+            if self.offer(proof, Arc::new(fact), None) {
+                self.last_proof = self.context.current();
+                stored += 1;
+            }
         }
-        if fed.record_bytes > 0 || proofs > 0 {
+        if fed.record_bytes > 0 || stored > 0 {
+            self.storing_proofs += stored;
             self.storing.push_back(Batch {
                 end: self.proofs.end(),
                 bytes: fed.record_bytes,
-                proofs,
+                proofs: stored,
             });
             self.settle_feed();
         }
@@ -139,7 +141,7 @@ where
                 *known = Some(known.map_or(released, |known| known.max(released)));
             }
         }
-        Ok(())
+        stored
     }
 
     /// Returns to the feed what the batches that are durable held.
@@ -148,83 +150,117 @@ where
             .storing
             .pop_front_if(|batch| self.proofs.durable_through(batch.end))
         {
+            self.storing_proofs -= batch.proofs;
             self.feed.lane.settle(batch.bytes);
         }
     }
 
-    /// Stores a verified L-QC and keeps the finality it proves.
-    pub(super) fn accept_proof(
+    /// Stores the record `commitment`, which a leader of `view` commits to if that is known.
+    fn hold_record(
+        &mut self,
+        view: View,
+        commitment: H::Digest,
+        record: Arc<TipRecord<H::Digest>>,
+    ) {
+        if !self
+            .proofs
+            .insert_record(commitment, view, Arc::clone(&record))
+        {
+            return;
+        }
+        self.metrics.records.inc();
+        self.records.insert(commitment, record);
+        if self.unproven.len() == KEEP_UNPROVEN {
+            self.unproven.pop_front();
+        }
+        self.unproven.push_back(commitment);
+    }
+
+    /// Returns the output index an L-QC with finality `fact` proves the order to, when the tips of
+    /// its leader's record `history` are in memory. L-QCs of one leader prove prefixes of one
+    /// order, so the index compares them.
+    fn reach(&self, history: &H::Digest, fact: &SweepFact<H::Digest>) -> Option<u64> {
+        match self.records.get(history) {
+            Some(record) => Some(self.end(record.tips(), fact)),
+            None if *history == self.order.cut().history() => {
+                Some(self.end(self.order.cut().ordered(), fact))
+            }
+            None => None,
+        }
+    }
+
+    /// Returns the output index the sweep of `fact` ends at above a record with `tips`, or zero
+    /// when it does not fit that record.
+    fn end(&self, tips: &[BlockRef<H::Digest>], fact: &SweepFact<H::Digest>) -> u64 {
+        FinalSweep::placed(
+            tips,
+            fact.tips(),
+            fact.proposed(),
+            fact.settled(),
+            self.order.lanes(),
+        )
+        .map_or(0, |placed| placed.iter().map(|height| height.get()).sum())
+    }
+
+    /// Takes a verified L-QC nobody asked for by identifier, with its leader's `record` when that
+    /// came along, and returns whether it was stored. Whether consensus or a peer sent it, it has
+    /// to prove more of the order than what is stored, or be the first to prove that the epoch
+    /// closed.
+    fn offer(
         &mut self,
         proof: LqcProof<S, H::Digest>,
         fact: Arc<SweepFact<H::Digest>>,
+        record: Option<Arc<TipRecord<H::Digest>>>,
+    ) -> bool {
+        let (view, history) = (proof.lqc().view(), proof.lqc().leader().history());
+        let end = record.as_ref().map_or_else(
+            || self.reach(&history, &fact),
+            |record| Some(self.end(record.tips(), &fact)),
+        );
+        let closes = self.codec.closing(view) && self.proofs.closing().is_none();
+        if !closes && !self.proofs.extends(view, &history, end) {
+            self.metrics.redundant_lqcs.inc();
+            return false;
+        }
+        if let Some(record) = record {
+            self.hold_record(view, history, record);
+        }
+        self.store_proof(proof, Some(fact), end)
+    }
+
+    /// Stores a verified L-QC somebody named by identifier: the anchor of a floor, a closing
+    /// candidate, an answer to a caller, or what a payment references.
+    pub(super) fn accept_proof(
+        &mut self,
+        proof: LqcProof<S, H::Digest>,
+        fact: Option<Arc<SweepFact<H::Digest>>>,
     ) {
-        if proof.lqc().leader().predecessor() != self.base.predecessor {
-            return;
-        }
+        let history = proof.lqc().leader().history();
+        let end = fact.as_ref().and_then(|fact| self.reach(&history, fact));
+        self.store_proof(proof, fact, end);
+    }
 
-        // Distinct quorums for the same leader can prove different prefix lengths. At the
-        // floor's view, only an L-QC that strictly extends the acknowledged cut is kept.
-        let durable = self.meta.durable();
-        let floor_view = durable
-            .floor
-            .and_then(|floor| self.proofs.index().lqc(&floor))
-            .map(|entry| entry.view);
-
-        // Different closing quorums can end at the same floor but carry different payment
-        // reports. Keep every closing L-QC at the base, so each stays available by its exact
-        // identifier.
-        let closing_at_base = proof.lqc().leader().frozen().is_some()
-            && proof.lqc().leader().history() == durable.base;
-        if let Some(floor) = floor_view
-            && !closing_at_base
-        {
-            let view = proof.lqc().view();
-            if view < floor || durable.floor == Some(proof.id()) {
-                return;
-            }
-            if view == floor {
-                let ack = &durable.ack;
-                if proof.lqc().leader().history() != durable.base || ack.history != durable.base {
-                    return;
-                }
-                let Ok(placed) = FinalSweep::placed(
-                    &ack.ordered,
-                    fact.tips(),
-                    fact.proposed(),
-                    fact.settled(),
-                    self.order.lanes(),
-                ) else {
-                    return;
-                };
-                let mut extends = false;
-                for ((height, prior), tip) in placed.iter().zip(&ack.emitted).zip(fact.tips()) {
-                    if *height < prior.height() || (tip.height() == prior.height() && tip != prior)
-                    {
-                        return;
-                    }
-                    extends |= *height > prior.height();
-                }
-                if !extends {
-                    return;
-                }
-            }
+    /// Stores a verified L-QC and keeps the finality it proves, returning whether it was new.
+    fn store_proof(
+        &mut self,
+        proof: LqcProof<S, H::Digest>,
+        fact: Option<Arc<SweepFact<H::Digest>>>,
+        end: Option<u64>,
+    ) -> bool {
+        let leader = proof.lqc().leader();
+        if leader.predecessor() != self.base.predecessor || !self.proofs.insert_lqc(&proof, end) {
+            return false;
         }
-        if let Some(record) = proof.lqc().leader().frozen() {
-            let history = proof.lqc().leader().history();
-            if self
-                .proofs
-                .insert_record(history, proof.lqc().view(), Arc::clone(record))
-            {
-                self.metrics.records.inc();
-            }
-            self.records.insert(history, Arc::clone(record));
+        self.metrics.lqcs.inc();
+        if let Some(record) = leader.frozen() {
+            self.hold_record(leader.view(), leader.history(), Arc::clone(record));
         }
         let id = proof.id();
-        if self.proofs.insert_lqc(&proof) {
-            self.metrics.lqcs.inc();
+        if let Some(fact) = fact {
+            self.facts.insert(id, fact);
         }
-        self.facts.insert(id, fact);
         self.lqcs.insert(id, proof);
+        true
     }
 
     /// Queues the ends of newly indexed L-QCs whose history the order already opened.
@@ -247,43 +283,38 @@ where
     /// The target is the strongest durable L-QC at the highest connected ordinal at or above the
     /// queued one. The index keeps L-QCs by their history's ordinal, so choosing reads only the
     /// L-QCs at that ordinal. Their facts and their record are read first when not in memory.
-    pub(super) fn drive_feed(&mut self) -> Result<(), Fatal> {
+    pub(super) fn drive_feed(&mut self) {
         if self
             .install
             .as_ref()
             .is_some_and(|install| install.fenced())
         {
-            return Ok(());
+            return;
         }
         self.settle_ends();
         let mut best: Option<(Target<H::Digest>, View)> = None;
         let mut missing = Vec::new();
-        if let Some((ordinal, durable)) = self.newest_proven() {
+        let index = self.proofs.index();
+        let newest = index.newest_connected();
+        if let Some((ordinal, ids)) = newest.filter(|(ordinal, _)| *ordinal >= self.order.queued())
+        {
             // Every L-QC here shares one leader history, so one record scores them all.
-            let history = durable[0].1.history;
-            let tips = match self.records.get(&history) {
-                Some(record) => Some(record.tips()),
-                None if history == self.order.cut().history() => Some(self.order.cut().ordered()),
-                None => None,
-            };
-            let Some(tips) = tips else {
-                self.want_record(history);
-                return Ok(());
-            };
-            for (id, entry) in durable {
+            let history = index
+                .at(ordinal)
+                .expect("a connected ordinal must name its history");
+            let held = ids
+                .iter()
+                .filter_map(|id| index.lqc(id).map(|entry| (*id, entry.view)))
+                .collect::<Vec<_>>();
+            for (id, view) in held {
                 let Some(fact) = self.facts.get(&id) else {
                     missing.push(id);
                     continue;
                 };
-                let strength = FinalSweep::placed(
-                    tips,
-                    fact.tips(),
-                    fact.proposed(),
-                    fact.settled(),
-                    self.order.lanes(),
-                )
-                .map(|placed| placed.iter().map(|height| height.get()).sum())
-                .unwrap_or(0);
+                let Some(strength) = self.reach(&history, fact) else {
+                    self.want_record(history);
+                    return;
+                };
                 let candidate = Target {
                     id,
                     history,
@@ -291,12 +322,13 @@ where
                     fact: Arc::clone(fact),
                     strength,
                 };
+                self.proofs.proves(&history, strength);
 
                 // The newest view breaks ties, so the choice never depends on storage order.
-                if best.as_ref().is_none_or(|(best, view)| {
-                    (candidate.strength, entry.view) > (best.strength, *view)
+                if best.as_ref().is_none_or(|(best, newest)| {
+                    (candidate.strength, view) > (best.strength, *newest)
                 }) {
-                    best = Some((candidate, entry.view));
+                    best = Some((candidate, view));
                 }
             }
         }
@@ -304,7 +336,7 @@ where
             self.want_fact(id);
         }
         let Some((best, _)) = best else {
-            return Ok(());
+            return;
         };
 
         // A target the order already swept is replaced only by a stronger or later one.
@@ -312,7 +344,7 @@ where
             && self.order.swept() == Some(current.id)
             && (best.ordinal, best.strength) <= (current.ordinal, current.strength)
         {
-            return Ok(());
+            return;
         }
         let mut fed = self.feed_toward(&best);
         while let Feed::Unprojected(ordinal) = fed {
@@ -344,22 +376,6 @@ where
 
         // Openings just queued place new ends. Project them before anything is dispatched.
         self.settle_ends();
-        Ok(())
-    }
-
-    /// Returns the highest connected ordinal at or above the queued one with a durable L-QC, and
-    /// its durable L-QCs.
-    fn newest_proven(&self) -> Option<(u64, Vec<Proof<H::Digest>>)> {
-        let index = self.proofs.index();
-        let mut levels = index.connected_from(self.order.queued()).rev();
-        levels.find_map(|(ordinal, ids)| {
-            let durable = ids
-                .iter()
-                .filter_map(|id| index.lqc(id).map(|entry| (*id, *entry)))
-                .filter(|(_, entry)| self.proofs.durable(entry.stored))
-                .collect::<Vec<_>>();
-            (!durable.is_empty()).then_some((ordinal, durable))
-        })
     }
 
     /// Reads the record `commitment` unless it is in memory.
@@ -391,6 +407,7 @@ where
     /// - The newest proven ordinal stays, since every turn scores its L-QCs against its record.
     /// - Records and facts of the openings [`KEEP_AHEAD`] of the order stay, and facts of opened
     ///   ordinals until their ends are projected.
+    /// - The last [`KEEP_UNPROVEN`] records stay until an L-QC proves them.
     /// - An L-QC goes once its fact is known. Callers were answered when it arrived.
     ///
     /// The index stays in memory whatever is dropped, and [`Self::drive_feed`] reads parts back
@@ -399,32 +416,29 @@ where
         let proofs = &self.proofs;
         let index = proofs.index();
         let queued = self.order.queued();
-        let newest = self.newest_proven().map(|(ordinal, _)| ordinal);
+        let newest = index.newest_connected().map(|(ordinal, _)| ordinal);
         let near = |ordinal: u64| {
             Some(ordinal) == newest || (queued < ordinal && ordinal <= queued + KEEP_AHEAD)
         };
         let collecting = self.collecting;
-        let recent = self.newest_record.get().saturating_sub(KEEP_UNPROVEN);
+        let unproven = &self.unproven;
         self.records.retain(|commitment, _| {
-            let Some(entry) = index.record(commitment) else {
+            if index.record(commitment).is_none() {
                 return proofs.known(commitment);
-            };
-            !proofs.durable(entry.stored)
-                || collecting.is_some_and(|(_, history)| history == *commitment)
+            }
+            collecting.is_some_and(|(_, history)| history == *commitment)
                 || index
                     .ordinal(commitment)
-                    .map_or_else(|| entry.view.get() > recent, near)
+                    .map_or_else(|| unproven.contains(commitment), near)
         });
         let ends = &self.ends;
         let used = |id: &CertificateId<H::Digest>, fact: bool| {
             let Some(entry) = index.lqc(id) else {
                 return proofs.known(&id.get());
             };
-            !proofs.durable(entry.stored)
-                || (fact
-                    && index.ordinal(&entry.history).is_some_and(|ordinal| {
-                        near(ordinal) || (ordinal <= queued && ends.needs(id, ordinal))
-                    }))
+            fact && index.ordinal(&entry.history).is_some_and(|ordinal| {
+                near(ordinal) || (ordinal <= queued && ends.needs(id, ordinal))
+            })
         };
         self.facts.retain(|id, _| used(id, true));
         let facts = &self.facts;
@@ -445,10 +459,6 @@ where
             target,
             |ordinal| {
                 let commitment = proofs.index().at(ordinal)?;
-                let entry = proofs.index().record(&commitment)?;
-                if !proofs.durable(entry.stored) {
-                    return None;
-                }
                 records
                     .get(&commitment)
                     .map(|record| (commitment, Arc::clone(record)))
@@ -572,26 +582,34 @@ where
                 }
                 let (proof, fact) = match verified {
                     Ok(verified) => verified,
-                    Err(outcome) => {
-                        // Keep the query charged so the resolver's immediate retry can answer it.
-                        self.refuse(outcome, verdict);
+                    // Keep the query charged, so the resolver's retry can answer it.
+                    Err(Outcome::Invalid) => {
+                        self.metrics.invalid_responses.inc();
+                        let _ = verdict.send(Outcome::Invalid);
+                        return;
+                    }
+                    Err(_) => {
+                        self.hold_verdict(after, verdict);
                         return;
                     }
                 };
-                if after.is_some() {
+                if after.is_none() {
+                    // Any closing L-QC answers a query for one.
+                    let history = proof.lqc().leader().history();
+                    self.hold_record(proof.lqc().view(), history, record);
+                    self.accept_proof(proof, Some(fact));
+                } else if self.offer(proof, fact, Some(record)) {
+                    // Ask again at once, so a node that is behind is not held to one answer per
+                    // quiet interval.
                     self.proof_after = None;
+                    self.last_ask = None;
+                } else {
+                    self.hold_verdict(after, verdict);
+                    return;
                 }
                 self.asked.settle(&key);
-                let commitment = proof.lqc().leader().history();
+                self.supplied = self.proofs.end();
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
-                if self
-                    .proofs
-                    .insert_record(commitment, proof.lqc().view(), Arc::clone(&record))
-                {
-                    self.metrics.records.inc();
-                }
-                self.records.insert(commitment, record);
-                self.accept_proof(proof, fact);
             }
             Verify::Fetched(id, verdict) => {
                 self.verifying_lqcs.remove(&id);
@@ -603,7 +621,10 @@ where
                         let key = Key::Lqc { id };
                         let now = self.context.current();
                         self.asked.issue(key, 0, Owner::Caller, now);
-                        self.refuse(outcome, verdict);
+                        if outcome == Outcome::Invalid {
+                            self.metrics.invalid_responses.inc();
+                        }
+                        let _ = verdict.send(outcome);
                         return;
                     }
                 };
@@ -611,21 +632,13 @@ where
                 // An exact lookup can be answered even below the installed floor.
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
-                self.accept_proof(proof, fact);
+                self.accept_proof(proof, Some(fact));
             }
             Verify::Floor => match verified {
                 Ok((proof, fact)) => self.on_floor_verified(proof, fact),
                 Err(_) => self.reject("the floor's certificate does not verify"),
             },
         }
-    }
-
-    /// Answers a peer whose L-QC this node could not accept.
-    fn refuse(&self, outcome: Outcome, verdict: oneshot::Sender<Outcome>) {
-        if outcome == Outcome::Invalid {
-            self.metrics.invalid_responses.inc();
-        }
-        let _ = verdict.send(outcome);
     }
 
     /// Returns the request for the missing record `before` and as many ancestors as one response
@@ -647,10 +660,30 @@ where
 
     pub(super) fn cancel_history(&mut self) {
         self.cancel_walk();
+        self.cancel_query();
+        self.last_ask = None;
+    }
+
+    /// Cancels the query for a later proof, if one is in flight.
+    fn cancel_query(&mut self) {
         if let Some(after) = self.proof_after.take() {
             self.cancel_request(Key::Proofs { after: Some(after) });
         }
-        self.last_ask = None;
+        self.unhelpful = None;
+    }
+
+    /// Answers a peer whose proof did not help. The resolver asks the next peer as soon as it
+    /// hears, so the verdict on a query for a later proof waits for the rest of the interval.
+    pub(super) fn hold_verdict(
+        &mut self,
+        after: Option<H::Digest>,
+        verdict: oneshot::Sender<Outcome>,
+    ) {
+        if after.is_some() {
+            self.unhelpful = Some(verdict);
+        } else {
+            let _ = verdict.send(Outcome::Unresolved);
+        }
     }
 
     /// Walks from the newest unconnected history down to its first missing record and requests
@@ -700,6 +733,11 @@ where
             }
             return;
         }
+
+        // One response of a peer is kept at a time until it is durable.
+        if !self.proofs.durable_through(self.supplied) {
+            return;
+        }
         self.cancel_walk();
         self.metrics.walks.inc();
         self.walk = Some(Walk {
@@ -726,12 +764,7 @@ where
 
             // The proof authenticates its own frozen record. Recovering the rest of the prefix
             // is a separate walk and may take much longer.
-            if self
-                .proofs
-                .index()
-                .lqc(&id)
-                .is_some_and(|entry| self.proofs.durable(entry.stored))
-            {
+            if self.proofs.index().lqc(&id).is_some() {
                 for reply in self.closing_waiters.remove(&()) {
                     let _ = reply.send(Ok(id));
                 }
@@ -748,22 +781,33 @@ where
         self.drive_records(now);
         self.drive_closing();
         let history = self.order.cut().history();
-        if let Some(after) = self.proof_after
-            && after != history
-        {
-            self.cancel_request(Key::Proofs { after: Some(after) });
-            self.proof_after = None;
+        if self.proof_after.is_some_and(|after| after != history) {
+            self.cancel_query();
         }
-        let quiet = now.duration_since(self.last_proof).unwrap_or_default() >= super::QUIET;
-        let asked = self
+        let since = |at| now.duration_since(at).unwrap_or_default();
+        if self
             .last_ask
-            .is_some_and(|asked| now.duration_since(asked).unwrap_or_default() < super::QUIET);
-        if quiet
-            && !asked
+            .is_some_and(|asked| since(asked) < super::QUIET)
+        {
+            return;
+        }
+        if let Some(verdict) = self.unhelpful.take() {
+            self.last_ask = Some(now);
+            let _ = verdict.send(Outcome::Unresolved);
+            return;
+        }
+
+        // A newer proof helps only once the order took everything the stored ones prove. While one
+        // does not connect, a newer one would need the same missing records.
+        let swept = self.target.as_ref().map(|target| target.id) == self.order.swept();
+        if since(self.last_proof) >= super::QUIET
             && self.proof_after.is_none()
             && !self.verifying_proof
             && self.order.exhausted()
             && self.order.window().is_empty()
+            && swept
+            && self.proofs.index().unconnected().next().is_none()
+            && self.proofs.durable_through(self.supplied)
         {
             self.proof_after = Some(history);
             self.last_ask = Some(now);
@@ -789,6 +833,7 @@ where
                 stored = true;
             }
         }
+        self.supplied = self.proofs.end();
         stored
     }
 }

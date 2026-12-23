@@ -16,7 +16,9 @@ use super::{
 };
 use crate::{
     Epochable as _,
-    multimmit::types::{BlockRef, Body, ChainId, TransactionBlock, TransactionBlockHeader},
+    multimmit::types::{
+        BlockRef, Body, CertificateId, ChainId, TransactionBlock, TransactionBlockHeader,
+    },
     types::{Epoch, Height},
 };
 use bytes::BufMut;
@@ -26,8 +28,9 @@ use commonware_codec::{
 use commonware_cryptography::{Digest, Hasher};
 use commonware_cryptography_crc as crc32;
 use commonware_storage::{Context, journal::segmented::oversized::Record};
+use core::hash::{self, Hash};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     sync::Arc,
 };
@@ -144,14 +147,37 @@ impl<D: Digest> Held<D> {
     }
 }
 
-/// The index of held blocks: by digest and chain, and by chain and height for retention.
+/// Names one chain's copy of a block.
 ///
 /// A digest names the producer's original header, not the chain a carried copy is read under. A
 /// caller can name a chain nothing has authenticated, so each chain's copy is its own block and
 /// one never stands in the way of another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot<D: Digest> {
+    digest: D,
+    chain: ChainId,
+}
+
+/// The digest alone tells blocks apart, except for the few chains that carry the same one.
+impl<D: Digest> Hash for Slot<D> {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
+impl<D: Digest> From<BlockRef<D>> for Slot<D> {
+    fn from(block: BlockRef<D>) -> Self {
+        Self {
+            digest: block.digest(),
+            chain: block.chain(),
+        }
+    }
+}
+
+/// The index of held blocks: by slot, and by chain and height for retention.
 pub(crate) struct Index<D: Digest> {
     epoch: Epoch,
-    held: HashMap<(D, ChainId), Held<D>>,
+    held: HashMap<Slot<D>, Held<D>>,
     heights: Vec<BTreeMap<Height, Vec<D>>>,
     floors: Vec<Height>,
 }
@@ -187,7 +213,7 @@ impl<D: Digest> Index<D> {
     /// Returns the held block with exactly `reference`.
     pub(crate) fn get(&self, reference: BlockRef<D>) -> Option<&Held<D>> {
         self.held
-            .get(&(reference.digest(), reference.chain()))
+            .get(&reference.into())
             .filter(|held| held.header.height() == reference.height())
     }
 
@@ -202,7 +228,10 @@ impl<D: Digest> Index<D> {
     /// Rows below the floor, of another epoch or chain, or duplicating a held block are not.
     fn insert(&mut self, digest: D, held: Held<D>) -> bool {
         let header = &held.header;
-        let key = (digest, header.chain());
+        let key = Slot {
+            digest,
+            chain: header.chain(),
+        };
         let chain = header.chain().get() as usize;
         if header.epoch() != self.epoch
             || chain >= self.chains()
@@ -229,12 +258,12 @@ impl<D: Digest> Index<D> {
             self.floors[chain] = *floor;
             let retained = self.heights[chain].split_off(floor);
             let dropped = std::mem::replace(&mut self.heights[chain], retained);
-            let id = ChainId::new(chain as u32);
+            let chain = ChainId::new(chain as u32);
             removed.extend(
                 dropped
                     .into_values()
                     .flatten()
-                    .filter_map(|digest| self.held.remove(&(digest, id))),
+                    .filter_map(|digest| self.held.remove(&Slot { digest, chain })),
             );
         }
         removed
@@ -292,8 +321,8 @@ pub(crate) struct Blocks<E: Context, H: Hasher, B: Body<H>> {
     queued_bytes: [u64; 2],
     /// Encoded bytes of each stream's running append.
     appending_bytes: [u64; 2],
-    /// Blocks queued or being appended, by digest and chain.
-    pending: HashMap<(H::Digest, ChainId), Block<H, B>>,
+    /// Blocks queued or being appended.
+    pending: HashMap<Slot<H::Digest>, Block<H, B>>,
 }
 
 impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
@@ -354,7 +383,10 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
     pub(crate) fn find(&self, digest: &H::Digest) -> Option<BlockRef<H::Digest>> {
         (0..self.index.chains() as u32).find_map(|chain| {
             let chain = ChainId::new(chain);
-            let key = (*digest, chain);
+            let key = Slot {
+                digest: *digest,
+                chain,
+            };
             let height = match self.index.held.get(&key) {
                 Some(held) => held.header.height(),
                 None => self.pending.get(&key)?.header().height(),
@@ -363,11 +395,26 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
         })
     }
 
+    /// Returns the L-QCs the held and queued blocks name.
+    pub(crate) fn named(&self) -> HashSet<CertificateId<H::Digest>> {
+        let held = self.index.held.values().map(|held| &held.header);
+        held.chain(self.pending.values().map(|block| block.header()))
+            .filter_map(|header| header.context().reference())
+            .collect()
+    }
+
     /// Returns whether the exact block is held durably.
     pub(crate) fn durable(&self, reference: BlockRef<H::Digest>) -> bool {
-        self.index
-            .get(reference)
-            .is_some_and(|held| held.position < self.logs[held.stream.index()].durable())
+        self.durable_header(reference).is_some()
+    }
+
+    /// Returns the header of the exact block when it is held durably.
+    pub(crate) fn durable_header(
+        &self,
+        reference: BlockRef<H::Digest>,
+    ) -> Option<&TransactionBlockHeader<H::Digest>> {
+        let held = self.index.get(reference)?;
+        (held.position < self.logs[held.stream.index()].durable()).then_some(&held.header)
     }
 
     /// Returns whether the exact block is held or queued.
@@ -389,7 +436,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
     /// Returns the exact block when it is queued or being appended.
     pub(crate) fn pending(&self, reference: BlockRef<H::Digest>) -> Option<&Block<H, B>> {
         self.pending
-            .get(&(reference.digest(), reference.chain()))
+            .get(&reference.into())
             .filter(|block| block.reference() == reference)
     }
 
@@ -407,8 +454,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
             return Inserted::Known;
         }
         let len = block.encode_size() as u64;
-        let key = (reference.digest(), reference.chain());
-        self.pending.insert(key, Arc::clone(&block));
+        self.pending.insert(reference.into(), Arc::clone(&block));
         self.queued_bytes[stream.index()] += len;
         self.queued[stream.index()].push_back((block, len));
         Inserted::Queued
@@ -499,7 +545,10 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
                 self.appending_bytes[stream.index()] = 0;
                 for (position, row) in rows {
                     let digest = row.header.digest::<H>();
-                    self.pending.remove(&(digest, row.header.chain()));
+                    self.pending.remove(&Slot {
+                        digest,
+                        chain: row.header.chain(),
+                    });
                     let entry = Held {
                         header: row.header,
                         stream,
@@ -541,7 +590,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
                 let reference = block.reference();
                 let keep = index.admits(reference);
                 if !keep {
-                    pending.remove(&(reference.digest(), reference.chain()));
+                    pending.remove(&reference.into());
                     dropped += len;
                 }
                 keep

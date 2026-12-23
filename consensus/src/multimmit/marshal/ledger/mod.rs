@@ -41,7 +41,7 @@ use super::{
         blocks::{self, Block, Blocks, Stream},
         log::{self, Loaded, Opened},
         meta::{self, Meta},
-        proofs::{self, CutEntry, Part, Proofs, Stored},
+        proofs::{self, CutEntry, LEADER_LQCS, Part, Proofs, Stored},
     },
     types::{Error, LqcVerifier, Update},
     wire::Key,
@@ -55,7 +55,7 @@ use crate::{
             BlockRef, Body, CertificateId, CodecConfig, Lqc, LqcProof, TipRecord, TransactionBlock,
         },
     },
-    types::{Height, View},
+    types::Height,
 };
 use commonware_broadcast::buffered;
 use commonware_cryptography::Hasher;
@@ -105,8 +105,9 @@ const PART_READS: usize = 16;
 pub(super) const HELD_LQCS: usize = 2 * LANE_PROOFS + PART_READS + 3;
 
 /// Most durable history records and finality facts the owner holds, each about one record's size,
-/// when leaders have one L-QC each.
-pub(super) const HELD_RECORDS: usize = (feed::KEEP_AHEAD as usize + 1) * 2 + PART_READS + 1;
+/// when leaders have no more L-QCs than the store keeps of one.
+pub(super) const HELD_RECORDS: usize =
+    (feed::KEEP_AHEAD as usize + 1) * (1 + LEADER_LQCS) + feed::KEEP_UNPROVEN + PART_READS + 1;
 
 /// Why the ledger stops while its mailbox is open.
 ///
@@ -280,6 +281,8 @@ where
     feed: Feed<S, H::Digest>,
     /// What each batch taken from the feed holds until the proof store makes it durable.
     storing: VecDeque<feed::Batch>,
+    /// How many L-QCs those batches hold.
+    storing_proofs: usize,
     /// Whether the feed kept L-QCs back for lack of room.
     feed_waiting: bool,
     deliveries: mpsc::Receiver<Delivered<H, S, B>>,
@@ -314,8 +317,8 @@ where
     cuts: HashMap<CertificateId<H::Digest>, Arc<CutEntry<H::Digest>>>,
     /// The finality L-QCs prove, held in memory.
     facts: HashMap<CertificateId<H::Digest>, Arc<SweepFact<H::Digest>>>,
-    /// The newest view of a record consensus reported.
-    newest_record: View,
+    /// The newest records stored, oldest first.
+    unproven: VecDeque<H::Digest>,
     /// The floor whose parts a request is collecting: its L-QC and history.
     collecting: Option<(CertificateId<H::Digest>, H::Digest)>,
     /// L-QCs whose facts are being derived.
@@ -365,6 +368,11 @@ where
     proof_after: Option<H::Digest>,
     /// Whether a peer proof is being verified. One is verified at a time.
     verifying_proof: bool,
+    /// The verdict on an answer to the query that did not help, held until the next attempt is due.
+    unhelpful: Option<oneshot::Sender<Outcome>>,
+    /// The proof store's end after the last history or proof a peer supplied. The next is asked for
+    /// once this one is durable.
+    supplied: u64,
     /// When consensus last reported a proof.
     last_proof: SystemTime,
     /// When marshal last asked peers for a proof.
@@ -462,6 +470,7 @@ where
             mailbox: inputs.mailbox,
             feed: inputs.feed,
             storing: VecDeque::new(),
+            storing_proofs: 0,
             feed_waiting: false,
             deliveries: inputs.deliveries,
             requests: inputs.requests,
@@ -481,7 +490,7 @@ where
             lqcs: HashMap::new(),
             cuts: HashMap::new(),
             facts: HashMap::new(),
-            newest_record: View::zero(),
+            unproven: VecDeque::new(),
             collecting: None,
             extracting: HashSet::new(),
             order,
@@ -504,6 +513,8 @@ where
             walk: None,
             proof_after: None,
             verifying_proof: false,
+            unhelpful: None,
+            supplied: 0,
             last_proof: now,
             last_ask: None,
             released: vec![None; codec.chains()],
@@ -531,7 +542,7 @@ where
     /// Runs until the public mailbox or the resolver closes, or marshal cannot continue.
     pub(crate) async fn run(mut self) -> Result<(), Fatal> {
         loop {
-            let peers = self.take_peers(PEER_TURN)?;
+            let peers = self.take_peers(PEER_TURN);
             self.drive()?;
             let input = select! {
                 event = self.jobs.next_completed() => Input::Event(event),
@@ -547,10 +558,10 @@ where
             match input {
                 Input::Event(event) => self.on_event(event)?,
                 Input::Ack(result) => result?,
-                Input::Message(Some(message)) => self.on_message(message)?,
+                Input::Message(Some(message)) => self.on_message(message),
                 Input::Message(None) => return Ok(()),
                 Input::Feed => self.on_feed()?,
-                Input::Delivered(Some(delivered)) => self.on_delivered(delivered)?,
+                Input::Delivered(Some(delivered)) => self.on_delivered(delivered),
                 Input::Request(Some(request)) => self.on_request(request),
                 Input::Publish(Some(digest)) => self.publish(digest),
 
@@ -586,7 +597,7 @@ where
         }
         for _ in 0..TURN {
             match self.mailbox.try_recv() {
-                Ok(message) => self.on_message(message)?,
+                Ok(message) => self.on_message(message),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
             }
@@ -603,19 +614,19 @@ where
             self.on_feed()?;
             taken += 1;
         }
-        taken += self.take_peers(TURN)?;
+        taken += self.take_peers(TURN);
         Ok(Some(taken))
     }
 
     /// Takes the ready peer responses, then the ready peer requests, at most `limit` of each,
     /// and returns how many it took.
-    fn take_peers(&mut self, limit: usize) -> Result<usize, Fatal> {
+    fn take_peers(&mut self, limit: usize) -> usize {
         let mut taken = 0;
         for _ in 0..limit {
             let Ok(delivered) = self.deliveries.try_recv() else {
                 break;
             };
-            self.on_delivered(delivered)?;
+            self.on_delivered(delivered);
             taken += 1;
         }
         for _ in 0..limit {
@@ -625,14 +636,14 @@ where
             self.on_request(request);
             taken += 1;
         }
-        Ok(taken)
+        taken
     }
 
     /// Advances every machine as far as its inputs allow.
     fn drive(&mut self) -> Result<(), Fatal> {
         // An install goes first, so budget that one of its blocks returns pays for the next one.
         self.drive_floors()?;
-        self.drive_feed()?;
+        self.drive_feed();
         self.drive_order()?;
         self.drive_dispatch()?;
         self.drive_acquire();

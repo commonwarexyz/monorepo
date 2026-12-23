@@ -39,7 +39,7 @@ use crate::{
         mocks::FnDsa,
         types::{
             Anchor, Artifact, ArtifactId, BlockRef, CertificateId, ChainId, ChainProposal, DaVote,
-            EpochGenesis, FinalityFact, LeaderBlock, NoVote, Nullify, SignedLeaderBlock,
+            EpochGenesis, FinalityFact, LeaderBlock, LqcProof, NoVote, Nullify, SignedLeaderBlock,
             SignedTransactionBlock, TipRecord, TransactionBlockHeader, ViewProof, Vote,
             genesis_history,
         },
@@ -875,11 +875,18 @@ impl<'a> World<'a> {
     }
 
     fn build(&mut self, replica: usize, empty: bool) -> Step<FnDsa, Digest> {
-        let Capability::Application(AppJob::Build(job)) =
+        let Capability::Application(AppJob::Build(job, reference)) =
             self.take(replica, CompletionOrder::Oldest, Capability::is_build)
         else {
             unreachable!()
         };
+        assert_eq!(
+            job.context(Epoch::zero()).reference(),
+            reference.as_ref().map(LqcProof::id)
+        );
+        if let Some(proof) = &reference {
+            self.replicas[replica].expose(proof.artifact());
+        }
         let commitment = (!empty).then(|| {
             digest(
                 format!(

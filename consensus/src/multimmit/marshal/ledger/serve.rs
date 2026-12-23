@@ -236,19 +236,35 @@ where
         if sources.is_empty() {
             return Plan::Park(Awaited::Part(newest.stored));
         }
+
+        // Encode each record as it is read, so the task holds one beside the response.
         Plan::Read(Box::pin(async move {
-            let mut records: Vec<Arc<TipRecord<H::Digest>>> = Vec::with_capacity(sources.len());
+            let count = sources.len();
+            let mut buf = Vec::with_capacity(1 + count.encode_size() + bytes as usize);
+            Records::<H::Digest>::write_prefix(count, &mut buf);
             for source in sources {
-                records.push(source.read_record().await?);
+                source.read_record().await?.write(&mut buf);
             }
-            Ok(wire::encode(&Records::Records(records)))
+            Ok(buf.into())
         }))
     }
 
     fn plan_proof(&mut self, after: Option<H::Digest>) -> Plan {
-        let Some((id, history)) = self.served_proof(after) else {
+        let index = self.proofs.index();
+        let served = match after {
+            Some(_) => self.served_proof(),
+            None => self
+                .proofs
+                .closing()
+                .and_then(|id| Some((id, index.lqc(&id)?.history))),
+        };
+        let Some((id, history)) = served else {
             return Plan::Drop;
         };
+        if after == Some(history) {
+            // An empty value says that this node is level.
+            return Plan::Reply(Bytes::new());
+        }
         let lqc = match self.lqc_source(id) {
             Ok(lqc) => lqc,
             Err(plan) => return plan,
@@ -286,43 +302,23 @@ where
         }))
     }
 
-    /// Returns the L-QC a `Proofs` request is answered with, and its leader history.
+    /// Returns the L-QC that answers a `Proofs` request naming a history, and its leader history:
+    /// the one the order aims at, or else the newest durable one at the highest connected ordinal.
     ///
-    /// Without `after`, it is the newest durable L-QC at the highest connected ordinal. With
-    /// `after`, it is the newest durable L-QC at the nearest later ordinal. When `after` is not
-    /// connected but a floor is installed, the answer is the newest one.
-    fn served_proof(
-        &self,
-        after: Option<H::Digest>,
-    ) -> Option<(CertificateId<H::Digest>, H::Digest)> {
-        let index = self.proofs.index();
-
-        // If the peer is behind our pruning floor, a connected proof lets it start a
-        // record walk and discover that it needs a floor install.
-        let from = match after {
-            Some(after) => match index.ordinal(&after) {
-                Some(ordinal) => Some(ordinal.checked_add(1)?),
-                None if self.meta.durable().floor.is_some() => None,
-                None => return None,
-            },
-            None => None,
-        };
-
-        // The newest durable L-QC of an ordinal's history.
-        let newest = |ids: &[CertificateId<H::Digest>]| {
-            ids.iter()
-                .filter_map(|id| index.lqc(id).map(|entry| (*id, *entry)))
-                .filter(|(_, entry)| self.proofs.durable(entry.stored))
-                .max_by_key(|(_, entry)| entry.view)
-                .map(|(id, entry)| (id, entry.history))
-        };
-        let mut levels = index.connected_from(from.unwrap_or(0));
-        match from {
-            // The nearest proof.
-            Some(_) => levels.find_map(|(_, ids)| newest(ids)),
-            // The newest proof.
-            None => levels.rev().find_map(|(_, ids)| newest(ids)),
+    /// It covers everything between the history the peer names and its own, which the peer then
+    /// walks. A peer behind our pruning floor learns from that walk that it needs a floor install.
+    fn served_proof(&self) -> Option<(CertificateId<H::Digest>, H::Digest)> {
+        if let Some(target) = &self.target
+            && self.proofs.index().lqc(&target.id).is_some()
+        {
+            return Some((target.id, target.history));
         }
+        let index = self.proofs.index();
+        let (ordinal, ids) = index.newest_connected()?;
+        let newest = ids
+            .iter()
+            .max_by_key(|id| index.lqc(id).map(|entry| entry.view))?;
+        Some((*newest, index.at(ordinal)?))
     }
 
     /// Keeps a request whose data cannot be read yet, while there is room, and opens the segment

@@ -2,9 +2,10 @@
 //!
 //! A staged block is queued on the custody stream at once, and its token resolves once a durable
 //! cut covers it. A subscription resolves when the exact block is held durably. The broadcast
-//! buffer can supply it, but a subscription never starts a peer fetch.
+//! buffer can supply it, but a subscription never starts a peer fetch. Custody of a staged payment
+//! includes the L-QC its producer hands over with it.
 
-use super::{Error, Event, Fatal, Ledger, PartKey, hot::Reader, requests::Owner};
+use super::{Error, Event, Ledger, PartKey, hot::Reader, requests::Owner};
 use crate::{
     Reporter,
     multimmit::{
@@ -69,34 +70,47 @@ where
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
     /// Takes a public request.
-    pub(super) fn on_message(&mut self, message: Message<H, S, B>) -> Result<(), Fatal> {
+    pub(super) fn on_message(&mut self, message: Message<H, S, B>) {
         match message {
-            Message::Stage { block, reply } => {
+            Message::Stage {
+                block,
+                reference: named,
+                reply,
+            } => {
                 let reference = block.reference();
                 let size = block.encode_size();
                 if size > self.limits.max_block_bytes.get() {
                     let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
-                    return Ok(());
+                    return;
                 }
-                if (!self.blocks.known(reference) && !self.can_stage(size))
-                    || (!self.blocks.durable(reference) && !self.custody.can_park(&reference))
+                let secured = self.secured(reference)
+                    && named
+                        .as_ref()
+                        .is_none_or(|proof| self.proofs.index().lqc(&proof.id()).is_some());
+                if (!self.can_stage(size) && !self.blocks.known(reference))
+                    || (!secured && !self.custody.can_park(&reference))
                 {
                     self.metrics.stage_busy.inc();
                     let _ = reply.send(Err(Error::Busy));
-                    return Ok(());
+                    return;
                 }
                 match self.blocks.insert(Stream::Custody, Arc::clone(&block)) {
                     Inserted::Refused => {
                         let _ = reply.send(Err(Error::Rejected(
                             "the block is of another epoch or chain, or below retention",
                         )));
-                        return Ok(());
+                        return;
                     }
                     Inserted::Queued | Inserted::Known => {}
                 }
+
+                // The block names the L-QC from here on, so no prune drops it before the block.
+                if let Some(proof) = named {
+                    self.accept_proof(proof, None);
+                }
                 self.on_block(block);
                 let (token, custody) = Completion::channel(|| Error::Closed);
-                if self.blocks.durable(reference) {
+                if secured {
                     let _ = token.send(Ok(()));
                 } else {
                     self.custody.park(reference, token);
@@ -111,13 +125,13 @@ where
             Message::Subscribe { block, reply } => {
                 if !self.blocks.index().admits(block) {
                     let _ = reply.send(Err(Error::Rejected(OUTSIDE_RETENTION)));
-                    return Ok(());
+                    return;
                 }
                 if self.blocks.durable(block)
                     && let Some(body) = self.hot.get(block).cloned()
                 {
                     let _ = reply.send(Ok(body));
-                    return Ok(());
+                    return;
                 }
                 if !self.subscribers.park(block, reply) {
                     self.metrics.waiters_busy.inc();
@@ -134,10 +148,10 @@ where
                 let id = proof.id();
                 let Ok(fact) = SweepFact::try_from(&fact) else {
                     let _ = reply.send(Err(Error::Rejected("invalid closing fact")));
-                    return Ok(());
+                    return;
                 };
                 if self.closing_sync.park(id, reply) {
-                    self.accept_proof(proof, Arc::new(fact));
+                    self.accept_proof(proof, Some(Arc::new(fact)));
                 } else {
                     self.metrics.waiters_busy.inc();
                 }
@@ -172,7 +186,18 @@ where
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Returns whether a block is durable, together with the L-QC it names if marshal was given it.
+    ///
+    /// Other nodes may hold only other L-QCs of that leader, so the node that vouches for a payment
+    /// must be able to serve both.
+    fn secured(&self, block: BlockRef<H::Digest>) -> bool {
+        self.blocks.durable_header(block).is_some_and(|header| {
+            header.context().reference().is_none_or(|id| {
+                self.proofs.index().lqc(&id).is_some() || !self.proofs.known(&id.get())
+            })
+        })
     }
 
     /// Broadcasts the held block with header digest `digest`, once its body is in memory.
@@ -425,27 +450,27 @@ where
     /// Resolves custody tokens and subscriptions whose blocks are durable, and answers
     /// certificate requests.
     pub(super) fn drive_custody(&mut self) {
-        let blocks = &self.blocks;
-        let durable = self
-            .custody
-            .keys()
-            .chain(self.subscribers.keys())
-            .filter(|block| blocks.durable(**block))
-            .copied()
+        let custody = self.custody.keys().copied();
+        let secured = custody
+            .filter(|block| self.secured(*block))
             .collect::<Vec<_>>();
-        for block in durable {
+        for block in secured {
             for token in self.custody.remove(&block) {
                 let _ = token.send(Ok(()));
             }
-            if self.subscribers.contains_key(&block) {
-                match self.hot.get(block).cloned() {
-                    Some(body) => {
-                        for reply in self.subscribers.remove(&block) {
-                            let _ = reply.send(Ok(Arc::clone(&body)));
-                        }
+        }
+        let subscribed = self.subscribers.keys().copied();
+        let durable = subscribed
+            .filter(|block| self.blocks.durable(*block))
+            .collect::<Vec<_>>();
+        for block in durable {
+            match self.hot.get(block).cloned() {
+                Some(body) => {
+                    for reply in self.subscribers.remove(&block) {
+                        let _ = reply.send(Ok(Arc::clone(&body)));
                     }
-                    None => self.read_body(block, Reader::Caller),
                 }
+                None => self.read_body(block, Reader::Caller),
             }
         }
 
@@ -459,12 +484,7 @@ where
             .closing_sync
             .keys()
             .copied()
-            .filter(|id| {
-                self.proofs
-                    .index()
-                    .lqc(id)
-                    .is_some_and(|entry| self.proofs.durable(entry.stored))
-            })
+            .filter(|id| self.proofs.index().lqc(id).is_some())
             .collect::<Vec<_>>();
         for id in synced {
             for reply in self.closing_sync.remove(&id) {

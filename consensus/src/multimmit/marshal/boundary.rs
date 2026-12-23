@@ -552,8 +552,8 @@ impl<H: Hasher, S: Scheme> Closing<H, S> {
             let mut next = range.tip();
             while next.height() > range.floor().height() {
                 let block = segment.fetch_block(next).await?;
+                segment.subscribe_block(next).await?;
                 next = block.header().parent_ref();
-                segment.put_block(block).await?;
             }
             if next != range.floor() {
                 return Err(TransitionError::Conflict.into());

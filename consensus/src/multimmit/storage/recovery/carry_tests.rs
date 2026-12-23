@@ -242,7 +242,7 @@ impl<'a> PersistedHarness<'a> {
                         );
                         self.core.enqueue(Input::Verified(completion)).unwrap();
                     }
-                    Capability::Application(AppJob::Build(build)) => {
+                    Capability::Application(AppJob::Build(build, _)) => {
                         let h = build.parent().height().next();
                         let commitment = (h <= Height::new(2))
                             .then(|| Sha256::hash(&[b"body", &h.get().to_be_bytes()]));

@@ -38,7 +38,7 @@ fn declined_build_retries_only_after_post_decline_delay() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
     let started = machine.step(Input::ProducerWake).unwrap();
     let started = machine.settle(started, Until::CursorAdvance);
-    let [Capability::Application(AppJob::Build(build))] = started.capabilities() else {
+    let [Capability::Application(AppJob::Build(build, _))] = started.capabilities() else {
         panic!("producer wake must issue one build without arming a production timer");
     };
     let build = build.clone();
@@ -66,7 +66,7 @@ fn declined_build_retries_only_after_post_decline_delay() {
 
     let elapsed = machine.step(Input::ProductionTimerFired(*timer)).unwrap();
     let elapsed = machine.settle(elapsed, Until::CursorAdvance);
-    let [Capability::Application(AppJob::Build(retry))] = elapsed.capabilities() else {
+    let [Capability::Application(AppJob::Build(retry, _))] = elapsed.capabilities() else {
         panic!("post-decline timer must issue exactly one retry");
     };
     assert_ne!(retry.issued().id(), build.issued().id());
@@ -244,7 +244,7 @@ fn divergent_certificate_discards_the_prepared_suffix() {
         .iter()
         .flat_map(|step| step.capabilities())
         .find_map(|capability| match capability {
-            Capability::Application(AppJob::Build(job)) => Some(job),
+            Capability::Application(AppJob::Build(job, _)) => Some(job),
             _ => None,
         })
         .expect("the divergent certificate must wake production on its own tip");
@@ -415,7 +415,7 @@ fn superseded_build_waits_for_completion_before_building_on_new_parent() {
         advanced
             .capabilities()
             .iter()
-            .all(|effect| !matches!(effect, Capability::Application(AppJob::Build(_))))
+            .all(|effect| !matches!(effect, Capability::Application(AppJob::Build(..))))
     );
 
     // A completion from another generation is stale and changes nothing.
@@ -431,7 +431,7 @@ fn superseded_build_waits_for_completion_before_building_on_new_parent() {
         .unwrap();
     assert_eq!(mismatched.status(), &StepStatus::StaleCompletion);
     assert!(mismatched.capabilities().iter().all(|effect| {
-        !matches!(effect, Capability::Application(AppJob::Build(_)))
+        !matches!(effect, Capability::Application(AppJob::Build(..)))
             && !durable_effect(effect)
                 .and_then(EffectExt::sign_one)
                 .is_some()
@@ -452,7 +452,7 @@ fn superseded_build_waits_for_completion_before_building_on_new_parent() {
         .capabilities()
         .iter()
         .filter_map(|effect| match effect {
-            Capability::Application(AppJob::Build(job)) => Some(job),
+            Capability::Application(AppJob::Build(job, _)) => Some(job),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -472,7 +472,7 @@ fn empty_build_waits_for_its_exact_parent_timer() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
     let ready = machine.step(Input::ProducerWake).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
-    let [Capability::Application(AppJob::Build(build))] = ready.capabilities() else {
+    let [Capability::Application(AppJob::Build(build, _))] = ready.capabilities() else {
         panic!("producer wake must issue one build without arming a production timer");
     };
     let build = build.clone();

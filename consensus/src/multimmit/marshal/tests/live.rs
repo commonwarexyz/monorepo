@@ -43,7 +43,7 @@ pub(super) fn check_limits(harness: &Harness) {
 async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, delay: u8) {
     let mailbox = harness.mailbox(1);
     let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
-    let stage = mailbox.stage_block(blocks[0].clone()).await.unwrap();
+    let stage = mailbox.stage_block(blocks[0].clone(), None).await.unwrap();
     gate.blocked.await.unwrap();
     let mut missing = Box::pin(mailbox.fetch_block(blocks[1].reference()));
     assert!(futures::poll!(&mut missing).is_pending());
@@ -51,7 +51,7 @@ async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, de
         .settle(Duration::from_millis(u64::from(delay) + 1))
         .await;
     assert!(matches!(
-        mailbox.stage_block(blocks[1].clone()).await,
+        mailbox.stage_block(blocks[1].clone(), None).await,
         Err(Error::Busy)
     ));
 
@@ -343,6 +343,8 @@ fn live_schedules_cover_retry_install_and_interrupted_append() {
         // A quiet-period proof is verified while the requested certificate is.
         &[24, 230, 0],
         &[17, 230, 0],
+        &[83, 230, 119],
+        &[251, 119, 236],
     ] {
         exercise(seed);
     }
@@ -357,7 +359,7 @@ fn a_refused_proof_of_the_target_leaves_its_fetch_counts_exact() {
         }
         // A second verification slot lets a duplicate fetch start a verification.
         harness.limits.max_serving = NZUsize!(2);
-        let expected = Arc::clone(&harness.script.views[0].lqc);
+        let expected = Arc::clone(&harness.script.views.last().unwrap().lqc);
         let id = expected.id::<Sha256>();
         harness.refuse_proofs(1, Some(id));
         harness.start(0).await;
@@ -365,7 +367,7 @@ fn a_refused_proof_of_the_target_leaves_its_fetch_counts_exact() {
         seed_holder(&harness, 0).await;
 
         // Once consensus is quiet, node 1 asks its peer for the proof after genesis, which
-        // carries the first view's L-QC. The refused proof neither starts a verification nor
+        // carries the newest view's L-QC. The refused proof neither starts a verification nor
         // takes the pause armed for the fetch.
         let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
         let release = gate.pause(id);
@@ -387,7 +389,9 @@ fn a_refused_proof_of_the_target_leaves_its_fetch_counts_exact() {
         let mut replacement = Box::pin(mailbox.fetch_certificate(id));
         assert!(futures::poll!(&mut replacement).is_pending());
         harness.settle(Duration::from_millis(500)).await;
-        assert!(harness.refused_proofs(1) > refused);
+        while harness.refused_proofs(1) == refused {
+            harness.settle(Duration::from_millis(50)).await;
+        }
         assert_eq!(gate.started(id), 1);
 
         release.send(Ok(())).unwrap();

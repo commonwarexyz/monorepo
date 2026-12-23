@@ -3,8 +3,11 @@
 use crate::{
     Automaton, Epochable, Heightable, Relay, Reporter,
     multimmit::{
+        mocks::FnDsa,
         scheme::Scheme,
-        types::{Activity as MultimmitActivity, ChainId, Context},
+        types::{
+            Activity as MultimmitActivity, CertificateId, ChainId, Context, LqcProof, Request,
+        },
     },
     types::Height,
 };
@@ -16,7 +19,7 @@ use commonware_utils::{
     sync::Mutex,
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     marker::PhantomData,
     sync::{
@@ -210,9 +213,14 @@ impl Drop for MockGate {
     }
 }
 
+/// The L-QCs that payment builds named, by identifier.
+pub(crate) type References<S> =
+    Arc<Mutex<BTreeMap<CertificateId<Sha256Digest>, LqcProof<S, Sha256Digest>>>>;
+
 /// A deterministic application whose commitments bind block context and body bytes.
-#[derive(Clone)]
-pub struct MockApplication {
+pub struct MockApplication<S: Scheme = FnDsa> {
+    /// What this application, and those sharing this map, can serve to peers.
+    pub(crate) references: References<S>,
     log: Arc<Mutex<MockApplicationLog>>,
     control: Arc<Mutex<Control>>,
     salt: &'static str,
@@ -220,9 +228,22 @@ pub struct MockApplication {
     verify_result: Option<bool>,
 }
 
-impl Default for MockApplication {
+impl<S: Scheme> Clone for MockApplication<S> {
+    fn clone(&self) -> Self {
+        Self {
+            references: Arc::clone(&self.references),
+            log: Arc::clone(&self.log),
+            control: Arc::clone(&self.control),
+            salt: self.salt,
+            gate_chain: self.gate_chain,
+            verify_result: self.verify_result,
+        }
+    }
+}
+
+impl<S: Scheme> Default for MockApplication<S> {
     fn default() -> Self {
-        Self::builder().build()
+        MockApplicationBuilder::default().build()
     }
 }
 
@@ -265,8 +286,9 @@ impl MockApplicationBuilder {
     }
 
     /// Creates the application.
-    pub fn build(self) -> MockApplication {
+    pub fn build<S: Scheme>(self) -> MockApplication<S> {
         MockApplication {
+            references: Arc::default(),
             log: Arc::new(Mutex::new(MockApplicationLog::default())),
             control: Arc::new(Mutex::new(Control {
                 declines: self.declines,
@@ -281,6 +303,13 @@ impl MockApplicationBuilder {
     }
 }
 
+impl Default for MockApplicationBuilder {
+    fn default() -> Self {
+        MockApplication::builder()
+    }
+}
+
+// These do not depend on the suite, so callers need not name one.
 impl MockApplication {
     /// Returns the commitment this application builds for `payload` in `context`.
     ///
@@ -300,12 +329,6 @@ impl MockApplication {
         ])
     }
 
-    /// Creates an application that builds every requested block and accepts every
-    /// verification.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns a builder whose defaults match [`Self::new`].
     pub const fn builder() -> MockApplicationBuilder {
         MockApplicationBuilder {
@@ -314,6 +337,19 @@ impl MockApplication {
             gate_chain: None,
             verify_result: Some(true),
         }
+    }
+}
+
+impl<S: Scheme> MockApplication<S> {
+    /// Returns the L-QC `id` if a payment build named it.
+    pub fn reference(&self, id: CertificateId<Sha256Digest>) -> Option<LqcProof<S, Sha256Digest>> {
+        self.references.lock().get(&id).cloned()
+    }
+
+    /// Creates an application that builds every requested block and accepts every
+    /// verification.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Declines every proposal request until another build policy is selected.
@@ -382,8 +418,8 @@ impl MockApplication {
     }
 }
 
-impl Automaton for MockApplication {
-    type Context = Context<Sha256Digest>;
+impl<S: Scheme> Automaton for MockApplication<S> {
+    type Context = Request<S, Sha256Digest>;
     type Digest = Sha256Digest;
 
     #[expect(
@@ -392,8 +428,10 @@ impl Automaton for MockApplication {
     )]
     fn propose(
         &mut self,
-        context: Self::Context,
+        request: Self::Context,
     ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+        let context = request.context();
+        let references = Arc::clone(&self.references);
         let log = Arc::clone(&self.log);
         let control = Arc::clone(&self.control);
         let salt = self.salt;
@@ -408,11 +446,15 @@ impl Automaton for MockApplication {
                 drop(sender);
                 return receiver;
             }
+            if let Some(proof) = request.into_reference() {
+                references.lock().insert(proof.id(), proof);
+            }
             let commitment = {
                 let mut log = log.lock();
                 log.built += 1;
                 let payload = format!("mock payload {salt}{}", log.built);
-                let commitment = Self::block_digest(context, payload.as_bytes());
+                let commitment =
+                    MockApplication::<FnDsa>::block_digest(context, payload.as_bytes());
                 #[cfg(any(test, feature = "fuzz"))]
                 let commitment = log.body.map_or(commitment, |body| body(context));
                 log.builds.push((context, commitment));
@@ -429,9 +471,10 @@ impl Automaton for MockApplication {
     )]
     fn verify(
         &mut self,
-        context: Self::Context,
+        request: Self::Context,
         payload: Self::Digest,
     ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+        let context = request.context();
         let log = Arc::clone(&self.log);
         let gate = if self.gate_chain.is_none_or(|chain| chain == context.chain()) {
             let mut control = self.control.lock();
@@ -470,7 +513,7 @@ impl Automaton for MockApplication {
     }
 }
 
-impl Relay for MockApplication {
+impl<S: Scheme> Relay for MockApplication<S> {
     type Digest = Sha256Digest;
     type Name = ed25519::PublicKey;
     type Plan = ();
@@ -523,7 +566,7 @@ mod tests {
 
     #[test]
     fn pending_declines_survive_build_policy_setters() {
-        let application = MockApplication::builder().decline(2).build();
+        let application: MockApplication = MockApplication::builder().decline(2).build();
         application.pause_building();
         application.permit_builds(1);
         let mut control = application.control.lock();

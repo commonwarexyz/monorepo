@@ -7,7 +7,7 @@ use crate::{
         config::{Profile, RETRY_CEILING_VIEWS},
         scheme::{Generic, Scheme},
         storage::Recovered,
-        types::{Activity, Context, PathLimits},
+        types::{Activity, PathLimits, Request},
     },
 };
 use commonware_cryptography::{Digest, Hasher};
@@ -40,7 +40,7 @@ where
     H: Hasher,
     P: Array,
     S: Scheme<Name = P>,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,

@@ -20,7 +20,7 @@ use crate::{
             verification::Observation,
         },
         scheme::Scheme,
-        types::{Artifact, ArtifactId, ChainId, Lqc},
+        types::{Artifact, ArtifactId, ChainId, Lqc, LqcProof},
     },
     types::{Height, View},
 };
@@ -290,10 +290,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             ))
         });
         self.chain.set_production_credit(production_credit);
+        let reference = self.payment_reference();
         self.chain.drive::<H>(
             self.durable.state.generation,
             self.finality.finalized(),
-            self.durable.state.signing_floor.as_deref(),
+            reference,
             carry_limit,
         )?;
         capabilities.extend(self.chain.take_capabilities());
@@ -316,6 +317,26 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             WorkStatus::Complete
         };
         Ok((status, capabilities))
+    }
+
+    /// Returns the L-QC the next payment names: the signing floor, once every local signature it
+    /// may carry is durable, since the application hands it to peers.
+    fn payment_reference(&mut self) -> Option<LqcProof<S, H::Digest>> {
+        if !self.chain.names_reference() {
+            return None;
+        }
+        let floor = self.durable.state.signing_floor.as_ref()?;
+        let known = self.chain.reference.as_ref();
+        if known.is_none_or(|(proof, _)| !Arc::ptr_eq(proof.artifact(), floor)) {
+            let Artifact::Lqc(certificate) = floor.as_ref() else {
+                return None;
+            };
+            let proof = LqcProof::new(certificate.id::<H>(), Arc::clone(floor))?;
+            let exposure = self.exposure_floor(ArtifactId::new(proof.id().get()));
+            self.chain.reference = Some((proof, exposure));
+        }
+        let (proof, exposure) = self.chain.reference.as_ref()?;
+        (*exposure <= self.pipeline.acked).then(|| proof.clone())
     }
 
     fn reserve_ready_da_votes(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {

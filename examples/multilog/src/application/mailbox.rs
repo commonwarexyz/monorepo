@@ -9,7 +9,7 @@ use commonware_consensus::{
     Automaton, Reporter,
     multimmit::{
         FinalityFact,
-        types::{Activity, BlockRef, ChainId, Context, Placement},
+        types::{Activity, BlockRef, ChainId, Context, Placement, Request},
     },
     types::View,
 };
@@ -25,9 +25,9 @@ use std::{
 
 /// Work sent to the application actor.
 pub(super) enum Message {
-    /// Build and stage a block for `context`, answering with its body digest.
+    /// Build and stage the requested block, answering with its body digest.
     Propose {
-        context: Context<Sha256Digest>,
+        request: Request<Suite, Sha256Digest>,
         response: oneshot::Sender<Sha256Digest>,
     },
     /// Answer whether the block for `context` with body digest `body` is available and durable.
@@ -168,26 +168,26 @@ impl<C: Clock> Mailbox<C> {
 }
 
 impl<C: Clock> Automaton for Mailbox<C> {
-    type Context = Context<Sha256Digest>;
+    type Context = Request<Suite, Sha256Digest>;
     type Digest = Sha256Digest;
 
     fn propose(
         &mut self,
-        context: Self::Context,
+        request: Self::Context,
     ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Propose { context, response });
+        let _ = self.sender.enqueue(Message::Propose { request, response });
         ready(receiver)
     }
 
     fn verify(
         &mut self,
-        context: Self::Context,
+        request: Self::Context,
         body: Self::Digest,
     ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Verify {
-            context,
+            context: request.context(),
             body,
             response,
         });
@@ -256,7 +256,8 @@ mod tests {
             Sha256::hash(&[b"parent"]),
         )
         .unwrap();
-        (Message::Propose { context, response }, receiver)
+        let request = context.into();
+        (Message::Propose { request, response }, receiver)
     }
 
     #[test]

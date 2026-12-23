@@ -60,6 +60,8 @@ pub(crate) struct Metrics {
     pub(crate) records: Counter,
     /// L-QCs stored.
     pub(crate) lqcs: Counter,
+    /// Reported L-QCs that add nothing to the ones stored for their leader.
+    pub(crate) redundant_lqcs: Counter,
     /// Block fetches issued to peers.
     pub(crate) fetches: Counter,
     /// Blocks received from peers.
@@ -182,6 +184,10 @@ impl Metrics {
             boundaries: context.counter("boundaries", "Record boundaries delivered"),
             records: context.counter("records", "History records stored"),
             lqcs: context.counter("lqcs", "L-QCs stored"),
+            redundant_lqcs: context.counter(
+                "redundant_lqcs",
+                "Reported L-QCs that add nothing to the ones stored for their leader",
+            ),
             fetches: context.counter("fetches", "Block fetches issued to peers"),
             fetched_blocks: context.counter("fetched_blocks", "Blocks received from peers"),
             buffered_blocks: context

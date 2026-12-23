@@ -1,14 +1,17 @@
 //! Incoming validators follow the old committee as secondaries, then open a disjoint committee
 //! from local observations and peer requests alone. The test hands no successor a candidate.
 
-use super::*;
+use super::{super::owner::counter, *};
 use crate::{
     Reporters,
     multimmit::{
-        epoch::tests::{empty_report, quorum},
+        epoch::{
+            fixtures::vote_body_for,
+            tests::{empty_report, quorum},
+        },
         marshal::{Key, boundary::Bootstrap, wire},
         mocks::cluster::Plane,
-        types::{Artifact, LeaderBlock, Lqc, TipRecord, genesis_history},
+        types::{Artifact, DigestedLeader, LeaderBlock, Lqc, TipRecord, genesis_history},
     },
     types::Round,
 };
@@ -94,7 +97,10 @@ async fn withhold(
     let block = built(old, 0, 0);
     let reference = block.header().block_ref::<Sha256>();
     segments.broadcast(0, &block);
-    segments.mailbox(0).put_block(block).await.unwrap();
+    let named = block.header().context().reference().unwrap();
+    let named = old.app(0).reference(named);
+    let staged = segments.mailbox(0).stage_block(block, named).await.unwrap();
+    staged.wait().await.unwrap();
     for (i, gate) in gates.iter_mut().enumerate() {
         let mailbox = segments.mailbox(i + 1);
         mailbox.subscribe_block(reference).await.unwrap();
@@ -191,6 +197,133 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
             _ = context.sleep(Duration::from_secs(1)) => panic!("a restart must keep the unconnected close"),
         }
         assert_eq!(segments.nodes[0].as_ref().unwrap().verifier.total(), 0);
+    });
+}
+
+/// An idle epoch closes over the history and the output its earlier proofs already reached.
+#[test]
+fn a_close_that_proves_no_more_output_still_answers_an_observer() {
+    runner(821).start(|context| async move {
+        let old = roster::<S>(8);
+        let genesis = old.config.genesis();
+        let frozen =
+            TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
+                .unwrap();
+        let leader = LeaderBlock::closing::<Sha256>(
+            Round::new(old.config.epoch(), View::new(5)),
+            genesis.vqc(),
+            None,
+            frozen.clone(),
+            old.codec(),
+        )
+        .unwrap();
+        let reports = vec![empty_report(&old); old.codec().view_quorum()];
+        let closing = quorum(&old, leader, &reports);
+        let id = closing.id::<Sha256>();
+        let ordinary = make_quorum(&old, 1, &[]);
+        assert_eq!(ordinary.leader().history(), closing.leader().history());
+
+        let script = Script::from_committee(old);
+        let mut segments = Harness::with_script(context.child("segments"), script, 2).await;
+        segments.start(0).await;
+        for lqc in [ordinary, closing] {
+            let certified = Certified {
+                lqc: Arc::new(lqc),
+                history: Arc::new(frozen.clone()),
+                blocks: vec![Vec::new()],
+                payment: Arc::new([true]),
+            };
+            let mailbox = segments.mailbox(0);
+            segments.script.prove_certified(&mailbox, &certified);
+            segments.settle(Duration::from_millis(100)).await;
+        }
+
+        segments.start(1).await;
+        let observer = segments.mailbox(1);
+        commonware_macros::select! {
+            proof = observer.fetch_closing() => assert_eq!(proof.unwrap().id::<Sha256>(), id),
+            _ = context.sleep(Duration::from_secs(10)) => {
+                panic!("the server must hold and serve its close");
+            },
+        }
+    });
+}
+
+#[test]
+fn reported_closes_are_bounded_and_a_recovered_one_is_served() {
+    runner(820).start(|context| async move {
+        let old = roster::<S>(8);
+        let next = roster::<Incoming>(9);
+        let genesis = old.config.genesis();
+        let frozen = Arc::new(
+            TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
+                .unwrap(),
+        );
+
+        // Every quorum of either closing leader forms its own candidate.
+        let codec = old.codec();
+        let report = empty_report(&old);
+        let mut closes = Vec::new();
+        for view in [5, 6] {
+            let leader = LeaderBlock::closing::<Sha256>(
+                Round::new(old.config.epoch(), View::new(view)),
+                genesis.vqc(),
+                None,
+                frozen.as_ref().clone(),
+                codec,
+            )
+            .unwrap();
+            let body = vote_body_for(codec, DigestedLeader::new::<Sha256>(&leader), Some(&report));
+            for absent in 0..N {
+                let mut votes = old
+                    .signers
+                    .iter()
+                    .map(|signer| signer.sign_vote(body.clone()).unwrap())
+                    .collect::<Vec<_>>();
+                votes.remove(absent);
+                let lqc = old
+                    .verifier
+                    .assemble_lqc::<_, Sha256, _>(
+                        &mut test_rng(),
+                        leader.clone(),
+                        &votes,
+                        &Sequential,
+                    )
+                    .unwrap();
+                closes.push(Certified {
+                    lqc: Arc::new(lqc),
+                    history: Arc::clone(&frozen),
+                    blocks: vec![Vec::new()],
+                    payment: Arc::new([true]),
+                });
+            }
+        }
+
+        // They all prove the same frozen prefix, so one is enough.
+        let script = Script::from_committee(old.clone());
+        let mut segments = Harness::with_script(context.child("segments"), script, 2).await;
+        segments.start(0).await;
+        let mut mailbox = segments.mailbox(0);
+        for close in &closes {
+            segments.script.prove_certified(&mailbox, close);
+        }
+        segments.settle(Duration::from_millis(50)).await;
+        assert_eq!(counter(&context, "ledger_lqcs_total"), 1);
+
+        // An observer can still open its successor with any of them, and serves it afterwards.
+        let lqc = closes.pop().unwrap().lqc;
+        let id = lqc.id::<Sha256>();
+        assert!(mailbox.get_certificate(id).await.unwrap().is_none());
+        let request = Pull::new(&old.config, &old.verifier, &next.verifier).unwrap();
+        let closing = request
+            .closing(lqc.as_ref().clone(), &mut test_rng(), &Sequential)
+            .unwrap();
+        assert_eq!(closing.recover(&mut mailbox).await.unwrap().id(), id);
+        segments.crash(0).await;
+        segments.start(0).await;
+        segments.start(1).await;
+        let fetched = segments.mailbox(1).fetch_certificate(id).await.unwrap();
+        assert_eq!(fetched, lqc);
     });
 }
 
