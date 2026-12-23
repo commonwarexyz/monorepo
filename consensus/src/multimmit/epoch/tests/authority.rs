@@ -1336,7 +1336,22 @@ fn conflicting_imports_and_unbound_journals_are_rejected() {
         // `Protocol::import` rejects a seal whose producer roster names the wrong identity.
         let mut wrong_prod = s_a.clone();
         wrong_prod.producers = vec![Bytes::copy_from_slice(ord8.identities[1].as_ref())];
-        assert!(a9.import(&wrong_prod).is_err());
+        assert!(a9.clone().import(&wrong_prod).is_err());
+
+        // It also rejects a seal from this or a skipped epoch, one of an identity outside the
+        // committee, and a second seal. Each could release a lock this validator still holds.
+        for (epoch, signer) in [
+            (9, ord8.identities[0].as_ref()),
+            (7, ord8.identities[0].as_ref()),
+            (8, b"outsider".as_slice()),
+        ] {
+            let mut foreign = s_a.clone();
+            foreign.transfer.epoch = Epoch::new(epoch);
+            foreign.transfer.signer = Bytes::copy_from_slice(signer);
+            assert_eq!(a9.clone().import(&foreign), Err(Error::Configuration));
+        }
+        let imported = a9.import(&s_a).unwrap();
+        assert_eq!(imported.import(&s_a), Err(Error::Configuration));
 
         // Sealing a non-empty journal without an authority record fails closed.
         let h_orphan = ord8.transaction_header(ChainId::new(0), digest(b"orphan", 1));

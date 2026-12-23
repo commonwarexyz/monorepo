@@ -9,6 +9,7 @@ use crate::multimmit::{
     types::{CertificateId, TransactionBlock},
 };
 use commonware_broadcast::buffered;
+use commonware_codec::{EncodeSize as _, Error as CodecError};
 use commonware_cryptography::ed25519;
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_p2p::simulated;
@@ -333,6 +334,21 @@ fn marshal_and_authority_bind_checkpoint_on_restart() {
         assert!(matches!(
             open_marshal("m_tampered", tampered_9).await,
             Err(MarshalOpenError::Ordering)
+        ));
+
+        // Until a predecessor is selected there is no order to resume.
+        let opening_9 = ordinary_committee::<Next>(9, 6, vec![Participant::new(1)])
+            .config
+            .open_successor(
+                &[Some(ChainId::new(1))],
+                PriorParticipation::ImmediatePredecessor,
+                std::slice::from_ref(&fx.longer),
+                |_| true,
+            )
+            .unwrap();
+        assert!(matches!(
+            open_marshal("m_opening", opening_9).await,
+            Err(MarshalOpenError::Epoch)
         ));
     });
 }
@@ -791,6 +807,35 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
     );
 }
 
+/// Peers serve closing certificates, so a changed one must not decide where an epoch ends.
+#[test]
+fn a_changed_closing_certificate_is_rejected() {
+    let c = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+    let reports = vec![empty_report(&c); c.codec().view_quorum()];
+    let proof = quorum(&c, leader(&c, 5), &reports);
+    let bytes = proof.encode().to_vec();
+    let decode = |bytes: Vec<u8>| Lqc::<Old, D>::decode_cfg(Bytes::from(bytes), &c.codec());
+    let verify = |bytes| {
+        let proof = decode(bytes).unwrap();
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut test_rng(), &Sequential)
+            .map(|_| ())
+    };
+    assert_eq!(verify(bytes.clone()), Ok(()));
+    let mut forged = bytes.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert_eq!(verify(forged), Err(Error::Proof));
+
+    // A closing vote extends nothing. The tally starts with one empty extension per chain.
+    let at = proof.leader().encode_size() + 1;
+    assert_eq!(bytes[at - 1..=at], [1, 0]);
+    let mut extended = bytes;
+    extended.splice(at..=at, std::iter::once(1).chain([7; 32]));
+    assert!(matches!(
+        decode(extended),
+        Err(CodecError::Wrapped("Tally", _))
+    ));
+}
+
 struct CarriedChainFixture {
     e8: Committee<Old>,
     e10: Committee<Old>,
@@ -907,6 +952,29 @@ fn epochs_retire_returns_retryable_missing_and_reregister_recovers() {
     let mut fx = carried_chain_fixture();
     let mut rng = test_rng();
     let carried_p0 = fx.orig_p0.carry(Epoch::new(10), ChainId::new(0)).unwrap();
+
+    // An epoch registers once, so nothing replaces the committee its proofs verify under.
+    assert_eq!(
+        fx.archive
+            .register(fx.e8.config.clone(), fx.e8.verifier.clone()),
+        Err(Error::Configuration)
+    );
+
+    // An answer proves exactly the certificate it was asked for, within the size of one.
+    let lqc = fx.e8.lqc(View::new(1));
+    let (id, bytes) = (lqc.id::<Sha256>(), lqc.encode());
+    let other = CertificateId::new(digest(b"other", 1));
+    let limit = fx.e8.codec().max_artifact_bytes::<Old, D>().unwrap();
+    let mut padded = bytes.to_vec();
+    padded.resize(limit.get() + 1, 0);
+    let mut verify = |id, bytes| {
+        fx.archive
+            .verify(Epoch::new(8), id, bytes, &mut rng, &Sequential)
+            .map(|_| ())
+    };
+    assert_eq!(verify(id, bytes.clone()), Ok(()));
+    assert_eq!(verify(other, bytes), Err(Error::Proof));
+    assert_eq!(verify(id, padded.into()), Err(Error::Proof));
 
     assert!(fx.archive.retire(Epoch::new(8)));
     assert!(!fx.archive.retire(Epoch::new(8)));
