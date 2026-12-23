@@ -1,9 +1,9 @@
 //! A thread pool for one storage instance's synchronous filesystem calls.
 //!
-//! Opens, scans, and removals take turns in submission order. Releasing a
-//! [`Turn`] moves the next directory job to the ready queue, even if its
-//! caller never polls again. Reopen flushes and direct descriptor opens
-//! go straight to the ready queue.
+//! Opens, scans, and removals take turns within each partition. Releasing
+//! a [`Turn`] moves that partition's next directory job to the ready queue,
+//! even if its caller never polls again. Reopen flushes and direct descriptor
+//! opens go straight to the ready queue.
 //!
 //! Closing an unlinked file can take longer than unlinking it. Workers
 //! alternate between ready jobs and deferred closes, with a separate
@@ -26,7 +26,7 @@ use commonware_utils::{
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque, hash_map::Entry},
     fs::File,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -114,9 +114,9 @@ struct State {
     reclaiming: usize,
     /// Whether to take a close next when both queues have runnable work.
     prefer_close: bool,
-    /// Successors of the current directory job, in submission order.
-    /// `None` means the next submission can take the turn immediately.
-    waiting: Option<VecDeque<Job>>,
+    /// Each entry has one runnable or running job. Only its successors
+    /// wait here, without occupying a worker.
+    waiting: HashMap<String, VecDeque<Job>>,
     /// Workers started or reserved for spawning, including idle workers.
     threads: usize,
     /// Set bits identify worker numbers in use or reserved for spawning.
@@ -186,13 +186,19 @@ impl State {
 
 /// A directory operation releases its turn on every exit, including a panic.
 pub(super) struct Turn {
-    /// Queue whose next directory operation becomes eligible on drop.
     queue: Arc<Queue>,
+    /// Only this partition's next operation becomes eligible on drop.
+    partition: String,
     /// The worker will remain busy after releasing this turn.
     wake: bool,
 }
 
 impl Turn {
+    /// Borrow the reserved name for the filesystem operation.
+    pub(super) fn partition(&self) -> &str {
+        &self.partition
+    }
+
     /// Release the directory turn before closing a file. If a successor is
     /// waiting, wake an idle worker so it can start during the close.
     pub(super) fn release(mut self) {
@@ -202,17 +208,22 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        let partition = mem::take(&mut self.partition);
         let mut state = self.queue.state.lock();
-        if let Some(job) = state.waiting.as_mut().unwrap().pop_front() {
-            if self.wake {
-                Queue::push(state, job);
-            } else {
-                // Returning directly to the work loop. Take the next job
-                // there instead of waking a second worker to race this one.
-                state.jobs.push_back(job);
-            }
+        let Entry::Occupied(mut entry) = state.waiting.entry(partition) else {
+            unreachable!("a directory turn must have a partition queue");
+        };
+        let Some(job) = entry.get_mut().pop_front() else {
+            entry.remove();
+            return;
+        };
+
+        if self.wake {
+            Queue::push(state, job);
         } else {
-            state.waiting = None;
+            // Returning directly to the work loop. Take the next job
+            // there instead of waking a second worker to race this one.
+            state.jobs.push_back(job);
         }
     }
 }
@@ -273,31 +284,38 @@ impl Pool {
         Ok(())
     }
 
-    /// Queue `f` behind all earlier opens, scans, and removals, including those
-    /// in other partitions. As with [Self::submit], success means the pool
-    /// accepted the job.
+    /// Queue `f` behind earlier opens, scans, and removals in this partition.
+    /// As with [Self::submit], success means the pool accepted the job.
     ///
     /// Waiting jobs occupy no workers. When `f` starts, it owns the directory
     /// [Turn]. It can release the turn early to let the next job start while
     /// it closes a file.
     pub(super) fn submit_ordered(
         &self,
+        partition: &str,
         f: impl FnOnce(Turn) + Send + 'static,
     ) -> Result<(), Error> {
+        let partition = partition.to_owned();
+        let key = partition.clone();
         let queue = self.0.clone();
-        let job: Job = Box::new(move || f(Turn { queue, wake: false }));
+        let job: Job = Box::new(move || {
+            f(Turn {
+                queue,
+                partition,
+                wake: false,
+            })
+        });
         let mut state = self.0.state.lock();
         if state.closed {
             return Err(Error::Closed);
         }
 
-        // The first job owns the turn. Its successors become runnable
-        // one at a time when the preceding turn is released.
-        if let Some(waiting) = &mut state.waiting {
-            waiting.push_back(job);
-        } else {
-            state.waiting = Some(VecDeque::new());
-            Queue::push(state, job);
+        match state.waiting.entry(key) {
+            Entry::Occupied(mut entry) => entry.get_mut().push_back(job),
+            Entry::Vacant(entry) => {
+                entry.insert(VecDeque::new());
+                Queue::push(state, job);
+            }
         }
         Ok(())
     }
@@ -383,7 +401,7 @@ impl Pool {
             self.0.drained.wait(&mut state);
         }
 
-        assert!(state.waiting.is_none());
+        assert!(state.waiting.is_empty());
     }
 }
 
@@ -575,6 +593,11 @@ mod tests {
             assert!(self.opened().is_none());
             self.close(files);
             gate
+        }
+
+        /// Whether a directory job currently owns this partition's turn.
+        pub(crate) fn has_turn(&self, partition: &str) -> bool {
+            self.0.state.lock().waiting.contains_key(partition)
         }
 
         /// Occupy a worker until the test releases it.
@@ -784,6 +807,42 @@ mod tests {
         assert!(older.upgrade().is_none());
     }
 
+    /// Retire each queue as its last turn ends. Even a panicking worker
+    /// must promote its own successors without another submission.
+    #[test]
+    fn test_partition_handoff_and_retirement() {
+        let pool = Pool::start(2, TIMEOUT);
+        let (release, gate) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        pool.submit_ordered("a", move |_turn| {
+            gate.recv_timeout(TIMEOUT).unwrap();
+            panic!("directory job");
+        })
+        .unwrap();
+        for i in 1..=4 {
+            let send = send.clone();
+            pool.submit_ordered("a", move |_turn| send.send(i).unwrap())
+                .unwrap();
+        }
+
+        // Only the independent partition can run on the second worker.
+        pool.submit_ordered("b", move |turn| {
+            drop(turn);
+            send.send(0).unwrap();
+        })
+        .unwrap();
+        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 0);
+        assert!(pool.has_turn("a"));
+        assert!(!pool.has_turn("b"));
+
+        release.send(()).unwrap();
+        for expected in 1..=4 {
+            assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), expected);
+        }
+        pool.shutdown();
+        assert!(pool.0.state.lock().waiting.is_empty());
+    }
+
     /// A failed start must return its slot. The resident can pick up
     /// queued work and retry growth before the next job blocks.
     #[test]
@@ -883,7 +942,7 @@ mod tests {
         // Both reclaimers are gated. The third close must wait even
         // though another worker can run a directory operation.
         let (send, receive) = mpsc::channel();
-        pool.submit_ordered(move |_| send.send(()).unwrap())
+        pool.submit_ordered("p", move |_| send.send(()).unwrap())
             .unwrap();
         receive.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(third.try_recv(), Err(mpsc::TryRecvError::Empty));
@@ -928,7 +987,7 @@ mod tests {
         let (done, result) = mpsc::channel();
 
         // The first job keeps the second one out of the runnable queue.
-        pool.submit_ordered(move |_turn| {
+        pool.submit_ordered("p", move |_turn| {
             send.send(()).unwrap();
             wait.recv_timeout(TIMEOUT).unwrap();
         })
@@ -939,7 +998,7 @@ mod tests {
         // final close releases the file's directory hold.
         let (files, hold) = test_files();
         let closing = pool.clone();
-        pool.submit_ordered(move |_turn| {
+        pool.submit_ordered("p", move |_turn| {
             assert!(closing.opened().is_none());
             done.send(()).unwrap();
             closing.close(files);
@@ -952,7 +1011,10 @@ mod tests {
         pool.wait_for_shutdown();
 
         assert!(matches!(pool.submit(|| {}), Err(Error::Closed)));
-        assert!(matches!(pool.submit_ordered(|_| {}), Err(Error::Closed)));
+        assert!(matches!(
+            pool.submit_ordered("p", |_| {}),
+            Err(Error::Closed)
+        ));
         assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert!(!join.is_finished());
 
