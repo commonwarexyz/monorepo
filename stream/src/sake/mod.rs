@@ -1,12 +1,12 @@
 //! Run [Simple Authenticated Key Exchange (SAKE)](commonware_cryptography::handshake::sake) over
 //! an ordered byte stream.
 //!
-//! [Sake] implements [crate::Handshake], returning a confirmed secret transcript. The core SAKE
-//! documentation specifies the transcript, authentication checks, and security properties.
+//! [Sake] authenticates the peer and the ephemeral exchange selected by its [Suite].
+//! Its [crate::Handshake] implementation returns a confirmed KEM secret for CUPS.
 //!
 //! # Protocol
 //!
-//! A [Suite] selects the public key type, KEM and transcript hasher. It also determines which key
+//! A [Suite] selects the public key type, exchange and transcript hasher. It determines which key
 //! the peer must hold. In V0 and V1 ([KeyedVersion]), the peer's name encodes that key.
 //! In [Version::V2], the suite carries the key and the name can be a label.
 //!
@@ -27,8 +27,8 @@
 //! whose `Syn` size matches in order. Only the suite it answers under needs a configuration.
 //!
 //! The peers then exchange SAKE's `Syn`, `SynAck`, and `Ack`. The listener verifies the signed
-//! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
-//! listener returns the admitted name and its transcript only after verifying `Ack`.
+//! `Syn` before sending `SynAck`. The dialer sends `Ack` before using the session. The listener
+//! returns the admitted name and session only after verifying `Ack`.
 //!
 //! [Version::V1] commits both keys before every signature, so a verified `Syn` and `Ack` prove
 //! that the dialer holds the key a suite gives the name it claims. [Version::V0] signs `Syn`
@@ -51,11 +51,12 @@
 //! # Configuration
 //!
 //! An [Identity] holds the local name and signing keys. Use [Identity::with] to register each
-//! signer with a KEM and transcript hasher. For example, `.with::<Blake3>(signer, X25519)` selects
-//! BLAKE3. The set of signers is fixed when the handshake is built.
+//! signer with a KEM or an authentication exchange, and a transcript hasher. For example,
+//! `.with::<Blake3>(signer, X25519)` selects BLAKE3. The set of signers is fixed when the
+//! handshake is built.
 //!
-//! Peers must agree on the application namespace, signature scheme, KEM, transcript hasher and SAKE
-//! [Version] before connecting. Each peer reports the local [Suite] it used.
+//! Peers must agree on the application namespace, signature scheme, exchange, transcript
+//! hasher and SAKE [Version] before connecting. Each reports the local [Suite] it used.
 //!
 //! Each peer samples its local clock when constructing its SAKE context. The dialer does so
 //! before sending `Syn`, and the listener after receiving `Syn`. Peer timestamps must lie in
