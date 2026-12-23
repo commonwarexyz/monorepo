@@ -171,18 +171,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.resolution.begin_verification(view, id);
             }
             ObservationStatus::Duplicate => {
-                let entry = self
-                    .store
-                    .artifacts
-                    .get(&id)
-                    .ok_or(StepError::CompletionMismatch)?;
-                if !matches!(entry.state, ArtifactState::Ready) {
+                let held = self.store.artifacts.get(&id);
+                if held.is_some_and(|entry| !matches!(entry.state, ArtifactState::Ready)) {
                     self.resolution.begin_verification(view, id);
                 } else {
-                    // Retirement can drop a gap witness while the outbox still
-                    // pins its verified artifact. A cache hit skips promotion,
-                    // so restore the view record at its original observation.
-                    if matches!(entry.artifact.as_ref(), Artifact::Nullification(_)) {
+                    // Retirement can drop a gap witness while the outbox still pins its verified
+                    // artifact. A cache hit skips promotion, so restore the view record at its
+                    // original observation. Without a cache entry, the view state already holds
+                    // another proof of the same fact.
+                    if let Some(entry) = held
+                        && matches!(entry.artifact.as_ref(), Artifact::Nullification(_))
+                    {
                         self.views
                             .observe::<H>(id, entry.observation, &entry.artifact, None)?;
                     }
@@ -346,7 +345,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Ok(Capabilities::new());
         };
         let id = self.validate_self_admission(&prepared.artifact, None)?;
-        if self.already_held(id) {
+        if self.already_held(id)
+            || prepared
+                .artifact
+                .view()
+                .is_some_and(|view| self.views.has_nullification(view))
+        {
             self.views.finish_nullification(completion.issued().id());
             return Ok(Capabilities::new());
         }

@@ -1,5 +1,5 @@
 //! Tests for reconstructing a leader's safe-tip history from its parent and suppressing
-//! duplicate reports while the parent is retained.
+//! duplicate reports above the report floor.
 
 use super::fixtures::{
     Harness, TestMachine, attestation, leader, leader_extending_view_one_vqc, lqc, observe,

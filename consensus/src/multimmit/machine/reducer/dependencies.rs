@@ -8,8 +8,10 @@ use crate::{
     Epochable, Viewable,
     multimmit::{
         algebra::{CertificateDerivations, ValidatedLqc, ValidatedVqc},
+        config::EARLY_ARTIFACTS_PER_SIGNER,
         machine::{
             ViewRequirement,
+            accountability::Standing,
             artifact::Dependency,
             capability::Capability,
             durability::Retained,
@@ -19,12 +21,12 @@ use crate::{
             verification::{Observation, Verdict},
         },
         scheme::Scheme,
-        types::{Activity, Anchor, Artifact, ArtifactId, LeaderBlock},
+        types::{Activity, Anchor, Artifact, ArtifactId, CertificateId, LeaderBlock},
     },
     types::Participant,
 };
 use commonware_cryptography::{Digest, Hasher};
-use core::mem::take;
+use core::mem::{replace, take};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -70,39 +72,35 @@ impl<S: Scheme, D: Digest> From<Option<ValidatedCertificate<S, D>>> for Validate
     }
 }
 
-/// Which dependencies are available, who provides them, and which artifacts wait on them.
+/// Which leader blocks are known, who provides them, and which artifacts wait on a dependency.
+///
+/// The view state alone knows which V-QCs are held as proposal parents.
 pub(crate) struct DependencyIndex<D: Digest> {
-    /// Dependencies some retained or genesis artifact already provides.
+    /// Leader blocks some retained artifact carries.
     pub(in crate::multimmit::machine) available: BTreeSet<Dependency<D>>,
-    /// Retained artifacts providing each dependency.
+    /// Retained artifacts carrying each leader block.
     pub(in crate::multimmit::machine) providers: BTreeMap<Dependency<D>, BTreeSet<ArtifactId<D>>>,
     /// Artifacts waiting on each missing dependency.
     pub(in crate::multimmit::machine) waiters: BTreeMap<Dependency<D>, BTreeSet<ArtifactId<D>>>,
-    /// Dependencies whose only providers failed verification.
-    pub(in crate::multimmit::machine) invalid: BTreeSet<Dependency<D>>,
-    /// Set once the record of invalid dependencies reached its bound.
-    pub(in crate::multimmit::machine) rejections_saturated: bool,
-    /// Bounded dependency-waiter slots in use.
-    pub(in crate::multimmit::machine) slots: usize,
+    /// Retained artifacts waiting on a missing dependency.
+    pub(in crate::multimmit::machine) waiting: usize,
 }
 
 impl<D: Digest> DependencyIndex<D> {
-    /// Returns an index where only `available` is provided.
-    pub(super) const fn new(available: BTreeSet<Dependency<D>>) -> Self {
+    /// Returns an empty index.
+    pub(super) const fn new() -> Self {
         Self {
-            available,
+            available: BTreeSet::new(),
             providers: BTreeMap::new(),
             waiters: BTreeMap::new(),
-            invalid: BTreeSet::new(),
-            rejections_saturated: false,
-            slots: 0,
+            waiting: 0,
         }
     }
 
-    /// Records `id` as a retained provider of each of `provisions`.
+    /// Records `id` as a retained provider of the leader block among `provisions`.
     pub(super) fn add_provider(&mut self, id: ArtifactId<D>, provisions: &[Dependency<D>]) {
-        for provision in provisions.iter().copied() {
-            self.providers.entry(provision).or_default().insert(id);
+        for provision in provisions.iter().filter(|provision| provision.is_leader()) {
+            self.providers.entry(*provision).or_default().insert(id);
         }
     }
 
@@ -116,11 +114,6 @@ impl<D: Digest> DependencyIndex<D> {
         remove_indexed(&mut self.providers, provision, id)
     }
 
-    /// Returns whether a retained artifact provides `dependency`.
-    pub(super) fn has_provider(&self, dependency: &Dependency<D>) -> bool {
-        self.providers.contains_key(dependency)
-    }
-
     /// Records `id` as waiting on the missing `dependency`.
     pub(super) fn add_waiter(&mut self, dependency: Dependency<D>, id: ArtifactId<D>) {
         self.waiters.entry(dependency).or_default().insert(id);
@@ -131,32 +124,12 @@ impl<D: Digest> DependencyIndex<D> {
         remove_indexed(&mut self.waiters, dependency, id);
     }
 
-    /// Makes `dependency` available and returns the artifacts that waited on it, or `None` if
-    /// it already was.
-    pub(super) fn make_available(
-        &mut self,
-        dependency: Dependency<D>,
-    ) -> Option<BTreeSet<ArtifactId<D>>> {
-        if !self.available.insert(dependency) {
-            return None;
+    /// Returns the artifacts that waited on `dependency`, which an artifact now provides.
+    pub(super) fn make_available(&mut self, dependency: Dependency<D>) -> BTreeSet<ArtifactId<D>> {
+        if dependency.is_leader() && !self.available.insert(dependency) {
+            return BTreeSet::new();
         }
-        self.waiters.remove(&dependency)
-    }
-
-    /// Removes `dependency` from the available set and drops its retained providers.
-    pub(super) fn forget(&mut self, dependency: &Dependency<D>) {
-        self.available.remove(dependency);
-        self.providers.remove(dependency);
-    }
-
-    /// Takes one bounded dependency-waiter slot.
-    pub(super) const fn claim_slot(&mut self) {
-        self.slots += 1;
-    }
-
-    /// Returns one bounded dependency-waiter slot.
-    pub(super) const fn release_slot(&mut self) {
-        self.slots -= 1;
+        self.waiters.remove(&dependency).unwrap_or_default()
     }
 }
 
@@ -209,9 +182,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
         }
         if verdict.valid() {
-            let (observation, artifact) = {
+            let (observation, artifact, provisions) = {
                 let entry = &self.store.artifacts[&ticket.artifact()];
-                (entry.observation, Arc::clone(&entry.artifact))
+                (
+                    entry.observation,
+                    Arc::clone(&entry.artifact),
+                    Arc::clone(&entry.provisions),
+                )
             };
 
             // The compute pool already expanded and hashed every attested vote. The finality pool
@@ -220,15 +197,35 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 derivations: prepared,
                 vqc: validated_vqc,
             } = validated.into();
-            let mut proven = self
-                .accountability
-                .observe::<H, S>(&artifact, prepared.as_ref());
+            let (standing, mut proven) = self.accountability.observe::<H, S>(
+                ticket.artifact(),
+                &artifact,
+                &provisions,
+                prepared.as_ref(),
+            );
             if let Some(participant) = da_equivocator
                 && self.accountability.record_fault(participant)
             {
                 proven.push(participant);
             }
             self.quarantine.extend(proven);
+
+            // Copies of one statement can verify together, so the first verdict keeps its copy and
+            // the others add nothing. The held copy answers any request this one was fetched for.
+            let repeated = match artifact.as_ref() {
+                Artifact::Nullification(certificate) => {
+                    self.views.has_nullification(certificate.view())
+                }
+                Artifact::TransactionBlock(block) => {
+                    self.store.holds_verified_header(block.header())
+                }
+                _ => standing != Standing::New,
+            };
+            if repeated {
+                self.settle_requests(ticket.artifact());
+                self.remove_terminal_artifact(ticket.artifact())?;
+                return Ok(Some(true));
+            }
             if self.exceeds_fork_bound(&artifact) {
                 self.remove_terminal_artifact(ticket.artifact())?;
                 return Ok(Some(true));
@@ -244,11 +241,22 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     .view_observed = true;
             }
             self.authenticate(ticket.artifact(), validated_vqc)?;
+
+            // A signer over its share of early messages loses one of its own, which it can send
+            // again.
+            if let Some(signer) = artifact.signer()
+                && let Some(surplus) = self.store.surplus_early(
+                    signer,
+                    self.durable.state.view,
+                    EARLY_ARTIFACTS_PER_SIGNER,
+                )
+            {
+                self.remove_terminal_artifact(surplus)?;
+            }
             return Ok(Some(true));
         }
 
-        // An invalid artifact fails its resolutions, leaves the store, and rejects the V-QC it
-        // would have provided.
+        // An invalid artifact fails its resolutions and leaves the store.
         let failed = self.fail_resolution_verification(ticket.artifact());
         let artifact = Arc::clone(
             &self
@@ -260,16 +268,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         );
         self.chain
             .reject_unverified::<H>(ticket.artifact(), &artifact)?;
-        let invalid_dependency = self.store.artifacts[&ticket.artifact()]
-            .provisions
-            .iter()
-            .copied()
-            .find(|dependency| matches!(dependency, Dependency::Vqc(_)));
         self.remove_terminal_artifact(ticket.artifact())?;
         self.rearm_failed_resolutions(failed)?;
-        if let Some(dependency) = invalid_dependency {
-            self.reject_dependency(dependency)?;
-        }
         Ok(Some(false))
     }
 
@@ -298,11 +298,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         validated_vqc: Option<ValidatedVqc<H::Digest>>,
     ) -> Result<(), StepError> {
         let entry = &self.store.artifacts[&id];
-        let dependency_protected = entry.local_exposure.is_some();
-        let dependency = entry
-            .artifact
-            .dependency()
-            .filter(|dependency| !self.dependencies.available.contains(dependency));
+        let dependency = self.missing_dependency(&entry.artifact);
 
         let Some(dependency) = dependency else {
             return self.make_ready(id, validated_vqc);
@@ -311,61 +307,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             validated_vqc.is_none(),
             "an artifact with a missing dependency must not carry V-QC validation derivations"
         );
-        if !dependency_protected
-            && (self.dependencies.invalid.contains(&dependency)
-                || self.dependencies.rejections_saturated
-                    && !self.has_retained_provider(dependency))
-        {
-            self.remove_terminal_artifact(id)?;
-            return Ok(());
-        }
         self.wait_on(id, dependency);
         self.note_retirement_candidate(id);
-        Ok(())
-    }
-
-    fn reject_dependency(&mut self, dependency: Dependency<H::Digest>) -> Result<(), StepError> {
-        let reject_all = !self.dependencies.rejections_saturated
-            && !self.dependencies.invalid.contains(&dependency)
-            && self.dependencies.invalid.len() >= self.profile.resources().max_dependency_waiters();
-        if reject_all {
-            self.dependencies.rejections_saturated = true;
-            self.dependencies.invalid.clear();
-        } else if !self.dependencies.rejections_saturated {
-            self.dependencies.invalid.insert(dependency);
-        }
-
-        let waiters = if reject_all {
-            self.dependencies
-                .waiters
-                .values()
-                .flat_map(|waiters| waiters.iter().copied())
-                .filter(|waiter| self.orphaned_waiter(waiter))
-                .collect::<BTreeSet<_>>()
-        } else {
-            self.dependencies
-                .waiters
-                .get(&dependency)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|waiter| {
-                    self.store
-                        .artifacts
-                        .get(waiter)
-                        .is_some_and(|entry| entry.local_exposure.is_none())
-                })
-                .collect()
-        };
-        for waiter in waiters {
-            let Some(entry) = self.store.artifacts.get(&waiter) else {
-                continue;
-            };
-            if !matches!(entry.state, ArtifactState::Waiting(_)) {
-                continue;
-            }
-            self.remove_terminal_artifact(waiter)?;
-        }
         Ok(())
     }
 
@@ -378,21 +321,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             if self
                 .store
                 .verified_blocks_full((block.header().chain(), block.header().height())))
-    }
-
-    fn has_retained_provider(&self, dependency: Dependency<H::Digest>) -> bool {
-        self.dependencies.has_provider(&dependency)
-    }
-
-    /// Returns whether an unprotected artifact waits on a dependency no retained artifact provides.
-    fn orphaned_waiter(&self, id: &ArtifactId<H::Digest>) -> bool {
-        let Some(entry) = self.store.artifacts.get(id) else {
-            return false;
-        };
-        let ArtifactState::Waiting(missing) = &entry.state else {
-            return false;
-        };
-        entry.local_exposure.is_none() && !self.has_retained_provider(*missing)
     }
 
     /// Evicts one refetchable future-view artifact to admit a self-certifying view proof.
@@ -425,89 +353,96 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         id: ArtifactId<H::Digest>,
     ) -> Result<(), StepError> {
-        let mut pending = BTreeSet::from([id]);
-        let mut failed_resolutions = Vec::new();
-        while let Some(id) = pending.pop_first() {
-            failed_resolutions.extend(self.fail_resolution_verification(id));
-            let Some(entry) = self.remove_entry(id) else {
-                continue;
-            };
+        let failed = self.fail_resolution_verification(id);
+        if let Some(entry) = self.remove_entry(id) {
             self.reject_finality(id, entry.observation, &entry.artifact)?;
             self.views.reject(id, &entry.artifact);
 
-            for provision in entry.provisions.iter().copied() {
-                self.dependencies.remove_provider(&provision, &id);
-                if !self.dependencies.rejections_saturated || self.has_retained_provider(provision)
-                {
-                    continue;
+            // Whatever a verified artifact was recorded for goes with it, unless durable state
+            // still holds it. The same statement is then new again while its view is live.
+            let dropped = matches!(entry.state, ArtifactState::Ready)
+                && !self.durable.artifact_references.contains_key(&id);
+            if dropped {
+                self.views.discard(id, &entry.artifact);
+            }
+            if !self.retired(&entry.artifact) {
+                self.accountability.release(id, &entry.artifact);
+            }
+            for provision in entry.provisions.iter().filter(|held| held.is_leader()) {
+                if self.dependencies.remove_provider(provision, &id) && dropped {
+                    self.dependencies.available.remove(provision);
                 }
-                let waiters = self
-                    .dependencies
-                    .waiters
-                    .get(&provision)
-                    .cloned()
-                    .unwrap_or_default();
-                pending.extend(
-                    waiters
-                        .into_iter()
-                        .filter(|waiter| self.orphaned_waiter(waiter)),
-                );
             }
         }
         self.retract_unneeded_resolutions();
-        self.rearm_failed_resolutions(failed_resolutions)
+        self.bound_vqcs();
+        self.rearm_failed_resolutions(failed)
+    }
+
+    /// Promotes every proposal that waits on the V-QC `parent`, which this node now holds.
+    pub(super) fn release_children(
+        &mut self,
+        parent: CertificateId<H::Digest>,
+    ) -> Result<(), StepError> {
+        let mut ready = BTreeSet::new();
+        self.release_waiters(&[Dependency::Vqc(parent)], &mut ready);
+        if ready.is_empty() {
+            return Ok(());
+        }
+        self.promote_all(ready, None)
     }
 
     fn make_ready(
         &mut self,
         first: ArtifactId<H::Digest>,
+        validated_vqc: Option<ValidatedVqc<H::Digest>>,
+    ) -> Result<(), StepError> {
+        self.promote_all(BTreeSet::from([first]), validated_vqc)
+    }
+
+    /// Promotes every artifact in `ready` and those that waited only on one of them.
+    /// `validated_vqc` belongs to the first one.
+    fn promote_all(
+        &mut self,
+        mut ready: BTreeSet<ArtifactId<H::Digest>>,
         mut validated_vqc: Option<ValidatedVqc<H::Digest>>,
     ) -> Result<(), StepError> {
-        let mut ready = BTreeSet::from([first]);
         while let Some(id) = ready.pop_first() {
-            let ready_vqc = if id == first {
-                validated_vqc.take()
-            } else {
-                None
-            };
+            let ready_vqc = validated_vqc.take();
             let ReadyArtifact {
                 observation,
                 artifact,
                 provisions,
-            } = self.promote(id, ready_vqc.as_ref())?;
+            } = self.promote(id);
             if self.lifecycle == Lifecycle::Live {
                 self.observe_ready(id, observation, &artifact, ready_vqc)?;
             }
             self.release_waiters(&provisions, &mut ready);
         }
+        self.bound_vqcs();
         self.discard_chain_artifacts()?;
         self.retract_unneeded_resolutions();
         self.forget_retired_artifacts()?;
         Ok(())
     }
 
-    /// Marks `id` ready, indexes a ready V-QC by its certificate identifier, and frees its
-    /// dependency slot.
+    /// Marks `id` ready.
     ///
     /// Returns the artifact's observation, the artifact, and the dependencies it provides.
-    fn promote(
-        &mut self,
-        id: ArtifactId<H::Digest>,
-        validated_vqc: Option<&ValidatedVqc<H::Digest>>,
-    ) -> Result<ReadyArtifact<S, H::Digest>, StepError> {
-        let entry = self
-            .store
-            .artifacts
-            .get_mut(&id)
-            .expect("a promoted artifact must be retained");
-        let promoted = !matches!(entry.state, ArtifactState::Ready);
-        entry.state = ArtifactState::Ready;
-        let ready = ReadyArtifact {
-            observation: entry.observation,
-            artifact: Arc::clone(&entry.artifact),
-            provisions: Arc::clone(&entry.provisions),
-        };
-        self.release_dependency_slot(id);
+    fn promote(&mut self, id: ArtifactId<H::Digest>) -> ReadyArtifact<S, H::Digest> {
+        let (before, ready) = self.store.update(id, |entry| {
+            let before = replace(&mut entry.state, ArtifactState::Ready);
+            let ready = ReadyArtifact {
+                observation: entry.observation,
+                artifact: Arc::clone(&entry.artifact),
+                provisions: Arc::clone(&entry.provisions),
+            };
+            (before, ready)
+        });
+        let promoted = !matches!(before, ArtifactState::Ready);
+        if matches!(before, ArtifactState::Waiting(_)) {
+            self.dependencies.waiting -= 1;
+        }
         let ReadyArtifact {
             observation,
             artifact,
@@ -524,20 +459,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.store.newly_ready.push((*observation, id));
             self.report_leader_history(artifact, &ready.provisions);
         }
-        if let Artifact::Vqc(certificate) = artifact.as_ref() {
-            let certificate = validated_vqc
-                .map(|validated| validated.id())
-                .unwrap_or_else(|| certificate.id::<H>());
-            if self
-                .store
-                .vqcs
-                .insert(certificate, id)
-                .is_some_and(|existing| existing != id)
-            {
-                return Err(StepError::ViewInvariant);
-            }
+        ready
+    }
+
+    /// Ends the requests that waited for the verdict on `id`, once it is valid.
+    fn settle_requests(&mut self, id: ArtifactId<H::Digest>) {
+        for key in self.resolution.verification_ready(id) {
+            self.cancel_resolution(key);
         }
-        Ok(ready)
+        for chain in self.resolution.certificate_verification_ready(id) {
+            self.cancel_certificate_resolution(chain);
+        }
     }
 
     /// Hands a newly ready artifact to resolution, the chain partition, and the view partition.
@@ -548,12 +480,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         artifact: &Arc<Artifact<S, H::Digest>>,
         validated_vqc: Option<ValidatedVqc<H::Digest>>,
     ) -> Result<(), StepError> {
-        for key in self.resolution.verification_ready(id) {
-            self.cancel_resolution(key);
-        }
-        for chain in self.resolution.certificate_verification_ready(id) {
-            self.cancel_certificate_resolution(chain);
-        }
+        self.settle_requests(id);
         match artifact.as_ref() {
             Artifact::Nullification(certificate) => {
                 if self.resolution.requirement(certificate.view())
@@ -654,10 +581,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         ready: &mut BTreeSet<ArtifactId<H::Digest>>,
     ) {
         for provision in provisions.iter().copied() {
-            let Some(waiters) = self.dependencies.make_available(provision) else {
-                continue;
-            };
-            for waiter in waiters {
+            for waiter in self.dependencies.make_available(provision) {
                 if matches!(
                     self.store.artifacts.get(&waiter).map(|entry| &entry.state),
                     Some(ArtifactState::Waiting(missing)) if *missing == provision
@@ -778,28 +702,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 existing.artifact.as_ref() == artifact.as_ref(),
                 "distinct artifacts must not share an identifier"
             );
-            let state = {
-                let existing = self
-                    .store
-                    .artifacts
-                    .get_mut(&id)
-                    .expect("the existing artifact must be retained");
-                let ready = matches!(existing.state, ArtifactState::Ready);
-                if observation < existing.observation {
-                    existing.observation = observation;
-                    if ready && self.lifecycle == Lifecycle::Live {
-                        self.views.observe::<H>(
-                            id,
-                            observation,
-                            &artifact,
-                            validated_vqc.take(),
-                        )?;
-                    }
-                }
+            let (state, earlier) = self.store.update(id, |existing| {
+                let earlier = observation < existing.observation;
+                existing.observation = existing.observation.min(observation);
                 existing.local_exposure = Some(exposure);
-                existing.state.clone()
-            };
-            self.release_dependency_slot(id);
+                (existing.state.clone(), earlier)
+            });
+            if earlier && matches!(state, ArtifactState::Ready) && self.lifecycle == Lifecycle::Live
+            {
+                self.views
+                    .observe::<H>(id, observation, &artifact, validated_vqc.take())?;
+            }
             let observation = self.store.artifacts[&id].observation;
             self.validate_finality(id, observation, &artifact, derivations)?;
             if matches!(state, ArtifactState::Ready | ArtifactState::Waiting(_)) {
@@ -825,67 +738,66 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 local_exposure: Some(exposure),
                 future,
                 view_observed: false,
-                dependency_slot: false,
             },
             position,
         );
         self.authenticate(id, validated_vqc)
     }
 
-    /// Retains `entry` under `id`, taking a dependency-waiter slot when the entry holds one.
+    /// Retains `entry` under `id`, counting the parent a leader block names.
     pub(super) fn retain_entry(
         &mut self,
         id: ArtifactId<H::Digest>,
         entry: ArtifactEntry<S, H::Digest>,
         position: FloorPosition,
     ) {
-        if entry.dependency_slot {
-            self.dependencies.claim_slot();
+        if let Artifact::LeaderBlock(block) = entry.artifact.as_ref() {
+            self.views.name(block.block().parent());
         }
         self.store.insert(id, entry, position);
     }
 
-    /// Removes the artifact retained under `id`, returning its dependency-waiter slot and
-    /// dropping its waiter registration.
+    /// Removes the artifact retained under `id` with its waiter registration and the parent it
+    /// names.
     pub(super) fn remove_entry(
         &mut self,
         id: ArtifactId<H::Digest>,
     ) -> Option<ArtifactEntry<S, H::Digest>> {
         let entry = self.store.remove(id)?;
-        if entry.dependency_slot {
-            self.dependencies.release_slot();
+        if let Artifact::LeaderBlock(block) = entry.artifact.as_ref() {
+            self.views.unname(block.block().parent());
         }
         if let ArtifactState::Waiting(missing) = &entry.state {
             self.dependencies.remove_waiter(missing, &id);
+            self.dependencies.waiting -= 1;
         }
         Some(entry)
-    }
-
-    /// Releases the dependency-waiter slot the retained artifact `id` holds, if any.
-    fn release_dependency_slot(&mut self, id: ArtifactId<H::Digest>) {
-        let entry = self
-            .store
-            .artifacts
-            .get_mut(&id)
-            .expect("the artifact must be retained");
-        if take(&mut entry.dependency_slot) {
-            self.dependencies.release_slot();
-        }
     }
 
     /// Parks the retained artifact `id` until `dependency` becomes available.
     fn wait_on(&mut self, id: ArtifactId<H::Digest>, dependency: Dependency<H::Digest>) {
         self.dependencies.add_waiter(dependency, id);
+        self.dependencies.waiting += 1;
         self.store
-            .artifacts
-            .get_mut(&id)
-            .expect("a waiting artifact must be retained")
-            .state = ArtifactState::Waiting(dependency);
+            .update(id, |entry| entry.state = ArtifactState::Waiting(dependency));
     }
 
-    pub(super) fn needs_dependency_slot(&self, artifact: &Artifact<S, H::Digest>) -> bool {
-        artifact
-            .dependency()
-            .is_some_and(|dependency| !self.dependencies.available.contains(&dependency))
+    /// Returns the dependency `artifact` names while it is not available.
+    pub(super) fn missing_dependency(
+        &self,
+        artifact: &Artifact<S, H::Digest>,
+    ) -> Option<Dependency<H::Digest>> {
+        artifact.dependency().filter(|dependency| match dependency {
+            // Recovery promotes a V-QC before the view state observes it.
+            Dependency::Vqc(id) => {
+                !self.views.holds_parent(id)
+                    && !self
+                        .store
+                        .artifacts
+                        .get(&ArtifactId::new(id.get()))
+                        .is_some_and(|entry| matches!(entry.state, ArtifactState::Ready))
+            }
+            Dependency::Leader { .. } => !self.dependencies.available.contains(dependency),
+        })
     }
 }

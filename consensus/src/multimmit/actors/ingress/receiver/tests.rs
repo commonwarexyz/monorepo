@@ -149,7 +149,7 @@ fn every_frame<S: Scheme>(scheme: &Generic<S>) {
     check(
         scheme,
         Frame::proposal(epoch, &next, Some(&parent)),
-        &[Artifact::Vqc(parent.clone()), Artifact::LeaderBlock(next)],
+        &[Artifact::LeaderBlock(next), Artifact::Vqc(parent.clone())],
     );
     for artifact in [
         Artifact::TransactionBlock(block),

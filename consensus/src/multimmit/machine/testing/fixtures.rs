@@ -10,9 +10,9 @@ use crate::{
         mocks::{FnDsa, keys},
         types::{
             Anchor, Attestation, BlockRef, CertificateId, ChainId, ChainProposal, CodecConfig,
-            DaCertificate, DigestedLeader, EpochGenesis, Extension, LeaderBlock, Lqc,
-            Nullification, PathLimits, Position, Tally, TransactionBlockHeader, ViewMessage, Vote,
-            VoteBody, Vqc, genesis_tip_commitment,
+            ConflictingVote, DaCertificate, DigestedLeader, EpochGenesis, Extension, LeaderBlock,
+            Lqc, Nullification, PathLimits, Position, Tally, TransactionBlockHeader, ViewMessage,
+            Vote, VoteBody, Vqc, genesis_tip_commitment,
         },
     },
     types::{Attributable as _, Epoch, Height, Participant, Round, View},
@@ -347,7 +347,7 @@ pub(crate) fn vote(
 
 /// Fabricates a V-QC for `leader` over `messages`.
 ///
-/// Votes for another leader are left out of the designated tally, and novotes are attributed.
+/// Votes for another leader conflict with the designated tally, and novotes are attributed.
 pub(crate) fn symbolic_vqc(
     leader: LeaderBlock<FnDsa, Digest>,
     messages: &[ViewMessage<FnDsa, Digest>],
@@ -370,11 +370,24 @@ pub(crate) fn symbolic_vqc(
         }),
     )
     .expect("symbolic novoters must be distinct");
+    let conflicting = messages
+        .iter()
+        .filter_map(|message| match message {
+            ViewMessage::Vote(vote) if vote.body().leader() != leader_digest => {
+                let ballot = vote.body().ballot().clone();
+                Some(
+                    ConflictingVote::new(vote.signer(), ballot, codec)
+                        .expect("a symbolic conflict must be valid"),
+                )
+            }
+            _ => None,
+        })
+        .collect();
     Vqc::new(
         leader,
         tally,
         novoters,
-        Vec::new(),
+        conflicting,
         keys::bundle(0, messages.len()),
         codec,
     )

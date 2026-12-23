@@ -8,7 +8,7 @@ use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
         algebra::VqcExtraction,
-        config::{LeaderSchedule, Profile, ResourceLimits, Role},
+        config::{Profile, Role},
         machine::{
             artifact::Dependency,
             capability::{
@@ -48,7 +48,8 @@ use crate::{
     },
     types::{Height, Participant, Round, View},
 };
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_codec::types::lazy::Lazy;
+use commonware_cryptography::{Sha256, certificate::Attestation, sha256::Digest};
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
@@ -289,6 +290,25 @@ pub(super) fn nullify(machine: &TestMachine, view: View, signer: u32) -> Nullify
     .unwrap()
 }
 
+/// Returns the nullify share of `signer` for `view`, signed with `coins`.
+pub(super) fn resigned(
+    machine: &TestMachine,
+    view: View,
+    signer: u32,
+    coins: u64,
+) -> Artifact<FnDsa, Digest> {
+    Artifact::Nullify(
+        Nullify::new(
+            Round::new(machine.profile().protocol().epoch(), view),
+            Attestation {
+                signer: Participant::new(signer),
+                signature: Lazy::from(keys::signature(coins)),
+            },
+        )
+        .unwrap(),
+    )
+}
+
 pub(super) fn symbolic_nullification(
     machine: &TestMachine,
     view: View,
@@ -406,6 +426,49 @@ pub(super) fn observe(
     step.verify_job()
 }
 
+/// Observes `artifact` and, when it is scheduled, verifies it and drives the resulting work.
+///
+/// Returns the observation status and every capability the admission released.
+pub(super) fn admit(
+    machine: &mut TestMachine,
+    artifact: Artifact<FnDsa, Digest>,
+) -> (ObservationStatus, Capabilities<FnDsa, Digest>) {
+    let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
+    let StepStatus::Observed(results) = step.status() else {
+        panic!("one observed artifact must return an observation result");
+    };
+    let status = results[0].status();
+    let Some(job) = step.find(|capability| match capability {
+        Capability::Verify(job) => Some(job.clone()),
+        _ => None,
+    }) else {
+        return (status, step.into_capabilities());
+    };
+    let completed = machine.verify(&job, true, Until::CursorAdvance);
+    (status, machine.drain_persisting(completed))
+}
+
+/// Returns a V-QC for `proposed` whose signatures `coins` distinguishes.
+pub(super) fn vqc_variant(
+    machine: &TestMachine,
+    proposed: &LeaderBlock<FnDsa, Digest>,
+    coins: u64,
+) -> Artifact<FnDsa, Digest> {
+    let messages = view_messages(machine, proposed, &[0, 1, 2], &[3, 4]);
+    let base = vqc(machine, proposed.clone(), &messages);
+    Artifact::Vqc(
+        Vqc::new(
+            base.leader().clone(),
+            base.tally().clone(),
+            base.novoters().clone(),
+            Vec::new(),
+            keys::bundle(coins, messages.len()),
+            machine.profile().codec(),
+        )
+        .unwrap(),
+    )
+}
+
 pub(super) fn record_view_fact(
     machine: &mut TestMachine,
     observation: Observation,
@@ -416,41 +479,6 @@ pub(super) fn record_view_fact(
         .views
         .observe::<Sha256>(artifact.id::<Sha256>(), observation, &artifact, None)
         .unwrap();
-}
-
-pub(super) struct RecoveredVoteSigning {
-    pub(super) machine: TestMachine,
-    pub(super) sign: TestDurableJob,
-    pub(super) leader: LeaderBlock<FnDsa, Digest>,
-    pub(super) signer: Participant,
-}
-
-pub(super) fn recover_vote_signing(resources: ResourceLimits) -> RecoveredVoteSigning {
-    let scheduled = LeaderSchedule::round_robin(6).unwrap().leader(View::new(1));
-    let signer = Participant::new((scheduled.get() + 1) % 6);
-    let role = Role::Validator(signer);
-    let profile = Harness::builder(role)
-        .participants(6)
-        .resources(resources)
-        .profile();
-    let (mut machine, _) = start_profile(profile.clone());
-    let proposed = leader(&machine, 1);
-    let request = SignRequest::Vote(view_vote(&machine, &proposed, signer.get()).body().clone());
-    let reserved = machine
-        .reserve_test_effect(DurableEffect::sign(request))
-        .unwrap();
-    machine.persist(&reserved.persist_job(), Until::CursorAdvance);
-
-    let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
-    let recovery = restored.step(Input::RecoveryComplete).unwrap();
-    let recovered = restored.persist(&recovery.persist_job(), Until::CursorAdvance);
-    let sign = sign_job(&recovered);
-    RecoveredVoteSigning {
-        machine: restored,
-        sign,
-        leader: proposed,
-        signer,
-    }
 }
 
 pub(super) fn mismatched_resolution_proof(machine: &TestMachine) -> ViewProof<FnDsa, Digest> {

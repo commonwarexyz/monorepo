@@ -245,7 +245,7 @@ fn prepare_consensus<H: Hasher, S: Scheme, P>(
             return IngressOutcome::Ready {
                 peer,
                 lane: LaneId::Consensus,
-                group: Group::pair([parent, block], received_at),
+                group: Group::pair([block, parent], received_at),
             };
         }
         ConsensusMessage::Proposal {

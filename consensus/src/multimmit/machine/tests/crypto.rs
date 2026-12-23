@@ -469,6 +469,27 @@ fn check_late_da_equivocation<S: Suite>(
         vec![Artifact::DaVote(vote), Artifact::DaVote(conflicting)],
     );
     assert_eq!(blocked(&proven), vec![voter]);
+
+    // The signer cannot pile up evidence. Its slot at the position takes one vote and one with
+    // another header, however many jobs are outstanding, and each job carries at most one conflict.
+    let jobs = (0..32u8)
+        .filter_map(|label| {
+            let header = fixture.first_header(&[label]);
+            let vote = Artifact::DaVote(signer.sign_da_vote(header).unwrap());
+            machine
+                .step(cohort::<Sha256, _>(vec![vote]))
+                .unwrap()
+                .find(|effect| match effect {
+                    Capability::Verify(job) => Some(job.clone()),
+                    _ => None,
+                })
+        })
+        .collect::<Vec<_>>();
+    let known = jobs
+        .iter()
+        .map(|job| job.items()[0].known().len())
+        .collect::<Vec<_>>();
+    assert_eq!(known, [0, 1]);
 }
 
 fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
@@ -1049,7 +1070,16 @@ fn execute_vote_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
     let third = fixture.signers[voter.get() as usize]
         .sign_vote(fixture.vote_body_at(&leader, 0))
         .unwrap();
-    assert!(blocked(&fixture.verify(&mut machine, vec![Artifact::Vote(third)])).is_empty());
+
+    // Two conflicting votes already prove the fault, so a third is not verified.
+    let step = machine
+        .step(cohort::<Sha256, _>(vec![Artifact::Vote(third)]))
+        .unwrap();
+    assert!(matches!(
+        step.status(),
+        StepStatus::Observed(results)
+            if results[0].status() == ObservationStatus::Rejected(Rejection::PositionFull)
+    ));
     assert_objective_fault(
         fixture,
         Artifact::Vote(first_vote.clone()),
@@ -1119,6 +1149,11 @@ fn execute_producer_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
                 .unwrap(),
         )
     };
+    let faults = |ledger: &mut AccountabilityState<Digest>, artifact: &Artifact<S, Digest>| {
+        ledger
+            .observe::<Sha256, S>(artifact.id::<Sha256>(), artifact, &[], None)
+            .1
+    };
     let mut saturated = AccountabilityState::new(2);
     for artifact in [
         signed_header(10, 10),
@@ -1133,10 +1168,10 @@ fn execute_producer_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
                 .verifier
                 .verify_transaction_block(&mut test_rng(), block, &Sequential)
         );
-        assert!(saturated.observe::<Sha256, S>(&artifact, None).is_empty());
+        assert!(faults(&mut saturated, &artifact).is_empty());
     }
     assert_eq!(
-        saturated.observe::<Sha256, S>(&signed_header(30, 31), None),
+        faults(&mut saturated, &signed_header(30, 31)),
         vec![producer],
     );
 
@@ -1172,11 +1207,8 @@ fn execute_producer_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
         [maximum[1].clone(), maximum[0].clone()],
     ] {
         let mut accountability = AccountabilityState::new(2);
-        assert!(accountability.observe::<Sha256, S>(&first, None).is_empty());
-        assert_eq!(
-            accountability.observe::<Sha256, S>(&second, None),
-            vec![producer]
-        );
+        assert!(faults(&mut accountability, &first).is_empty());
+        assert_eq!(faults(&mut accountability, &second), vec![producer]);
     }
     let (mut machine, _) = start::<Sha256, S>(fixture.profile(Role::Observer), Until::Persist);
     let rejected = machine.step(cohort::<Sha256, _>(maximum.to_vec())).unwrap();

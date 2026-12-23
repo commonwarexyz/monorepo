@@ -1,10 +1,10 @@
 //! L-QC floor and floor-pull tests.
 
 use super::fixtures::{
-    Harness, TestMachine, assert_lqc_floors_restore, attestation, digest, drive_unanimous_votes,
-    durable_effect, leader, leader_extending_view_one_vqc, lqc, no_vote, observe, queued_effect_id,
-    self_certifying_view_proofs, start_profile, symbolic_nullification, view_one_vqc, view_vote,
-    vqc, vqc_completion,
+    Harness, TEST_RESOURCES, TestMachine, admit, assert_lqc_floors_restore, attestation, digest,
+    drive_unanimous_votes, durable_effect, leader, leader_extending_view_one_vqc, lqc, no_vote,
+    observe, queued_effect_id, self_certifying_view_proofs, start_profile, symbolic_nullification,
+    view_messages, view_one_vqc, view_vote, vqc, vqc_completion,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -14,12 +14,12 @@ use crate::{
             capability::{Capability, CryptoJob, ResolverCommand, TimerCommand},
             durability::{Change, DurableEffect, SignEffect, SignRequest},
             finality::LqcAggregateCompletion,
-            input::{CryptoCompletion, Input},
+            input::{CryptoCompletion, Input, ObservationStatus, Rejection},
             reducer::machine::Machine,
             resolution::ResolutionCompletion,
             testing::{CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, Until},
             verification::Observation,
-            view::VqcAggregateCompletion,
+            view::{RetireFloors, VqcAggregateCompletion},
         },
         mocks::FnDsa,
         types::{
@@ -30,6 +30,7 @@ use crate::{
     types::{Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::Sha256;
+use commonware_utils::NZUsize;
 use core::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -168,6 +169,53 @@ fn late_lqc_advances_signing_and_proposal_floors_without_resolution_and_restores
     }
 
     assert_lqc_floors_restore(&mut machine);
+}
+
+#[test]
+fn a_node_votes_on_the_anchor_an_lqc_proves() {
+    // The node never received the V-QC the next leader builds on. The L-QC of that leader proves
+    // it, whether it arrives before the proposal or after, and whether or not the node already
+    // left the view through another V-QC.
+    for (lqc_first, late) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut machine, _) = Harness::validator(0).participants(6).start();
+        let finalized = leader(&machine, 2);
+        if late {
+            for view in [1, 2] {
+                let proposed = leader(&machine, view);
+                let messages = view_messages(&machine, &proposed, &[1, 2, 3], &[4, 5]);
+                let exit = vqc(&machine, proposed, &messages);
+                admit(&mut machine, Artifact::Vqc(exit));
+            }
+            assert_eq!(machine.view(), View::new(3));
+        }
+        let votes = (1..6)
+            .map(|signer| view_vote(&machine, &finalized, signer))
+            .collect::<Vec<_>>();
+        let certificate = lqc(&machine, finalized, &votes);
+        let anchor = certificate.derive_vqc(machine.profile().codec()).unwrap();
+        let (next, _) = leader_extending_view_one_vqc(&machine, 3, &anchor);
+        let owner = machine.profile().protocol().leader(View::new(3));
+        let mut artifacts = [
+            Artifact::Lqc(certificate),
+            Artifact::LeaderBlock(SignedLeaderBlock::new(next, attestation(owner.get()))),
+        ];
+        if !lqc_first {
+            artifacts.reverse();
+        }
+        let effects = artifacts
+            .into_iter()
+            .flat_map(|artifact| admit(&mut machine, artifact).1)
+            .collect::<Vec<_>>();
+        assert_eq!(machine.view(), View::new(3));
+        assert_eq!(machine.inspect().waiting_artifacts(), 0);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                durable_effect(effect).and_then(EffectExt::sign_one),
+                Some(SignRequest::Vote(vote)) if vote.view() == View::new(3)
+            )),
+            "lqc_first={lqc_first} late={late}"
+        );
+    }
 }
 
 #[test]
@@ -334,7 +382,15 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
     machine.drain_persisting(admitted);
 
     // The retained view-two leader keeps its parent through parent retirement.
-    machine.views.retire_parents_through(View::new(2), None);
+    let retire = |machine: &mut TestMachine, floor, anchor| {
+        let floors = RetireFloors {
+            transitions: View::zero(),
+            parents: View::new(floor),
+            reports: View::zero(),
+        };
+        machine.views.retire(floors, |id| Some(*id) == anchor)
+    };
+    retire(&mut machine, 2, None);
     assert_eq!(
         machine
             .views
@@ -344,34 +400,17 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
         history
     );
 
-    // After view two's transitions retire, the parent is released exactly once and the leader's
-    // history goes with it.
+    // After view two's transitions retire and the proposal leaves the cache, the parent is released
+    // exactly once and the leader's history goes with it.
     let parent_id = parent.id::<Sha256>();
     machine.views.retire_transitions_through(View::new(2));
-    assert!(
-        machine
-            .views
-            .retire_parents_through(View::new(1), None)
-            .is_empty()
-    );
-    assert!(
-        machine
-            .views
-            .retire_parents_through(View::new(2), Some(parent_id))
-            .is_empty()
-    );
-    assert_eq!(
-        machine.views.retire_parents_through(View::new(2), None),
-        [parent_id]
-    );
+    assert!(retire(&mut machine, 2, None).is_empty());
+    machine.views.unname(parent_id);
+    assert!(retire(&mut machine, 2, Some(parent_id)).is_empty());
+    assert_eq!(retire(&mut machine, 2, None), [parent_id]);
     assert!(machine.views.leader_history::<Sha256>(&leader).is_err());
     assert_eq!(machine.views.retained_parents(), 1);
-    assert!(
-        machine
-            .views
-            .retire_parents_through(View::zero(), None)
-            .is_empty()
-    );
+    assert!(retire(&mut machine, 0, None).is_empty());
 }
 
 #[test]
@@ -395,6 +434,19 @@ fn successive_lqc_floors_retain_only_the_latest_proposal_parent() {
         );
         assert_eq!(machine.finality.retained_finality_proofs(), 0);
         assert_eq!(machine.views.retained_forwarded_vqcs(), 1);
+    }
+
+    // Another L-QC the floor already covers proves nothing new.
+    for view in [10, 15] {
+        let finalized = leader(&machine, view);
+        let votes = (1..6)
+            .map(|signer| view_vote(&machine, &finalized, signer))
+            .collect::<Vec<_>>();
+        let certificate = Artifact::Lqc(lqc(&machine, finalized, &votes));
+        assert_eq!(
+            admit(&mut machine, certificate).0,
+            ObservationStatus::Rejected(Rejection::RetiredView)
+        );
     }
 
     assert_eq!(machine.inspect().view(), View::new(16));
@@ -1066,4 +1118,77 @@ fn late_old_view_vote_assembles_lqc_after_view_advance() {
         Some(Artifact::Lqc(certificate)) if certificate.view() == View::new(1)
     ));
     assert_eq!(machine.inspect().view(), View::new(2));
+}
+
+/// An L-QC supplies its V-QC, and a peer's copy of that V-QC still awaits its verdict when nothing
+/// reads it any more. The copy stays until the verdict, which releases what it claimed.
+#[test]
+fn an_unread_vqc_keeps_the_copy_that_awaits_its_verdict() {
+    let (mut machine, _) = Harness::observer()
+        .participants(6)
+        .retention(ViewDelta::new(1))
+        .start();
+    let block = leader(&machine, 1);
+    let votes = (0..5)
+        .map(|signer| view_vote(&machine, &block, signer))
+        .collect::<Vec<_>>();
+    let certificate = lqc(&machine, block, &votes);
+    let derived = certificate.derive_vqc(machine.profile().codec()).unwrap();
+    let id = derived.id::<Sha256>();
+    admit(&mut machine, Artifact::Lqc(certificate));
+    assert!(machine.views.holds_parent(&id));
+    let copy = Artifact::Vqc(derived);
+    let artifact = copy.id::<Sha256>();
+    let pending = observe(&mut machine, copy);
+
+    for view in 2..=4 {
+        let proposed = leader(&machine, view);
+        let votes = (0..5)
+            .map(|signer| ViewMessage::Vote(view_vote(&machine, &proposed, signer)))
+            .collect::<Vec<_>>();
+        let exit = vqc(&machine, proposed, &votes);
+        admit(&mut machine, Artifact::Vqc(exit));
+    }
+    assert!(!machine.views.holds_parent(&id));
+    assert!(machine.store.artifacts.contains_key(&artifact));
+    let verified = machine.verify(&pending, true, Until::CursorAdvance);
+    machine.drain_persisting(verified);
+    assert!(!machine.store.artifacts.contains_key(&artifact));
+}
+
+#[test]
+fn a_floor_probe_accepts_another_proof_of_a_nullified_view() {
+    // Views leave by nullification until the finality floor lags, and the node asks a peer for its
+    // floor with the first view above its own.
+    let (mut machine, _) = Harness::observer()
+        .participants(6)
+        .resources(TEST_RESOURCES.with_max_cached_artifacts(NZUsize!(64)))
+        .retention(ViewDelta::new(16))
+        .start();
+    let mut probe = None;
+    for view in 1..=4 {
+        let exit = symbolic_nullification(&machine, View::new(view), 0);
+        let (_, effects) = admit(&mut machine, Artifact::Nullification(exit));
+        probe = probe.or(effects.find(|effect| match effect {
+            Capability::Resolver(ResolverCommand::Resolve(job)) => Some(*job),
+            _ => None,
+        }));
+    }
+    let probe = probe.expect("a lagging floor must be probed");
+    assert_eq!(probe.view(), View::new(1));
+
+    // A peer without a higher floor answers with its own nullification of the view. It states what
+    // the node already knows, so the probe ends without another verification.
+    let proof = symbolic_nullification(&machine, probe.view(), 7);
+    let answered = machine
+        .step(Input::ResolutionCompleted(ResolutionCompletion::new(
+            probe.issued(),
+            probe.view(),
+            ViewProof::Nullification(Box::new(proof)),
+        )))
+        .unwrap();
+    assert!(!answered.has(|effect| matches!(effect, Capability::Verify(_))));
+    assert!(answered.has(
+        |effect| matches!(effect, Capability::Resolver(ResolverCommand::Cancel(job)) if *job == probe)
+    ));
 }

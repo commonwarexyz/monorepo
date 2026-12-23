@@ -2095,7 +2095,6 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
             .all(|effect| !matches!(effect, Capability::Resolver(ResolverCommand::Resolve(_))))
     );
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
-    assert_eq!(machine.dependencies.slots, 1);
     assert!(machine.store.artifacts.contains_key(&orphan_id));
 
     // Two nullifications advance the view and retire the waiting proposal.
@@ -2119,7 +2118,6 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
     assert_eq!(machine.inspect().view(), View::new(3));
     assert_eq!(machine.retired_view(), View::new(1));
     assert_eq!(machine.inspect().waiting_artifacts(), 0);
-    assert_eq!(machine.dependencies.slots, 0);
     assert!(!machine.store.artifacts.contains_key(&orphan_id));
 }
 

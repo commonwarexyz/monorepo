@@ -1057,8 +1057,8 @@ impl<'a> World<'a> {
             coordinate()
         );
         assert!(
-            progress.dependency_waiters <= resources.max_dependency_waiters(),
-            "{}: dependency slots must fit capacity",
+            progress.dependency_waiters <= self.fixture.profiles[replica].max_waiting_artifacts(),
+            "{}: waiting messages must fit every signer's share",
             coordinate()
         );
         assert!(

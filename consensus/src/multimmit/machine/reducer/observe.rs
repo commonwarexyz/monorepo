@@ -7,7 +7,10 @@ use super::{
 use crate::{
     Epochable, Viewable,
     multimmit::{
+        config::EARLY_ARTIFACTS_PER_SIGNER,
         machine::{
+            ViewRequirement,
+            accountability::Standing,
             artifact::{Dependency, IdentifiedArtifact},
             capability::{Capabilities, Capability},
             input::{ObservationResult, ObservationStatus, Rejection, Step, StepError, StepStatus},
@@ -85,15 +88,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 artifact.id::<H>(),
                 "an artifact identifier must match its content"
             );
-            let mut status = self.precheck_identified(&artifact, id, local_artifact_reservations);
-            let dependency_slot =
-                status == ObservationStatus::Scheduled && self.needs_dependency_slot(&artifact);
-            if dependency_slot
-                && self.dependencies.slots >= self.profile.resources().max_dependency_waiters()
-            {
-                status = ObservationStatus::Rejected(Rejection::DependencyWaitersFull);
-            }
-
+            let mut status =
+                self.precheck_identified(&artifact, id, &provisions, local_artifact_reservations);
             if status == ObservationStatus::Scheduled
                 && let Artifact::DaCertificate(certificate) = &artifact
                 && !self
@@ -121,15 +117,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
             let artifact = Arc::new(artifact);
             let ticket = VerificationTicket::new(job, id, observation);
-            self.insert_pending(
-                ticket,
-                observation,
-                &artifact,
-                provisions,
-                future,
-                dependency_slot,
-            )?;
-            let known = self.known_constituents(id, &artifact);
+            self.insert_pending(ticket, observation, &artifact, provisions, future)?;
+            let known = self.known_constituents(&artifact);
             items
                 .get_or_insert_with(|| Vec::with_capacity(artifact_count))
                 .push(VerificationItem::new(ticket, artifact, known));
@@ -184,15 +173,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         artifact: &Arc<Artifact<S, H::Digest>>,
         provisions: Vec<Dependency<H::Digest>>,
         future: bool,
-        dependency_slot: bool,
     ) -> Result<(), StepError> {
         let id = ticket.artifact();
 
         // A proposal is actionable only with its parent certificate. Keeping an unresolved
         // proposal as a transition claim would order later V-QCs and nullifications behind a
         // dependency that the view owner cannot discharge.
-        let deferred_proposal =
-            dependency_slot && matches!(artifact.as_ref(), Artifact::LeaderBlock(_));
+        let deferred_proposal = matches!(artifact.as_ref(), Artifact::LeaderBlock(_))
+            && self.missing_dependency(artifact).is_some();
         if !deferred_proposal {
             self.views.claim(id, observation, artifact);
         }
@@ -211,13 +199,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 local_exposure: None,
                 future,
                 view_observed: false,
-                dependency_slot,
             },
             position,
         );
-        if let Artifact::DaVote(vote) = artifact.as_ref()
-            && self.above_durable_tip(vote.header().chain(), vote.header().height())
-        {
+        if let Artifact::DaVote(vote) = artifact.as_ref() {
             self.store.claim_vote_slot(vote_slot_key(vote), id);
         }
         Ok(())
@@ -228,12 +213,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// For a V-QC or L-QC, supply the verified votes and novotes from its view. For a leader
     /// block, supply held DA certificates whose encodings match its anchors.
     ///
-    /// For a late DA vote, supply conflicting votes from the same signer at the same height.
-    /// The verifier must authenticate both sides before attributing equivocation. Above the
-    /// durable certified tip a vote can enter only an empty slot.
+    /// For a late DA vote, supply the retained vote from the same signer at the same height that
+    /// names another header. The verifier must authenticate both sides before attributing
+    /// equivocation. Above the durable certified tip a vote can enter only an empty slot.
     fn known_constituents(
         &self,
-        id: ArtifactId<H::Digest>,
         artifact: &Artifact<S, H::Digest>,
     ) -> Vec<Arc<Artifact<S, H::Digest>>> {
         match artifact {
@@ -253,31 +237,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     Anchor::Tip(_) => None,
                 })
                 .collect(),
-            Artifact::DaVote(vote)
-                if self.above_durable_tip(vote.header().chain(), vote.header().height()) =>
-            {
-                Vec::new()
+            Artifact::DaVote(vote) => {
+                let (conflicting, _) = self.store.vote_slot(vote, true);
+                conflicting.cloned().into_iter().collect()
             }
-            Artifact::DaVote(vote) => self
-                .store
-                .by_position
-                .get(&(vote.header().chain(), vote.header().height()))
-                .into_iter()
-                .flatten()
-                .filter(|candidate| **candidate != id)
-                .filter_map(|candidate| {
-                    let entry = self.store.artifacts.get(candidate)?;
-                    match entry.artifact.as_ref() {
-                        Artifact::DaVote(prior)
-                            if prior.signer() == vote.signer()
-                                && prior.header() != vote.header() =>
-                        {
-                            Some(Arc::clone(&entry.artifact))
-                        }
-                        _ => None,
-                    }
-                })
-                .collect(),
             _ => Vec::new(),
         }
     }
@@ -340,6 +303,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         {
             return Some(Rejection::FutureView);
         }
+        if !self.readable(artifact) {
+            return Some(Rejection::RetiredView);
+        }
 
         // Only a chain's producer recovers certificates from data-availability votes.
         if let Artifact::DaVote(vote) = artifact
@@ -383,8 +349,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// [`VERIFIED_BLOCKS_PER_HEIGHT`](crate::multimmit::config::VERIFIED_BLOCKS_PER_HEIGHT)
     /// verified producer blocks. On the chain this node produces, a position above the durable
     /// certified tip retains one data-availability vote per signer, and only for the header of a
-    /// verified block this node holds. Votes at or below the tip are late and retire as soon as
-    /// they are ready.
+    /// verified block this node holds. A vote at or below the tip is late. It can still complete a
+    /// receipt or prove equivocation within one height window of the tip, so the position takes one
+    /// more vote that names another header. Late votes retire as soon as they are ready.
     fn precheck_position(&self, artifact: &Artifact<S, H::Digest>) -> Option<Rejection> {
         match artifact {
             Artifact::TransactionBlock(block) => self
@@ -393,18 +360,66 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .then_some(Rejection::PositionFull),
             Artifact::DaVote(vote) => {
                 let header = vote.header();
-                if !self.above_durable_tip(header.chain(), header.height()) {
-                    None
-                } else if !self.store.holds_verified_header(header) {
-                    Some(Rejection::Unsolicited)
+                let late = !self.above_durable_tip(header.chain(), header.height());
+                let useful = if late {
+                    let tip = self.durable.state.certified_height(header.chain());
+                    tip.unwrap_or_default().get() - header.height().get()
+                        < self.profile.height_window(header.chain())
                 } else {
-                    self.store
-                        .vote_slots
-                        .contains_key(&vote_slot_key(vote))
-                        .then_some(Rejection::PositionFull)
+                    self.store.holds_verified_header(header)
+                };
+                if !useful {
+                    return Some(Rejection::Unsolicited);
                 }
+                let (_, free) = self.store.vote_slot(vote, late);
+                (!free).then_some(Rejection::PositionFull)
             }
             _ => None,
+        }
+    }
+
+    /// Returns the disposition of an artifact whose statement a verified artifact already made, or
+    /// whose signer already contradicted itself.
+    ///
+    /// Any two valid nullifications of a view prove the same thing, as do two signatures on one
+    /// producer header. A V-QC or L-QC is recognized only by its identifier: a proposal names its
+    /// parent exactly, and two L-QCs for one leader can prove different finality.
+    ///
+    /// A V-QC of a retired view that no proposal can build on next is dropped at its verdict, so
+    /// only one that a retained proposal names or a request waits for is worth verifying.
+    fn precheck_statement(
+        &self,
+        artifact: &Artifact<S, H::Digest>,
+        id: ArtifactId<H::Digest>,
+        provisions: &[Dependency<H::Digest>],
+    ) -> Option<ObservationStatus> {
+        match artifact {
+            Artifact::Nullification(certificate) => {
+                return self
+                    .views
+                    .has_nullification(certificate.view())
+                    .then_some(ObservationStatus::Duplicate);
+            }
+            Artifact::TransactionBlock(block) => {
+                return self
+                    .store
+                    .holds_verified_header(block.header())
+                    .then_some(ObservationStatus::Duplicate);
+            }
+            Artifact::Vqc(certificate) => {
+                let view = certificate.view();
+                let read = view > self.durable.state.retired_view
+                    || view == self.parent_floor()
+                    || self.views.named(&id.certificate())
+                    || self.resolution.requirement(view) == Some(ViewRequirement::Exit);
+                return (!read).then_some(ObservationStatus::Rejected(Rejection::RetiredView));
+            }
+            _ => {}
+        }
+        match self.accountability.standing(artifact, provisions) {
+            Standing::New => None,
+            Standing::Repeat => Some(ObservationStatus::Duplicate),
+            Standing::Excess => Some(ObservationStatus::Rejected(Rejection::PositionFull)),
         }
     }
 
@@ -412,6 +427,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &self,
         artifact: &Artifact<S, H::Digest>,
         id: ArtifactId<H::Digest>,
+        provisions: &[Dependency<H::Digest>],
         local_artifact_reservations: usize,
     ) -> ObservationStatus {
         if let Some(existing) = self.store.artifacts.get(&id) {
@@ -425,8 +441,22 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             );
             return ObservationStatus::Duplicate;
         }
+        if let Some(status) = self.precheck_statement(artifact, id, provisions) {
+            return status;
+        }
         if let Some(rejection) = self.precheck_position(artifact) {
             return ObservationStatus::Rejected(rejection);
+        }
+
+        // Verifying a message its signer's share would drop at once only costs the verification.
+        let current = self.durable.state.view;
+        if let Some((signer, view)) = artifact.signer().zip(artifact.view())
+            && (view > current || self.missing_dependency(artifact).is_some())
+            && self
+                .store
+                .exceeds_share(signer, current, EARLY_ARTIFACTS_PER_SIGNER, (view, id))
+        {
+            return ObservationStatus::Rejected(Rejection::PositionFull);
         }
 
         let resources = self.profile.resources();

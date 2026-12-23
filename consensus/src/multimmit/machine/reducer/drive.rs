@@ -21,7 +21,7 @@ use crate::{
             verification::Observation,
         },
         scheme::Scheme,
-        types::{Artifact, ArtifactId, CertificateId, ChainId, Lqc},
+        types::{Artifact, ArtifactId, ChainId, Lqc},
     },
     types::{Height, View},
 };
@@ -136,13 +136,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
-    pub(crate) fn proposal_anchor(&self) -> (View, Option<CertificateId<H::Digest>>) {
-        let Some(Artifact::Vqc(anchor)) = self.durable.state.proposal_anchor.as_deref() else {
-            return (View::zero(), None);
-        };
-        (anchor.view(), Some(anchor.id::<H>()))
-    }
-
     /// Stages `forwarding` and returns whether a non-coalescing event can still be staged.
     ///
     /// Forwarding can fill the final staged slot, so the caller derives the successor from the
@@ -197,12 +190,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         } = &change
                         && self.finality_floor_fits(proof, retired_signing)?
                     {
-                        capabilities.extend(self.reserve_change(change)?);
+                        self.advance_finality_floor(change, &mut capabilities)?;
                     }
                     return Ok((WorkStatus::Requeue, capabilities));
                 }
             } else if self.finality_floor_fits(proof, retired_signing)? {
-                capabilities.extend(self.reserve_change(change)?);
+                self.advance_finality_floor(change, &mut capabilities)?;
                 return Ok((WorkStatus::Requeue, capabilities));
             }
         }
@@ -220,6 +213,31 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             WorkStatus::Complete
         };
         Ok((status, capabilities))
+    }
+
+    /// Stages the finality floor advance `change` and promotes the proposals that waited for the
+    /// V-QC it installs as the anchor. That V-QC is derived from the L-QC, so it never becomes
+    /// ready itself.
+    fn advance_finality_floor(
+        &mut self,
+        change: Change<S, H::Digest>,
+        capabilities: &mut Capabilities<S, H::Digest>,
+    ) -> Result<(), StepError> {
+        let Change::FinalityFloorAdvanced { proof, .. } = &change else {
+            return Err(StepError::ViewInvariant);
+        };
+        let anchor = self
+            .finality
+            .finality_proof(proof)
+            .ok_or(StepError::ViewInvariant)?
+            .anchor
+            .artifact_id
+            .certificate();
+        capabilities.extend(self.reserve_change(change)?);
+        if !self.views.holds_parent(&anchor) {
+            return Ok(());
+        }
+        self.release_children(anchor)
     }
 
     pub(super) fn drive_da_component(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {
@@ -897,11 +915,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             == Some(height.get())
     }
 
+    /// Returns whether this node leads the view it is in.
+    pub(super) fn leads_current_view(&self) -> bool {
+        matches!(self.profile.role(), Role::Validator(me)
+            if me == self.profile.protocol().leader(self.durable.state.view))
+    }
+
     fn gap_request(&self) -> Option<View> {
-        let child = self.durable.state.view;
-        let leader = matches!(self.profile.role(), Role::Validator(me) if me == self.profile.protocol().leader(child));
         self.views
-            .missing_nullification(child, leader)
+            .missing_nullification(self.durable.state.view, self.leads_current_view())
             .filter(|view| *view > self.signing_floor_view())
     }
 
@@ -1115,7 +1137,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.durable.state.generation,
             view,
             requirement,
-            self.profile.resources().max_dependency_waiters(),
+            self.profile.resources().max_proof_requests(),
         )?)
     }
 }

@@ -186,9 +186,8 @@ pub(super) fn precheck_da_votes<S: Scheme, D: Digest>(
 
 /// Returns the signer of `vote` if a conflicting share proves it equivocated.
 ///
-/// The machine attaches every share by the same signer at the same position under another header.
-/// It holds one share per position above the durable tip, so two shares of one job never conflict
-/// there.
+/// The machine attaches the one share it holds by the same signer at the same position under
+/// another header. Above the durable tip a position takes one share per signer, so there is none.
 fn da_equivocator<S: Scheme, D: Digest>(
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
