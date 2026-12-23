@@ -5,7 +5,7 @@ use crate::{
     Viewable as _,
     multimmit::{
         actors::{
-            util::{WorkerPanicked, offload},
+            util::{Tether, WorkerPanicked, offload},
             voter::{
                 tasks::{TaskClass, TaskError, TaskPermit, TaskReservations},
                 telemetry::{TraceContext, metrics::Metrics},
@@ -197,6 +197,7 @@ impl<S: Scheme, D: Digest> Waiting<S, D> {
 pub(crate) struct CryptoExecutor<T: VoterTypes> {
     scheme: Arc<Generic<T::Scheme>>,
     critical: T::CriticalStrategy,
+    tether: Tether,
     clock: Arc<T::Context>,
     /// Seeds the randomness of each certificate assembly and nullification recovery.
     rng: StdRng,
@@ -211,6 +212,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     pub(crate) fn new(
         scheme: Arc<Generic<T::Scheme>>,
         critical: T::CriticalStrategy,
+        tether: Tether,
         mut clock: T::Context,
         metrics: &Metrics,
     ) -> Self {
@@ -219,6 +221,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
             rng,
             scheme,
             critical,
+            tether,
             clock: Arc::new(clock),
             pool: Pool::default(),
             waiting: BTreeMap::new(),
@@ -418,10 +421,16 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let clock = Arc::clone(&self.clock);
         let submitted_at = clock.current();
-        let operation = offload(self.critical.clone(), weight, span, move |strategy| {
-            wait.observe_between(submitted_at, clock.current());
-            operation(strategy)
-        });
+        let operation = offload(
+            self.tether.clone(),
+            self.critical.clone(),
+            weight,
+            span,
+            move |strategy| {
+                wait.observe_between(submitted_at, clock.current());
+                operation(strategy)
+            },
+        );
         let root = root.clone();
         self.pool.push(async move {
             let (span, outcome) = operation.await;

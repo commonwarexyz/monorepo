@@ -3,6 +3,7 @@
 use super::{metrics::Metrics, *};
 use crate::{
     multimmit::{
+        actors::util::Tether,
         config::{Profile, Role, Tuning},
         machine::{
             BatchId, Change, CoreState, Cursor, DomainEvent, DomainEventCodecConfig, Generation,
@@ -197,6 +198,7 @@ fn start<E: StorageContext + Spawner>(
             snapshot_tasks: context.child("snapshots"),
             flushes,
             hooks: gates,
+            tether: Tether::default(),
         },
     );
     let metrics = actor.metrics();

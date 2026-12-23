@@ -2,6 +2,7 @@
 
 use crate::{
     multimmit::{
+        actors::util::Tether,
         config::Profile,
         scheme::Scheme,
         types::{CodecConfig, EncodedBounds},
@@ -123,6 +124,8 @@ pub(crate) struct Config<P: Array, T, C> {
     pub(crate) limits: IngressLimits,
     /// Control mailbox capacity.
     pub(crate) mailbox_size: NonZeroUsize,
+    /// Held by the actor's task and every job it offloads.
+    pub(crate) tether: Tether,
 }
 
 #[cfg(test)]

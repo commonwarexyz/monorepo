@@ -3,7 +3,7 @@
 use crate::{
     Automaton, Relay, Reporter,
     multimmit::{
-        actors::ingress::IngressLimits,
+        actors::{ingress::IngressLimits, util::Tether},
         config::{Profile, RETRY_CEILING_VIEWS},
         scheme::{Generic, Scheme},
         storage::Recovered,
@@ -81,6 +81,8 @@ where
     /// its bytes. Credits beyond one verification batch would only move artifacts out of the lanes
     /// into a queue a single machine step cannot consume.
     pub(crate) observation_credits: NonZeroUsize,
+    /// Held by the voter, its child tasks, and every job they offload.
+    pub(crate) tether: Tether,
 }
 
 /// View timeouts between two heartbeats.

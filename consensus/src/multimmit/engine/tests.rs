@@ -360,9 +360,35 @@ fn open_spawns_no_task_until_start() {
         assert!(count_running_tasks(&context, &task_prefix) > 0);
         running.abort();
         assert!(running.join().await.is_err(), "join must report the abort");
-        context.sleep(Duration::from_millis(1)).await;
         assert_eq!(count_running_tasks(&context, &task_prefix), 0);
     });
+}
+
+/// A joined engine has released its partition and key material, whatever it was doing when it was
+/// aborted.
+#[test]
+fn a_joined_engine_reopens_at_once() {
+    for seed in 0..32 {
+        DeterministicRunner::seeded(seed).start(|context| async move {
+            let committee = Committee::<FnDsa>::builder(82, 6).build();
+            let oracle =
+                start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
+            let planes = register_planes(&oracle, &committee.identities[0]).await;
+            let parameters = Arc::clone(committee.config.parameters());
+            let held = Arc::strong_count(&parameters);
+            let engine = Engine::open(context.child("first"), config(&committee, 0, "reopen"))
+                .await
+                .unwrap();
+            let running = engine.start(planes);
+            context.sleep(Duration::from_millis(seed)).await;
+            running.abort();
+            assert!(running.join().await.is_err());
+            assert_eq!(Arc::strong_count(&parameters), held, "seed {seed}");
+            Engine::open(context.child("second"), config(&committee, 0, "reopen"))
+                .await
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+        });
+    }
 }
 
 #[test_traced]

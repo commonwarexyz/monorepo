@@ -9,7 +9,10 @@ use super::{
 use crate::{
     Epochable as _,
     multimmit::{
-        actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
+        actors::{
+            util::Tether,
+            voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
+        },
         machine::{CertificateJob, Generation, Refusal, ResolutionJob, ViewRequirement},
         mocks::{
             Committee, FnDsa, Mock, RecordingBlocker,
@@ -203,6 +206,7 @@ fn resolver_responses_are_prioritized() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -345,6 +349,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                     strategy: Sequential,
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     mailbox_size: NonZeroUsize::new(8).unwrap(),
+                    tether: Tether::default(),
                 },
             );
             let voter_context = context.child("voter");
@@ -477,6 +482,7 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
                     strategy: strategy.clone(),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     mailbox_size: NonZeroUsize::MIN,
+                    tether: Tether::default(),
                 },
             );
             let voter_context = context.child("voter");
@@ -605,6 +611,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
                 strategy: strategy.clone(),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -733,6 +740,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_millis(100)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -1111,6 +1119,7 @@ fn panicked_decode_is_an_invalid_response() {
     for strategy in strategies {
         let (response, _verdict) = oneshot::channel();
         let (_, completion) = futures::executor::block_on(decode_delivery::<_, FnDsa, Digest>(
+            Tether::default(),
             strategy,
             Span::none(),
             response,
@@ -1192,6 +1201,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -1290,6 +1300,7 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -1384,6 +1395,7 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         actor.preflight = Some(check);

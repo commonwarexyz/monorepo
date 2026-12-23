@@ -5,6 +5,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::{
+            util::Tether,
             verifier,
             voter::{self, Endpoints, Inbox, Observed},
         },
@@ -71,6 +72,7 @@ fn config<T, C>(
             .unwrap(),
         limits,
         mailbox_size,
+        tether: Tether::default(),
     }
 }
 
@@ -92,6 +94,7 @@ fn verifier<T: Strategy, C: Strategy>(
             strategy,
             critical_strategy,
             mailbox_size: NonZeroUsize::new(4).unwrap(),
+            tether: Tether::default(),
         },
     )
 }

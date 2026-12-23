@@ -15,6 +15,7 @@ use crate::{
     multimmit::{
         actors::{
             metrics::Traffic,
+            util::Tether,
             verifier::{self, Verifier},
             voter::{Completions, Observations, Observed},
         },
@@ -74,6 +75,7 @@ where
     codec: CodecConfig,
     bounds: EncodedBounds,
     limits: IngressLimits,
+    tether: Tether,
     mailbox: mailbox::Receiver<Message>,
     pub(super) metrics: ActorMetrics,
     /// Set when the scheme resolves signing evidence from its peers.
@@ -105,6 +107,7 @@ where
                 codec: config.codec,
                 bounds: config.bounds,
                 limits: config.limits,
+                tether: config.tether,
                 mailbox: receiver,
                 metrics,
                 evidence: None,
@@ -132,16 +135,17 @@ where
     where
         E: CryptoRng,
     {
+        let tether = self.tether.clone();
         spawn_cell!(
             self.context,
-            self.run(
+            tether.hold(self.run(
                 verifier,
                 completions,
                 observations,
                 data,
                 consensus,
                 certificates
-            )
+            ))
         )
     }
 
@@ -285,10 +289,11 @@ where
                 epoch: self.epoch,
                 payload: self.codec,
             },
+            self.tether.clone(),
             strategy,
             capacity,
-            self.evidence.clone(),
         )
+        .with_evidence(self.evidence.clone())
     }
 }
 

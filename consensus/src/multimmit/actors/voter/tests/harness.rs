@@ -7,7 +7,7 @@ use crate::{
         actors::{
             ingress::IngressLimits,
             resolver::{self, Message as ResolverControl, ResolveRequest},
-            util::reliable_policy,
+            util::{Tether, Tethers, reliable_policy},
             voter::{
                 Actor, Flusher, Inspector, Mailbox, Planes, VoterLimits,
                 actor::{TestDurableAttempt, TestHooks},
@@ -353,12 +353,14 @@ impl<S: Fixture> NodeBuilder<S> {
         .await
         .expect("durable state must recover");
 
+        let (tether, tethers) = Tether::new();
         let actors = wire_actors(
             &root,
             config,
             &profile,
             recovered,
             limits,
+            tether,
             |context, queues, config| Actor::new_with_hooks(context, queues, config, hooks),
         );
         let voter_mailbox = actors.voter_mailbox.clone();
@@ -439,6 +441,7 @@ impl<S: Fixture> NodeBuilder<S> {
                 me,
                 task_prefix,
                 tasks: vec![ingress_task, voter_task, resolver_task],
+                tethers,
             },
             ready_receiver,
         )
@@ -459,6 +462,7 @@ pub(super) struct Node<S: Fixture = FnDsa> {
     pub(super) me: Ed25519PublicKey,
     task_prefix: String,
     pub(super) tasks: Vec<Handle<()>>,
+    tethers: Tethers,
 }
 
 impl<S: Fixture> Node<S> {
@@ -524,10 +528,7 @@ impl<S: Fixture> Node<S> {
         for task in &self.tasks {
             task.abort();
         }
-        for task in self.tasks {
-            let _ = task.await;
-        }
-        context.sleep(Duration::from_millis(1)).await;
+        self.tethers.released().await;
         assert_eq!(
             count_running_tasks(context, &self.task_prefix),
             0,

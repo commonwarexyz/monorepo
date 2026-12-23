@@ -4,9 +4,12 @@ use super::{DigestOf, Finished, VoterTypes};
 use crate::{
     Automaton as _, Epochable as _,
     multimmit::{
-        actors::voter::{
-            tasks::{TaskError, TaskPermit},
-            telemetry::TraceContext,
+        actors::{
+            util::Tether,
+            voter::{
+                tasks::{TaskError, TaskPermit},
+                telemetry::TraceContext,
+            },
         },
         machine::{BuildId, BuildJob, CustodyCancellation, CustodyJob, Generation, Issued},
         types::{BlockRef, Context, TransactionBlockHeader},
@@ -65,16 +68,18 @@ pub(crate) enum Custody {
 pub(crate) struct AppExecutor<T: VoterTypes> {
     automaton: T::Automaton,
     epoch: Epoch,
+    tether: Tether,
     jobs: Pool<'static, Finished<AppResult<DigestOf<T>>>>,
     /// Cancellation state of each running custody check, keyed by the machine's build identity.
     custody: BTreeMap<BuildId, Custody>,
 }
 
 impl<T: VoterTypes> AppExecutor<T> {
-    pub(crate) fn new(automaton: T::Automaton, epoch: Epoch) -> Self {
+    pub(crate) fn new(automaton: T::Automaton, epoch: Epoch, tether: Tether) -> Self {
         Self {
             automaton,
             epoch,
+            tether,
             jobs: Pool::default(),
             custody: BTreeMap::new(),
         }
@@ -163,7 +168,10 @@ impl<T: VoterTypes> AppExecutor<T> {
         job: impl Future<Output = AppOutcome<DigestOf<T>>> + Send + 'static,
     ) {
         let trace = TraceContext::new(span.clone(), root.clone());
-        let handle = runtime.child(label).spawn(move |_| job.instrument(span));
+        let tether = self.tether.clone();
+        let handle = runtime
+            .child(label)
+            .spawn(move |_| tether.hold(job.instrument(span)));
         self.jobs.push(async move {
             Finished {
                 permit,
