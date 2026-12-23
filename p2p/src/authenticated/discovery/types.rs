@@ -1181,7 +1181,9 @@ mod tests {
     /// Returns whether `info` verifies under the key its name is.
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        let Signatures::Both { verify_keyed, .. } = upgrader.identity().signatures() else {
+        let Signatures::Both { verify_keyed, .. } =
+            Records::<_, SakeCupsSuite>::signatures(upgrader.identity())
+        else {
             panic!("expected keyed and named signatures");
         };
         verify_keyed(
@@ -1500,7 +1502,7 @@ mod tests {
 
         // A secp256r1 name is a label until the identity also has a secp256r1 signer.
         let signer = PrivateKey::from_seed(0);
-        let identity = Identity::new(signer.public_key())
+        let identity: Identity<_> = Identity::new(signer.public_key())
             .with::<Blake3>(ed25519::PrivateKey::from_seed(1), X25519);
         let config = |signatures: Signatures<PublicKey>| PayloadConfig {
             max_bit_vec: 8,
@@ -1509,8 +1511,10 @@ mod tests {
             max_signature_size: signatures.max_named_size(),
             keyed: signatures.keyed_size(),
         };
-        let named_only = config(identity.signatures());
-        let both = config(identity.with::<Blake3>(signer, X25519).signatures());
+        let named_only = config(Records::<_, SakeCupsSuite>::signatures(&identity));
+        let both = config(Records::<_, SakeCupsSuite>::signatures(
+            &identity.with::<Blake3>(signer, X25519),
+        ));
 
         // Decode the same frames with each identity's configured signature widths.
         for frame in [&greeting, &peers] {
