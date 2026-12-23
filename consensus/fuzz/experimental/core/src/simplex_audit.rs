@@ -4,6 +4,7 @@
 //! the mock reporter intentionally reduces them to summary maps. This module
 //! preserves the existing mock reporter behavior while retaining every
 //! activity and every automaton request/result in one per-node append-only log.
+//! Audited Simplex runs also record selected voter actions in that log.
 
 use commonware_actor::Feedback;
 use commonware_consensus::{
@@ -80,7 +81,7 @@ pub enum AutomatonEvent<D: Digest, P: Array> {
     },
 }
 
-/// A complete fuzz observation from either the Reporter or automaton boundary.
+/// A complete fuzz observation from the Reporter, automaton, or voter trace.
 #[derive(Clone, Debug)]
 pub enum Event<S: certificate::Attester, D: Digest> {
     /// A Simplex activity together with an independent validity result.
@@ -90,6 +91,24 @@ pub enum Event<S: certificate::Attester, D: Digest> {
     },
     /// A request to or result from the application automaton.
     Automaton(AutomatonEvent<D, S::Name>),
+    /// A voter action observed before its state update or vote publication.
+    VoterTrace {
+        kind: VoterTraceKind,
+        round: Round,
+        /// The voted proposal's parent view, for an own notarize trace.
+        parent: Option<View>,
+    },
+}
+
+/// Voter actions whose task order is needed to audit rejected certifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoterTraceKind {
+    /// The voter is about to record a failed certification verdict.
+    CertifyFailed,
+    /// The voter is broadcasting its notarize vote.
+    Notarize,
+    /// The voter is broadcasting its finalize vote.
+    Finalize,
 }
 
 /// One item in a node's append-only audit history.

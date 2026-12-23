@@ -67,6 +67,7 @@ use std::{
     task::Poll,
     time::Duration,
 };
+use tracing::{Dispatch, dispatcher};
 
 /// How long the release check waits for the actors it just started to run.
 const RELEASE_SETTLE: Duration = Duration::from_millis(100);
@@ -1861,6 +1862,7 @@ where
         wiring,
         reporter: reporter.clone(),
     };
+    let dispatch = dispatcher::get_default(Dispatch::clone);
     let (app, engine) = build.incarnation(&tap, pending, recovered, resolver);
     let weak = Arc::downgrade(&tap);
     let mut generation = 0u32;
@@ -1870,7 +1872,9 @@ where
         // generation keeps its votes apart from the previous incarnation's.
         generation += 1;
         build.reporter.new_incarnation(generation);
-        build.incarnation(&tap, pending, recovered, resolver)
+        dispatcher::with_default(&dispatch, || {
+            build.incarnation(&tap, pending, recovered, resolver)
+        })
     });
     let mut incarnation = tap.incarnation.lock();
     incarnation.app = Some(app);
