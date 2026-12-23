@@ -181,15 +181,51 @@ impl Scheme {
         let nullify = nullify::Scheme::verifier(&namespace, participants, shared.clone());
         Generic::from_identities(parameters, ordinary, da, nullify)
     }
+
+    /// Returns `signer` issuing a new signature each time it signs, even for one subject.
+    ///
+    /// Verification accepts every one of them. A faulty validator holds such a signer.
+    pub fn randomized(signer: &Generic<Self>) -> Generic<Self> {
+        Generic::from_identities(
+            signer.parameters(),
+            signer.ordinary().clone().randomized(),
+            signer.da().clone().randomized(),
+            signer.nullify().clone().randomized(),
+        )
+        .expect("the roles keep their committee")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Ledger, Scheme};
-    use crate::{multimmit::mocks::Committee, types::View};
+    use crate::{
+        Epochable as _,
+        multimmit::mocks::Committee,
+        types::{Round, View},
+    };
     use commonware_cryptography::Sha256;
     use commonware_parallel::Sequential;
     use commonware_utils::{ordered::Set, test_rng};
+
+    #[test]
+    fn a_randomized_signer_issues_distinct_valid_signatures() {
+        let committee = Committee::<Scheme>::builder(7, 6).build();
+        let signer = Scheme::randomized(&committee.signers[2]);
+        let round = Round::new(committee.config.epoch(), View::new(3));
+        let first = signer.sign_nullify(round).unwrap();
+        let second = signer.sign_nullify(round).unwrap();
+        assert_ne!(first, second);
+        for share in [&first, &second] {
+            assert!(
+                committee
+                    .verifier
+                    .verify_nullify(&mut test_rng(), share, &Sequential)
+            );
+        }
+        let honest = &committee.signers[1];
+        assert_eq!(honest.sign_nullify(round), honest.sign_nullify(round));
+    }
 
     #[test]
     fn rebuilt_committees_share_one_ledger_and_others_verify_nothing() {

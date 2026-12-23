@@ -345,6 +345,7 @@ fn live_schedules_cover_retry_install_and_interrupted_append() {
         &[17, 230, 0],
         &[83, 230, 119],
         &[251, 119, 236],
+        &[0xff; 8],
     ] {
         exercise(seed);
     }

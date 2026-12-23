@@ -403,9 +403,18 @@ impl<S: Fixture> Committee<S> {
 mod tests {
     use super::Committee;
     use crate::{
+        Epochable as _,
         multimmit::{config::LeaderSchedule, mocks::FnDsa},
         types::{Attributable as _, Participant, View},
     };
+
+    #[test]
+    fn every_seed_deals_a_committee() {
+        for seed in [0, u64::MAX] {
+            let committee = Committee::<FnDsa>::builder(seed, 6).build();
+            assert_eq!(committee.config.epoch().get(), seed);
+        }
+    }
 
     #[test]
     fn leader_block_follows_the_configured_schedule() {
