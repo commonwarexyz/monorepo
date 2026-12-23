@@ -10,7 +10,6 @@ use commonware_cryptography::{
 use commonware_parallel::{Batches, Strategy};
 use commonware_storage::bmt::{self, Builder};
 use commonware_utils::{Cached, MAX_ALLOCATION_BYTES, NZUsize, Widen};
-use counts::Counts;
 use std::{marker::PhantomData, mem::MaybeUninit, ops::Range};
 use thiserror::Error;
 
@@ -65,32 +64,20 @@ fn total_shards(config: &Config) -> Result<u16, Error> {
         .map_err(|_| Error::TooManyTotalShards(total))
 }
 
-mod counts {
-    use super::{Config, Error, total_shards, validate_counts};
+/// The backend must support the split between original and recovery shards.
+/// The total alone cannot establish this.
+#[derive(Clone, Copy)]
+struct Counts {
+    total: u16,
+    minimum: u16,
+}
 
-    /// The backend must support the split between original and recovery shards.
-    /// The total alone cannot establish this.
-    #[derive(Clone, Copy)]
-    pub(super) struct Counts {
-        total: u16,
-        minimum: u16,
-    }
-
-    impl Counts {
-        pub(super) fn new(config: &Config) -> Result<Self, Error> {
-            let total = total_shards(config)?;
-            let minimum = config.minimum_shards.get();
-            validate_counts(usize::from(minimum), usize::from(total - minimum))?;
-            Ok(Self { total, minimum })
-        }
-
-        pub(super) const fn total(self) -> u16 {
-            self.total
-        }
-
-        pub(super) const fn minimum(self) -> u16 {
-            self.minimum
-        }
+impl Counts {
+    fn new(config: &Config) -> Result<Self, Error> {
+        let total = total_shards(config)?;
+        let minimum = config.minimum_shards.get();
+        validate_counts(usize::from(minimum), usize::from(total - minimum))?;
+        Ok(Self { total, minimum })
     }
 }
 
@@ -99,15 +86,14 @@ mod counts {
 ///
 /// Every codeword has a positive, even shard width. Decode relies on this for checked shards.
 fn check_metadata<D: Digest>(counts: Counts, index: u16, shard: &Chunk<D>) -> Result<(), Error> {
-    let total = counts.total();
-    if index >= total {
+    if index >= counts.total {
         return Err(Error::InvalidIndex(index));
     }
     let width = shard.shard.len();
     if width == 0 || !width.is_multiple_of(2) {
         return Err(RsError::InvalidShardSize { shard_bytes: width }.into());
     }
-    if shard.proof.leaf_count != u32::from(total) {
+    if shard.proof.leaf_count != u32::from(counts.total) {
         return Err(Error::InvalidProof);
     }
     if shard.index != index {
@@ -1072,11 +1058,9 @@ fn decode<'a, H: Hasher, S: Strategy>(
     strategy: &S,
 ) -> Result<Vec<u8>, Error> {
     // Reject unsupported shard counts before inspecting inputs or allocating buffers.
-    let counts = Counts::new(config)?;
-    let total = counts.total();
-    let min = counts.minimum();
+    let Counts { total, minimum } = Counts::new(config)?;
     let n = usize::from(total);
-    let k = usize::from(min);
+    let k = usize::from(minimum);
     let m = n - k;
 
     // The first shard fixes the width for the entire codeword.
@@ -1121,7 +1105,7 @@ fn decode<'a, H: Hasher, S: Strategy>(
 
         // Retain the checked digest and split provided bytes by shard type
         *digest_slot = Some(chunk.digest);
-        if index < min {
+        if index < minimum {
             provided_originals.push((index as usize, chunk.shard.as_ref()));
         } else {
             provided_recoveries.push((index as usize - k, chunk.shard.as_ref()));
