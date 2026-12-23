@@ -66,7 +66,7 @@ pub fn parse(mut buf: IoBuf) -> Result<(Channel, IoBuf), CodecError> {
 enum Control<N: Array> {
     Register {
         subchannel: Channel,
-        sender: oneshot::Sender<mpsc::Receiver<Message<N>>>,
+        sender: oneshot::Sender<Result<mpsc::Receiver<Message<N>>, Error>>,
     },
     Deregister {
         subchannel: Channel,
@@ -141,15 +141,16 @@ impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
                 return Ok(());
             } => match control {
                 Control::Register { subchannel, sender } => {
-                    // If the subchannel is already registered, drop the sender.
+                    // Reply explicitly so a dropped sender signals shutdown.
                     if self.routes.contains_key(&subchannel) {
+                        let _ = sender.send(Err(Error::AlreadyRegistered(subchannel)));
                         continue;
                     }
 
                     // Otherwise, create a new subchannel and send the receiver to the caller.
                     let (tx, rx) = mpsc::channel(self.receiver.capacity().get());
                     self.routes.insert(subchannel, tx);
-                    let _ = sender.send(rx);
+                    let _ = sender.send(Ok(rx));
                 }
                 Control::Deregister { subchannel } => {
                     // Remove the route.
@@ -214,7 +215,8 @@ impl<S: Sender> MuxHandle<S> {
     /// Open a `subchannel`. Returns a ([SubSender], [SubReceiver]) pair that can be used to send
     /// and receive messages for that subchannel.
     ///
-    /// Returns [Error::AlreadyRegistered] if `subchannel` is already registered.
+    /// Returns [Error::AlreadyRegistered] if `subchannel` is already registered
+    /// or [Error::Closed] if the muxer stops before replying.
     pub async fn register(
         &mut self,
         subchannel: Channel,
@@ -226,7 +228,7 @@ impl<S: Sender> MuxHandle<S> {
                 sender: tx,
             })
             .map_err(|_| Error::Closed)?;
-        let receiver = rx.await.map_err(|_| Error::AlreadyRegistered(subchannel))?;
+        let receiver = rx.await.map_err(|_| Error::Closed)??;
 
         Ok((
             SubSender {
@@ -1108,6 +1110,20 @@ mod tests {
     }
 
     #[test]
+    fn registration_reports_closed_when_the_muxer_drops_the_request() {
+        deterministic::Runner::default().start(|context| async move {
+            let (sender, receiver) = inert_channel([pk(0)]);
+            let (muxer, mut handle) = Muxer::new(context, sender, receiver);
+
+            // Queue the request while the muxer is alive, then stop it before it replies.
+            let mut registration = std::pin::pin!(handle.register(7));
+            assert!(futures::poll!(&mut registration).is_pending());
+            drop(muxer);
+            assert!(matches!(registration.await, Err(Error::Closed)));
+        });
+    }
+
+    #[test]
     fn test_duplicate_registration() {
         // Returns an error if the subchannel is already registered.
         let executor = deterministic::Runner::default();
@@ -1122,7 +1138,7 @@ mod tests {
             // Registering again should return an error.
             assert!(matches!(
                 handle1.register(7).await,
-                Err(Error::AlreadyRegistered(_))
+                Err(Error::AlreadyRegistered(7))
             ));
         });
     }
