@@ -22,7 +22,7 @@ use crate::{
             store::{Blocks, Certificates},
         },
         scheme::CertificateVerifier,
-        types::{Finalization, Notarization, Subject, verify_certificates},
+        types::{Finalization, Notarization, verify_certificates},
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
 };
@@ -59,7 +59,8 @@ use futures::{
     future::{self, join, join_all},
     try_join,
 };
-use rand_core::CryptoRng;
+use rand::rngs::StdRng;
+use rand_core::{CryptoRng, SeedableRng as _};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
@@ -164,6 +165,9 @@ where
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
     // Strategy for parallel operations
     strategy: T,
+    // Forks of the strategy that verify the certificates of each epoch. Schemes and committees
+    // differ in cost, so epochs learn apart. Pruned with the cache.
+    certificate_strategies: BTreeMap<Epoch, T>,
 
     // Durable floor and floor updates not yet applied
     floor: FloorState<P::Verifier, V::Commitment>,
@@ -411,6 +415,7 @@ where
                 max_repair: config.max_repair,
                 block_codec_config: config.block_codec_config,
                 strategy: config.strategy,
+                certificate_strategies: BTreeMap::new(),
                 floor: floor_state,
                 floor_waiters: Vec::new(),
                 stream,
@@ -2187,25 +2192,6 @@ where
             return Ok(self);
         }
 
-        // Extract (subject, certificate) pairs for batch verification.
-        let certs: Vec<_> = delivers
-            .iter()
-            .map(|item| match item {
-                PendingVerification::Finalized { finalization, .. } => (
-                    Subject::Finalize {
-                        proposal: &finalization.proposal,
-                    },
-                    &finalization.certificate,
-                ),
-                PendingVerification::Notarized { notarization, .. } => (
-                    Subject::Notarize {
-                        proposal: &notarization.proposal,
-                    },
-                    &notarization.certificate,
-                ),
-            })
-            .collect();
-
         // Group indices by epoch.
         let mut by_epoch: BTreeMap<Epoch, Vec<usize>> = BTreeMap::new();
         for (i, item) in delivers.iter().enumerate() {
@@ -2218,20 +2204,37 @@ where
 
         // Verify each epoch group under the scope captured at admission, so a
         // provider that has since retired the epoch cannot fail the delivery.
+        // The job owns the deliveries and hands them back with the refusal outcomes.
         let mut refusals = vec![None; delivers.len()];
-        for indices in by_epoch.values() {
-            let scoped = delivers[indices[0]].scoped();
-            let group: Vec<_> = indices.iter().map(|&i| certs[i]).collect();
-            for &i in indices {
-                refusals[i] = Some(crate::repair::refusal(scoped, certs[i].1));
-            }
-            let results =
-                verify_certificates(self.context.as_mut(), scoped, &group, &self.strategy);
-            for (j, &idx) in indices.iter().enumerate() {
-                if results[j] {
-                    refusals[idx] = None;
-                }
-            }
+        for (epoch, indices) in by_epoch {
+            let strategy = self
+                .certificate_strategies
+                .entry(epoch)
+                .or_insert_with(|| self.strategy.fork());
+            let mut rng = StdRng::from_rng(self.context.as_mut());
+            let outcome = strategy
+                .try_spawn(indices.len(), move |strategy| {
+                    let group: Vec<_> =
+                        indices.iter().map(|&i| delivers[i].certificate()).collect();
+                    let scoped = delivers[indices[0]].scoped();
+                    for (&index, &(_, cert)) in indices.iter().zip(&group) {
+                        refusals[index] = Some(crate::repair::refusal(scoped, cert));
+                    }
+                    let results = verify_certificates(&mut rng, scoped, &group, &strategy);
+                    let valid = results.iter().all(|valid| *valid);
+                    for (index, result) in indices.into_iter().zip(results) {
+                        if result {
+                            refusals[index] = None;
+                        }
+                    }
+                    if valid {
+                        Ok((delivers, refusals))
+                    } else {
+                        Err((delivers, refusals))
+                    }
+                })
+                .await;
+            (delivers, refusals) = outcome.unwrap_or_else(|failed| failed);
         }
 
         // Process each verified item, refusing unverified ones.
@@ -3337,6 +3340,7 @@ where
         if let Some(previous) = self.floor.witness(round) {
             let retained = retained_from(&self.epocher, previous, self.view_retention);
             self.cache = self.cache.prune_by_view(retained).await;
+            self.certificate_strategies = self.certificate_strategies.split_off(&retained.epoch());
 
             // The caller syncs the stream for the round floor, which also covers this.
             self.stream.set_view_floor(self.cache.view_floor());

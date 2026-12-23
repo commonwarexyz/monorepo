@@ -654,7 +654,8 @@
 //! The voter and resolver can read historical certificates independently from the same records.
 //!
 //! [`Config::views_per_section`](config::Config::views_per_section) sets how many consecutive
-//! views share a file. For new journals, we recommend 1,024 views per file.
+//! views share a file. For new journals, we recommend 1,024 views per file when certificates are
+//! small. Larger certificates call for fewer views, because startup memory grows with both.
 //!
 //! ```text
 //! voter         append -> sync -> publish section -> send location
@@ -684,6 +685,22 @@
 //! Each section holds one open file. Larger sections reduce file creation and deletion but
 //! can retain up to `views_per_section - 1` extra views in the oldest file. The journal grows
 //! while finalization stalls.
+//!
+//! On restart, the voter replays one section at a time. It holds every decoded record above the
+//! [floor](config::Config::floor) until it has replayed the section in view order. A running
+//! voter keeps only round metadata and its newest certificates, so startup can need far more
+//! memory than normal operation.
+//!
+//! ```text
+//! one section ~ views_per_section * certificates per view * certificate size
+//!
+//! threshold signature        1,024 * 2 * ~200 bytes                 ~ 0.4 MB
+//! one signature per signer   1,024 * 2 * (86 * 4,627 bytes)         ~ 800 MB
+//!                            (86 ML-DSA-87 signatures per certificate)
+//! ```
+//!
+//! Use fewer views per file when certificates carry one signature per signer, or restart from a
+//! finalized floor.
 //!
 //! Listeners and signers without a counter keep sections from the activity floor onward. A
 //! counter signer also needs the vote that spent its highest slot. Pruning stops at that
@@ -1029,6 +1046,7 @@ mod tests {
                 Config as _, Elector, Random, RandomVersion, RoundRobin, RoundRobinElector,
                 Scheduled,
             },
+            marshal::mocks::strategy::GatedStrategy,
             mocks::{
                 scheme as scheme_mocks,
                 twins::{self, Elector as TwinsElector},
@@ -5379,6 +5397,7 @@ mod tests {
             application_actor.set_stall_proposals(true);
             application_actor.start();
 
+            let strategy = GatedStrategy::new(context.child("strategy"));
             let cfg = config::Config {
                 scheme: schemes[0].clone(),
                 elector,
@@ -5386,7 +5405,7 @@ mod tests {
                 automaton: application.clone(),
                 relay: application,
                 reporter,
-                strategy: Sequential,
+                strategy: strategy.clone(),
                 partition: me.to_string(),
                 mailbox_size: NZUsize!(1),
                 epoch,
@@ -5409,6 +5428,7 @@ mod tests {
                 track_historical_votes: false,
             };
             let engine = Engine::new(context.child("engine"), cfg);
+            assert_eq!(strategy.forks(), 1, "the engine must fork its strategy");
             engine.start(pending, recovered, resolver);
 
             while latest < View::new(3) {

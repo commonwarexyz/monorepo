@@ -537,16 +537,12 @@ impl Blob {
         }
     }
 
-    pub(super) fn read_offset(&self, offset: u64, len: usize) -> Result<u64, crate::Error> {
+    fn read_offset(&self, offset: u64, len: usize) -> Result<u64, crate::Error> {
         super::read_offset(self.data_offset, offset, len).ok_or(crate::Error::OffsetOverflow)
     }
 
     /// Resolve a write range in the backing vector. An empty write checks its start only.
-    pub(super) fn write_range(
-        &self,
-        offset: u64,
-        len: u64,
-    ) -> Result<Option<Range<usize>>, crate::Error> {
+    fn write_range(&self, offset: u64, len: u64) -> Result<Option<Range<usize>>, crate::Error> {
         // Reject a start a file cannot represent, even for an empty write.
         let start = offset
             .checked_add(self.data_offset)
@@ -566,7 +562,7 @@ impl Blob {
     }
 
     /// Resolve a resize length in the backing vector.
-    pub(super) fn resize_len(&self, len: u64) -> Result<usize, crate::Error> {
+    fn resize_len(&self, len: u64) -> Result<usize, crate::Error> {
         len.checked_add(self.data_offset)
             .filter(|len| *len <= i64::MAX as u64)
             .ok_or(crate::Error::OffsetOverflow)
@@ -775,6 +771,22 @@ impl Blob {
             .expect("a current blob generation has durable content");
         resize_vec(content, len);
         Ok(())
+    }
+}
+
+impl super::faulty::Faultable for Blob {
+    const COMPLETES_IN_ONE_POLL: bool = true;
+
+    fn check_read(&self, offset: u64, len: usize) -> Result<(), crate::Error> {
+        self.read_offset(offset, len).map(drop)
+    }
+
+    fn check_write(&self, offset: u64, len: u64) -> Result<(), crate::Error> {
+        self.write_range(offset, len).map(drop)
+    }
+
+    fn check_resize(&self, len: u64) -> Result<(), crate::Error> {
+        self.resize_len(len).map(drop)
     }
 }
 

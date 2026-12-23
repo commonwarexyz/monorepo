@@ -29,6 +29,10 @@ struct Cli {
     #[arg(long, default_value_t = NZUsize!(3))]
     worker_threads: NonZeroUsize,
 
+    /// Number of threads in the pool for heavy work, such as signatures and erasure coding.
+    #[arg(long, default_value_t = NZUsize!(2))]
+    compute_threads: NonZeroUsize,
+
     /// Command to run.
     #[command(subcommand)]
     command: Command,
@@ -83,6 +87,11 @@ struct Validator {
     #[arg(long, default_value = "14")]
     ml_kem_1024_epoch: NonZeroU64,
 
+    /// First epoch with SLH-DSA identities, WOTS+C votes and SIPS records.
+    /// It must exceed `ml_kem_1024_epoch`.
+    #[arg(long, default_value = "18")]
+    wots_c_epoch: NonZeroU64,
+
     /// Directory that holds the storage of every node.
     #[arg(long, default_value = "./data")]
     storage_dir: PathBuf,
@@ -99,7 +108,7 @@ impl Validator {
     }
 
     /// Returns what this node runs with.
-    fn config(&self) -> validator::Config {
+    fn config(&self, compute_threads: NonZeroUsize) -> validator::Config {
         let plan = Plan::new(
             self.epoch_length,
             [
@@ -107,6 +116,7 @@ impl Validator {
                 self.fn_dsa_epoch.get(),
                 self.rekeyed_epoch.get(),
                 self.ml_kem_1024_epoch.get(),
+                self.wots_c_epoch.get(),
             ],
         );
         validator::Config {
@@ -116,6 +126,7 @@ impl Validator {
             }),
             listen: self.address(self.index),
             connections: Connections::default(),
+            compute_threads,
         }
     }
 }
@@ -125,7 +136,8 @@ fn main() {
     let Command::Validator(args) = cli.command;
     assert!(
         u16::try_from(args.validators).is_ok_and(config::supports_validators),
-        "validators must be at least 4 and fit the Reed-Solomon coder of the coding marshal"
+        "the coding marshal does not support {} validators",
+        args.validators
     );
     assert!(
         args.index < args.validators + args.observers,
@@ -134,7 +146,7 @@ fn main() {
 
     // Build the plan and the keys before the runtime starts, so a plan that is not valid stops
     // the node here.
-    let node = args.config();
+    let node = args.config(cli.compute_threads);
 
     // Each node keeps its storage in a directory of its own.
     let config = tokio::Config::new()

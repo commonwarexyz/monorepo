@@ -786,7 +786,7 @@ impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
 /// then delegates each operation.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct RecordingBlob<B> {
-    inner: B,
+    pub(crate) inner: B,
     recordings: Recordings,
 }
 
@@ -1295,7 +1295,7 @@ impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
 /// A started sync keeps the wrapped blob, and with it the logical open, alive until its handle
 /// completes or drops.
 pub struct DelayedSyncBlob<B> {
-    inner: Arc<B>,
+    pub(crate) inner: Arc<B>,
     pending: PendingSyncs,
 }
 

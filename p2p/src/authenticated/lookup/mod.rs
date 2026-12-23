@@ -403,6 +403,7 @@
 //! # Example
 //!
 //! ```rust
+//! use commonware_parallel::Sequential;
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
 //! use commonware_cryptography::{
 //!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
@@ -448,6 +449,7 @@
 //!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
+//!         Sequential,
 //!     ),
 //! );
 //!
@@ -542,8 +544,11 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::Encode as _;
-    use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
+    use commonware_cryptography::{
+        Blake3, ChaCha20Poly1305, Signer, ed25519, handshake::sake::authentication::Authentication,
+    };
     use commonware_macros::{select, test_group, test_traced};
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
         Stream, Supervisor as _, deterministic,
@@ -553,9 +558,9 @@ mod tests {
     };
     use commonware_stream::{
         Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
-        Sender as StreamSender, Upgrader, cups, sake,
+        SakeSips, Sender as StreamSender, Upgrader, cups, sake,
     };
-    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
+    use commonware_stream_wots_c::Chains;
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
         channel::mpsc,
@@ -4525,14 +4530,23 @@ mod tests {
             // Only the two secondary peers dial. Both connect to the broadcaster.
             let keys = [10, 11, 12].map(ed25519::PrivateKey::from_seed);
             let address = |i: usize| SocketAddr::from(([127, 0, 0, 1], 12_000 + i as u16));
-            let peer = |i: usize| (keys[i].public_key(), Address::Symmetric(address(i)));
+            let peer = |i: usize| {
+                let key = keys[i].public_key();
+                (key.clone(), (Address::Symmetric(address(i)), key))
+            };
             let peers = TrackedPeers::new(
                 Map::try_from([peer(0)]).unwrap(),
                 Map::try_from([peer(1), peer(2)]).unwrap(),
             );
             let source = keys[0].public_key();
             let mut nodes = keys.into_iter().enumerate().map(|(i, key)| {
-                let handshake: WotsC<_> = WotsC::new(key, WotsConfig::default());
+                let bound = Duration::from_secs(60);
+                let identity = sake::Identity::new(key.public_key())
+                    .with::<Blake3>(key, Authentication::<Chains>::default());
+                let handshake = SakeSips::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
+                    identity, bound, bound, Sequential,
+                ));
+                let entry = handshake.sips::<ed25519::PublicKey, Blake3>(1);
                 let cfg = Config::local(
                     handshake,
                     b"fanout",
@@ -4543,7 +4557,7 @@ mod tests {
                 );
                 let (mut network, mut oracle) =
                     Network::new(context.child("peer").with_attribute("index", i), cfg);
-                oracle.track(0, peers.clone());
+                oracle.track(0, entry.peers(peers.clone()));
                 let channel = network.register(0, Quota::per_second(NZU32!(100)));
                 network.start();
                 channel

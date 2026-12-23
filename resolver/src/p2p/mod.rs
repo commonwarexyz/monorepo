@@ -289,6 +289,7 @@ mod tests {
         simulated::{Link, Network, Oracle, Receiver, Sender},
         utils::mocks::NoopBlocker,
     };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock, Handle, Metrics as _, Quota, Runner, Spawner as _, Supervisor as _, deterministic,
         telemetry::metrics::count_running_tasks,
@@ -5209,6 +5210,7 @@ mod tests {
             Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
+            Sequential,
         ));
         let keyed: KeyedEntry =
             upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);

@@ -25,8 +25,8 @@ enum Decision {
     /// Neither vote broadcast. The leader and certification deadlines are
     /// armed on view entry. [Round::next_timeout] ignores the leader deadline
     /// once a proposal is known (which can happen before view entry) and the
-    /// certification deadline once certified. The latch holds the first
-    /// explicit timeout, which can precede view entry and never moves.
+    /// certification deadline once certified. A timeout can latch before
+    /// view entry. Only inactivity can yield to a different reason.
     Pending {
         leader: Option<SystemTime>,
         certification: Option<SystemTime>,
@@ -525,16 +525,19 @@ impl<S: Attester, D: Digest> Round<S, D> {
         self.stall_deadline = stall_deadline;
     }
 
-    /// Records the first explicit timeout while the decision is pending. Later requests preserve
-    /// its deadline and reason. After a timeout, only the retry deadline can fire. Finalize
-    /// disables all round-local timeouts.
+    /// Records the first timeout while the decision is pending. An inactivity
+    /// hint yields to the first other reason and its deadline.
     ///
-    /// When allowed, [`Self::next_timeout`] reports the latched reason immediately on every poll. A
-    /// per-view timeout leaves the term-wide stall deadline intact.
+    /// A timeout leaves the term-wide stall deadline intact. Once the round
+    /// votes to nullify, only the retry deadline can fire. A finalize vote
+    /// disables all round-local timeouts.
     pub const fn latch_timeout(&mut self, now: SystemTime, reason: TimeoutReason) {
-        if let Decision::Pending { latch, .. } = &mut self.decision
-            && latch.is_none()
-        {
+        let Decision::Pending { latch, .. } = &mut self.decision else {
+            return;
+        };
+        let replaces_hint = matches!(latch, Some((_, TimeoutReason::Inactivity)))
+            && !matches!(reason, TimeoutReason::Inactivity);
+        if latch.is_none() || replaces_hint {
             *latch = Some((now, reason));
         }
     }
@@ -570,9 +573,18 @@ impl<S: Attester, D: Digest> Round<S, D> {
                 let deadline = *retry.get_or_insert_with(|| now + retry_interval);
                 Some((deadline, TimeoutReason::Retry))
             }
+
+            // A proposal may arrive while we wait for skip budget. Keep the
+            // hint in case a conflicting proposal later proves equivocation.
             Decision::Pending {
-                latch: Some(latch), ..
-            } if allow_latched_timeout => Some(*latch),
+                latch: Some((deadline, reason)),
+                ..
+            } if allow_latched_timeout
+                && (*reason != TimeoutReason::Inactivity
+                    || !self.proposal.has_unequivocated_proposal()) =>
+            {
+                Some((*deadline, *reason))
+            }
             Decision::Pending {
                 leader: Some(deadline),
                 ..

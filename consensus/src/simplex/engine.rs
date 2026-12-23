@@ -137,7 +137,10 @@ impl<
         Self::build(context, cfg)
     }
 
-    fn build(mut context: E, cfg: Config<S, L, B, D, A, R, F, T>) -> Self {
+    fn build(mut context: E, mut cfg: Config<S, L, B, D, A, R, F, T>) -> Self {
+        // Schemes differ in cost, so learn apart from the other users of this strategy. What the
+        // fork learns is freed with the engine.
+        cfg.strategy = cfg.strategy.fork();
         // Ensure configuration is valid
         cfg.assert(&mut context);
         let skip_budget = match cfg.skip {

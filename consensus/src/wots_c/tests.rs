@@ -2104,6 +2104,23 @@ fn prepare_worker_panic_fences_signers_instead_of_closing() {
             async move { panic!("injected prepare panic") }
         }
 
+        fn try_spawn<F, R, E>(
+            &self,
+            _len: usize,
+            _f: F,
+        ) -> impl core::future::Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+        where
+            F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+            R: Send + 'static,
+            E: Send + 'static,
+        {
+            async move { panic!("injected prepare panic") }
+        }
+
+        fn fork(&self) -> Self {
+            Self
+        }
+
         fn run<R, SEQ, PAR>(&self, _len: usize, _serial: SEQ, _parallel: PAR) -> R
         where
             R: Send,
