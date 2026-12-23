@@ -939,7 +939,10 @@ views. A late vote from before GST can then miss a local opportunity to finalize
 view open until every such pool resolves would let one faulty signer stall the epoch.
 After GST, a correct leader and a covering L-QC allow convergence within the fault bound.
 
-Assembly freezes the exact votes in an L-QC. A late certificate can advance the finalized floor
+A node assembles an L-QC from the first `n - f` raw votes it holds, in participant order, when
+it issues the job. Votes learned only from a certificate count toward local finality but cannot
+be aggregated again, so waiting for one would let its signer withhold the L-QC. The L-QC can
+prove lower tips than the local pool. A late certificate can advance the finalized floor
 without replacing votes the local pool retained. Report each verified L-QC with the finality it
 proves and the available history records placed since the last report. A restart can repeat
 the report. Feedback cannot hold up consensus.
