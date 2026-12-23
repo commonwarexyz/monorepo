@@ -5,13 +5,10 @@
 //! The ledger persists the acknowledged cut in the progress record.
 
 use super::{
-    Error, failed,
+    Fatal,
     order::{Boundary, Slot},
 };
-use crate::multimmit::{
-    marshal::{store::meta::Ack, types::Cause},
-    types::BlockRef,
-};
+use crate::multimmit::{marshal::store::meta::Ack, types::BlockRef};
 use commonware_cryptography::Digest;
 use commonware_utils::acknowledgement::{Acknowledgement as _, Exact, ExactWaiter};
 use std::{collections::VecDeque, future::pending};
@@ -73,11 +70,11 @@ impl<D: Digest> DeliveryWindow<D> {
     /// Waits for the oldest outstanding acknowledgement and applies it to the acknowledged cut.
     ///
     /// The waiter stays queued until it completes, so a canceled select loses nothing.
-    pub(super) async fn acknowledge(&mut self) -> Result<(), Error> {
+    pub(super) async fn acknowledge(&mut self) -> Result<(), Fatal> {
         let Some((_, waiter)) = self.pending.front_mut() else {
             return pending().await;
         };
-        waiter.await.map_err(|_| failed(Cause::Acknowledgement))?;
+        waiter.await.map_err(|_| Fatal::Closed)?;
         let (owed, _) = self
             .pending
             .pop_front()

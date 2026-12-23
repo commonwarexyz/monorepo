@@ -8,7 +8,6 @@ use crate::{
         marshal::{
             Bridge, Error, Key, Limits, Mailbox, OutputIndex,
             input::{Delivered, Feed, Message},
-            store::Error as StoreError,
             wire,
         },
         types::genesis_history,
@@ -19,13 +18,11 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
-    Clock as _, Error as RuntimeError, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
     telemetry::metrics::metric_sum,
 };
-use commonware_storage::journal;
 use commonware_utils::{NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
 use std::{
-    error::Error as _,
     num::NonZeroU16,
     sync::{
         Arc,
@@ -277,10 +274,21 @@ fn serving_fits_the_longest_encoded_block_and_record_prefix() {
 #[case::records(|first: &Certified| Key::Records { before: first.history.commitment::<Sha256>() })]
 #[case::proofs(|first: &Certified| Key::Proofs { after: Some(first.history.commitment::<Sha256>()) })]
 #[case::lqc(|first: &Certified| Key::Lqc { id: first.lqc.id::<Sha256>() })]
-fn failed_peer_read_stops_marshal(
+fn a_failed_peer_read_panics_and_an_interrupted_one_stops_quietly(
     #[case] key: fn(&Certified) -> Key<D>,
-    #[values(false, true)] fail: bool,
 ) {
+    serve_through_a_fault(key, false);
+    let cause = panic_cause(|| serve_through_a_fault(key, true));
+    assert!(
+        cause.starts_with("marshal failed: storage failed:"),
+        "{cause}"
+    );
+    assert!(cause.contains("injected"), "{cause}");
+}
+
+/// Fails or interrupts the read that answers the request `key` names, and waits until marshal
+/// stops.
+fn serve_through_a_fault(key: fn(&Certified) -> Key<D>, fail: bool) {
     runner(63).start(|context| async move {
         // Advance delivery past the first records so only the stores can answer.
         let mut harness = Harness::new(context.child("harness"), 63, 1).await;
@@ -312,19 +320,7 @@ fn failed_peer_read_stops_marshal(
 
         // A dropped reply alone would leave the owner running.
         commonware_macros::select! {
-            result = node.marshal.wait() => {
-                if !fail {
-                    result.expect("an interrupted serve must stop quietly");
-                    return;
-                }
-                let Err(Error::Failed(cause)) = result else {
-                    panic!("expected a storage failure, got {result:?}");
-                };
-                assert!(matches!(
-                    cause.source().and_then(|err| err.downcast_ref::<StoreError>()),
-                    Some(StoreError::Journal(journal::Error::Runtime(RuntimeError::Io(_))))
-                ), "{cause}");
-            },
+            result = &mut node.marshal => result.expect("an interrupted serve must stop quietly"),
             _ = context.sleep(Duration::from_secs(1)) => panic!("owner ignored the failed read"),
         }
     });
@@ -836,20 +832,23 @@ fn closing_the_feed_releases_queued_records_while_reporters_survive() {
 }
 
 #[test]
-fn oversized_record_stops_the_owner_and_closes_the_reporter() {
-    runner(46).start(|context| async move {
-        let mut harness = Harness::new(context, 46, 1).await;
-        harness.limits.max_record_backlog_bytes = NZUsize!(1);
-        harness.start(0).await;
-        let mut mailbox = harness.mailbox(0);
-        let view = harness.script.certify([1, 0]);
-        assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
-        let node = harness.nodes[0].as_mut().unwrap();
-        let error = node.marshal.wait().await.unwrap_err();
-        assert!(matches!(error, Error::Failed(_)));
-        assert!(error.to_string().contains("backlog"));
-        assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
+fn an_oversized_record_panics_and_closes_the_reporter() {
+    let cause = panic_cause(|| {
+        runner(46).start(|context| async move {
+            let mut harness = Harness::new(context, 46, 1).await;
+            harness.limits.max_record_backlog_bytes = NZUsize!(1);
+            harness.start(0).await;
+            let mut mailbox = harness.mailbox(0);
+            let view = harness.script.certify([1, 0]);
+            assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
+            assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
+            let _ = (&mut harness.nodes[0].as_mut().unwrap().marshal).await;
+        });
     });
+    assert_eq!(
+        cause,
+        "marshal failed: the backlog of history records exceeded its bound"
+    );
 }
 
 #[test]
@@ -1008,6 +1007,20 @@ fn newer_proofs_keep_the_fetch_and_timer_for_the_same_missing_record() {
             stream(&harness.applications[0].delivered()),
             numbered(1, &harness.script.ordered())
         );
+    });
+}
+
+/// Without the resolver nothing can bring a missing proof or block, so Marshal stops.
+#[test]
+fn marshal_stops_quietly_once_the_resolver_is_gone() {
+    runner(918).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 918, 1).await;
+        harness.start(0).await;
+        let node = harness.nodes[0].take().unwrap();
+        node.resolver.abort();
+        drop(node.bridge);
+        node.marshal.await.unwrap();
+        assert!(matches!(node.mailbox.progress().await, Err(Error::Closed)));
     });
 }
 

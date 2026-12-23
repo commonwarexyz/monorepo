@@ -488,6 +488,7 @@ quietly. Every task and every job on a compute pool keeps a tether until its sta
 
 - `multimmit::engine::tests::every_storage_fault_panics_with_its_cause`
 - `multimmit::engine::tests::an_engine_stops_quietly_without_a_failure`
+- `multimmit::marshal::tests::owner::a_failed_peer_read_panics_and_an_interrupted_one_stops_quietly`
 - `multimmit::engine::tests::a_joined_engine_reopens_at_once`
 
 ### Resource limits
@@ -721,9 +722,9 @@ the correct nodes' Marshals hold the finalized history between them. `Placed` su
 hints. `CertificateRecorded` reports durable DA advances and seeds the latest ones at startup. A
 lost certificate report can delay reclamation.
 
-The feed can discard hints and older proofs under pressure. Exceeding its record budget stops
-Marshal. The proofs store connects records by commitment and fetches missing links from peers.
-Consensus does not wait for the feed.
+The feed can discard hints and older proofs under pressure. Marshal panics when the records exceed
+their budget. The proofs store connects records by commitment and fetches missing links from
+peers. Consensus does not wait for the feed.
 
 **Focused tests**
 

@@ -5,14 +5,14 @@
 //! order. Each progress-record write takes every acknowledgement drained since the previous one,
 //! and one write runs at a time.
 
-use super::{Error, Event, Ledger, Probe, failed, order::Slot};
+use super::{Event, Fatal, Ledger, Probe, order::Slot};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
         marshal::{
             input::Delivered,
             store::{blocks::Stream, meta::State},
-            types::{Cause, LqcVerifier, Update},
+            types::{LqcVerifier, Update},
             wire::{Key, MAX_BLOCKS},
         },
         scheme::Scheme,
@@ -48,7 +48,7 @@ where
 {
     /// Takes proven positions into the window and resolves their blocks, fetching what is
     /// missing.
-    pub(super) fn drive_order(&mut self) -> Result<(), Error> {
+    pub(super) fn drive_order(&mut self) -> Result<(), Fatal> {
         if self
             .install
             .as_ref()
@@ -58,7 +58,7 @@ where
         }
         self.order
             .fill()
-            .map_err(|_| failed(Cause::Safety("authenticated proofs do not form an order")))?;
+            .map_err(|_| Fatal::Safety("authenticated proofs do not form an order"))?;
         self.metrics.proven.set(self.order.cut().index() as i64);
         let blocks = &self.blocks;
         let needs = self
@@ -83,7 +83,7 @@ where
     }
 
     /// Dispatches every position that is ready, in order.
-    pub(super) fn drive_dispatch(&mut self) -> Result<(), Error> {
+    pub(super) fn drive_dispatch(&mut self) -> Result<(), Fatal> {
         if self
             .install
             .as_ref()
@@ -151,7 +151,7 @@ where
     ///
     /// A record's boundary is queued with its opening, before any position past it, so a boundary
     /// behind the delivered position means the authenticated proofs do not form an order.
-    fn dispatch_boundary(&mut self) -> Result<bool, Error> {
+    fn dispatch_boundary(&mut self) -> Result<bool, Fatal> {
         let Some(boundary) = self.order.boundary() else {
             return Ok(false);
         };
@@ -160,9 +160,7 @@ where
             return Ok(false);
         }
         if boundary.through < index {
-            return Err(failed(Cause::Safety(
-                "a record closed behind the delivered stream",
-            )));
+            return Err(Fatal::Safety("a record closed behind the delivered stream"));
         }
         let boundary = self
             .order
@@ -175,7 +173,7 @@ where
         };
         self.metrics.boundaries.inc();
         if self.application.report(update) == Feedback::Closed {
-            return Err(failed(Cause::Application));
+            return Err(Fatal::Closed);
         }
         Ok(true)
     }
@@ -185,7 +183,7 @@ where
         &mut self,
         slot: Slot<H::Digest>,
         body: Arc<TransactionBlock<H, B>>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Fatal> {
         let index = slot.position.index;
         let acknowledgement = self.delivery.block(slot);
         self.metrics.delivered.set(index as i64);
@@ -196,7 +194,7 @@ where
             acknowledgement,
         };
         if self.application.report(update) == Feedback::Closed {
-            return Err(failed(Cause::Application));
+            return Err(Fatal::Closed);
         }
         Ok(())
     }
@@ -406,7 +404,7 @@ where
     }
 
     /// Takes a peer response.
-    pub(super) fn on_delivered(&mut self, delivered: Delivered<H, S, B>) -> Result<(), Error> {
+    pub(super) fn on_delivered(&mut self, delivered: Delivered<H, S, B>) -> Result<(), Fatal> {
         match delivered {
             Delivered::Blocks {
                 head,

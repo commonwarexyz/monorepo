@@ -453,7 +453,7 @@ and the application's acknowledgements.
 
 The `Mailbox` accepts these reports without blocking consensus. Under pressure it can drop
 placement hints and older proofs. If queued history records exceed their byte budget, Marshal
-stops. Marshal retrieves missing links from other Marshals by commitment.
+panics. Marshal retrieves missing links from other Marshals by commitment.
 
 The correct nodes must therefore report every record of the finalized history between them. A
 node reports a record as soon as it has the leader block that commits to it and that leader's
@@ -466,7 +466,9 @@ until an L-QC proves it.
 #### Stores
 
 One task owns the state. Storage operations, reads, certificate checks, and peer requests run
-as jobs and return events to that task. A failed storage mutation stops the service.
+as jobs and return events to that task. It panics with the cause when a store fails or stored state
+contradicts itself, and stops quietly when an operation is interrupted or the application or the
+resolver is gone.
 
 - **Blocks** indexes complete blocks by `BlockRef`. One segmented log holds blocks staged locally
   or received through subscriptions and broadcast. A separate log handles bulk fetches, so
