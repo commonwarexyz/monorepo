@@ -504,7 +504,7 @@ hash = "56ab85978136cb50f12ea89c8d25ce24451788172fe9d3d3c063f7ae6342d279"
 
 ["commonware_consensus::wots_c::arbitrary::conformance::CodecConformance<Certificate<Forest>>"]
 n_cases = 32
-hash = "0fbd283744c1c01989541f20dfeaa443a7db6dbcf0f2f3f74bb50f0d7e8d72d1"
+hash = "f7a7b2a280274ddfa7515b71840358d5093d2ec2a2f1ba6e730bbc63033ca699"
 
 ["commonware_consensus::wots_c::arbitrary::conformance::CodecConformance<Manifest<Forest>>"]
 n_cases = 32

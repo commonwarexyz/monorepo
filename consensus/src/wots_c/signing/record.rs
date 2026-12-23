@@ -9,9 +9,8 @@ use commonware_utils::Participant;
 /// Durable signing cursor persisted in the validator's private metadata partition.
 ///
 /// Keep this partition on exclusive, non-rollback storage alongside the
-/// consensus engine journal. Only the active generation retains secret seed
-/// material. Retired generations retain only `(ForestId, exclusive_end)` so
-/// self-signature recognition works across restarts.
+/// consensus engine journal. Activating a generation replaces the seed of the
+/// previous one.
 #[derive(Clone)]
 pub(super) struct Cursor {
     pub(super) context: ForestId,
@@ -22,13 +21,10 @@ pub(super) struct Cursor {
     pub(super) end: u32,
     pub(super) seed: Seed,
     pub(super) label: Label,
-    pub(super) retired: Vec<(ForestId, u32)>,
 }
 
-impl EncodeSize for Cursor {
-    fn encode_size(&self) -> usize {
-        1 + 2 * ForestId::SIZE + 4 * u32::SIZE + SEED_LEN + Label::SIZE + self.retired.encode_size()
-    }
+impl FixedSize for Cursor {
+    const SIZE: usize = 1 + 2 * ForestId::SIZE + 4 * u32::SIZE + SEED_LEN + Label::SIZE;
 }
 
 impl Write for Cursor {
@@ -42,14 +38,13 @@ impl Write for Cursor {
         self.end.write(out);
         self.seed.expose(|seed| seed.write(out));
         self.label.write(out);
-        self.retired.write(out);
     }
 }
 
 impl Read for Cursor {
-    type Cfg = usize;
+    type Cfg = ();
 
-    fn read_cfg(reader: &mut impl Buf, max: &usize) -> Result<Self, CodecError> {
+    fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         if u8::read(reader)? != 1 {
             return Err(CodecError::Invalid("Cursor", "version"));
         }
@@ -62,7 +57,6 @@ impl Read for Cursor {
             end: u32::read(reader)?,
             seed: Secret::new(<[u8; SEED_LEN]>::read(reader)?),
             label: Label::read(reader)?,
-            retired: Vec::read_cfg(reader, &((..=*max).into(), ((), ())))?,
         })
     }
 }
@@ -97,7 +91,7 @@ impl<E: EpochConfig, V: Variant> EncodeSize for Private<E, V> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Registered(..) => SEED_LEN + Registration::<E, V>::SIZE,
-            Self::Active(cursor) => cursor.encode_size(),
+            Self::Active(_) => Cursor::SIZE,
         }
     }
 }
@@ -111,10 +105,7 @@ impl<E: EpochConfig, V: Variant> Read for Private<E, V> {
                 Secret::new(<[u8; SEED_LEN]>::read(reader)?),
                 Registration::read(reader)?,
             )),
-            1 => Ok(Self::Active(Cursor::read_cfg(
-                reader,
-                &(u32::MAX as usize),
-            )?)),
+            1 => Ok(Self::Active(Cursor::read(reader)?)),
             _ => Err(CodecError::Invalid("Private", "unknown state")),
         }
     }

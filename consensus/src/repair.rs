@@ -1,6 +1,7 @@
 //! Resolve dependencies of matched consensus responses before signature verification.
 
 use bytes::Bytes;
+use commonware_cryptography::certificate::Verifier;
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_resolver::{Consumer, Delivery, Outcome, p2p};
 use commonware_runtime::{Clock, Handle, Metrics, Spawner};
@@ -128,6 +129,25 @@ commonware_macros::stability_scope!(ALPHA {
         }
     }
 });
+
+/// Judges a response whose certificate failed verification.
+///
+/// Without the material to check it, the supplier may be honest. The resolver
+/// then asks again instead of blocking the peer.
+#[cfg_attr(commonware_stability_BETA, expect(unused_variables))]
+pub(crate) fn refuse<S: Verifier>(scheme: &S, certificate: &S::Certificate) -> Outcome {
+    #[cfg(not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    )))]
+    if scheme.lacks_evidence(certificate) {
+        return Outcome::Unresolved;
+    }
+    Outcome::Invalid
+}
 
 /// Select the ordinary byte consumer unless the caller supplied a repair check.
 pub(crate) fn start<E, N, D, B, C, P>(

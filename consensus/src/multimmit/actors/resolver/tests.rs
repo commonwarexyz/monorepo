@@ -9,7 +9,6 @@ use super::{
 use crate::{
     Epochable as _,
     multimmit::{
-        Planes,
         actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
         machine::{CertificateJob, Generation, ResolutionJob, ViewRequirement},
         mocks::{
@@ -1294,13 +1293,8 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
             ..
         } = cold::payment(context.child("forests")).await;
         let control = network.control(observer.clone());
-        let planes = Planes {
-            data: control.register(1, BOUNDED_QUOTA).await.unwrap(),
-            consensus: control.register(2, BOUNDED_QUOTA).await.unwrap(),
-            certificates: control.register(3, BOUNDED_QUOTA).await.unwrap(),
-            resolver: control.register(4, BOUNDED_QUOTA).await.unwrap(),
-        };
-        let (planes, check) = verifier.with_refresh::<Sha256, _, _>(&reader, planes);
+        let channel = control.register(4, BOUNDED_QUOTA).await.unwrap();
+        let (_, check) = verifier.repairs::<Sha256>(&reader);
         let (mut peer, mut requests) = network
             .control(source)
             .register(4, BOUNDED_QUOTA)
@@ -1323,7 +1317,7 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
             &context,
             NonZeroUsize::new(8).unwrap(),
         );
-        actor.start(voter.into_endpoints().resolutions, planes.resolver);
+        actor.start(voter.into_endpoints().resolutions, channel);
         let chain = certificate.header().chain();
         let after = Height::zero();
         let job = CertificateJob::issue(1, Generation::new(0), chain, after);

@@ -9,6 +9,7 @@ use crate::{
         wire::Plane,
     },
     types::{Attributable as _, Participant},
+    wots_c::{Pending, RepairStatus},
 };
 use commonware_cryptography::Digest;
 use commonware_utils::Array;
@@ -70,6 +71,8 @@ pub(super) struct Group<S: Scheme, D: Digest> {
     second: Option<Box<Entry<S, D>>>,
     /// When the network message carrying the group arrived at the ingress actor.
     received_at: SystemTime,
+    /// Fetches the signing evidence the group still lacks.
+    pub(super) repair: Option<Pending>,
 }
 
 impl<S: Scheme, D: Digest> Group<S, D> {
@@ -78,6 +81,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
             first: Entry::new(artifact),
             second: None,
             received_at,
+            repair: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
             first: Entry::new(first),
             second: Some(Box::new(Entry::new(second))),
             received_at,
+            repair: None,
         }
     }
 
@@ -108,6 +113,25 @@ impl<S: Scheme, D: Digest> Group<S, D> {
             })
     }
 
+    /// Records the evidence the group lacks. Each artifact has its own verdict,
+    /// so an invalid one never hides that the other lacks evidence.
+    pub(super) fn attach(&mut self, evidence: impl Fn(&Artifact<S, D>) -> Option<Pending>) {
+        let first = evidence(&self.first.artifact.artifact);
+        let second = self
+            .second
+            .as_deref()
+            .and_then(|entry| evidence(&entry.artifact.artifact));
+        self.repair = match (first, second) {
+            (Some(first), Some(second)) => Some(Box::pin(async move {
+                match first.await {
+                    RepairStatus::Unavailable => RepairStatus::Unavailable,
+                    _ => second.await,
+                }
+            })),
+            (first, second) => first.or(second),
+        };
+    }
+
     const fn bytes(&self) -> usize {
         match &self.second {
             Some(second) => self.first.bytes.saturating_add(second.bytes),
@@ -123,6 +147,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
             first,
             second,
             received_at,
+            ..
         } = self;
         let (first_peer, second) = match second {
             Some(second) => (peer.clone(), Some((*second, peer))),

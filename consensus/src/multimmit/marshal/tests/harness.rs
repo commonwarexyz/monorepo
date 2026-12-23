@@ -59,7 +59,10 @@ const WAIT_STEP: Duration = Duration::from_millis(5);
 /// Signing namespace of the scripted committees.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
 
-pub(super) use crate::multimmit::mocks::MockBody as TestBody;
+pub(super) use crate::multimmit::{
+    marshal::InvalidLqc::{self, Rejected, Unresolved},
+    mocks::MockBody as TestBody,
+};
 pub(super) type D = Sha256Digest;
 pub(super) type S = FnDsa;
 pub(super) type TestBlock = TransactionBlock<Sha256, TestBody>;
@@ -78,7 +81,7 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
 #[derive(Clone)]
 pub(super) struct Verifier<C: Fixture>(Generic<C>, VerificationGate);
 
-type VerificationRelease = oneshot::Receiver<Result<(), Rejected>>;
+type VerificationRelease = oneshot::Receiver<Result<(), InvalidLqc>>;
 
 /// Lets a test pause the next L-QC verification and count the verifications started.
 #[derive(Clone, Default)]
@@ -89,7 +92,7 @@ pub(super) struct VerificationGate {
 
 impl VerificationGate {
     /// Pauses the next verification until the returned sender delivers its verdict.
-    pub(super) fn pause(&self) -> oneshot::Sender<Result<(), Rejected>> {
+    pub(super) fn pause(&self) -> oneshot::Sender<Result<(), InvalidLqc>> {
         let (sender, receiver) = oneshot::channel();
         *self.next.lock() = Some(receiver);
         sender
@@ -101,18 +104,13 @@ impl VerificationGate {
     }
 }
 
-/// The test committee rejected an L-QC.
-#[derive(Debug, thiserror::Error)]
-#[error("committee rejected the L-QC")]
-pub(super) struct Rejected;
-
 impl<C: Fixture> LqcVerifier<Sha256, C> for Verifier<C> {
-    type Error = Rejected;
+    type Error = InvalidLqc;
 
     fn verify(
         &mut self,
         proof: &Lqc<C, D>,
-    ) -> impl std::future::Future<Output = Result<(), Rejected>> + Send {
+    ) -> impl std::future::Future<Output = Result<(), InvalidLqc>> + Send {
         let valid = self
             .0
             .verify_lqc::<_, Sha256, _>(&mut test_rng(), proof, &Sequential)
@@ -127,6 +125,10 @@ impl<C: Fixture> LqcVerifier<Sha256, C> for Verifier<C> {
             }
             valid.then_some(()).ok_or(Rejected)
         }
+    }
+
+    fn unresolved(error: &InvalidLqc) -> bool {
+        matches!(error, Unresolved)
     }
 }
 

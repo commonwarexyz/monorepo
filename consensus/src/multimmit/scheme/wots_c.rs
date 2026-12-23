@@ -22,15 +22,15 @@
 
 use super::{
     Available, DaCertificateOf, DaSubject, Error, Generic, Namespace, NullifyFaults,
-    NullifySubject, Ordinary as OrdinaryMessage, OrdinarySubject, Scheme as Suite,
+    NullifySubject, OrdinarySubject, Scheme as Suite,
 };
 use crate::{
     Epochable,
-    multimmit::config::Parameters,
+    multimmit::{config::Parameters, types::Artifact},
     types::Epoch,
-    wots_c::{self, Catalog, Protocol, Session},
+    wots_c::{self, Catalog, Protocol, RepairStatus, Session},
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey, Sha256, certificate::Attestation};
+use commonware_cryptography::{Digest, Hasher, PublicKey, Sha256};
 use commonware_cryptography_wots_c::{
     TreeLayout, Variant,
     consensus::{EpochConfig, parameters},
@@ -59,10 +59,6 @@ impl wots_c::Role for Ordinary {
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
     }
-
-    fn control<D: Digest>(subject: &Self::Subject<'_, D>) -> bool {
-        !matches!(subject.0, OrdinaryMessage::TransactionBlock { .. })
-    }
 }
 
 impl wots_c::Role for Availability {
@@ -73,10 +69,6 @@ impl wots_c::Role for Availability {
 
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
-    }
-
-    fn control<D: Digest>(_: &Self::Subject<'_, D>) -> bool {
-        false
     }
 }
 
@@ -134,16 +126,15 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
     }
 
     fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        Some(certificate.signers.count())
+        Some(certificate.signers().count())
     }
 
-    fn producer_evidence(ordinary: &Self::Ordinary, vote: &Attestation<Self::Ordinary>) -> bool {
-        // Leave malformed signatures to normal verification.
-        vote.signature.get().is_none_or(|sig| {
-            !matches!(
-                ordinary.catalog().check_reference(vote.signer, sig.forest),
-                Err(wots_c::Error::Missing(_))
-            )
+    fn lacks_evidence<H: Hasher>(
+        scheme: &Generic<Self>,
+        artifact: &Artifact<Self, H::Digest>,
+    ) -> bool {
+        scheme.references::<H>(artifact).is_ok_and(|mut refs| {
+            scheme.ordinary().catalog().classify(&mut refs) == RepairStatus::Unavailable
         })
     }
 

@@ -11,7 +11,6 @@ use super::{
     signing::Writer,
 };
 use bytes::Buf as _;
-use commonware_actor::mailbox::{self, UnreliablePolicy};
 use commonware_codec::{DecodeExt, Encode, FixedSize, ReadExt, Write};
 use commonware_cryptography::PublicKey;
 use commonware_cryptography_wots_c::{
@@ -32,12 +31,12 @@ use commonware_storage::{
 };
 use commonware_utils::{
     NZU64, NZUsize, Participant,
-    channel::{fallible::OneshotExt, oneshot},
+    channel::{fallible::OneshotExt, mpsc, oneshot},
 };
 use futures::FutureExt as _;
 use rand_core::CryptoRng;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     num::NonZeroUsize,
     sync::Arc,
@@ -65,7 +64,7 @@ pub struct Config {
     /// Must be non-empty. The public journal partition embeds the WOTS+C parameters
     /// while the private lease partition stays shared to fence a change of variant or geometry.
     pub partition: String,
-    /// Shared waiting-slot limit and mailbox queue depth.
+    /// Shared repair-slot limit and mailbox queue depth.
     ///
     /// Committee members retain one parallel repair batch beyond this shared
     /// limit so withholding non-members cannot starve validator repairs.
@@ -88,8 +87,8 @@ pub struct Config {
     pub lease: NonZeroUsize,
     /// Trailing slots in each forest reserved exclusively for control traffic.
     ///
-    /// Must satisfy `control_reserve < E::SLOTS - (lease.min(E::SLOTS) / 4).max(1)`
-    /// so every forest has enough non-reserve capacity to trigger rollover.
+    /// Must be below `E::SLOTS`. Reaching the reserve activates the next forest,
+    /// so data signing needs at least one slot outside it.
     pub control_reserve: usize,
     /// Delay between repeated `GET` attempts to the same peer.
     ///
@@ -109,7 +108,7 @@ impl Config {
             || self.interval.is_zero()
             || now.checked_add(self.interval).is_none()
             || now.checked_add(self.retry).is_none()
-            || self.control_reserve >= E::SLOTS.saturating_sub(self.refill_threshold::<E>())
+            || self.control_reserve >= E::SLOTS
         {
             return Err(Error::Config);
         }
@@ -118,19 +117,11 @@ impl Config {
 }
 
 pub(super) type Reply = oneshot::Sender<Result<(), Error>>;
-type Prepared<E, V> = commonware_utils::channel::mpsc::Receiver<(Manifest<E, V>, Reply)>;
+type Prepared<E, V> = mpsc::Receiver<(Manifest<E, V>, Reply)>;
 
 enum Message<P: PublicKey, E: EpochConfig, V: Variant> {
     Ensure(P, Participant, ForestId, Reply),
     Install(Box<Manifest<E, V>>, Reply),
-}
-
-impl<P: PublicKey, E: EpochConfig, V: Variant> UnreliablePolicy for Message<P, E, V> {
-    type Overflow = VecDeque<Self>;
-
-    fn handle(_: &mut Self::Overflow, _: Self) -> bool {
-        false
-    }
 }
 
 /// Bounded handle for querying and repairing the public manifest archive.
@@ -139,7 +130,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> UnreliablePolicy for Message<P, E
 /// without granting any private signing authority.
 #[derive(Clone)]
 pub struct Mailbox<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVariant> {
-    sender: mailbox::UnreliableSender<Message<P, E, V>>,
+    sender: mpsc::Sender<Message<P, E, V>>,
     pub(super) catalog: Arc<Catalog<P, E, V>>,
     pub(super) parallelism: usize,
 }
@@ -152,9 +143,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
 
     async fn request(&self, make: impl FnOnce(Reply) -> Message<P, E, V>) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
-        if !self.sender.enqueue(make(tx)).accepted() {
-            return Err(Error::Busy);
-        }
+        // Wait for space, so only the actor decides which callers exceed their share.
+        self.sender
+            .send(make(tx))
+            .await
+            .map_err(|_| Error::Closed)?;
         rx.await.map_err(|_| Error::Closed)?
     }
 
@@ -165,11 +158,12 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// artifact) within that source's discovery budget.
     ///
     /// Returns [`Error::Invalid`] for an unknown issuer or a known owner mismatch, [`Error::Busy`]
-    /// if the queue is full or P2P repeatedly refuses a send, [`Error::Missing`] if
-    /// `source` fails to supply a valid manifest within the retry budget, or
-    /// [`Error::Closed`] if the actor has stopped. A timeout is inconclusive
-    /// and callers may retry against another supplier. A canceled request can
-    /// occupy a slot until its next retry or budget deadline.
+    /// if every repair slot open to `source` is taken or P2P repeatedly refuses
+    /// a send, [`Error::Missing`] if `source` fails to supply a valid manifest
+    /// within the retry budget, or [`Error::Closed`] if the actor has stopped. A
+    /// timeout is inconclusive and callers may retry against another supplier.
+    /// Waits while the queue is full. A canceled request can occupy a slot until
+    /// its next retry or budget deadline.
     pub async fn ensure(&self, source: P, issuer: Participant, id: ForestId) -> Result<(), Error> {
         match self.catalog.check_reference(issuer, id) {
             Err(Error::Missing(_)) => {
@@ -191,9 +185,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     }
 }
 
-pub(super) struct Publisher<E: EpochConfig, V: Variant>(
-    commonware_utils::channel::mpsc::Sender<(Manifest<E, V>, Reply)>,
-);
+pub(super) struct Publisher<E: EpochConfig, V: Variant>(mpsc::Sender<(Manifest<E, V>, Reply)>);
 
 impl<E: EpochConfig, V: Variant> Publisher<E, V> {
     pub(super) async fn publish(&self, manifest: Manifest<E, V>) -> Result<(), Error> {
@@ -236,7 +228,7 @@ pub struct Actor<
     context: C,
     config: Config,
     mailbox: Mailbox<P, E, V>,
-    inbox: mailbox::UnreliableReceiver<Message<P, E, V>>,
+    inbox: mpsc::Receiver<Message<P, E, V>>,
     public: fixed::Journal<C, Manifest<E, V>>,
     writer: Option<Writer<C, E, V>>,
     strategy: T,
@@ -286,7 +278,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         )
         .await?;
         let requests = Requests::new(catalog.members.len(), context.current());
-        let (sender, inbox) = mailbox::new_unreliable(context.child("mailbox"), config.capacity);
+        let (sender, inbox) = mpsc::channel(config.capacity.get());
         let mailbox = Mailbox {
             sender,
             catalog,
@@ -318,14 +310,14 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
 
     /// Binds this node's SLH-DSA [`Authority`] to its durable private lease cursor.
     ///
-    /// Pass `Some(initial)` on first activation (or `None` when recovering an
-    /// active partition or finishing activation after [`Initial::provision`]).
-    /// May be called at most once per actor.
+    /// Pass `None` to activate a partition provisioned with [`super::Registration::provision`]
+    /// or to recover an active one. Pass `Some(initial)` only to activate an empty
+    /// partition with [`Initial::generate`]. May be called at most once per actor.
     ///
     /// Returns [`Error::Config`] if `authority` is not in the catalog roster,
     /// [`Error::Partition`] if the partition was activated for another catalog,
-    /// [`Error::Fenced`] if the private state is missing, mismatched, already
-    /// active while `Some(initial)` was passed, or if `signer` was already
+    /// [`Error::Fenced`] if the private state is missing or mismatched, already
+    /// exists while `Some(initial)` was passed, or if `signer` was already
     /// called, or [`Error::Storage`] on metadata failure.
     pub async fn signer(
         mut self,
@@ -412,7 +404,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             let mut stopped = ctx.stopped();
             let writer = self.writer.take();
             let signers = writer.as_ref().map(Writer::signers);
-            let (tx, rx) = commonware_utils::channel::mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(1);
             let strategy = self.strategy.clone();
             let child = ctx.child("signing");
             let signing = async move {

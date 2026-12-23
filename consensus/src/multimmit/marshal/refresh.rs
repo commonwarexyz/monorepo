@@ -8,11 +8,11 @@
 //! Start the resolver with [Engine::new_with_source](commonware_resolver::p2p::Engine::new_with_source).
 
 use super::{
-    boundary::Request,
+    boundary::{Pair, Request},
     wire::{Key, Proof, lqc_id},
 };
 use crate::{
-    Epochable,
+    Epochable, Viewable as _,
     multimmit::{
         epoch::Sealed,
         scheme::{Generic, Scheme as Suite, wots_c::Scheme},
@@ -79,7 +79,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                         let proof =
                             Proof::<Scheme<P, E, V>, H::Digest>::decode_cfg(value.clone(), &codec)
                                 .ok()?;
-                        if !proof.matches_history::<H>() {
+                        if !proof.matches_history::<H>() || !key.admits(proof.lqc.view(), codec) {
                             return None;
                         }
                         Arc::unwrap_or_clone(proof.lqc)
@@ -104,26 +104,28 @@ impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
         &self,
         scheme: &Generic<Scheme<P, E, V>>,
         mailbox: &Mailbox<P, E, V>,
-        select: fn((Bytes, Bytes)) -> Bytes,
+        select: impl Fn(Pair<S, N, H::Digest>) -> Lqc<Scheme<P, E, V>, H::Digest>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<Preflight<P, U64>, Error> {
         let verifier = scheme.public_for(mailbox)?;
         let mailbox = mailbox.clone();
         let epoch = U64::from(self.current.epoch());
-        let bounds = self.proof_bounds();
+        let answer = self.answer();
         Ok(Box::new(move |source, key, value| {
             if *key != epoch {
                 return None;
             }
-            let Ok(pair) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds) else {
-                return Some(RepairCheck::Invalid);
-            };
-            let Ok(proof) = Lqc::decode_cfg(select(pair), &verifier.codec_config()) else {
-                return Some(RepairCheck::Invalid);
-            };
-            let Ok(refs) = verifier.references::<H>(&Artifact::Lqc(proof)) else {
-                return Some(RepairCheck::Invalid);
-            };
-            mailbox.preflight(source, refs)
+            // A pair that does not answer the request asks for no manifests.
+            answer
+                .split(value.clone())
+                .and_then(|(close, witness)| answer.open::<H, S, N>(close, witness))
+                .ok()
+                .and_then(|pair| verifier.references::<H>(&Artifact::Lqc(select(pair))).ok())
+                .map_or(Some(RepairCheck::Invalid), |refs| {
+                    mailbox.preflight(source, refs)
+                })
         }))
     }
 }
@@ -164,6 +166,7 @@ mod tests {
     use crate::{
         multimmit::{
             epoch::fixtures::{leader_for, quorum_for},
+            marshal::{InvalidLqc, LqcVerifier, SchemeVerifier},
             types::{ClosingReport, PaymentReport, ReportBase, TipRecord, genesis_history},
         },
         wots_c::{
@@ -200,7 +203,13 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let reserved = Multimmit::reserve(&signer, 1, true).unwrap().await.unwrap();
+            let reserved = Multimmit::reserve(&signer, 2, true).unwrap().await.unwrap();
+            let early = quorum_for(
+                std::slice::from_ref(&reserved),
+                &signer,
+                leader_for(&protocol, 1),
+                &[],
+            );
             let lqc = quorum_for(&[reserved], &signer, leader_for(&protocol, 5), &[reports]);
             let refs = verifier
                 .references::<Sha256>(&Artifact::Lqc(lqc.clone()))
@@ -210,6 +219,7 @@ mod tests {
                 refs.iter()
                     .all(|(issuer, id)| !reader.catalog().contains(issuer, id))
             );
+
             let genesis = protocol.genesis();
             let record =
                 TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
@@ -231,17 +241,58 @@ mod tests {
                 ),
             };
             assert!(check(&source, &key, &wrong.encode()).is_none());
+
+            // Marshal's own verifier blames nobody for a forest it lacks.
+            let mut marshal =
+                SchemeVerifier::new(ctx.child("marshal"), verifier.clone(), Sequential);
+            assert!(matches!(
+                LqcVerifier::<Sha256, _>::verify(&mut marshal, &proof.lqc).await,
+                Err(InvalidLqc::Unresolved)
+            ));
+
+            // A request for the close repairs nothing else.
+            let early = Proof {
+                lqc: Arc::new(early),
+                record: proof.record.clone(),
+            }
+            .encode();
+            assert!(check(&source, &key, &early).is_none());
+            assert!(
+                check(
+                    &source,
+                    &Key::Proofs {
+                        after: Some(proof.lqc.leader().history())
+                    },
+                    &early
+                )
+                .is_some()
+            );
+
+            // The closing vote's own forest is not enough. Ingress must also
+            // see the certificate inside its report.
+            let evidence = verifier.repairs::<Sha256>(&reader).0;
+            let artifact = Artifact::Lqc(proof.lqc.as_ref().clone());
+            let voting = proof.lqc.bundle().signatures()[0].get().unwrap().forest;
+            let manifest = signer.ordinary().catalog().manifest(voting).unwrap();
+            reader.install((*manifest).clone()).await.unwrap();
+            assert!(evidence(&source, &artifact).is_some());
             let bytes = proof.encode();
             let Some(RepairCheck::Pending(repair)) = check(&source, &key, &bytes) else {
-                panic!("both signing forests must be cold");
+                panic!("the embedded certificate must be cold");
             };
             assert_eq!(repair.await, RepairStatus::Ready);
             assert!(verifier.verify_receipt(&mut ctx, &certificate, &Sequential));
+            assert!(
+                LqcVerifier::<Sha256, _>::verify(&mut marshal, &proof.lqc)
+                    .await
+                    .is_ok()
+            );
             assert_eq!(
                 verifier.verify_standalone_lqc::<Sha256>(&mut ctx, &proof.lqc, &Sequential),
                 Some(proof.lqc.id::<Sha256>())
             );
             assert!(check(&source, &key, &bytes).is_none());
+            assert!(evidence(&source, &artifact).is_none());
         });
     }
 }

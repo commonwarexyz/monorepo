@@ -1,11 +1,14 @@
 //! Bounded decode-and-identify jobs for one network plane.
 
 use super::lanes::{Group, LaneId};
-use crate::multimmit::{
-    actors::util::offload,
-    scheme::Scheme,
-    types::{Artifact, CodecConfig},
-    wire::{CertificateMessage, ConsensusMessage, DataMessage, Decoded, EnvelopeConfig, Plane},
+use crate::{
+    multimmit::{
+        actors::util::offload,
+        scheme::Scheme,
+        types::{Artifact, CodecConfig},
+        wire::{CertificateMessage, ConsensusMessage, DataMessage, Decoded, EnvelopeConfig, Plane},
+    },
+    wots_c::{Parked, Pending},
 };
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select;
@@ -14,7 +17,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, IoBuf};
 use commonware_utils::futures::Pool;
 use futures::FutureExt as _;
-use std::{ops::ControlFlow, time::SystemTime};
+use std::{ops::ControlFlow, sync::Arc, time::SystemTime};
 use tracing::Span;
 
 #[cfg(test)]
@@ -47,8 +50,23 @@ pub(super) enum IngressOutcome<P, S: Scheme, D: Digest> {
     Panicked,
 }
 
+/// Finds the signing evidence an artifact from a peer still needs, if its scheme can need any.
+///
+/// Runs on the decode worker. The returned repair does nothing until polled.
+pub(crate) type Evidence<P, S, D> =
+    Arc<dyn Fn(&P, &Artifact<S, D>) -> Option<Pending> + Send + Sync>;
+
+impl<P, S: Scheme, D: Digest> From<(P, LaneId, Group<S, D>)> for IngressOutcome<P, S, D> {
+    fn from((peer, lane, group): (P, LaneId, Group<S, D>)) -> Self {
+        Self::Ready { peer, lane, group }
+    }
+}
+
 /// Decode-and-identify jobs of one plane, completed in any order.
 pub(super) type IngressResults<P, S, D> = Pool<'static, IngressOutcome<P, S, D>>;
+
+/// Decoded groups of one plane whose senders still supply signing evidence.
+type ParkedGroups<P, S, D> = Parked<P, (P, LaneId, Group<S, D>)>;
 
 /// Owns decode-and-identify jobs across cancellation of the network select.
 pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
@@ -57,7 +75,10 @@ pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
     plane: Plane,
     config: EnvelopeConfig<CodecConfig>,
     strategy: St,
+    evidence: Option<Evidence<R::Name, S, H::Digest>>,
     pub(super) jobs: IngressResults<R::Name, S, H::Digest>,
+    /// Decoded groups waiting for signing evidence. They hold no decode slot.
+    parked: ParkedGroups<R::Name, S, H::Digest>,
     pub(super) closed: bool,
     pub(super) capacity: usize,
 }
@@ -74,13 +95,16 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
         config: EnvelopeConfig<CodecConfig>,
         strategy: St,
         capacity: usize,
+        evidence: Option<Evidence<R::Name, S, H::Digest>>,
     ) -> Self {
         Self {
+            parked: Parked::new(receiver.capacity()),
             context,
             receiver,
             plane,
             config,
             strategy,
+            evidence,
             jobs: Pool::default(),
             closed: false,
             capacity,
@@ -90,9 +114,9 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
     /// Submits at most one decode job, or returns the next completed one.
     ///
     /// Returning after each submission lets the caller recheck the shared critical-pool budget.
-    /// Without `credit`, at capacity, or after the network closes, this only waits on jobs the
-    /// plane already owns. Returns `Break(None)` once the network has closed and every job has
-    /// finished.
+    /// Without `credit`, at capacity, or after the network closes, this only waits on jobs and
+    /// parked groups the plane already owns. Returns `Break(None)` once the network has closed and
+    /// every job has finished.
     pub(super) async fn advance(
         &mut self,
         credit: bool,
@@ -101,10 +125,15 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
             return ControlFlow::Break(None);
         }
         if self.closed || !credit || self.jobs.len() >= self.capacity {
-            return ControlFlow::Break(Some(self.jobs.next_completed().await));
+            let outcome = select! {
+                prepared = self.jobs.next_completed() => prepared,
+                repaired = self.parked.next() => repaired.into(),
+            };
+            return ControlFlow::Break(Some(outcome));
         }
         select! {
             prepared = self.jobs.next_completed() => ControlFlow::Break(Some(prepared)),
+            repaired = self.parked.next() => ControlFlow::Break(Some(repaired.into())),
             received = self.receiver.recv() => {
                 let Ok((peer, bytes)) = received else {
                     self.closed = true;
@@ -118,9 +147,17 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
                 let config = self.config.clone();
                 let plane = self.plane;
                 let strategy = self.strategy.clone();
+                let evidence = self.evidence.clone();
                 self.jobs.push(async move {
                     let (_, outcome) = offload(strategy, weight, Span::none(), move |_| {
-                        prepare::<H, S, _>(plane, peer, bytes, &config, received_at)
+                        let mut outcome =
+                            prepare::<H, S, _>(plane, peer, bytes, &config, received_at);
+                        if let (Some(evidence), IngressOutcome::Ready { peer, group, .. }) =
+                            (evidence, &mut outcome)
+                        {
+                            group.attach(|artifact| evidence(peer, artifact));
+                        }
+                        outcome
                     })
                     .await;
                     outcome.unwrap_or(IngressOutcome::Panicked)
@@ -139,9 +176,25 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
         }
     }
 
-    /// Returns a decode that has already completed, without receiving more frames.
+    /// Returns a decode or repair that has already completed, without receiving more frames.
     pub(super) fn try_completed(&mut self) -> Option<IngressOutcome<R::Name, S, H::Digest>> {
-        self.jobs.next_completed().now_or_never()
+        self.jobs
+            .next_completed()
+            .now_or_never()
+            .or_else(|| self.parked.next().now_or_never().map(Into::into))
+    }
+
+    /// Holds a group until `repair` finishes, within the bounds of [Parked].
+    pub(super) fn park(
+        &mut self,
+        peer: R::Name,
+        member: bool,
+        lane: LaneId,
+        group: Group<S, H::Digest>,
+        repair: Pending,
+    ) {
+        self.parked
+            .park(peer.clone(), member, (peer, lane, group), repair);
     }
 }
 

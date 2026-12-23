@@ -298,6 +298,30 @@ pub(crate) fn exercise(input: &[u8]) {
     });
 }
 
+/// A peer that supplies a proof this node cannot judge yet stays available for the retry.
+#[test]
+fn an_unresolved_proof_never_blocks_its_only_supplier() {
+    runner(831).start(|context| async move {
+        let mut harness = Harness::new(context, 831, 2).await;
+        harness.script.certify([1, 1]);
+        for node in 0..2 {
+            harness.start(node).await;
+        }
+        seed_holder(&harness, 0).await;
+        let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
+        gate.pause().send(Err(Unresolved)).unwrap();
+        let expected = Arc::clone(&harness.script.views[0].lqc);
+        let fetched = harness
+            .mailbox(1)
+            .fetch_certificate(expected.id::<Sha256>())
+            .await
+            .unwrap();
+        assert_eq!(fetched, expected);
+        assert!(gate.started() > 1);
+        assert!(harness.blocked().await.is_empty());
+    });
+}
+
 #[test]
 fn live_schedules_cover_retry_install_and_interrupted_append() {
     for seed in [

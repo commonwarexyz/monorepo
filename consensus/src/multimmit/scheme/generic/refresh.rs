@@ -6,28 +6,25 @@ use super::{
     checks::{OrdinaryCheck, RoleCheck},
 };
 use crate::{
-    Epochable,
+    Epochable, Viewable as _,
     multimmit::{
-        Planes,
-        actors::resolver::{ResolverKey, usable_certificate},
+        actors::{
+            ingress::Evidence,
+            resolver::{ResolverKey, usable_certificate},
+        },
         machine::ViewRequirement,
         scheme::wots_c::Scheme,
-        types::{Anchor, Artifact, DaCertificate, ViewProof, VoteBody},
-        wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
+        types::{Anchor, Artifact, DaCertificate, LeaderBlock, ViewProof, VoteBody},
     },
-    types::Attributable as _,
-    wots_c::{Error, Gate, Mailbox, Preflight, References},
+    wots_c::{Certificate, Error, Mailbox, Preflight, References, RepairCheck, Signature},
 };
-use commonware_codec::{Decode, Error as CodecError};
+use commonware_codec::{Decode, Error as CodecError, types::lazy::Lazy};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
-use commonware_p2p::Receiver;
 use std::sync::Arc;
 
-type RefreshInputs<Sn, R, E, V> = (
-    Planes<Sn, Gate<R, E, V>, R>,
-    Preflight<<R as Receiver>::Name, ResolverKey>,
-);
+/// The evidence checks of broadcasts and of resolver replies.
+type Repairs<P, S, D> = (Evidence<P, S, D>, Preflight<P, ResolverKey>);
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     /// Lists the signing forests needed to verify an artifact under this committee.
@@ -61,7 +58,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                         return Err(Error::Invalid);
                     }
                     for (term, sig) in terms.iter().zip(bundle.signatures()) {
-                        refs.insert(term.signer, sig.get().ok_or(Error::Invalid)?.forest);
+                        refs.insert(term.signer, sig.get().ok_or(Error::Invalid)?.forest)?;
                     }
                 }
             }
@@ -130,14 +127,58 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             .map_err(|_| Error::Config)
     }
 
-    /// Gate broadcast inputs directly. Resolver replies must first match an
-    /// outstanding request, which determines the proof type and supplier.
-    pub(crate) fn with_refresh<H: Hasher, Sn, R: Receiver<Name = P>>(
+    /// Returns whether the catalog holds every forest the artifact names.
+    ///
+    /// Reads only the signatures. A forest known under another member needs no
+    /// repair, and neither does a malformed signature, so verification judges both.
+    fn is_warm<D: Digest>(&self, artifact: &Artifact<Scheme<P, E, V>, D>) -> bool {
+        let catalog = self.ordinary().catalog();
+        let signed = |signature: &Lazy<Signature<E, V>>| {
+            signature.get().is_none_or(|sig| catalog.knows(sig.forest))
+        };
+        let certified =
+            |certificate: &Certificate<E, V>| certificate.signatures().iter().all(signed);
+        let anchored = |leader: &LeaderBlock<Scheme<P, E, V>, D>| {
+            leader.proposals().iter().all(|entry| match entry.anchor() {
+                Anchor::Certificate(cert) => certified(cert.certificate()),
+                _ => true,
+            })
+        };
+        // Reports of a closing view carry certificates of their own.
+        let closing = |view| self.codec_config().closing(view);
+        match artifact {
+            Artifact::TransactionBlock(block) => signed(&block.attestation().signature),
+            Artifact::DaVote(vote) => signed(&vote.attestation().signature),
+            Artifact::DaCertificate(cert) => certified(cert.certificate()),
+            Artifact::LeaderBlock(block) => {
+                signed(&block.attestation().signature) && anchored(block.block())
+            }
+            Artifact::Vote(vote) => !closing(vote.view()) && signed(&vote.attestation().signature),
+            Artifact::NoVote(vote) => signed(&vote.attestation().signature),
+            Artifact::Nullify(vote) => signed(&vote.attestation().signature),
+            Artifact::Nullification(cert) => certified(cert.certificate()),
+            Artifact::Vqc(cert) => {
+                !closing(cert.view())
+                    && cert.bundle().signatures().iter().all(signed)
+                    && anchored(cert.leader())
+            }
+            Artifact::Lqc(cert) => {
+                !closing(cert.view())
+                    && cert.bundle().signatures().iter().all(signed)
+                    && anchored(cert.leader())
+            }
+        }
+    }
+
+    /// Builds the evidence checks of the ingress and resolver actors.
+    ///
+    /// A broadcast is repaired from the peer that sent it. A resolver reply must
+    /// first match an outstanding request, which determines the proof type.
+    pub(crate) fn repairs<H: Hasher>(
         &self,
         mailbox: &Mailbox<P, E, V>,
-        planes: Planes<Sn, R>,
-    ) -> RefreshInputs<Sn, R, E, V> {
-        // Engine construction bound every role to this catalog. The gates
+    ) -> Repairs<P, Scheme<P, E, V>, H::Digest> {
+        // Engine construction bound every role to this catalog. The checks
         // need only public keys, even when the engine has signing authority.
         let public = Scheme::verifier(self.parameters(), Arc::clone(mailbox.catalog()))
             .expect("engine validated the refresh catalog");
@@ -146,65 +187,19 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             .encoded_bounds::<Scheme<P, E, V>, H::Digest>()
             .expect("validated profile must have encoded protocol bounds");
         let epoch = self.parameters.epoch();
-        let envelope = move |max_frame_bytes| EnvelopeConfig {
-            epoch,
-            max_frame_bytes,
-            payload: cfg,
-        };
-        let data = public.clone();
-        let consensus = public.clone();
-        let certificates = public.clone();
-        let gated = Planes {
-            data: (
-                planes.data.0,
-                mailbox.gate(planes.data.1, move |sender, bytes| {
-                    let m = Envelope::<DataMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
-                        bytes,
-                        &envelope(sizes.max_data_frame_bytes()),
-                    )
-                    .map_err(|_| Error::Invalid)?;
-                    let message = m.into_payload();
-                    if let DataMessage::DaVote(vote) = &message
-                        && data.participants().get(usize::from(vote.signer())) != Some(sender)
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    data.references::<H>(&message.into_artifact())
-                }),
-            ),
-            consensus: (
-                planes.consensus.0,
-                mailbox.gate_grouped(planes.consensus.1, move |_, bytes| {
-                    let m = Envelope::<ConsensusMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
-                        bytes,
-                        &envelope(sizes.max_consensus_frame_bytes()),
-                    )
-                    .map_err(|_| Error::Invalid)?;
-                    // A malformed artifact goes to normal attribution. Its
-                    // sibling still needs all its verification material.
-                    let mut artifacts = m.into_payload().into_artifacts();
-                    let refs = std::array::from_fn(|_| {
-                        artifacts
-                            .next()
-                            .and_then(|artifact| consensus.references::<H>(&artifact).ok())
-                            .unwrap_or_default()
-                    });
-                    debug_assert!(artifacts.next().is_none());
-                    Ok(refs)
-                }),
-            ),
-            certificates: (
-                planes.certificates.0,
-                mailbox.gate(planes.certificates.1, move |_, bytes| {
-                    let m = Envelope::<CertificateMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
-                        bytes,
-                        &envelope(sizes.max_certificate_frame_bytes()),
-                    )
-                    .map_err(|_| Error::Invalid)?;
-                    certificates.references::<H>(&m.into_payload().into_artifact())
-                }),
-            ),
-            resolver: planes.resolver,
+        let evidence: Evidence<P, Scheme<P, E, V>, H::Digest> = {
+            let public = public.clone();
+            let mailbox = mailbox.clone();
+            Arc::new(move |peer, artifact| {
+                if public.is_warm(artifact) {
+                    return None;
+                }
+                let refs = public.references::<H>(artifact).ok()?;
+                match mailbox.preflight(peer, refs)? {
+                    RepairCheck::Pending(repair) => Some(repair),
+                    RepairCheck::Invalid => None,
+                }
+            })
         };
         let mailbox = mailbox.clone();
         let check: Preflight<P, ResolverKey> = Box::new(move |peer, key, value| {
@@ -243,6 +238,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             };
             mailbox.preflight(peer, refs)
         });
-        (gated, check)
+        (evidence, check)
     }
 }

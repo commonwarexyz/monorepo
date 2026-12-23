@@ -2218,24 +2218,26 @@ where
 
         // Verify each epoch group under the scope captured at admission, so a
         // provider that has since retired the epoch cannot fail the delivery.
-        let mut verified = vec![false; delivers.len()];
+        let mut refusals = vec![None; delivers.len()];
         for indices in by_epoch.values() {
             let scoped = delivers[indices[0]].scoped();
             let group: Vec<_> = indices.iter().map(|&i| certs[i]).collect();
             let results =
                 verify_certificates(self.context.as_mut(), scoped, &group, &self.strategy);
             for (j, &idx) in indices.iter().enumerate() {
-                verified[idx] = results[j];
+                if !results[j] {
+                    refusals[idx] = Some(crate::repair::refuse(scoped, certs[idx].1));
+                }
             }
         }
 
-        // Process each verified item, rejecting unverified ones.
+        // Process each verified item, refusing unverified ones.
         for (index, item) in delivers.drain(..).enumerate() {
-            if !verified[index] {
+            if let Some(outcome) = refusals[index] {
                 match item {
                     PendingVerification::Finalized { response, .. }
                     | PendingVerification::Notarized { response, .. } => {
-                        response.send_lossy(Outcome::Invalid);
+                        response.send_lossy(outcome);
                     }
                 }
                 continue;

@@ -55,7 +55,8 @@ use crate::{
     multimmit::{
         faults::MultimmitFaults as _,
         types::{
-            ChainId, DaCertificate, LeaderBlock, NoVote, TransactionBlockHeader, Vote, VoteBody,
+            Artifact, ChainId, DaCertificate, LeaderBlock, NoVote, TransactionBlockHeader, Vote,
+            VoteBody,
         },
     },
     types::{Epoch, Height, Round},
@@ -63,7 +64,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{Encode, FixedSize, Read};
 use commonware_cryptography::{
-    Digest,
+    Digest, Hasher,
     certificate::{
         self, Bundler, Namespace as CertificateNamespace, Subject as CertificateSubject, Verifier,
     },
@@ -401,17 +402,16 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The count is read without verifying the certificate.
     fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize>;
 
-    /// Returns whether this verifier has the public material for a carried block.
+    /// Returns whether judging `artifact` needs public material this verifier lacks, such as a
+    /// signing forest from an earlier epoch.
     ///
-    /// Return `false` when verification must wait for an external dependency,
-    /// such as a signing forest from an earlier epoch. A malformed signature
-    /// must still reach normal verification so it can be rejected.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn producer_evidence(
-        _ordinary: &Self::Ordinary,
-        _vote: &certificate::Attestation<Self::Ordinary>,
+    /// Ask after a failed verification, before blaming the supplier. Return `false` if the
+    /// artifact is invalid whatever the missing material holds.
+    fn lacks_evidence<H: Hasher>(
+        _scheme: &Generic<Self>,
+        _artifact: &Artifact<Self, H::Digest>,
     ) -> bool {
-        true
+        false
     }
 
     /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.

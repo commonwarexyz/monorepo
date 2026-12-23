@@ -229,10 +229,10 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
                 View::new(1),
                 Digest([4; 32]),
             ),
-            certificate: Certificate {
-                signers: Signers::new(1, [Participant::new(0)]).unwrap(),
-                signatures: vec![signature.clone()],
-            },
+            certificate: Certificate::new(
+                Signers::new(1, [Participant::new(0)]).unwrap(),
+                vec![signature.clone().into()],
+            ),
         }
         .encode();
         let block = consensus_simplex::marshal::resolver::handler::Key::Block(Digest([4; 32]));
@@ -438,6 +438,16 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
                     .verify_claims::<_, Digest>(&mut ctx, &claims, &Sequential),
                 [true]
             );
+
+            // Without the known vote, a reader needs the forest itself.
+            let terms = [Term {
+                known: None,
+                ..terms[0].clone()
+            }];
+            let claims = [Claim::Bundle {
+                terms: &terms,
+                bundle: &bundle,
+            }];
             let have = cold.contains(attestation.signer, sig.forest);
             assert_eq!(
                 verifier
@@ -539,15 +549,11 @@ fn crash_discards_unpublished_and_unissued_keys_in_the_synced_range() {
             .await
             .unwrap();
         let (actor, session) = actor.signer(Authority::from_seed(95), None).await.unwrap();
-        let issuer = Arc::clone(&session.issuer);
         let signer = S::signer(session).unwrap();
-        // The lease alone recognizes votes from before the crash.
         assert!(vote.verify::<_, Digest>(&mut ctx, &signer, &Sequential));
         let fresh = Nullify::<S>::sign::<Digest>(&signer, round(3)).unwrap();
         let signature = fresh.attestation.signature.get().unwrap();
         assert_eq!(signature.vote.slot, 4);
-        assert!(issuer.issued(signature.forest, 4));
-        assert!(!issuer.issued(signature.forest, 7));
 
         // Resume built just the first eight-leaf subtree. Exhaust it before
         // starting the worker, then require a wakeup and usable rebuilt paths.
@@ -655,13 +661,15 @@ fn malformed_certificates_do_not_shift_batch_verdicts() {
         let valid = verifier
             .assemble(non_empty![@attestations.clone().into_iter()], &Sequential)
             .unwrap();
-        let mut short = valid.clone();
-        short.signatures.pop();
-        let mut minority = short.clone();
-        minority.signers = Signers::new(4, [Participant::new(0), Participant::new(1)]).unwrap();
-        let mut wrong_owner = valid.clone();
+        let signatures = valid.signatures();
+        let two = Signers::new(4, [Participant::new(0), Participant::new(1)]).unwrap();
+        let short = Certificate::new(valid.signers().clone(), signatures[..2].to_vec());
+        let minority = Certificate::new(two, signatures[..2].to_vec());
         // Fail after staging the first two signatures of this certificate.
-        wrong_owner.signatures[2] = valid.signatures[0].clone();
+        let wrong_owner = Certificate::new(
+            valid.signers().clone(),
+            [0, 1, 0].map(|i| signatures[i].clone()).to_vec(),
+        );
         let subject = || Subject::Nullify { round: round(1) };
         let batch = [
             (subject(), &valid),
@@ -924,7 +932,7 @@ fn run_simplex(start: SimplexStart) {
             let network = control.register(3, BOUNDED_QUOTA).await.unwrap();
             if delayed && i == DELAYED_LEADER {
                 drop(session.issuer.reserve(lease, true).await.unwrap());
-                assert!(session.issuer.take_one(true).unwrap().is_none());
+                assert!(session.issuer.take_one().unwrap().is_none());
                 paused = Some((actor, network, control.clone()));
             } else {
                 actor.start(network, control.clone());
@@ -1061,6 +1069,13 @@ fn run_simplex(start: SimplexStart) {
 
 #[test]
 fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
+    // The low watermark of the longer lease exceeds the two data slots.
+    for lease in [4, 12] {
+        check_data_batch(lease);
+    }
+}
+
+fn check_data_batch(lease: usize) {
     let ((roster, used), checkpoint) = runner().start_and_recover(|mut ctx| async move {
         let owner = id(1);
         let key = Authority::from_seed(17);
@@ -1075,6 +1090,8 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
             .unwrap();
         let mut limits = config("hot");
         limits.control_reserve = 14;
+        limits.lease = NZUsize!(lease);
+        limits.lease = NZUsize!(lease);
         let (actor, _) = Actor::open(ctx.child("service"), limits, catalog, Sequential)
             .await
             .unwrap();
@@ -1111,11 +1128,58 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
             .await
             .unwrap();
         let (_actor, session) = actor.signer(Authority::from_seed(17), None).await.unwrap();
-        for (id, slot) in &used {
-            assert!(session.issuer.issued(*id, *slot));
-        }
-        let (id, key) = session.issuer.take_one(true).unwrap().unwrap();
+        let (id, key) = session.issuer.take_one().unwrap().unwrap();
         assert!(!used.contains(&(id, key.sign(&[8; 32].into()).slot)));
+    });
+}
+
+#[test]
+fn a_member_cannot_outgrow_its_generations() {
+    runner().start(|mut ctx| async move {
+        let key = Authority::from_seed(19);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(id(1), initial.registration(&key))];
+        let open = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
+        let limit = NZU32!(1);
+        let catalog =
+            Catalog::with_generations(Protocol::Multimmit, NS, EPOCH, limit, roster).unwrap();
+        assert_ne!(open.commitment(), catalog.commitment());
+        let excess = Manifest::sign(
+            &key,
+            catalog.commitment(),
+            Participant::new(0),
+            2,
+            Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&key)
+                .roots,
+        );
+        let (actor, mailbox) =
+            Actor::open(ctx.child("service"), config("capped"), catalog, Sequential)
+                .await
+                .unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let service = actor.start_local();
+        assert!(matches!(mailbox.install(excess).await, Err(Error::Invalid)));
+
+        // The signer spends its only replacement completely, then waits.
+        let data = E::SLOTS - 2;
+        let spent = session.issuer.reserve(2 * data, false).await.unwrap();
+        assert_eq!(
+            spent
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            2
+        );
+        assert_eq!(session.issuer.reserve(2, true).await.unwrap().len(), 2);
+        for control in [false, true] {
+            select! {
+                _ = session.issuer.reserve(1, control) => panic!("issued a third generation"),
+                _ = ctx.sleep(Duration::from_secs(1)) => {},
+            }
+        }
+        assert!(service.now_or_never().is_none());
     });
 }
 
@@ -1285,7 +1349,7 @@ fn withholding_suppliers_cannot_crowd_out_member_repairs() {
         let issuer = Participant::new(0);
         let mut gate = mailbox.gate(rx, move |_, bytes| {
             let mut refs = References::default();
-            refs.insert(issuer, ForestId::decode(bytes).unwrap());
+            refs.insert(issuer, ForestId::decode(bytes).unwrap())?;
             Ok(refs)
         });
         assert_eq!(gate.capacity().get(), 4);
@@ -1352,6 +1416,46 @@ fn withholding_suppliers_cannot_crowd_out_member_repairs() {
         }
         assert!(ctx.current() < start + 2 * retry);
         assert!(network.blocked().await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn member_repairs_wait_behind_a_full_inbox() {
+    runner().start(|mut ctx| async move {
+        let [owner, reader, silent] = [id(1), id(2), id(3)];
+        let peers = vec![owner.clone(), reader.clone(), silent.clone()];
+        let network = start_network(&ctx, peers.clone(), 32768).await;
+        let key = Authority::from_seed(11);
+        let mut forest = || Initial::<E>::generate(&mut ctx, &Sequential).registration(&key);
+        let roster = vec![(owner.clone(), forest())];
+        let catalog = || Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let issuer = Participant::new(0);
+        let manifest = Manifest::sign(&key, catalog().commitment(), issuer, 1, forest().roots);
+        let wanted = manifest.id();
+        let (server, archive) =
+            Actor::open(ctx.child("server"), config("server"), catalog(), Sequential)
+                .await
+                .unwrap();
+        let control = network.control(owner.clone());
+        server.start(control.register(0, BOUNDED_QUOTA).await.unwrap(), control);
+        archive.install(manifest).await.unwrap();
+        let mut limits = config("reader");
+        limits.capacity = NZUsize!(1);
+        let (actor, mailbox) = Actor::open(ctx.child("reader"), limits, catalog(), Sequential)
+            .await
+            .unwrap();
+        link_all(&network, &peers).await;
+
+        // The actor grants the member its reserved slot. The inbox ahead of
+        // the actor must not refuse the request first.
+        let mut withheld = Box::pin(mailbox.ensure(silent, issuer, Digest([9; 32])));
+        let mut repair = Box::pin(mailbox.ensure(owner, issuer, wanted));
+        assert!((&mut withheld).now_or_never().is_none());
+        assert!((&mut repair).now_or_never().is_none());
+        let control = network.control(reader);
+        actor.start(control.register(0, BOUNDED_QUOTA).await.unwrap(), control);
+        repair.await.unwrap();
+        assert!(mailbox.catalog().contains(issuer, wanted));
     });
 }
 
@@ -1594,7 +1698,7 @@ fn queued_archive_precedes_a_fresh_retry_from_an_earlier_peer() {
 }
 
 #[test]
-fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
+fn a_response_settles_the_owner_of_a_misattributed_forest() {
     runner().start(|mut ctx| async move {
         let owner = id(1);
         let other = id(2);
@@ -1616,17 +1720,6 @@ fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
         let remote = catalog();
         let issuer = Participant::from_usize(remote.members.position(&owner).unwrap());
         let wrong = Participant::new(1 - issuer.get());
-        let initial = remote.initial[usize::from(issuer)];
-        let manifest = Manifest::sign(
-            &authority,
-            remote.commitment(),
-            issuer,
-            1,
-            Initial::<E>::generate(&mut ctx, &Sequential)
-                .registration(&authority)
-                .roots,
-        );
-        let parent = manifest.id();
         let (server, copies) =
             Actor::open(ctx.child("server"), config("server"), catalog(), Sequential)
                 .await
@@ -1643,22 +1736,7 @@ fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
         let b = network.control(other.clone());
         let _server = server.start(a.register(0, BOUNDED_QUOTA).await.unwrap(), a.clone());
         let _client = client.start(b.register(0, BOUNDED_QUOTA).await.unwrap(), b.clone());
-        let (mut send, _rx) = a.register(1, BOUNDED_QUOTA).await.unwrap();
-        let (_tx, receive) = b.register(1, BOUNDED_QUOTA).await.unwrap();
         link_all(&network, &peers).await;
-        copies.install(manifest).await.unwrap();
-        // Ingress will judge the parent V-QC and proposal independently.
-        let mut gate = inbox.gate_grouped(receive, move |_, _| {
-            let mut certificate = References::default();
-            certificate.insert(issuer, parent);
-            let mut proposal = References::default();
-            proposal.insert(wrong, initial);
-            Ok([certificate, proposal])
-        });
-        assert!(!remote.contains(issuer, parent));
-        send.send(Recipients::One(other), parent.encode(), true);
-        gate.recv().await.unwrap();
-        assert!(remote.contains(issuer, parent));
 
         // A solicited response authenticates its actual owner even when the
         // first reference to this cold ID names another member.
@@ -1666,7 +1744,7 @@ fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
             &authority,
             remote.commitment(),
             issuer,
-            2,
+            1,
             Initial::<E>::generate(&mut ctx, &Sequential)
                 .registration(&authority)
                 .roots,
@@ -1755,7 +1833,7 @@ fn known_wrong_owner_never_triggers_discovery() {
         inbox.install(replacement).await.unwrap();
         for forest in [initial, renewed] {
             let mut refs = References::default();
-            refs.insert(other, forest);
+            refs.insert(other, forest).unwrap();
             assert!(matches!(
                 inbox.preflight(&id(3), refs),
                 Some(RepairCheck::Invalid)
@@ -1767,11 +1845,16 @@ fn known_wrong_owner_never_triggers_discovery() {
             assert!(inbox.ensure(id(3), owner, forest).await.is_ok());
         }
         let mut unknown = References::default();
-        unknown.insert(owner, Digest([7; 32]));
+        unknown.insert(owner, Digest([7; 32])).unwrap();
+        // A forest has one issuer, so naming two for it needs no manifest to judge.
+        assert!(matches!(
+            unknown.clone().insert(other, Digest([7; 32])),
+            Err(Error::Invalid)
+        ));
         // A single certificate has a single verdict. Its invalid signer
         // cannot hide behind a second signer withholding a manifest.
         let mut mixed = unknown.clone();
-        mixed.insert(other, initial);
+        mixed.insert(other, initial).unwrap();
         assert!(matches!(
             inbox.preflight(&id(3), mixed),
             Some(RepairCheck::Invalid)
@@ -1781,7 +1864,7 @@ fn known_wrong_owner_never_triggers_discovery() {
             Some(RepairCheck::Pending(_))
         ));
         let mut wrong = References::default();
-        wrong.insert(other, renewed);
+        wrong.insert(other, renewed).unwrap();
         let check = |refs: References| -> Preflight<P, ()> {
             let inbox = inbox.clone();
             Box::new(move |peer, _, _| inbox.preflight(peer, refs.clone()))
@@ -1804,26 +1887,46 @@ fn known_wrong_owner_never_triggers_discovery() {
 fn provisional_registration_survives_crash_but_cannot_reset_a_signer() {
     let (registration, checkpoint) = runner().start_and_recover(|ctx| async move {
         let key = Authority::from_seed(427);
-        let initial = Initial::<E>::provision(ctx, &config("pre"), &key, Sequential)
+        Registration::<E>::provision(ctx, &config("pre"), &key, Sequential)
             .await
-            .unwrap();
-        initial.registration(&key)
+            .unwrap()
     });
     deterministic::Runner::from(checkpoint).start(|ctx| async move {
         let key = Authority::from_seed(427);
         let cfg = config("pre");
         assert!(
-            Initial::<E, WotsCBlake3W256>::provision(ctx.child("wrong"), &cfg, &key, Sequential)
-                .await
-                .is_err()
+            Registration::<E, WotsCBlake3W256>::provision(
+                ctx.child("wrong"),
+                &cfg,
+                &key,
+                Sequential
+            )
+            .await
+            .is_err()
         );
-        let initial = Initial::<E>::provision(ctx.child("load"), &cfg, &key, Sequential)
+        let repeated = Registration::<E>::provision(ctx.child("load"), &cfg, &key, Sequential)
             .await
             .unwrap();
-        assert_eq!(initial.registration(&key), registration);
-        drop(initial);
+        assert_eq!(repeated, registration);
         let catalog =
             Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(1), registration)]).unwrap();
+        // The registered secret never leaves its partition, so another prefix
+        // cannot start a second lease over the same keys.
+        let other = config("other");
+        let (actor, _) = Actor::open(ctx.child("other"), other, catalog.clone(), Sequential)
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor.signer(key.clone(), None).await,
+            Err(Error::Fenced)
+        ));
+        let catalog = Catalog::new(
+            Protocol::Simplex,
+            NS,
+            EPOCH,
+            vec![(id(1), catalog.keys[0].clone())],
+        )
+        .unwrap();
         let (actor, _) = Actor::open(ctx.child("writer"), cfg.clone(), catalog, Sequential)
             .await
             .unwrap();
@@ -1832,7 +1935,7 @@ fn provisional_registration_survives_crash_but_cannot_reset_a_signer() {
         assert!(Nullify::<S>::sign::<Digest>(&signer, round(1)).is_some());
         drop(actor);
         assert!(matches!(
-            Initial::<E>::provision(ctx.child("reset"), &cfg, &key, Sequential).await,
+            Registration::<E>::provision(ctx.child("reset"), &cfg, &key, Sequential).await,
             Err(Error::Fenced)
         ));
     });

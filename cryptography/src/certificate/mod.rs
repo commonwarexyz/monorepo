@@ -319,6 +319,16 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
             .collect()
     }
 
+    /// Returns whether judging `certificate` needs public material this verifier lacks.
+    ///
+    /// Ask after a failed verification, before blaming the supplier. Return `false` if the
+    /// certificate is invalid whatever the missing material holds. A verifier that wraps another
+    /// forwards it.
+    #[commonware_macros::stability(ALPHA)]
+    fn lacks_evidence(&self, _certificate: &Self::Certificate) -> bool {
+        false
+    }
+
     /// Returns an upper bound on the encoded size of a certificate that decodes under
     /// [`Self::certificate_codec_config`] for a verifier over at most `participants` participants.
     fn max_certificate_size(participants: u32) -> usize;
@@ -1029,6 +1039,11 @@ impl<S: Verifier> Verifier for Scoped<S> {
     {
         self.verifier
             .verify_certificates(rng, certificates, strategy)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    fn lacks_evidence(&self, certificate: &Self::Certificate) -> bool {
+        self.verifier.lacks_evidence(certificate)
     }
 
     fn max_certificate_size(participants: u32) -> usize {
