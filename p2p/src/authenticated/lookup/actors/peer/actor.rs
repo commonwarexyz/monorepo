@@ -36,7 +36,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
 
     ping_frequency: Duration,
     send_batch_size: usize,
-    max_message_size: usize,
+    max_message_size: u32,
 
     kill: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
@@ -55,7 +55,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 context,
                 ping_frequency: cfg.ping_frequency,
                 send_batch_size: cfg.send_batch_size.get(),
-                max_message_size: Widen::<usize>::widen(cfg.max_message_size),
+                max_message_size: cfg.max_message_size,
                 kill,
                 receivers,
                 sent_messages: cfg.sent_messages,
@@ -132,13 +132,14 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
 
                 Ok(())
             });
+        let max_message_size = Widen::<usize>::widen(self.max_message_size);
         let receive_handler = self.context.child("receiver").spawn(move |_| async move {
             loop {
                 // Receive a message from the peer
                 let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
 
                 // Parse the message, holding application data to the configured payload limit.
-                let msg = match types::Message::decode_cfg(msg, &self.max_message_size) {
+                let msg = match types::Message::decode_cfg(msg, &max_message_size) {
                     Ok(msg) => msg,
                     Err(err) => {
                         debug!(?err, ?peer, "failed to decode message");

@@ -8,7 +8,6 @@ use super::{
 };
 use crate::Channel;
 use commonware_actor::mailbox;
-use commonware_codec::varint::MAX_U32_VARINT_SIZE;
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Error as RuntimeError, Handle, IoBufs, Network, RateLimiter, Spawner, Supervisor,
@@ -16,7 +15,7 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::Sender as StreamSender;
-use commonware_utils::{Array, Widen, channel::oneshot};
+use commonware_utils::{Array, channel::oneshot};
 use std::{collections::BTreeMap, future::Future, hash::Hash, net::SocketAddr};
 use thiserror::Error;
 use tracing::debug;
@@ -107,9 +106,9 @@ pub(crate) struct Outbox<N: Array, T: Control> {
     pending: Vec<Frame>,
     size: usize,
 
-    /// Bytes of one application message at the limit. The stream's own limit can be larger,
-    /// because it also fits gossip that depends on local settings.
-    max_batch_bytes: usize,
+    /// Largest frame of an application message, which every peer accepts. The stream's own limit
+    /// can be larger, because it also fits gossip that depends on local settings.
+    limit: u32,
 }
 
 impl<N: Array, T: Control> Outbox<N, T> {
@@ -124,7 +123,7 @@ impl<N: Array, T: Control> Outbox<N, T> {
         channels: impl Iterator<Item = Channel>,
         sent: &CounterFamily<L>,
         size: usize,
-        max_message_size: usize,
+        max_message_size: u32,
     ) -> Self {
         let sent = channels
             .map(|channel| (channel, sent.get_or_create_owned(&L::data(&peer, channel))))
@@ -138,8 +137,9 @@ impl<N: Array, T: Control> Outbox<N, T> {
             sent,
             pending: Vec::with_capacity(size),
             size,
-            max_batch_bytes: max_message_size
-                .saturating_add(Widen::<usize>::widen(MAX_PAYLOAD_OVERHEAD)),
+            limit: max_message_size
+                .checked_add(MAX_PAYLOAD_OVERHEAD)
+                .expect("maximum frame size overflow"),
         }
     }
 
@@ -199,51 +199,29 @@ impl<N: Array, T: Control> Outbox<N, T> {
         sender: &mut S,
         map_send: impl FnOnce(S::Error) -> E,
     ) -> Result<(), E> {
-        while !self.pending.is_empty() {
-            let count = next_batch(&self.pending, self.max_batch_bytes);
-
-            // Count only when the write is first polled. The stream may consume
-            // just a prefix of the submitted batch before it stalls or fails.
-            let send = async {
-                for frame in &self.pending[..count] {
-                    let counter = match &frame.sent {
-                        Sent::Control(counter) => counter,
-                        Sent::Data(channel) => self
-                            .sent
-                            .get(channel)
-                            .expect("outbound message on invalid channel"),
-                    };
-                    counter.inc();
-                }
-                let batch = self.pending.drain(..count).map(|frame| frame.payload);
-                sender.send_many(batch).await
-            };
-
-            // Poll termination first on every wake, leaving gossip in its mailbox.
-            let result = select! {
-                kill = &mut self.kill => return Err(Self::terminated(&self.peer, kill).into()),
-                result = send => result,
-            };
-            if let Err(err) = result {
-                return Err(map_send(err));
+        // Count only when the write is first polled. The stream may consume
+        // just a prefix of the submitted batch before it stalls or fails.
+        let send = async {
+            for frame in &self.pending {
+                let counter = match &frame.sent {
+                    Sent::Control(counter) => counter,
+                    Sent::Data(channel) => self
+                        .sent
+                        .get(channel)
+                        .expect("outbound message on invalid channel"),
+                };
+                counter.inc();
             }
-        }
-        Ok(())
-    }
-}
+            let batch = self.pending.drain(..).map(|frame| frame.payload);
+            sender.send_many(batch, self.limit).await
+        };
 
-/// Returns how many leading `frames` to pass to the stream together.
-///
-/// A stream may pack a batch into one record, with a length before each message. The peer must
-/// accept that record, so together the frames and lengths take at most `max_bytes`. A larger
-/// frame goes alone.
-fn next_batch(frames: &[Frame], max_bytes: usize) -> usize {
-    let mut bytes = 0usize;
-    let fits = frames.iter().take_while(|frame| {
-        bytes = bytes.saturating_add(frame.payload.len() + MAX_U32_VARINT_SIZE);
-        bytes <= max_bytes
-    });
-    fits.count().max(1)
+        // Poll termination first on every wake, leaving gossip in its mailbox.
+        select! {
+            kill = &mut self.kill => Err(Self::terminated(&self.peer, kill).into()),
+            result = send => result.map_err(map_send),
+        }
+    }
 }
 
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
@@ -332,115 +310,5 @@ pub(crate) async fn wait<E: Send + 'static>(
         },
         send_result = &mut send => send_result,
         receive_result = &mut receive => receive_result,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use commonware_runtime::{
-        Runner as _, deterministic,
-        telemetry::metrics::{EncodeLabelSet, MetricsExt as _},
-    };
-    use commonware_utils::{NZUsize, sequence::U64};
-
-    #[test]
-    fn batches_fit_one_message_at_the_limit() {
-        let frames = |sizes: &[usize]| -> Vec<_> {
-            sizes
-                .iter()
-                .map(|size| Frame {
-                    payload: IoBufs::from(vec![0; *size]),
-                    sent: Sent::Data(0),
-                })
-                .collect()
-        };
-
-        // Each frame also takes a length of up to 5 bytes.
-        for (sizes, expected) in [
-            (&[45, 45, 1][..], 2),
-            (&[45, 46], 1),
-            (&[5; 12], 10),
-            (&[1_000, 1], 1),
-            (&[1, 1_000], 1),
-        ] {
-            assert_eq!(next_batch(&frames(sizes), 100), expected);
-        }
-    }
-
-    /// A stream that kills its own connection during the first write.
-    struct KillOnWrite {
-        kill: Option<oneshot::Sender<()>>,
-        writes: usize,
-    }
-
-    impl StreamSender for KillOnWrite {
-        type Error = RuntimeError;
-
-        async fn send(&mut self, _: impl Into<IoBufs> + Send) -> Result<(), RuntimeError> {
-            self.writes += 1;
-            if let Some(kill) = self.kill.take() {
-                kill.send(()).unwrap();
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn kill_between_writes_leaves_later_batches_unsent_and_uncounted() {
-        deterministic::Runner::default().start(|context| async move {
-            #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-            struct ByChannel {
-                channel: Channel,
-            }
-            impl Label<U64> for ByChannel {
-                fn data(_: &U64, channel: Channel) -> Self {
-                    Self { channel }
-                }
-                fn invalid(_: &U64) -> Self {
-                    unreachable!("outbound messages always decode")
-                }
-            }
-            struct Silent;
-            impl Control for Silent {
-                async fn recv(&mut self) -> Option<Frame> {
-                    None
-                }
-                fn try_recv(&mut self) -> Option<Frame> {
-                    None
-                }
-            }
-
-            // Each frame fills a write.
-            let (kill, killed) = oneshot::channel();
-            let (_relay, receivers) = relay::Relay::new(context.child("relay"), NZUsize!(1));
-            let family: CounterFamily<ByChannel> = context.family("sent", "sent");
-            let mut outbox = Outbox::new(
-                U64::new(0),
-                killed,
-                Silent,
-                receivers,
-                [0].into_iter(),
-                &family,
-                2,
-                1,
-            );
-            outbox.pending.extend((0..2).map(|_| Frame {
-                payload: IoBufs::from(vec![0; 100]),
-                sent: Sent::Data(0),
-            }));
-
-            // The first write reaches the stream. The kill stops the second.
-            let mut stream = KillOnWrite {
-                kill: Some(kill),
-                writes: 0,
-            };
-            let result = outbox
-                .flush(&mut stream, |err| panic!("stream failed: {err}"))
-                .await;
-            assert!(matches!(result, Err(Error::Killed(_))));
-            assert_eq!(stream.writes, 1);
-            assert_eq!(outbox.sent[&0].get(), 1);
-        });
     }
 }

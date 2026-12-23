@@ -104,7 +104,7 @@ fn exchange(
             let m1 = rx.recv().await.unwrap().coalesce();
             let m2 = rx.recv().await.unwrap().coalesce();
             tx.send(m0).await.unwrap();
-            tx.send_many([m1, m2]).await.unwrap();
+            tx.send_many([m1, m2], u32::MAX).await.unwrap();
         });
 
         // Check the echoed messages in delivery order.
@@ -122,7 +122,7 @@ fn exchange(
             .await
             .unwrap();
         d_tx.send(b"single-frame".as_slice()).await.unwrap();
-        d_tx.send_many([b"batch-a".as_slice(), b"batch-b".as_slice()])
+        d_tx.send_many([b"batch-a".as_slice(), b"batch-b".as_slice()], u32::MAX)
             .await
             .unwrap();
         assert_eq!(
