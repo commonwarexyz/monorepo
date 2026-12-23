@@ -42,13 +42,14 @@
 //!
 //! [Sender::send_many](crate::Sender::send_many) packs consecutive messages without splitting them
 //! or waiting for more. A packed body may occupy as many bytes as one length-prefixed message at
-//! the sender's local limit. Each receiver enforces its own limit on the whole record. A receiver
-//! with a smaller limit can reject a batch even when its individual messages fit.
+//! the smaller of the sender's own limit and the limit its caller passes. Each receiver enforces
+//! its own limit on the whole record. A receiver with a smaller limit can reject a batch even when
+//! its individual messages fit, so callers pass a limit the peer accepts.
 //!
 //! ## Sharing payloads across connections
 //!
 //! Suppose two connections pass the same buffers, `cat` and `fish`, to `send_many`. Each length
-//! prefix takes one byte. A message limit of 8 bytes allows 9 body bytes per record. A limit of 4
+//! prefix takes one byte. A limit of 8 bytes allows 9 body bytes per record. A limit of 4
 //! bytes allows 5. Each bracketed record omits its outer frame length.
 //!
 //! ```text

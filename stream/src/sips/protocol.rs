@@ -237,9 +237,9 @@ impl<K: Keys, O: Sink> crate::Sender for Sender<K, O> {
         Ok(())
     }
 
-    /// Sends whole messages in order. Each record holds as many consecutive entries as the packing
-    /// limit allows, with at least one message per record.
-    async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
+    /// Sends whole messages in order. Each record holds as many consecutive entries as `limit` and
+    /// the local limit allow, with at least one message per record.
+    async fn send_many<I>(&mut self, messages: I, limit: u32) -> Result<(), Self::Error>
     where
         I: IntoIterator + Send,
         I::Item: Into<IoBufs> + Send,
@@ -266,10 +266,10 @@ impl<K: Keys, O: Sink> crate::Sender for Sender<K, O> {
         // Take the signer for the whole batch. Only a successful write restores it.
         let mut signer = self.signer.take().ok_or(Error::StreamClosed)?;
         let mut out = IoBufs::default();
-        let max_body = entry_size(self.max_message_size);
+        let max_body = entry_size(self.max_message_size.min(limit));
         let mut start = 0;
         while start < payloads.len() {
-            // Pack whole entries up to the local record limit.
+            // Pack whole entries up to the smaller limit.
             let mut body = entry_size(payloads[start].len() as u32);
             let mut end = start + 1;
             while end < payloads.len() {
@@ -492,12 +492,13 @@ mod tests {
                 Err(Error::SendTooLarge(65))
             ));
             assert!(matches!(
-                tx.send_many(iter::repeat_n([0xAA; 65].as_slice(), usize::MAX))
+                tx.send_many(iter::repeat_n([0xAA; 65].as_slice(), usize::MAX), u32::MAX)
                     .await,
                 Err(Error::SendTooLarge(65))
             ));
             assert!(matches!(
-                tx.send_many([IoBufs::from(vec![0x11; 10]), chunks]).await,
+                tx.send_many([IoBufs::from(vec![0x11; 10]), chunks], u32::MAX)
+                    .await,
                 Err(Error::SendTooLarge(80))
             ));
 
@@ -523,10 +524,12 @@ mod tests {
                 Err(Error::StreamClosed)
             ));
             assert!(matches!(
-                tx.send_many([vec![0; 65]]).await,
+                tx.send_many([vec![0; 65]], u32::MAX).await,
                 Err(Error::StreamClosed)
             ));
-            tx.send_many(iter::empty::<&[u8]>()).await.unwrap();
+            tx.send_many(iter::empty::<&[u8]>(), u32::MAX)
+                .await
+                .unwrap();
         });
     }
 
@@ -557,7 +560,7 @@ mod tests {
             let (sink, stream) = mocks::Channel::init_with_buffer_size(1);
             let (mut tx, mut rx) = connect((sink, 256), (stream, 256));
             let batch = [b"first".as_slice(), b"second".as_slice()];
-            assert!(tx.send_many(batch).now_or_never().is_none());
+            assert!(tx.send_many(batch, u32::MAX).now_or_never().is_none());
             for message in batch {
                 assert_next(&mut rx, message).await;
             }
@@ -565,7 +568,7 @@ mod tests {
             // Neither entry point may submit another record.
             assert!(matches!(tx.send(b"again").await, Err(Error::StreamClosed)));
             assert!(matches!(
-                tx.send_many(batch).await,
+                tx.send_many(batch, u32::MAX).await,
                 Err(Error::StreamClosed)
             ));
         });
@@ -593,11 +596,45 @@ mod tests {
         run(|| async {
             let (sink, stream) = mocks::Channel::init();
             let (mut tx, mut rx) = connect((sink, 128), (stream, 64));
-            tx.send_many([vec![0xAA; 40], vec![0xBB; 40]])
+            tx.send_many([vec![0xAA; 40], vec![0xBB; 40]], u32::MAX)
                 .await
                 .unwrap();
             assert!(matches!(rx.recv().await, Err(Error::RecvTooLarge(82))));
             assert!(matches!(rx.recv().await, Err(Error::StreamClosed)));
+        });
+    }
+
+    /// The caller can know a lower limit than its own stream has. Batches then fit a receiver at
+    /// that limit, and a larger message travels alone.
+    ///
+    /// ```text
+    ///   limit 64, budget 65     [1 + 40]  [1 + 40 | 1 + 23]  [2 + 128]  [1 + 10]
+    /// ```
+    #[test]
+    fn a_lower_batch_limit_packs_for_the_receiver() {
+        run(|| async {
+            let batch = [40, 40, 23, 128, 10].map(|len| vec![len as u8; len]);
+            let (mut tx, mut rx) = tapped(128);
+            tx.send_many(batch.clone(), 64).await.unwrap();
+            let expected: usize = [41, 65, 130, 11]
+                .map(|body| {
+                    let len = Signature::SIZE + body;
+                    UInt(len as u32).encode_size() + len
+                })
+                .iter()
+                .sum();
+            assert_eq!(tx.sink.last.len(), expected);
+            for message in &batch {
+                assert_next(&mut rx, message).await;
+            }
+
+            // Without the message over the limit, a receiver at the limit accepts every record.
+            let (sink, stream) = mocks::Channel::init();
+            let (mut tx, mut rx) = connect((sink, 128), (stream, 64));
+            tx.send_many(batch[..3].to_vec(), 64).await.unwrap();
+            for message in &batch[..3] {
+                assert_next(&mut rx, message).await;
+            }
         });
     }
 
@@ -717,7 +754,7 @@ mod tests {
         run(|| async move {
             let (mut tx, mut rx) = tapped(64);
             let batch: Vec<_> = (0..count).map(|byte| vec![byte; 15]).collect();
-            tx.send_many(batch.clone()).await.unwrap();
+            tx.send_many(batch.clone(), u32::MAX).await.unwrap();
 
             // Each record has one length and one signature.
             let expected: usize = bodies
@@ -755,7 +792,7 @@ mod tests {
                 tx.send(message.clone()).await.unwrap();
                 assert!(shares_message(&tx.sink.last));
                 let tail = IoBufs::from([1, 2, 3, 4].map(|byte| IoBuf::from(vec![byte])));
-                tx.send_many([IoBufs::default(), message.clone(), tail])
+                tx.send_many([IoBufs::default(), message.clone(), tail], u32::MAX)
                     .await
                     .unwrap();
                 assert!(shares_message(&tx.sink.last));
@@ -775,7 +812,9 @@ mod tests {
         run(|| async {
             // End the record with an empty entry while retaining the first payload.
             let (mut tx, mut rx) = channel(1024);
-            tx.send_many([b"payload".as_slice(), b""]).await.unwrap();
+            tx.send_many([b"payload".as_slice(), b""], u32::MAX)
+                .await
+                .unwrap();
             let _first = rx.recv().await.unwrap();
             assert_next(&mut rx, b"").await;
 
@@ -792,7 +831,7 @@ mod tests {
             let (mut tx, mut rx) = tapped_records();
             let mut batch = vec![IoBuf::from(vec![2; 2048])];
             batch.insert(position, IoBuf::from(vec![1; 16]));
-            tx.send_many(batch.clone()).await.unwrap();
+            tx.send_many(batch.clone(), u32::MAX).await.unwrap();
 
             // Drain the batch and check that a single read carried both messages.
             let mut received = Vec::new();
@@ -819,7 +858,7 @@ mod tests {
             let (mut tx, mut rx) = tapped_records();
             let batch = [(1, 16), (2, 0), (3, 2048), (4, 16), (5, 0)]
                 .map(|(byte, len)| IoBuf::from(vec![byte; len]));
-            tx.send_many(batch.clone()).await.unwrap();
+            tx.send_many(batch.clone(), u32::MAX).await.unwrap();
             let mut received = Vec::new();
             for _ in &batch {
                 received.push(rx.recv().await.unwrap().coalesce());
@@ -840,7 +879,7 @@ mod tests {
             let (mut tx, mut rx) = tapped_records();
             let payload = IoBuf::from(vec![7; 1024]);
             if batched {
-                tx.send_many([payload.clone()]).await.unwrap();
+                tx.send_many([payload.clone()], u32::MAX).await.unwrap();
             } else {
                 tx.send(payload.clone()).await.unwrap();
             }

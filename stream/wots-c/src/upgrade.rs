@@ -124,7 +124,7 @@ where
     assert_eq!((remote, local), pairs[selected]);
 
     // A batch and a reply exercise the selected record layer in both directions.
-    d_tx.send_many([b"one".as_slice(), b"two".as_slice()])
+    d_tx.send_many([b"one".as_slice(), b"two".as_slice()], u32::MAX)
         .await
         .unwrap();
     for expected in [b"one", b"two"] {
