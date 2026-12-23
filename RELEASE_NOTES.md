@@ -111,57 +111,20 @@ frontier, witness, and sync wire encodings are unchanged._
 
 ### Stability
 
-The following APIs are new at BETA or promoted to BETA:
+The following crates and primitives are newly promoted to or introduced at BETA:
 
-- `commonware_actor::mailbox::Receiver::drain` ([#6571])
-- `commonware_coding::Scheme::supports` ([#6703])
-- `commonware_simd::{Simd, Neon, ArmV9, X86V4C, ClMul, Operation, dispatch,
-  emulated, native}` and `X86V4C::zero_upper` ([#6208], [#6695])
-- `commonware_cryptography::blake3::{Backend, hash_across, hash_many}`
-  (including `Backend::MAX_GATHER_CHUNKS`) ([#6429], [#6562], [#6712])
+- `commonware_simd` ([#6208])
 - `commonware_cryptography::keccak256` (`Keccak256`, `CoreKeccak256`) ([#6460])
 - `commonware_cryptography::sha3_256` (`Sha3_256`, `CoreSha3_256`) ([#6331],
   [#6460])
-- `commonware_codec::{FixedArray, ReadSize}` ([#6456], [#6550])
-- `commonware_cryptography::{Kem, SecretHasher, x25519, X25519}` ([#6030],
-  [#6550])
-- `commonware_cryptography::handshake::sake::Exchange` (requires `std`)
-  ([#6658])
-- `commonware_cryptography::transcript::Hasher` ([#6460], [#6550])
-- `commonware_cryptography::StridedLayout` and `Hasher` strided methods
-  ([#6383])
-- `commonware_cryptography::certificate::{Roster, Attester, Signer,
-  StatefulSigner, UnboundedCodec, ScopeCfg, bisect, individual, indexed,
-  Bundler, Term, Claim}` (`indexed` requires `std`) ([#4482], [#6026], [#6177],
-  [#6456])
-- `commonware_cryptography_crc::{Crc32, Digest, checksum, checksum_parts,
-  extend}` ([#6208], [#6429])
+- `commonware_cryptography::x25519` (`X25519`, implementing `Kem`) ([#6030])
+- `commonware_cryptography_crc` ([#6208], [#6429])
 - `commonware_cryptography_ml_dsa` platform `MlDsa44`, `MlDsa65`, `MlDsa87`,
   shared types, `certificate`, and `impl_certificate_ml_dsa!` (with `std` on
-  x86-64 and AArch64, and with or without `std` on other architectures)
-  ([#6027], [#6331])
+  x86-64 and AArch64, and with or without `std` on other architectures), plus
+  `commonware_consensus::simplex::scheme::ml_dsa` ([#6027], [#6331])
 - `commonware_cryptography_ml_kem` platform `MlKem512`, `MlKem768`, `MlKem1024`,
   and shared types (with `std` on x86-64 and AArch64) ([#6031], [#6331])
-- `commonware_consensus::simplex::marshal::core::Mailbox` methods
-  `get_anchor_and_successor`, `report_certificate`, `try_get_block`, and
-  `wait_for_floor`, plus `marshal::Start::Anchor` and
-  `marshal::coding::types::try_coding_config_for_participants` (non-`wasm32`)
-  ([#6177], [#6470], [#6638], [#6703])
-- `commonware_consensus::simplex::scheme::ml_dsa` ([#6027], [#6331])
-- `commonware_math::algebra::HashToField` ([#5759])
-- `commonware_p2p::authenticated::discovery::min_message_size` ([#6657])
-- `commonware_parallel::RayonPools` (requires `std`) ([#6525])
-- `commonware_runtime::buffer::paged` methods `CacheRef::warm_limit`,
-  `Sealed::pages_to_warm`, and `Writer::truncate_pages` ([#6706], [#6707])
-- `commonware_storage::Error` (requires `std`) ([#6540])
-- `commonware_storage::archive::prunable::Archive::retained_start` (requires
-  `std`) ([#6710])
-- `commonware_storage::qmdb` `any::Db::prefetch_child_floor`,
-  `current::Db::prefetch_child_floor` (require `std`), and
-  `any::traits::DbAny::prefetch_child_floor` (requires `std` and `test-traits`)
-  ([#6711])
-- `commonware_utils::{NonEmptyBytes, bplus_tree, radix}` ([#6273], [#6358],
-  [#6380])
 
 `#[stability]`, `stability_mod!`, and `stability_scope!` add the opt-in `WIP`
 tier and no longer accept numeric levels 0 through 4. Replace numeric levels
