@@ -294,7 +294,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
 
     // Run until Marshal stops or the progress display exits.
     let stopped = select! {
-        result = marshal_services.marshal.wait() => Some(result),
+        _ = &mut marshal_services.marshal => true,
         _ = async {
             running.ready().await.expect("engine must become ready");
             let inspector = running.inspector().clone();
@@ -302,7 +302,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
                 Mode::Headless => progress::log(&context, inspector).await,
                 Mode::Terminal(gui) => gui.run(inspector).await,
             }
-        } => None,
+        } => false,
     };
 
     // Stop consumers before the services they depend on. The engine was aborted, so its join
@@ -311,10 +311,9 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let _ = running.join().await;
     application_handle.abort();
     let _ = application_handle.await;
-    let result = marshal_services.stop(stopped).await;
+    marshal_services.stop(stopped).await;
     network_handle.abort();
     let _ = network_handle.await;
-    result.expect("marshal must shut down cleanly");
     drop(trace_guard);
 }
 

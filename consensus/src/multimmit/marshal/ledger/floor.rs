@@ -12,7 +12,7 @@
 //! floor's parts and the new progress record are written. Nothing older is deleted until that
 //! record is durable.
 
-use super::{Error, Ledger, PartKey, failed, order::Order};
+use super::{Error, Fatal, Ledger, PartKey, order::Order};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
@@ -22,7 +22,7 @@ use crate::{
                 meta::{Ack, State},
                 proofs::CutEntry,
             },
-            types::{Cause, Floor, LqcVerifier, OutputIndex, Update},
+            types::{Floor, LqcVerifier, OutputIndex, Update},
             wire::Key,
         },
         order::{FinalSweep, SweepFact},
@@ -301,7 +301,7 @@ where
     }
 
     /// Advances the install and the waiting floor and prune requests.
-    pub(super) fn drive_floors(&mut self) -> Result<(), Error> {
+    pub(super) fn drive_floors(&mut self) -> Result<(), Fatal> {
         self.drive_install()?;
         let waiters = std::mem::take(&mut self.floor_waiters);
         for waiter in waiters {
@@ -312,7 +312,7 @@ where
         Ok(())
     }
 
-    fn drive_install(&mut self) -> Result<(), Error> {
+    fn drive_install(&mut self) -> Result<(), Fatal> {
         let Some(install) = &self.install else {
             return Ok(());
         };
@@ -462,7 +462,7 @@ where
     }
 
     /// Continues the operation whose progress-record write is durable.
-    pub(super) fn on_meta_durable(&mut self, writer: Writer) -> Result<(), Error> {
+    pub(super) fn on_meta_durable(&mut self, writer: Writer) -> Result<(), Fatal> {
         let durable = self.meta.durable().clone();
         self.metrics.acknowledged.set(durable.ack.index() as i64);
         match writer {
@@ -474,20 +474,21 @@ where
                         matches!(&install.stage, Stage::Publishing(state) if *state == durable)
                     })
                     .ok_or_else(|| {
-                        failed(Cause::Safety("a published floor is not the install in progress"))
+                        Fatal::Safety("a published floor is not the install in progress")
                     })?;
                 self.apply_base(&durable)?;
 
                 // Delivery restarts at the floor and stops awaiting acknowledgements of outputs
                 // delivered before it.
-                let ordinal =
-                    self.proofs.index().ordinal(&durable.base).ok_or_else(|| {
-                        failed(Cause::Safety("the installed floor is not stored"))
-                    })?;
+                let ordinal = self
+                    .proofs
+                    .index()
+                    .ordinal(&durable.base)
+                    .ok_or_else(|| Fatal::Safety("the installed floor is not stored"))?;
                 let cut = durable
                     .ack
                     .cut()
-                    .ok_or_else(|| failed(Cause::Safety("the installed floor is malformed")))?;
+                    .ok_or_else(|| Fatal::Safety("the installed floor is malformed"))?;
                 let capacity = 4 * self.codec.chains() * self.codec.pipeline_depth().max(1);
                 self.order = Order::new(cut, ordinal, capacity, self.order.lanes().clone());
                 self.ends.reset(ordinal);
@@ -513,9 +514,7 @@ where
                     }
                 }
                 if replies.is_empty() {
-                    return Err(failed(Cause::Safety(
-                        "a published prune has no waiting request",
-                    )));
+                    return Err(Fatal::Safety("a published prune has no waiting request"));
                 }
                 self.apply_base(&durable)?;
                 self.metrics.prunes.inc();
@@ -529,10 +528,10 @@ where
     }
 
     /// Drops what the durable progress record's base and retention make obsolete.
-    fn apply_base(&mut self, durable: &State<H::Digest>) -> Result<(), Error> {
+    fn apply_base(&mut self, durable: &State<H::Digest>) -> Result<(), Fatal> {
         self.proofs
             .rebase(durable.base, durable.floor)
-            .map_err(super::storage)?;
+            .map_err(Fatal::from)?;
         self.blocks.prune(&durable.retained);
         self.prune_waiters();
         self.retry_parked();
@@ -586,7 +585,7 @@ where
     fn drive_waiter(
         &mut self,
         waiter: Waiter<S, H::Digest>,
-    ) -> Result<Option<Waiter<S, H::Digest>>, Error> {
+    ) -> Result<Option<Waiter<S, H::Digest>>, Fatal> {
         match waiter {
             Waiter::FloorAt { at, reply } => {
                 if reply.is_closed() {

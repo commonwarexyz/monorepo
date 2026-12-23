@@ -234,7 +234,7 @@ fn stage_blocks() -> Duration {
             },
         );
         let resolver_handle = resolver_engine.start(resolver_network);
-        let (mailbox, mut marshal) = service.start(resolver, AcceptAll, Acknowledge);
+        let (mailbox, marshal) = service.start(resolver, AcceptAll, Acknowledge);
 
         // Time staging until every block is durable custody.
         let started = Instant::now();
@@ -263,7 +263,7 @@ fn stage_blocks() -> Duration {
         );
 
         marshal.abort();
-        marshal.join().await.unwrap();
+        let _ = marshal.await;
         resolver_handle.abort();
         broadcast.abort();
         elapsed

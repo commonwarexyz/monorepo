@@ -157,44 +157,12 @@ pub enum Error {
     /// fails the same way.
     #[error("marshal rejected the request: {0}")]
     Rejected(&'static str),
-    /// Marshal stopped on a failure.
-    #[error("marshal failed: {0}")]
-    Failed(#[from] Failure),
 }
 
-/// The failure that stopped marshal, with its typed cause as the error source.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct Failure(Arc<Cause>);
-
-impl From<Cause> for Failure {
-    fn from(cause: Cause) -> Self {
-        Self(Arc::new(cause))
-    }
-}
-
-/// Why marshal stopped.
+/// A failed storage operation, with its cause as the error source.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Cause {
-    /// A storage operation failed, and the store is not used again.
-    #[error("storage failed: {0}")]
-    Storage(#[from] StorageError),
-    /// The application dropped an acknowledgement without acknowledging it.
-    #[error("the application dropped an acknowledgement")]
-    Acknowledgement,
-    /// The application stopped accepting updates.
-    #[error("the application stopped accepting updates")]
-    Application,
-    /// Authenticated proofs contradict each other: more faults than the protocol tolerates.
-    #[error("authenticated proofs contradict each other: {0}")]
-    Safety(&'static str),
-    /// The history records waiting in the consensus feed exceeded their byte bound.
-    #[error("the backlog of history records exceeded its bound")]
-    Backlog,
-    /// A marshal task failed.
-    #[error("marshal task failed: {0}")]
-    Task(commonware_runtime::Error),
-}
+#[error(transparent)]
+pub struct Failure(#[from] StorageError);
 
 /// Completion of one staged block's durable custody.
 ///
