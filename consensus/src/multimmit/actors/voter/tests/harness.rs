@@ -283,6 +283,7 @@ impl<S: Fixture> NodeBuilder<S> {
             hooks,
             checkpoint_syncs,
         } = attachments;
+        reporter.authenticate::<Sha256>(committee.verifier.clone());
         let context = context.child(instance);
         let task_prefix = context.name().label;
         let mut planes = Vec::new();

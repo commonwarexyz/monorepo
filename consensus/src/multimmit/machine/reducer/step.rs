@@ -660,7 +660,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             let Some(entry) = self.store.artifacts.get(&artifact_id) else {
                 continue;
             };
-            if matches!(entry.state, ArtifactState::Ready) {
+
+            // A peer's DA share is ready on its structure alone. Certificate assembly checks its
+            // signature, so the certificate is what the producer reports.
+            let unsigned = entry.local_exposure.is_none()
+                && matches!(entry.artifact.as_ref(), Artifact::DaVote(_));
+            if matches!(entry.state, ArtifactState::Ready) && !unsigned {
                 let floor = entry.local_exposure.unwrap_or(self.pipeline.acked);
                 let activity = Activity::ProtocolAccepted {
                     artifact_id,

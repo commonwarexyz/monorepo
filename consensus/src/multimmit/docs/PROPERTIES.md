@@ -305,6 +305,7 @@ index is volatile.
 
 - `multimmit::actors::voter::tests::admission::relayed_double_vote_blocks_its_signer_not_the_relays`
 - `multimmit::actors::voter::tests::admission::an_invalid_da_share_is_discarded_and_the_quorum_still_certifies`
+- `multimmit::actors::voter::tests::admission::a_forged_da_share_is_not_reported`
 - `multimmit::actors::ingress::tests::a_relayed_da_vote_is_dropped_without_blocking_its_sender`
 - `multimmit::twins::scripted::twin_halves_equivocate_without_extra_weight`
 - `multimmit::twins::randomized::randomized_twins_correlates_blocks_with_observer_evidence`
