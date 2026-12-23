@@ -715,11 +715,8 @@ where
             }
             Event::Proofs(done) => {
                 let done = done.map_err(storage)?;
-                match self.proofs.finish(done).map_err(storage)? {
-                    proofs::Finished::Appended { connected, lqcs } => {
-                        self.on_connected(&connected);
-                        self.on_indexed(&lqcs);
-                    }
+                match self.proofs.finish(done) {
+                    proofs::Finished::Appended => {}
                     proofs::Finished::Cut(durability) => {
                         self.jobs
                             .push(async move { Event::ProofsDurable(durability.await) });
@@ -729,7 +726,9 @@ where
             }
             Event::ProofsDurable(end) => {
                 let end = end.map_err(storage)?;
-                self.proofs.mark_durable(end);
+                let indexed = self.proofs.mark_durable(end).map_err(storage)?;
+                self.on_connected(&indexed.connected);
+                self.on_indexed(&indexed.lqcs);
                 self.retry_parked();
             }
             Event::Meta(written) => {

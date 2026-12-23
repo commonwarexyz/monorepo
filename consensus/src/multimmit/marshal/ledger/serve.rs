@@ -174,6 +174,11 @@ where
         let budget = self.limits.max_response_bytes.get() as u64;
         let index = self.proofs.index();
         if index.record(&before).is_none() {
+            // A cut that is not durable yet will index it.
+            if self.proofs.known(&before) {
+                return Plan::Park;
+            }
+
             // A prune or floor install drops older history, so answer `Pruned` for a record
             // that is neither stored nor connected.
             if self.meta.durable().floor.is_some() && index.ordinal(&before).is_none() {
