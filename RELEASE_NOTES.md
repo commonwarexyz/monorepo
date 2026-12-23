@@ -135,23 +135,26 @@ async bouncer returning `Admission<Suite>` and returns `(name, peer_suite,
 own_suite, sender, receiver)`, while `Handshake::listen` uses `Admission<(Suite,
 T), Suite>` and returns `(name, peer_suite, T, own_suite, Secret)`.
 `commonware_stream` adds `Entry`, `Peers`, `Admission`, `Secret`, and
-`SakeCupsSuite` (implementing `AsRef<sake::Suite>`), and `SakeCups<N, C>` adds
-peer name type `N` ([#6177], [#6460], [#6659]).
+`SakeCupsSuite` (implementing `AsRef<sake::Suite>`), and `SakeCups<N, C, S =
+Sequential>` replaces the signer type with peer name `N` and adds strategy `S`
+([#6177], [#6460], [#6659], [#6664]).
 
-`sake::Sake::new(identity, synchrony_bound, max_handshake_age)` replaces the
-struct literal. `sake::Sake<N, M = Secret>` and `sake::Identity<N, M = Secret>`
-parameterize exchange output material `M`, and
-`Identity::new(name).with::<H>(signer, exchange)` registers each signer under
-`(PublicKey, Exchange, Hasher)` (the default `Secret` accepts only KEMs, and
-only `Sake<N, Secret>` implements `Handshake`). `Sake::keyed` takes a KEM and
-`KeyedVersion::{V0, V1}` (SAKE V0/V1), `Sake::named` takes an exchange and `u8`
-scheme byte (SAKE V2), and `SakeCups::{keyed, named}` accept only KEMs and add
-`cups::Version`. `Cups::new(handshake)` drops its version argument (bind it per
-entry with `Cups::entry`), and `version.header_len::<C>` and
-`version.record_len::<C>` replace the instance methods on `Cups`.
+`sake::Sake::new(identity, synchrony_bound, max_handshake_age, strategy)`
+replaces the struct literal and runs signing, key exchange, and all verification
+except the listener's final acknowledgement check on one fork of `strategy` per
+registered `(PublicKey, Exchange, Hasher)`. `sake::Sake<N, M = Secret, T =
+Sequential>` and `sake::Identity<N, M = Secret>` parameterize exchange output
+material `M` (and strategy `T`), and `Identity::new(name).with::<H>(signer,
+exchange)` registers each signer under that tuple (the default `Secret` accepts
+only KEMs, and only `Sake<N, Secret, S>` implements `Handshake`). `Sake::keyed`
+takes a KEM and `KeyedVersion::{V0, V1}` (SAKE V0/V1), `Sake::named` takes an
+exchange and `u8` scheme byte (SAKE V2), and `SakeCups::{keyed, named}` accept
+only KEMs and add `cups::Version`. `Cups::new(handshake)` drops its version
+argument (bind it per entry with `Cups::entry`), and `version.header_len::<C>`
+and `version.record_len::<C>` replace the instance methods on `Cups`.
 `commonware_stream::sake::Error` adds `Unsupported`, `UnacceptedScheme`,
 `UnacceptedKey`, `UnacceptedPair`, and `UnheldKey` ([#6030], [#6177], [#6273],
-[#6460], [#6517], [#6719]).
+[#6460], [#6517], [#6664], [#6719]).
 
 In `commonware_cryptography::handshake::sake`, the sealed `Exchange` trait
 covers KEMs and the new `authentication::Authentication` exchange (version
@@ -165,13 +168,14 @@ exchange, and `dial_end`/`listen_end` use `K::Ack` and `K::Output<H>` ([#6030],
 [#6177], [#6460], [#6658], [#6719]).
 
 `commonware_stream::sips` adds Signed In-order Plaintext Stream (SIPS) for
-authenticated cleartext records. `SakeSips<N, C, R>` serves CUPS (`keyed` and
-`named`) alongside SIPS (`sips::<P, H>(scheme)`, registering
-`Authentication::<R>::default()` on the identity) on one listener. Both peers
+authenticated cleartext records. `SakeSips<N, C, R, S = Sequential>` serves CUPS
+(`keyed` and `named`) alongside SIPS (`sips::<P, H>(scheme)`, registering
+`Authentication::<R>::default()` on the identity) on one listener, signing
+handshakes (including the dialer proof) on the strategy from `Sake`. Both peers
 must use the same message limit. `sips::Sender::send_many` packs whole messages
 into signed records, and `sips::Receiver::recv` validates each complete record
 before yielding messages, copying packed messages and returning views for
-single-message records ([#6659]).
+single-message records ([#6659], [#6664]).
 
 In `commonware_p2p`, `UnlimitedSender`, `LimitedSender`, `CheckedSender`,
 `Receiver`, `Provider`, and `Blocker` replace `PublicKey` with `Name: Array`,
@@ -224,9 +228,10 @@ a subchannel via `with_subchannel` to get a `CheckedSubSender` ([#6517]).
 and `Error::AlreadyRegistered(channel)` on duplicates, and dropping an old
 receiver can no longer deregister its replacement ([#6693]).
 `p2p::utils::codec::WrappedBackgroundReceiver` adds `with_transform` (used by
-`broadcast::buffered` for background digesting) ([#6367]), and
-`cups::Sender::send_many` caps its initial allocation hint at 64 items
-([#6517]).
+`broadcast::buffered` for background digesting) and decodes via
+`Strategy::try_spawn` so failed decodes do not skew pool cost estimates
+([#6367], [#6668]). `cups::Sender::send_many` caps its initial allocation hint
+at 64 items ([#6517]).
 
 ### Simplex and Marshal
 
@@ -278,7 +283,11 @@ current view, and drop full historical certificates from memory ([#6410],
 from published voter journal sections via `segmented::variable::Reader` (caching
 only the highest finalization), ignoring pruned entries, stopping quietly on
 `Closed` or `Aborted`, and panicking on genuine storage errors ([#6411],
-[#6478]).
+[#6478]). `simplex::Engine::new` forks `Config::strategy` so engines with
+different scheme costs learn independently ([#6729]), and the Simplex batcher,
+peer resolver, coded shard engine, and Marshal (forking per epoch) run peer
+certificate verification and fallible jobs through `Strategy::try_spawn` so
+failed jobs do not skew pool cost estimates ([#6668], [#6731]).
 
 All Simplex Marshal variants emit `Update::Block` only after both the block and
 a covering finalization at or above its height are durable. Queued consensus
@@ -744,18 +753,23 @@ ML-KEM-768/1024, SHA3-256, and CUPS V1, and ends at `--wots-c-epoch` (default
 plaintext streams, and per-epoch WOTS+C votes with SLH-DSA fallback after 64
 views (validating counts via `Scheme::supports` and sizing blocks via
 `CodingContext::MAX_ENCODE_SIZE`) ([#6177], [#6273], [#6460], [#6564], [#6703],
-[#6704]). `examples/estimator` adds fault-derived thresholds (`<a>f+<b>`,
-`n-<a>f` with `resilience=R`), `Threshold::Faults`, `FaultBound`, Multimmit
-scripts, and runtime-driven delivery ([#4990], [#6320]).
+[#6704]). Each node runs heavy work on a shared pool sized by
+`--compute-threads` (default 2) ([#6729]). `examples/estimator` adds
+fault-derived thresholds (`<a>f+<b>`, `n-<a>f` with `resilience=R`),
+`Threshold::Faults`, `FaultBound`, Multimmit scripts, and runtime-driven
+delivery ([#4990], [#6320]).
 
 ### Parallelism, SIMD, Encoding, and Utilities
 
-`commonware_parallel::Strategy::spawn` uses precise capture (`use<Self, F, T>`)
-so futures outlive `&self` ([#4986]). `Strategy`, `Batches`,
-`certificate::Attester`, Simplex certificate builders, and BLS
-`combine_messages` drop `Send` bounds on locally consumed iterators ([#5345],
-[#6456]). `commonware_parallel::RayonPools` coordinates disjoint Linux CPU
-placement across Rayon pools in Tokio and `io_uring` runners, preferring
+`commonware_parallel::Strategy` adds required `try_spawn` (for fallible work,
+recording elapsed time only on `Ok` and skipping jobs whose futures are dropped
+before they start) and `fork(&self) -> Self` (sharing execution resources with
+independent adaptive cost estimates) ([#6720]), and `Strategy::spawn` uses
+precise capture (`use<Self, F, T>`) so futures outlive `&self` ([#4986]).
+`Strategy`, `Batches`, `certificate::Attester`, Simplex certificate builders,
+and BLS `combine_messages` drop `Send` bounds on locally consumed iterators
+([#5345], [#6456]). `commonware_parallel::RayonPools` coordinates disjoint Linux
+CPU placement across Rayon pools in Tokio and `io_uring` runners, preferring
 separate physical cores and preserving spare threads shared by all pools' masks
 ([#6525], [#6549], [#6551]). `Rayon::spawn` adds an inline burst budget and
 single-flight cold seeding, and idle workers skip empty deques during early
@@ -1058,6 +1072,8 @@ plans for `ml-dsa`, `ml-kem`, `crc`, and `mailloc` ([#5898], [#6090], [#6127],
 [#6658]: https://github.com/commonwarexyz/monorepo/pull/6658
 [#6659]: https://github.com/commonwarexyz/monorepo/pull/6659
 [#6660]: https://github.com/commonwarexyz/monorepo/pull/6660
+[#6664]: https://github.com/commonwarexyz/monorepo/pull/6664
+[#6668]: https://github.com/commonwarexyz/monorepo/pull/6668
 [#6673]: https://github.com/commonwarexyz/monorepo/pull/6673
 [#6677]: https://github.com/commonwarexyz/monorepo/pull/6677
 [#6678]: https://github.com/commonwarexyz/monorepo/pull/6678
@@ -1077,6 +1093,9 @@ plans for `ml-dsa`, `ml-kem`, `crc`, and `mailloc` ([#5898], [#6090], [#6127],
 [#6713]: https://github.com/commonwarexyz/monorepo/pull/6713
 [#6718]: https://github.com/commonwarexyz/monorepo/pull/6718
 [#6719]: https://github.com/commonwarexyz/monorepo/pull/6719
+[#6720]: https://github.com/commonwarexyz/monorepo/pull/6720
+[#6729]: https://github.com/commonwarexyz/monorepo/pull/6729
+[#6731]: https://github.com/commonwarexyz/monorepo/pull/6731
 
 ## v2026.11.0
 
