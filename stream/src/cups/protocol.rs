@@ -1,9 +1,9 @@
 use crate::{
     Admission, Handshake, Role, Secret, Upgrader,
-    utils::codec::{Error as FrameError, recv_frame, validate_frame_len},
+    utils::codec::{Error as FrameError, frame_prefix, recv_frame, validate_frame_len},
 };
 use commonware_codec::{
-    Copying, DecodeExt, Encode, EncodeSize, FixedSize, Mode, Write, mode, modes, varint::UInt,
+    Copying, DecodeExt, Encode, EncodeSize, FixedSize, Mode, Write, mode, modes,
 };
 use commonware_cryptography::Cipher;
 use commonware_macros::boxed;
@@ -120,7 +120,7 @@ impl Version {
             .filter(|len| *len <= max_size::<C>())
             .expect("payload exceeds stream limit");
         match self {
-            Self::V0 => UInt(len + tag_size::<C>()).encode_size(),
+            Self::V0 => frame_prefix(len + tag_size::<C>()).encode_size(),
             Self::V1 => v1_header_size::<C>(),
         }
     }
@@ -530,7 +530,7 @@ fn append_header<C: Cipher>(
 ) -> Result<(), Error> {
     match version {
         // Callers bound `len` by `MAX_SIZE`, so adding the tag cannot overflow.
-        Version::V0 => UInt(len + tag_size::<C>()).write(buf),
+        Version::V0 => frame_prefix(len + tag_size::<C>()).write(buf),
         Version::V1 => {
             let offset = buf.len();
             len.write(buf);
@@ -775,6 +775,7 @@ impl<C: Cipher, I: Stream> Receiver<C, I> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use commonware_codec::varint::UInt;
     use commonware_cryptography::{
         Blake3, ChaCha20Poly1305, Keccak256, Sha3_256,
         transcript::{Hasher, Transcript, Version as TranscriptVersion},
