@@ -736,7 +736,7 @@ const SHA256_NEON4_MIN_LIVE: usize = 3;
 /// Multi-lane SIMD kernel driven by [run_gear_lpt] in lockstep bursts.
 ///
 /// Every caller job must satisfy `start_pos + steps <= u32::MAX` (WOTS+C packs chain index < 32
-/// and position < 512 into `start_pos`).
+/// and position < 2048 into `start_pos`).
 trait GearKernel {
     /// Number of lanes stepped in parallel, between 1 and [MAX_GEAR_LANES].
     fn lanes(&self) -> usize;
@@ -2873,6 +2873,27 @@ mod tests {
             }
         }
 
+        // Fixed prefixes keep W1024 and W2048 grinds short while reaching a second full 128-lane
+        // batch after an all-miss group. For W2048, the winner has byte 15 == 1 and no lane in its
+        // prefilter group has byte 15 == 0, so a broken 8-bit prefilter fails here.
+        for (w, s, prefix_word, expected) in [
+            (1024usize, 7200u32, 29937u32, 197u32),
+            (2048, 13300, 22771, 210),
+        ] {
+            let mut grind_prefix = salt_prefix;
+            grind_prefix[..4].copy_from_slice(&prefix_word.to_le_bytes());
+            let counter = RunGrind {
+                base_key: &base_key,
+                salt_prefix: &grind_prefix,
+                n: 16,
+                w,
+                target_sum: s,
+                kind: 0,
+            }
+            .check_first_match();
+            assert_eq!(counter, expected);
+        }
+
         // Exercise one full pair of 16-lane groups and a second batch with three trailing jobs.
         for count in [32usize, 35usize] {
             let init = make_jobs(count, 16, true);
@@ -3091,6 +3112,27 @@ mod tests {
                 assert_eq!(counter, 37);
             }
         }
+
+        // Fixed prefixes keep W1024 and W2048 grinds short while reaching a second 32-lane batch
+        // after an all-miss group. For W2048, the winner has byte 15 == 1 and no lane in its
+        // prefilter group has byte 15 == 0, so a broken 8-bit prefilter fails here.
+        for (w, s, prefix_word, expected) in [
+            (1024usize, 7200u32, 59714u32, 57u32),
+            (2048, 13300, 190600, 86),
+        ] {
+            let mut grind_prefix = salt_prefix;
+            grind_prefix[..4].copy_from_slice(&prefix_word.to_le_bytes());
+            let counter = RunGrind {
+                base_key: &base_key,
+                salt_prefix: &grind_prefix,
+                n: 16,
+                w,
+                target_sum: s,
+                kind: 1,
+            }
+            .check_first_match();
+            assert_eq!(counter, expected);
+        }
     }
 
     #[test]
@@ -3156,6 +3198,27 @@ mod tests {
             if w == 512 {
                 assert_eq!(counter, 71);
             }
+        }
+
+        // Fixed prefixes keep W1024 and W2048 grinds short while reaching past the widest 8-lane
+        // batch after an all-miss group. For W2048, the winner has byte 15 == 1 and no lane in its
+        // 8-lane or 3-stream prefilter group has byte 15 == 0, so a broken 8-bit prefilter fails.
+        for (w, s, prefix_word, expected) in [
+            (1024usize, 7200u32, 18248u32, 34u32),
+            (2048, 13300, 68282, 38),
+        ] {
+            let mut grind_prefix = salt_prefix;
+            grind_prefix[..4].copy_from_slice(&prefix_word.to_le_bytes());
+            let counter = RunGrind {
+                base_key: &base_key,
+                salt_prefix: &grind_prefix,
+                n: 16,
+                w,
+                target_sum: s,
+                kind: 2,
+            }
+            .check_first_match();
+            assert_eq!(counter, expected);
         }
     }
 
@@ -3511,7 +3574,7 @@ mod tests {
                     }
                     let mut val = [0u8; MAX_N];
                     rng.fill_bytes(&mut val[..n]);
-                    let steps = rng.next_u32() % 33;
+                    let steps = rng.next_u32() % w.min(33);
                     let pos = rng.next_u32() % (w - steps);
                     jobs.push(ChainJob {
                         key,

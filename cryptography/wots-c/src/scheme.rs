@@ -1835,52 +1835,57 @@ mod tests {
     }
 
     #[rstest]
-    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>)]
-    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>)]
-    #[case::sha256_w2048(PhantomData::<WotsCSha256W2048>)]
-    #[case::sha256_w1024(PhantomData::<WotsCSha256W1024>)]
-    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
-    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
-    #[case::sha3_w512(PhantomData::<WotsCSha3W512>)]
-    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
-    #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>)]
-    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
-    #[case::blake3_192(PhantomData::<WotsCBlake3_192>)]
-    #[case::blake3_256(PhantomData::<WotsCBlake3_256>)]
-    #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
-    #[case::sha256_w256_bal(PhantomData::<WotsCSha256W256Balanced>)]
-    #[case::sha256_w16(PhantomData::<WotsCSha256W16>)]
-    #[case::sha256_192(PhantomData::<WotsCSha256_192>)]
-    #[case::sha256_256(PhantomData::<WotsCSha256_256>)]
-    #[case::sha3_w256(PhantomData::<WotsCSha3W256>)]
-    #[case::sha3_w256_bal(PhantomData::<WotsCSha3W256Balanced>)]
-    #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
-    #[case::sha3_192(PhantomData::<WotsCSha3_192>)]
-    #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
-    fn sign_verify_and_stateless_equivalence<V: Variant>(#[case] _v: PhantomData<V>) {
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>, MSG)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>, MSG)]
+    #[case::sha256_w2048(PhantomData::<WotsCSha256W2048>, MSG)]
+    #[case::sha256_w1024(PhantomData::<WotsCSha256W1024>, MSG)]
+    #[case::sha3_w2048(PhantomData::<WotsCSha3W2048>, b"sha3-msg-26")]
+    #[case::sha3_w1024(PhantomData::<WotsCSha3W1024>, b"sha3-msg-26")]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>, MSG)]
+    #[case::sha256_w512(PhantomData::<WotsCSha256W512>, MSG)]
+    #[case::sha3_w512(PhantomData::<WotsCSha3W512>, MSG)]
+    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>, MSG)]
+    #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>, MSG)]
+    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>, MSG)]
+    #[case::blake3_192(PhantomData::<WotsCBlake3_192>, MSG)]
+    #[case::blake3_256(PhantomData::<WotsCBlake3_256>, MSG)]
+    #[case::sha256_w256(PhantomData::<WotsCSha256W256>, MSG)]
+    #[case::sha256_w256_bal(PhantomData::<WotsCSha256W256Balanced>, MSG)]
+    #[case::sha256_w16(PhantomData::<WotsCSha256W16>, MSG)]
+    #[case::sha256_192(PhantomData::<WotsCSha256_192>, MSG)]
+    #[case::sha256_256(PhantomData::<WotsCSha256_256>, MSG)]
+    #[case::sha3_w256(PhantomData::<WotsCSha3W256>, MSG)]
+    #[case::sha3_w256_bal(PhantomData::<WotsCSha3W256Balanced>, MSG)]
+    #[case::sha3_w16(PhantomData::<WotsCSha3W16>, MSG)]
+    #[case::sha3_192(PhantomData::<WotsCSha3_192>, MSG)]
+    #[case::sha3_256(PhantomData::<WotsCSha3_256>, MSG)]
+    fn sign_verify_and_stateless_equivalence<V: Variant>(
+        #[case] _v: PhantomData<V>,
+        #[case] msg: &[u8],
+    ) {
         // Generating the public key alone must agree with building the entire lookup table.
         let prepared = PreparedKey::<V>::generate(&SEED, LABEL, 7);
         let pk_only = PreparedKey::<V>::public_key_only(&SEED, LABEL, 7);
         assert_eq!(prepared.public_key(), pk_only);
 
         // The signature must be identical with or without precomputation.
-        let sig = prepared.sign(NS, MSG);
-        let sig_stateless = PreparedKey::<V>::sign_stateless(&SEED, LABEL, 7, NS, MSG);
+        let sig = prepared.sign(NS, msg);
+        let sig_stateless = PreparedKey::<V>::sign_stateless(&SEED, LABEL, 7, NS, msg);
         assert_eq!(sig, sig_stateless);
-        assert!(pk_only.verify(LABEL, 7, NS, MSG, &sig));
+        assert!(pk_only.verify(LABEL, 7, NS, msg, &sig));
 
         // The signature binds its namespace, message, counter and label.
-        assert!(!pk_only.verify(LABEL, 7, b"other", MSG, &sig));
+        assert!(!pk_only.verify(LABEL, 7, b"other", msg, &sig));
         assert!(!pk_only.verify(LABEL, 7, NS, b"other", &sig));
-        assert!(!pk_only.verify(LABEL, 8, NS, MSG, &sig));
-        assert!(!pk_only.verify([0x33u8; LABEL_LEN], 7, NS, MSG, &sig));
+        assert!(!pk_only.verify(LABEL, 8, NS, msg, &sig));
+        assert!(!pk_only.verify([0x33u8; LABEL_LEN], 7, NS, msg, &sig));
 
         // A modified node can decode but must fail verification.
         let mut raw = sig.encode().to_vec();
         let mid = raw.len() / 2;
         raw[mid] ^= 1;
         let bad = Signature::<V>::decode(Copying(raw.as_slice())).unwrap();
-        assert!(!pk_only.verify(LABEL, 7, NS, MSG, &bad));
+        assert!(!pk_only.verify(LABEL, 7, NS, msg, &bad));
     }
 
     #[rstest]
