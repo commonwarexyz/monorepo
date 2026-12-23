@@ -289,6 +289,7 @@ index is volatile.
 **Focused tests**
 
 - `multimmit::scheme::tests::signing::ordinary_signatures_are_role_and_domain_bound_for_both_variants`
+- `multimmit::scheme::tests::subjects::every_subject_kind_signs_under_its_own_namespace`
 - `multimmit::machine::tests::stranded::an_exit_from_beyond_the_horizon_still_proves_equivocation`
 - `multimmit::machine::tests::crypto::objective_equivocation_is_attributed_for_fn_dsa_512`
 - `multimmit::machine::tests::crypto::objective_equivocation_is_attributed_for_fn_dsa_1024`
