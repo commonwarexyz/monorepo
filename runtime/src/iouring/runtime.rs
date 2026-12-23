@@ -179,9 +179,12 @@
 //! a task left behind find theirs closed. A worker that fails is replaced by a
 //! new one. [`blocking`] describes how blocking threads wait for tasks.
 //!
-//! I/O and sleeps register directly with the worker that first polls them,
-//! except that a blocking worker hands its I/O to the blocking I/O worker. I/O
-//! on a worker's own ring is observed on that worker until its first poll on
+//! An uncached read can wait for its direct descriptor before registering
+//! with the worker that resumes it. Other I/O and sleeps register directly
+//! with the worker that first polls them. In either case a blocking worker
+//! hands its I/O to the blocking I/O worker.
+//!
+//! I/O on a worker's own ring is observed on that worker until its first poll on
 //! another thread, which has the worker forward the result through a channel
 //! that every later poll uses. A blocking task's I/O is observed through such a
 //! channel from registration on, since no thread that polls it owns the ring
@@ -259,6 +262,10 @@
 //!                                                    |
 //!                                                    v
 //!                                  take a worker failure sent meanwhile
+//!                                                    |
+//!                                                    v
+//!                                  stop new storage jobs and drain the
+//!                                  storage pool, including queued closes
 //!                                                    |
 //!                                                    v
 //!                                        return result or resume panic
@@ -404,6 +411,10 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// depending on whether the two threads are spinning or asleep, and blocking
 /// tasks share that worker's ring and storage queue depth. Keep I/O-heavy work
 /// off blocking tasks.
+///
+/// Synchronous filesystem calls use a separate pool of ringless threads.
+/// [`Self::with_max_storage_threads`] sets the limit and
+/// [`Self::with_storage_keep_alive`] controls when idle threads retire.
 #[derive(Clone)]
 pub struct Config {
     /// Pool workers, including the calling thread.
@@ -416,6 +427,10 @@ pub struct Config {
     /// How long a blocking thread beyond the minimum waits idle for another
     /// task before it exits, defaulting to 10 seconds.
     blocking_keep_alive: NonZeroDuration,
+    /// Maximum number of threads for synchronous filesystem calls.
+    max_storage_threads: NonZeroU32,
+    /// Idle lifetime of surplus filesystem threads.
+    storage_keep_alive: NonZeroDuration,
     /// Every Nth poll of a busy pool worker looks at the global queue first,
     /// defaulting to 31.
     global_queue_interval: NonZeroU32,
@@ -458,6 +473,8 @@ impl Config {
             max_blocking_threads: NZU32!(512),
             min_blocking_threads: 0,
             blocking_keep_alive: NZDuration!(Duration::from_secs(10)),
+            max_storage_threads: NZU32!(32),
+            storage_keep_alive: NZDuration!(Duration::from_secs(10)),
             global_queue_interval: NZU32!(31),
             ring_size: if cfg!(test) {
                 NZU32!(128)
@@ -538,6 +555,24 @@ impl Config {
     /// ones that reach this keep-alive and exit.
     pub const fn with_blocking_keep_alive(mut self, keep_alive: NonZeroDuration) -> Self {
         self.blocking_keep_alive = keep_alive;
+        self
+    }
+
+    /// Set the maximum number of threads for synchronous filesystem calls.
+    /// Defaults to 32. Storage starts one thread and grows the pool on demand.
+    /// With only one thread, a slow file close delays every queued call.
+    ///
+    /// These threads have no rings and do not count toward
+    /// [`Self::with_max_blocking_threads`].
+    pub const fn with_max_storage_threads(mut self, threads: NonZeroU32) -> Self {
+        self.max_storage_threads = threads;
+        self
+    }
+
+    /// Set how long surplus storage threads wait idle before exiting.
+    /// Defaults to 10 seconds. Storage keeps one thread for final closes.
+    pub const fn with_storage_keep_alive(mut self, keep_alive: NonZeroDuration) -> Self {
+        self.storage_keep_alive = keep_alive;
         self
     }
 
@@ -710,6 +745,16 @@ impl Config {
         self.blocking_keep_alive
     }
 
+    /// Return the maximum number of storage threads.
+    pub const fn max_storage_threads(&self) -> NonZeroU32 {
+        self.max_storage_threads
+    }
+
+    /// Return how long surplus storage threads wait idle before exiting.
+    pub const fn storage_keep_alive(&self) -> NonZeroDuration {
+        self.storage_keep_alive
+    }
+
     /// Return how often a busy pool worker looks at the global queue first:
     /// every Nth poll.
     pub const fn global_queue_interval(&self) -> NonZeroU32 {
@@ -875,7 +920,7 @@ pub struct Shared {
     /// Every live ordinary task, retained so the pool workers' cleanup can
     /// drop its future.
     tasks: Tasks,
-    /// Metered storage with its metadata lock and directory hold.
+    /// Metered storage with its filesystem pool and directory hold.
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
@@ -2189,13 +2234,19 @@ fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
 /// Native io_uring runner executing ordinary tasks on a pool of workers, the
 /// first on its calling thread.
 ///
+/// Starting the runner inside another executor's task is unsupported. Use a
+/// separate thread so the executor can keep making progress. For example, a
+/// Tokio task that exhausts its cooperative budget must yield to replenish it,
+/// but [`crate::Runner::start`] holds the calling thread until the runner exits.
+///
 /// The root future doesn't have to be Send and always runs on the calling
 /// thread. Ordinary spawned futures run on whichever pool worker takes them,
 /// dedicated ones on threads of their own, and blocking ones on blocking
 /// threads. The runner waits for every pool worker, the cleanup of dedicated
 /// and blocking tasks, every blocking thread, the blocking I/O worker, and
-/// retained writes, syncs, and resizes before returning or resuming a panic.
-/// Native thread-local destruction may follow.
+/// retained writes, syncs, and resizes. It then drains admitted storage work
+/// before returning or resuming a panic. Blobs held beyond shutdown keep a
+/// storage thread for their final close. Native thread-local destruction may follow.
 pub struct Runner {
     /// Settings validated before any runtime resources are created.
     cfg: Config,
@@ -2262,6 +2313,8 @@ impl crate::Runner for Runner {
         let storage = Storage::new(StorageConfig {
             storage_directory: self.cfg.storage_directory.clone(),
             blob_layouts: self.cfg.storage_blob_layouts.clone(),
+            max_threads: self.cfg.max_storage_threads,
+            keep_alive: self.cfg.storage_keep_alive,
         });
 
         // Storage construction acquires the directory hold first. This sync
@@ -2429,6 +2482,10 @@ impl crate::Runner for Runner {
             }
             worker.result(output)
         });
+
+        // The last ring retirement may have released a file. Drain all
+        // admitted storage work even if a context escapes the runner.
+        shared.storage.inner().shutdown();
         metric.finish();
 
         match output {
