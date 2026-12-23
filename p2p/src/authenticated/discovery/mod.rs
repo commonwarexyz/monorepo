@@ -608,7 +608,7 @@
 use commonware_cryptography::handshake::sake::signing::Keys;
 use commonware_runtime::IoBuf;
 #[commonware_macros::stability(ALPHA)]
-use commonware_stream::signed::{Material, SakeSigned};
+use commonware_stream::{SakeSips, sips::Material};
 use commonware_stream::{
     Upgrader as StreamUpgrader,
     cups::Cups,
@@ -751,7 +751,7 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<N: Clone, C, R: Keys> HasIdentity for SakeSigned<N, C, R> {
+impl<N: Clone, C, R: Keys> HasIdentity for SakeSips<N, C, R> {
     type Identity = Identity<N, Material<R>>;
 
     fn identity(&self) -> &Self::Identity {
@@ -831,7 +831,7 @@ mod tests {
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
-    use commonware_stream::{Entry as _, Peers, SakeCups, SakeCupsSuite, cups, signed};
+    use commonware_stream::{Entry as _, Peers, SakeCups, SakeCupsSuite, cups, sips};
     use commonware_stream_wots_c::Chains;
     use commonware_utils::{
         NZDuration, NZU32, NZUsize, SystemTimeExt as _, TryCollect, Widen,
@@ -3360,19 +3360,19 @@ mod tests {
     }
 
     #[test]
-    fn signed_entry_address_records_follow_the_selected_key() {
+    fn sips_entry_address_records_follow_the_selected_key() {
         // Keep the first key after installing a new default under the same scheme.
         let peers = MultiPeers::new(1, 4200);
         let key = ed25519::PrivateKey::from_seed(10);
         let next = ed25519::PrivateKey::from_seed(11);
-        let local = peers.signed(0, [key.clone(), next.clone()]);
-        let entry = local.signed::<ed25519::PublicKey, Blake3>(3);
+        let local = peers.sips(0, [key.clone(), next.clone()]);
+        let entry = local.sips::<ed25519::PublicKey, Blake3>(3);
         let own = entry.suite(&key.public_key());
         let identity = local.identity();
         let signature = Records::sign(identity, &own, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
 
         // The address signature must verify only under the selected key.
-        let verify = |suite: &signed::Suite| {
+        let verify = |suite: &sips::Suite| {
             Records::verify(
                 identity,
                 &local.name(),
@@ -3594,19 +3594,19 @@ mod tests {
         }
 
         /// Returns the transport of peer `i` with its Ed25519 configuration and `keys` for
-        /// signed records.
-        fn signed<S: Signer, const K: usize>(
+        /// SIPS records.
+        fn sips<S: Signer, const K: usize>(
             &self,
             i: usize,
             keys: [S; K],
-        ) -> SakeSigned<ed25519::PublicKey, ChaCha20Poly1305, Chains> {
+        ) -> SakeSips<ed25519::PublicKey, ChaCha20Poly1305, Chains> {
             let mut identity = Identity::new(self.ed25519[i].public_key())
                 .with::<Blake3>(self.ed25519[i].clone(), sake::X25519);
             for key in keys {
                 identity = identity.with::<Blake3>(key, Signing::<Chains>::default());
             }
             let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
-            SakeSigned::new(handshake)
+            SakeSips::new(handshake)
         }
 
         /// Starts peer `i` with both configurations, as [Self::start_with] does.
@@ -3683,13 +3683,13 @@ mod tests {
             let peers = MultiPeers::new(3, 4200);
             let names = peers.names();
             let keys = [0, 1, 2].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
-            let [first, second, newcomer] = [0, 1, 2].map(|i| peers.signed(i, [keys[i].clone()]));
+            let [first, second, newcomer] = [0, 1, 2].map(|i| peers.sips(i, [keys[i].clone()]));
             let cups = first.keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
-            let signed = first.signed::<_, Blake3>(3);
+            let sips = first.sips::<_, Blake3>(3);
 
             // Only the first two nodes know the keyed set.
             let mut nodes = Vec::new();
@@ -3710,7 +3710,7 @@ mod tests {
             }
             hear_from(&mut nodes[0].1, &names[1..2], 0).await;
 
-            // Evict the keyed set so both nodes must use the signed entry.
+            // Evict the keyed set so both nodes must use the SIPS entry.
             let evicted_at = context.current().epoch_millis();
             let connected_since = || connected_since(&context, 0, &names[1]);
             assert!(connected_since().is_some_and(|since| since < evicted_at));
@@ -3721,19 +3721,19 @@ mod tests {
                     .zip(keys.iter().map(Signer::public_key)),
             );
             for (oracle, _) in &mut nodes {
-                oracle.track(1, signed.peers(set.clone()));
+                oracle.track(1, sips.peers(set.clone()));
             }
 
             // The newcomer knows only node 0 and advertises an unreachable address.
             let (mut oracle, mut receiver) = peers.start_with(
                 &context,
                 2,
-                (newcomer, signed.suite(&keys[0].public_key())),
+                (newcomer, sips.suite(&keys[0].public_key())),
                 local_address(4299),
                 NZUsize!(1),
                 Arc::default(),
             );
-            oracle.track(1, signed.peers(set));
+            oracle.track(1, sips.peers(set));
             hear_from(&mut receiver, &names[..2], 0).await;
 
             // The first two nodes replaced their CUPS connection.
@@ -3758,19 +3758,19 @@ mod tests {
                     .zip(keys.iter().map(Signer::public_key)),
             );
             let mut nodes = [0, 1].map(|i| {
-                let mut transport = peers.signed(i, [keys[i].clone()]);
+                let mut transport = peers.sips(i, [keys[i].clone()]);
                 if i == 0 {
                     let identity = transport.identity().clone().with::<Blake3>(
                         ml_dsa::PrivateKey::<MlDsa65>::from_seed(0),
                         Signing::<Chains>::default(),
                     );
-                    transport = SakeSigned::new(Sake::new(
+                    transport = SakeSips::new(Sake::new(
                         identity,
                         Duration::from_secs(5),
                         Duration::from_secs(10),
                     ));
                 }
-                let entry = transport.signed::<_, Blake3>(3);
+                let entry = transport.sips::<_, Blake3>(3);
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {

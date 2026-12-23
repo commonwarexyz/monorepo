@@ -555,7 +555,7 @@ mod tests {
     };
     use commonware_stream::{
         Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
-        Sender as StreamSender, Upgrader, cups, sake, signed::SakeSigned,
+        SakeSips, Sender as StreamSender, Upgrader, cups, sake,
     };
     use commonware_stream_wots_c::Chains;
     use commonware_utils::{
@@ -4540,10 +4540,10 @@ mod tests {
                 let bound = Duration::from_secs(60);
                 let identity = sake::Identity::new(key.public_key())
                     .with::<Blake3>(key, Signing::<Chains>::default());
-                let handshake = SakeSigned::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
+                let handshake = SakeSips::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
                     identity, bound, bound,
                 ));
-                let entry = handshake.signed::<ed25519::PublicKey, Blake3>(1);
+                let entry = handshake.sips::<ed25519::PublicKey, Blake3>(1);
                 let cfg = Config::local(
                     handshake,
                     b"fanout",
