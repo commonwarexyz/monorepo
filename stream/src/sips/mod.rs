@@ -21,7 +21,7 @@
 //!
 //! [SakeSips] runs the handshake. It also serves every
 //! [SakeCups](crate::SakeCups) entry, so one listener can move a network between the two record
-//! protocols.
+//! protocols. `commonware-stream-wots-c` provides [Keys] for WOTS+C and shows such a move.
 //!
 //! # Records
 //!
