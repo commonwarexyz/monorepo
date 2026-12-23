@@ -2,13 +2,14 @@
 
 use super::{
     BlockRef, CodecConfig, EpochGenesis, Error,
-    bounds::{MAX_U64_VARINT_SIZE, checked_sum, encoded_vec},
+    bounds::{checked_sum, encoded_vec},
     ensure_canonical_chains,
 };
 use crate::types::Height;
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Encode, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write,
+    Buf, Encode, EncodeSize, Error as CodecError, MaxEncodeSize as _, RangeCfg, Read, ReadExt,
+    Write,
 };
 use commonware_cryptography::{Digest, Hasher};
 
@@ -41,8 +42,8 @@ impl<D: Digest> TipRecord<D> {
         let chains = codec.chains();
         checked_sum(&[
             D::SIZE,
-            encoded_vec(chains, checked_sum(&[D::SIZE, MAX_U64_VARINT_SIZE, 5])?)?,
-            encoded_vec(chains, MAX_U64_VARINT_SIZE)?,
+            encoded_vec(chains, BlockRef::<D>::MAX_ENCODE_SIZE)?,
+            encoded_vec(chains, Height::MAX_ENCODE_SIZE)?,
         ])
     }
 

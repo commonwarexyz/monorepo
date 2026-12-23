@@ -2,10 +2,7 @@
 
 use super::{
     Attestation, DigestedLeader, Error, LeaderBlock, NullifyAttestation, Position,
-    bounds::{
-        MAX_U64_VARINT_SIZE, checked_product, checked_sum, encoded_len, encoded_vec,
-        max_index_width,
-    },
+    bounds::{checked_sum, encoded_len, encoded_vec, max_index_width},
 };
 use crate::{
     Epochable, Viewable,
@@ -390,10 +387,7 @@ impl<D: Digest> VoteBody<D> {
 
     /// Returns the largest encoding of a vote body under `codec`.
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
-        checked_sum(&[
-            checked_product(2, MAX_U64_VARINT_SIZE)?,
-            Ballot::<D>::max_encode_size(codec)?,
-        ])
+        checked_sum(&[Round::MAX_ENCODE_SIZE, Ballot::<D>::max_encode_size(codec)?])
     }
 }
 
@@ -570,7 +564,7 @@ impl<S: Scheme> NoVote<S> {
     /// Returns the largest encoding of a novote under `codec`.
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
-            checked_product(2, MAX_U64_VARINT_SIZE)?,
+            Round::MAX_ENCODE_SIZE,
             max_index_width(codec.participants())?,
             OrdinarySignature::<S>::SIZE,
         ])
@@ -649,7 +643,7 @@ impl<S: Scheme> Nullify<S> {
     /// Returns the largest encoding of a nullify share under `codec`.
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
-            checked_product(2, MAX_U64_VARINT_SIZE)?,
+            Round::MAX_ENCODE_SIZE,
             max_index_width(codec.participants())?,
             NullifySignature::<S>::MAX_ENCODE_SIZE,
         ])
