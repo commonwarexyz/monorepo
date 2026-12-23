@@ -544,9 +544,6 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
             });
             self.queued_bytes[stream.index()] -= dropped;
         }
-        for log in &mut self.logs {
-            log.release_snapshots();
-        }
     }
 
     /// Returns how the exact block can be read, with its frame location, or `None` when it is

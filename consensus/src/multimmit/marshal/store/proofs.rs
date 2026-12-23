@@ -735,7 +735,6 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         for position in index.drop_obsolete(floor_view) {
             log.release(position);
         }
-        log.release_snapshots();
         Ok(Self {
             index,
             log,
@@ -934,7 +933,6 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         for position in dropped {
             self.log.release(position);
         }
-        self.log.release_snapshots();
         Ok(())
     }
 
