@@ -106,7 +106,9 @@ impl<T> VerificationQueue<T> {
 /// One drain over the jobs that were waiting when it started.
 ///
 /// Each round tries up to [`FAST_DRAIN`] fast jobs, then one bulk job, until every job waiting at
-/// the start was tried once. A job that still does not fit goes back to the tail of its queue.
+/// the start was tried once or its queue stalls on a job that does not fit. A deferred job returns
+/// to the head of its queue and ends that queue's drain for this pass while the other queue
+/// continues.
 pub(crate) struct Pass {
     fast: usize,
     bulk: usize,
@@ -151,11 +153,24 @@ impl Pass {
         }
     }
 
-    /// Returns the job last taken by [`Self::next`] to the tail of its queue.
-    pub(crate) fn defer<T>(&self, queue: &mut VerificationQueue<T>, item: T) {
+    /// Returns the job last taken by [`Self::next`] to the head of its queue and stops
+    /// draining that queue for the rest of this pass.
+    ///
+    /// View-critical jobs register ordering claims in observation order before verification
+    /// workers are reserved. Letting younger smaller jobs bypass an older wider job lets a timed
+    /// stream of smaller jobs pin the older job's claim indefinitely.
+    pub(crate) fn defer<T>(&mut self, queue: &mut VerificationQueue<T>, item: T) {
         match self.from {
-            Urgency::Critical => queue.fast.push_back(item),
-            Urgency::Bulk => queue.bulk.push_back(item),
+            Urgency::Critical => {
+                queue.fast.push_front(item);
+                self.fast = 0;
+                self.lead = 0;
+            }
+            Urgency::Bulk => {
+                queue.bulk.push_front(item);
+                self.bulk = 0;
+                self.bulk_due = false;
+            }
         }
     }
 }
@@ -192,22 +207,56 @@ mod tests {
     }
 
     #[test]
-    fn deferred_jobs_keep_their_queue_and_are_tried_once_per_pass() {
+    fn deferred_head_stops_its_queue_without_blocking_the_other() {
         let mut queue = VerificationQueue::new(64);
-        for job in 0..2 {
+        for job in 0..3 {
             queue.push(job, Urgency::Critical).unwrap();
         }
-        queue.push(100, Urgency::Bulk).unwrap();
+        for job in 100..102 {
+            queue.push(job, Urgency::Bulk).unwrap();
+        }
 
-        // A pass tries each waiting job once, even when every job is deferred.
-        let tried = drain(&mut queue, |_| false);
-        assert_eq!(tried, [0, 1, 100]);
+        // A stalled head returns to the front and stops younger jobs in that queue, while the
+        // other queue still drains.
+        let tried = drain(&mut queue, |job| job >= 100);
+        assert_eq!(tried, [0, 100, 101]);
 
-        // Deferred jobs keep their queue and order, so the next pass tries them the same way.
+        // Once capacity opens for the head, the stalled queue resumes in strict FIFO order.
         let tried = drain(&mut queue, |job| job != 1);
-        assert_eq!(tried, [0, 1, 100]);
+        assert_eq!(tried, [0, 1]);
         let tried = drain(&mut queue, |_| true);
-        assert_eq!(tried, [1]);
+        assert_eq!(tried, [1, 2]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn smaller_fast_jobs_cannot_bypass_a_wider_head() {
+        let mut queue = VerificationQueue::new(64);
+        queue.push(32, Urgency::Critical).unwrap();
+        queue.push(17, Urgency::Critical).unwrap();
+        queue.push(4, Urgency::Critical).unwrap();
+        queue.push(1, Urgency::Bulk).unwrap();
+
+        // Free capacity fits every younger fast job, yet none may bypass the 32-unit head.
+        let tried = drain(&mut queue, |units| units <= 31);
+        assert_eq!(tried, [32, 1]);
+
+        // As soon as 32 units are free, the head runs first and the remaining fast jobs wait on
+        // the next pass in arrival order.
+        let mut free = 48u32;
+        let mut tried = Vec::new();
+        let mut pass = queue.pass();
+        while let Some(units) = pass.next(&mut queue) {
+            tried.push(units);
+            if units <= free {
+                free -= units;
+            } else {
+                pass.defer(&mut queue, units);
+            }
+        }
+        assert_eq!(tried, [32, 17]);
+        let tried = drain(&mut queue, |_| true);
+        assert_eq!(tried, [17, 4]);
         assert!(queue.is_empty());
     }
 
