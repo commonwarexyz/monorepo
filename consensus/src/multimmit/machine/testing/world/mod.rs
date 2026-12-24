@@ -1087,6 +1087,11 @@ impl<'a> World<'a> {
             coordinate()
         );
         assert!(
+            progress.outbox_occupancy + 2 <= resources.max_outbox_effects(),
+            "{}: the durable outbox must leave room for the current view's signing choice",
+            coordinate()
+        );
+        assert!(
             progress.dependency_waiters <= self.fixture.profiles[replica].max_waiting_artifacts(),
             "{}: waiting messages must fit every signer's share",
             coordinate()

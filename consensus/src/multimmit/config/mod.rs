@@ -24,8 +24,8 @@ pub(crate) use profile::HEIGHT_WINDOW_PIPELINES;
 pub use profile::Tuning;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use profile::{
-    EARLY_ARTIFACTS_PER_SIGNER, Profile, RETRY_CEILING_VIEWS, ResourceLimits, Role,
-    VERIFIED_BLOCKS_PER_HEIGHT,
+    DA_PUBLICATIONS_PER_SLOT, EARLY_ARTIFACTS_PER_SIGNER, OWN_MESSAGES_PER_VIEW, Profile,
+    RETRY_CEILING_VIEWS, ResourceLimits, Role, VERIFIED_BLOCKS_PER_HEIGHT,
 };
 pub(crate) use protocol::EpochState;
 pub use protocol::{LeaderSchedule, Parameters, Protocol};
