@@ -23,6 +23,11 @@
 //! checks safety only and skips that gate. A final fixed-window settle then lets
 //! any still-runnable recovery work emit before a last safety check.
 //!
+//! The input's congestion ([`congestion`]) puts its bandwidth and backlog
+//! limits on the network once it is set up. Temporary limits are lifted with
+//! the finishing phase's last heals, before the terminal gate; an episode with
+//! persistent limits checks safety only, with no terminal gate.
+//!
 //! Kill is `mallory::lifecycle::crash_stop`; Start/Reload are durable restarts
 //! (same partition, retained reporter, journal replay); Disconnect/Reconnect
 //! are surgical per-edge link changes, so the harness never drops in-flight
@@ -47,7 +52,7 @@ use super::{
     watch::Checker,
 };
 use crate::{
-    invariants,
+    await_pre_heal_messages, invariants, longest_in_flight,
     mallory::{
         lifecycle,
         runner::{FinalizationClock, StepBoundary, liveness_target, wait_for_step_boundary},
@@ -63,13 +68,13 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, EngineSettings, FUZZ_LOG_ENV, ManagedValidator, N4F0C4, PublicKeyOf, bounds,
-    build_validator_with_settings, clog, journaled_votes,
+    build_validator_with_settings, clog, congestion, journaled_votes,
     knobs::KnobPlan,
     progress,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
-    utils::Partition,
+    utils::{BaselineTopology, Partition},
     yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
@@ -327,10 +332,14 @@ pub(crate) mod seams {
         types::{Epoch, Round, View},
     };
     use commonware_consensus_fuzz_core::{
+        clog,
         simplex::Simplex,
         simplex_audit::{AutomatonEvent, Event},
     };
     use commonware_cryptography::sha256::Digest as Sha256Digest;
+    use commonware_p2p::{Recipients, Sender as _, simulated::Oracle};
+    use commonware_runtime::{Quota, deterministic};
+    use commonware_utils::{Array, NZU32};
     use std::cell::Cell;
 
     /// One planted fault, spent by the first place that applies it, so it
@@ -367,6 +376,41 @@ pub(crate) mod seams {
         /// durability read then replays as a recovery that accepted a torn
         /// record would.
         ReplayTornRecord,
+        /// At the terminal liveness gate of a chaos run, validator 0 gets a
+        /// receiver that the network delivers a message to and nobody reads
+        /// ([`plant_unread`]).
+        UnreadAtFinish,
+    }
+
+    /// A receiver of validator 0 on a channel no engine reads, wrapped as a
+    /// run's receivers are ([`clog::wrap`]), and one message from validator 1
+    /// to it. The receiver and its channel's senders, kept until the episode
+    /// ends.
+    pub(crate) async fn plant_unread<K: Array>(
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+    ) -> impl Sized + use<K> {
+        const CHANNEL: u64 = u64::MAX;
+        let quota = Quota::per_second(NZU32!(1_024));
+        let register = |node: &K| {
+            let control = oracle.control(node.clone());
+            async move {
+                control
+                    .register(CHANNEL, quota)
+                    .await
+                    .expect("a fresh channel")
+            }
+        };
+        let (mut sender, _) = register(&participants[1]).await;
+        let (to_zero, receiver) = register(&participants[0]).await;
+        let receiver = clog::wrap(context, &participants[0], receiver);
+        sender.send(
+            Recipients::One(participants[0].clone()),
+            &b"unread"[..],
+            false,
+        );
+        (sender, to_zero, receiver)
     }
 
     /// View of the planted proposal request: far above any view an episode
@@ -940,6 +984,13 @@ fn run_with<P: Simplex>(
         // rebuild through them; the connectivity controller gets its own clone.
         let (mut oracle, participants, schemes, mut registrations) =
             commonware_consensus_fuzz_core::setup_network::<P>(&mut context, &input).await;
+        congestion::apply(
+            &oracle,
+            &participants,
+            &input.congestion,
+            input.configuration,
+        )
+        .await;
         commonware_consensus_fuzz_core::print_fuzz_input::<P>(
             commonware_consensus_fuzz_core::Mode::Chaos,
             &input,
@@ -997,9 +1048,10 @@ fn run_with<P: Simplex>(
 
 /// One chaos episode over the validators `managed`, built and running on a
 /// fully connected network, from the first step to the final checks: the fault
-/// loop, the finishing phase that drains every pending heal, the terminal
-/// liveness gate (unless a knob of `input` is aggressive), the settle window
-/// and the full safety suite. Kill, Start and
+/// loop, the finishing phase that drains every pending heal and lifts
+/// temporary congestion, the terminal liveness gate (unless a knob of `input`
+/// is aggressive or its congestion persists), the settle window and the full
+/// safety suite. Kill, Start and
 /// Reload go through `crashes`; everything else, including every check, is
 /// the same for every [`Crashes`] backend. Returns the auditor state.
 #[allow(clippy::too_many_arguments)]
@@ -1112,6 +1164,9 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         .await;
     }
 
+    if input.congestion.is_temporary() {
+        congestion::clear(oracle, participants).await;
+    }
     clog::release_all().await;
 
     let conditions = schedule.conditions();
@@ -1122,14 +1177,25 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         "chaos harness: finishing phase left unhealthy nodes: {conditions:?}",
     );
 
-    // An episode with an aggressive knob checks safety only: it has healed
-    // every fault and goes on to the settle window and the safety suite.
-    if input.knobs.is_liveness_safe() {
+    // An episode with an aggressive knob or persistent congestion checks
+    // safety only: it goes on to the settle window and the safety suite.
+    if input.knobs.is_liveness_safe() && input.congestion.is_liveness_safe() {
         // Terminal liveness is sound only after every scheduled heal has
         // restored the all-honest, fully connected committee. Demand one fresh
         // finalization above the highest post-heal frontier from every node, so
         // a single healthy reporter cannot hide another node wedged by its last
-        // trigger or restart.
+        // trigger or restart. The frontier counts every message sent before
+        // the last heals, the lifted limits and the clogs' release first, so
+        // a finalization they complete is not fresh.
+        let baseline =
+            BaselineTopology::full_mesh(n, &commonware_consensus_fuzz_core::default_link());
+        let in_flight = longest_in_flight(&baseline, input.degraded_links_active());
+        #[cfg(test)]
+        let _unread = match seams::take(|plant| plant == seams::Plant::UnreadAtFinish) {
+            Some(_) => Some(seams::plant_unread(context, oracle, participants).await),
+            None => None,
+        };
+        await_pre_heal_messages(context, participants, in_flight).await;
         clock.drain();
         let live: HashSet<usize> = (0..n).collect();
         let max_baseline = clock.baseline(&live);
@@ -1319,6 +1385,16 @@ pub(super) mod tests {
             .expect("an invariant fails with a formatted message")
     }
 
+    /// A live control of the wait before the terminal liveness gate reads its
+    /// frontier: validator 0 leaves a message delivered before it unread, so
+    /// the episode fails as blind instead of reading a frontier that misses
+    /// it.
+    #[test]
+    fn an_unread_message_at_the_finish_is_blind() {
+        let message = planted_failure(7, seams::Plant::UnreadAtFinish);
+        assert!(message.starts_with(crate::BLIND_AFTER_GST), "{message}");
+    }
+
     /// A live control of the honest-block check of a chaos episode: one
     /// validator blocks another at its end.
     #[test]
@@ -1479,6 +1555,54 @@ pub(super) mod tests {
             let first = run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
             let first_log = log::take();
             let second = run_with::<SimplexCertificateMock>(input, PLANTED_STEPS);
+            assert_eq!(first, second, "{plan}: a replay must reach the same state");
+            assert_eq!(
+                first_log,
+                log::take(),
+                "{plan}: a replay must take the same decisions"
+            );
+        }
+    }
+
+    /// Episodes under congestion with a zero rate on every node complete and
+    /// replay exactly: a temporary one with unclog bursts, whose limits the
+    /// finishing phase lifts before the terminal liveness gate, and a
+    /// persistent one, checked for safety only.
+    #[test]
+    fn congested_episodes_complete_and_replay_exactly() {
+        use commonware_consensus_fuzz_core::congestion::{
+            CongestionMode, CongestionPlan, Direction, Scope,
+        };
+        let _episode = crate::chaos::episode_held();
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
+        let temporary = CongestionPlan {
+            mode: CongestionMode::Temporary,
+            scope: Scope::All,
+            direction: Direction::Both,
+            bandwidth: 0,
+            backlog: None,
+            peer_select: 0,
+            burst: true,
+        };
+        let persistent = CongestionPlan {
+            mode: CongestionMode::Persistent,
+            burst: false,
+            ..temporary
+        };
+        for plan in [temporary, persistent] {
+            let mut input = chaos_input(7);
+            input.required_containers = PLANTED_STEPS as u64;
+            input.congestion = plan;
+            let episode = || {
+                clog::with_burst_release(plan.unclog_burst(), || {
+                    run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS)
+                })
+            };
+            let _ = log::take();
+            let first = episode();
+            let first_log = log::take();
+            let second = episode();
             assert_eq!(first, second, "{plan}: a replay must reach the same state");
             assert_eq!(
                 first_log,

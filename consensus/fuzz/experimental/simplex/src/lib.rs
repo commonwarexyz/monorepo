@@ -45,6 +45,7 @@ use commonware_consensus_fuzz_core::{
     N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring,
     TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter,
     TwinsSetup, TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog,
+    congestion::{self, CongestionPlan},
     continuation, default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout,
     gray_failure,
     knobs::KnobPlan,
@@ -225,14 +226,16 @@ pub(crate) fn quiet_run(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether a run is checked as a quiet one, with no nullification: a quiet run
-/// (see [`quiet_run`]) with no clog, no slow link, no gray failure and no
-/// aggressive knob ([`KnobPlan::is_liveness_safe`]).
+/// (see [`quiet_run`]) with no clog, no slow link, no gray failure, no
+/// aggressive knob ([`KnobPlan::is_liveness_safe`]) and no congestion
+/// ([`CongestionPlan::is_mild`]).
 fn checked_as_quiet(input: &FuzzInput, trusted: bool) -> bool {
     quiet_run(input, trusted)
         && !clog::clogged_run()
         && !slow::slowed_run()
         && gray_failure::armed().is_none()
         && input.knobs.is_liveness_safe()
+        && input.congestion.is_mild()
 }
 
 /// Whether the two highest-index validators certify slowly: a quiet run
@@ -242,7 +245,8 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether a run must make progress: a valid configuration, no withheld
-/// block and no aggressive knob ([`KnobPlan::is_liveness_safe`]). A run
+/// block, no aggressive knob ([`KnobPlan::is_liveness_safe`]) and no
+/// congestion that outlasts GST ([`CongestionPlan::is_liveness_safe`]). A run
 /// without a network fault must finalize `required_containers`; a run with one
 /// must make progress after its GST (see [`fault_schedule`] and
 /// [`end_fault_phase`]; Ghost: [`gst_of`] and [`reach_gst`]). The progress
@@ -251,6 +255,7 @@ fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
     input.configuration.is_valid()
         && matches!(input.block_filter, BlockFilterChoice::None)
         && input.knobs.is_liveness_safe()
+        && input.congestion.is_liveness_safe()
 }
 
 /// Mixed into every byte of the GST stream, so that it differs from the
@@ -368,12 +373,14 @@ impl FaultSchedule {
 
 /// Whether a run has a network fault: a cut (a static or adaptive partition),
 /// degraded links ([`FuzzInput::degraded_links_active`]), an armed clog plan
-/// ([`clog::armed`]) or an armed slow plan ([`slow::armed`]).
+/// ([`clog::armed`]), an armed slow plan ([`slow::armed`]) or bandwidth limits
+/// ([`CongestionPlan::has_bandwidth_fault`]). Unclog bursts alone are none.
 fn has_network_fault(input: &FuzzInput) -> bool {
     !input.partition.is_connected()
         || input.degraded_links_active()
         || clog::armed()
         || slow::armed()
+        || input.congestion.has_bandwidth_fault()
 }
 
 /// How many views the lead-in of a run on the tape `tape` waits to see
@@ -621,13 +628,16 @@ pub(crate) struct FaultPhase {
     /// The longest a message sent before the heal can take to cross its link
     /// ([`longest_in_flight`]).
     in_flight: Duration,
+    /// The run's congestion, whose limits the heal lifts when they are
+    /// temporary.
+    congestion: CongestionPlan,
 }
 
 /// The longest a message sent before the heal can take to cross its link: the
 /// longest latency ([`longest_latency`]) of the slowest link that the slow
 /// plan makes ([`slow::slowest`]) of an edge of `baseline`, or of the degraded
 /// link when `degraded`.
-fn longest_in_flight(baseline: &BaselineTopology, degraded: bool) -> Duration {
+pub(crate) fn longest_in_flight(baseline: &BaselineTopology, degraded: bool) -> Duration {
     baseline
         .iter()
         .map(|(_, link)| link.clone())
@@ -685,13 +695,15 @@ async fn wait_lead_in<K, R>(
 /// 3. the slow links and their spells, fitted into the fault phase
 ///    ([`slow::start`]);
 /// 4. the clogs, fitted into the fault phase ([`clog::start`]);
-/// 5. the scheduler of an adaptive cut, over `baseline`, last: until then
+/// 5. the bandwidth and backlog limits of the congestion plan
+///    ([`congestion::apply`]);
+/// 6. the scheduler of an adaptive cut, over `baseline`, last: until then
 ///    nothing but this function changes a link, so the links that steps 2
 ///    and 3 install are the ones the cut of step 1 leaves.
 ///
-/// GST is `fault_duration` after the onset. Steps 1 to 3 await the network,
-/// so they take time; the spells and the clogs still count their times from
-/// the onset, so each ends by GST.
+/// GST is `fault_duration` after the onset. Steps 1 to 3 and 5 await the
+/// network, so they take time; the spells and the clogs still count their
+/// times from the onset, so each ends by GST.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_fault_phase<P, R>(
     context: &deterministic::Context,
@@ -768,6 +780,7 @@ where
     .await;
     let in_flight = longest_in_flight(baseline, input.degraded_links_active());
     clog::start(context, participants, onset, schedule.fault_duration);
+    congestion::apply(oracle, participants, &input.congestion, input.configuration).await;
     let scheduler = spawn_network_fault_scheduler_over::<P, _>(
         context,
         oracle,
@@ -782,23 +795,27 @@ where
 
     FaultPhase {
         gst: onset + schedule.fault_duration,
-        early_heal: !input.degraded_links_active() && !clog::armed() && !slow::armed(),
+        early_heal: !input.degraded_links_active()
+            && !clog::armed()
+            && !slow::armed()
+            && !input.congestion.has_bandwidth_fault(),
         scheduler,
         in_flight,
+        congestion: input.congestion,
     }
 }
 
 /// Ends the fault phase `phase` at its GST, or for an adaptive cut that is the
 /// run's only network fault when its scheduler finishes first (every scheduled
 /// view passed): stops the scheduler, sets `healed` (the block filter's
-/// partition part), heals the network to `baseline` ([`progress::heal`]),
-/// and reads each reporter's finalized view. When `liveness` holds, every
-/// message sent before the heal counts in those views first, so a
+/// partition part), lifts temporary bandwidth and backlog limits
+/// ([`congestion::clear`]; persistent ones stay), heals the network to
+/// `baseline` ([`progress::heal`]), and reads each reporter's finalized view.
+/// When `liveness` holds, every message sent before the heal counts in those
+/// views first, so a
 /// finalization that such a message completes is not progress after GST: the
-/// heal waits until each has crossed its link (the phase's longest in-flight
-/// time, [`longest_in_flight`]), until each reporter's node has read what the
-/// clogs held ([`clog::drain`]), failing with [`BLIND_AFTER_GST`] when one has
-/// not within [`CLOG_DRAIN_BOUND`], and then [`PROCESSING_ALLOWANCE`] more.
+/// heal waits for them ([`await_pre_heal_messages`] with the reporters'
+/// nodes and the phase's longest in-flight time, [`longest_in_flight`]).
 /// Returns the heal instant, those views and the progress target: one above
 /// the highest of them
 /// ([`TargetPolicy::AdvanceGlobalMax`]) and at least `required_containers`.
@@ -831,6 +848,7 @@ where
         scheduler,
         early_heal,
         in_flight,
+        congestion,
     } = phase;
     let at = match scheduler {
         Some(mut scheduler) if early_heal => {
@@ -862,16 +880,15 @@ where
     } else {
         HealMode::SafetyOnly
     };
+    // Lifted first, so what the limits held arrives within its link's latency
+    // and the heal's barrier finds the congestion healed.
+    if congestion.is_temporary() {
+        congestion::clear(oracle, participants).await;
+    }
     progress::heal(oracle, participants, baseline, mode).await;
     if liveness {
-        context.sleep(in_flight).await;
         let honest: Vec<K> = reporters.iter().map(|(key, _)| key.clone()).collect();
-        if !clog::drain(context, &honest, CLOG_DRAIN_BOUND).await {
-            panic!(
-                "{BLIND_AFTER_GST}: an honest node left messages that the clogs held unread for {CLOG_DRAIN_BOUND:?}"
-            );
-        }
-        context.sleep(PROCESSING_ALLOWANCE).await;
+        await_pre_heal_messages(context, &honest, in_flight).await;
     }
     let views = finalized_views(reporters).await;
     let target = TargetPolicy::AdvanceGlobalMax { cap: None }
@@ -892,6 +909,28 @@ where
     Heal { at, target, views }
 }
 
+/// Waits until the messages sent before a heal have reached the honest nodes
+/// `honest` and been acted on, so finalized views read next count them: until
+/// each has crossed its link (`in_flight`, the longest a message sent before
+/// the heal takes), until each of those nodes has read every message the
+/// network delivered to it by then ([`clog::drain`]: in a clog's queue, its
+/// receivers' pacing queue or the network's receiver), failing with
+/// [`BLIND_AFTER_GST`] when one has not within [`CLOG_DRAIN_BOUND`], and then
+/// [`PROCESSING_ALLOWANCE`] more.
+pub(crate) async fn await_pre_heal_messages<K: Array>(
+    context: &deterministic::Context,
+    honest: &[K],
+    in_flight: Duration,
+) {
+    context.sleep(in_flight).await;
+    if !clog::drain(context, honest, CLOG_DRAIN_BOUND).await {
+        panic!(
+            "{BLIND_AFTER_GST}: an honest node left messages delivered before the heal unread for {CLOG_DRAIN_BOUND:?}"
+        );
+    }
+    context.sleep(PROCESSING_ALLOWANCE).await;
+}
+
 /// The view each reporter of `reporters` has finalized, in reporter order.
 async fn finalized_views<K, R>(reporters: &mut [(K, R)]) -> Vec<u64>
 where
@@ -905,8 +944,9 @@ where
     views
 }
 
-/// How long a heal waits for the honest nodes to read what the clogs held
-/// ([`clog::drain`]) before it fails with [`BLIND_AFTER_GST`]. The wait is part
+/// How long a heal waits for the honest nodes to read every message the
+/// network delivered to them before it ([`clog::drain`]) before it fails
+/// with [`BLIND_AFTER_GST`]. The wait is part
 /// of the post-GST window ([`post_gst_window`]), which counts from the heal.
 const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
 
@@ -917,7 +957,8 @@ const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
 const PROCESSING_ALLOWANCE: Duration = Duration::from_millis(100);
 
 /// The start of the failure message of a run whose heal cannot read fresh
-/// baselines: an honest node has not read what the clogs held.
+/// baselines: an honest node has not read every message the network delivered
+/// to it before the heal.
 const BLIND_AFTER_GST: &str = "simplex: blind after GST";
 
 /// The start of the failure message of a run that makes no progress after its
@@ -4860,11 +4901,15 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
 
     let raw_bytes = input.raw_bytes.clone();
     let knobs = input.knobs;
+    let congestion = input.congestion;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
     let _episode = matches!(M::MODE, Mode::Chaos | Mode::ChaosTwins).then(chaos::episode_held);
-    let run_result = match M::MODE {
+    // A run that draws unclog bursts releases its clogs and drains its
+    // receivers unpaced; only the Standard, faulty-network and chaos inputs
+    // draw them.
+    let run_result = clog::with_burst_release(congestion.unclog_burst(), || match M::MODE {
         Mode::Standard => panic::catch_unwind(panic::AssertUnwindSafe(|| {
             with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, true, None))
         })),
@@ -4889,7 +4934,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
         Mode::ChaosTwins => {
             panic::catch_unwind(panic::AssertUnwindSafe(|| chaos::twins::run::<P>(input)))
         }
-    };
+    });
     match run_result {
         Ok(()) => {
             // Drain the byzzfuzz log on success too so a *next* run (Byzzfuzz
@@ -4907,7 +4952,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs}");
+            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion}");
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
             // panic itself, before unwinding reaches here). No work needed
@@ -4981,15 +5026,18 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
 
     let raw_bytes = input.raw_bytes.clone();
     let knobs = input.knobs;
-    let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
-        #[cfg(test)]
-        tests::AUDIT_REJECTED.set(Some(rejected));
-        #[cfg(not(test))]
-        let _ = rejected;
-    }));
+    let congestion = input.congestion;
+    let run_result = clog::with_burst_release(congestion.unclog_burst(), || {
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
+            #[cfg(test)]
+            tests::AUDIT_REJECTED.set(Some(rejected));
+            #[cfg(not(test))]
+            let _ = rejected;
+        }))
+    });
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs}");
+        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion}");
         panic::resume_unwind(payload);
     }
 }
@@ -5074,7 +5122,10 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS,
         MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, NAMESPACE,
-        QUIET_PAIR_MIN_CONTAINERS, fuzz_runtime_timeout, strategy::StrategyChoice,
+        QUIET_PAIR_MIN_CONTAINERS,
+        congestion::{CongestionMode, Direction, Scope},
+        fuzz_runtime_timeout,
+        strategy::StrategyChoice,
         utils::SetPartition,
     };
     use commonware_invariants::minifuzz;
@@ -6063,6 +6114,30 @@ mod tests {
         assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
     }
 
+    /// Planted fault: the honest nodes' ingress is limited to zero through the
+    /// fault phase while they are sent views 2 to 41, and after GST no view is
+    /// sent, with and without bursts. The heal lifts the limit, so the views
+    /// arrive together and each node reads them one at a time, paced or, with
+    /// bursts, as fast as it asks; the heal reads its baselines only once the
+    /// nodes have read every message the network delivered to them by then,
+    /// from a receiver's queue or the network's receiver, and acted on it, so
+    /// those finalizations are not progress after GST and the run fails with
+    /// the named post-GST failure. The healthy side sends one more view after
+    /// GST and passes.
+    #[test]
+    fn finalizations_a_lifted_limit_releases_are_not_progress_after_gst() {
+        for burst in [false, true] {
+            clog::with_burst_release(burst, || {
+                fresh_run(BeforeGst::Congested, true);
+                let message = catch_panic(|| fresh_run(BeforeGst::Congested, false));
+                assert!(
+                    message.starts_with(NO_PROGRESS_AFTER_GST),
+                    "burst {burst}: {message}"
+                );
+            });
+        }
+    }
+
     /// Planted fault: as in
     /// [`finalizations_held_before_gst_are_not_progress_after_it`], but one
     /// honest node stops reading at GST, so what the clogs held stays unread
@@ -6230,6 +6305,10 @@ mod tests {
         InFlight,
         /// As `Held`, and the first honest node stops reading at GST.
         Unread,
+        /// The honest nodes' ingress is limited to zero through the fault
+        /// phase, so the views arrive together when the heal lifts the limit
+        /// and wait in the nodes' receivers until each node reads them.
+        Congested,
     }
 
     /// A run of fake nodes through [`end_fault_phase`] and the post-GST wait:
@@ -6255,7 +6334,7 @@ mod tests {
             jitter: Duration::ZERO,
             success_rate: commonware_utils::probability!(1.0),
         };
-        let clogs = if before == BeforeGst::InFlight {
+        let clogs = if matches!(before, BeforeGst::InFlight | BeforeGst::Congested) {
             Vec::new()
         } else {
             (0..HONEST as u8)
@@ -6334,6 +6413,18 @@ mod tests {
 
                 let onset = context.current();
                 clog::start(&context, &participants, onset, FAULT_PHASE);
+                let congestion = if before == BeforeGst::Congested {
+                    CongestionPlan {
+                        mode: CongestionMode::Temporary,
+                        scope: Scope::All,
+                        direction: Direction::IngressOnly,
+                        bandwidth: 0,
+                        ..CongestionPlan::OFF
+                    }
+                } else {
+                    CongestionPlan::OFF
+                };
+                congestion::apply(&oracle, &participants, &congestion, N4F0C4).await;
                 if before == BeforeGst::InFlight {
                     for peer in &participants[..HONEST] {
                         oracle
@@ -6356,6 +6447,7 @@ mod tests {
                     scheduler: None,
                     early_heal: false,
                     in_flight,
+                    congestion,
                 };
                 deafen.store(true, Ordering::Relaxed);
                 let healed = AtomicBool::new(false);
@@ -6871,6 +6963,127 @@ mod tests {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(knob_input(plan))));
         UNREACHABLE.set(false);
         assert!(result.is_ok(), "an aggressive run checks safety only");
+    }
+
+    /// A congestion plan with limits on every participant: both directions at
+    /// `bandwidth` bytes per second, with `backlog`.
+    fn congestion_of(
+        mode: CongestionMode,
+        bandwidth: usize,
+        backlog: Option<NonZeroUsize>,
+        burst: bool,
+    ) -> CongestionPlan {
+        CongestionPlan {
+            mode,
+            scope: Scope::All,
+            direction: Direction::Both,
+            bandwidth,
+            backlog,
+            peer_select: 0,
+            burst,
+        }
+    }
+
+    /// The input of a congestion test: four required containers, one Byzantine
+    /// participant, a connected network and the congestion `plan`.
+    fn congested_input(plan: CongestionPlan) -> FuzzInput {
+        FuzzInput {
+            congestion: plan,
+            ..test_input(SEED, 4, TermLength::ONE)
+        }
+    }
+
+    /// The Standard run of `input` as its target runs it: unpaced when its
+    /// congestion draws unclog bursts.
+    fn congested(input: FuzzInput) {
+        clog::with_burst_release(input.congestion.unclog_burst(), || standard(input));
+    }
+
+    /// The views each reporter had finalized at the one heal of the run of
+    /// `input`, started with no lead-in so its fault phase starts at once.
+    fn views_at_heal(input: FuzzInput) -> Vec<u64> {
+        let summary = with_lead_in(0, || fault_summary_of(|| congested(input)));
+        let heals: Vec<Vec<u64>> = summary
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                fault_log::Event::Heal { views, .. } => Some(views.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heals.len(), 1, "{heals:?}");
+        heals.into_iter().next().unwrap()
+    }
+
+    /// Temporary limits on every participant, with a small backlog and unclog
+    /// bursts, give a connected run a fault phase with one heal; the run
+    /// passes the post-GST progress check and every other check, at the
+    /// smallest and at the default mailbox.
+    #[test]
+    fn temporary_congestion_with_bursts_passes_every_check() {
+        let plan = congestion_of(CongestionMode::Temporary, 256, NonZeroUsize::new(2), true);
+        for mailbox_size in [NZUsize!(1), DEFAULT_MAILBOX_SIZE] {
+            let input = FuzzInput {
+                mailbox_size,
+                ..congested_input(plan)
+            };
+            assert!(has_network_fault(&input) && should_bound_standard_liveness(&input));
+            assert!(!checked_as_quiet(&input, false));
+            views_at_heal(input);
+        }
+    }
+
+    /// A zero rate on every participant with no backlog limit and no unclog
+    /// burst: the lift at GST hands each receiver the whole backlog, which
+    /// leaves paced, and the heal reads its baselines once the honest nodes
+    /// have read it; the run passes the post-GST progress check and every
+    /// other check.
+    #[test]
+    fn a_paced_zero_rate_lift_passes_every_check() {
+        let plan = congestion_of(CongestionMode::Temporary, 0, None, false);
+        congested(congested_input(plan));
+    }
+
+    /// A zero rate on every participant holds the run back until GST: it has
+    /// finalized less by then than under a light limit on one node. The clear
+    /// at GST lets it pass the post-GST progress check.
+    #[test]
+    fn a_zero_rate_holds_the_run_until_the_clear() {
+        let zero = congestion_of(CongestionMode::Temporary, 0, None, true);
+        let light = CongestionPlan {
+            scope: Scope::SingleHonest,
+            direction: Direction::IngressOnly,
+            bandwidth: 8_000,
+            burst: false,
+            ..zero
+        };
+        let held = views_at_heal(congested_input(zero));
+        let free = views_at_heal(congested_input(light));
+        assert!(held.iter().max() < free.iter().max(), "{held:?} {free:?}");
+    }
+
+    /// The post-GST progress check covers a congested run: a run under
+    /// temporary limits that cannot progress fails with the named failure.
+    #[test]
+    fn temporary_congestion_without_progress_after_gst_names_its_failure() {
+        let plan = congestion_of(CongestionMode::Temporary, 256, NonZeroUsize::new(2), true);
+        let message = panic_without_progress_after_gst(|| congested(congested_input(plan)));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+    }
+
+    /// Persistent limits outlast GST, so the run checks safety only: the
+    /// slowest plan finishes before the runtime timeout, also without
+    /// progress.
+    #[test]
+    fn persistent_congestion_checks_safety_only() {
+        let plan = congestion_of(CongestionMode::Persistent, 64, NonZeroUsize::new(1), false);
+        let input = congested_input(plan);
+        assert!(has_network_fault(&input) && !should_bound_standard_liveness(&input));
+        congested(input.clone());
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| congested(input)));
+        UNREACHABLE.set(false);
+        assert!(result.is_ok(), "a persistent run checks safety only");
     }
 
     /// A live control of the honest-block check of the standard driver, end to
