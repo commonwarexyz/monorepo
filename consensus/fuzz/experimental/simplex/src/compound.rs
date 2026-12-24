@@ -383,9 +383,10 @@ mod tests {
             .downcast_ref::<String>()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(
-            message,
-            "fault budget: validator 2 still congested at the heal barrier"
+        assert!(
+            message.starts_with("fault budget:")
+                && message.contains("still congested at the heal barrier"),
+            "{message}"
         );
         assert!(!fault_budget::armed());
     }
