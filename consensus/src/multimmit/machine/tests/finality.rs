@@ -8,6 +8,7 @@ use super::fixtures::{
 use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
+        algebra::FinalTips,
         config::ResourceLimits,
         machine::{
             capability::{Capability, CryptoJob, ResolverCommand},
@@ -27,7 +28,7 @@ use crate::{
         },
         mocks::{FnDsa, keys},
         types::{
-            Activity, Anchor, Artifact, CertificateId, ChainProposal, ConflictingVote,
+            Activity, Anchor, Artifact, CertificateId, ChainId, ChainProposal, ConflictingVote,
             DigestedLeader, Extension, FinalityId, LeaderBlock, Position, SignedLeaderBlock, Tally,
             TransactionBlockHeader, ViewMessage, Vote, VoteBody, Vqc,
         },
@@ -2410,6 +2411,68 @@ fn releasing_an_earlier_certificate_keeps_a_merged_raw_vote() {
 }
 
 #[test]
+fn lqc_selection_prefers_the_uniform_vote_body_over_a_prompt_deviator() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let proposed = leader(&machine, 1);
+    let proposal = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
+    );
+    machine.verify(&proposal, true, Until::CursorAdvance);
+
+    // Signer 0 votes promptly with empty extensions; signers 1..=5 carry the honest extension.
+    let codec = machine.profile().codec();
+    let honest_vote = |signer: u32| {
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        extensions[0] = Extension::new(vec![digest(b"honest extension")], 1).unwrap();
+        let body = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&proposed),
+            vec![Position::new(0); codec.chains()],
+            extensions,
+            codec,
+        )
+        .unwrap();
+        Artifact::Vote(Vote::new(body, attestation(signer)))
+    };
+
+    let mut votes = vec![Artifact::Vote(view_vote(&machine, &proposed, 0))];
+    votes.extend((1..6).map(honest_vote));
+    let batch = machine.step(cohort::<Sha256, _>(votes)).unwrap();
+    let step = machine.verify(&batch.verify_job(), true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(step);
+    let aggregate = effects
+        .aggregate_lqc()
+        .expect("six raw votes must schedule an L-QC");
+    let signers = aggregate
+        .votes()
+        .map(|vote| vote.signer().get())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        signers,
+        vec![1, 2, 3, 4, 5],
+        "L-QC selection must exclude the prompt deviating signer 0 when five votes share one body"
+    );
+    let assembled = lqc(
+        &machine,
+        aggregate.leader().clone(),
+        &aggregate.votes().cloned().collect::<Vec<_>>(),
+    );
+    assert!(assembled.tally().deviations().is_empty());
+    let lqc_tips =
+        FinalTips::from_lqc::<Sha256, FnDsa>(&assembled, machine.profile().codec()).unwrap();
+    let direct_fact = machine
+        .finality
+        .facts()
+        .into_iter()
+        .find(|fact| matches!(fact.id(), FinalityId::Direct(_)))
+        .expect("the pool must report direct finality");
+    assert_eq!(lqc_tips.blocks(), direct_fact.blocks());
+    assert!(
+        (0..codec.chains()).all(|chain| lqc_tips.settled(ChainId::new(chain as u32)) == Some(true))
+    );
+}
+
+#[test]
 fn retired_view_keeps_leader_dependency_available_while_provider_is_retained() {
     let profile = Harness::observer()
         .participants(6)
@@ -2443,4 +2506,259 @@ fn retired_view_keeps_leader_dependency_available_while_provider_is_retained() {
     let late_job = observe(&mut machine, late_vote);
     machine.verify(&late_job, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().waiting_artifacts(), 0);
+}
+
+#[test]
+fn lqc_supersedes_once_when_a_uniform_quorum_arrives_after_a_mixed_aggregate() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let proposed = leader(&machine, 1);
+    let proposal = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
+    );
+    machine.verify(&proposal, true, Until::CursorAdvance);
+
+    let codec = machine.profile().codec();
+    let honest_vote = |signer: u32| {
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        extensions[0] = Extension::new(vec![digest(b"honest extension")], 1).unwrap();
+        let body = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&proposed),
+            vec![Position::new(0); codec.chains()],
+            extensions,
+            codec,
+        )
+        .unwrap();
+        Artifact::Vote(Vote::new(body, attestation(signer)))
+    };
+
+    // First quorum mixes deviating signer 0 with honest signers 1..=4, producing a non-uniform
+    // L-QC that cannot settle or finalize the extension block.
+    let mut mixed_job = None;
+    let first_five = std::iter::once(Artifact::Vote(view_vote(&machine, &proposed, 0)))
+        .chain((1..5).map(honest_vote));
+    for artifact in first_five {
+        let observed = observe(&mut machine, artifact);
+        let step = machine.verify(&observed, true, Until::CursorAdvance);
+        let effects = machine.drain_persisting(step);
+        if let Some(job) = effects.aggregate_lqc() {
+            mixed_job = Some(job);
+        }
+    }
+    let mixed_job = mixed_job.expect("five raw votes must schedule an initial L-QC");
+    let mixed_votes = mixed_job.votes().cloned().collect::<Vec<_>>();
+    let mixed_lqc = lqc(&machine, mixed_job.leader().clone(), &mixed_votes);
+    assert!(!mixed_lqc.tally().deviations().is_empty());
+
+    // Complete the mixed L-QC first.
+    let completed = machine
+        .step(Input::Crypto(CryptoCompletion::Lqc(Box::new(
+            LqcAggregateCompletion::prepare::<Sha256>(
+                &mixed_job,
+                mixed_lqc,
+                machine.profile().codec(),
+            )
+            .unwrap(),
+        ))))
+        .unwrap();
+    machine.drain_persisting(completed);
+
+    // When the fifth honest vote arrives, the pool schedules exactly one uniform superseding
+    // L-QC over signers 1..=5.
+    let fifth_honest = observe(&mut machine, honest_vote(5));
+    let step = machine.verify(&fifth_honest, true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(step);
+    let uniform_job = effects
+        .aggregate_lqc()
+        .expect("a uniform honest quorum must schedule one superseding L-QC");
+    let signers = uniform_job
+        .votes()
+        .map(|vote| vote.signer().get())
+        .collect::<Vec<_>>();
+    assert_eq!(signers, vec![1, 2, 3, 4, 5]);
+    let uniform_votes = uniform_job.votes().cloned().collect::<Vec<_>>();
+    let uniform_lqc = lqc(&machine, uniform_job.leader().clone(), &uniform_votes);
+    assert!(uniform_lqc.tally().deviations().is_empty());
+
+    let completed = machine
+        .step(Input::Crypto(CryptoCompletion::Lqc(Box::new(
+            LqcAggregateCompletion::prepare::<Sha256>(
+                &uniform_job,
+                uniform_lqc.clone(),
+                machine.profile().codec(),
+            )
+            .unwrap(),
+        ))))
+        .unwrap();
+    let effects = machine.drain_persisting(completed);
+    assert!(
+        effects.aggregate_lqc().is_none(),
+        "no third aggregation may be scheduled after the uniform L-QC completes"
+    );
+    let direct_fact = machine
+        .finality
+        .facts()
+        .into_iter()
+        .find(|fact| matches!(fact.id(), FinalityId::Direct(_)))
+        .expect("the pool must report direct finality");
+    let uniform_tips =
+        FinalTips::from_lqc::<Sha256, FnDsa>(&uniform_lqc, machine.profile().codec()).unwrap();
+    assert_eq!(uniform_tips.blocks(), direct_fact.blocks());
+    assert!(
+        (0..codec.chains())
+            .all(|chain| uniform_tips.settled(ChainId::new(chain as u32)) == Some(true))
+    );
+}
+
+#[test]
+fn lqc_uniform_quorum_arriving_during_mixed_job_schedules_on_finish_and_survives_mixed_peer_lqc() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let proposed = leader(&machine, 1);
+    let proposal = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
+    );
+    machine.verify(&proposal, true, Until::CursorAdvance);
+
+    let codec = machine.profile().codec();
+    let honest_vote = |signer: u32| {
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        extensions[0] = Extension::new(vec![digest(b"honest extension")], 1).unwrap();
+        let body = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&proposed),
+            vec![Position::new(0); codec.chains()],
+            extensions,
+            codec,
+        )
+        .unwrap();
+        Vote::new(body, attestation(signer))
+    };
+
+    // Admit signer 0 (deviating) + honest signers 1..=4, starting a mixed L-QC job.
+    let mut mixed_job = None;
+    let deviant = view_vote(&machine, &proposed, 0);
+    let first_five = std::iter::once(deviant.clone()).chain((1..5).map(honest_vote));
+    for vote in first_five {
+        let observed = observe(&mut machine, Artifact::Vote(vote));
+        let step = machine.verify(&observed, true, Until::CursorAdvance);
+        let effects = machine.drain_persisting(step);
+        if let Some(job) = effects.aggregate_lqc() {
+            mixed_job = Some(job);
+        }
+    }
+    let mixed_job = mixed_job.expect("five votes must schedule an initial mixed L-QC");
+
+    // The fifth honest vote arrives BEFORE the mixed L-QC finishes.
+    let fifth = observe(&mut machine, Artifact::Vote(honest_vote(5)));
+    let step = machine.verify(&fifth, true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(step);
+    assert!(
+        effects.aggregate_lqc().is_none(),
+        "no second job may start while the initial job is still pending"
+    );
+
+    // Completing the mixed L-QC immediately schedules the one-shot uniform superseding job.
+    let mixed_votes = mixed_job.votes().cloned().collect::<Vec<_>>();
+    let mixed_lqc = lqc(&machine, mixed_job.leader().clone(), &mixed_votes);
+    let completed = machine
+        .step(Input::Crypto(CryptoCompletion::Lqc(Box::new(
+            LqcAggregateCompletion::prepare::<Sha256>(
+                &mixed_job,
+                mixed_lqc,
+                machine.profile().codec(),
+            )
+            .unwrap(),
+        ))))
+        .unwrap();
+    let effects = machine.drain_persisting(completed);
+    let uniform_job = effects
+        .aggregate_lqc()
+        .expect("finishing the mixed L-QC must immediately schedule the uniform upgrade");
+
+    // A non-uniform peer L-QC (deviant + 2..=5) does NOT cancel the in-flight uniform job.
+    let peer_mixed_votes: Vec<_> = std::iter::once(deviant)
+        .chain((2..6).map(honest_vote))
+        .collect();
+    let peer_mixed = lqc(&machine, proposed.clone(), &peer_mixed_votes);
+    let observed = observe(&mut machine, Artifact::Lqc(peer_mixed));
+    let step = machine.verify(&observed, true, Until::CursorAdvance);
+    machine.drain_persisting(step);
+    assert!(
+        machine
+            .finality
+            .lqc_aggregation_is_current(uniform_job.issued()),
+        "a non-uniform peer L-QC must not cancel an in-flight uniform upgrade"
+    );
+
+    // A uniform peer L-QC DOES cancel the in-flight uniform job cleanly.
+    let peer_uniform_votes: Vec<_> = (1..6).map(honest_vote).collect();
+    let peer_uniform = lqc(&machine, proposed, &peer_uniform_votes);
+    let observed = observe(&mut machine, Artifact::Lqc(peer_uniform));
+    let step = machine.verify(&observed, true, Until::CursorAdvance);
+    machine.drain_persisting(step);
+    assert!(
+        !machine
+            .finality
+            .lqc_aggregation_is_current(uniform_job.issued()),
+        "a uniform peer L-QC must supersede the in-flight uniform upgrade"
+    );
+}
+
+#[test]
+fn lqc_upgrade_is_skipped_once_durable_retired_view_passes_the_pool() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let proposed = leader(&machine, 1);
+    let proposal = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
+    );
+    machine.verify(&proposal, true, Until::CursorAdvance);
+
+    let codec = machine.profile().codec();
+    let honest_vote = |signer: u32| {
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        extensions[0] = Extension::new(vec![digest(b"honest extension")], 1).unwrap();
+        let body = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&proposed),
+            vec![Position::new(0); codec.chains()],
+            extensions,
+            codec,
+        )
+        .unwrap();
+        Vote::new(body, attestation(signer))
+    };
+
+    // Complete a mixed L-QC for view 1.
+    let mut mixed_job = None;
+    let first_five =
+        std::iter::once(view_vote(&machine, &proposed, 0)).chain((1..5).map(honest_vote));
+    for vote in first_five {
+        let observed = observe(&mut machine, Artifact::Vote(vote));
+        let step = machine.verify(&observed, true, Until::CursorAdvance);
+        let effects = machine.drain_persisting(step);
+        if let Some(job) = effects.aggregate_lqc() {
+            mixed_job = Some(job);
+        }
+    }
+    let mixed_job = mixed_job.expect("five votes must schedule an initial mixed L-QC");
+    let mixed_votes = mixed_job.votes().cloned().collect::<Vec<_>>();
+    let mixed_lqc = lqc(&machine, mixed_job.leader().clone(), &mixed_votes);
+    let completed = machine
+        .step(Input::Crypto(CryptoCompletion::Lqc(Box::new(
+            LqcAggregateCompletion::prepare::<Sha256>(&mixed_job, mixed_lqc, codec).unwrap(),
+        ))))
+        .unwrap();
+    machine.drain_persisting(completed);
+
+    // Advance durable retired_view past view 1 while view 1's pool stays retained.
+    machine.durable.state.retired_view = View::new(2);
+
+    // A late fifth honest vote completes a uniform class, but no wasted upgrade job is issued.
+    let fifth = observe(&mut machine, Artifact::Vote(honest_vote(5)));
+    let step = machine.verify(&fifth, true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(step);
+    assert!(
+        effects.aggregate_lqc().is_none(),
+        "an upgrade for a view below durable retired_view must not be issued"
+    );
 }

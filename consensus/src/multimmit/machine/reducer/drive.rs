@@ -199,8 +199,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // the outbox is full. A saturated outbox therefore must not stall aggregation or leave the
         // component claiming ready work it cannot perform.
         let has_slot = self.view_proof_artifact_slots() > 0;
-        self.finality
-            .drive_aggregate(self.durable.state.generation, usize::from(has_slot))?;
+        self.finality.drive_aggregate(
+            self.durable.state.generation,
+            usize::from(has_slot),
+            self.durable.state.retired_view,
+        )?;
         capabilities.extend(self.finality.take_capabilities());
         let status = if self.finality.has_ready_aggregate() && has_slot {
             WorkStatus::Requeue

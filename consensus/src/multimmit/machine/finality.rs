@@ -1083,9 +1083,9 @@ impl<S: Scheme, D: Digest> PendingPool<S, D> {
 enum PoolPhase<D: Digest> {
     /// The pool holds fewer than a view quorum of votes.
     ///
-    /// `certified` records that an L-QC for the leader was already observed, so reaching the
-    /// quorum owes no local aggregate.
-    Collecting { certified: bool },
+    /// `certified` records whether an L-QC for the leader was already observed, and whether its
+    /// votes all carried the same body.
+    Collecting { certified: Option<bool> },
     /// The pool holds a view quorum of votes, so the leader is final.
     Finalized {
         /// The leader's final tips.
@@ -1106,11 +1106,19 @@ enum LqcProgress {
     /// it again.
     Awaiting,
     /// The pool holds a view quorum of raw votes and waits for an aggregation job.
-    Ready(Observation),
-    /// An aggregation job is outstanding.
-    Pending(LqcAggregateId),
+    /// `upgrade` marks the one-shot uniform superseding job after an earlier non-uniform L-QC.
+    Ready {
+        observation: Observation,
+        upgrade: bool,
+    },
+    /// An aggregation job is outstanding. `uniform` records whether every vote in that job
+    /// carries the same body.
+    Pending { id: LqcAggregateId, uniform: bool },
     /// An L-QC for the leader is held, locally assembled or observed.
-    Complete,
+    ///
+    /// When `uniform` is false, a single superseding aggregation is allowed once a view quorum of
+    /// raw votes sharing one identical body is held.
+    Complete { uniform: bool },
 }
 
 /// How a direct pool took one vote.
@@ -1150,7 +1158,7 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
             leader_observation: observation,
             votes: vec![None; config.participants()],
             extractor,
-            phase: PoolPhase::Collecting { certified: false },
+            phase: PoolPhase::Collecting { certified: None },
         })
     }
 
@@ -1203,11 +1211,9 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
                 false
             }
             PoolPhase::Collecting { certified } => {
-                let lqc = if *certified {
-                    LqcProgress::Complete
-                } else {
-                    LqcProgress::Awaiting
-                };
+                let lqc = certified.map_or(LqcProgress::Awaiting, |uniform| {
+                    LqcProgress::Complete { uniform }
+                });
                 self.phase = PoolPhase::Finalized {
                     tips,
                     evidence,
@@ -1226,54 +1232,128 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
         }))
     }
 
-    /// Readies the L-QC once the pool holds a view quorum of raw votes.
+    /// Groups held raw votes by identical body, largest class first, breaking ties by lowest
+    /// participant index.
+    fn raw_body_classes(&self) -> Vec<(&VoteBody<D>, Vec<usize>)> {
+        let mut classes: Vec<(&VoteBody<D>, Vec<usize>)> = Vec::new();
+        for (index, vote) in self.votes.iter().enumerate() {
+            let Some(vote) = vote.as_ref().filter(|vote| vote.artifact.is_some()) else {
+                continue;
+            };
+            if let Some((_, members)) = classes.iter_mut().find(|(body, _)| *body == &vote.body) {
+                members.push(index);
+            } else {
+                classes.push((&vote.body, vec![index]));
+            }
+        }
+        classes.sort_by_key(|(_, members)| core::cmp::Reverse(members.len()));
+        classes
+    }
+
+    /// Readies the L-QC once the pool holds a view quorum of raw votes, or readies a one-shot
+    /// uniform superseding L-QC if an earlier non-uniform certificate is now outperformed by a
+    /// uniform view quorum of raw votes.
     ///
     /// Returns the observation at which the L-QC became ready to aggregate.
     fn stage_lqc(&mut self, view_quorum: usize) -> Option<Observation> {
-        let PoolPhase::Finalized {
-            lqc: lqc @ LqcProgress::Awaiting,
-            ..
-        } = &mut self.phase
-        else {
-            return None;
-        };
-        let mut held = 0;
-        let mut observation = self.leader_observation;
-        for vote in self.votes.iter().flatten() {
-            if vote.artifact.is_some() {
-                held += 1;
-                observation = observation.max(vote.observation);
+        let (observation, upgrade) = match &self.phase {
+            PoolPhase::Finalized {
+                lqc: LqcProgress::Awaiting,
+                ..
+            } => {
+                let mut held = 0;
+                let mut observation = self.leader_observation;
+                for vote in self.votes.iter().flatten() {
+                    if vote.artifact.is_some() {
+                        held += 1;
+                        observation = observation.max(vote.observation);
+                    }
+                }
+                if held < view_quorum {
+                    return None;
+                }
+                (observation, false)
             }
+            PoolPhase::Finalized {
+                lqc: LqcProgress::Complete { uniform: false },
+                ..
+            } => {
+                let classes = self.raw_body_classes();
+                let (_, members) = classes.first()?;
+                if members.len() < view_quorum {
+                    return None;
+                }
+                let observation = members.iter().take(view_quorum).fold(
+                    self.leader_observation,
+                    |latest, &index| {
+                        latest.max(
+                            self.votes[index]
+                                .as_ref()
+                                .expect("selected raw vote must exist")
+                                .observation,
+                        )
+                    },
+                );
+                (observation, true)
+            }
+            _ => return None,
+        };
+        if let PoolPhase::Finalized { lqc, .. } = &mut self.phase {
+            *lqc = LqcProgress::Ready {
+                observation,
+                upgrade,
+            };
         }
-        if held < view_quorum {
-            return None;
-        }
-        *lqc = LqcProgress::Ready(observation);
         Some(observation)
     }
 
-    /// Returns the raw votes the pool's L-QC aggregates: the first `view_quorum` it holds, in
-    /// participant order.
+    /// Returns the `view_quorum` raw votes the pool's L-QC aggregates, in participant order, and
+    /// whether every selected vote shares one identical body.
     ///
-    /// Any quorum of votes for the leader proves it final, so the L-QC does not depend on the
-    /// votes that finalized the pool here. It can prove lower tips than the pool.
-    fn lqc_votes(&self, view_quorum: usize) -> VoteArtifacts<S, D> {
-        self.votes
-            .iter()
-            .flatten()
-            .filter_map(|vote| vote.artifact.clone())
+    /// Votes are drawn from the largest identical-body classes first so a prompt deviating voter
+    /// cannot strip extension finality or settledness from the portable L-QC when a uniform honest
+    /// quorum is held.
+    fn lqc_votes(&self, view_quorum: usize) -> (VoteArtifacts<S, D>, bool) {
+        let classes = self.raw_body_classes();
+        let uniform = classes
+            .first()
+            .is_some_and(|(_, members)| members.len() >= view_quorum);
+        let mut chosen: Vec<usize> = classes
+            .into_iter()
+            .flat_map(|(_, members)| members)
             .take(view_quorum)
-            .collect()
+            .collect();
+        chosen.sort_unstable();
+        let votes = chosen
+            .into_iter()
+            .map(|index| {
+                self.votes[index]
+                    .as_ref()
+                    .and_then(|vote| vote.artifact.clone())
+                    .expect("selected raw vote must hold its signed artifact")
+            })
+            .collect();
+        (votes, uniform)
     }
 
     /// Marks an L-QC for the leader as held, returning the progress it replaces.
-    const fn complete_lqc(&mut self) -> Option<LqcProgress> {
+    ///
+    /// A non-uniform observed certificate neither downgrades a held uniform L-QC nor cancels an
+    /// in-flight uniform superseding job.
+    const fn complete_lqc(&mut self, uniform: bool) -> Option<LqcProgress> {
         match &mut self.phase {
             PoolPhase::Collecting { certified } => {
-                *certified = true;
+                *certified = Some(match *certified {
+                    Some(previous) => previous || uniform,
+                    None => uniform,
+                });
                 None
             }
-            PoolPhase::Finalized { lqc, .. } => Some(replace(lqc, LqcProgress::Complete)),
+            PoolPhase::Finalized { lqc, .. } => match *lqc {
+                LqcProgress::Complete { uniform: true } => None,
+                LqcProgress::Pending { uniform: true, .. } if !uniform => None,
+                _ => Some(replace(lqc, LqcProgress::Complete { uniform })),
+            },
         }
     }
 
@@ -1298,7 +1378,7 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
 
     /// Returns whether the pool holds finality evidence: a view quorum or an observed L-QC.
     const fn holds_evidence(&self) -> bool {
-        !matches!(self.phase, PoolPhase::Collecting { certified: false })
+        !matches!(self.phase, PoolPhase::Collecting { certified: None })
     }
 
     /// Commits to the evidence of every vote the pool holds, in participant order.
@@ -1339,6 +1419,8 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
 pub(super) struct AggregateRecord<S: Scheme, D: Digest> {
     key: PoolKey<D>,
     observation: Observation,
+    uniform: bool,
+    upgrade: bool,
     job: LqcAggregateJob<S, D>,
 }
 
@@ -2109,24 +2191,42 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
     }
 
     /// Issues aggregation jobs for up to `job_slots` ready L-QCs, earliest first.
+    ///
+    /// Uniform upgrades whose view already lies below `retired_view` cannot commit and are dropped
+    /// without issuing a job.
     pub(crate) fn drive_aggregate(
         &mut self,
         generation: Generation,
         mut job_slots: usize,
+        retired_view: View,
     ) -> Result<(), FinalityError> {
         while job_slots > 0 {
             let Some((observation, key)) = self.ready_lqcs.pop_first() else {
                 break;
             };
-            job_slots -= 1;
             let Some(pool) = self.direct_pool(key) else {
                 continue;
             };
-            if !matches!(pool.lqc(), Some(LqcProgress::Ready(current)) if *current == observation) {
+            let Some(LqcProgress::Ready {
+                observation: current,
+                upgrade,
+            }) = pool.lqc()
+            else {
+                continue;
+            };
+            if *current != observation {
                 continue;
             }
+            let upgrade = *upgrade;
+            if upgrade && key.view() < retired_view {
+                if let Some(lqc) = self.direct_pool_mut(key).and_then(DirectPool::lqc_mut) {
+                    *lqc = LqcProgress::Complete { uniform: true };
+                }
+                continue;
+            }
+            job_slots -= 1;
             let leader = pool.leader.clone();
-            let votes = pool.lqc_votes(self.config.view_quorum());
+            let (votes, uniform) = pool.lqc_votes(self.config.view_quorum());
             let id = self
                 .lqc_aggregate_ids
                 .issue()
@@ -2142,13 +2242,16 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 AggregateRecord {
                     key,
                     observation,
+                    uniform,
+                    upgrade,
                     job: job.clone(),
                 },
             );
             *self
                 .direct_pool_mut(key)
                 .and_then(DirectPool::lqc_mut)
-                .expect("the selected direct pool must remain retained") = LqcProgress::Pending(id);
+                .expect("the selected direct pool must remain retained") =
+                LqcProgress::Pending { id, uniform };
             self.capabilities
                 .push(Capability::Crypto(CryptoJob::AggregateLqc(job)));
         }
@@ -2226,17 +2329,34 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
     }
 
     /// Releases a committed aggregation job and marks its pool's L-QC complete.
-    pub(crate) fn finish_lqc(&mut self, id: LqcAggregateId) {
+    ///
+    /// Returns `true` when a non-uniform aggregate finished for a view at or above
+    /// `retired_view` after a uniform view quorum of raw votes had already arrived and the pool is
+    /// now ready for its one-shot uniform upgrade.
+    pub(crate) fn finish_lqc(&mut self, id: LqcAggregateId, retired_view: View) -> bool {
         let Some(record) = self.lqc_aggregate_jobs.remove(id) else {
-            return;
+            return false;
         };
-        if let Some(lqc) = self
-            .direct_pool_mut(record.key)
-            .and_then(DirectPool::lqc_mut)
-            && matches!(lqc, LqcProgress::Pending(current) if *current == id)
+        let view_quorum = self.config.view_quorum();
+        let live = record.key.view() >= retired_view && record.key.view() > self.retired_through;
+        let Some(pool) = self.direct_pool_mut(record.key) else {
+            return false;
+        };
+        if let Some(lqc) = pool.lqc_mut()
+            && matches!(lqc, LqcProgress::Pending { id: current, .. } if *current == id)
         {
-            *lqc = LqcProgress::Complete;
+            *lqc = LqcProgress::Complete {
+                uniform: record.uniform,
+            };
+            if live
+                && !record.uniform
+                && let Some(observation) = pool.stage_lqc(view_quorum)
+            {
+                self.ready_lqcs.insert((observation, record.key));
+                return true;
+            }
         }
+        false
     }
 
     /// Releases an aggregation reservation without a certificate and re-readies its pool.
@@ -2253,9 +2373,12 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         if let Some(lqc) = self
             .direct_pool_mut(record.key)
             .and_then(DirectPool::lqc_mut)
-            && matches!(lqc, LqcProgress::Pending(current) if *current == id)
+            && matches!(lqc, LqcProgress::Pending { id: current, .. } if *current == id)
         {
-            *lqc = LqcProgress::Ready(record.observation);
+            *lqc = LqcProgress::Ready {
+                observation: record.observation,
+                upgrade: record.upgrade,
+            };
             self.ready_lqcs.insert((record.observation, record.key));
         }
     }
@@ -2291,7 +2414,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                     pool.finalized(),
                     matches!(
                         pool.lqc(),
-                        Some(LqcProgress::Ready(_) | LqcProgress::Pending(_))
+                        Some(LqcProgress::Ready { .. } | LqcProgress::Pending { .. })
                     ),
                 ))
             })
@@ -2563,19 +2686,30 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             }));
         }
 
-        // The observed certificate supersedes any local aggregation.
+        // The observed certificate supersedes any local aggregation, except a non-uniform peer
+        // certificate does not cancel an in-flight uniform upgrade or prevent a held uniform raw
+        // quorum from producing one.
+        let uniform = votes.windows(2).all(|pair| pair[0].body == pair[1].body);
         match entry
             .direct
             .as_deref_mut()
-            .and_then(DirectPool::complete_lqc)
+            .and_then(|pool| pool.complete_lqc(uniform))
         {
-            Some(LqcProgress::Ready(observation)) => {
+            Some(LqcProgress::Ready { observation, .. }) => {
                 self.ready_lqcs.remove(&(observation, key));
             }
-            Some(LqcProgress::Pending(id)) => {
+            Some(LqcProgress::Pending { id, .. }) => {
                 self.lqc_aggregate_jobs.remove(id);
             }
-            Some(LqcProgress::Awaiting | LqcProgress::Complete) | None => {}
+            Some(LqcProgress::Awaiting | LqcProgress::Complete { .. }) | None => {}
+        }
+        if !uniform
+            && let Some(observation) = entry
+                .direct
+                .as_deref_mut()
+                .and_then(|pool| pool.stage_lqc(self.config.view_quorum()))
+        {
+            self.ready_lqcs.insert((observation, key));
         }
 
         // Each L-QC's votes can settle chains that the pool's first vote per signer leaves
