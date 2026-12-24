@@ -263,7 +263,7 @@ of a repair is durable. See [Catching up from a later exit].
 
 - `multimmit::actors::voter::tests::recovery::attached_observer_matches_the_synchronous_core`
 - `multimmit::actors::voter::tests::recovery::updated_broadcast_parent_is_attached_to_a_live_proposal`
-- `multimmit::actors::voter::tests::recovery::exact_broadcast_parent_is_omitted_from_a_live_proposal`
+- `multimmit::actors::voter::tests::recovery::exact_broadcast_parent_is_attached_to_a_live_proposal`
 - `multimmit::actors::voter::tests::recovery::exact_broadcast_parent_is_reattached_after_a_gap`
 
 ### Signing choices across crashes
