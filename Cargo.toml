@@ -175,7 +175,7 @@ commonware-deployer = { version = "2026.12.0", path = "deployer", default-featur
 commonware-formatting = { version = "2026.12.0", path = "formatting", default-features = false }
 commonware-invariants = { version = "2026.12.0", path = "invariants" }
 commonware-macros = { version = "2026.12.0", path = "macros", default-features = false }
-commonware-macros-impl = { version = "2026.12.0", path = "macros/impl" }
+commonware-macros-impl = { version = "2026.12.0", path = "macros/impl", default-features = false }
 commonware-math = { version = "2026.12.0", path = "math", default-features = false }
 commonware-p2p = { version = "2026.12.0", path = "p2p" }
 commonware-parallel = { version = "2026.12.0", path = "parallel", default-features = false }

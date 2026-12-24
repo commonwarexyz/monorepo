@@ -33,6 +33,7 @@ libc.workspace = true
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
 commonware-invariants.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 crossbeam-deque.workspace = true
 crossbeam-utils.workspace = true

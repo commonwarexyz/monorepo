@@ -18,8 +18,12 @@ bench = false
 proc-macro = true
 
 [dependencies]
-proc-macro-crate.workspace = true
+proc-macro-crate = { workspace = true, optional = true }
 proc-macro2.workspace = true
 quote.workspace = true
 syn = { workspace = true, features = ["full"] }
-toml.workspace = true
+toml = { workspace = true, optional = true }
+
+[features]
+default = [ "test-utils" ]
+test-utils = [ "dep:proc-macro-crate", "dep:toml" ]

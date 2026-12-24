@@ -61,6 +61,7 @@ commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-consensus = { path = ".", features = ["mocks"] }
 commonware-invariants.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-resolver = { workspace = true, features = ["mocks"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
