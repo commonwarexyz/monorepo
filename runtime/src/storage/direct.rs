@@ -194,4 +194,18 @@ mod tests {
         assert!(Span::new(last - 2 * block, 1).is_some());
         assert!(Span::new(0, usize::MAX).is_none());
     }
+
+    /// A file whose filesystem rejects direct I/O is buffered from the start and stays readable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_negotiate_without_direct_support() {
+        use std::os::unix::fs::FileExt as _;
+
+        // procfs rejects O_DIRECT.
+        let file = File::open("/proc/self/stat").unwrap();
+        let access = Access::negotiate(&file).unwrap();
+        assert!(!access.is_direct());
+        assert!(access.hold().is_none());
+        assert_eq!(file.read_at(&mut [0], 0).unwrap(), 1);
+    }
 }

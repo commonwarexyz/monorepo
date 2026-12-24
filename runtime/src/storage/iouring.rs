@@ -1798,19 +1798,24 @@ mod tests {
     fn test_blob_outlives_storage_shutdown() {
         let cfg = iouring::Config::default();
         let directory = cfg.storage_directory().clone();
+        let path = directory.join("p").join(hex(b"x"));
 
-        // Keep both descriptors alive across unlink and runner shutdown.
+        // Keep both descriptors alive across unlink and runner shutdown. The second uncached read
+        // opens the direct one.
         let (caller, blob) = iouring::Runner::new(cfg).start(|ctx| async move {
             let (blob, _) = ctx.open("p", b"x").await.unwrap();
             blob.write_at(0, vec![5; 4096], WriteOptions::SYNC)
                 .await
                 .unwrap();
-            blob.read_at(0, 4096, ReadOptions::DONT_CACHE)
-                .await
-                .unwrap();
+            for _ in 0..2 {
+                blob.read_at(0, 4096, ReadOptions::DONT_CACHE)
+                    .await
+                    .unwrap();
+            }
             ctx.remove("p", Some(b"x")).await.unwrap();
             (ctx, blob)
         });
+        assert_eq!(removed_descriptors(&path), 2);
 
         // The escaped context cannot admit new directory work.
         assert!(matches!(
@@ -1846,7 +1851,7 @@ mod tests {
                 Err(error) => panic!("failed to acquire hold: {error}"),
             }
         }
-        assert_eq!(removed_descriptors(&directory.join("p").join(hex(b"x"))), 0);
+        assert_eq!(removed_descriptors(&path), 0);
         drop(contender);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -1951,7 +1956,7 @@ mod tests {
     #[test]
     fn test_cold_read_after_storage_shutdown() {
         let (storage, directory) = create_test_storage();
-        let (blob, data) = iouring::Runner::default().start(|_| lifecycle_blob(&storage, b"x"));
+        let (blob, data) = iouring::Runner::default().start(|_| probed_blob(&storage, b"x"));
         storage.shutdown();
         iouring::Runner::default().start(|_| async {
             let read = blob
