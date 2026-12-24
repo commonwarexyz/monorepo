@@ -563,19 +563,18 @@ impl Blob {
             })
     }
 
-    /// Return `bufs` in memory that direct I/O can write from, copying them unless they already
-    /// are. Their length must be a multiple of a block.
-    fn align(bufs: &IoBufs) -> Result<IoBufs, Error> {
-        let mut aligned = true;
-        bufs.for_each_chunk(|chunk| {
-            aligned &=
-                chunk.as_ptr().addr().is_multiple_of(BLOCK) && chunk.len().is_multiple_of(BLOCK);
+    /// Return `bufs`, which hold `len` bytes, in memory that direct I/O can write from, copying them
+    /// unless they already are. `len` must be a multiple of a block.
+    fn align(bufs: &IoBufs, len: usize) -> Result<IoBufs, Error> {
+        let aligned = bufs.iter().all(|buf| {
+            let chunk: &[u8] = buf.as_ref();
+            chunk.as_ptr().addr().is_multiple_of(BLOCK) && chunk.len().is_multiple_of(BLOCK)
         });
         if aligned {
             return Ok(bufs.clone());
         }
-        let mut blocks = IoBufMut::try_with_alignment(bufs.len(), NZUsize!(BLOCK))
-            .ok_or(Error::OffsetOverflow)?;
+        let mut blocks =
+            IoBufMut::try_with_alignment(len, NZUsize!(BLOCK)).ok_or(Error::OffsetOverflow)?;
         bufs.for_each_chunk(|chunk| blocks.put_slice(chunk));
         Ok(blocks.into())
     }
@@ -860,8 +859,9 @@ impl crate::Blob for Blob {
 
         // Validate the signed file extent before recording debt or entering the blocking pool.
         // Each submission after partial progress then has a representable offset.
+        let len = bufs.len();
         let end = offset
-            .checked_add(Widen::widen(bufs.len()))
+            .checked_add(Widen::widen(len))
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
 
@@ -879,8 +879,8 @@ impl crate::Blob for Blob {
         };
 
         // Plain syscall paths own mutation debt before submission, including worker unwind.
-        // On Linux, a SYNC write fitting one submission fuses the barrier into that write, unless
-        // it is direct and extends the file. Other SYNC writes finish with a full-file flush.
+        // On Linux, a SYNC write fitting one submission fuses the barrier into that write.
+        // Other SYNC writes finish with a full-file flush.
         cfg_if! {
             if #[cfg(target_os = "linux")] {
                 let flags = (sync
@@ -888,10 +888,12 @@ impl crate::Blob for Blob {
                     && libc::off_t::try_from(end).is_ok())
                     .then_some(libc::RWF_DSYNC);
             } else {
-                let flags: Option<libc::c_int> = None;
+                let _ = end;
+                let flags = None;
             }
         }
-        if flags.is_none() {
+        let fused = flags.is_some();
+        if !fused {
             self.shared.tracker.write();
         }
         task::spawn_blocking(move || {
@@ -899,9 +901,7 @@ impl crate::Blob for Blob {
             // page cache, which ends direct I/O for the open.
             let owners;
             let direct = match cache {
-                Cache::Disabled
-                    if Span::new(offset, bufs.len()).is_some_and(|span| span.is_whole()) =>
-                {
+                Cache::Disabled if Span::new(offset, len).is_some_and(|span| span.is_whole()) => {
                     file.access.hold()
                 }
                 _ => {
@@ -913,23 +913,13 @@ impl crate::Blob for Blob {
             // The caller's buffers are kept until every guard is released, so no buffer destructor
             // runs under one. A direct write needs no hint to bypass the page cache.
             let (bufs, cache) = if direct.is_some() {
-                let blocks = Self::align(&bufs)?;
+                let blocks = Self::align(&bufs, len)?;
                 owners = Some(bufs);
                 (blocks, Cache::Enabled)
             } else {
                 owners = sync.then(|| bufs.clone());
                 (bufs, cache)
             };
-
-            // Before Linux 6.7, ext4 can report a direct write that extends a file durable before
-            // the file's new size is, so a durable one is flushed separately.
-            let flags = if direct.is_some() && flags.is_some() && end > file.metadata()?.len() {
-                file.tracker.write();
-                None
-            } else {
-                flags
-            };
-            let fused = flags.is_some();
 
             // Preserve the single-buffer fast path when no option requires per-write flags.
             let mut bufs = if !sync && !cache.is_disabled(&file.dont_cache_supported) {
@@ -1512,27 +1502,6 @@ mod tests {
                 ));
             }
         }
-        drop(storage);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// A durable direct write that extends the file is followed by a flush, which covers the file's
-    /// new size on every kernel. One within the file needs none.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_extending_durable_direct_write_flushes() {
-        let (storage, directory) = storage_for_reopen_test("extending_durable", Layout::ALL);
-        let blob = blob_with_access(&storage, &directory, "file", true);
-        let options = WriteOptions::SYNC | WriteOptions::DONT_CACHE;
-        blob.write_at(0, vec![1; BLOCK], options).await.unwrap();
-
-        *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
-        blob.write_at(0, vec![2; BLOCK], options).await.unwrap();
-        let result = blob.write_at(BLOCK as u64, vec![3; BLOCK], options).await;
-        assert!(matches!(result, Err(Error::WriteFailed)));
-        assert!(blob.shared.access.is_direct());
-
-        drop(blob);
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
     }
