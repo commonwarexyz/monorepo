@@ -495,6 +495,23 @@ impl<P: PublicKey, H: Hasher, A: Amount> Checked<P, H, A> {
         I: Unordered<Value = Location<mmb::Family>> + 'static,
         S: Strategy,
     {
+        self.settle_with_writes(balances, log, |_, _| {}).await
+    }
+
+    /// Like [Self::settle], reporting changed balances in account order as the batch is built.
+    /// A zero balance denotes a deletion. Unchanged accounts are omitted. Discard the writes
+    /// on error; even on success they are proposals until the summary posts.
+    pub async fn settle_with_writes<E, I, S>(
+        &self,
+        balances: &Balances<E, P, H, I, S, A>,
+        log: &Payouts<E, P, H, S, A>,
+        mut write: impl FnMut(&P, A),
+    ) -> Result<Proposal<P, H, S, A>, SettleError>
+    where
+        E: Context,
+        I: Unordered<Value = Location<mmb::Family>> + 'static,
+        S: Strategy,
+    {
         if balances.root() != self.parent.balances || log.root() != self.parent.payouts.root {
             return Err(SettleError::InvalidCheckpoint);
         }
@@ -512,13 +529,17 @@ impl<P: PublicKey, H: Hasher, A: Amount> Checked<P, H, A> {
                 .into_iter()
                 .map(|balance| balance.unwrap_or(A::ZERO)),
         )?;
-        let slots = settlement
-            .balances
-            .into_iter()
-            .map(|balance| match balance {
-                None => Slot::Keep,
-                Some(balance) if balance == A::ZERO => Slot::Delete,
-                Some(balance) => Slot::Put(balance),
+        let slots = zip_eq(accounts, settlement.balances)
+            .map(|(account, balance)| {
+                let Some(value) = balance else {
+                    return Slot::Keep;
+                };
+                write(account, value);
+                if value == A::ZERO {
+                    Slot::Delete
+                } else {
+                    Slot::Put(value)
+                }
             })
             .collect();
         let batch = staged.merkleize(slots, Vec::new(), balances).await?;
@@ -653,6 +674,45 @@ mod tests {
             summary: *proposal.summary(),
             matrix: proposal.matrix().clone(),
         }
+    }
+
+    #[test]
+    fn test_settle_reports_only_changed_balances_in_account_order() {
+        deterministic::Runner::default().start(|context| async move {
+            let store = open(context.child("opened"), "writes").await;
+            let parent = genesis(store.balances.root());
+            let operator = operator_key();
+            let close = sign_close(&operator, 1, vec![], vec![], 3, 1);
+            let queued = queue(1, &[(0, 10), (1, 20), (2, 30)], &[(2, 30)]);
+            let checked = check(close, &parent, &queued).unwrap();
+            let expected = store.settle(&checked).await.unwrap();
+            let mut writes = Vec::new();
+            let proposal = checked
+                .settle_with_writes(&store.balances, &store.log, |key, value| {
+                    writes.push((key.clone(), value));
+                })
+                .await
+                .unwrap();
+            assert_eq!(proposal.summary(), expected.summary());
+            assert_eq!(proposal.payouts(), expected.payouts());
+            let mut changed = vec![(account(0), 10), (account(1), 20)];
+            changed.sort_unstable();
+            assert_eq!(writes, changed);
+
+            let digest = proposal.summary().digest();
+            let (store, parent) = store.apply(proposal, &digest).await.unwrap();
+            let close = sign_close(&operator, 2, vec![], vec![], 0, 2);
+            let queued = queue(2, &[], &[(0, 10), (2, 1)]);
+            let checked = check(close, &parent, &queued).unwrap();
+            writes.clear();
+            checked
+                .settle_with_writes(&store.balances, &store.log, |key, value| {
+                    writes.push((key.clone(), value));
+                })
+                .await
+                .unwrap();
+            assert_eq!(writes, vec![(account(0), 0)]);
+        });
     }
 
     /// Returns closes that credit, pay out, and empty the balances of 13 accounts over `epochs`
