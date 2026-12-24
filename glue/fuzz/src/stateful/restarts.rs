@@ -135,6 +135,7 @@ async fn run<B: Backend>(
     // so at most one correct identity is ever down.
     let mut restart_rng = FuzzRng::new(entropy);
     let events = runner::restart_schedule(&mut restart_rng, input.restarts, correct.len());
+    runner::note_restarts(format!("{events:?}"));
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.

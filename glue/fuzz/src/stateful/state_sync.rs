@@ -194,6 +194,7 @@ async fn run(
         .joiner_crash
         .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
     let events = runner::restart_schedule(&mut restart_rng, input.restarts, observations.len());
+    runner::note_restarts(format!("joiner crash {joiner:?}, events {events:?}"));
     if let Some((steps, downtime)) = joiner {
         joiner_crash(
             &context,

@@ -638,9 +638,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    leader timeout), 250 ms (one leader timeout), 500 ms (one certification timeout), 1000 ms
    (several views), 2000 ms (one skip timeout) and 3000 ms (one term-stall timeout). The
    tape-seeded restart stream gives each event three bytes: its delay, its victim and its
-   downtime. The schedule then waits, for at most 3 s, until the restarted node has recorded its
-   new start, so the checks of that start (I10, I13) see every restart, even one paced past the
-   run's goal. The completion of all scheduled restarts is the run's GST.
+   downtime. A failing run prints its drawn restart events beside its input. The schedule then
+   waits, for at most 3 s, until the restarted node has recorded its new start, so the checks of
+   that start (I10, I13) see every restart, even one paced past the run's goal. The completion of
+   all scheduled restarts is the run's GST.
    Every run reports how many of its restarts met a victim with state from its current start: it
    had been delivered a block above genesis (applied or still in flight) or applied a height since
    that start, or that start chose peer state sync.

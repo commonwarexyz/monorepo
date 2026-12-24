@@ -200,6 +200,10 @@ static IN_FLIGHT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// does not determine the run on its own.
 static CONTROLS: Mutex<String> = Mutex::new(String::new());
 
+/// The restart events the run in flight drew from its tape, so the panic hook
+/// can name them.
+static RESTARTS: Mutex<String> = Mutex::new(String::new());
+
 /// Print the reproducing input before the process aborts.
 ///
 /// The hook is installed ahead of libFuzzer's, which prints and aborts, so
@@ -212,6 +216,10 @@ fn install_input_panic_hook() {
             let controls = CONTROLS.lock().clone();
             if !controls.is_empty() {
                 eprintln!("Panicked with input: {controls}");
+            }
+            let restarts = RESTARTS.lock().clone();
+            if !restarts.is_empty() {
+                eprintln!("Panicked with restarts: {restarts}");
             }
             let tape = IN_FLIGHT.lock().clone();
             if !tape.is_empty() {
@@ -255,6 +263,7 @@ pub(crate) fn report_input<R: Reportable>(
 ) {
     install_input_panic_hook();
     *CONTROLS.lock() = controls.to_string();
+    RESTARTS.lock().clear();
     IN_FLIGHT.lock().clear();
     IN_FLIGHT.lock().extend_from_slice(raw_bytes);
     let report = run();
@@ -264,6 +273,12 @@ pub(crate) fn report_input<R: Reportable>(
     if report.unexpected() || std::env::var_os(REPORT_ENV).is_some() {
         eprintln!("{report}");
     }
+}
+
+/// Names the restart events the run in flight drew, so a failure prints them
+/// beside its input.
+pub(super) fn note_restarts(restarts: String) {
+    *RESTARTS.lock() = restarts;
 }
 
 /// The identities, network, and genesis block every driver starts from.
