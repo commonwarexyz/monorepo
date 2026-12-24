@@ -12,9 +12,11 @@
 //! the original signature.
 //!
 //! If too few validators using [Scheme] have keys left, they cannot finalize
-//! the next epoch boundary. Use [fallback] to continue voting after exhaustion.
+//! the next epoch boundary. Use [fallback] to continue voting after exhaustion, or [quasi] to
+//! pair slot-major WOTS+C notarizations with Deterministic QUASI finalizations and nullifications.
 
 pub mod fallback;
+pub mod quasi;
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_wots_c::impl_certificate_wots_c;

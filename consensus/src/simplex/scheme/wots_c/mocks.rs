@@ -3,6 +3,7 @@
 use super::{
     Scheme,
     fallback::{Policy, Scheme as WithFallback},
+    quasi::Scheme as WithQuasi,
 };
 use crate::types::Epoch;
 use commonware_cryptography::{
@@ -126,5 +127,83 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
         schemes,
         verifier: WithFallback::verifier(namespace, epoch, policy, roots, keys)
             .expect("the two rosters must contain the same identities"),
+    }
+}
+
+/// Builds a committee with distinct identity, WOTS+C, Deterministic QUASI and fallback keys.
+pub fn quasi<
+    V: Variant,
+    EW: EpochConfig,
+    Q: commonware_cryptography_quasi::Variant,
+    EQ: commonware_cryptography_quasi::consensus::EpochConfig,
+    K: Signer,
+    R: CryptoRng,
+>(
+    rng: &mut R,
+    namespace: &[u8],
+    epoch: Epoch,
+    n: u32,
+) -> Fixture<WithQuasi<PublicKey, V, EW, Q, EQ, K>> {
+    let Committee {
+        identities,
+        roots: wots_roots,
+        trees: wots_trees,
+    } = Committee::<V, EW>::new(rng, n);
+
+    let quasi_trees: Vec<_> = (0..n)
+        .map(|_| {
+            let mut seed = [0u8; commonware_cryptography_quasi::SEED_LEN];
+            let mut label = [0u8; commonware_cryptography_quasi::LABEL_LEN];
+            rng.fill_bytes(&mut seed);
+            rng.fill_bytes(&mut label);
+            commonware_cryptography_quasi::consensus::EpochTree::<Q, EQ>::build(seed, label)
+        })
+        .collect();
+    let quasi_roots = BiMap::try_from(
+        wots_roots
+            .keys()
+            .iter()
+            .cloned()
+            .zip(quasi_trees.iter().map(|t| t.roots()))
+            .collect::<Vec<_>>(),
+    )
+    .expect("identities and QUASI roots must each be unique");
+
+    let secrets: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
+    let keys = BiMap::try_from(
+        wots_roots
+            .keys()
+            .iter()
+            .cloned()
+            .zip(secrets.iter().map(Signer::public_key))
+            .collect::<Vec<_>>(),
+    )
+    .expect("identities and fallback keys must each be unique");
+
+    let schemes = wots_trees
+        .into_iter()
+        .zip(quasi_trees)
+        .zip(secrets)
+        .map(|((wots_tree, quasi_tree), key)| {
+            WithQuasi::signer(
+                namespace,
+                epoch,
+                wots_roots.clone(),
+                quasi_roots.clone(),
+                keys.clone(),
+                wots_tree,
+                quasi_tree,
+                key,
+            )
+            .expect("all three keys must belong to the same participant in a sound committee")
+        })
+        .collect();
+    let participants = wots_roots.keys().iter().cloned().collect();
+    Fixture {
+        participants,
+        private_keys: identities,
+        schemes,
+        verifier: WithQuasi::verifier(namespace, epoch, wots_roots, quasi_roots, keys)
+            .expect("all three rosters must match in a sound committee"),
     }
 }
