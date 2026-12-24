@@ -146,6 +146,8 @@ struct Seen<S: Fixture> {
     proof: Option<ViewProof<S, Sha256Digest>>,
     /// Its own vote or abstention.
     cast: Option<ViewMessage<S, Sha256Digest>>,
+    /// Whether it has already published a V-QC carrying its withheld vote.
+    exposed: bool,
 }
 
 impl<S: Fixture> Default for Seen<S> {
@@ -157,6 +159,7 @@ impl<S: Fixture> Default for Seen<S> {
             nullification: None,
             proof: None,
             cast: None,
+            exposed: false,
         }
     }
 }
@@ -314,6 +317,9 @@ impl<S: Fixture> Faulty<S> {
                     self.vote(block.block());
                 }
                 self.seen(view).leader = Some(block.block().clone());
+                if self.policy.ballot == Ballot::Withheld {
+                    self.expose(view);
+                }
             }
             Artifact::Vote(vote) => {
                 let view = vote.view();
@@ -450,14 +456,24 @@ impl<S: Fixture> Faulty<S> {
     /// Publishes a V-QC that counts its own vote as soon as it holds the others it takes.
     fn expose(&mut self, view: View) {
         let others = self.signer.codec_config().view_quorum() - 1;
+        let me = self.me;
         let seen = self.seen(view);
-        if seen.messages.len() != others {
+        if seen.exposed {
             return;
         }
         let (Some(leader), Some(own)) = (seen.leader.clone(), seen.cast.clone()) else {
             return;
         };
-        let mut messages = seen.messages.values().cloned().collect::<Vec<_>>();
+        let mut messages = seen
+            .messages
+            .iter()
+            .filter(|(signer, _)| **signer != me)
+            .map(|(_, message)| message.clone())
+            .take(others)
+            .collect::<Vec<_>>();
+        if messages.len() < others {
+            return;
+        }
         messages.push(own);
         let vqc = self.signer.assemble_vqc::<_, Sha256, _>(
             &mut self.context,
@@ -466,6 +482,7 @@ impl<S: Fixture> Faulty<S> {
             &Sequential,
         );
         if let Ok(vqc) = vqc {
+            self.seen(view).exposed = true;
             self.publish(CertificateMessage::Vqc(vqc));
         }
     }
