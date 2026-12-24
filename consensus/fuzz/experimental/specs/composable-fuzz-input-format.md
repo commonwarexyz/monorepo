@@ -1,6 +1,6 @@
 # Design: Composable Static-Extension Fuzz Input Format
 
-Status: accepted design. Phase 1 is in progress: the framing codec, the extensions and the runner plumbing come first, with no change of behavior; the Phase 1 targets switch to the format afterwards.
+Status: accepted design. Phase 1 is in progress: the framing codec, the extensions and the runner plumbing are in place, and the Phase 1 targets use the format.
 Scope: fuzz harnesses only (`consensus/fuzz/experimental/core/` and `consensus/fuzz/experimental/simplex/`; `Cargo.lock` unchanged). No production crate edits. Marshal and Glue fuzz inputs stay as they are in Phase 1.
 Companion specifications:
 - `consensus/fuzz/experimental/specs/simplex-n7-and-floor-profiles.md`
