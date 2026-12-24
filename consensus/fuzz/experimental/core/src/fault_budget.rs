@@ -50,6 +50,8 @@ pub enum Fault {
     Slowed,
     /// A cut separates the validator from others.
     Partitioned,
+    /// A bandwidth limit caps the validator's links ([`crate::congestion`]).
+    Congested,
 }
 
 impl fmt::Display for Fault {
@@ -60,6 +62,7 @@ impl fmt::Display for Fault {
             Self::Clogged => "clogged",
             Self::Slowed => "slowed",
             Self::Partitioned => "partitioned",
+            Self::Congested => "congested",
         })
     }
 }

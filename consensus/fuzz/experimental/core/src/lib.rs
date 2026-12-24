@@ -4,6 +4,7 @@ pub mod block_relay;
 pub mod bounds;
 pub mod byzantine;
 pub mod clog;
+pub mod congestion;
 pub mod disrupter;
 pub mod durability;
 pub mod extensions;
@@ -439,12 +440,14 @@ impl fmt::Debug for FuzzInputDebug<'_> {
             .field("certify", &input.certify)
             .field("block_filter", &input.block_filter)
             .field("reporting", &input.reporting)
+            .field("congestion", &format_args!("{}", input.congestion))
             .finish()
     }
 }
 
 /// With the fuzz log on, prints the run's mode, effective term length, knob
-/// vector ([`knobs::KnobPlan`]'s `Display`) and input.
+/// vector ([`knobs::KnobPlan`]'s `Display`) and input, whose congestion is its
+/// congestion vector ([`congestion::CongestionPlan`]'s `Display`).
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
@@ -506,6 +509,10 @@ pub struct FuzzInput {
     /// them ([`knobs::KnobsExt`]); the defaults on every input that does not
     /// draw them.
     pub knobs: knobs::KnobPlan,
+    /// The bandwidth and backlog limits and the unclog bursts of a run whose
+    /// runner applies them ([`congestion::CongestionExt`]); no congestion on
+    /// every input that does not draw it.
+    pub congestion: congestion::CongestionPlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -514,7 +521,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard four-node input of the composable format
-/// ([`framing::catalog::Standard`], 14 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 16 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -3566,7 +3573,7 @@ mod tests {
         }
     }
 
-    /// The runtime tape is what follows the 14 extension bytes: empty for the
+    /// The runtime tape is what follows the 16 extension bytes: empty for the
     /// empty input, completed to eight bytes for a short input, the literal
     /// rest capped at [`MAX_RAW_BYTES`] for a long one. A hand-built input with
     /// an empty tape falls back to its raw bytes.
@@ -3577,7 +3584,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 14);
+        assert_eq!(prefix, 16);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes

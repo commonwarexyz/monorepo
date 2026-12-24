@@ -371,6 +371,7 @@ mod tests {
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
+            congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
         }
     }
 
