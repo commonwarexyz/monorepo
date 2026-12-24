@@ -2661,61 +2661,73 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
     }
 
-    /// Prefetching a batch's keys and the floor window its walk reads (its entries plus the keys it
-    /// updates, whose superseded operations the walk passes) leaves merkleizing it with
-    /// [Proportional] no log page to read from storage. `cache` is the database's page cache.
-    pub(crate) async fn test_any_db_prefetch_floor<F: Family, D>(
+    /// Seed 300 keys with the floor held below them, then build a batch and its child that raise
+    /// it. Return the database, the keys in log order, and the two pending batches.
+    ///
+    /// ```text
+    /// key  0                      21                27                         47
+    ///      | moved by grandparent | moved by parent | superseded by grandparent | ...
+    ///                                               ^ parent's floor
+    /// ```
+    ///
+    /// The grandparent appends 20 writes, 21 moves, and a commit. The parent appends 5 writes, 6
+    /// moves, and a commit.
+    async fn pending_floor_raises<F: Family, D: Inspect<F>>(
+        db: D,
+    ) -> (D, Vec<Digest>, D::Merkleized, D::Merkleized) {
+        let digest = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+        let mut keys: Vec<Digest> = (0..300).map(digest).collect();
+        keys.sort();
+        let seed: Vec<_> = keys.iter().map(|key| (*key, Some(digest(1000)))).collect();
+        let db = hold(db, &seed).await;
+        let db = db.sync().await.unwrap();
+
+        let grandparent = keys[27..47].iter().fold(db.new_batch(), |batch, key| {
+            batch.write(*key, Some(digest(2000)))
+        });
+        let grandparent = merkleize(&db, grandparent, &mut Proportional)
+            .await
+            .unwrap();
+        let parent = keys[200..205]
+            .iter()
+            .fold(D::child(&grandparent), |batch, key| {
+                batch.write(*key, Some(digest(3000)))
+            });
+        let parent = merkleize(&db, parent, &mut Proportional).await.unwrap();
+        (db, keys, grandparent, parent)
+    }
+
+    /// Prefetching a child's keys and the floor window after its pending parent leaves merkleizing
+    /// the child with [Proportional] no log page to read from storage, although the walk first
+    /// passes 20 updates that an unapplied ancestor superseded. `cache` is the database's page
+    /// cache.
+    pub(crate) async fn test_any_db_prefetch_child_floor<F: Family, D: Inspect<F>>(
         context: Context,
         db: D,
         cache: CacheRef,
-    ) where
-        D: DbAny<Family = F, Key = Digest, Value = Digest>,
-    {
-        // Seed keys with the floor held below them, so the walk reads the oldest seeded
-        // operations, none of which the batch updates.
-        let digest = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
-        let seed: Vec<_> = (0..300)
-            .map(|i| (digest(i), Some(digest(i + 1000))))
-            .collect();
-        let db = hold(db, &seed).await;
-        let db = db.sync().await.unwrap();
-        let keys: Vec<Digest> = (200..240).map(digest).collect();
-        let batch = |db: &D| {
-            keys.iter().fold(db.new_batch(), |batch, key| {
-                batch.write(*key, Some(digest(5000)))
+    ) {
+        let (db, keys, _grandparent, parent) = pending_floor_raises(db).await;
+        let keys = &keys[210..215];
+        let child = || {
+            keys.iter().fold(D::child(&parent), |batch, key| {
+                batch.write(*key, Some(Sha256::hash(&[b"child"])))
             })
         };
-        let entries = Policy::<F, Digest, Digest>::limits(&Proportional, keys.len()).entries;
         let misses = || counter(&context, "log_journal_cache_misses_total");
 
         // With only the keys prefetched, the walk reads its candidates from storage.
         cache.clear();
-        db.prefetch(&keys).await.unwrap();
+        db.prefetch(keys).await.unwrap();
         let before = misses();
-        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
+        drop(merkleize(&db, child(), &mut Proportional).await.unwrap());
         assert!(misses() > before, "the walk must read cold candidates");
-
-        // Prefetching from a floor past the window leaves the window to be read from storage.
-        cache.clear();
-        db.prefetch(&keys).await.unwrap();
-        db.prefetch_floor(db.bounds().end, entries + keys.len())
-            .await
-            .unwrap();
-        let before = misses();
-        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
-        assert!(
-            misses() > before,
-            "the walk must read candidates below the floor"
-        );
 
         // With the floor window prefetched too, merkleizing reads nothing from storage.
         cache.clear();
-        db.prefetch(&keys).await.unwrap();
-        db.prefetch_floor(db.inactivity_floor(), entries + keys.len())
-            .await
-            .unwrap();
+        db.prefetch(keys).await.unwrap();
+        db.prefetch_child_floor(&parent).await.unwrap();
         let before = misses();
-        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
+        drop(merkleize(&db, child(), &mut Proportional).await.unwrap());
         assert_eq!(misses(), before, "a prefetched batch must not miss");
 
         db.destroy().await.unwrap();
@@ -2794,10 +2806,10 @@ pub(crate) mod test {
                 }
 
                 #[test_traced("WARN")]
-                fn [<$name _floor>]() {
+                fn [<$name _child_floor>]() {
                     deterministic::Runner::default().start(|context| async move {
                         let (db, cache) = prefetch_test!(@open context, $db, $cfg);
-                        test_any_db_prefetch_floor(context.child("test"), db, cache).await;
+                        test_any_db_prefetch_child_floor(context.child("test"), db, cache).await;
                     });
                 }
             }
@@ -2844,6 +2856,50 @@ pub(crate) mod test {
         MmbOrderedVariable,
         variable_db_config
     );
+
+    /// Prefetching the floor after a batch warms the pages of the first active operations from the
+    /// batch's floor, one for each operation between the database's tip and the batch's tip and
+    /// one for each operation of the batch.
+    #[test_traced("WARN")]
+    fn test_any_db_prefetch_child_floor_span() {
+        deterministic::Runner::default().start(|context| async move {
+            let (db, cache) = prefetch_test!(@open context, UnorderedFixed, fixed_db_config);
+            let (mut db, _, grandparent, parent) = pending_floor_raises(db).await;
+            let floor = parent.bounds().inactivity_floor;
+            assert!(floor > db.inactivity_floor());
+            let resident = |db: &UnorderedFixed| -> Vec<u64> {
+                (*db.bounds().start..*db.bounds().end)
+                    .filter(|&loc| db.log.try_read_sync(loc).is_some())
+                    .collect()
+            };
+
+            // The grandparent appends 42 operations and the parent 12. Applying a batch takes its
+            // operations out of those past the database's tip.
+            let mut unapplied = [grandparent, Arc::clone(&parent)].into_iter();
+            for candidates in [42 + 12 + 12, 12 + 12, 12] {
+                cache.clear();
+                db.prefetch_child_floor(&parent).await.unwrap();
+                let warmed = resident(&db);
+
+                // Two operations fill more than a page, so a count off by two warms other pages.
+                for (count, same) in [
+                    (candidates, true),
+                    (candidates - 2, false),
+                    (candidates + 2, false),
+                ] {
+                    cache.clear();
+                    db.prefetch_floor(floor, count).await.unwrap();
+                    assert_eq!(resident(&db) == warmed, same, "count={count}");
+                }
+
+                if let Some(batch) = unapplied.next() {
+                    db = db.apply_batch(batch).await.unwrap();
+                }
+            }
+
+            db.destroy().await.unwrap();
+        });
+    }
 
     // Instantiate the neighbor prefetch test for one ordered variant. Its creates need an index
     // with no candidates for keys whose first two bytes no seeded key shares, which a two-byte

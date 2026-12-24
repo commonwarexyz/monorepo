@@ -4,7 +4,7 @@
 //! If a segment needs to open or a write is still pending, the owner parks the request and
 //! retries as storage makes progress. It drops requests for missing data without starting a fetch.
 
-use super::{Event, Ledger};
+use super::{Event, Ledger, failed, storage};
 use crate::{
     Reporter,
     multimmit::{
@@ -15,16 +15,16 @@ use crate::{
                 log::{Access, Reader},
                 proofs::{Part, Stored},
             },
-            types::{LqcVerifier, Update},
+            types::{Cause, Error, LqcVerifier, Update},
             wire::{self, Key, MAX_RECORDS, Records},
         },
         scheme::Scheme,
-        types::{Artifact, BlockRef, Body, CertificateId, TipRecord, TransactionBlock},
+        types::{BlockRef, Body, CertificateId, LqcProof, TipRecord, TransactionBlock},
     },
 };
 use bytes::Bytes;
 use commonware_codec::{EncodeSize as _, FixedSize as _};
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Digest, Hasher};
 use commonware_cryptography_crc as crc32;
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
@@ -42,7 +42,7 @@ enum Plan {
     /// Reply at once with these bytes.
     Reply(Bytes),
     /// Read and encode the response on another task.
-    Read(BoxFuture<'static, Option<Bytes>>),
+    Read(BoxFuture<'static, Result<Bytes, Error>>),
 }
 
 /// Where one served value comes from.
@@ -52,11 +52,27 @@ enum Source<E: Context, V: commonware_codec::CodecShared> {
 }
 
 impl<E: Context, V: commonware_codec::CodecShared> Source<E, V> {
-    async fn get(self) -> Result<V, crate::multimmit::marshal::store::Error> {
+    async fn get(self) -> Result<V, Error> {
         match self {
             Self::Held(value) => Ok(value),
-            Self::Read(reader, (offset, size)) => reader.get(offset, size).await,
+            Self::Read(reader, (offset, size)) => reader.get(offset, size).await.map_err(storage),
         }
+    }
+}
+
+impl<E: Context, S: Scheme, D: Digest> Source<E, Part<S, D>> {
+    async fn read_record(self) -> Result<Arc<TipRecord<D>>, Error> {
+        let Part::Record(record) = self.get().await? else {
+            return Err(failed(Cause::Safety("a stored part has the wrong kind")));
+        };
+        Ok(record)
+    }
+
+    async fn read_proof(self, id: CertificateId<D>) -> Result<LqcProof<S, D>, Error> {
+        self.get()
+            .await?
+            .into_proof(id)
+            .ok_or_else(|| failed(Cause::Safety("a stored L-QC part is not an L-QC")))
     }
 }
 
@@ -103,15 +119,14 @@ where
             Plan::Read(job) => job,
         };
         self.serving += 1;
-        self.metrics.served.inc();
         self.spawn(
             "serve",
             async move {
-                if let Some(bytes) = job.await {
-                    let _ = reply.send(bytes);
-                }
+                let bytes = job.await?;
+                let _ = reply.send(bytes);
+                Ok(())
             },
-            |()| Event::Served,
+            Event::Served,
         );
     }
 
@@ -149,9 +164,9 @@ where
         Plan::Read(Box::pin(async move {
             let mut blocks: Vec<Block<H, B>> = Vec::with_capacity(sources.len());
             for source in sources {
-                blocks.push(source.get().await.ok()?);
+                blocks.push(source.get().await?);
             }
-            Some(wire::encode_blocks::<H, B>(&blocks))
+            Ok(wire::encode_blocks::<H, B>(&blocks))
         }))
     }
 
@@ -199,12 +214,9 @@ where
         Plan::Read(Box::pin(async move {
             let mut records: Vec<Arc<TipRecord<H::Digest>>> = Vec::with_capacity(sources.len());
             for source in sources {
-                match source.get().await.ok()? {
-                    Part::Record(record) => records.push(record),
-                    _ => return None,
-                }
+                records.push(source.read_record().await?);
             }
-            Some(wire::encode(&Records::Records(records)))
+            Ok(wire::encode(&Records::Records(records)))
         }))
     }
 
@@ -228,18 +240,13 @@ where
             }
         };
         Plan::Read(Box::pin(async move {
-            let (Part::Lqc(artifact), Part::Record(record)) =
-                (lqc.get().await.ok()?, record.get().await.ok()?)
-            else {
-                return None;
-            };
-            let Artifact::Lqc(lqc) = artifact.as_ref() else {
-                return None;
-            };
+            let proof = lqc.read_proof(id).await?;
+            let lqc = proof.lqc();
+            let record = record.read_record().await?;
             let mut buf = Vec::with_capacity(lqc.encode_size() + record.encode_size());
             commonware_codec::Write::write(lqc, &mut buf);
             commonware_codec::Write::write(record.as_ref(), &mut buf);
-            Some(Bytes::from(buf))
+            Ok(Bytes::from(buf))
         }))
     }
 
@@ -251,13 +258,7 @@ where
             return Plan::Drop;
         };
         Plan::Read(Box::pin(async move {
-            let Part::Lqc(artifact) = lqc.get().await.ok()? else {
-                return None;
-            };
-            let Artifact::Lqc(lqc) = artifact.as_ref() else {
-                return None;
-            };
-            Some(wire::encode(lqc))
+            Ok(wire::encode(lqc.read_proof(id).await?.lqc()))
         }))
     }
 

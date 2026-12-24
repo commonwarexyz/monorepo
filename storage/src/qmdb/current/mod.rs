@@ -590,8 +590,8 @@ pub mod tests {
                 test::{
                     Changes, Choice, Inspect, Links, Neighbors, Script, assert_bits, assert_exact,
                     build, colliding_digest, counter, hold, hold_batch, live, replay,
-                    test_any_activity_depths, test_any_db_prefetch, test_any_db_prefetch_floor,
-                    test_any_ordered_policy_eviction_matrix,
+                    test_any_activity_depths, test_any_db_prefetch,
+                    test_any_db_prefetch_child_floor, test_any_ordered_policy_eviction_matrix,
                     test_any_ordered_policy_repair_across_ancestors,
                     test_any_policy_ancestor_twins, test_any_policy_decisions_match_writes,
                     test_any_policy_evicts_parent_created_key, test_any_policy_hold,
@@ -2301,10 +2301,10 @@ pub mod tests {
                 }
 
                 #[test_traced("WARN")]
-                fn [<test_prefetch_floor_ $label>]() {
+                fn [<test_prefetch_child_floor_ $label>]() {
                     deterministic::Runner::default().start(|context| async move {
                         let (db, cache) = prefetch_tests!(@open context, $db, $cfg);
-                        test_any_db_prefetch_floor(context.child("test"), db, cache).await;
+                        test_any_db_prefetch_child_floor(context.child("test"), db, cache).await;
                     });
                 }
 

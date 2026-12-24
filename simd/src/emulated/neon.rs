@@ -13,30 +13,35 @@ super::common::impl_clmul!(EmulatedNeon);
 
 impl Neon for EmulatedNeon {
     #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         [a[1], b[0]]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         let state = rounds(abcd, efgh, wk);
         [state[0], state[1], state[2], state[3]]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_h2(self, efgh: Self::U32x4, abcd: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         let state = rounds(abcd, efgh, wk);
         [state[4], state[5], state[6], state[7]]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_su0(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         let next = [a[1], a[2], a[3], b[0]];
         core::array::from_fn(|i| a[i].wrapping_add(sigma0(next[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4 {
         let mut result = [0u32; 4];
         let next = [b[1], b[2], b[3], c[0]];
@@ -47,12 +52,14 @@ impl Neon for EmulatedNeon {
         result
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_table(self, table: Self::U8) -> Self::U8Table {
         table
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_clmul_lo(self, a: Self::U8, b: Self::U8) -> Self::U16 {
         core::array::from_fn(|i| {
             let mut product = 0;
@@ -65,7 +72,8 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_clmul_hi(self, a: Self::U8, b: Self::U8) -> Self::U16 {
         core::array::from_fn(|i| {
             let mut product = 0;
@@ -78,7 +86,8 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8 {
         core::array::from_fn(|i| {
             if i < 8 {
@@ -89,17 +98,20 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
         core::array::from_fn(|i| acc[i].wrapping_add(u32::from(a[i]) * u32::from(b[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
         core::array::from_fn(|i| acc[i].wrapping_add(u32::from(a[i + 4]) * u32::from(b[i + 4])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         core::array::from_fn(|i| {
             if a[i] == 0x8000 && b[i] == 0x8000 {
@@ -110,55 +122,66 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| u32::from(a[i] == b[i]).wrapping_neg())
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         core::array::from_fn(|i| u64::from(a[i] == b[i]).wrapping_neg())
     }
 
     type U32Half = [u32; 2];
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_narrow(self, value: Self::U64) -> Self::U32Half {
         value.map(|v| v as u32)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_splat(self, value: u32) -> Self::U32Half {
         [value; 2]
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_add(self, a: Self::U32Half, b: Self::U32Half) -> Self::U32Half {
         core::array::from_fn(|i| a[i].wrapping_add(b[i]))
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_shl<const N: u32>(self, value: Self::U32Half) -> Self::U32Half {
         assert!(N < 32);
         value.map(|v| v << N)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_mul(self, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         core::array::from_fn(|i| u64::from(a[i]) * u64::from(b[i]))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i + 2]) * u64::from(b[i + 2])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             // Doubling overflows only for the product of two most negative lanes, and saturating
@@ -168,13 +191,15 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         let xored = core::array::from_fn(|i| state[i] ^ round_key[i]);
         super::common::aes_sub_shift(&xored)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
         super::common::aes_mix_columns(state)
     }

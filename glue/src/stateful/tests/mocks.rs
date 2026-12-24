@@ -425,13 +425,16 @@ impl Drop for BuildCleanup {
     }
 }
 
+type ExecutionHook = Arc<dyn Fn() -> Result<(), ExecutionError> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct TestApp {
     cleanup: BuildCleanup,
     finalization_hooks: Option<Arc<AtomicUsize>>,
     handoff: Handoff<()>,
     proposal: Option<TestBlock>,
-    build_hook: Option<Arc<dyn Fn() -> Result<(), ExecutionError> + Send + Sync>>,
+    build_hook: Option<ExecutionHook>,
+    process_hook: Option<ExecutionHook>,
 }
 
 impl Default for TestApp {
@@ -442,6 +445,7 @@ impl Default for TestApp {
             handoff: Handoff::Wait,
             proposal: None,
             build_hook: None,
+            process_hook: None,
         }
     }
 }
@@ -483,6 +487,15 @@ impl TestApp {
         hook: impl Fn() -> Result<(), ExecutionError> + Send + Sync + 'static,
     ) -> Self {
         self.build_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Runs the hook inside the poll that returns the processing result.
+    pub(crate) fn with_process_hook(
+        mut self,
+        hook: impl Fn() -> Result<(), ExecutionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.process_hook = Some(Arc::new(hook));
         self
     }
 }
@@ -538,7 +551,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
         }))
     }
 
-    /// Rejects every candidate and produces state for every finalized block.
+    /// On success, reject candidates and produce state for finalized blocks.
     async fn process(
         &mut self,
         _context: (E, Self::Context),
@@ -546,6 +559,9 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
     ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
+        if let Some(hook) = &self.process_hook {
+            hook()?;
+        }
         Ok(match finality {
             Finality::Candidate => None,
             Finality::Finalized => Some(TestMerkleized),
@@ -611,6 +627,23 @@ impl Strategy for GatedStrategy {
             }
             f(strategy)
         }
+    }
+
+    fn try_spawn<F, R, E>(
+        &self,
+        len: usize,
+        f: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+    where
+        F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        self.spawn(len, f)
+    }
+
+    fn fork(&self) -> Self {
+        self.clone()
     }
 
     fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R

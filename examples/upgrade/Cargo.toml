@@ -24,6 +24,8 @@ commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-macros.workspace = true
 commonware-math.workspace = true
 commonware-p2p.workspace = true
@@ -31,6 +33,7 @@ commonware-parallel = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
 commonware-storage.workspace = true
 commonware-stream.workspace = true
+commonware-stream-wots-c.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
 rand = { workspace = true, features = ["std_rng", "alloc"] }

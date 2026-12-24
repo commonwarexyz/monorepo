@@ -244,8 +244,8 @@ impl<S: Suite> Fixture<S> {
 
 /// Returns a signature whose encoding does not decode, or, for schemes whose every encoding
 /// decodes, a signature by nobody.
-pub(super) fn malformed<T: Read<Cfg = ()> + FixedSize>() -> Lazy<T> {
-    Lazy::deferred(&mut Bytes::from(vec![0xFF; T::SIZE]), ())
+pub(super) fn malformed<T: Read<Cfg = ()> + MaxEncodeSize>() -> Lazy<T> {
+    Lazy::deferred(&mut Bytes::from(vec![0xFF; T::MAX_ENCODE_SIZE]), ())
 }
 
 /// Flips the last encoded byte of `value` and decodes the result.
