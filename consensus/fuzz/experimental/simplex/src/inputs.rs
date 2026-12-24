@@ -112,3 +112,99 @@ pub fn fuzz_notarize_omission_input<P: simplex::Simplex>(input: NotarizeOmission
     fuzz_audit_notarize_omission_with::<P>(input.into_fuzz_input(), victim);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        SimplexBls12381ThresholdVrf, SimplexCertificateMock, forced_notarize_omission_victim,
+    };
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use commonware_consensus::types::TermLength;
+    use commonware_consensus_fuzz_core::{N4F1C3, N4F3C1, N7F2C5, simplex::Simplex as _};
+    use rand::Rng as _;
+
+    /// A fixed byte string long enough for every target's extensions and a
+    /// tape.
+    fn sample_bytes(seed: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 96];
+        commonware_utils::TestRng::new(seed).fill_bytes(&mut bytes);
+        bytes
+    }
+
+    /// The fault-wrapped targets hand their runners the plan of their slot: an
+    /// empty input arms nothing, and an armed slot reaches the wrapper.
+    #[test]
+    fn fault_wrapped_inputs_carry_their_slot_plans() {
+        assert!(clogged(ClogInput::decode(&[])).plan.is_empty());
+        assert!(slowed(SlowInput::decode(&[])).plan.is_empty());
+        assert!(clogged(CampaignClogInput::decode(&[])).plan.is_empty());
+        let bytes = sample_bytes(3);
+        let input = ClogInput::decode(&bytes);
+        assert_eq!(clogged(input.clone()).plan, input.plan.plan);
+        let input = SlowInput::decode(&bytes);
+        assert_eq!(slowed(input.clone()).plan, input.plan.plan);
+        let input = CampaignClogInput::decode(&bytes);
+        assert_eq!(clogged(input.clone()).plan, input.plan.plan);
+        let input = CompoundInput::decode(&bytes);
+        assert_eq!(
+            format!("{:?}", enveloped(input.clone())),
+            format!(
+                "{:?}",
+                FaultEnvelope::new(input.clone().into_fuzz_input().0, input.plan.plans)
+            )
+        );
+    }
+
+    /// The VRF audit omits `RejectCertExt`: the VRF scheme names no
+    /// Byzantine-led view to reject, so the audit never rejects certification
+    /// whatever the input.
+    #[test]
+    fn the_vrf_audit_has_no_rejection_view() {
+        for configuration in [N4F1C3, N4F0C4, N4F3C1] {
+            for term in 1..=5u32 {
+                let term = TermLength::new(std::num::NonZeroU32::new(term).unwrap());
+                assert_eq!(
+                    SimplexBls12381ThresholdVrf::audit_rejection_view(configuration, term),
+                    None
+                );
+            }
+        }
+    }
+
+    /// The switched notarize-omission target and the legacy entry pick their
+    /// victims from the same four forced nodes: a run of the switched target
+    /// omits at the node its extension byte's low two bits name (whatever the
+    /// handoff bits above them hold), and every first raw byte of the legacy
+    /// entry, on a four- or a seven-node input, names one of nodes 0 to 3.
+    #[test]
+    fn both_notarize_omission_entries_pick_from_the_four_forced_nodes() {
+        let mut switched = std::collections::BTreeSet::new();
+        for byte in [0x00, 0x01, 0x02, 0x03, 0xfc, 0xfd, 0xfe, 0xff] {
+            let mut bytes = sample_bytes(5);
+            // One required container, which the run forces up to four.
+            bytes[0] &= !0x1f;
+            bytes[2] = byte;
+            crate::tests::OMISSION_VICTIM.set(None);
+            fuzz_notarize_omission_input::<SimplexCertificateMock>(NotarizeOmissionInput::decode(
+                &bytes,
+            ));
+            let victim = crate::tests::OMISSION_VICTIM
+                .get()
+                .expect("the run picks a victim");
+            assert_eq!(victim, usize::from(byte & 0x03), "{byte:#04x}");
+            switched.insert(victim);
+        }
+        let mut legacy = std::collections::BTreeSet::new();
+        for configuration in [N4F1C3, N7F2C5] {
+            for byte in 0..=u8::MAX {
+                let mut input = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+                input.configuration = configuration;
+                input.raw_bytes = vec![byte];
+                legacy.insert(forced_notarize_omission_victim(&mut input));
+                assert_eq!(input.configuration, N4F0C4);
+            }
+        }
+        assert_eq!(switched, (0..4).collect());
+        assert_eq!(legacy, switched);
+    }
+}

@@ -155,6 +155,73 @@ impl MalloryFuzzInput {
 mod tests {
     use super::*;
     use crate::mallory::fault;
+    use commonware_utils::FuzzRng;
+    use rand::Rng as _;
+
+    /// Every input length decodes: the empty input to the mild Campaign input
+    /// with no raw bytes and an empty tape, a shorter-than-header input to its
+    /// filled extensions, and a longer one to the bytes after the extensions as
+    /// raw bytes and the bytes after the schedule as the tape. A tape shorter
+    /// than [`MIN_TAPE_LEN`] bytes is completed to it from a `FuzzRng` over the
+    /// input XOR 0x1d, with its literal bytes in place.
+    #[test]
+    fn decode_raw_follows_the_short_input_fallback() {
+        let empty = MalloryFuzzInput::decode_raw(&[]).0;
+        let mild = FramedInput::<catalog::Campaign>::decode(&[]).into_fuzz_input();
+        assert_eq!(format!("{empty:?}"), format!("{mild:?}"));
+        assert!(empty.raw_bytes.is_empty() && empty.tape.is_empty());
+
+        let entropy_offset = PAYLOAD_OFFSET + SCHEDULE_LEN;
+        let data: Vec<u8> = (0..=u8::MAX).cycle().take(MAX_RAW_BYTES + 64).collect();
+        let mut completions = 0;
+        for len in [
+            1,
+            PAYLOAD_OFFSET - 1,
+            PAYLOAD_OFFSET,
+            PAYLOAD_OFFSET + 1,
+            entropy_offset - 1,
+            entropy_offset,
+            entropy_offset + 1,
+            entropy_offset + 4,
+            MIN_INPUT_LEN - 1,
+            MIN_INPUT_LEN,
+            MIN_INPUT_LEN + 1,
+            PAYLOAD_OFFSET + MAX_RAW_BYTES + 1,
+            data.len(),
+        ] {
+            let raw = &data[..len];
+            let input = MalloryFuzzInput::decode_raw(raw).0;
+            let header = FramedInput::<catalog::Campaign>::decode_header_only(raw);
+            let expected = header.into_fuzz_input();
+            assert_eq!(input.configuration, expected.configuration, "{len}");
+            assert_eq!(
+                input.required_containers, expected.required_containers,
+                "{len}"
+            );
+            assert_eq!(input.handoff, expected.handoff, "{len}");
+            assert_eq!(input.sizes_enable, expected.sizes_enable, "{len}");
+
+            let payload = raw.get(PAYLOAD_OFFSET..).unwrap_or_default();
+            let payload = &payload[..payload.len().min(MAX_RAW_BYTES)];
+            assert_eq!(input.raw_bytes, payload, "{len}");
+
+            let entropy = raw.get(entropy_offset..).unwrap_or_default();
+            let entropy = &entropy[..entropy.len().min(MAX_RAW_BYTES)];
+            assert_eq!(input.tape.len(), entropy.len().max(MIN_TAPE_LEN), "{len}");
+            assert_eq!(&input.tape[..entropy.len()], entropy, "{len}");
+            assert_eq!(input.runtime_tape(), &input.tape[..], "{len}");
+            if entropy.len() < MIN_TAPE_LEN {
+                let mut completed = vec![0u8; MIN_TAPE_LEN];
+                FuzzRng::new(raw.iter().map(|byte| byte ^ 0x1d).collect())
+                    .fill_bytes(&mut completed);
+                completed[..entropy.len()].copy_from_slice(entropy);
+                assert_eq!(input.tape, completed, "{len}");
+                completions += 1;
+            }
+        }
+        // Every length up to and including `MIN_INPUT_LEN - 1`.
+        assert_eq!(completions, 9);
+    }
 
     #[test]
     fn decode_zero_pads_and_ignores_the_entropy_tail() {

@@ -4975,9 +4975,15 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
 /// All non-notarize votes remain connected, as do notarization and
 /// nullification certificates on both the certificate and resolver channels.
 pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
-    force_notarize_omission(&mut input);
-    let victim = notarize_omission_victim(&input);
+    let victim = forced_notarize_omission_victim(&mut input);
     fuzz_audit_notarize_omission_with::<P>(input, victim);
+}
+
+/// Forces the fields of the notarize-omission audit into `input`, then picks the
+/// victim of [`fuzz_audit_notarize_omission`] from the forced four nodes.
+fn forced_notarize_omission_victim(input: &mut FuzzInput) -> usize {
+    force_notarize_omission(input);
+    notarize_omission_victim(input)
 }
 
 /// [`fuzz_audit_notarize_omission`] with the omitting node given: node
@@ -4987,6 +4993,8 @@ pub fn fuzz_audit_notarize_omission_with<P: simplex::Simplex>(mut input: FuzzInp
     force_notarize_omission(&mut input);
     let n = usize::try_from(input.configuration.n).expect("node count exceeds usize");
     let omission = NotarizeOmission::new(victim % n);
+    #[cfg(test)]
+    tests::OMISSION_VICTIM.set(Some(victim % n));
 
     print_fuzz_input::<P>(Mode::Standard, &input);
     let raw_bytes = input.raw_bytes.clone();
@@ -5069,6 +5077,10 @@ mod tests {
         /// thread until this long after each run started, as a run whose honest
         /// quorum finishes late.
         pub(super) static POST_PREFIX_HOLD: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+        /// The node that omitted in the last run of
+        /// [`fuzz_audit_notarize_omission_with`] on this thread.
+        pub(super) static OMISSION_VICTIM: std::cell::Cell<Option<usize>> =
             const { std::cell::Cell::new(None) };
         /// Whether an honest application rejected a certification in the last
         /// run of [`fuzz_audit_with`] on this thread.
