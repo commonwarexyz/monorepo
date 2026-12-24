@@ -35,9 +35,12 @@ pub type VrfAuditInput = FramedInput<catalog::VrfAudit>;
 /// The input of the fast target.
 pub type FastInput = FramedInput<catalog::Fast>;
 
-/// The input of the chaos, ByzzFuzz and Twins campaign targets, whose runners
-/// pin the network and run no Disrupter.
+/// The input of the ByzzFuzz, Twins, chaos-on-hosts and chaos Twins campaign
+/// targets, whose runners pin the network and run no Disrupter.
 pub type CampaignInput = FramedInput<catalog::Campaign>;
+
+/// The input of the chaos target: the campaign input and the engine knobs.
+pub type ChaosInput = FramedInput<catalog::Chaos>;
 
 /// The input of the Twins mutator targets.
 pub type TwinsMutatorInput = FramedInput<catalog::TwinsMutator>;

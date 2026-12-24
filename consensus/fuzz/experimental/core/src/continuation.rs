@@ -3628,6 +3628,7 @@ mod tests {
             block_filter: crate::BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
+            knobs: crate::knobs::KnobPlan::default(),
         }
     }
 
@@ -3750,6 +3751,7 @@ mod tests {
             },
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
+            knobs: crate::knobs::KnobPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

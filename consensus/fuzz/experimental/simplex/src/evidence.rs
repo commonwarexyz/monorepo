@@ -1590,6 +1590,7 @@ fn base(input: &FuzzInput) -> BaseInput {
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
         sizes_enable: true,
+        knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
     }
 }
 

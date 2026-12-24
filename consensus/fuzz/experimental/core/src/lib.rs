@@ -14,6 +14,7 @@ pub mod framing;
 pub mod gray_failure;
 pub mod hosts;
 pub mod ingress;
+pub mod knobs;
 pub mod network;
 pub mod progress;
 pub mod reach;
@@ -498,6 +499,10 @@ pub struct FuzzInput {
     /// Whether the run may arm fuzzed store and buffer sizes
     /// ([`sizes::arm`]); `true` on every input that does not draw it.
     pub sizes_enable: bool,
+    /// The engine knobs of every honest engine of a run whose runner applies
+    /// them ([`knobs::KnobsExt`]); the defaults on every input that does not
+    /// draw them.
+    pub knobs: knobs::KnobPlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -506,7 +511,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard four-node input of the composable format
-/// ([`framing::catalog::Standard`], 10 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 14 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -1316,6 +1321,24 @@ impl Default for EngineSettings {
             replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
             write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             track_historical_votes: false,
+        }
+    }
+}
+
+impl EngineSettings {
+    /// The settings of an engine under the knobs of `plan`: its timeout retry,
+    /// fetch timeout, fetch retry delay, view retention, skip policy and
+    /// historical vote tracking, and the [`Default`] storage sizes. The
+    /// default plan gives [`EngineSettings::default`].
+    pub fn from_knobs(plan: &knobs::KnobPlan) -> Self {
+        Self {
+            timeout_retry: plan.timeout_retry(),
+            fetch_timeout: NonZeroDuration::new_panic(plan.fetch_timeout()),
+            fetch_retry_delay: plan.fetch_retry_delay(),
+            view_retention: Delta::new(plan.view_retention()),
+            skip: plan.skip(),
+            track_historical_votes: plan.track_historical_votes(),
+            ..Self::default()
         }
     }
 }
@@ -3469,7 +3492,7 @@ mod tests {
         }
     }
 
-    /// The runtime tape is what follows the 10 extension bytes: empty for the
+    /// The runtime tape is what follows the 14 extension bytes: empty for the
     /// empty input, completed to eight bytes for a short input, the literal
     /// rest capped at [`MAX_RAW_BYTES`] for a long one. A hand-built input with
     /// an empty tape falls back to its raw bytes.
@@ -3480,7 +3503,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 10);
+        assert_eq!(prefix, 14);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes
