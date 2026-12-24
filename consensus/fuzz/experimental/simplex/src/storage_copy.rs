@@ -47,7 +47,9 @@ use commonware_consensus::{
 #[cfg(any(feature = "mocks", test))]
 use commonware_consensus_fuzz_core::{FUZZ_LOG_ENV, N4F1C3};
 use commonware_consensus_fuzz_core::{
-    JournaledVotes, MAX_RAW_BYTES, PublicKeyOf, TwinsElector, journaled_votes, simplex,
+    JournaledVotes, PublicKeyOf, TwinsElector,
+    framing::{FramedInput, catalog},
+    journaled_votes, simplex,
     simplex_audit::RecordingReporter,
 };
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
@@ -150,34 +152,37 @@ impl Plan {
     }
 }
 
-/// Input of the storage-copy targets.
+/// Input of the storage-copy targets: the framed input of
+/// [`catalog::StorageCopy`] (5 bytes, then the runtime tape).
 ///
-/// Decoded in this order: `base.raw_bytes` becomes a copy of the whole input (at
-/// most `MAX_RAW_BYTES`), then `plan` takes the first byte (`0..=PLAN_MAX`; the
-/// empty input gives 0), then `base` decodes from the remaining bytes as the
-/// shared simplex input does.
+/// `plan` is the plan of its `StorageCopyExt` (`0..=PLAN_MAX`; the empty input
+/// gives 0), and `base` the shared input of its other extensions, which have no
+/// Byzantine strategy and no withheld block.
 #[derive(Clone, Debug)]
 pub struct FuzzInput {
     /// The plan value of [`Plan::new`], `0..=PLAN_MAX`.
     pub plan: u8,
     /// The run fields. The run overrides the partition (connected), the
     /// configuration (`N4F1C3`) and the certify choice (always) as every Twins
-    /// target does; `raw_bytes` seeds the runtime and the Twins case choice.
+    /// target does; its runtime tape seeds the runtime and the Twins case
+    /// choice.
     pub base: commonware_consensus_fuzz_core::FuzzInput,
+}
+
+impl FuzzInput {
+    /// The input of a framed storage copy input.
+    pub fn from_framed(framed: FramedInput<catalog::StorageCopy>) -> Self {
+        let plan = framed.extensions.2.plan;
+        Self {
+            plan,
+            base: framed.into_fuzz_input(),
+        }
+    }
 }
 
 impl Arbitrary<'_> for FuzzInput {
     fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let raw_bytes = u
-            .peek_bytes(u.len().min(MAX_RAW_BYTES))
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
-        let plan = u.int_in_range(0..=PLAN_MAX)?;
-        let mut base = commonware_consensus_fuzz_core::FuzzInput::arbitrary(u)?;
-        // The tape of the base starts after the plan byte.
-        base.tape.clear();
-        base.raw_bytes = raw_bytes;
-        Ok(Self { plan, base })
+        FramedInput::<catalog::StorageCopy>::arbitrary(u).map(Self::from_framed)
     }
 }
 
@@ -1054,30 +1059,42 @@ mod tests {
         });
     }
 
+    /// The plan is the plan of the `StorageCopyExt` byte, byte 4, and the base
+    /// the shared input of the other extensions, with the bytes after byte 4
+    /// as its runtime tape: neither reads the other's bytes.
     #[test]
-    fn plan_byte_comes_first() {
+    fn plan_and_base_come_from_their_own_extensions() {
+        let prefix = FramedInput::<catalog::StorageCopy>::PREFIX_LEN;
+        assert_eq!(prefix, 5);
         let mut counts = [0u32; 32];
         for byte in 0..=255u8 {
-            let input = FuzzInput::arbitrary(&mut Unstructured::new(&[byte])).unwrap();
-            counts[usize::from(input.plan)] += 1;
+            let mut bytes = [0u8; 5];
+            bytes[4] = byte;
+            counts[usize::from(decode(&bytes).plan)] += 1;
         }
         assert!(counts.iter().all(|count| *count == 8), "{counts:?}");
-        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        let empty = decode(&[]);
         assert_eq!(empty.plan, 0);
-        assert!(empty.base.raw_bytes.is_empty());
-        for len in [1usize, 4, 40] {
+        assert!(empty.base.raw_bytes.is_empty() && empty.base.runtime_tape().is_empty());
+        for len in [1usize, 4, 5, 12, 13, 40] {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
-            let mut input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-            assert_eq!(input.base.raw_bytes, bytes);
-            assert_eq!(input.base.runtime_tape(), bytes);
-            let mut rest = commonware_consensus_fuzz_core::FuzzInput::arbitrary(
-                &mut Unstructured::new(&bytes[1..]),
-            )
-            .unwrap();
-            input.base.raw_bytes.clear();
-            rest.raw_bytes.clear();
-            rest.tape.clear();
-            assert_eq!(format!("{:?}", input.base), format!("{rest:?}"));
+            let framed = FramedInput::<catalog::StorageCopy>::decode(&bytes);
+            let input = decode(&bytes);
+            assert_eq!(input.plan, framed.extensions.2.plan);
+            let expected = framed.into_fuzz_input();
+            assert_eq!(format!("{:?}", input.base), format!("{expected:?}"));
+            if len >= prefix + 8 {
+                assert_eq!(input.base.runtime_tape(), &bytes[prefix..]);
+                // A new plan byte keeps the base, and new base bytes keep the plan.
+                let mut plan = bytes.clone();
+                plan[4] ^= 0x15;
+                assert_eq!(format!("{:?}", decode(&plan).base), format!("{expected:?}"));
+                let mut base = bytes.clone();
+                base[..4].iter_mut().for_each(|b| *b ^= 0xff);
+                assert_eq!(decode(&base).plan, input.plan);
+            } else {
+                assert_eq!(input.base.runtime_tape().len(), 8);
+            }
         }
     }
 
@@ -1133,11 +1150,16 @@ mod tests {
         }
     }
 
-    /// A fixed input of plan 20.
-    const PLAN_20: [u8; 4] = [0xf4, 0xf4, 0x6c, 0xf9];
-
     fn decode(bytes: &[u8]) -> FuzzInput {
         FuzzInput::arbitrary(&mut Unstructured::new(bytes)).expect("decodes")
+    }
+
+    /// The input of plan `plan` whose other extensions and tape decode from
+    /// `bytes`.
+    fn planned(plan: u8, bytes: &[u8]) -> FuzzInput {
+        let mut framed = FramedInput::<catalog::StorageCopy>::decode(bytes);
+        framed.extensions.2.plan = plan;
+        FuzzInput::from_framed(framed)
     }
 
     fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -1150,8 +1172,8 @@ mod tests {
 
     #[test]
     fn a_planted_conflict_with_the_copy_fires() {
-        let mut inputs = vec![decode(&PLAN_20)];
-        inputs.extend([0u8, 8, 31].map(|plan| decode(&[plan, 0, 0])));
+        let mut inputs = vec![planned(20, &[0xf4, 0xf4, 0x6c, 0xf9])];
+        inputs.extend([0u8, 8, 31].map(|plan| planned(plan, &[0, 0, 0])));
         for input in &inputs {
             for kind in [Kind::Twin, Kind::StaleRestart] {
                 let clean = match kind {

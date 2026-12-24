@@ -87,11 +87,11 @@ Each `ConfigExtension` decodes raw bit-level indices and selectors from its own 
 ### 2.4 Examples of Contiguous Per-Target Packing
 
 ```text
-1) exp_simplex_bls12381_vrf_chaos  (P = 2 B)
-   bytes:  0..2            2..N
-         +---------------+---------------------------------------------+
-         | Base<Vrf> 2B  |                RUNTIME_TAPE                 |
-         +---------------+---------------------------------------------+
+1) exp_simplex_bls12381_vrf_chaos  (P = 4 B)
+   bytes:  0..2            2..4          4..N
+         +---------------+-------------+-------------------------------+
+         | Base<Vrf> 2B  | Term (2 B)  |         RUNTIME_TAPE          |
+         +---------------+-------------+-------------------------------+
 
 2) exp_simplex_cert_mock_audit_notarize_omission  (P = 3 B; victim 2b + handoff 6b)
    bytes:  0..2            2..3                   3..N
@@ -135,7 +135,7 @@ Each `ConfigExtension` decodes raw bit-level indices and selectors from its own 
 
 ## 3. Bit-by-Bit Specification of Every Extension
 
-Every `ConfigExtension` maps `0` to its mild or inactive default. Known slack, documented here and not a defect: small modulo biases; unused high bits in `StandardN7` and `LowCapVrfN4` `required_containers`; `certify` bits inactive on `F1`/`F2` runs; the `slow_certifiers` bit unused on the four `fuzz_audit` targets; the high 6 bits of `RejectCertExt`; `reporting` forced to `Solo` on `audit_notarize_omission`; `partition` and `static_part_seed` overridden on `faulty_net`.
+Every `ConfigExtension` maps `0` to its mild or inactive default. Known slack, documented here and not a defect: small modulo biases; unused high bits in `StandardN7` and `LowCapVrfN4` `required_containers`; `certify` bits inactive on `F1`/`F2` runs; the `slow_certifiers` bit unused on the four `fuzz_audit` targets; the high 6 bits of `RejectCertExt`; `reporting` forced to `Solo` on `audit_notarize_omission`; `partition` and `static_part_seed` overridden on `faulty_net`; the `term_length` and `optimistic_views` bits of `TermExt` unused on the three VRF targets; the `sizes_enable` bit unused on `_chaos_hosts` and `_byzzfuzz`, whose runners arm no size plan.
 
 ### 3.1 Config Extension `BaseExt<P: CoreProfile>` (`LEN = 2 B`, `FALLBACK_TAG = 0x10`): in every framed target
 
@@ -154,7 +154,9 @@ Every `ConfigExtension` maps `0` to its mild or inactive default. Known slack, d
 | `mailbox_size` | Byte 1, `0..=3` (4b) | `0..=7` -> `DEFAULT_MAILBOX_SIZE` (50%), `8..=9` -> `1`, `10` -> `2`, `11..=12` -> `4`, `13..=14` -> `512`, `15` -> `2048`. |
 | `reporting` | Byte 1, `4..=7` (4b) | 16 entries covering all nine `ReporterWiring` variants: `0..=3` `Solo`, `4..=5` `SecondSlot`, `6..=7` `EmptySlot`, `8..=10` `ProbeSecond(Ok/Backoff/Closed)`, `11..=13` `ProbeFirst(Ok/Backoff/Closed)`, `14` `ProbeSecond(Closed)`, `15` `ProbeFirst(Closed)`. |
 
-### 3.2 Config Extension `TermExt` (`LEN = 2 B`, `FALLBACK_TAG = 0x11`): every non-VRF multi-term target (omitted by the three VRF targets and `audit_notarize_omission`)
+### 3.2 Config Extension `TermExt` (`LEN = 2 B`, `FALLBACK_TAG = 0x11`): every framed target except `audit_notarize_omission`
+
+The VRF scheme rotates its leader every view (effective term length 1, no lookahead), so the three VRF targets use only `handoff`: at term length 1 every view is a term start, and a proposal on a parent that is not yet certified asks the application for its handoff decision. Their `term_length` and `optimistic_views` bits are slack.
 
 ```text
   Byte 0: [ term_length (4b: 0..3) | optimistic_views (4b: 4..7) ]
@@ -271,7 +273,7 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 - For `RUNTIME_TAPE`: if `raw.len() < P + 8`, pre-fill `[u8; 8]` from `FuzzRng(raw ^ TAPE_PAD_TAG)` and overwrite `0..raw.len().saturating_sub(P)` in place with the literal bytes `raw[P..]`.
 - **Boundaries.** A unit test (`core/src/framing.rs`, `inputs_at_the_boundaries_reach_every_mode`) checks that inputs of `P - 1`, `P`, `P + 1`, `P + 7` and `P + 8` bytes reach every mode on a representative unwrapped tuple (`n7_audit`, `P = 11`) and a wrapped one (`compound`, `P = 26`).
 - **Normal inputs (`len >= P + 8`, the steady state with 64-256 B seeds).** No fallback fires; every extension and `RUNTIME_TAPE` are disjoint.
-- **Default FuzzCorp flags.** The framed targets run with the default FuzzCorp and libFuzzer flags (no custom `-len_control`, `-reduce_inputs`, `-max_len` or `prune_perc`). The compact 2-11 B prefixes, 64-256 B starter seeds and the index-aligned fallback handle normal and reduced inputs.
+- **Default FuzzCorp flags.** The framed targets run with the default FuzzCorp and libFuzzer flags (no custom `-len_control`, `-reduce_inputs`, `-max_len` or `prune_perc`). The compact 3-11 B prefixes, 64-256 B starter seeds and the index-aligned fallback handle normal and reduced inputs.
 
 ### 4.3 Mallory Layout and Runner Plumbing (43 B Minimum)
 
@@ -290,19 +292,19 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 
 ## 5. Target Catalog
 
-Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 48 targets. 38 are framed targets, which read the format; 9 have their own decoders; `exp_simplex_cert_mock_harsh` has no tuple.
+Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 47 targets. 38 are framed targets, which read the format; 9 have their own decoders.
 
 | Decoder | Target file(s) (count) | Extension tuple (`P`) | `degraded_victim` | `sizes::arm` | Fault wrapper |
 |---|---|---|---|---|---|
-| **Framed** | `exp_simplex_bls12381_vrf_chaos` (1) | `(Base<LowCapVrfN4>,)` (**2 B**; chaos pins N4F0C4 and Connected, VRF ignores Term) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
-| **Framed** | `exp_simplex_bls12381_vrf_twins_mutator` (1) | `(Base<LowCapVrfN4>, Strategy)` (**3 B**; VRF ignores Term) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_bls12381_vrf_chaos` (1) | `(Base<LowCapVrfN4>, Term)` (**4 B**; chaos pins N4F0C4 and Connected; VRF reads only `handoff` from Term) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_bls12381_vrf_twins_mutator` (1) | `(Base<LowCapVrfN4>, Term, Strategy)` (**5 B**; VRF reads only `handoff` from Term) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_audit_notarize_omission` (1) | `(Base<StandardN4>, NotarizeOmission)` (**3 B**; `victim` 2b -> `fuzz_audit_notarize_omission_with`, `handoff` 6b -> `base.handoff`) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_fast` (1) | `(Base<FastN4>, Term)` (**4 B**) | Unused (Connected) | Byte 0 bit 7 (~25%) | Unwrapped |
-| **Framed** | `exp_simplex_cert_mock_chaos`, `_chaos_hosts`, `_chaos_twins`, `_byzzfuzz` (4) | `(Base<StandardN4>, Term)` (**4 B**; the runners pin configuration, partition and degraded links) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_cert_mock_chaos`, `_chaos_hosts`, `_chaos_twins`, `_byzzfuzz` (4) | `(Base<StandardN4>, Term)` (**4 B**; the runners pin configuration, partition and degraded links) | Unused | Byte 0 bit 7 (~25%) on `_chaos` and `_chaos_twins`; unarmed on `_chaos_hosts` and `_byzzfuzz` | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twins_campaign`, `_twins_campaign_hb`, `_twins_campaign_state_cov`, `_twins_campaign_audit`, `_attributable_twins_campaign_audit` (5) | `(Base<StandardN4>, Term)` (**4 B**; TwinsCampaign overrides the network and runs no Disrupter) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twins_mutator`, `_twins_mutator_hb`, `_twins_mutator_state_cov`, `_twins_mutator_audit`, `_shuffled_twins_mutator` (5) | `(Base<StandardN4>, Term, Strategy)` (**5 B**) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_stale_restart`, `exp_simplex_cert_mock_twins_midcopy` (`storage_copy`, 2) | `(Base<StandardN4>, Term, StorageCopy)` (**5 B**; Campaign role, no Strategy) | Unused (Twins) | Byte 0 bit 7 (`run_twins_full`) | Unwrapped |
-| **Framed** | `exp_simplex_bls12381_vrf_audit` (1) | `(Base<LowCapVrfN4>, Network<LowCapVrfN4>, Strategy, Withhold)` (**8 B**; no Term, no quiet pair, no RejectCert) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_bls12381_vrf_audit` (1) | `(Base<LowCapVrfN4>, Term, Network<LowCapVrfN4>, Strategy, Withhold)` (**10 B**; VRF reads only `handoff` from Term; no quiet pair, no RejectCert) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_ghost_cluster` (`GhostInput`, 1) | `(Base<StandardN4>, Term, GhostNet[3B], Ghost[1B])` (**8 B**; no Strategy) | `faults + (bits % correct)` | Byte 0 bit 7 (`ghost::run_inner`) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twin_config`, `exp_simplex_cert_mock_twin_terms` (`TwinConfigInput`, 2) | `(Base<StandardN4>, Term, TwinConfig[6B])` (**10 B**; XOR `0xA8`, so zero is the primary) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock`, `_byzantine_first_leader`, `_faulty_net` (note 1), `_hb`, `_state_cov`, `_hb_state_cov` (6) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold)` (**10 B**) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
@@ -310,7 +312,6 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 48 
 | **Framed** | `exp_simplex_cert_mock_twins_campaign_clog` (1) | `(Base<StandardN4>, Term, ClogExt[16B])` (**20 B**, tape at byte 20) | Unused (Twins) | Byte 0 bit 7 (~25%) | `ClogExt` -> `Clogged::new` |
 | **Framed** | `exp_simplex_cert_mock_clog`, `_slow`, `_compound` (3) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, Clog/Slow/CompoundExt[16B])` (**26 B**, tape at byte 26) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | `ClogExt` / `SlowExt` / `CompoundExt` |
 | **Framed** | `exp_simplex_cert_mock_mallory` (`MalloryFuzzInput`, 1) | `(Base<StandardN4>, Term)` (**4 B**) + unpadded `schedule` (31 B) + padded `entropy` (at least 8 B; min **43 B**) | Unused (pins Connected) | Byte 0 bit 7 (`mallory::runner::run_inner`) | Unwrapped |
-| **None** | `exp_simplex_cert_mock_harsh` (1) | **No tuple** (the format has no harsh polarity) | - | - | - |
 | **Own** | `exp_simplex_cert_mock_floor_audit` (`FloorFuzzInput`, 1) | Own decoder (builds `FuzzInput` directly) | Default `n - 1` | **`sizes_enable = true` set explicitly** in the floor decoder | Unwrapped |
 | **Own** | `exp_simplex_cert_mock_rollback` (`RollbackInput`), `exp_simplex_cert_mock_gray_failure` (`GrayFailureInput`) (2) | Own decoders (they build `FuzzInput` from `&[]`) | Default `n - 1` | **`sizes_enable = true` set explicitly** in `rollback::decode` and `gray::decode` | Own plans |
 | **Own** | `exp_simplex_cert_mock_blackout`, `exp_simplex_wots_c_blackout`, `exp_simplex_ed25519_equivocation_evidence` (cap 40), `exp_simplex_cert_mock_flood` (cap 60), `exp_simplex_cert_mock_knobs`, `exp_simplex_secp256r1_proposal_switch` (6) | Own decoders | Default `n - 1` | Ungated (armed where the runner arms sizes) | Unwrapped / own plans |
@@ -329,7 +330,7 @@ Note 1, `exp_simplex_cert_mock_faulty_net`: `FaultyNet` forces `Partition::Adapt
 2. **`sizes_enable`.** `FuzzInput` carries `sizes_enable: bool`. Decoders that do not draw it set `true`, so every run they decode may arm the fuzzed sizes.
 3. **Wiring of the framed targets:**
    - `exp_simplex_cert_mock_fast.rs` reads `(Base<FastN4>, Term)` (4 B); `FastN4` bounds `required_containers`, so the target applies no reduction of its own.
-   - `exp_simplex_bls12381_vrf_audit.rs` (8 B), `exp_simplex_bls12381_vrf_chaos.rs` (2 B) and `exp_simplex_bls12381_vrf_twins_mutator.rs` (3 B) read their `LowCapVrfN4` tuples (`vrf_audit` calls `fuzz_audit_with(base, false)`).
+   - `exp_simplex_bls12381_vrf_audit.rs` (10 B), `exp_simplex_bls12381_vrf_chaos.rs` (4 B) and `exp_simplex_bls12381_vrf_twins_mutator.rs` (5 B) read their `LowCapVrfN4` tuples (`vrf_audit` calls `fuzz_audit_with(base, false)`).
    - `fuzz_audit_with(base, reject_cert)` (`simplex/src/lib.rs`) takes the rejected-certification choice as an argument: `fuzz_audit` derives it from `raw_bytes.first()`, and `fuzz_n7_audit` (`simplex/src/n7.rs`) passes `RejectCertExt.reject_cert`.
    - The notarize-omission target decodes `(Base, NotarizeOmission)` (3 B) and passes `ext.victim` to `fuzz_audit_notarize_omission_with(base, victim)` (`simplex/src/lib.rs`) and `ext.handoff` in `base.handoff`; the `FuzzInput` entry `fuzz_audit_notarize_omission(mut input)` calls `force_notarize_omission(&mut input)` before it computes `notarize_omission_victim(&input)`.
    - `storage_copy` (`simplex/src/storage_copy.rs`, `FuzzInput` and its `Arbitrary`): decodes `(Base, Term, StorageCopy)` (5 B) and passes `ext.plan` to `storage_copy::fuzz`; the plan byte does not overlap `raw_bytes`, and the runner reads `runtime_tape()`.
@@ -340,7 +341,6 @@ Note 1, `exp_simplex_cert_mock_faulty_net`: `FaultyNet` forces `Partition::Adapt
    - Mallory (`MalloryFuzzInput`, `simplex/src/mallory/mutator.rs`, `mallory::runner::run_inner`): `PAYLOAD_OFFSET = 4`, unpadded `base.raw_bytes` (`data.get(4..)`), padded `base.tape` (`data.get(35..)` through `MALLORY_ENTROPY_TAG = 0x1d`), mutator minimum 43 B.
    - All seven `sizes::arm` sites of the framed targets (`simplex/src/lib.rs`: `run_standard_once_with`, `run_audited_standard_once_with`, `run_twins_full`; `simplex/src/chaos/runner.rs`, `run_with`; `simplex/src/chaos/twins.rs`, `run`; `simplex/src/mallory/runner.rs`, `run_inner`; `simplex/src/ghost.rs`, `run_inner`) are gated on `input.sizes_enable` and call `sizes::arm(input.runtime_tape())` (no caller pre-XOR). `gray::decode`, the floor decoder and `rollback::decode` set `sizes_enable = true` explicitly.
    - `Clogged::new`, `Slowed::new`, `Plans::from_slot` and `ClogExt` / `SlowExt` / `CompoundExt` (`PlanExtension`) serve the four fault-wrapped framed targets; the generic `Clogged<I>` / `Slowed<I>` / `FaultEnvelope<I>` `Arbitrary` impls are separate (Section 3.11).
-   - The format has no tuple for `exp_simplex_cert_mock_harsh` and no harsh polarity (`Polarity::Harsh`).
 
 ### 6.2 Unit Tests
 

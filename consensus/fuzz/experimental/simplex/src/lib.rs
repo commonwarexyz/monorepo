@@ -13,6 +13,7 @@ pub mod floor;
 pub mod ghost;
 pub mod gray;
 pub mod happens_before;
+pub mod inputs;
 pub mod invariants;
 pub mod knobs;
 pub(crate) mod mallory;
@@ -84,7 +85,8 @@ use commonware_utils::{
 };
 pub use floor::{FloorFuzzInput, FloorMode, fuzz_floor_audit};
 use futures::future::join_all;
-pub use n7::{N7FuzzInput, fuzz_n7_audit};
+pub use mallory::schedule::MalloryFuzzInput;
+pub use n7::{N7AuditInput, fuzz_n7_audit};
 use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -1989,11 +1991,11 @@ fn run_standard_once_with<P: simplex::Simplex>(
     // One run in four answers each handoff request on its own.
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
     // The engines take a stall timeout drawn per input, and every run without
-    // a continuation a size plan.
+    // a continuation whose input enables the fuzzed sizes a size plan.
     let _stall = hook
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
-    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -2612,11 +2614,12 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     let schedule = fault_schedule(&input, hook.is_some());
     // One run in four answers each handoff request on its own.
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
-    // The engines take a stall timeout and a size plan drawn per input.
+    // The engines take a stall timeout drawn per input, and a size plan when
+    // the input enables the fuzzed sizes.
     let _stall = hook
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
-    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -4027,11 +4030,28 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             .iter()
             .map(|watch| (watch.node, state_bounds::Node::index(watch.node)))
             .collect();
+        #[cfg(test)]
+        let held = tests::POST_PREFIX_HOLD
+            .get()
+            .map(|hold| state.started + hold);
         let reached = progress::race(context, &phase, async move {
             join_all(finalizers).await;
+            #[cfg(test)]
+            if let Some(until) = held {
+                context.sleep_until(until).await;
+            }
             true
         })
         .await;
+        #[cfg(test)]
+        if reached {
+            twin_config::observe::progressed(
+                context
+                    .current()
+                    .duration_since(state.started)
+                    .unwrap_or_default(),
+            );
+        }
         progress::conclude(
             &phase,
             &watches,
@@ -4370,15 +4390,16 @@ fn run_twins_full<P: simplex::Simplex>(
         TwinsRole::Mutator if plan.is_some() => cfg = cfg.with_timeout(Some(window)),
         TwinsRole::Mutator => {}
     }
-    // A run without a continuation takes a size plan.
-    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    // A run without a continuation whose input enables the fuzzed sizes takes
+    // a size plan.
+    let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(cfg);
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
     let hb_log_run = hb_log.clone();
     let execute = |warn_dispatch: Option<Dispatch>| {
         executor.start(|mut context| async move {
-            let scenario_entropy = input.raw_bytes.clone();
+            let scenario_entropy = input.runtime_tape().to_vec();
             let mut backend = MockTwinsBackend::<P>::new(
                 input,
                 role,
@@ -4933,7 +4954,11 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
 
     let raw_bytes = input.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        with_fault_summary(|| run_audited_standard_once::<P>(input))
+        let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
+        #[cfg(test)]
+        tests::AUDIT_REJECTED.set(Some(rejected));
+        #[cfg(not(test))]
+        let _ = rejected;
     }));
     if let Err(payload) = run_result {
         println!("Panicked with raw_bytes: {:?}", raw_bytes);
@@ -4950,9 +4975,15 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
 /// All non-notarize votes remain connected, as do notarization and
 /// nullification certificates on both the certificate and resolver channels.
 pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
-    force_notarize_omission(&mut input);
-    let victim = notarize_omission_victim(&input);
+    let victim = forced_notarize_omission_victim(&mut input);
     fuzz_audit_notarize_omission_with::<P>(input, victim);
+}
+
+/// Forces the fields of the notarize-omission audit into `input`, then picks the
+/// victim of [`fuzz_audit_notarize_omission`] from the forced four nodes.
+fn forced_notarize_omission_victim(input: &mut FuzzInput) -> usize {
+    force_notarize_omission(input);
+    notarize_omission_victim(input)
 }
 
 /// [`fuzz_audit_notarize_omission`] with the omitting node given: node
@@ -4962,6 +4993,8 @@ pub fn fuzz_audit_notarize_omission_with<P: simplex::Simplex>(mut input: FuzzInp
     force_notarize_omission(&mut input);
     let n = usize::try_from(input.configuration.n).expect("node count exceeds usize");
     let omission = NotarizeOmission::new(victim % n);
+    #[cfg(test)]
+    tests::OMISSION_VICTIM.set(Some(victim % n));
 
     print_fuzz_input::<P>(Mode::Standard, &input);
     let raw_bytes = input.raw_bytes.clone();
@@ -5011,7 +5044,7 @@ mod tests {
     use super::*;
     use arbitrary::Unstructured;
     use commonware_consensus_fuzz_core::{
-        DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS, HarshFuzzInput,
+        DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS,
         MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, NAMESPACE,
         QUIET_PAIR_MIN_CONTAINERS, fuzz_runtime_timeout, strategy::StrategyChoice,
         utils::SetPartition,
@@ -5040,6 +5073,19 @@ mod tests {
         /// whose victim did not omit both kinds.
         pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Holds the post-prefix progress of the Twins campaign runs on this
+        /// thread until this long after each run started, as a run whose honest
+        /// quorum finishes late.
+        pub(super) static POST_PREFIX_HOLD: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+        /// The node that omitted in the last run of
+        /// [`fuzz_audit_notarize_omission_with`] on this thread.
+        pub(super) static OMISSION_VICTIM: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+        /// Whether an honest application rejected a certification in the last
+        /// run of [`fuzz_audit_with`] on this thread.
+        pub(super) static AUDIT_REJECTED: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
         /// Each fault summary printed on this thread, in order.
         pub(super) static FAULT_SUMMARIES: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
@@ -5376,13 +5422,6 @@ mod tests {
         }
     }
 
-    /// The input `bytes` decode to under the harsh polarity.
-    fn harsh_input(bytes: &[u8]) -> FuzzInput {
-        <HarshFuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes))
-            .unwrap()
-            .0
-    }
-
     /// A quiet input with term length 5, optimistic views 2 and the slow-pair bit.
     fn quiet_slow_pair_input() -> FuzzInput {
         FuzzInput {
@@ -5455,51 +5494,53 @@ mod tests {
         assert_eq!(startup_view(TermLength::new(NZU32!(5))), 6);
     }
 
+    /// The configuration selector of the standard input picks `N4F1C3` for
+    /// 14 of its 16 values, the quiet pair for one and plain `N4F0C4` for the
+    /// last, whatever the other extensions hold. The quiet pair is a quiet run
+    /// with a slow pair; plain `N4F0C4` keeps its slow-certifier bit.
     #[test]
     fn configuration_draw_selects_the_quiet_pair_band() {
-        fn mild(bytes: &[u8]) -> FuzzInput {
+        use commonware_consensus_fuzz_core::framing::{FramedInput, catalog::Standard};
+        use rand::Rng as _;
+
+        fn decode(bytes: &[u8]) -> FuzzInput {
             <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes)).unwrap()
         }
-        for decode in [mild as fn(&[u8]) -> FuzzInput, harsh_input] {
-            assert_eq!(decode(&[]).configuration, N4F1C3);
-            // The five draws before the partition take their low end. The
-            // partition byte and every byte after the configuration take each
-            // end in turn, so under either polarity some input starts from an
-            // adaptive partition, some from a failing certifier and some from
-            // a withheld block.
-            for (partition, tail) in [(0, 0), (0, u8::MAX), (u8::MAX, 0), (u8::MAX, u8::MAX)] {
-                for b in 0..=u8::MAX {
-                    let mut bytes = [tail; 32];
-                    bytes[..5].fill(0);
-                    bytes[5] = partition;
-                    bytes[6] = b;
-                    let input = decode(&bytes);
-                    // The draw scales its byte to a percentile.
-                    match u32::from(b) * 100 / 256 {
-                        90..=94 => {
-                            assert_eq!(input.configuration, N4F0C4, "byte {b}");
-                            assert_eq!(input.partition, Partition::Connected, "byte {b}");
-                            assert_eq!(input.certify, CertifyChoice::Always, "byte {b}");
-                            assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {b}");
-                            assert!(input.slow_certifiers, "byte {b}");
-                            assert!(input.optimistic_views.get() >= 1, "byte {b}");
-                            assert!(
-                                input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
-                                "byte {b}"
-                            );
-                            if input.term_length.get() == 1 {
-                                assert_eq!(input.handoff, Handoff::Vote(()), "byte {b}");
-                            }
-                            assert!(quiet_run(&input, false) && slow_pair(&input, false));
+        assert_eq!(decode(&[]).configuration, N4F1C3);
+        let mut rng = commonware_utils::test_rng();
+        for _ in 0..256 {
+            let mut bytes = vec![0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let drawn = FramedInput::<Standard>::decode(&bytes);
+            for selector in 0..=15u8 {
+                let mut framed = drawn.clone();
+                framed.extensions.2.configuration = selector;
+                let input = decode(&framed.encode());
+                match selector {
+                    14 => {
+                        assert_eq!(input.configuration, N4F0C4, "{framed:?}");
+                        assert_eq!(input.partition, Partition::Connected, "{framed:?}");
+                        assert_eq!(input.certify, CertifyChoice::Always, "{framed:?}");
+                        assert_eq!(input.block_filter, BlockFilterChoice::None, "{framed:?}");
+                        assert!(input.slow_certifiers, "{framed:?}");
+                        assert!(input.optimistic_views.get() >= 1, "{framed:?}");
+                        assert!(
+                            input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
+                            "{framed:?}"
+                        );
+                        if input.term_length.get() == 1 {
+                            assert_eq!(input.handoff, Handoff::Vote(()), "{framed:?}");
                         }
-                        95..=99 => {
-                            assert_eq!(input.configuration, N4F0C4, "byte {b}");
-                            // The plain band keeps the bit its byte, the first of
-                            // the tail, gives.
-                            assert_eq!(input.slow_certifiers, tail == u8::MAX, "byte {b}");
-                        }
-                        _ => assert_eq!(input.configuration, N4F1C3, "byte {b}"),
+                        assert!(quiet_run(&input, false) && slow_pair(&input, false));
                     }
+                    15 => {
+                        assert_eq!(input.configuration, N4F0C4, "{framed:?}");
+                        assert_eq!(
+                            input.slow_certifiers, framed.extensions.2.slow_certifiers,
+                            "{framed:?}"
+                        );
+                    }
+                    _ => assert_eq!(input.configuration, N4F1C3, "{framed:?}"),
                 }
             }
         }
@@ -5836,6 +5877,19 @@ mod tests {
             }
         }
         let _restore = Restore(LEAD_IN.replace(Some(blocks)));
+        run()
+    }
+
+    /// Runs `run` with the post-prefix progress of its Twins campaign runs held
+    /// until `hold` after each run's start (see [`POST_PREFIX_HOLD`]).
+    pub(crate) fn with_post_prefix_hold<R>(hold: Duration, run: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Duration>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                POST_PREFIX_HOLD.set(self.0);
+            }
+        }
+        let _restore = Restore(POST_PREFIX_HOLD.replace(Some(hold)));
         run()
     }
 
@@ -6981,13 +7035,23 @@ mod tests {
         });
     }
 
-    /// The root of the harsh polarity and short inputs near it run a
-    /// Standard run to its end.
+    /// Short inputs of the standard decoder run a Standard run to its end: the
+    /// empty input, one byte, and the extensions of an adaptive partition with
+    /// no tape bytes.
     #[test]
-    fn harsh_short_inputs_run_to_the_end() {
-        for bytes in [&[][..], &[9], &[9, 2, 0, 0]] {
-            let input = harsh_input(bytes);
-            assert_eq!(input.partition, Partition::Adaptive(Vec::new()));
+    fn short_inputs_run_to_the_end() {
+        use commonware_consensus_fuzz_core::framing::{FramedInput, catalog::Standard};
+
+        let mut adaptive = FramedInput::<Standard>::decode(&[]);
+        adaptive.extensions.2.partition = 2;
+        let adaptive = adaptive.encode();
+        for bytes in [&[][..], &[9], &adaptive[..]] {
+            let input =
+                <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes))
+                    .unwrap();
+            if bytes.len() > 1 {
+                assert_eq!(input.partition, Partition::Adaptive(Vec::new()));
+            }
             standard(input);
         }
     }
@@ -8440,14 +8504,16 @@ mod tests {
             test_input(seed, SMOKE_CONTAINERS, TermLength::ONE)
         }
 
-        /// The Mallory schedule prefix: the role byte, `NoFault` at every
-        /// step, then runtime entropy.
+        /// The Mallory schedule: the role byte, `NoFault` at every step, then
+        /// runtime entropy, which is also the runtime tape.
         fn mallory_input(role: AdversaryRole) -> FuzzInput {
             let mut input = smoke_input(SEED);
+            let entropy = input.runtime_tape().to_vec();
             let mut raw_bytes = vec![schedule::encode_role(role)];
             raw_bytes.extend([0u8; schedule::SCHEDULE_STEPS]);
-            raw_bytes.extend(input.raw_bytes.iter());
+            raw_bytes.extend(entropy.iter());
             input.raw_bytes = raw_bytes;
+            input.tape = entropy;
             input
         }
 

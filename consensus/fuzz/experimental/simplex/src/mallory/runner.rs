@@ -729,8 +729,9 @@ async fn restart_amnesia<P: Simplex>(
 /// (it is marked ambiguous), and safety excludes its equivocation via
 /// [`invariants::check_recorded_vote_invariants_with_byzantine`].
 ///
-/// `input.raw_bytes` is split by [`schedule::Schedule::split`]: the schedule prefix
-/// fixes the role and every step's fault, and the tail seeds the deterministic
+/// The schedule at the start of `input.raw_bytes` ([`schedule::Schedule::decode`])
+/// fixes the role and every step's fault, and the runtime tape
+/// (`input.runtime_tape()`, the entropy after the schedule) seeds the deterministic
 /// runtime's `FuzzRng`, Mallory's only entropy. Nothing that persists across inputs
 /// influences execution, so replaying an input reproduces its episode exactly. A
 /// Disrupter role draws from the shared RNG while running, coupling the stream to
@@ -786,13 +787,15 @@ fn run_inner<P: Simplex>(
 
     log::clear();
 
-    // The schedule prefix drives every decision; only the tail is runtime entropy.
-    let (schedule, entropy) = schedule::Schedule::split(&input.raw_bytes);
-    let rng = FuzzRng::new(entropy.to_vec());
+    // The schedule drives every decision; only the runtime tape is runtime entropy.
+    let schedule = schedule::Schedule::decode(&input.raw_bytes);
+    let rng = FuzzRng::new(input.runtime_tape().to_vec());
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(Some(runtime_deadline(steps)));
-    let _sizes = commonware_consensus_fuzz_core::sizes::arm(entropy);
+    let _sizes = input
+        .sizes_enable
+        .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(cfg);
     let hb_log = happens_before::capture::EventLog::new();
     #[cfg(test)]
@@ -1916,11 +1919,12 @@ mod tests {
     /// varies per seed while the schedule stays fixed unless a test writes one via
     /// [`mallory_input_with_actions`].
     fn mallory_input(seed: u64) -> FuzzInput {
+        let mut entropy = seed.to_le_bytes().to_vec();
+        entropy.extend_from_slice(&[0x5au8; 88]);
         let mut raw_bytes = vec![0u8; schedule::SCHEDULE_LEN];
-        raw_bytes.extend_from_slice(&seed.to_le_bytes());
-        raw_bytes.extend_from_slice(&[0x5au8; 88]);
+        raw_bytes.extend_from_slice(&entropy);
         FuzzInput {
-            tape: Vec::new(),
+            tape: entropy,
             raw_bytes,
             required_containers: 2,
             term_length: TermLength::ONE,

@@ -1,67 +1,48 @@
-//! The seven-node audited Simplex profile: [`N7FuzzInput`] and [`fuzz_n7_audit`].
+//! The seven-node audited Simplex profile: [`N7AuditInput`] and [`fuzz_n7_audit`].
 //!
 //! A seven-node cluster tolerates two Byzantine participants (quorum 5). The
-//! input decodes its own run shape, so the four-node [`FuzzInput`] decoder and
-//! every corpus built on it stay as they are; the decoded value is an ordinary
-//! [`FuzzInput`] that the audited Standard runner executes unchanged.
+//! input is the seven-node audit input of the composable format
+//! ([`catalog::N7Audit`]); it converts to an ordinary [`crate::FuzzInput`]
+//! that the audited Standard runner executes unchanged. The helpers below are
+//! shared with the finalized-floor decoder.
 
-use crate::{FuzzInput, fuzz_audit};
+use crate::fuzz_audit_with;
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_consensus::{
-    Handoff,
-    simplex::ForwardPolicy,
-    types::{TermLength, View, ViewDelta},
-};
+use commonware_consensus::simplex::ForwardPolicy;
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, Configuration, FAULT_INJECTION_RATIO, HANDOFF_DECISIONS,
-    MAX_RAW_BYTES, MAX_TERM_LENGTH, MIN_NUMBER_OF_FAULTS, MIN_REQUIRED_CONTAINERS, MIN_TERM_LENGTH,
-    N7F0C7, N7F1C6, N7F2C5, N7F5C2, QUIET_PAIR_MIN_CONTAINERS, ReporterWiring, fuzz_mailbox_size,
-    sample_optimistic_views, simplex,
+    FAULT_INJECTION_RATIO, MIN_NUMBER_OF_FAULTS,
+    framing::{FramedInput, catalog},
+    fuzz_mailbox_size, simplex,
     strategy::StrategyChoice,
-    utils::{Partition, SetPartition},
 };
-use commonware_utils::{FuzzRng, NZU32};
 use std::num::NonZeroUsize;
 
 /// The most containers a seven-node input asks every honest node to finalize.
 pub const N7_MAX_REQUIRED_CONTAINERS: u64 = 16;
 
-/// A seven-node audited Simplex input.
+/// A seven-node audited Simplex input: the config extensions of
+/// [`catalog::N7Audit`] (11 bytes), then the runtime tape.
 ///
-/// Decodes like [`FuzzInput`], with a seven-node configuration and partition
-/// and at most [`N7_MAX_REQUIRED_CONTAINERS`] containers:
-///
-/// - configuration: 75% `N7F2C5` (two Byzantine participants, five correct),
-///   10% `N7F1C6`, 10% `N7F0C7` (half of them a quiet pair, see
-///   [`FuzzInput::slow_certifiers`]) and 5% `N7F5C2` (an adversarial majority:
-///   like `N4F3C1`, the audited runner checks only its state bounds);
-/// - partition: 30% connected, 20% a static partition of the seven nodes with
-///   at least two blocks ([`SetPartition::sample_nontrivial`]), 50% adaptive
-///   (the runner draws a schedule of seven-node partitions);
-/// - certification: one honest certifier that cancels or never answers only
-///   under `N7F0C7`, which still leaves six certifiers for a quorum of 5.
-///
-/// Every selector falls back to its first, mildest arm once the bytes run out.
-#[derive(Debug, Clone)]
-pub struct N7FuzzInput(pub FuzzInput);
+/// Its profile ([`commonware_consensus_fuzz_core::extensions::StandardN7`])
+/// draws at most [`N7_MAX_REQUIRED_CONTAINERS`] containers, `N7F2C5` (two
+/// Byzantine participants, five correct) for 12 of 16 configuration values,
+/// `N7F1C6`, the `N7F0C7` quiet pair, plain `N7F0C7` and `N7F5C2` (an
+/// adversarial majority: the audited runner checks only its state bounds) for
+/// one each, and static partitions of the seven nodes with at least two blocks.
+pub type N7AuditInput = FramedInput<catalog::N7Audit>;
 
-impl Arbitrary<'_> for N7FuzzInput {
-    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        decode(u).map(Self)
-    }
-}
-
-/// Fuzz the audited Standard harness on seven nodes: [`fuzz_audit`] on the
-/// decoded input, which samples rejected certification of the Byzantine-led
-/// view [`simplex::Simplex::audit_rejection_view`] names for `N7F2C5` and
-/// `N7F1C6`.
-pub fn fuzz_n7_audit<P: simplex::Simplex>(input: N7FuzzInput) {
-    fuzz_audit::<P>(input.0);
+/// Fuzz the audited Standard harness on seven nodes: [`fuzz_audit_with`] on the
+/// converted input, with rejected certification of the Byzantine-led view
+/// [`simplex::Simplex::audit_rejection_view`] names for `N7F2C5` and `N7F1C6`
+/// when the input's `RejectCertExt` asks for it.
+pub fn fuzz_n7_audit<P: simplex::Simplex>(input: N7AuditInput) {
+    let reject_cert = input.extensions.5.reject_cert;
+    fuzz_audit_with::<P>(input.into_fuzz_input(), reject_cert);
 }
 
 /// Picks one arm by weight and reads exactly one byte; a missing byte picks
-/// the first arm. The weights are percentages and sum to 100. The seven-node
-/// and the finalized-floor decoders share it.
+/// the first arm. The weights are percentages and sum to 100. The
+/// finalized-floor decoder draws with it.
 pub(crate) fn pick<T, const N: usize>(
     u: &mut Unstructured<'_>,
     arms: [(u32, T); N],
@@ -80,8 +61,7 @@ pub(crate) fn pick<T, const N: usize>(
 /// The Byzantine strategy of a run of `required_containers` views: a fault
 /// bound (the whole run when no bytes are left), a number of fault views under
 /// it, then 80% `SmallScope`, 10% `FutureScope` and 10% `AnyScope`; returned
-/// with the fault bound. The seven-node and the finalized-floor decoders share
-/// it.
+/// with the fault bound. The finalized-floor decoder draws with it.
 pub(crate) fn pick_strategy(
     u: &mut Unstructured<'_>,
     required_containers: u64,
@@ -114,7 +94,7 @@ pub(crate) fn pick_strategy(
 }
 
 /// The mailbox size ([`fuzz_mailbox_size`]) and the forwarding policy (a third
-/// each) of a run. The seven-node and the finalized-floor decoders share it.
+/// each) of a run. The finalized-floor decoder draws with it.
 pub(crate) fn pick_delivery(
     u: &mut Unstructured<'_>,
 ) -> arbitrary::Result<(NonZeroUsize, ForwardPolicy)> {
@@ -130,146 +110,30 @@ pub(crate) fn pick_delivery(
     Ok((mailbox_size, forwarding))
 }
 
-/// Decodes a seven-node input in the draw order of the four-node decoder.
-fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzInput> {
-    // Runtime entropy peeked before any draw, so short inputs get distinct
-    // runtime tapes without shifting the draws below.
-    let tape = u
-        .peek_bytes(u.len().min(MAX_RAW_BYTES))
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default();
-
-    // Run shape.
-    let required_containers =
-        u.int_in_range(MIN_REQUIRED_CONTAINERS..=N7_MAX_REQUIRED_CONTAINERS)?;
-    let term_length = TermLength::new(NZU32!(u.int_in_range(MIN_TERM_LENGTH..=MAX_TERM_LENGTH)?));
-    let optimistic_views = ViewDelta::new(sample_optimistic_views(u, term_length)?);
-    let handoff = *u.choose(&HANDOFF_DECISIONS)?;
-
-    // Network partition. The static partition's seed is drawn for every input,
-    // so the bytes after it keep their position whichever arm is picked.
-    let static_seed = u64::arbitrary(u)?;
-    let static_partition =
-        SetPartition::sample_nontrivial(7, &mut FuzzRng::new(static_seed.to_le_bytes().to_vec()));
-    let partition = pick(
-        u,
-        [
-            (30, Partition::Connected),
-            (20, Partition::Static(static_partition)),
-            (50, Partition::Adaptive(Vec::new())),
-        ],
-    )?;
-
-    // Participants. A quiet pair is `N7F0C7` with the coercions after the last
-    // draw.
-    let (configuration, quiet_pair): (Configuration, bool) = pick(
-        u,
-        [
-            (75, (N7F2C5, false)),
-            (10, (N7F1C6, false)),
-            (5, (N7F0C7, true)),
-            (5, (N7F0C7, false)),
-            (5, (N7F5C2, false)),
-        ],
-    )?;
-
-    // Drawn for every input, like the static seed.
-    let slow_certifiers = u.arbitrary()?;
-    let degraded = pick(u, [(99, false), (1, true)])?;
-    let degraded_network = degraded && partition == Partition::Connected && !quiet_pair;
-
-    let (strategy, fault_rounds_bound) = pick_strategy(u, required_containers)?;
-    let (mailbox_size, forwarding) = pick_delivery(u)?;
-
-    // One failing certifier only without Byzantine participants: the other six
-    // still certify a quorum of 5.
-    let certify = if configuration == N7F0C7 {
-        let target_idx = u.int_in_range(0..=configuration.n as u8 - 1)?;
-        pick(
-            u,
-            [
-                (60, CertifyChoice::Always),
-                (20, CertifyChoice::SinglePending { target_idx }),
-                (20, CertifyChoice::SingleCancel { target_idx }),
-            ],
-        )?
-    } else {
-        CertifyChoice::Always
-    };
-
-    // Withheld block delivery, which checks safety only.
-    let withhold = pick(u, [(90, false), (10, true)])?;
-    let block_filter = if withhold {
-        BlockFilterChoice::DropRecipient {
-            view: View::new(u.int_in_range(1..=fault_rounds_bound)?),
-            target_idx: u.int_in_range(configuration.faults as u8..=configuration.n as u8 - 1)?,
-        }
-    } else {
-        BlockFilterChoice::None
-    };
-
-    let reporting = ReporterWiring::arbitrary(u)?;
-
-    // Remaining bytes for positional readers.
-    let remaining = u.len().min(MAX_RAW_BYTES);
-    let raw_bytes = u.bytes(remaining)?.to_vec();
-
-    let mut input = FuzzInput {
-        required_containers,
-        term_length,
-        optimistic_views,
-        slow_certifiers,
-        handoff,
-        degraded_network,
-        degraded_victim: configuration.n as usize - 1,
-        configuration,
-        partition,
-        strategy,
-        mailbox_size,
-        forwarding,
-        certify,
-        block_filter,
-        reporting,
-        sizes_enable: true,
-        tape,
-        raw_bytes,
-    };
-    if quiet_pair {
-        // A fault-free connected run, long and pipelined.
-        input.partition = Partition::Connected;
-        input.certify = CertifyChoice::Always;
-        input.block_filter = BlockFilterChoice::None;
-        input.slow_certifiers = true;
-        input.optimistic_views = ViewDelta::new(input.optimistic_views.get().max(1));
-        input.required_containers = input
-            .required_containers
-            .max(QUIET_PAIR_MIN_CONTAINERS.min(N7_MAX_REQUIRED_CONTAINERS));
-        if term_length.get() == 1 {
-            input.handoff = Handoff::Vote(());
-        }
-    }
-    Ok(input)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        SimplexCertificateMockAttributable, invariants, run_audited_standard_once_with,
-        tests::{PLANT_HONEST_BLOCK, UNREACHABLE, failure, with_lead_in},
+        FuzzInput, SimplexCertificateMockAttributable, invariants, run_audited_standard_once_with,
+        tests::{AUDIT_REJECTED, PLANT_HONEST_BLOCK, UNREACHABLE, failure, with_lead_in},
     };
-    use commonware_consensus_fuzz_core::{DEFAULT_MAILBOX_SIZE, N4F0C4, N4F1C3};
+    use commonware_consensus::{
+        Handoff,
+        types::{TermLength, ViewDelta},
+    };
+    use commonware_consensus_fuzz_core::{
+        BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE,
+        MIN_REQUIRED_CONTAINERS, N4F0C4, N4F1C3, N7F0C7, N7F1C6, N7F2C5, N7F5C2, ReporterWiring,
+        utils::{Partition, SetPartition},
+    };
 
     type P = SimplexCertificateMockAttributable;
 
     fn decode_bytes(bytes: &[u8]) -> FuzzInput {
-        N7FuzzInput::arbitrary(&mut Unstructured::new(bytes))
-            .expect("every byte string decodes")
-            .0
+        N7AuditInput::decode(bytes).into_fuzz_input()
     }
 
-    /// A hand-built seven-node input. Its first raw byte is odd, so
-    /// [`fuzz_audit`] never turns it into a rejected-certification run.
+    /// A hand-built seven-node input.
     fn input(configuration: Configuration, partition: Partition, required: u64) -> FuzzInput {
         FuzzInput {
             tape: Vec::new(),
@@ -293,77 +157,111 @@ mod tests {
         }
     }
 
+    /// The seven-node audit, without rejected certification.
+    fn audit(input: FuzzInput) {
+        fuzz_audit_with::<P>(input, false);
+    }
+
     #[test]
-    fn short_inputs_decode_to_the_mild_seven_node_root() {
-        for bytes in [&[][..], &[0x80][..]] {
-            let input = decode_bytes(bytes);
-            assert_eq!(input.configuration, N7F2C5);
-            assert_eq!(input.partition, Partition::Connected);
-            assert_eq!(input.required_containers, MIN_REQUIRED_CONTAINERS);
-            assert_eq!(input.certify, CertifyChoice::Always);
-            assert_eq!(input.block_filter, BlockFilterChoice::None);
-            assert!(!input.degraded_network);
-        }
+    fn the_empty_input_decodes_to_the_mild_seven_node_root() {
+        let input = decode_bytes(&[]);
+        assert_eq!(input.configuration, N7F2C5);
+        assert_eq!(input.partition, Partition::Connected);
+        assert_eq!(input.required_containers, MIN_REQUIRED_CONTAINERS);
+        assert_eq!(input.certify, CertifyChoice::Always);
+        assert_eq!(input.block_filter, BlockFilterChoice::None);
+        assert!(!input.degraded_network);
+        assert!(!N7AuditInput::decode(&[]).extensions.5.reject_cert);
     }
 
     #[test]
     fn decoded_inputs_stay_in_the_seven_node_profile() {
         for seed in 0..64u8 {
-            let bytes: Vec<u8> = (0..64u8)
-                .map(|i| i.wrapping_mul(97).wrapping_add(seed.wrapping_mul(31)))
-                .collect();
-            let input = decode_bytes(&bytes);
-            assert_eq!(
-                format!("{input:?}"),
-                format!("{:?}", decode_bytes(&bytes)),
-                "decoding is a function of the bytes"
-            );
-            assert!(
-                [N7F2C5, N7F1C6, N7F0C7, N7F5C2].contains(&input.configuration),
-                "{:?}",
-                input.configuration
-            );
-            assert!((1..=N7_MAX_REQUIRED_CONTAINERS).contains(&input.required_containers));
-            if let Partition::Static(partition) = &input.partition {
-                assert_eq!(partition.nodes(), 7);
-                assert!(partition.block_count() >= 2);
+            for len in [1u8, 6, 11, 18, 64] {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| i.wrapping_mul(97).wrapping_add(seed.wrapping_mul(31)))
+                    .collect();
+                let input = decode_bytes(&bytes);
+                assert_eq!(
+                    format!("{input:?}"),
+                    format!("{:?}", decode_bytes(&bytes)),
+                    "decoding is a function of the bytes"
+                );
+                assert!(
+                    [N7F2C5, N7F1C6, N7F0C7, N7F5C2].contains(&input.configuration),
+                    "{:?}",
+                    input.configuration
+                );
+                assert!((1..=N7_MAX_REQUIRED_CONTAINERS).contains(&input.required_containers));
+                if let Partition::Static(partition) = &input.partition {
+                    assert_eq!(partition.nodes(), 7);
+                    assert!(partition.block_count() >= 2);
+                }
+                if input.configuration.faults != 0 {
+                    assert_eq!(input.certify, CertifyChoice::Always);
+                }
+                if let BlockFilterChoice::DropRecipient { target_idx, .. } = input.block_filter {
+                    assert!(u32::from(target_idx) >= input.configuration.faults);
+                    assert!(u32::from(target_idx) < 7);
+                }
+                // The four-node decoder reads the same bytes into a four-node input.
+                let four = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                assert!([N4F1C3, N4F0C4].contains(&four.configuration));
             }
-            if input.configuration != N7F0C7 {
-                assert_eq!(input.certify, CertifyChoice::Always);
-            }
-            if let BlockFilterChoice::DropRecipient { target_idx, .. } = input.block_filter {
-                assert!(u32::from(target_idx) >= input.configuration.faults);
-                assert!(u32::from(target_idx) < 7);
-            }
-            // The four-node decoder reads the same bytes into a four-node input.
-            let four = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-            assert!([N4F1C3, N4F0C4].contains(&four.configuration));
         }
     }
 
-    /// The empty input, the first a fuzzer runs, and two short byte strings,
-    /// decoded and run: `N7F2C5` under a decoded seven-node static cut and
-    /// under an adaptive one, both with the default strategy and a runtime
-    /// tape. Each decoded shape is asserted before its run.
+    /// The empty input, the first a fuzzer runs, and two inputs with a runtime
+    /// tape, run through the target's entry: `N7F2C5` connected, under a
+    /// seven-node static cut and under an adaptive one. Each decoded shape is
+    /// asserted before its run.
     #[test]
     fn decoded_inputs_run_without_a_violation() {
-        let mut adaptive: Vec<u8> = (0..48u32).map(|i| (i * 37 + 11) as u8).collect();
-        // Byte 13 picks the configuration: 0 is the first arm, `N7F2C5`.
-        adaptive[13] = 0;
-        for (bytes, kind) in [
-            (&[][..], "connected"),
-            (&[0x5a; 24][..], "static"),
-            (&adaptive[..], "adaptive"),
-        ] {
-            let input = decode_bytes(bytes);
-            assert_eq!(input.configuration, N7F2C5, "{bytes:?}");
+        let mut inputs = vec![(N7AuditInput::decode(&[]), "connected")];
+        for (partition, kind) in [(1, "static"), (2, "adaptive")] {
+            let mut framed = N7AuditInput::decode(&[]);
+            framed.extensions.2.partition = partition;
+            framed.extensions.2.static_part_seed = 0x5a5a;
+            framed.tape = (0..48u32).map(|i| (i * 37 + 11) as u8).collect();
+            inputs.push((framed, kind));
+        }
+        for (framed, kind) in inputs {
+            let input = framed.clone().into_fuzz_input();
+            assert_eq!(input.configuration, N7F2C5, "{framed:?}");
             let decoded = match input.partition {
                 Partition::Connected => "connected",
                 Partition::Static(_) => "static",
                 Partition::Adaptive(_) => "adaptive",
             };
-            assert_eq!(decoded, kind, "{bytes:?}");
-            fuzz_n7_audit::<P>(N7FuzzInput(input));
+            assert_eq!(decoded, kind, "{framed:?}");
+            fuzz_n7_audit::<P>(framed);
+        }
+    }
+
+    /// The target's `RejectCertExt` byte reaches the audited runner: of two raw
+    /// inputs that differ only in byte 10, decoded as the target decodes them,
+    /// the one whose byte is 3 modulo 4 has an honest application reject
+    /// certification of the Byzantine-led view, and with the other none rejects.
+    #[test]
+    fn the_reject_cert_byte_reaches_the_runner() {
+        let mut framed = N7AuditInput::decode(&[]);
+        // Four containers, so the run reaches the rejected view 3.
+        framed.extensions.0.containers = 3;
+        framed.tape = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let raw = framed.encode();
+        for (byte, rejected) in [(0x04, false), (0x07, true)] {
+            let mut raw = raw.clone();
+            raw[10] = byte;
+            let framed =
+                N7AuditInput::arbitrary_take_rest(Unstructured::new(&raw)).expect("decodes");
+            let input = framed.clone().into_fuzz_input();
+            assert_eq!(
+                (input.configuration, input.required_containers),
+                (N7F2C5, 4)
+            );
+            AUDIT_REJECTED.set(None);
+            with_lead_in(0, || fuzz_n7_audit::<P>(framed));
+            assert_eq!(AUDIT_REJECTED.get(), Some(rejected), "{byte:#04x}");
         }
     }
 
@@ -376,7 +274,7 @@ mod tests {
             input(N7F1C6, static_cut, 2),
             input(N7F5C2, Partition::Connected, 2),
         ] {
-            with_lead_in(0, || fuzz_n7_audit::<P>(N7FuzzInput(input)));
+            with_lead_in(0, || audit(input));
         }
         // A quiet pair: connected, pipelined, all honest.
         let quiet = FuzzInput {
@@ -384,14 +282,9 @@ mod tests {
             slow_certifiers: true,
             ..input(N7F0C7, Partition::Connected, 4)
         };
-        fuzz_n7_audit::<P>(N7FuzzInput(quiet));
-        // A first raw byte that is a multiple of 4 rejects certification of the
-        // Byzantine-led view 3.
-        let rejected = FuzzInput {
-            raw_bytes: vec![0, 2, 3, 4, 5, 6, 7, 8],
-            ..input(N7F2C5, Partition::Connected, 4)
-        };
-        fuzz_n7_audit::<P>(N7FuzzInput(rejected));
+        audit(quiet);
+        // Rejected certification of the Byzantine-led view 3.
+        fuzz_audit_with::<P>(input(N7F2C5, Partition::Connected, 4), true);
     }
 
     #[test]
@@ -417,7 +310,7 @@ mod tests {
     #[test]
     fn an_honest_block_fails_an_n7_run() {
         let message = failure(&PLANT_HONEST_BLOCK, || {
-            fuzz_n7_audit::<P>(N7FuzzInput(input(N7F2C5, Partition::Connected, 2)))
+            audit(input(N7F2C5, Partition::Connected, 2))
         });
         assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
     }
@@ -427,7 +320,7 @@ mod tests {
     #[test]
     fn an_unreachable_target_fails_a_connected_n7_run() {
         let message = failure(&UNREACHABLE, || {
-            fuzz_n7_audit::<P>(N7FuzzInput(input(N7F2C5, Partition::Connected, 1)))
+            audit(input(N7F2C5, Partition::Connected, 1))
         });
         assert!(
             message.starts_with("simplex: no progress within"),
@@ -441,7 +334,7 @@ mod tests {
     fn an_unreachable_target_fails_a_cut_n7_run() {
         let cut = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 1, 1, 1]));
         let message = failure(&UNREACHABLE, || {
-            with_lead_in(0, || fuzz_n7_audit::<P>(N7FuzzInput(input(N7F2C5, cut, 1))))
+            with_lead_in(0, || audit(input(N7F2C5, cut, 1)))
         });
         assert!(
             message.starts_with("simplex: no progress after GST"),

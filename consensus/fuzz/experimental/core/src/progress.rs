@@ -698,6 +698,7 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                 input.configuration = N4F1C3;
                 input.partition = Partition::Connected;
                 input.degraded_network = true;
+                input.degraded_victim = slow::NODES - 1;
                 let (oracle, participants, _, _registrations) =
                     setup_network::<SimplexCertificateMock>(&mut context, &input).await;
                 let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());

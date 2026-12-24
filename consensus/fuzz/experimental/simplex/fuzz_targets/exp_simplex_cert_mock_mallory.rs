@@ -2,22 +2,18 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus_fuzz_simplex::{
-        CodeCoverage, FuzzInput, MalloryContainer, fuzz_cert_mock, mallory_mutate,
+        CodeCoverage, MalloryContainer, MalloryFuzzInput, fuzz_cert_mock, mallory_mutate,
         mallory_observe_input,
     };
     use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
-    // Decodes the input by hand (mirroring the typed `fuzz_target!` form, which
-    // skips an undecodable input) because the mutator keys its per-input traces by
-    // the raw bytes.
+    // Takes the raw bytes, which every byte string decodes from, because the
+    // mutator keys its per-input traces by them.
     fuzz_target!(|data: &[u8]| {
-        let Ok(input) = FuzzInput::arbitrary_take_rest(Unstructured::new(data)) else {
-            return;
-        };
+        let input = MalloryFuzzInput::decode_raw(data);
         mallory_observe_input(data);
-        fuzz_cert_mock::<MalloryContainer, CodeCoverage>(input);
+        fuzz_cert_mock::<MalloryContainer, CodeCoverage>(input.0);
     });
 
     fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
