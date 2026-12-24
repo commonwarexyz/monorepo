@@ -18,7 +18,8 @@ use crate::sha3_256::{LANES, strided_layout};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, StridedLayout, hash::hash_many_bytes, sha3_256::Digest, strided, transcript,
+    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, sha3_256::Digest, strided,
+    transcript,
 };
 use commonware_parallel::Strategy;
 use core::num::NonZeroUsize;
@@ -29,11 +30,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Sha3_256(crate::Hasher);
 
-impl transcript::Hasher for Sha3_256 {
-    fn snapshot(&self) -> [u8; 32] {
-        self.0.finalize()
+impl SecretHasher for Sha3_256 {
+    fn snapshot(&self) -> Self::Digest {
+        Digest(self.0.finalize())
     }
+}
 
+impl transcript::Hasher for Sha3_256 {
     fn noise(
         tag: u8,
         parent: &[u8; 32],
@@ -168,6 +171,7 @@ mod tests {
     #[test]
     fn streaming_and_strided() {
         test::same_digest::<Sha3_256, commonware_cryptography::Sha3_256>();
+        test::secret_hasher::<Sha3_256>();
         assert_eq!(Sha3_256::strided_layout(72), strided_layout(72, 2));
         assert_eq!(Sha3_256::strided_pair_layout(72), strided_layout(72, 3));
         test::hash_strided::<Sha3_256>();

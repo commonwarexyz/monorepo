@@ -208,6 +208,9 @@ fn prunable_archive_config(page_cache: CacheRef, partition: &str) -> prunable::C
     }
 }
 
+/// Requests a fixture's marshal mailbox holds before later ones overflow.
+pub(crate) const MARSHAL_MAILBOX_SIZE: NonZeroUsize = NZUsize!(8);
+
 /// A marshal actor fixture over initialized finalization and block archives.
 pub(crate) struct MarshalFixture {
     pub(crate) mailbox: MarshalMailbox<TestScheme, TestVariant>,
@@ -340,7 +343,7 @@ pub(crate) async fn marshal_fixture_with_floor(
 
 /// Initializes a started marshal actor that delivers blocks to `reporter`.
 pub(crate) async fn marshal_fixture_with_reporter<R>(
-    context: deterministic::Context,
+    context: impl CryptoRng + Spawner + Metrics + Clock + Storage,
     prefix: &str,
     scheme: TestScheme,
     max_pending_acks: NonZeroUsize,
@@ -565,7 +568,7 @@ where
                 marshal::Start::Floor,
             ),
             partition_prefix: format!("{prefix}-marshal"),
-            mailbox_size: NZUsize!(8),
+            mailbox_size: MARSHAL_MAILBOX_SIZE,
             view_retention: ViewDelta::new(1),
             prunable_items_per_section: NZU64!(4),
             page_cache,

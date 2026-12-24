@@ -237,7 +237,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
 mod tests {
     use super::*;
     use crate::sha512::hash;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_simd::check_consistent;
     use core::array;
 
     struct Check<'a>(&'a [&'a [u8]], u128);
@@ -269,8 +269,10 @@ mod tests {
             let expected = group.map(hash);
             for n in 1..=8 {
                 let input = &group[..n];
-                check_consistent(|| Check(input, len as u128));
-                assert_eq!(test_dispatch(Check(input, len as u128)), expected[..n]);
+                assert_eq!(
+                    check_consistent(|| Check(input, len as u128)),
+                    expected[..n]
+                );
             }
 
             // A block-aligned prefix can set both halves of the 128-bit length field.

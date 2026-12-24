@@ -22,8 +22,8 @@ const HOLD_NAME: &str = ".hold";
 /// A backend shares the hold (via [Arc]) with everything that can still touch
 /// the directory after its storage instance is gone. For tokio that is every
 /// blob's file handle and every dispatched blocking operation. For io_uring it
-/// is every blob's file handle and every registered storage request. The hold is
-/// released only once all of them have finished, including operations whose
+/// is every admitted directory job, open file, registered request and queued
+/// close. The hold is released once all of them finish, including operations whose
 /// futures were dropped, since dropping a future does not immediately retire
 /// work already handed to a blocking pool or ring.
 /// [Hold::acquire] waits for that release.

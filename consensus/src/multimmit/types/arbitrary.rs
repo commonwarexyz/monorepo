@@ -59,7 +59,7 @@ fn arbitrary_attestation<R>(
     u: &mut Unstructured<'_>,
 ) -> ArbitraryResult<certificate::Attestation<R>>
 where
-    R: certificate::Scheme,
+    R: certificate::Attester,
     R::Signature: Signature,
 {
     Ok(certificate::Attestation {

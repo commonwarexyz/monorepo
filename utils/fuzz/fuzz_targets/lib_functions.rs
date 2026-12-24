@@ -7,14 +7,17 @@ use commonware_utils::{
     union_unique,
 };
 use libfuzzer_sys::fuzz_target;
-use std::{num::NonZeroU64, time::Duration};
+use std::{
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 #[derive(Arbitrary, Debug)]
 enum FuzzInput {
     Hex { data: Vec<u8> },
     FromHex { hex_str: String },
-    MaxFaults { n: u32 },
-    Quorum { n: u32 },
+    MaxFaults { n: NonZeroU32 },
+    Quorum { n: NonZeroU32 },
     Union { a: Vec<u8>, b: Vec<u8> },
     UnionUnique { namespace: Vec<u8>, msg: Vec<u8> },
     Modulo { bytes: Vec<u8>, n: u64 },
@@ -101,24 +104,14 @@ fn fuzz(input: FuzzInput) {
         }
 
         FuzzInput::MaxFaults { n } => {
-            if n == 0 {
-                return;
-            }
             let faults = N3f1::max_faults(n);
-            assert_eq!(faults, (n.saturating_sub(1)) / 3);
-
-            let q = N3f1::quorum(n);
-            assert_eq!(q + faults, n);
+            assert_eq!(faults, (n.get() - 1) / 3);
+            assert_eq!(N3f1::quorum(n) + faults, n.get());
         }
 
         FuzzInput::Quorum { n } => {
-            if n == 0 {
-                return;
-            }
             let q = N3f1::quorum(n);
-            let faults = N3f1::max_faults(n);
-
-            assert_eq!(q, n - faults);
+            assert_eq!(q, n.get() - N3f1::max_faults(n));
         }
 
         FuzzInput::Union { a, b } => {

@@ -9,7 +9,7 @@ use commonware_cryptography::{
 };
 use commonware_math::algebra::Random;
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
-use commonware_utils::{Faults, N3f1, NZUsize, TryCollect, ordered::Set, test_rng};
+use commonware_utils::{Faults, N3f1, NZU32, NZUsize, TryCollect, ordered::Set, test_rng};
 use criterion::{BatchSize, Criterion, criterion_group};
 use rand_core::CryptoRng;
 use std::{collections::BTreeMap, hint::black_box};
@@ -129,7 +129,7 @@ fn bench_dkg(c: &mut Criterion, reshare: bool) {
     };
     let mut rng = test_rng();
     for &n in contributors() {
-        let t = N3f1::quorum(n);
+        let t = N3f1::quorum(NZU32!(n));
         let bench = Bench::new(&mut rng, reshare, n);
         for &concurrency in concurrency_levels() {
             let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(concurrency))).unwrap();

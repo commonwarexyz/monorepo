@@ -32,6 +32,7 @@ use commonware_p2p::{
     Manager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
     authenticated::discovery::{Config, Network, Oracle},
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Handle, IoBuf, Listener as _, Metrics as _, Network as _, Quota, Runner as _,
     Spawner as _, Supervisor as _, deterministic,
@@ -172,7 +173,12 @@ fn handshake(name: Name, keys: &[(Kem, u64)]) -> Handshake {
             Kem::MlKem768 => identity.with::<Blake3>(key(seed), MlKem768),
         };
     }
-    Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
+    Cups::new(Sake::new(
+        identity,
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+        Sequential,
+    ))
 }
 
 /// Returns a node named by the label of `seed` that holds the Ed25519 keys of `seeds` with

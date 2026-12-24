@@ -63,11 +63,15 @@ impl<S: Simd, F: FnOnce() -> u32, D: AsRef<[u8]>> Operation<S> for Update<F, D> 
             return short(simd, crc, data);
         }
 
-        // Whole KiB groups share one final reduction. For pages up to 4 KiB,
-        // the last vector can be short by up to 63 bytes.
-        if (1024..=16384).contains(&data.len()) {
+        if data.len() >= 1024 {
+            if data.len() > 65536 {
+                return X86::long(simd, crc, data);
+            }
+
+            // Through 16 KiB, whole KiB groups share one final reduction. Through 4 KiB,
+            // the last vector can also be short by up to 63 bytes.
             let (groups, tail) = data.as_chunks::<1024>();
-            if tail.is_empty() {
+            if tail.is_empty() && data.len() <= 16384 {
                 return X86::pages(simd, crc, groups, &[]);
             }
             if data.len() <= 4096 && tail.len() > 1024 - 64 {
@@ -173,11 +177,11 @@ const fn rewind<const N: usize>(mut crc: u32, skip: usize) -> [u32; N] {
     table
 }
 
-// The last CRC instruction or vector fold advances each stream by `reduction` bytes.
-// The multiplier accounts for the rest.
+// The last CRC instruction advances each stream by `reduction` bytes. The multiplier
+// accounts for the rest.
 //
-//     bytes after stream i = (row + 1) * stride
-//                          = shift + reduction
+//     distance for stream i = (row + 1) * stride
+//                           = shift + reduction
 const fn shifts<const N: usize, const ROWS: usize>(
     chunk: usize,
     block: usize,
@@ -209,6 +213,13 @@ fn splat<S: ClMul>(simd: S, [lo, hi]: [u64; 2]) -> S::U64 {
     simd.u64_load(&[lo, hi, lo, hi, lo, hi, lo, hi])
 }
 
+// Put each word at the start of its own 128-bit block.
+#[inline(always)]
+fn spread<S: ClMul>(simd: S, words: [u32; 4]) -> S::U64 {
+    let [a, b, c, d] = words.map(u64::from);
+    simd.u64_load(&[a, 0, b, 0, c, 0, d, 0])
+}
+
 #[inline(always)]
 fn fold<S: ClMul>(simd: S, a: S::U64, k: S::U64, b: S::U64) -> S::U64 {
     let lo = simd.u64_clmul::<0, 0>(a, k);
@@ -222,14 +233,91 @@ type X86 = Layout<64, 4, 4>;
 type Arm = Layout<16, 2, 8>;
 
 impl X86 {
+    // Read a long input almost in address order and prefetch ahead of it, because it may not
+    // be cached. The streams in `update` are several KiB apart, which hardware prefetch
+    // follows less well. Below the cutoff, starting several distant misses at once can
+    // matter more.
+    //
+    // Each CRC stream ends where a vector starts, so its CRC enters that vector unshifted.
+    // As in `update`, a third of the bytes go through CRC instructions.
+    //
+    //     one step, 64 bytes per box
+    //     [ A ][ V0 ][ V1 ][ B ][ V2 ][ V3 ]
+    //        `-> V0           `-> V2
+    //
+    // Stay out of line so short calls do not pay for this loop. `execute` enables the target
+    // features again inside the outlined function.
+    #[inline(never)]
+    fn long<S: X86V4C>(simd: S, crc: u32, data: &[u8]) -> u32 {
+        // Two CRC streams and four vectors of 64 bytes each.
+        const STEP: usize = 6 * 64;
+
+        // Prefetch 3 KiB ahead.
+        const AHEAD: usize = 8;
+
+        simd.execute(
+            #[inline(always)]
+            |simd: S| {
+                // Align the vector loads, then leave the last partial step to `update`.
+                let pad = data.as_ptr().addr().wrapping_neg() & 63;
+                let (head, rest) = data.split_at(pad);
+                let (steps, tail) = rest.as_chunks::<STEP>();
+                let mut crc = words(simd, crc, head);
+
+                let zero = simd.u64_splat(0);
+                let mut lanes = [zero; 4];
+                let k = splat(simd, const { factors(STEP) });
+                for (index, step) in steps.iter().enumerate() {
+                    if let Some(next) = steps.get(index + AHEAD) {
+                        for line in next.as_chunks::<64>().0 {
+                            simd.prefetch_read(line);
+                        }
+                    }
+
+                    // The incoming CRC belongs to stream A of the first step only.
+                    let halves = step.as_chunks::<64>().0.as_chunks::<3>().0;
+                    let mut sums = [crc, 0];
+                    crc = 0;
+                    for i in 0..4 {
+                        for j in 0..2 {
+                            sums[j] = words(simd, sums[j], &halves[j][0].as_chunks::<16>().0[i]);
+                        }
+                    }
+
+                    for j in 0..2 {
+                        let [_, first, second] = &halves[j];
+                        let sum = simd.u64_insert::<0>(zero, u64::from(sums[j]));
+                        let first = simd.u64_xor(simd.u8_as_u64(simd.u8_load(first)), sum);
+                        let second = simd.u8_as_u64(simd.u8_load(second));
+                        lanes[2 * j] = fold(simd, lanes[2 * j], k, first);
+                        lanes[2 * j + 1] = fold(simd, lanes[2 * j + 1], k, second);
+                    }
+                }
+
+                // V2 and V3 are half a step after V0 and V1. `finish` combines the last two.
+                let k = splat(simd, const { factors(STEP / 2) });
+                let v2 = fold(simd, lanes[0], k, lanes[2]);
+                let v3 = fold(simd, lanes[1], k, lanes[3]);
+                let crc = Self::finish(simd, [zero, zero, v2, v3], &[], 0);
+                Self::update(simd, crc, tail)
+            },
+        )
+    }
+
     // Keep reads within one KiB while folding each column across groups.
     //
     //      4 x 128 bytes          4 x 64 bytes      4 x 64 bytes
     //     [ A ][ B ][ C ][ D ]  [ V0 V1 V2 V3 ]   [ V4 V5 V6 V7 ]
     #[inline(always)]
     fn pages<S: X86V4C>(simd: S, mut crc: u32, groups: &[[u8; 1024]], tail: &[u8]) -> u32 {
-        // The four CRCs enter at the start of V7, 64 bytes from the end of the group.
-        const K: [u32; 4] = shifts::<4, 1>(128, 512, 64)[0];
+        // CRC i enters at 128-bit block i of V7. Streams end 128 bytes apart and blocks start
+        // 16 bytes apart. The last block starts 16 bytes from the end of the group.
+        //
+        //     stream              A    B    C    D
+        //     bytes after it    896  768  640  512
+        //     block to the end   64   48   32   16
+        //     shift             832  720  608  496
+        const K: [u32; 4] = shifts::<4, 1>(128 - 16, 512 - 16, 0)[0];
 
         // The next group's first row follows 512 bytes of CRC streams.
         const BETWEEN_GROUPS: [u64; 2] = factors(512 + X86::ROW);
@@ -265,12 +353,9 @@ impl X86 {
             }
 
             // Merge the four streams into V7 so later folds advance their CRCs too.
-            let mut carry = 0;
-            for i in 0..4 {
-                carry ^= simd.clmul_u32(sums[i], K[i]);
-            }
-            let contribution = simd.u64_insert::<0>(simd.u64_splat(0), carry);
-            lanes[3] = simd.u64_xor(lanes[3], contribution);
+            // Each CRC gets its own 128-bit block, so one multiply shifts all four.
+            let carry = simd.u64_clmul::<0, 0>(spread(simd, sums), spread(simd, K));
+            lanes[3] = simd.u64_xor(lanes[3], carry);
         }
 
         // A masked load appends zeros. Shift back by the padding plus the eight bytes
@@ -607,12 +692,12 @@ fn words<S: Simd>(simd: S, mut crc: u32, data: &[u8]) -> u32 {
 #[cfg(all(test, not(commonware_stability_BETA)))]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_simd::check_consistent;
 
     fn check(seed: u32, data: &[u8]) {
         let op = seeded(!seed, data);
-        check_consistent(|| op);
-        assert_eq!(dispatch(op), test_dispatch(op));
+        let expected = check_consistent(|| op);
+        assert_eq!(dispatch(op), expected);
     }
 
     #[test]
@@ -662,8 +747,8 @@ mod tests {
 
         // All backends must agree with a single pass over the concatenated bytes.
         let op = Parts(&parts);
-        check_consistent(|| op);
-        assert_eq!(dispatch(op), test_dispatch(op));
+        let expected = check_consistent(|| op);
+        assert_eq!(dispatch(op), expected);
         let expected = !portable(u32::MAX, &data);
         assert_eq!(crate::checksum_parts(&parts), expected);
         assert_eq!(crate::checksum_parts(&[&data]), expected);
@@ -678,7 +763,7 @@ mod tests {
 
     #[test]
     fn folding_boundaries() {
-        // A second group needs four stripes on x86 and two on Arm.
+        // The longest input below is a full group plus four x86 stripes.
         const LEN: usize = (MAX_STRIPES + 4) * X86::STRIPE;
 
         // Align the buffer so both backends start their first group at byte zero.
@@ -693,7 +778,8 @@ mod tests {
                 check(0, &aligned[..len + 7]);
             }
 
-            // Check when groups start and how a full group seeds the remaining bytes.
+            // Check when groups start and how a full Arm group seeds the remaining bytes. A full
+            // x86 group takes the long loop.
             for len in [
                 row,
                 2 * stripe - 1,
@@ -715,6 +801,18 @@ mod tests {
         for count in 1..=17 {
             let len = count * 1024;
             check(0x1234_abcd, &aligned[1..1 + len]);
+        }
+
+        // Past 64 KiB, the long loop starts after the unaligned prefix. The lengths cover both
+        // sides of that cutoff, then a tail of each shape after 171 whole steps.
+        for offset in [0, 1, 63] {
+            for len in [65535, 65536, 65537] {
+                check(0x1234_abcd, &aligned[offset..offset + len]);
+            }
+            let whole = (64 - offset) % 64 + 171 * 384;
+            for tail in [0, 1, 63, 64, 255, 256, 383] {
+                check(0x1234_abcd, &aligned[offset..offset + whole + tail]);
+            }
         }
 
         // Cover every amount of leading padding with both kinds of seed.

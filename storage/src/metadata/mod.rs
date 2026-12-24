@@ -68,6 +68,8 @@
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
 mod storage;
+
+use crate::Error as StorageError;
 pub use storage::Metadata;
 use thiserror::Error;
 
@@ -78,6 +80,12 @@ pub enum Error {
     Runtime(#[from] commonware_runtime::Error),
     #[error("corruption: {0}")]
     Corruption(String),
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Runtime(err) if err.is_closed_or_aborted())
+    }
 }
 
 /// Configuration for [Metadata] storage.

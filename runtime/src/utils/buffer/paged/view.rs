@@ -14,7 +14,7 @@ use super::{
 use crate::{Blob, Error, IoBufMut, IoBufs};
 use bytes::{BufMut as _, buf::UninitSlice};
 use commonware_utils::Widen;
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// Logical bytes served from memory at the end of a paged blob.
 #[derive(Clone, Copy)]
@@ -333,14 +333,14 @@ impl<B: Blob> View<'_, B> {
     /// blob. Ranges are clipped to `tail_offset`, since later bytes are already in memory. Ranges
     /// may overlap, and a page covered by several is read once. A range out of offset order is
     /// warmed only past the last page an earlier range covers. Pages below the blob's pruning
-    /// bound are skipped before selecting half of Main (at least one page). See
+    /// bound are skipped before selecting [super::CacheRef::warm_limit] pages. See
     /// [super::CacheRef::warm].
     pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.warm_as(ranges, Expectation::Soon).await
     }
 
-    /// Like [Self::warm], for pages expected to be read once, selecting half of Small (at least
-    /// one page). See [super::CacheRef::warm].
+    /// Like [Self::warm], for pages expected to be read once, selecting
+    /// [super::CacheRef::warm_once_limit] pages. See [super::CacheRef::warm].
     pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.warm_as(ranges, Expectation::Once).await
     }
@@ -352,16 +352,11 @@ impl<B: Blob> View<'_, B> {
         expectation: Expectation,
     ) -> Result<usize, WarmError> {
         let page_size: u64 = self.lease.cache_ref().page_size().widen();
-        let limit = (expectation.capacity(self.lease.cache_ref()) / 2).max(1);
+        let limit = expectation.limit(self.lease.cache_ref());
         let bound = self.lease.pruning_bound();
         let mut pages: Vec<u64> = Vec::with_capacity(ranges.len().min(limit));
-        for &(offset, len) in ranges {
-            let end = offset.saturating_add(len).min(self.tail_offset);
-            if offset >= end {
-                continue;
-            }
-            let next = pages.last().map_or(bound, |&last| last + 1);
-            let range = (offset / page_size).max(next)..=(end - 1) / page_size;
+        for (_, span) in warm_spans(ranges.iter().copied(), page_size, self.tail_offset) {
+            let range = span.start.max(bound)..span.end;
             pages.extend(range.take(limit - pages.len()));
             if pages.len() == limit {
                 break;
@@ -417,6 +412,36 @@ impl<B: Blob> View<'_, B> {
         self.lease.read_cached_many(&mut cache_ranges);
         map_misses(cache_ranges, |idx| ranges[idx])
     }
+}
+
+/// Pair each `(offset, len)` byte range (ascending by offset) with the pages a warm adds for it.
+///
+/// Bytes at or past `tail_offset` are in memory, so they add no page. A page an earlier range
+/// covers is left out of later ones. The span is empty when a range adds nothing.
+///
+/// ```text
+///                 tail_offset
+///                 v
+/// | 0 | 1 | 2 | 3 | tail
+///  |- a -|                  a adds 0..2
+///       |-- b ---|          b adds 2..4
+///                  |- c -|  c adds nothing
+/// ```
+pub(super) fn warm_spans(
+    ranges: impl IntoIterator<Item = (u64, u64)>,
+    page_size: u64,
+    tail_offset: u64,
+) -> impl Iterator<Item = ((u64, u64), Range<u64>)> {
+    let mut next = 0;
+    ranges.into_iter().map(move |(offset, len)| {
+        let end = offset.saturating_add(len).min(tail_offset);
+        let covered = next;
+        if offset < end {
+            next = next.max((end - 1) / page_size + 1);
+        }
+        let span = (offset / page_size).clamp(covered, next)..next;
+        ((offset, len), span)
+    })
 }
 
 /// Partition a batch of variable-length range reads into bytes copied from the in-memory tail

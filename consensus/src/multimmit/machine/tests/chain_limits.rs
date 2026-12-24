@@ -23,7 +23,7 @@ use crate::{
         },
         mocks::FnDsa,
         types::{
-            Anchor, Artifact, ChainId, ChainProposal, DaVote, LeaderBlock, PathLimits,
+            Anchor, Artifact, ChainId, ChainProposal, CodecConfig, DaVote, LeaderBlock, PathLimits,
             SignedTransactionBlock, TransactionBlockHeader,
         },
     },
@@ -387,14 +387,13 @@ fn a_widened_window_snapshot_restores() {
 #[test]
 fn forwarders_rotate_through_every_validator() {
     for participants in [1usize, 4, 6, 7, 11, 16, 21, 31] {
+        let codec = CodecConfig::new(participants, 1, PathLimits::new(1, 0)).unwrap();
         let n = participants as u64;
         let width = (participants - 1) / 5 + 1;
         let period = participants.div_ceil(width) as u64;
         let forwarders = |view: u64| {
             (0..participants as u32)
-                .filter(|index| {
-                    forwards_at(View::new(view), Participant::new(*index), participants)
-                })
+                .filter(|index| forwards_at(View::new(view), Participant::new(*index), codec))
                 .collect::<Vec<_>>()
         };
 
@@ -445,6 +444,7 @@ fn forwarders_rotate_through_every_validator() {
 #[test]
 fn only_the_views_forwarders_send_an_unplaced_certificate() {
     // Every validator but chain 1's producer holds the same unplaced certificate.
+    let codec = profile(0).codec();
     let holders = [0, 2, 3, 4, 5];
     let mut sent = vec![Vec::new(); 12];
     for participant in holders {
@@ -464,7 +464,7 @@ fn only_the_views_forwarders_send_an_unplaced_certificate() {
             // never to itself.
             let expected = entered >= 3
                 && recipient != Participant::new(participant)
-                && forwards_at(View::new(entered), Participant::new(participant), 6);
+                && forwards_at(View::new(entered), Participant::new(participant), codec);
             assert_eq!(
                 requests.len(),
                 usize::from(expected),
@@ -484,9 +484,9 @@ fn only_the_views_forwarders_send_an_unplaced_certificate() {
     // Each view has at most f + 1 = 2 forwarders. A forwarder whose recipient is itself sends
     // nothing, as validator 5 entering view 10 and validator 0 entering view 11 show.
     assert!(sent.iter().all(|senders| senders.len() <= 2));
-    assert!(forwards_at(View::new(10), Participant::new(5), 6));
+    assert!(forwards_at(View::new(10), Participant::new(5), codec));
     assert!(!sent[10].contains(&5));
-    assert!(forwards_at(View::new(11), Participant::new(0), 6));
+    assert!(forwards_at(View::new(11), Participant::new(0), codec));
     assert!(!sent[11].contains(&0));
     let mut forwarders = sent.concat();
     forwarders.sort_unstable();

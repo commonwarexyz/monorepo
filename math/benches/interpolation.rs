@@ -9,8 +9,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DE
 
 fn bench_interpolator_creation(c: &mut Criterion) {
     for &n in &[4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
-        let t = N3f1::quorum(n);
         let total = NonZeroU32::new(n).unwrap();
+        let t = N3f1::quorum(total);
         let points = BiMap::try_from_iter((0..t).map(|i| (i, i + 1)))
             .expect("points should be in bijection");
 

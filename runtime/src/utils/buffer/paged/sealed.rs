@@ -16,7 +16,7 @@ use super::{
     CHECKSUM_SIZE, CacheRef, Replay, WarmError,
     cache::PageLease,
     read::PageReader,
-    view::{Tail, View},
+    view::{Tail, View, warm_spans},
 };
 use crate::{Blob, Error, IoBuf, IoBufMut, IoBufs, ReadOptions};
 use commonware_utils::Widen;
@@ -201,10 +201,10 @@ impl<B: Blob> Sealed<B> {
     /// cache ahead of their first read. Returns the number of valid pages this call fetched from
     /// the blob. Cache hits and pages from reads already in progress do not count.
     ///
-    /// Each call considers at most half of the page cache's Main capacity (at least one page),
-    /// starting at the lowest offsets. This limit includes resident pages and pages already
-    /// being read. Pages entirely below the shared pruning bound are skipped before applying the
-    /// limit. Use a smaller total budget when warming multiple blobs together.
+    /// Each call considers at most [CacheRef::warm_limit] pages, starting at the lowest offsets.
+    /// This limit includes resident pages and pages already being read. Pages entirely below the
+    /// shared pruning bound are skipped before applying the limit. When warming several blobs
+    /// together, keep the total of their [Self::pages_to_warm] within one limit.
     ///
     /// Residency is best effort. Warmed pages are not pinned. They stay cached until their first
     /// read only while the page cache's Main section, not the whole cache, has room for them
@@ -223,13 +223,28 @@ impl<B: Blob> Sealed<B> {
 
     /// Like [Self::warm], for pages expected to be read once.
     ///
-    /// Each call considers at most half of the page cache's Small capacity (at least one page).
-    /// A missing page is admitted where a demand miss would admit it, normally Small, and a page
+    /// Each call considers at most [CacheRef::warm_once_limit] pages. A missing page is admitted where a demand miss would admit it, normally Small, and a page
     /// already in Small keeps its place, so the warm displaces no Main page that Small's own
     /// admissions would not. Warmed pages stay cached until their first read only while the page
     /// cache's Small section has room for them alongside the pages it admits in the meantime.
     pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.view().warm_once(ranges).await
+    }
+
+    /// Pair each `(offset, len)` byte range (ascending by offset) with the number of pages it adds
+    /// to a [Self::warm] or [Self::warm_once] of all the ranges.
+    ///
+    /// A page shared by several ranges counts for the first of them. A range that adds no page is
+    /// already covered by earlier ranges or held in memory, as a partial last page is. Pages count
+    /// even when the warm would not read them because they are resident, already being read or
+    /// pruned.
+    pub fn pages_to_warm(
+        &self,
+        ranges: impl IntoIterator<Item = (u64, u64)>,
+    ) -> impl Iterator<Item = ((u64, u64), u64)> {
+        let page_size = self.page_cache().page_size().widen();
+        warm_spans(ranges, page_size, self.partial_offset())
+            .map(|(range, pages)| (range, pages.end - pages.start))
     }
 
     /// Like [`Self::read_many_into`], but synchronous and cache-only. Returns the indices of
@@ -367,6 +382,7 @@ mod tests {
     }
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(103); // janky page size to test alignment
+    const PAGE: u64 = PAGE_SIZE.get() as u64;
     const BUFFER_SIZE: usize = PAGE_SIZE.get() as usize * 2;
 
     struct WritePause {
@@ -552,6 +568,56 @@ mod tests {
                 );
                 assert_eq!(via_sealed.as_ref(), via_reader.as_ref());
             }
+        });
+    }
+
+    /// [Sealed::pages_to_warm] charges each range for the pages it adds, and the total is what a warm
+    /// of the ranges reads from a cold cache.
+    #[rstest::rstest]
+    // The second range lies on the page the first one needs.
+    #[case::shared_page(&[(0, 10), (10, 10)], &[1, 0])]
+    // Two bytes across a boundary need both pages.
+    #[case::across_boundary(&[(PAGE - 1, 2), (2 * PAGE, 1)], &[2, 1])]
+    // The overlap is charged to the first range.
+    #[case::overlap(&[(0, 2 * PAGE), (PAGE, 2 * PAGE)], &[2, 1])]
+    // An empty range needs nothing.
+    #[case::empty(&[(PAGE, 0)], &[0])]
+    // The partial last page is in memory.
+    #[case::in_tail(&[(3 * PAGE + 1, 5)], &[0])]
+    #[case::into_tail(&[(2 * PAGE, PAGE + 5)], &[1])]
+    #[case::past_end(&[(2 * PAGE, u64::MAX)], &[1])]
+    fn test_pages_to_warm_count_what_a_warm_reads(
+        #[case] ranges: &'static [(u64, u64)],
+        #[case] expected: &'static [u64],
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Store three full pages and a partial one.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let (blob, size) = context.open("partition", b"pages_to_warm").await.unwrap();
+            let writer = Writer::new(blob, size, BUFFER_SIZE, cache).await.unwrap();
+            let (writer, _) = writer.append(&[7; 3 * PAGE as usize + 30]).await.unwrap();
+            drop(writer.sync().await.unwrap());
+
+            // Reopen the blob over an empty cache.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let (blob, size) = context.open("partition", b"pages_to_warm").await.unwrap();
+            let writer = Writer::new(blob, size, BUFFER_SIZE, cache).await.unwrap();
+            let (sealed, sync) = writer.seal().await.unwrap();
+            sync.await.unwrap();
+
+            // Every range comes back in order with its pages.
+            let charged: Vec<_> = sealed.pages_to_warm(ranges.iter().copied()).collect();
+            let expected: Vec<_> = ranges
+                .iter()
+                .copied()
+                .zip(expected.iter().copied())
+                .collect();
+            assert_eq!(charged, expected);
+
+            // The warm reads exactly the pages charged.
+            let total: u64 = charged.iter().map(|(_, pages)| pages).sum();
+            let read: u64 = Widen::widen(sealed.warm(ranges).await.unwrap());
+            assert_eq!(read, total);
         });
     }
 
