@@ -12,6 +12,7 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 - Use `commonware_codec::Buf` for generic readers of serialized values and their decoding helpers, including fixed-size reads and length or padding validation. Use `Input` at input-conversion entry points, then preserve codec `Buf` internally. Decode owned buffers by value. Use `Viewing` to borrow `Bytes` while preserving shared storage for retained fields. Use `Copying` for borrowed byte slices. Retained byte fields decoded through it allocate and copy.
 - Use `bytes::Buf` for raw buffer implementations and byte-stream inputs to I/O, encoding, or hashing. Import it as `Buf as _` when its cursor methods must be in scope alongside codec `Buf`.
 - Follow the Size Bounds policy in [the codec docs](codec/src/lib.rs). Scalars and length prefixes contribute their encoded types' maximum widths even when validation restricts their values. Caller-supplied limits bound variable contents.
+- Keep implementation details behind their trait. A caller must not recompute what an implementation does internally, such as its framing overhead, packing or limits, even if the numbers match today. Pass what the caller knows through the trait and let the implementation decide, or have the trait return the answer.
 - Namespace strings must be globally unique and have the form `_COMMONWARE_<CRATE>_<OPERATION>`. Changing one is a breaking change.
 - Keep unsafe code minimal, prefer safe abstractions, and document every unsafe block with `// SAFETY:`.
 

@@ -872,6 +872,9 @@ pub trait X86V4C: ClMul {
 
     /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
+
+    /// Zeroes upper vector state above 128 bits without changing live values (VZEROUPPER).
+    fn zero_upper(self);
 }
 
 /// The Armv9 profile requires the NEON profile plus SHA3, SVE and SVE2. Vectors retain

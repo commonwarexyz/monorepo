@@ -19,7 +19,7 @@ use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
 };
-use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     Quota, Supervisor as _,
     buffer::paged::{self, CacheRef},
@@ -164,6 +164,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
             .with::<Blake3>(committee.network_keys[index].clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ));
     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
         upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
