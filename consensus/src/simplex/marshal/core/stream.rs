@@ -23,6 +23,12 @@ const CUTOFF_VIEW_KEY: U64 = U64::new(0xFD);
 /// synced to the finalized blocks archive.
 const PENDING_ANCHOR_KEY: U64 = U64::new(0xFC);
 
+/// The key used to store the epoch of the round cache's view floor.
+const VIEW_FLOOR_EPOCH_KEY: U64 = U64::new(0xFB);
+
+/// The key used to store the view of the round cache's view floor.
+const VIEW_FLOOR_VIEW_KEY: U64 = U64::new(0xFA);
+
 /// Last block acknowledged by the application.
 #[derive(Clone, Copy)]
 enum State {
@@ -59,9 +65,9 @@ impl State {
 
 /// Application delivery stream progress, the processed round floor, and their durable metadata.
 pub(super) struct Stream<E: Context> {
-    /// Holds the processed height and the round floor under fixed keys, so one sync persists them
-    /// together. Every value is a varint `u64`, and a missing round floor reads as
-    /// [`Cutoff::zero`].
+    /// Holds the processed height, the round floor and the round cache's view floor under fixed
+    /// keys, so one sync persists them together. Every value is a varint `u64`, and a missing
+    /// round floor reads as [`Cutoff::zero`].
     metadata: Metadata<E, U64, UInt<u64>>,
     /// Mirrors the processed height entry in `metadata`.
     state: State,
@@ -142,6 +148,26 @@ impl<E: Context> Stream<E> {
                 self.metadata.remove(&CUTOFF_VIEW_KEY);
             }
         }
+        self.synced = false;
+    }
+
+    /// Returns the round cache's view floor, or `None` if none has been set.
+    pub(super) fn view_floor(&self) -> Option<Round> {
+        let epoch = self.metadata.get(&VIEW_FLOOR_EPOCH_KEY)?;
+        let view = self.metadata.get(&VIEW_FLOOR_VIEW_KEY)?;
+        Some(Round::new(Epoch::new(epoch.0), View::new(view.0)))
+    }
+
+    /// Buffers `floor` as the round cache's view floor if it changed. The next [`Self::sync`]
+    /// makes it durable.
+    pub(super) fn set_view_floor(&mut self, floor: Option<Round>) {
+        let Some(round) = floor.filter(|_| floor != self.view_floor()) else {
+            return;
+        };
+        self.metadata
+            .put(VIEW_FLOOR_EPOCH_KEY, UInt(round.epoch().get()));
+        self.metadata
+            .put(VIEW_FLOOR_VIEW_KEY, UInt(round.view().get()));
         self.synced = false;
     }
 

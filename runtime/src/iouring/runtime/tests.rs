@@ -55,6 +55,11 @@ use std::{
 pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Context {
+    /// The storage whose work this runner drains at shutdown.
+    pub(crate) fn storage(&self) -> &Storage {
+        self.shared.storage.inner()
+    }
+
     /// Shift the clock of the worker running the caller forward by `offset`, as
     /// if that much time had passed, and take a new service time so that I/O
     /// admission on this worker sees the shift at once. The shift lasts for the
@@ -1617,7 +1622,8 @@ fn test_config_validation_before_startup() {
         defaults.blocking_keep_alive().get(),
         Duration::from_secs(10)
     );
-
+    assert_eq!(defaults.max_storage_threads(), NZU32!(32));
+    assert_eq!(defaults.storage_keep_alive().get(), Duration::from_secs(10));
     assert_eq!(defaults.global_queue_interval(), NZU32!(31));
     assert_eq!(defaults.storage_queue_depth(), NZU32!(1024));
     defaults.validate();
@@ -4071,22 +4077,26 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
         .with_storage_directory(directory.clone());
 
     Runner::new(cfg.clone()).start(|context| async move {
+        // Finish setup before placing any writers. Each writer has just
+        // one poll to register all eight writes before the root exits.
+        let mut writers = Vec::new();
         for actor in 0_u8..4 {
-            let write = {
-                let context = context.child("writer");
-                async move {
-                    let (blob, _) = context.open("retained", &[actor]).await.unwrap();
-                    for offset in 0..8 {
-                        let write = blob.write_at(offset, vec![actor + 1], WriteOptions::default());
-                        let mut write = pin!(write);
+            let (blob, _) = context.open("retained", &[actor]).await.unwrap();
+            writers.push((actor, blob));
+        }
 
-                        // Dropping a registered write retains its kernel work,
-                        // including submissions queued behind the single slot.
-                        let _ = futures::poll!(&mut write);
-                    }
+        for (actor, blob) in writers {
+            let write = async move {
+                for offset in 0..8 {
+                    let write = blob.write_at(offset, vec![actor + 1], WriteOptions::default());
+                    let mut write = pin!(write);
 
-                    pending::<()>().await;
+                    // Dropping a registered write retains its kernel work,
+                    // including submissions queued behind the single slot.
+                    let _ = futures::poll!(&mut write);
                 }
+
+                pending::<()>().await;
             };
 
             // The first writer stays here, and the others start on worker one.

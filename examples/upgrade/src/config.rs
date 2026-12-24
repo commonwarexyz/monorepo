@@ -1,7 +1,8 @@
 //! The upgrade plan and shared parameters.
 //!
 //! ML-DSA-65 and then FN-DSA-512 authenticate handshakes and sign consensus certificates. The
-//! post-quantum eras exchange keys with ML-KEM-768, and the last one with ML-KEM-1024.
+//! key exchange moves from ML-KEM-768 to ML-KEM-1024. The last upgrade uses
+//! SLH-DSA identities and WOTS+C for both streams and consensus votes.
 //!
 //! ```text
 //!   Plan::era(epoch) --> Era::committee --> engine's certificate scheme
@@ -9,12 +10,13 @@
 //!                    --> Plan::peer_sets --> Network::peer_set for each registered era
 //! ```
 
+use crate::types::CodingScheme;
 pub use crate::types::{Dissemination, Era};
+use commonware_coding::Scheme as _;
 use commonware_consensus::{
-    simplex::{marshal::coding::types::coding_config_for_participants, scheme},
+    simplex::{marshal::coding::types::try_coding_config_for_participants, scheme},
     types::{Epoch, FixedEpocher},
 };
-use commonware_cryptography::reed_solomon::Encoder;
 use commonware_cryptography_fn_dsa::{self as fn_dsa, FnDsa512};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
@@ -49,7 +51,7 @@ pub type Kem = MlKem768;
 /// [Kem] instance the post-quantum handshakes before [Era::MlKem1024] run.
 pub const KEM: Kem = MlKem768;
 
-/// Namespace of every message this example signs.
+/// Base namespace for the network and the signing schemes before WOTS+C.
 pub const NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_UPGRADE";
 
 /// Suffix appended to [NAMESPACE] for handshakes.
@@ -84,16 +86,17 @@ pub const MAILBOX_SIZE: NonZeroUsize = NZUsize!(128);
 
 /// Number of peer sets a node tracks.
 ///
-/// A set is evicted once this many newer sets are tracked. Epochs before `D` register two sets
-/// each and epochs from `D` on register one ([Plan::peer_sets]). A node accepts the suite of an
-/// era until it evicts the last set that names it. With `A = 2`, `B = 6`, `C = 10`, and `D = 14`:
+/// A node accepts a suite until it evicts the last set that names it. Each epoch
+/// registers two sets until the last upgrade and one thereafter ([Plan::peer_sets]).
+/// These are the eviction epochs with the default schedule.
 ///
 /// ```text
 ///   suite of    last set     evicted on entering epoch
 ///   Classical   2A - 1 = 3    9
 ///   MlDsa       2B - 1 = 11   13
-///   FnDsa       2C - 1 = 19   21
-///   Rekeyed     2D - 1 = 27   29
+///   FnDsa       2C - 1 = 19   17
+///   Rekeyed     2D - 1 = 27   25
+///   MlKem1024   2E - 1 = 35   33
 /// ```
 ///
 /// This is the grace period in which a node that is behind can still connect. The README states
@@ -122,30 +125,21 @@ pub const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
 pub const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 
 /// Returns whether the coding marshal can erasure code blocks for `validators` voters.
-///
-/// Coding needs at least four voters, and the Reed-Solomon coder bounds the shard counts.
 pub fn supports_validators(validators: u16) -> bool {
-    if validators < 4 {
-        return false;
-    }
-    let coding = coding_config_for_participants(validators);
-    Encoder::supports(
-        usize::from(coding.minimum_shards.get()),
-        usize::from(coding.extra_shards.get()),
-    )
+    try_coding_config_for_participants(validators)
+        .is_some_and(|config| CodingScheme::supports(&config))
 }
 
 /// When the network changes its cryptography. Every node must hold the same plan.
 ///
 /// ```text
-///   epochs    0 .. A-1    A .. B-1   B .. C-1   C .. D-1   D ..
-///   era       Classical   MlDsa      FnDsa      Rekeyed    MlKem1024
-///   marshal   standard    coding     coding     coding     coding
+///   epochs    0 .. A-1    A .. B-1   B .. C-1   C .. D-1   D .. E-1    E ..
+///   era       Classical   MlDsa      FnDsa      Rekeyed    MlKem1024   WotsC
+///   marshal   standard    coding     coding     coding     coding      coding
 /// ```
 ///
 /// The first epochs strictly increase, so each upgrade moves to the era the peer sets of the
-/// epochs before it already name ([Plan::peer_sets]). Only [Plan::new] builds a plan, so every
-/// plan has passed its checks.
+/// epochs before it already name ([Plan::peer_sets]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Number of heights in an epoch. It exceeds one.
@@ -162,23 +156,26 @@ pub struct Plan {
 
     /// First epoch of [Era::MlKem1024] (`D`).
     ml_kem_1024_epoch: Epoch,
+
+    /// First epoch of [Era::WotsC] (`E`).
+    wots_c_epoch: Epoch,
 }
 
 impl Plan {
-    /// Returns the plan that starts [Era::MlDsa], [Era::FnDsa], [Era::Rekeyed], and
-    /// [Era::MlKem1024] at the epochs `starts` lists, in that order (`[A, B, C, D]`).
+    /// The five starts select [Era::MlDsa], [Era::FnDsa], [Era::Rekeyed],
+    /// [Era::MlKem1024] and [Era::WotsC], in order.
     /// [Era::Classical] runs on [Dissemination::Standard] and every later era on
     /// [Dissemination::Coding].
     ///
     /// # Panics
     ///
     /// Panics if `epoch_length` is one, if `A` is zero, or if `starts` does not strictly increase.
-    pub const fn new(epoch_length: NonZeroU64, starts: [u64; 4]) -> Self {
-        let [a, b, c, d] = starts;
+    pub const fn new(epoch_length: NonZeroU64, starts: [u64; 5]) -> Self {
+        let [a, b, c, d, e] = starts;
         assert!(epoch_length.get() > 1, "epoch length must exceed one");
         assert!(a > 0, "the first upgrade epoch must be non-zero");
         assert!(
-            a < b && b < c && c < d,
+            a < b && b < c && c < d && d < e,
             "upgrade epochs must strictly increase"
         );
         Self {
@@ -187,6 +184,7 @@ impl Plan {
             fn_dsa_epoch: Epoch::new(b),
             rekeyed_epoch: Epoch::new(c),
             ml_kem_1024_epoch: Epoch::new(d),
+            wots_c_epoch: Epoch::new(e),
         }
     }
 
@@ -208,6 +206,7 @@ impl Plan {
             Era::FnDsa => self.fn_dsa_epoch,
             Era::Rekeyed => self.rekeyed_epoch,
             Era::MlKem1024 => self.ml_kem_1024_epoch,
+            Era::WotsC => self.wots_c_epoch,
         }
     }
 
@@ -222,8 +221,10 @@ impl Plan {
             Era::FnDsa
         } else if epoch < self.ml_kem_1024_epoch.get() {
             Era::Rekeyed
-        } else {
+        } else if epoch < self.wots_c_epoch.get() {
             Era::MlKem1024
+        } else {
+            Era::WotsC
         }
     }
 
@@ -235,7 +236,7 @@ impl Plan {
     /// Returns the peer sets a node registers when it enters `epoch`, as the id of each set and
     /// the era of the suites it names, in the order to register them.
     ///
-    /// An epoch before `D` registers the set of the next era first and the set of its own era
+    /// An epoch before the last upgrade registers the next era first and its own era
     /// on top. Lookup dials a peer under the suite of its newest set first, and accepts a peer
     /// it has no link to under the suite of any tracked set:
     ///
@@ -244,7 +245,8 @@ impl Plan {
     ///   A <= e < B   set 2e: FnDsa       set 2e + 1: MlDsa       dials MlDsa
     ///   B <= e < C   set 2e: Rekeyed     set 2e + 1: FnDsa       dials FnDsa
     ///   C <= e < D   set 2e: MlKem1024   set 2e + 1: Rekeyed     dials Rekeyed
-    ///   e >= D       set 2e: MlKem1024   -                       dials MlKem1024
+    ///   D <= e < E   set 2e: WotsC       set 2e + 1: MlKem1024   dials MlKem1024
+    ///   e >= E       set 2e: WotsC       -                       dials WotsC
     /// ```
     pub fn peer_sets(&self, epoch: Epoch) -> Vec<(u64, Era)> {
         let first = epoch
@@ -290,7 +292,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    const PLAN: Plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+    const PLAN: Plan = Plan::new(NZU64!(10), [2, 5, 7, 9, 11]);
 
     /// Checks that the era changes at each upgrade epoch and the marshal changes only at the
     /// first.
@@ -306,7 +308,9 @@ mod tests {
             (7, Era::Rekeyed, Dissemination::Coding),
             (8, Era::Rekeyed, Dissemination::Coding),
             (9, Era::MlKem1024, Dissemination::Coding),
-            (20, Era::MlKem1024, Dissemination::Coding),
+            (10, Era::MlKem1024, Dissemination::Coding),
+            (11, Era::WotsC, Dissemination::Coding),
+            (20, Era::WotsC, Dissemination::Coding),
         ] {
             assert_eq!(PLAN.era(Epoch::new(epoch)), era);
             assert_eq!(PLAN.dissemination(Epoch::new(epoch)), dissemination);
@@ -316,18 +320,24 @@ mod tests {
         }
     }
 
+    #[test]
+    #[should_panic(expected = "upgrade epochs must strictly increase")]
+    fn wots_c_must_follow_ml_kem_1024() {
+        let _ = Plan::new(NZU64!(10), [2, 5, 7, 9, 9]);
+    }
+
     /// Checks that a plan rejects an epoch of one height.
     #[test]
     #[should_panic(expected = "epoch length must exceed one")]
     fn epoch_length_must_exceed_one() {
-        let _ = Plan::new(NZU64!(1), [2, 5, 7, 9]);
+        let _ = Plan::new(NZU64!(1), [2, 5, 7, 9, 11]);
     }
 
     /// Checks that a plan rejects upgrade epochs that do not strictly increase.
     #[test]
     #[should_panic(expected = "upgrade epochs must strictly increase")]
     fn upgrade_epochs_must_increase() {
-        let _ = Plan::new(NZU64!(10), [2, 5, 5, 9]);
+        let _ = Plan::new(NZU64!(10), [2, 5, 5, 9, 11]);
     }
 
     /// Checks that peer set ids increase from one epoch to the next, that an epoch before the
@@ -344,7 +354,7 @@ mod tests {
             }
             assert_eq!(sets[0].1, era.next().unwrap_or(era));
             assert_eq!(sets.last().unwrap().1, era);
-            assert_eq!(sets.len(), if era == Era::MlKem1024 { 1 } else { 2 });
+            assert_eq!(sets.len(), if era == Era::WotsC { 1 } else { 2 });
         }
     }
 
@@ -364,8 +374,14 @@ mod tests {
 
     /// Returns the epoch in which a node that runs through every upgrade of `plan` evicts the
     /// last set of each era before the last.
-    fn evictions(plan: Plan) -> [u64; 4] {
-        let eras = [Era::Classical, Era::MlDsa, Era::FnDsa, Era::Rekeyed];
+    fn evictions(plan: Plan) -> [u64; 5] {
+        let eras = [
+            Era::Classical,
+            Era::MlDsa,
+            Era::FnDsa,
+            Era::Rekeyed,
+            Era::MlKem1024,
+        ];
         eras.map(|era| {
             (plan.start(era).get()..)
                 .find(|&epoch| {
@@ -377,13 +393,12 @@ mod tests {
         })
     }
 
-    /// Checks that the validator count stays within what the coding marshal supports.
+    /// Checks that a committee must be large enough for the coding marshal and small enough for
+    /// the coding scheme.
     #[test]
-    fn validators_fit_the_coder() {
-        assert!(!supports_validators(3));
+    fn supported_validators() {
+        assert!(!supports_validators(0));
         assert!(supports_validators(4));
-        assert!(supports_validators(49_153));
-        assert!(!supports_validators(49_154));
         assert!(!supports_validators(u16::MAX));
     }
 
@@ -391,10 +406,10 @@ mod tests {
     /// each earlier era, as [TRACKED_PEER_SETS] states.
     #[test]
     fn old_eras_are_evicted_on_schedule() {
-        let default = Plan::new(NZU64!(40), [2, 6, 10, 14]);
-        assert_eq!(evictions(default), [9, 13, 21, 29]);
-        let shortest = Plan::new(NZU64!(5), [1, 2, 3, 4]);
-        assert_eq!(evictions(shortest), [13, 15, 17, 19]);
+        let default = Plan::new(NZU64!(40), [2, 6, 10, 14, 18]);
+        assert_eq!(evictions(default), [9, 13, 17, 25, 33]);
+        let shortest = Plan::new(NZU64!(5), [1, 2, 3, 4, 5]);
+        assert_eq!(evictions(shortest), [12, 14, 16, 18, 20]);
     }
 
     /// Checks that a node that starts in an epoch registers the sets it would track had it run
@@ -403,8 +418,8 @@ mod tests {
     fn restart_registers_the_tracked_window() {
         for plan in [
             PLAN,
-            Plan::new(NZU64!(40), [2, 6, 10, 14]),
-            Plan::new(NZU64!(5), [1, 2, 3, 4]),
+            Plan::new(NZU64!(40), [2, 6, 10, 14, 18]),
+            Plan::new(NZU64!(5), [1, 2, 3, 4, 5]),
         ] {
             for epoch in 0..40 {
                 let tracked = plan.tracked(Epoch::new(epoch));

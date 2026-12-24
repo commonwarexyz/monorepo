@@ -8,9 +8,10 @@
 //!
 //! # Prefetching
 //!
-//! Each call to [`Contiguous::prefetch`] has a page budget of half the page cache's Main
-//! capacity (rounded down, with a minimum of one page). The journal warms pages in position
-//! order, skips ranges that exceed the budget, and logs a warning if it skips pages.
+//! Each call to [`Contiguous::prefetch`] has a page budget that the page cache sets (see
+//! [`CacheRef::warm_limit`](commonware_runtime::buffer::paged::CacheRef::warm_limit)). The journal
+//! warms pages in position order, skips ranges that exceed the budget, and logs a warning if it
+//! skips pages.
 //!
 //! # Format
 //!
@@ -157,6 +158,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, Read, ReadExt as _, Viewing};
+use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as RBlob, Buf, Error as RuntimeError, Handle, IoBuf, ReadOptions, SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
@@ -1723,6 +1725,14 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         self.0.size()
     }
 
+    /// Return the exclusive end of the positions one replay handle covers from `position`,
+    /// whether or not they are written yet. A replay across it prepares another handle.
+    pub(crate) fn replay_boundary(&self, position: u64) -> u64 {
+        let items_per_blob = self.0.items_per_blob.get();
+        let blob = super::position_to_blob(position, items_per_blob);
+        super::blob_end_position(blob, items_per_blob, u64::MAX)
+    }
+
     /// Append a new item to the journal, returning its position.
     ///
     /// # Errors
@@ -2084,6 +2094,11 @@ impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
     }
 
     /// Read `pos` from storage, for callers that already missed the page cache.
+    ///
+    /// The future is boxed to keep its state out of [Contiguous::read]. A caller holds one of
+    /// those futures per concurrent read, so its size is a cost of every read, including cache
+    /// hits.
+    #[boxed]
     pub(super) async fn read_miss(&self, pos: u64) -> Result<A, Error> {
         let _timer = self.metrics.read_timer();
         let (blob, offset) = self.locate(pos)?;

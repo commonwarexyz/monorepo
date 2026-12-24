@@ -78,7 +78,7 @@ use commonware_p2p::{
     authenticated::lookup::Oracle,
     utils::mux::{self, Builder as _, MuxHandle, Muxer},
 };
-use commonware_parallel::Sequential;
+use commonware_parallel::Rayon;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef, spawn_cell,
     utils::reschedule,
@@ -104,7 +104,7 @@ pub type CodingAutomaton<E> = Marshaled<
     CodingScheme,
     Blake3,
     Provider,
-    Sequential,
+    Rayon,
     FixedEpocher,
 >;
 
@@ -207,6 +207,9 @@ pub struct Config<E: Clock + Metrics + Storage> {
     #[cfg(test)]
     pub(crate) pause: Option<(Cut, oneshot::Sender<()>)>,
 
+    /// Pool that the engines verify votes on. Each engine forks it.
+    pub strategy: Rayon,
+
     /// Page cache of the engine journals.
     pub page_cache: CacheRef,
 
@@ -254,6 +257,7 @@ where
     coding: Option<(CodingMarshal, CodingAutomaton<E>)>,
     #[cfg(test)]
     pause: Option<(Cut, oneshot::Sender<()>)>,
+    strategy: Rayon,
     page_cache: CacheRef,
     partition_prefix: String,
 }
@@ -283,6 +287,7 @@ where
                 coding: None,
                 #[cfg(test)]
                 pause: config.pause,
+                strategy: config.strategy,
                 page_cache: config.page_cache,
                 partition_prefix: config.partition_prefix,
             },
@@ -356,6 +361,7 @@ where
                     warn!(%height, "standard boundary unavailable");
                     return;
                 };
+                self.schemes.wots_c.set_boundary(block.digest());
                 let anchor = self
                     .network
                     .coding_anchor(block.digest(), height, block.inner().timestamp)
@@ -651,6 +657,22 @@ where
                 )
                 .await
             }
+            (Committee::WotsC, Some((floor, application))) => {
+                self.engine::<Blake3, _, _, _, _>(
+                    epoch,
+                    floor,
+                    self.schemes
+                        .wots_c
+                        .scheme(epoch)
+                        .expect("WOTS+C epochs follow the coding handoff")
+                        .as_ref()
+                        .clone(),
+                    Certificate::WotsC,
+                    application.clone(),
+                    channels,
+                )
+                .await
+            }
             (committee, _) => unreachable!("the plan runs {committee:?} on the other marshal"),
         };
         let handle = match started {
@@ -704,7 +726,7 @@ where
                 relay: application.clone(),
                 reporter: Lift::<C, D, _>::new(application, wrap),
                 track_historical_votes: false,
-                strategy: Sequential,
+                strategy: self.strategy.clone(),
                 partition: format!("{}-consensus-{epoch}", self.partition_prefix),
                 mailbox_size: MAILBOX_SIZE,
                 epoch,

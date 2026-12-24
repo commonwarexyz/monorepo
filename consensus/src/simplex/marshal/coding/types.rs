@@ -12,6 +12,7 @@ use commonware_parallel::Strategy;
 use commonware_utils::{Faults, N3f1, NZU16};
 use std::{
     future::Future,
+    num::NonZeroU16,
     sync::{Arc, OnceLock},
 };
 
@@ -330,7 +331,7 @@ impl<B: CertifiableBlock, C: Scheme, H: Hasher> CodedBlock<B, C, H> {
                 ExpectedCommitment::Untrusted(_) => {
                     let encoding = inner.clone();
                     let (root, shards) = strategy
-                        .spawn(inner.encode_size(), move |strategy| {
+                        .try_spawn(inner.encode_size(), move |strategy| {
                             Self::encode_shards(encoding.inner(), config, &strategy)
                         })
                         .await
@@ -597,17 +598,24 @@ impl<B: Block + Eq, C: Scheme, H: Hasher> Eq for StoredCodedBlock<B, C, H> {}
 ///
 /// Panics if `n_participants < 4`.
 pub fn coding_config_for_participants(n_participants: u16) -> CodingConfig {
-    let max_faults = N3f1::max_faults(NZU16!(n_participants).into());
-    assert!(
-        max_faults >= 1,
-        "Need at least 4 participants to maintain fault tolerance"
-    );
+    try_coding_config_for_participants(n_participants)
+        .expect("Need at least 4 participants to maintain fault tolerance")
+}
+
+/// Compute the [`CodingConfig`] for a given number of participants.
+///
+/// Returns `None` if a committee of that size tolerates no fault (`n_participants < 4`).
+pub fn try_coding_config_for_participants(n_participants: u16) -> Option<CodingConfig> {
+    let max_faults = N3f1::max_faults(NonZeroU16::new(n_participants)?.into());
+    if max_faults == 0 {
+        return None;
+    }
     let max_faults = u16::try_from(max_faults).expect("max_faults must fit in u16");
     let minimum_shards = NZU16!(max_faults + 1);
-    CodingConfig {
+    Some(CodingConfig {
         minimum_shards,
         extra_shards: NZU16!(n_participants - minimum_shards.get()),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -714,6 +722,19 @@ mod test {
     #[should_panic(expected = "Need at least 4 participants to maintain fault tolerance")]
     fn test_coding_config_for_participants_panics_for_small_sets() {
         let _ = coding_config_for_participants(3);
+    }
+
+    #[test]
+    fn test_try_coding_config_for_participants() {
+        for n in 0..4 {
+            assert_eq!(try_coding_config_for_participants(n), None);
+        }
+        for n in [4, 5, 100, u16::MAX] {
+            assert_eq!(
+                try_coding_config_for_participants(n),
+                Some(coding_config_for_participants(n))
+            );
+        }
     }
 
     #[test]

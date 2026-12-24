@@ -524,10 +524,10 @@ impl crate::Runner for Runner {
 
         // Finish cleanup if the root or a task panic unwound first. The directory work storage
         // has accepted runs outside the task tracker, so take one turn of every partition's
-        // queue to let all of it submitted before the tasks finished complete. None of it waits
-        // for a caller's poll, so a value the root returned cannot hold a turn. A completed
-        // batch may still be closing the blobs it unlinked on the blocking pool. Dropping the
-        // runtime when this function returns joins that pool.
+        // queue to wait for earlier operations to release their turns. None of them waits for
+        // a caller's poll, so a value the root returned cannot hold a turn. A batch may still
+        // be sending its result or closing the blobs it unlinked. Dropping the runtime joins
+        // the blocking pool before this function returns.
         executor.tasks.close();
         tree.abort();
         runtime.block_on(async {

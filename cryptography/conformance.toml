@@ -192,15 +192,15 @@ hash = "c0ad409d405f76e2acd7d201ba745f4216260369b70e9e27c24463e162c21fe9"
 
 ["commonware_cryptography::handshake::sake::conformance::SakeV2"]
 n_cases = 4096
-hash = "d498c0bf4d98578026ec4274692652ea3145ee245e03939549ef8c093fda9997"
+hash = "e00733a97949a2f9ab3cd1584627cdf9734ac28027e632215d22b4ce8ac730f5"
 
 ["commonware_cryptography::handshake::sake::conformance::SakeV2<Keccak256>"]
 n_cases = 4096
-hash = "d6c5b2d83220051662fc87ff4151694c3ee74d7150edf3e0691fa24e42d1adbf"
+hash = "639126dd6d618be4492890e9c9a04c3d3b7848dc942e3a8b756856947f9b137c"
 
 ["commonware_cryptography::handshake::sake::conformance::SakeV2<Sha3_256>"]
 n_cases = 4096
-hash = "a926ddd4650258ef4c5c91bd4e1e5f10e5dc2c04c5198fc98b38ad4533048049"
+hash = "9d1291d52e37aa11e50715069e5def2f5380b99850219b4c932f4ea7786a1afe"
 
 ["commonware_cryptography::keccak256::tests::conformance::CodecConformance<Digest>"]
 n_cases = 65536
