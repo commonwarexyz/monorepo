@@ -22,7 +22,7 @@ use std::{fmt, num::NonZeroU64};
 const MAX_RAW_BYTES: usize = 32_768;
 
 /// Largest restart schedule a run may draw.
-const MAX_RESTARTS: u8 = 3;
+pub(super) const MAX_RESTARTS: u8 = 3;
 
 /// The tape: every byte the structured knobs left, or one zero byte so a run
 /// always has entropy to seed from.

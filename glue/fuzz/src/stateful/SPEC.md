@@ -221,22 +221,22 @@ produces, and on whether a block verifies.
   only within those fixed bounds. Distinct targets may use different bounds because they exercise
   different search spaces.
 
-  Decision, 2026-12-18: for the recovery targets (`restarts`, `restarts_db`, `restarts_db_clog`,
-  `rollback_db`, and `state_sync`), the Phase-2 post-GST window and the deterministic runtime
-  deadline are fixed deterministic functions of the decoded liveness mode, `term_length`,
-  `required_heights`, `restarts` (for the restart and state-sync targets), and the rollback plan's
-  crash, stage delay, and downtime (for `rollback_db`), independent of database adapter, capped by
-  a fixed per-target maximum derived from the stack timers:
+  For the recovery targets (`restarts`, `restarts_db`, `restarts_db_clog`, `rollback_db`, and
+  `state_sync`), the Phase-2 post-GST window and the deterministic runtime deadline are fixed
+  deterministic functions of the decoded liveness mode, `term_length`, `required_heights`,
+  `restarts` (for the restart and state-sync targets), and the rollback plan's crash, stage delay,
+  and downtime (for `rollback_db`), independent of database adapter, capped by a fixed per-target
+  maximum derived from the stack timers:
   - Twins targets: fixed `RUN_TIMEOUT` (30 s).
   - `restarts`, `restarts_db`, `restarts_db_clog`: post-GST window at most 35.25 s (15 s in
-    `SafetyOnly`); runtime deadline at most 117.75 s (worst-case 3 restarts: 22.5 s Phase 1 +
-    35.25 s window + 60 s `DEADLINE_MARGIN`).
+    `SafetyOnly`); runtime deadline at most 125.25 s (worst-case 3 restarts, each charged the
+    longest downtime of §7.2: 30 s Phase 1 + 35.25 s window + 60 s `DEADLINE_MARGIN`).
   - `rollback_db`: post-GST window at most 37.25 s (including up to 2.0 s rollback term tail);
     runtime deadline at most 123.20 s (worst-case crashing rollback: 25.95 s Phase 1 + 37.25 s
     window + 60 s `DEADLINE_MARGIN`).
   - `state_sync`: post-GST window at most 50.25 s (15 s in `SafetyOnly`); runtime deadline at
-    most 151.25 s (worst-case 3 restarts + joiner crash: 41.0 s Phase 1 + 50.25 s window + 60 s
-    `DEADLINE_MARGIN`).
+    most 161.25 s (worst-case 3 restarts + joiner crash, each charged the longest downtime of
+    §7.2: 51.0 s Phase 1 + 50.25 s window + 60 s `DEADLINE_MARGIN`).
 - **R14 — Deterministic execution.** Every target MUST reproduce the same behavior and observations
   from the same input. Scheduling and randomized choices MUST depend only on the input bytes and
   execute under the deterministic runtime, without entropy-backed randomness or wall-clock time.
@@ -632,10 +632,16 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    its victim's progress rather than by time: an event drawn with a delay of 50 to 800 ms
    restarts its victim once the victim has applied one to four heights (one per 200 ms of the
    delay past 50 ms) above the highest it had applied, across restarts, when the event before it
-   ended, or after 3 s when it has not, so a stalled node never hangs the run. The schedule then waits, for at most 3 s,
-   until the restarted node has recorded its new start, so the checks of that start (I10, I13)
-   see every restart, even one paced past the run's goal. The completion of all scheduled restarts
-   is the run's GST.
+   ended, or after 3 s when it has not, so a stalled node never hangs the run. The victim stays
+   stopped between its abort and its restart for a downtime the event draws from eight values,
+   each for one byte value in eight: 0 ms (an instant reboot), 50 ms and 100 ms (within one
+   leader timeout), 250 ms (one leader timeout), 500 ms (one certification timeout), 1000 ms
+   (several views), 2000 ms (one skip timeout) and 3000 ms (one term-stall timeout). The
+   tape-seeded restart stream gives each event three bytes: its delay, its victim and its
+   downtime. A failing run prints its drawn restart events beside its input. The schedule then
+   waits, for at most 3 s, until the restarted node has recorded its new start, so the checks of
+   that start (I10, I13) see every restart, even one paced past the run's goal. The completion of
+   all scheduled restarts is the run's GST.
    Every run reports how many of its restarts met a victim with state from its current start: it
    had been delivered a block above genesis (applied or still in flight) or applied a height since
    that start, or that start chose peer state sync.
@@ -680,8 +686,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    started, so an in-flight sync is interrupted and resumed; below 28, at its handoff, its first
    applied height; from 28 on, once it has applied two to five heights, at most one fewer than
    the run requires (at once, during the sync, when the run requires one height). A stage the
-   joiner has not reached within 3 s crashes it where it is. The general restart schedule then
-   runs over every node, paced as in §7.2. The completion of all scheduled crashes is GST.
+   joiner has not reached within 3 s crashes it where it is. The joiner's downtime is drawn from
+   the values of §7.2, from the restart stream before the general schedule's events. The general
+   restart schedule then runs over every node, paced as in §7.2. The completion of all scheduled
+   crashes is GST.
 4. **Post-GST recovery and measurement (Phase 2).** When `prune == None`, the driver enters
    `HealMode::Progress`: it waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
    per-node `max_applied` baselines, and requires every node (the joiner included) to reach
