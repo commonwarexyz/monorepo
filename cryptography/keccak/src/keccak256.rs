@@ -5,7 +5,8 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, StridedLayout, hash::hash_many_bytes, keccak256::Digest, strided, transcript,
+    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, keccak256::Digest, strided,
+    transcript,
 };
 use commonware_parallel::Strategy;
 use core::num::NonZeroUsize;
@@ -16,11 +17,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Keccak256(crate::Hasher);
 
-impl transcript::Hasher for Keccak256 {
-    fn snapshot(&self) -> [u8; 32] {
-        self.0.finalize_keccak256()
+impl SecretHasher for Keccak256 {
+    fn snapshot(&self) -> Self::Digest {
+        Digest(self.0.finalize_keccak256())
     }
+}
 
+impl transcript::Hasher for Keccak256 {
     fn noise(
         tag: u8,
         parent: &[u8; 32],
@@ -75,6 +78,7 @@ mod tests {
     #[test]
     fn matches_reference() {
         test::same_digest::<Keccak256, commonware_cryptography::Keccak256>();
+        test::secret_hasher::<Keccak256>();
         assert_eq!(Keccak256::strided_pair_layout(72), strided_layout(72, 2));
         test::hash_strided::<Keccak256>();
     }

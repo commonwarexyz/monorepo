@@ -77,11 +77,7 @@ use commonware_runtime::{
 use commonware_storage::{
     journal::{authenticated, contiguous::variable::Config as VConfig},
     merkle::mmb,
-    qmdb::{
-        any::batch::Slot,
-        current::Config as CurrentConfig,
-        floor::{Policy, Proportional},
-    },
+    qmdb::{any::batch::Slot, current::Config as CurrentConfig},
     translator::FourCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize};
@@ -439,8 +435,6 @@ fn main() {
                     write_keys.push(k);
                     storage_vals.push(v);
                 }
-                let n_writes = write_keys.len();
-                let n_deletes = storage_vals.iter().filter(|v| v.is_none()).count();
 
                 // Distinct touched keys (reads plus writes).
                 let mut touched: Vec<Key> = Vec::with_capacity(muts.reads.len() + write_keys.len());
@@ -453,7 +447,7 @@ fn main() {
                 total_reads += touched.len() as u64;
 
                 let rt = Instant::now();
-                if is_builder {
+                let applied = if is_builder {
                     // Builder (no access list): reads discovered serially during execution. Those
                     // reads of account keys double as the current records to overlay this block.
                     let acct_key_set: HashSet<Key> =
@@ -485,9 +479,11 @@ fn main() {
                     let m = wb.merkleize(&db).await.unwrap();
                     merkleize_ns += mt.elapsed().as_nanos();
                     let at = Instant::now();
+                    let applied = prefetch_floor.then(|| m.clone());
                     db = db.apply_batch(m).await.unwrap();
                     apply_ns += at.elapsed().as_nanos();
                     write_ns += wt.elapsed().as_nanos();
+                    applied
                 } else {
                     // Follower (full access list): prefetch read-only keys, then stage the write
                     // keys. Staging returns their current values, which the account writes are
@@ -516,27 +512,22 @@ fn main() {
                     let m = staged.merkleize(slots, Vec::new(), &db).await.unwrap();
                     merkleize_ns += mt.elapsed().as_nanos();
                     let at = Instant::now();
+                    let applied = prefetch_floor.then(|| m.clone());
                     db = db.apply_batch(m).await.unwrap();
                     apply_ns += at.elapsed().as_nanos();
                     write_ns += wt.elapsed().as_nanos();
-                }
+                    applied
+                };
 
                 // Warm the next block's floor raise while that block executes. Its writes are
-                // unknown until then, so assume this block's bound. Under `Proportional`, a raise
-                // reads at most the entries `limits` grants plus one operation per key its block
-                // writes, and a block makes inactive at most one operation per write plus one more
-                // per delete.
-                if prefetch_floor {
+                // unknown until then, so assume it appends as many operations as this block did.
+                if let Some(applied) = applied {
                     let wt = Instant::now();
                     if let Some(prev) = floor_warm.take() {
                         prev.await.unwrap();
                     }
                     warm_wait_ns += wt.elapsed().as_nanos();
-                    let limits = Policy::<mmb::Family, Key, Value>::limits(
-                        &Proportional,
-                        n_writes + n_deletes,
-                    );
-                    let warm = db.prefetch_floor(db.inactivity_floor(), limits.entries + n_writes);
+                    let warm = db.prefetch_child_floor(&applied);
                     floor_warm = Some(
                         ctx.child("floor_warm")
                             .spawn(move |_| async move { warm.await.unwrap() }),

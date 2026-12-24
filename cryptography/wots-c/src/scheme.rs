@@ -4,11 +4,12 @@ use alloc::{vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write, varint::UInt,
+    FixedArray, FixedSize, Read, ReadExt, Write,
+    varint::{MAX_U64_VARINT_SIZE, UInt},
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography::{Digest, DigestOf, Hasher, Secret, SecretHasher};
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
-use commonware_cryptography_keccak::{sha3_256, shake256};
+use commonware_cryptography_keccak::shake256;
 use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
@@ -18,6 +19,7 @@ use core::{
     marker::PhantomData,
     ops::Deref,
 };
+use private::HashSuite as _;
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
 use thiserror::Error;
@@ -73,23 +75,23 @@ pub enum Error {
 pub trait HashFamily:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedHash
 {
-    /// Stable identifier distinguishing this hash family in domain-separated transcripts.
-    const ID: u8;
+    /// The full digest supplies 32-byte tweaks even when chain nodes are shorter.
+    type Hasher: SecretHasher<Digest: FixedArray<32> + Zeroize>;
 }
 
 /// WOTS+C security and parameter profile.
 ///
-/// Sealed to [W512], [W256], [W256Balanced], [W16], [W256_192], and [W256_256].
+/// Sealed to [W2048], [W1024], [W512], [W256], [W256Balanced], [W16], [W256_192], and [W256_256].
 pub trait Parameters:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedParams
 {
     /// Node and hash output width in bytes (`16`, `24`, or `32`).
     const N: usize;
 
-    /// Winternitz parameter (`16`, `256`, or `512`).
+    /// Winternitz parameter (`16`, `256`, `512`, `1024`, or `2048`).
     const W: usize;
 
-    /// Number of hash chains (`14`, `16`, `24`, or `32`).
+    /// Number of hash chains (`11`, `12`, `14`, `16`, `24`, or `32`).
     const L: usize;
 
     /// Fixed target sum `S` of all `L` message digits.
@@ -111,10 +113,14 @@ pub trait Parameters:
 pub trait Variant:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedVariant
 {
-    /// Underlying hash family ([Blake3], [Sha256], or [Sha3]).
-    type Hash: HashFamily;
+    /// Full-width digest for messages, Merkle proofs and salt keys.
+    type Digest: Digest + FixedArray<32> + Zeroize;
 
-    /// Parameter profile ([W512], [W256], [W256Balanced], [W16], [W256_192], or [W256_256]).
+    /// Hasher selected by the [HashFamily].
+    type Hasher: SecretHasher<Digest = Self::Digest>;
+
+    /// Parameter profile ([W2048], [W1024], [W512], [W256], [W256Balanced], [W16], [W256_192],
+    /// or [W256_256]).
     type Params: Parameters;
 
     /// Node and hash output width in bytes.
@@ -140,29 +146,21 @@ pub trait Variant:
 }
 
 pub(crate) mod private {
-    use super::ChainJob;
+    use super::{ChainJob, DigestOf, HashFamily, Variant};
     use crate::simd::{Grind, MAX_N};
+    use commonware_cryptography::Hasher as _;
 
-    pub trait HashSuite: Copy + Send + Sync + 'static {
-        /// Hashes concatenated parts into a 32-byte digest.
-        fn hash_32(parts: &[&[u8]]) -> [u8; 32];
-
-        /// Hashes secret inputs to a 32-byte digest. Implementations with explicit state erasure
-        /// can clear the hasher here.
-        fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-            Self::hash_32(parts)
-        }
-
+    pub trait HashSuite: HashFamily {
         /// Hashes concatenated parts into `n <= 32` bytes.
         fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
-            let full = Self::hash_32(parts);
+            let full = Self::Hasher::hash(parts);
             let mut out = [0u8; MAX_N];
             out[..n].copy_from_slice(&full[..n]);
             out
         }
 
         /// Evaluates the single-salt message digest used during verification.
-        fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N];
+        fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N];
 
         /// Finds the first four-byte counter suffix that satisfies the digit constraints.
         fn grind_salt(input: Grind<'_>) -> (u32, [u8; MAX_N]);
@@ -170,8 +168,8 @@ pub(crate) mod private {
         /// Expands the framed key material into the concatenated starting nodes.
         fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]);
 
-        /// Advances independent chains in place. When recording a table, jobs occupy consecutive
-        /// columns for each word of a node.
+        /// Advances any number of independent chains in place, grouped as the suite sees fit. When
+        /// recording a table, jobs occupy consecutive columns for each word of a node.
         ///
         /// ```text
         ///   column(step, word) = (step * (n / 4) + word) * total_jobs
@@ -193,13 +191,17 @@ pub(crate) mod private {
     }
 
     pub trait SealedHash {
-        type Suite: HashSuite;
+        type Suite: HashSuite<Hasher = <Self as HashFamily>::Hasher>
+        where
+            Self: HashFamily;
     }
 
     pub trait SealedParams {}
 
     pub trait SealedVariant {
-        type Suite: HashSuite;
+        type Suite: HashSuite<Hasher = <Self as Variant>::Hasher>
+        where
+            Self: Variant;
     }
 }
 
@@ -208,19 +210,7 @@ pub(crate) mod private {
 pub struct Blake3;
 
 impl private::HashSuite for Blake3 {
-    fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        *commonware_cryptography_blake3::hash_parts(parts).as_bytes()
-    }
-
-    fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-        let mut h = Zeroizing::new(Blake3Hasher::new());
-        for part in parts {
-            h.update(part);
-        }
-        *h.finalize().as_bytes()
-    }
-
-    fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
+    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The low counter bits select one slot in a 64-byte keyed output block.
         //
         //     Node bytes   Block number   Byte offset
@@ -237,7 +227,7 @@ impl private::HashSuite for Blake3 {
         let mut block = [0; 64];
         block[64 - n..60].copy_from_slice(&salt[..n - 4]);
         block[60..].copy_from_slice(&number.to_le_bytes());
-        let mut reader = Blake3Hasher::new_keyed(base_key)
+        let mut reader = Blake3Hasher::new_keyed(&base_key.0)
             .update(&block)
             .finalize_xof();
         reader.set_position(u64::from(offset));
@@ -276,7 +266,7 @@ impl private::SealedHash for Blake3 {
     type Suite = Self;
 }
 impl HashFamily for Blake3 {
-    const ID: u8 = 0;
+    type Hasher = commonware_cryptography_blake3::Blake3;
 }
 
 /// SHA-256 with separate compression blocks for the key and the chain step.
@@ -284,19 +274,7 @@ impl HashFamily for Blake3 {
 pub struct Sha256;
 
 impl private::HashSuite for Sha256 {
-    fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        sha256::hash_parts(parts)
-    }
-
-    fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-        let mut h = Zeroizing::new(sha256::Hasher::new());
-        for part in parts {
-            h.update(part);
-        }
-        h.finalize()
-    }
-
-    fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
+    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The zero-padded key occupies the entire first block.
         Self::hash_n(&[base_key, &[0; 32], &salt[..n]], n)
     }
@@ -329,7 +307,7 @@ impl private::SealedHash for Sha256 {
     type Suite = Self;
 }
 impl HashFamily for Sha256 {
-    const ID: u8 = 1;
+    type Hasher = commonware_cryptography_sha2::Sha256;
 }
 
 /// SHA3-256 with SHAKE256 expansion of the secret chain starts.
@@ -337,11 +315,7 @@ impl HashFamily for Sha256 {
 pub struct Sha3;
 
 impl private::HashSuite for Sha3 {
-    fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        sha3_256(parts)
-    }
-
-    fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
+    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         Self::hash_n(&[base_key, &salt[..n]], n)
     }
 
@@ -362,7 +336,41 @@ impl private::SealedHash for Sha3 {
     type Suite = Self;
 }
 impl HashFamily for Sha3 {
-    const ID: u8 = 2;
+    type Hasher = commonware_cryptography_keccak::Sha3_256;
+}
+
+/// Eleven chains with 16-byte nodes give a 192-byte signature. The low 121 bits encode eleven
+/// eleven-bit digits. The top seven bits must be zero. The target sum of 13,300 leaves exactly
+/// 9,217 verification steps.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct W2048;
+
+impl private::SealedParams for W2048 {}
+impl Parameters for W2048 {
+    const N: usize = 16;
+    const W: usize = 2048;
+    const L: usize = 11;
+    const TARGET_SUM: u32 = 13_300;
+    type PublicKey = FixedBytes<16>;
+    type Signature = FixedBytes<192>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
+}
+
+/// Twelve chains with 16-byte nodes give a 208-byte signature. The low 120 bits encode twelve
+/// ten-bit digits. The top eight bits must be zero. The target sum of 7,200 leaves exactly 5,076
+/// verification steps.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct W1024;
+
+impl private::SealedParams for W1024 {}
+impl Parameters for W1024 {
+    const N: usize = 16;
+    const W: usize = 1024;
+    const L: usize = 12;
+    const TARGET_SUM: u32 = 7_200;
+    type PublicKey = FixedBytes<16>;
+    type Signature = FixedBytes<208>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Fourteen chains with 16-byte nodes give a 240-byte signature. The low 126 bits encode fourteen
@@ -470,12 +478,19 @@ impl<H: HashFamily, P: Parameters> private::SealedVariant for WotsC<H, P> {
 }
 
 impl<H: HashFamily, P: Parameters> Variant for WotsC<H, P> {
-    type Hash = H;
+    type Digest = DigestOf<H::Hasher>;
+    type Hasher = H::Hasher;
     type Params = P;
     type PublicKey = P::PublicKey;
     type Signature = P::Signature;
     type ChainedSignature = P::ChainedSignature;
 }
+
+/// BLAKE3 with the `W2048` profile.
+pub type WotsCBlake3W2048 = WotsC<Blake3, W2048>;
+
+/// BLAKE3 with the `W1024` profile.
+pub type WotsCBlake3W1024 = WotsC<Blake3, W1024>;
 
 /// BLAKE3 with the `W512` profile.
 pub type WotsCBlake3W512 = WotsC<Blake3, W512>;
@@ -495,6 +510,12 @@ pub type WotsCBlake3_192 = WotsC<Blake3, W256_192>;
 /// BLAKE3 with the `W256_256` profile.
 pub type WotsCBlake3_256 = WotsC<Blake3, W256_256>;
 
+/// SHA-256 with the `W2048` profile.
+pub type WotsCSha256W2048 = WotsC<Sha256, W2048>;
+
+/// SHA-256 with the `W1024` profile.
+pub type WotsCSha256W1024 = WotsC<Sha256, W1024>;
+
 /// SHA-256 with the `W512` profile.
 pub type WotsCSha256W512 = WotsC<Sha256, W512>;
 
@@ -512,6 +533,12 @@ pub type WotsCSha256_192 = WotsC<Sha256, W256_192>;
 
 /// SHA-256 with the `W256_256` profile.
 pub type WotsCSha256_256 = WotsC<Sha256, W256_256>;
+
+/// SHA3-256 with the `W2048` profile.
+pub type WotsCSha3W2048 = WotsC<Sha3, W2048>;
+
+/// SHA3-256 with the `W1024` profile.
+pub type WotsCSha3W1024 = WotsC<Sha3, W1024>;
 
 /// SHA3-256 with the `W512` profile.
 pub type WotsCSha3W512 = WotsC<Sha3, W512>;
@@ -532,8 +559,8 @@ pub type WotsCSha3_192 = WotsC<Sha3, W256_192>;
 pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 
 #[inline]
-pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u64) -> [u8; 32] {
-    S::hash_32(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()])
+fn derive_key_tweak<H: Hasher<Digest: FixedArray<32>>>(label: &Label, counter: u64) -> [u8; 32] {
+    H::hash(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()]).into()
 }
 
 fn derive_chain_starts<V: Variant>(
@@ -545,7 +572,7 @@ fn derive_chain_starts<V: Variant>(
     // Every suite expands the same fields in the same order.
     let mut buf = Zeroizing::new([0; MAX_L * MAX_N]);
     let nodes = &mut buf[..V::L * V::N];
-    <V::Suite as private::HashSuite>::expand_chain_starts(
+    V::Suite::expand_chain_starts(
         &[DOMAIN_CHAIN_START, seed, label, &counter.to_le_bytes()],
         nodes,
     );
@@ -556,39 +583,35 @@ fn derive_chain_starts<V: Variant>(
     }
 }
 
-/// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 512`).
+/// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 2048`).
 #[inline(always)]
 const fn chain_tweak(chain: usize, pos: u32) -> u32 {
     ((chain as u32) << 16) | pos
 }
 
 #[inline]
-pub(crate) fn hash_message_digest<S: private::HashSuite>(namespace: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut prefix = [0u8; 10];
+fn hash_message_digest<H: Hasher>(namespace: &[u8], msg: &[u8]) -> H::Digest {
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
-        10 - cursor.len()
+        MAX_U64_VARINT_SIZE - cursor.len()
     };
-    S::hash_32(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
+    H::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
 }
 
 #[inline]
-pub(crate) fn compute_base_key<S: private::HashSuite>(
-    label: &Label,
-    counter: u64,
-    msg_digest: &[u8; 32],
-) -> [u8; 32] {
-    S::hash_32(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
+fn compute_base_key<H: Hasher>(label: &Label, counter: u64, msg_digest: &H::Digest) -> H::Digest {
+    H::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
 }
 
 #[inline]
-fn compute_salt_key<S: private::HashSuite>(
+fn compute_salt_key<H: SecretHasher>(
     seed: &[u8; SEED_LEN],
     label: &Label,
     counter: u64,
-) -> [u8; 32] {
-    S::hash_secret_32(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
+) -> H::Digest {
+    H::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
 }
 
 /// Writes the message-specific salt and returns the chain positions it selects.
@@ -598,15 +621,15 @@ fn compute_salt_key<S: private::HashSuite>(
 ///         N - 4 bytes      |          4 bytes
 /// ```
 fn grind_salt<V: Variant>(
-    salt_key: &[u8; 32],
+    salt_key: &V::Digest,
     label: &Label,
     counter: u64,
-    msg_digest: &[u8; 32],
+    msg_digest: &V::Digest,
     salt: &mut [u8],
 ) -> [u16; MAX_L] {
     // The secret salt key prevents precomputing chain positions for chosen messages.
     let (prefix, suffix) = salt.split_at_mut(V::N - 4);
-    let mut full = <V::Suite as private::HashSuite>::hash_secret_32(&[
+    let mut full = V::Hasher::hash_secret(&[
         DOMAIN_SALT_PREFIX,
         salt_key,
         label,
@@ -617,9 +640,9 @@ fn grind_salt<V: Variant>(
     full.zeroize();
 
     // Find the first counter that satisfies the digit constraints.
-    let base_key = compute_base_key::<V::Suite>(label, counter, msg_digest);
-    let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(simd::Grind {
-        base_key: &base_key,
+    let base_key = compute_base_key::<V::Hasher>(label, counter, msg_digest);
+    let (ctr, digest) = V::Suite::grind_salt(simd::Grind {
+        base_key: &base_key.into(),
         salt_prefix: prefix,
         n: V::N,
         w: V::W,
@@ -648,7 +671,7 @@ pub(crate) fn hash_pk_from_tips<V: Variant>(
     for (i, tip) in tips.iter().enumerate().take(l) {
         flat[i * n..(i + 1) * n].copy_from_slice(&tip[..n]);
     }
-    let pk = <V::Suite as private::HashSuite>::hash_n(
+    let pk = V::Suite::hash_n(
         &[DOMAIN_PK, label, &counter.to_le_bytes(), &flat[..l * n]],
         n,
     );
@@ -756,7 +779,7 @@ impl<V: Variant> Signature<V> {
         namespace: &[u8],
         msg: &[u8],
     ) -> Option<PublicKey<V>> {
-        let msg_digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let msg_digest = hash_message_digest::<V::Hasher>(namespace, msg);
         self.recover_public_key_digest(label, counter, &msg_digest)
     }
 
@@ -764,7 +787,7 @@ impl<V: Variant> Signature<V> {
         &self,
         label: Label,
         counter: u64,
-        msg_digest: &[u8; 32],
+        msg_digest: &V::Digest,
     ) -> Option<PublicKey<V>> {
         recover_public_key_from_bytes::<V>(label, counter, msg_digest, self.as_ref())
     }
@@ -829,7 +852,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
 fn recover_public_key_from_bytes<V: Variant>(
     label: Label,
     counter: u64,
-    msg_digest: &[u8; 32],
+    msg_digest: &V::Digest,
     signature: &[u8],
 ) -> Option<PublicKey<V>> {
     let n = V::N;
@@ -838,15 +861,15 @@ fn recover_public_key_from_bytes<V: Variant>(
     let w = V::W;
 
     // Check the salt and digit constraints before evaluating the chains.
-    let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
-    let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
+    let base_key = compute_base_key::<V::Hasher>(&label, counter, msg_digest);
+    let digest = V::Suite::salt_hash(&base_key, salt, n);
     let mut digits = [0u16; MAX_L];
     if extract_digits(&digest, n, w, &mut digits[..l]) != Some(V::TARGET_SUM) {
         return None;
     }
 
     // Continue each supplied node from its public digit to the chain tip.
-    let key = derive_key_tweak::<V::Suite>(&label, counter);
+    let key = derive_key_tweak::<V::Hasher>(&label, counter);
     let mut jobs = [ChainJob {
         key,
         val: [0u8; MAX_N],
@@ -864,7 +887,7 @@ fn recover_public_key_from_bytes<V: Variant>(
             steps: (w as u32 - 1) - d,
         };
     }
-    <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
+    V::Suite::run_chains(&mut jobs[..l], n, None);
 
     // The candidate key commits to every tip, even for chains with no remaining steps.
     let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -980,7 +1003,7 @@ pub struct PreparedKey<V: Variant> {
     #[zeroize(skip)]
     public_key: PublicKey<V>,
     /// Secret salt derivation key for this counter.
-    salt_key: [u8; 32],
+    salt_key: V::Digest,
     /// Each row holds one word from the same position in all chains.
     ///
     /// ```text
@@ -1013,7 +1036,7 @@ impl<V: Variant> PreparedKey<V> {
         }
 
         // The public tweak is common to all chains. Each chain starts from a separate secret node.
-        let key = derive_key_tweak::<V::Suite>(&label, counter);
+        let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
 
@@ -1033,7 +1056,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, Some((&mut table, l)));
+        V::Suite::run_chains(&mut jobs[..l], n, Some((&mut table, l)));
 
         // Commit the tips and derive the salt key for the same counter.
         let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -1046,7 +1069,7 @@ impl<V: Variant> PreparedKey<V> {
             label,
             counter,
             public_key,
-            salt_key: compute_salt_key::<V::Suite>(seed, &label, counter),
+            salt_key: compute_salt_key::<V::Hasher>(seed, &label, counter),
             table,
         }
     }
@@ -1072,8 +1095,8 @@ impl<V: Variant> PreparedKey<V> {
         }
 
         // Derive independent chain starts for the two counters.
-        let key0 = derive_key_tweak::<V::Suite>(&label, c0);
-        let key1 = derive_key_tweak::<V::Suite>(&label, c1);
+        let key0 = derive_key_tweak::<V::Hasher>(&label, c0);
+        let key1 = derive_key_tweak::<V::Hasher>(&label, c1);
         let mut s0 = [[0u8; MAX_N]; MAX_L];
         let mut s1 = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, c0, &mut s0);
@@ -1108,7 +1131,7 @@ impl<V: Variant> PreparedKey<V> {
         }
         s0.zeroize();
         s1.zeroize();
-        <V::Suite as private::HashSuite>::run_two_keys_16(&mut j0, &mut j1, &mut tbl0, &mut tbl1);
+        V::Suite::run_two_keys_16(&mut j0, &mut j1, &mut tbl0, &mut tbl1);
 
         // Commit the two sets of tips under their respective counters.
         let mut tips0 = [[0u8; MAX_N]; 16];
@@ -1124,14 +1147,14 @@ impl<V: Variant> PreparedKey<V> {
                 label,
                 counter: c0,
                 public_key: pk0,
-                salt_key: compute_salt_key::<V::Suite>(seed, &label, c0),
+                salt_key: compute_salt_key::<V::Hasher>(seed, &label, c0),
                 table: tbl0,
             },
             Self {
                 label,
                 counter: c1,
                 public_key: pk1,
-                salt_key: compute_salt_key::<V::Suite>(seed, &label, c1),
+                salt_key: compute_salt_key::<V::Hasher>(seed, &label, c1),
                 table: tbl1,
             },
         )
@@ -1143,7 +1166,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let w = V::W;
 
-        let key = derive_key_tweak::<V::Suite>(&label, counter);
+        let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
 
@@ -1163,7 +1186,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
+        V::Suite::run_chains(&mut jobs[..l], n, None);
 
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for i in 0..l {
@@ -1189,7 +1212,7 @@ impl<V: Variant> PreparedKey<V> {
         let mut starts = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
             let counter = start_counter + k as u64;
-            let key = derive_key_tweak::<V::Suite>(&label, counter);
+            let key = derive_key_tweak::<V::Hasher>(&label, counter);
             derive_chain_starts::<V>(seed, &label, counter, &mut starts);
             for (i, &start) in starts.iter().enumerate().take(l) {
                 jobs.push(ChainJob {
@@ -1202,10 +1225,7 @@ impl<V: Variant> PreparedKey<V> {
         }
         starts.zeroize();
 
-        // Equal-length chains can run in independent groups with stack-only schedules.
-        for batch in jobs.chunks_mut(simd::KEYGEN_BATCH_CHAINS) {
-            <V::Suite as private::HashSuite>::run_chains(batch, n, None);
-        }
+        V::Suite::run_chains(&mut jobs, n, None);
 
         // Separate the tips by key before hashing them with their counter.
         let mut pks = Vec::with_capacity(count);
@@ -1247,7 +1267,7 @@ impl<V: Variant> PreparedKey<V> {
     /// ```
     pub fn sign(self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         // Bind the namespace and message before deriving the salt.
-        let digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let digest = hash_message_digest::<V::Hasher>(namespace, msg);
         let mut buf = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut buf[..V::Signature::SIZE];
         self.write_signature(&digest, signature);
@@ -1255,7 +1275,7 @@ impl<V: Variant> PreparedKey<V> {
             .expect("constructed signature must match variant size")
     }
 
-    fn write_signature(&self, msg_digest: &[u8; 32], dst: &mut [u8]) {
+    fn write_signature(&self, msg_digest: &V::Digest, dst: &mut [u8]) {
         // Standalone and chained signatures use the same salt and node layout.
         let n = V::N;
         let (salt, nodes) = dst.split_at_mut(n);
@@ -1284,7 +1304,7 @@ impl<V: Variant> PreparedKey<V> {
         namespace: &[u8],
         msg: &[u8],
     ) -> Signature<V> {
-        let msg_digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let msg_digest = hash_message_digest::<V::Hasher>(namespace, msg);
         Self::sign_stateless_digest(seed, label, counter, &msg_digest)
     }
 
@@ -1292,7 +1312,7 @@ impl<V: Variant> PreparedKey<V> {
         seed: &[u8; SEED_LEN],
         label: Label,
         counter: u64,
-        msg_digest: &[u8; 32],
+        msg_digest: &V::Digest,
     ) -> Signature<V> {
         let n = V::N;
         let l = V::L;
@@ -1300,11 +1320,11 @@ impl<V: Variant> PreparedKey<V> {
         // Use the same salt search as a prepared key.
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut sig_bytes[..V::Signature::SIZE];
-        let salt_key = Zeroizing::new(compute_salt_key::<V::Suite>(seed, &label, counter));
+        let salt_key = Zeroizing::new(compute_salt_key::<V::Hasher>(seed, &label, counter));
         let digits = grind_salt::<V>(&salt_key, &label, counter, msg_digest, &mut signature[..n]);
 
         // Advance each chain only as far as its selected digit.
-        let key = derive_key_tweak::<V::Suite>(&label, counter);
+        let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
         let mut jobs = [ChainJob {
@@ -1322,7 +1342,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
+        V::Suite::run_chains(&mut jobs[..l], n, None);
 
         // Append the selected nodes in chain order.
         for i in 0..l {
@@ -1337,7 +1357,7 @@ impl<V: Variant> PreparedKey<V> {
 /// Recovers one candidate key per signature. Only signatures with valid digits enter the shared
 /// batch. Rejected signatures retain their positions in the result as `None`.
 pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
-    items: &[(Label, u64, [u8; 32], &Signature<V>)],
+    items: &[(Label, u64, V::Digest, &Signature<V>)],
 ) -> Vec<Option<PublicKey<V>>> {
     let n = V::N;
     let l = V::L;
@@ -1350,14 +1370,14 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
     for (idx, (label, counter, msg_digest, sig)) in items.iter().enumerate() {
         let raw = sig.as_ref();
         let salt = &raw[..n];
-        let base_key = compute_base_key::<V::Suite>(label, *counter, msg_digest);
-        let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
+        let base_key = compute_base_key::<V::Hasher>(label, *counter, msg_digest);
+        let digest = V::Suite::salt_hash(&base_key, salt, n);
         let mut digits = [0u16; MAX_L];
         if extract_digits(&digest, n, w, &mut digits[..l]) != Some(V::TARGET_SUM) {
             continue;
         }
         valid_indices.push(idx);
-        let key = derive_key_tweak::<V::Suite>(label, *counter);
+        let key = derive_key_tweak::<V::Hasher>(label, *counter);
         for i in 0..l {
             let d = u32::from(digits[i]);
             let mut val = [0u8; MAX_N];
@@ -1371,7 +1391,7 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
         }
     }
 
-    <V::Suite as private::HashSuite>::run_chains(&mut jobs, n, None);
+    V::Suite::run_chains(&mut jobs, n, None);
 
     // Scatter the recovered keys back into input order. Invalid salts stay empty.
     let mut out = vec![None; items.len()];
@@ -1406,13 +1426,13 @@ pub struct BatchItem<'a, V: Variant> {
 /// Checks the signatures in a batch and returns one verdict per input in the same order.
 pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
     // Reduce each variable-length message to its framed digest.
-    let prepared: Vec<(Label, u64, [u8; 32], &Signature<V>)> = items
+    let prepared: Vec<_> = items
         .iter()
         .map(|item| {
             (
                 item.label,
                 item.counter,
-                hash_message_digest::<V::Suite>(item.namespace, item.message),
+                hash_message_digest::<V::Hasher>(item.namespace, item.message),
                 item.signature,
             )
         })
@@ -1432,17 +1452,17 @@ fn chained_digest_parts<V: Variant>(
     next_pk: &PublicKey<V>,
     namespace: &[u8],
     parts: &[&[u8]],
-) -> [u8; 32] {
+) -> V::Digest {
     // Hash the concatenated payload independently of its segmentation, then bind the digest to the
     // namespace and next key.
-    let msg_hash = <V::Suite as private::HashSuite>::hash_32(parts);
-    let mut prefix = [0u8; 10];
+    let msg_hash = V::Hasher::hash(parts);
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
-        10 - cursor.len()
+        MAX_U64_VARINT_SIZE - cursor.len()
     };
-    <V::Suite as private::HashSuite>::hash_32(&[
+    V::Hasher::hash(&[
         DOMAIN_CHAINED_MSG,
         next_pk.as_ref(),
         &prefix[..prefix_len],
@@ -1715,6 +1735,18 @@ macro_rules! impl_fixed_array {
 }
 
 impl_fixed_array!(
+    PublicKey<WotsCBlake3W2048>,
+    Signature<WotsCBlake3W2048>,
+    PublicKey<WotsCBlake3W1024>,
+    Signature<WotsCBlake3W1024>,
+    PublicKey<WotsCSha256W2048>,
+    Signature<WotsCSha256W2048>,
+    PublicKey<WotsCSha256W1024>,
+    Signature<WotsCSha256W1024>,
+    PublicKey<WotsCSha3W2048>,
+    Signature<WotsCSha3W2048>,
+    PublicKey<WotsCSha3W1024>,
+    Signature<WotsCSha3W1024>,
     PublicKey<WotsCBlake3W512>,
     Signature<WotsCBlake3W512>,
     PublicKey<WotsCSha256W512>,
@@ -1774,6 +1806,8 @@ mod tests {
     const MSG: &[u8] = b"hello post-quantum world";
 
     #[rstest]
+    #[case::w2048(PhantomData::<WotsCBlake3W2048>)]
+    #[case::w1024(PhantomData::<WotsCBlake3W1024>)]
     #[case::w512(PhantomData::<WotsCBlake3W512>)]
     #[case::w256(PhantomData::<WotsCBlake3W256>)]
     #[case::w16(PhantomData::<WotsCBlake3W16>)]
@@ -1799,51 +1833,62 @@ mod tests {
     }
 
     #[rstest]
-    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
-    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
-    #[case::sha3_w512(PhantomData::<WotsCSha3W512>)]
-    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
-    #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>)]
-    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
-    #[case::blake3_192(PhantomData::<WotsCBlake3_192>)]
-    #[case::blake3_256(PhantomData::<WotsCBlake3_256>)]
-    #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
-    #[case::sha256_w256_bal(PhantomData::<WotsCSha256W256Balanced>)]
-    #[case::sha256_w16(PhantomData::<WotsCSha256W16>)]
-    #[case::sha256_192(PhantomData::<WotsCSha256_192>)]
-    #[case::sha256_256(PhantomData::<WotsCSha256_256>)]
-    #[case::sha3_w256(PhantomData::<WotsCSha3W256>)]
-    #[case::sha3_w256_bal(PhantomData::<WotsCSha3W256Balanced>)]
-    #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
-    #[case::sha3_192(PhantomData::<WotsCSha3_192>)]
-    #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
-    fn sign_verify_and_stateless_equivalence<V: Variant>(#[case] _v: PhantomData<V>) {
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>, MSG)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>, MSG)]
+    #[case::sha256_w2048(PhantomData::<WotsCSha256W2048>, MSG)]
+    #[case::sha256_w1024(PhantomData::<WotsCSha256W1024>, MSG)]
+    #[case::sha3_w2048(PhantomData::<WotsCSha3W2048>, b"sha3-msg-26")]
+    #[case::sha3_w1024(PhantomData::<WotsCSha3W1024>, b"sha3-msg-26")]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>, MSG)]
+    #[case::sha256_w512(PhantomData::<WotsCSha256W512>, MSG)]
+    #[case::sha3_w512(PhantomData::<WotsCSha3W512>, MSG)]
+    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>, MSG)]
+    #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>, MSG)]
+    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>, MSG)]
+    #[case::blake3_192(PhantomData::<WotsCBlake3_192>, MSG)]
+    #[case::blake3_256(PhantomData::<WotsCBlake3_256>, MSG)]
+    #[case::sha256_w256(PhantomData::<WotsCSha256W256>, MSG)]
+    #[case::sha256_w256_bal(PhantomData::<WotsCSha256W256Balanced>, MSG)]
+    #[case::sha256_w16(PhantomData::<WotsCSha256W16>, MSG)]
+    #[case::sha256_192(PhantomData::<WotsCSha256_192>, MSG)]
+    #[case::sha256_256(PhantomData::<WotsCSha256_256>, MSG)]
+    #[case::sha3_w256(PhantomData::<WotsCSha3W256>, MSG)]
+    #[case::sha3_w256_bal(PhantomData::<WotsCSha3W256Balanced>, MSG)]
+    #[case::sha3_w16(PhantomData::<WotsCSha3W16>, MSG)]
+    #[case::sha3_192(PhantomData::<WotsCSha3_192>, MSG)]
+    #[case::sha3_256(PhantomData::<WotsCSha3_256>, MSG)]
+    fn sign_verify_and_stateless_equivalence<V: Variant>(
+        #[case] _v: PhantomData<V>,
+        #[case] msg: &[u8],
+    ) {
         // Generating the public key alone must agree with building the entire lookup table.
         let prepared = PreparedKey::<V>::generate(&SEED, LABEL, 7);
         let pk_only = PreparedKey::<V>::public_key_only(&SEED, LABEL, 7);
         assert_eq!(prepared.public_key(), pk_only);
 
         // The signature must be identical with or without precomputation.
-        let sig = prepared.sign(NS, MSG);
-        let sig_stateless = PreparedKey::<V>::sign_stateless(&SEED, LABEL, 7, NS, MSG);
+        let sig = prepared.sign(NS, msg);
+        let sig_stateless = PreparedKey::<V>::sign_stateless(&SEED, LABEL, 7, NS, msg);
         assert_eq!(sig, sig_stateless);
-        assert!(pk_only.verify(LABEL, 7, NS, MSG, &sig));
+        assert!(pk_only.verify(LABEL, 7, NS, msg, &sig));
 
         // The signature binds its namespace, message, counter and label.
-        assert!(!pk_only.verify(LABEL, 7, b"other", MSG, &sig));
+        assert!(!pk_only.verify(LABEL, 7, b"other", msg, &sig));
         assert!(!pk_only.verify(LABEL, 7, NS, b"other", &sig));
-        assert!(!pk_only.verify(LABEL, 8, NS, MSG, &sig));
-        assert!(!pk_only.verify([0x33u8; LABEL_LEN], 7, NS, MSG, &sig));
+        assert!(!pk_only.verify(LABEL, 8, NS, msg, &sig));
+        assert!(!pk_only.verify([0x33u8; LABEL_LEN], 7, NS, msg, &sig));
 
         // A modified node can decode but must fail verification.
         let mut raw = sig.encode().to_vec();
         let mid = raw.len() / 2;
         raw[mid] ^= 1;
         let bad = Signature::<V>::decode(Copying(raw.as_slice())).unwrap();
-        assert!(!pk_only.verify(LABEL, 7, NS, MSG, &bad));
+        assert!(!pk_only.verify(LABEL, 7, NS, msg, &bad));
     }
 
     #[rstest]
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>, None)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>, None)]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>, None)]
     #[case::sha256_w512(
         PhantomData::<WotsCSha256W512>,
@@ -1910,6 +1955,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case::blake3_w2048(PhantomData::<WotsCBlake3W2048>)]
+    #[case::blake3_w1024(PhantomData::<WotsCBlake3W1024>)]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
     #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>)]
@@ -1973,6 +2020,17 @@ mod tests {
             // Replay of the same signature fails at the new counter.
             assert!(!verifier.verify(NS, &msg, &sig));
         }
+    }
+
+    #[rstest]
+    #[case::blake3(PhantomData::<WotsCBlake3W16>)]
+    #[case::sha256(PhantomData::<WotsCSha256W16>)]
+    #[case::sha3(PhantomData::<WotsCSha3W16>)]
+    fn prepared_key_wipes_salt_key<V: Variant>(#[case] _v: PhantomData<V>) {
+        let mut key = PreparedKey::<V>::generate(&SEED, LABEL, 7);
+        assert_ne!(key.salt_key, V::Digest::EMPTY);
+        key.zeroize();
+        assert_eq!(key.salt_key, V::Digest::EMPTY);
     }
 
     #[test]
@@ -2056,6 +2114,12 @@ mod tests {
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
+            CodecConformance<PublicKey<WotsCBlake3W2048>> => 64,
+            CodecConformance<Signature<WotsCBlake3W2048>> => 64,
+            CodecConformance<ChainedSignature<WotsCBlake3W2048>> => 64,
+            CodecConformance<PublicKey<WotsCBlake3W1024>> => 64,
+            CodecConformance<Signature<WotsCBlake3W1024>> => 64,
+            CodecConformance<ChainedSignature<WotsCBlake3W1024>> => 64,
             CodecConformance<PublicKey<WotsCBlake3W512>> => 64,
             CodecConformance<Signature<WotsCBlake3W512>> => 64,
             CodecConformance<ChainedSignature<WotsCBlake3W512>> => 64,

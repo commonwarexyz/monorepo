@@ -109,7 +109,7 @@ use commonware_runtime::{
     buffer::paged::{CacheRef, Replay as BlobReplay, Sealed, Writer},
 };
 use commonware_utils::radix::Map;
-use std::{collections::VecDeque, num::NonZeroUsize};
+use std::{collections::VecDeque, num::NonZeroUsize, ops::Range};
 use tracing::{trace, warn};
 
 // Cap eager reservations from iterator hints. Larger batches grow as needed.
@@ -624,6 +624,8 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
     /// Appends an item to `Journal` in a given `section`, returning the offset
     /// where the item was written and the size of the item (which may differ
     /// from the raw encoded size if compression is enabled).
+    ///
+    /// The item's frame ends at the section's new [Self::size].
     pub async fn append(mut self, section: u64, item: &V) -> Result<(Self, u64, u32), Error> {
         let (offset, item_len) = self.0.append(section, item).await?;
         Ok((self, offset, item_len))
@@ -875,14 +877,16 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     /// Errors while mutating storage to repair a section end the replay. Dropping a pending call
     /// also ends it. The next call returns [Error::ReplayInterrupted] and [Self::finish] fails.
     pub async fn next(&mut self) -> Option<Result<(u64, u64, u32, V), Error>> {
-        self.next_as::<V>(|cfg| cfg).await
+        let result = self.next_as::<V>(|cfg| cfg).await?;
+        Some(result.map(|(section, frame, size, item)| (section, frame.start, size, item)))
     }
 
     /// Read a projection of one complete frame under the same recovery rules as [Self::next].
+    /// Returns the frame's byte range in its section in place of its offset.
     pub(crate) async fn next_as<T: Read>(
         &mut self,
         config: impl FnOnce(&V::Cfg) -> &T::Cfg,
-    ) -> Option<Result<(u64, u64, u32, T), Error>> {
+    ) -> Option<Result<(u64, Range<u64>, u32, T), Error>> {
         if self.in_progress {
             self.in_progress = false;
             self.repairing = false;
@@ -900,7 +904,7 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     async fn next_inner<T: Read>(
         &mut self,
         config: impl FnOnce(&V::Cfg) -> &T::Cfg,
-    ) -> Option<Result<(u64, u64, u32, T), Error>> {
+    ) -> Option<Result<(u64, Range<u64>, u32, T), Error>> {
         // A failed storage repair may have dropped its writer. Stop after its error.
         if self.repairing {
             self.repairing = false;
@@ -996,7 +1000,7 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
                     current.offset = next_offset;
                     return Some(Ok((
                         current.section,
-                        item_offset,
+                        item_offset..next_offset,
                         item_size as u32,
                         decoded,
                     )));
@@ -1012,7 +1016,7 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     }
 
     /// Records a yielded error, which is fatal to the journal.
-    const fn fail<T>(&mut self, err: Error) -> Option<Result<(u64, u64, u32, T), Error>> {
+    const fn fail<T>(&mut self, err: Error) -> Option<Result<T, Error>> {
         self.errored = true;
         Some(Err(err))
     }
@@ -1056,7 +1060,7 @@ mod tests {
         },
     };
     use commonware_utils::{NZU16, NZUsize, probability};
-    use std::{num::NonZeroU16, ops::Range};
+    use std::num::NonZeroU16;
 
     impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         /// Append raw bytes, which need not form a valid frame, to `section`.
@@ -3885,6 +3889,48 @@ mod tests {
             journal = replay.finish().unwrap();
             assert_eq!(journal.get(1, fallback_offset).await.unwrap(), fallback);
             journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Replay reports the frames that the section's size delimits after each append.
+    #[rstest::rstest]
+    #[test_traced]
+    fn test_replay_reports_appended_frames(#[values(None, Some(1))] compression: Option<u8>) {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                partition: "frames".into(),
+                compression,
+                codec_config: ((0..).into(), ()),
+                page_cache: CacheRef::new(NZU16!(64), PAGE_CACHE_SIZE),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(64),
+            };
+            let mut journal: Journal<_, Vec<u8>> = init_journal(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+
+            // Use items with one-byte and two-byte length prefixes.
+            let mut frames = Vec::new();
+            for len in [0, 100, 200, 1] {
+                let item: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+                let offset;
+                (journal, offset, _) = journal.append(1, &item).await.unwrap();
+                frames.push(offset..journal.size(1).unwrap());
+            }
+            assert!(frames.is_sorted_by(|a, b| a.end == b.start));
+            drop(journal.sync(1).await.unwrap());
+
+            // Replay finds the same frames from the stored bytes.
+            let mut replay =
+                Journal::<_, Vec<u8>>::init(context.child("reopen"), cfg, ReadOptions::default())
+                    .await
+                    .unwrap();
+            for expected in frames {
+                let result = replay.next_as::<Vec<u8>>(|cfg| cfg).await.unwrap();
+                let (section, frame, _, _) = result.unwrap();
+                assert_eq!((section, frame), (1, expected));
+            }
+            assert!(replay.next().await.is_none());
         });
     }
 

@@ -4,7 +4,7 @@ use super::*;
 
 fn ordinary_signatures_are_role_and_domain_bound<S: Suite>()
 where
-    S::Da: certificate::Scheme<Signature = OrdinarySignature<S>>,
+    S::Da: certificate::Signer<Signature = OrdinarySignature<S>>,
 {
     let fixture = Fixture::<S>::new();
     let mut rng = test_rng();

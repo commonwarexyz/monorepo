@@ -1,6 +1,8 @@
 //! This module exports the [`Lazy`] type.
 
-use crate::{Buf, BufsMut, Decode, Encode, EncodeSize, FixedSize, Read, Viewing, Write};
+use crate::{
+    Buf, BufsMut, Decode, Encode, EncodeSize, Read, ReadSize, Viewing, Write, util::at_least,
+};
 use bytes::{Buf as _, Bytes};
 use core::hash::Hash;
 #[cfg(feature = "std")]
@@ -67,8 +69,9 @@ use std::sync::OnceLock;
 ///
 /// ## Traits
 ///
-/// [`Lazy`] can be serialized and deserialized, implementing [`Read`], [`Write`],
-/// and [`EncodeSize`], based on the underlying implementation of `T`.
+/// [`Read`] uses [`ReadSize`] to retain one complete encoding. An invalid size prefix or a
+/// truncated value fails the read. If the contents are invalid, [`Self::get`] returns `None`.
+/// With `std`, decoding happens on first access. Without `std`, the read caches the result.
 ///
 /// Furthermore, we implement [`Eq`], [`Ord`], [`Hash`] based on the implementation
 /// of `T` as well. These methods will force deserialization of the value, except that
@@ -184,11 +187,7 @@ impl<T: Read + Encode> From<T> for Lazy<T> {
     }
 }
 
-// # Implementing Codec.
-//
-// The strategy here is that for writing, we use the underlying bytes stored
-// in the value, and for reading, we rely on the type having a fixed size.
-
+// Deferred and pre-encoded values keep their original bytes for sizing and writing.
 impl<T: Read + EncodeSize> EncodeSize for Lazy<T> {
     fn encode_size(&self) -> usize {
         match &self.inner {
@@ -236,16 +235,13 @@ impl<T: Read + Write> Write for Lazy<T> {
     }
 }
 
-impl<T: Read + FixedSize> Read for Lazy<T> {
+impl<T: ReadSize> Read for Lazy<T> {
     type Cfg = T::Cfg;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, crate::Error> {
-        // In this case, we can be a bit more helpful, and fail earlier, rather
-        // than deferring this error until later.
-        if buf.remaining() < T::SIZE {
-            return Err(crate::Error::EndOfBuffer);
-        }
-        Ok(Self::deferred(&mut buf.take(T::SIZE), cfg.clone()))
+        let len = T::peek_size(buf, cfg)?;
+        at_least(buf, len)?;
+        Ok(Self::deferred(&mut buf.take(len), cfg.clone()))
     }
 }
 
@@ -384,8 +380,11 @@ mod test {
         Lazy,
         fuzz::{Plan, Small},
     };
-    use crate::{Copying, Decode, Encode, EncodeSize, Write, types::tests::TrackingWriteBuf};
-    use bytes::Bytes;
+    use crate::{
+        Buf, Copying, Decode, Encode, EncodeSize, Error, Read, ReadExt, ReadSize, Write,
+        types::tests::TrackingWriteBuf,
+    };
+    use bytes::{Buf as _, Bytes};
     use commonware_invariants::minifuzz;
 
     #[test]
@@ -396,6 +395,58 @@ mod test {
                 u.arbitrary::<Plan>()?.run();
                 Ok(())
             });
+    }
+
+    struct Tagged(Option<Small>);
+
+    impl Read for Tagged {
+        type Cfg = ();
+
+        fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+            Option::read(buf).map(Self)
+        }
+    }
+
+    impl ReadSize for Tagged {
+        fn peek_size(buf: &impl Buf, _: &()) -> Result<usize, Error> {
+            match buf.chunk().first() {
+                Some(0) => Ok(1),
+                Some(1) => Ok(2),
+                Some(_) => Err(Error::InvalidBool),
+                None => Err(Error::EndOfBuffer),
+            }
+        }
+    }
+
+    #[test]
+    fn test_lazy_variable_fields() {
+        // The first tag and its payload can live in separate chunks.
+        //
+        //   Some(7)   None   Some(invalid)   next field
+        //   01 | 07    00      01 ff            2a
+        let mut buf = Bytes::from_static(&[1]).chain(Bytes::from_static(&[7, 0, 1, 255, 42]));
+        let first = Lazy::<Tagged>::read(&mut buf).unwrap();
+        let second = Lazy::<Tagged>::read(&mut buf).unwrap();
+        let third = Lazy::<Tagged>::read(&mut buf).unwrap();
+        assert_eq!(u8::read(&mut buf).unwrap(), 42);
+
+        // The tag determines the boundary even when the contents are invalid.
+        #[cfg(feature = "std")]
+        assert!(
+            matches!(&first.inner, super::Inner::Deferred { value, .. } if value.get().is_none())
+        );
+        assert_eq!(first.get().unwrap().0, Some(Small(7)));
+        assert_eq!(second.get().unwrap().0, None);
+        assert!(third.get().is_none());
+    }
+
+    #[test]
+    fn test_lazy_rejects_incomplete_or_unknown_tags_without_advancing() {
+        for bytes in [&[][..], &[1], &[2]] {
+            let mut buf = Copying(bytes);
+            assert!(Lazy::<Tagged>::read(&mut buf).is_err());
+            assert_eq!(buf.remaining(), bytes.len());
+        }
     }
 
     #[cfg(feature = "std")]
