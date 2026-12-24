@@ -2794,7 +2794,7 @@ mod tests {
 
     /// Runs `ops` and a graceful restart, with the storage losing the
     /// finalized blocks below `plant` during the restart.
-    fn floor_prune_run(mut ops: Vec<StoreOp>, plant: Option<Height>) {
+    fn floor_prune_run(mut ops: Vec<StoreOp>, plant: Option<Height>) -> Vec<StoreEvent> {
         ops.push(StoreOp::Restart { abrupt: false });
         run_store(
             MarshalActorStoreInput {
@@ -2806,7 +2806,8 @@ mod tests {
                 prune_on_restart: plant,
                 ..StoreHooks::default()
             },
-        );
+        )
+        .0
     }
 
     /// Delivers heights 1 to 5, then installs a floor at 12, whose prune
@@ -2828,29 +2829,53 @@ mod tests {
         floor_prune_run(installed_floor_ops(), None);
     }
 
-    /// Finalizes heights 1 to 12 and then sets a floor at 11: the actor has
-    /// handed and processed the anchor by then, so it finds the floor stale.
+    /// Items per section of the actor's archives: a prune below this height
+    /// removes the first section and nothing above it.
+    const SECTION_ITEMS: u8 = 10;
+
+    /// Finalizes heights 1 to 12 while the application holds every block and
+    /// acknowledges them one settle period apart, so the actor has processed
+    /// height 12 before a floor at 11 arrives and finds that floor stale. The
+    /// floor's parent is at the section boundary.
     fn stale_floor_ops() -> Vec<StoreOp> {
         let mut ops = seeds(0..=11);
+        ops.push(StoreOp::HoldAcks { hold: true });
         ops.extend(finalizations(0..=11));
+        ops.push(StoreOp::ObserveApplication);
+        ops.push(StoreOp::AckBlocks { count: 16 });
+        ops.push(StoreOp::HoldAcks { hold: false });
+        ops.push(StoreOp::ObserveApplication);
         ops.push(StoreOp::SetFloor {
-            block_idx: 10,
+            block_idx: SECTION_ITEMS,
             late_round: false,
         });
         ops
     }
 
+    /// The actor prunes nothing for the stale floor, so the restart checks the
+    /// delivered blocks below the floor's parent.
     #[test]
     fn store_bracket_checks_blocks_below_a_stale_floor() {
-        floor_prune_run(stale_floor_ops(), None);
+        let events = floor_prune_run(stale_floor_ops(), None);
+        let rows = restarts(&events);
+        let (_, _, _, survived) = rows.last().expect("the run restarts");
+        assert!(
+            survived
+                .iter()
+                .any(|height| *height < u64::from(SECTION_ITEMS)),
+            "{rows:?}"
+        );
     }
 
-    /// Planted fault: the storage loses the blocks below the stale floor's
-    /// parent, which the actor never pruned.
+    /// Planted fault: the storage loses the first archive section, the blocks
+    /// below the stale floor's parent, which the actor never pruned.
     #[test]
     #[should_panic(expected = "Invariant violation: the restarted store actor lost the block")]
     fn store_bracket_rejects_a_block_lost_below_a_stale_floor() {
-        floor_prune_run(stale_floor_ops(), Some(Height::new(10)));
+        floor_prune_run(
+            stale_floor_ops(),
+            Some(Height::new(u64::from(SECTION_ITEMS))),
+        );
     }
 
     /// Delivers heights 1 to 5, then sets a floor at 12 whose anchor block

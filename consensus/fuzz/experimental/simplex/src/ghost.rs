@@ -1175,6 +1175,14 @@ mod tests {
         assert!(!message.contains("current=0}"), "{message}");
     }
 
+    /// A full ghost (plans 0 and 8) equivocates, and every honest engine
+    /// blocks it. A silent ghost (plans 4 and 12) has no vote of its own in
+    /// cluster 1, so its copies are its only votes there: they conflict with
+    /// nothing, and honest engines record its finalize votes for payloads only
+    /// cluster 2 certified. A full ghost's own finalize and its copy race to
+    /// each honest engine, held or free, and the engine records whichever
+    /// arrives first, so only the silent plans assert those other-world
+    /// finalize votes.
     #[test]
     fn empty_base_shows_emergence() {
         for plan in [0u8, 8, 4, 12] {
@@ -1182,7 +1190,13 @@ mod tests {
             let conflicts = evidence.conflicting_notarize
                 + evidence.conflicting_finalize
                 + evidence.nullify_finalize;
-            if plan == 0 || plan == 8 {
+            if evidence.plan.silent {
+                assert_eq!(conflicts, 0, "plan {plan}: {evidence:?}");
+                assert!(
+                    evidence.other_world_finalize > 0,
+                    "plan {plan}: {evidence:?}"
+                );
+            } else {
                 assert!(conflicts > 0, "plan {plan}: {evidence:?}");
                 for honest in (0..4).filter(|i| *i != evidence.plan.ghost) {
                     assert!(
@@ -1190,15 +1204,6 @@ mod tests {
                         "plan {plan}: {evidence:?}"
                     );
                 }
-            }
-            if plan != 8 {
-                assert!(
-                    evidence.other_world_finalize > 0,
-                    "plan {plan}: {evidence:?}"
-                );
-            }
-            if plan == 4 || plan == 12 {
-                assert_eq!(conflicts, 0, "plan {plan}: {evidence:?}");
             }
             assert_eq!(evidence.blocks_in_ghost_world, 0);
             assert_eq!(evidence.blocks_on_others, 0);
