@@ -901,7 +901,9 @@ fn run_with<P: Simplex>(
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(Some(runtime_deadline(steps)));
-    let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape());
+    let _sizes = input
+        .sizes_enable
+        .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::new(&input);
 

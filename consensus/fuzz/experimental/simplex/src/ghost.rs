@@ -464,7 +464,9 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         served: served.clone(),
     });
     let cfg = runtime_config(&tape, &input, gst).with_rng(rng);
-    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&tape);
+    let _sizes = input
+        .sizes_enable
+        .then(|| commonware_consensus_fuzz_core::sizes::arm(&tape));
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let started = context.current();
         let config = input.configuration;

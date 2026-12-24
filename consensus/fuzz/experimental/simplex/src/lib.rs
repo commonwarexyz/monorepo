@@ -1989,11 +1989,11 @@ fn run_standard_once_with<P: simplex::Simplex>(
     // One run in four answers each handoff request on its own.
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
     // The engines take a stall timeout drawn per input, and every run without
-    // a continuation a size plan.
+    // a continuation whose input enables the fuzzed sizes a size plan.
     let _stall = hook
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
-    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -2612,11 +2612,12 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     let schedule = fault_schedule(&input, hook.is_some());
     // One run in four answers each handoff request on its own.
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
-    // The engines take a stall timeout and a size plan drawn per input.
+    // The engines take a stall timeout drawn per input, and a size plan when
+    // the input enables the fuzzed sizes.
     let _stall = hook
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
-    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -4370,8 +4371,9 @@ fn run_twins_full<P: simplex::Simplex>(
         TwinsRole::Mutator if plan.is_some() => cfg = cfg.with_timeout(Some(window)),
         TwinsRole::Mutator => {}
     }
-    // A run without a continuation takes a size plan.
-    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
+    // A run without a continuation whose input enables the fuzzed sizes takes
+    // a size plan.
+    let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(cfg);
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 

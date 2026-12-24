@@ -106,6 +106,10 @@ pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
     run.reporting = ReporterWiring::arbitrary(&mut Unstructured::new(&knobs[4..]))
         .expect("a short input decodes");
     run.raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    // This decoder draws neither the size gate nor a degraded victim: every
+    // run may arm the fuzzed sizes, and the victim is the last node.
+    run.sizes_enable = true;
+    run.degraded_victim = N4F0C4.n as usize - 1;
     (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
     let plan = RollbackPlan::draw(&mut input.rollback());
     (run, plan)
