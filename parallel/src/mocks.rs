@@ -4,6 +4,8 @@
 //! cannot tell which shape it ran. An [`Explorer`] chooses each shape by a fixed rule, and
 //! [`explore`] runs a closure under serial, most parallel, and seeded mixtures of shapes.
 
+#[cfg(all(target_os = "linux", not(miri)))]
+pub use crate::topology::worker_cpu_masks;
 use crate::{
     Batches, Grid, Rayon, Sequential, Strategy, ThreadPool, Tiles, rayon::ThreadPoolBuilder,
 };
@@ -200,6 +202,38 @@ impl Strategy for Explorer {
         } else {
             Either::Right(future::ready(f(strategy)))
         }
+    }
+
+    #[track_caller]
+    fn try_spawn<F, R, E>(
+        &self,
+        len: usize,
+        f: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+    where
+        F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        let strategy = self.clone();
+        if self.pick(Location::caller(), len, 2) == 1 {
+            // A single-worker pool runs a spawned job on the calling thread. That keeps the job on
+            // the pool only when the calling thread is the pool's worker, as on a runtime whose
+            // executor thread is registered with the pool. Otherwise a job the explorer chose to
+            // hand off would stay with the caller unnoticed.
+            let pool = self.strategy.groups.pool();
+            assert!(
+                pool.current_num_threads() > 1 || pool.current_thread_index().is_some(),
+                "a handed-off job must run on a multi-worker pool or on the pool's own worker"
+            );
+            Either::Left(self.strategy.try_spawn(len, move |_| f(strategy)))
+        } else {
+            Either::Right(future::ready(f(strategy)))
+        }
+    }
+
+    fn fork(&self) -> Self {
+        self.clone()
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {

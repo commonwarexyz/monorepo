@@ -8,7 +8,11 @@ use crate::{
     index::Ordered as Index,
     journal::contiguous::Contiguous,
     merkle::{Family, Location},
-    qmdb::{any::db::Db, operation::Key, value::ValueEncoding},
+    qmdb::{
+        any::db::{Db, push_position},
+        operation::Key,
+        value::ValueEncoding,
+    },
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
@@ -45,6 +49,27 @@ enum Cursor<K> {
     Next(K),
     /// No further bucket needs fetching.
     Done,
+}
+
+/// Return the ascending positions `index` holds for the translated key before each of `writes`
+/// absent from it and before each of `deletes`.
+fn neighbor_positions<F: Family, K: AsRef<[u8]>>(
+    index: &impl Index<Value = Location<F>>,
+    writes: impl ExactSizeIterator<Item = K>,
+    deletes: impl ExactSizeIterator<Item = K>,
+) -> Vec<u64> {
+    // Extra slack (*3/2) avoids compactions when index collisions cause a few translated keys to
+    // have more than one location.
+    let mut positions = Vec::with_capacity((writes.len() + deletes.len()) * 3 / 2);
+    let creates = writes.filter(|key| index.get(key.as_ref()).next().is_none());
+    for key in creates.chain(deletes) {
+        if let Some((locs, _)) = index.prev_translated_key(key.as_ref()) {
+            locs.for_each(|loc| push_position(&mut positions, **loc));
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    positions
 }
 
 /// Whether `key` lies beyond the range's upper bound.
@@ -210,18 +235,11 @@ where
     + Send
     + 'static
     + use<F, E, K, V, C, I, H, N, S, W, D> {
-        let creates = writes
-            .iter()
-            .map(Borrow::borrow)
-            .filter(|key| self.index.get(key.as_ref()).next().is_none());
-        let mut positions = Vec::new();
-        for key in creates.chain(deletes.iter().map(Borrow::borrow)) {
-            if let Some((locs, _)) = self.index.prev_translated_key(key.as_ref()) {
-                positions.extend(locs.map(|loc| **loc));
-            }
-        }
-        positions.sort_unstable();
-        positions.dedup();
+        let positions = neighbor_positions(
+            &self.index,
+            writes.iter().map(Borrow::borrow),
+            deletes.iter().map(Borrow::borrow),
+        );
         self.log.prefetch(&positions)
     }
 
@@ -471,7 +489,7 @@ fn find_prev_key_mut<'a, K: Ord, V>(
 mod test {
     use super::*;
     use crate::{
-        index::ordered::Index as OrderedIndex,
+        index::{Unordered as _, ordered::Index as OrderedIndex},
         journal::{
             Error as JournalError, authenticated,
             contiguous::{self, fixed::Journal},
@@ -1962,6 +1980,8 @@ mod test {
         blocked_dropped: AtomicBool,
         /// Set when the `failed` read returns its error.
         error_seen: AtomicBool,
+        /// Positions requested by each prefetch, in call order.
+        prefetched: Mutex<Vec<Vec<u64>>>,
     }
 
     /// Sets `blocked_dropped` when the blocked read stops waiting, whether released or dropped.
@@ -2041,6 +2061,7 @@ mod test {
             &self,
             positions: &[u64],
         ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<C> {
+            self.state.prefetched.lock().push(positions.to_vec());
             self.inner.prefetch(positions)
         }
 
@@ -2080,30 +2101,32 @@ mod test {
         Sequential,
     >;
 
-    /// Builds a database holding `count` keys whose journal controls reads of the two lowest key
+    /// Returns the key ending in `suffix` in `bucket`. Under [TwoCap], keys share a translated key
+    /// exactly when they share a bucket, and translated keys order as buckets do.
+    fn bucket_key(bucket: u8, suffix: u8) -> Digest {
+        let mut key = [0u8; 32];
+        key[0] = bucket;
+        key[31] = suffix;
+        Digest::from(key)
+    }
+
+    /// Builds a database holding `keys` whose journal controls reads of the two lowest key
     /// locations. Returns the database, the ascending key locations, and the shared read state.
     async fn make_db(
         context: deterministic::Context,
-        count: usize,
+        keys: &[Digest],
         mode: Mode,
     ) -> (ControlledDb, Vec<Location<mmr::Family>>, Arc<State>) {
-        // Write `count` keys that differ only in their last byte and collect their log locations.
+        // Write the keys and collect their log locations.
         let db = fixed::test::create_test_db(context).await;
-        let keys: Vec<_> = (0..count)
-            .map(|i| {
-                let mut key = [0u8; 32];
-                key[31] = i as u8;
-                Digest::from(key)
-            })
-            .collect();
         let mut batch = db.new_batch();
-        for key in &keys {
+        for key in keys {
             batch = batch.write(*key, Some(Sha256::fill(7)));
         }
         let batch = batch.merkleize(&db).await.unwrap();
         let db = db.apply_batch(batch).await.unwrap();
         let mut locs = Vec::new();
-        for key in &keys {
+        for key in keys {
             locs.push(db.get_with_loc(key).await.unwrap().unwrap().1);
         }
         locs.sort();
@@ -2223,7 +2246,8 @@ mod test {
             // the unordered collector. An exact-size slice exercises both collectors here.
             // The 30-location case uses the small collector and larger cases use the unordered
             // one. Error and Reorder must finish before the timeout. Cancel must still be pending.
-            let (db, locs, state) = make_db(context.child("db"), count, mode).await;
+            let keys: Vec<_> = (0..count).map(|i| bucket_key(0, i as u8)).collect();
+            let (db, locs, state) = make_db(context.child("db"), &keys, mode).await;
             let mut read = Box::pin(db.fetch_all_updates(locs.iter().copied()));
             let result = commonware_macros::select! {
                 result = &mut read => Some(result),
@@ -2243,6 +2267,75 @@ mod test {
                     .collect();
                 assert_eq!(keys, (0..count as u8).rev().collect::<Vec<_>>());
             }
+        });
+    }
+
+    /// However many keys select a bucket, `prefetch` and `prefetch_neighbors` request each of its
+    /// locations once, and the neighbors are collected in a buffer bounded by the keys plus the
+    /// requested locations.
+    #[test]
+    fn test_ordered_prefetch_requests_each_position_once() {
+        deterministic::Runner::default().start(|context| async move {
+            // Fill three buckets, leaving gaps between them.
+            const COLLIDING: u8 = 64;
+            let keys: Vec<_> = (0..COLLIDING)
+                .map(|i| bucket_key(1, i))
+                .chain((0..3).map(|i| bucket_key(3, i)))
+                .chain([bucket_key(5, 0)])
+                .collect();
+            let (db, _, state) = make_db(context.child("db"), &keys, Mode::Cancel).await;
+            let positions = |buckets: [u8; 2]| {
+                let mut positions = Vec::new();
+                for bucket in buckets {
+                    let key = bucket_key(bucket, 0);
+                    positions.extend(db.index.get(&key).map(|loc| **loc));
+                }
+                positions.sort_unstable();
+                positions
+            };
+            let own = positions([1, 3]);
+            let neighbors = positions([1, 5]);
+            assert_eq!(own.len(), COLLIDING as usize + 3);
+            assert_eq!(neighbors.len(), COLLIDING as usize + 1);
+
+            // Probe the large bucket with its own keys, each twice, and with absent keys. A small
+            // bucket is probed once, and the absent keys of empty buckets select nothing.
+            let probes: Vec<_> = (0..2 * COLLIDING)
+                .chain(0..COLLIDING)
+                .map(|i| bucket_key(1, i))
+                .chain([bucket_key(3, 1), bucket_key(0, 0), bucket_key(4, 0)])
+                .collect();
+            db.prefetch(&probes).await.unwrap();
+            assert_eq!(mem::take(&mut *state.prefetched.lock()), [own]);
+
+            // Create keys, each twice, whose predecessors are all in the large bucket. The write to
+            // the last bucket collides with an indexed key, so it selects no predecessor.
+            let writes: Vec<_> = (0..COLLIDING)
+                .chain(0..COLLIDING)
+                .map(|i| bucket_key(2, i))
+                .chain([bucket_key(5, 1)])
+                .collect();
+
+            // Delete keys that share that predecessor bucket, and an absent key whose predecessor
+            // wraps to the last bucket.
+            let deletes: Vec<_> = (0..COLLIDING)
+                .map(|i| bucket_key(3, i))
+                .chain([bucket_key(0, 0)])
+                .collect();
+
+            // Request only the two predecessor buckets.
+            db.prefetch_neighbors(&writes, &deletes).await.unwrap();
+            assert_eq!(
+                mem::take(&mut *state.prefetched.lock()),
+                [neighbors.as_slice()]
+            );
+
+            // The capacity shows how many positions were held at once, even if some were removed.
+            let collected = neighbor_positions(&db.index, writes.iter(), deletes.iter());
+            assert_eq!(collected, neighbors);
+            let limit = 2 * (writes.len() + deletes.len()) + 4 * neighbors.len();
+            let capacity = collected.capacity();
+            assert!(capacity <= limit, "capacity={capacity} limit={limit}");
         });
     }
 }

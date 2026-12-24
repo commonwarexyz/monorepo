@@ -209,15 +209,16 @@
 //! Once forwarded, their reads can finish while the actor writes or waits for a sync.
 //!
 //! ```text
-//!  lookup by height --> reader task --hit--------------------------> caller
+//!  lookup by height --> reader task --hit-----------------> caller
 //!                            |
-//!                            +--miss, failed read, pending floor--> actor --> caller
+//!                            +--miss or pending floor-----> actor --> caller
 //!
-//!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
+//!  peer request     --> actor --> reader task --hit-------> peer
 //! ```
 //!
 //! Each store publishes writes by the time their sync completes. A hit can precede durability.
-//! Unanswered lookups join the actor's queue behind earlier messages.
+//! A local miss joins the actor's queue behind earlier messages. If a read is interrupted, the
+//! reader drops the reply and both tasks stop.
 //!
 //! A prune request leaves the published views available. Each store removes heights from
 //! its view as it prunes. A read that already loaded a view may still return a removed
@@ -253,25 +254,28 @@
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
 //!
+//! Messages that wait together share these syncs. Marshal caches all their finalizations with one
+//! sync per epoch, handles the messages in order, and then syncs both stores once.
+//!
 //! If either archive sync is interrupted, the actor stops without delivering the block
 //! or waiting for the other sync. A write failure returned to the actor is fatal.
 //!
 //! ```text
-//!                                 marshal waits    both syncs in flight
-//!                                 |<-------->|     |<------>|
+//!                                 marshal waits    later      both syncs in flight
+//!                                 |<-------->|     messages   |<------>|
 //!  consensus              report--.
 //!  cache                          w==========#-----.
-//!  store::Blocks                                   w========#
-//!  store::Certificates                             w================#
-//!  application                                                        > Update::Block(H)
+//!  store::Blocks                                   w..........========#
+//!  store::Certificates                             w..........================#
+//!  application                                                                  > Update::Block(H)
 //!
-//!  a stop in              <------- 1 --------|----- 2 ------|-- 3 --|--- 4 --->
+//!  a stop in              <------- 1 --------|---------- 2 -----------|-- 3 --|--- 4 --->
 //!  is sure to leave
-//!    in the cache                                   f           f        f
-//!    in Blocks                                                  B        B
-//!    in Certificates                                                     f
+//!    in the cache                                        f                f       f
+//!    in Blocks                                                            B       B
+//!    in Certificates                                                              f
 //!
-//!  w buffered write    = sync in flight    # durable    --. then    > delivery
+//!  w buffered write    . no sync yet    = sync in flight    # durable    --. then    > delivery
 //!  f finalization of H    B block H
 //! ```
 //!

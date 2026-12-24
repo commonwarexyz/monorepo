@@ -1064,4 +1064,10 @@ impl X86V4C for NativeX86V4C {
         // SAFETY: Token construction established AVX-512CD support.
         unsafe { _mm512_lzcnt_epi64(value) }
     }
+
+    #[inline]
+    fn zero_upper(self) {
+        // SAFETY: Token construction established AVX support.
+        unsafe { _mm256_zeroupper() }
+    }
 }

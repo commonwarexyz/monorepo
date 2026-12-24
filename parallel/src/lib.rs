@@ -683,6 +683,32 @@ commonware_macros::stability_scope!(BETA {
             F: FnOnce(Self) -> T + Send + 'static,
             T: Send + 'static;
 
+        /// Like [`spawn`](Self::spawn), but for fallible work that only its caller needs.
+        ///
+        /// `len` groups successful jobs. Elapsed time is only recorded on success, so inputs that
+        /// fail early cannot teach the adaptive policy that a job is cheap. A job whose future is
+        /// dropped before it starts never runs, so abandoned jobs do not hold up later ones.
+        #[track_caller]
+        fn try_spawn<F, R, E>(
+            &self,
+            len: usize,
+            f: F,
+        ) -> impl core::future::Future<Output = Result<R, E>> + Send + 'static + use<Self, F, R, E>
+        where
+            F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+            R: Send + 'static,
+            E: Send + 'static;
+
+        /// Returns a strategy that uses the same execution resources and learns costs on its own.
+        ///
+        /// Use one fork for each kind of work that shares a call site and differs in cost for
+        /// reasons its length does not show. Fork once and keep the result. A new fork has learned
+        /// nothing, so forking for each job never learns. Clones of a fork learn together.
+        ///
+        /// An implementation that learns nothing returns a clone. One that wraps another strategy
+        /// must fork the inner strategy.
+        fn fork(&self) -> Self;
+
         /// Blocks on `future` and returns its output. A run that waits for a spawned job this
         /// way is charged the job's work, not the wait. The default busy-waits, which suits jobs
         /// that complete before [`Self::spawn`] returns.
@@ -1363,6 +1389,23 @@ commonware_macros::stability_scope!(BETA {
             async move { result }
         }
 
+        fn try_spawn<F, R, E>(
+            &self,
+            len: usize,
+            f: F,
+        ) -> impl core::future::Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+        where
+            F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+            R: Send + 'static,
+            E: Send + 'static,
+        {
+            self.spawn(len, f)
+        }
+
+        fn fork(&self) -> Self {
+            self.clone()
+        }
+
         fn run<R, SEQ, PAR>(&self, _len: usize, serial: SEQ, _parallel: PAR) -> R
         where
             R: Send,
@@ -1478,6 +1521,8 @@ commonware_macros::stability_scope!(BETA {
     }
 });
 commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
+    pub use topology::RayonPools;
+
     /// A shared [`rayon::ThreadPool`].
     pub type ThreadPool = Arc<rayon::ThreadPool>;
 
@@ -1499,9 +1544,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// host's last-level cache domains. A strategy built with [`Rayon::with_pool`] is one group
     /// that is never homed.
     ///
-    /// A group's home is the domain it requests its workers to run in. An unhomed group can take a
-    /// permanent home in the domain of a caller that finds it idle, when that domain allows a CPU
-    /// for each of its workers.
+    /// A group's home is the domain it requests its workers to run in. An idle group without a
+    /// home can take one in the caller's domain if it has a CPU there for each worker. Homes are
+    /// permanent except for those taken while a pool waits for a CPU share from [`RayonPools`].
     ///
     /// Parallel work submitted from outside the pool runs on one group or across the whole pool, as
     /// the policy learns per call site. Work on one group prefers the group homed in the caller's
@@ -1512,9 +1557,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// the call, within its own affinity mask. The caller's own code in that call, such as a
     /// [`Strategy::run_batches`] body, runs under that mask, and threads it creates inherit it.
     ///
-    /// A pool keeps the CPUs of the thread that creates it. To give several pools their own CPUs,
-    /// create each from a thread pinned to its share. A pool created from inside a job or a
-    /// strategy call gets only the CPUs that thread was kept to, so it can end up in one domain.
+    /// A pool inherits the CPUs of the thread that creates it. Use [`RayonPools`] to coordinate
+    /// placement across pools. A pool created inside a job or a strategy call can inherit a
+    /// single domain from that thread.
     ///
     /// A worker's nested calls, joins, and spawned jobs inherit its placement. A job that
     /// [`Strategy::spawn`] hands to the pool from outside it can start on any idle worker and
@@ -1872,63 +1917,22 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             let _parked = rayon::Parked::new();
             park_on(future, park)
         }
-    }
 
-    /// Drives `future` to completion on the calling thread, calling `park` between polls. Each poll
-    /// runs with the thread's context charging, so a parked context is charged for the future's
-    /// own work and not for the parks. Each call tracks its own wakes, since the thread's park
-    /// token is shared with a `park_on` nested inside a poll, whose park would otherwise consume a
-    /// wake meant for this loop.
-    fn park_on<F: Future>(future: F, mut park: impl FnMut()) -> F::Output {
-        struct Unpark {
-            thread: std::thread::Thread,
-            woken: AtomicBool,
-        }
-        impl std::task::Wake for Unpark {
-            fn wake(self: Arc<Self>) {
-                self.wake_by_ref();
-            }
-
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.woken.store(true, AtomicOrdering::Release);
-                self.thread.unpark();
-            }
-        }
-
-        let unpark = Arc::new(Unpark {
-            thread: std::thread::current(),
-            woken: AtomicBool::new(false),
-        });
-        let waker = std::task::Waker::from(Arc::clone(&unpark));
-        let mut cx = std::task::Context::from_waker(&waker);
-        let mut future = core::pin::pin!(future);
-        loop {
-            if let Poll::Ready(output) = rayon::unparked(|| future.as_mut().poll(&mut cx)) {
-                return output;
-            }
-            while !unpark.woken.swap(false, AtomicOrdering::Acquire) {
-                park();
-            }
-        }
-    }
-
-    impl Strategy for Rayon {
-        /// A worker of the strategy's pool that awaits the result runs queued jobs on its own stack
-        /// while it waits, so blocking waits inside jobs must allow nesting. For example,
-        /// `futures::executor::block_on` panics if a nested job calls it on a thread that is
-        /// already inside it.
-        #[track_caller]
-        fn spawn<F, T>(
+        /// Submits a job for the call site `caller`. The policy learns only from outputs that
+        /// `complete` accepts. A `detached` job runs even if its future is dropped first.
+        fn submit<F, T>(
             &self,
+            caller: &'static Location<'static>,
             len: usize,
             f: F,
+            complete: fn(&T) -> bool,
+            detached: bool,
         ) -> impl core::future::Future<Output = T> + Send + 'static + use<F, T>
         where
             F: FnOnce(Self) -> T + Send + 'static,
             T: Send + 'static,
         {
             let threads = self.groups.pool().current_num_threads();
-            let caller = Location::caller();
 
             // A worker of the strategy's pool submits under its current placement and can run
             // the job itself while waiting for the result.
@@ -1983,6 +1987,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         let result = f(self.clone());
                         let (elapsed, in_flight) = guard.finish();
                         if plan.measure
+                            && complete(&result)
                             && let Some(policy) = policy
                         {
                             policy.record_spawn_inline(caller, len, threads, elapsed);
@@ -1991,7 +1996,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     } else {
                         let start = plan.measure.then(Instant::now);
                         let result = f(self.clone());
-                        if let (Some(start), Some(policy)) = (start, policy) {
+                        if let (Some(start), Some(policy)) = (start, policy)
+                            && complete(&result)
+                        {
                             policy.record_spawn_inline(caller, len, threads, start.elapsed());
                         }
                         (result, None)
@@ -2056,7 +2063,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     let (tx, mut rx) = oneshot::channel();
                     let s = self.clone();
                     let pool = self.groups.pool().clone();
-                    let worker_pool = self.groups.pool().clone();
+
+                    // The job can drop its strategy before it returns. Keep the pool's CPU
+                    // share until the job finishes, even without a tracked lease.
+                    let worker_groups = self.groups.clone();
                     let clock = self.clock.clone();
                     let worker_recorder = if plan.measure {
                         policy.cloned().map(|policy| (policy, caller, len, threads))
@@ -2072,7 +2082,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     };
                     let outside_offload = outside_guard.is_some();
                     let job = move || {
+                        // Dropping the job here releases its lease, overlap token and inputs.
+                        if !detached && tx.is_canceled() {
+                            return;
+                        }
                         let job_start = worker_recorder.is_some().then(Instant::now);
+                        let worker_pool = worker_groups.pool();
 
                         // Local descendants stay in the group of the worker that claimed the root.
                         // A root that starts on a group not preferred for Local work, such as a
@@ -2105,15 +2120,15 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             }))
                         });
                         let job = job_start.map(|start| start.elapsed());
-                        let ok = result.is_ok();
+                        let ok = result.as_ref().is_ok_and(complete);
 
                         // The caller's overlap token travels with the result, so the spawn counts
                         // as outstanding until its future takes the result or is dropped. A send
                         // to a future that is already gone drops the token here.
                         let _ = tx.send((result, job, busy, outside_guard));
 
-                        // A panic can skip work and bias the estimate down, so record only
-                        // successful jobs. Sending the result first lets the caller resume
+                        // A panic or an early error can skip work and bias the estimate down, so
+                        // record only complete jobs. Sending the result first lets the caller resume
                         // without waiting for this bookkeeping.
                         if ok
                             && let (Some((policy, caller, len, threads)), Some(job)) =
@@ -2161,8 +2176,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                                 //
                                 // A late poll adds the delay after job completion to the sample.
                                 // That biases the choice toward inline, within the policy's budget.
-                                if let (Some(recorder), Some(job), Some(start)) =
-                                    (recorder, job, spawn_start)
+                                if complete(&value)
+                                    && let (Some(recorder), Some(job), Some(start)) =
+                                        (recorder, job, spawn_start)
                                 {
                                     recorder.record_round_trip(start.elapsed(), job);
                                 }
@@ -2172,6 +2188,84 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         }
                     })
                 }
+            }
+        }
+    }
+
+    /// Drives `future` to completion on the calling thread, calling `park` between polls. Each poll
+    /// runs with the thread's context charging, so a parked context is charged for the future's
+    /// own work and not for the parks. Each call tracks its own wakes, since the thread's park
+    /// token is shared with a `park_on` nested inside a poll, whose park would otherwise consume a
+    /// wake meant for this loop.
+    fn park_on<F: Future>(future: F, mut park: impl FnMut()) -> F::Output {
+        struct Unpark {
+            thread: std::thread::Thread,
+            woken: AtomicBool,
+        }
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.woken.store(true, AtomicOrdering::Release);
+                self.thread.unpark();
+            }
+        }
+
+        let unpark = Arc::new(Unpark {
+            thread: std::thread::current(),
+            woken: AtomicBool::new(false),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&unpark));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = core::pin::pin!(future);
+        loop {
+            if let Poll::Ready(output) = rayon::unparked(|| future.as_mut().poll(&mut cx)) {
+                return output;
+            }
+            while !unpark.woken.swap(false, AtomicOrdering::Acquire) {
+                park();
+            }
+        }
+    }
+
+    impl Strategy for Rayon {
+        /// A worker of the strategy's pool that awaits the result runs queued jobs on its own stack
+        /// while it waits, so blocking waits inside jobs must allow nesting. For example,
+        /// `futures::executor::block_on` panics if a nested job calls it on a thread that is
+        /// already inside it.
+        #[track_caller]
+        fn spawn<F, T>(
+            &self,
+            len: usize,
+            f: F,
+        ) -> impl core::future::Future<Output = T> + Send + 'static + use<F, T>
+        where
+            F: FnOnce(Self) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            self.submit(Location::caller(), len, f, |_| true, true)
+        }
+
+        #[track_caller]
+        fn try_spawn<F, R, E>(
+            &self,
+            len: usize,
+            f: F,
+        ) -> impl core::future::Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+        where
+            F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+            R: Send + 'static,
+            E: Send + 'static,
+        {
+            self.submit(Location::caller(), len, f, Result::is_ok, false)
+        }
+
+        fn fork(&self) -> Self {
+            Self {
+                policy: self.policy.as_ref().map(|_| policy::Policy::default()),
+                ..self.clone()
             }
         }
 
@@ -3896,6 +3990,117 @@ mod test {
         let (loc, job) = spawn_flagged(&strategy, false);
         assert_eq!(futures::executor::block_on(job), 7);
         assert!(spawn_recorded(&strategy, loc));
+    }
+
+    /// A failed job leaves no estimate, on a worker or on the calling thread. An established
+    /// estimate survives it.
+    #[test]
+    fn try_spawn_records_success_not_errors() {
+        #[track_caller]
+        fn call(
+            strategy: &Rayon,
+            work: Duration,
+            ok: bool,
+        ) -> &'static std::panic::Location<'static> {
+            let job = strategy.try_spawn(64, move |_| {
+                std::thread::sleep(work);
+                ok.then_some(()).ok_or(())
+            });
+            assert_eq!(futures::executor::block_on(job).is_ok(), ok);
+            wait_until_asleep(strategy.groups.pool());
+            std::panic::Location::caller()
+        }
+
+        let strategy = parallel_strategy();
+        let policy = strategy.policy.as_ref().unwrap();
+        let estimate = |loc| policy.spawn_job_estimate(loc, 64, strategy.parallelism);
+        let slow = Duration::from_millis(5);
+        for errors in [0, 20] {
+            let mut last = None;
+            for step in 0..=errors {
+                // Every pass calls from one site. Fast errors surround the only success.
+                let ok = step == errors / 2;
+                let loc = call(&strategy, if ok { slow } else { Duration::ZERO }, ok);
+                match estimate(loc) {
+                    Some(job) => assert!(job >= u64::try_from(slow.as_nanos()).unwrap()),
+                    None => assert!(step < errors / 2),
+                }
+                last = Some(loc);
+            }
+            assert!(estimate(last.unwrap()).is_some());
+        }
+    }
+
+    /// A fork runs on the same pool and shares no estimate with its origin. Its clones do.
+    #[test]
+    fn forks_learn_costs_apart() {
+        #[track_caller]
+        fn call(strategy: &Rayon) -> &'static std::panic::Location<'static> {
+            futures::executor::block_on(strategy.spawn(64, |_| ()));
+            wait_until_asleep(strategy.groups.pool());
+            std::panic::Location::caller()
+        }
+        let estimate = |strategy: &Rayon, loc| {
+            let policy = strategy.policy.as_ref().unwrap();
+            policy.spawn_job_estimate(loc, 64, strategy.parallelism)
+        };
+
+        let origin = parallel_strategy();
+        let fork = origin.fork();
+        assert!(Arc::ptr_eq(&origin.groups, &fork.groups));
+        let loc = call(&fork);
+        assert!(estimate(&fork, loc).is_some());
+        assert!(estimate(&fork.clone(), loc).is_some());
+        assert!(estimate(&origin, loc).is_none());
+    }
+
+    /// A job abandoned in the queue never runs, and one that has started finishes.
+    #[test]
+    fn try_spawn_skips_abandoned_jobs() {
+        // Hold both workers so later jobs stay queued.
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
+            .unwrap()
+            .without_policy();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release, finished) = (
+            Arc::new(std::sync::Barrier::new(3)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        for _ in 0..2 {
+            let (started, release, finished) =
+                (started_tx.clone(), release.clone(), finished.clone());
+            let running = strategy.try_spawn(1, move |_| {
+                started.send(()).unwrap();
+                release.wait();
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(())
+            });
+            started_rx.recv().unwrap();
+            drop(running);
+        }
+
+        // Queue one abandoned job and one that is still awaited.
+        let ran = Arc::new(AtomicUsize::new(0));
+        let submit = || {
+            let ran = ran.clone();
+            strategy.try_spawn(1, move |_| Ok::<_, ()>(ran.fetch_add(1, Ordering::SeqCst)))
+        };
+        drop(submit());
+        let awaited = submit();
+
+        // Only the awaited job runs once the workers are free.
+        release.wait();
+        assert_eq!(futures::executor::block_on(awaited), Ok(0));
+        wait_until_asleep(strategy.groups.pool());
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(finished.load(Ordering::SeqCst), 2);
+        assert!(
+            strategy
+                .groups
+                .groups()
+                .iter()
+                .all(|group| !group.has_leases())
+        );
     }
 
     /// A job that a pool worker keeps in its own pool records its round trip as the overhead kept

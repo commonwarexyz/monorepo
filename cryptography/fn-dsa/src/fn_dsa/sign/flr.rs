@@ -330,21 +330,20 @@ impl SubAssign<&FLR> for FLR {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fn_dsa::{
-        PRNG,
-        shake::{SHAKE256, SHAKE256_PRNG},
-    };
+    use crate::fn_dsa::{PRNG, shake::SHAKE256_PRNG};
+    use commonware_cryptography_keccak::{SHAKE256, Shake};
     use commonware_formatting::from_hex;
+    use commonware_simd::emulated::EmulatedScalar;
 
-    fn rand_u64(rng: &mut SHAKE256_PRNG) -> u64 {
+    fn rand_u64(rng: &mut impl FnMut() -> u16) -> u64 {
         let mut x = 0;
         for _ in 0..4 {
-            x = (x << 16) | (rng.next_u16() as u64);
+            x = (x << 16) | (rng() as u64);
         }
         x
     }
 
-    fn rand_fp(rng: &mut SHAKE256_PRNG) -> FLR {
+    fn rand_fp(rng: &mut impl FnMut() -> u16) -> FLR {
         // For tests, we randomize sign, mantissa and exponent, but we
         // force the exponent to be in [-80,+80] so that we do not get
         // overflows or underflows. We thus force the _encoded_ exponent
@@ -374,94 +373,103 @@ mod tests {
 
     #[test]
     fn test_spec() {
-        let mut sh = SHAKE256::new();
-        sh.inject(&FLR::ZERO.encode());
-        sh.inject(&(-FLR::ZERO).encode());
-        sh.inject(&FLR::ZERO.half().encode());
-        sh.inject(&FLR::ZERO.double().encode());
+        // Drive the transcript and PRNG sponges with EmulatedScalar so this integer-float test
+        // does not route hundreds of thousands of single-state permutations through emulated
+        // AVX-512 Keccak.
+        let mut sh = Shake::<SHAKE256>::new();
+        sh.absorb(EmulatedScalar, &FLR::ZERO.encode());
+        sh.absorb(EmulatedScalar, &(-FLR::ZERO).encode());
+        sh.absorb(EmulatedScalar, &FLR::ZERO.half().encode());
+        sh.absorb(EmulatedScalar, &FLR::ZERO.double().encode());
         let zero = FLR::ZERO;
         let nzero = -FLR::ZERO;
-        sh.inject(&(zero + zero).encode());
-        sh.inject(&(zero + nzero).encode());
-        sh.inject(&(nzero + zero).encode());
-        sh.inject(&(nzero + nzero).encode());
-        sh.inject(&(zero - zero).encode());
-        sh.inject(&(zero - nzero).encode());
-        sh.inject(&(nzero - zero).encode());
-        sh.inject(&(nzero - nzero).encode());
+        sh.absorb(EmulatedScalar, &(zero + zero).encode());
+        sh.absorb(EmulatedScalar, &(zero + nzero).encode());
+        sh.absorb(EmulatedScalar, &(nzero + zero).encode());
+        sh.absorb(EmulatedScalar, &(nzero + nzero).encode());
+        sh.absorb(EmulatedScalar, &(zero - zero).encode());
+        sh.absorb(EmulatedScalar, &(zero - nzero).encode());
+        sh.absorb(EmulatedScalar, &(nzero - zero).encode());
+        sh.absorb(EmulatedScalar, &(nzero - nzero).encode());
 
         for e in -60..=60 {
             for i in -5..=5 {
                 let a = FLR::from_i64((1i64 << 53) + i);
-                sh.inject(&a.encode());
+                sh.absorb(EmulatedScalar, &a.encode());
                 for j in -5..=5 {
                     let b = FLR::scaled((1i64 << 53) + j, e);
-                    sh.inject(&b.encode());
-                    sh.inject(&(a + b).encode());
+                    sh.absorb(EmulatedScalar, &b.encode());
+                    sh.absorb(EmulatedScalar, &(a + b).encode());
                     let a = a.neg();
-                    sh.inject(&(a + b).encode());
+                    sh.absorb(EmulatedScalar, &(a + b).encode());
                     let b = b.neg();
-                    sh.inject(&(a + b).encode());
+                    sh.absorb(EmulatedScalar, &(a + b).encode());
                     let a = a.neg();
-                    sh.inject(&(a + b).encode());
+                    sh.absorb(EmulatedScalar, &(a + b).encode());
                 }
             }
         }
 
-        let mut rng = SHAKE256_PRNG::new(&b"fpemu"[..]);
+        let mut rng_in = Shake::<SHAKE256>::new();
+        rng_in.absorb(EmulatedScalar, b"fpemu");
+        let mut rng = rng_in.finish();
+        let mut next_u16 = || {
+            let mut buf = [0u8; 2];
+            rng.squeeze(EmulatedScalar, &mut buf);
+            u16::from_le_bytes(buf)
+        };
         for ctr in 1..=65536 {
-            let j = (rand_u64(&mut rng) as i64) >> (ctr & 63);
+            let j = (rand_u64(&mut next_u16) as i64) >> (ctr & 63);
             assert!(j != -9223372036854775808);
             let a = FLR::from_i64(j);
-            sh.inject(&a.encode());
+            sh.absorb(EmulatedScalar, &a.encode());
 
-            let sc = ((rng.next_u16() as i32) & 0xFF) - 128;
-            sh.inject(&FLR::scaled(j, sc).encode());
+            let sc = ((next_u16() as i32) & 0xFF) - 128;
+            sh.absorb(EmulatedScalar, &FLR::scaled(j, sc).encode());
 
-            let j = rand_u64(&mut rng) as i64;
+            let j = rand_u64(&mut next_u16) as i64;
             let a = FLR::scaled(j, -8);
-            sh.inject(&a.rint().to_le_bytes());
+            sh.absorb(EmulatedScalar, &a.rint().to_le_bytes());
 
             let a = FLR::scaled(j, -52);
-            sh.inject(&a.trunc().to_le_bytes());
-            sh.inject(&a.floor().to_le_bytes());
+            sh.absorb(EmulatedScalar, &a.trunc().to_le_bytes());
+            sh.absorb(EmulatedScalar, &a.floor().to_le_bytes());
 
-            let a = rand_fp(&mut rng);
-            let b = rand_fp(&mut rng);
+            let a = rand_fp(&mut next_u16);
+            let b = rand_fp(&mut next_u16);
 
-            sh.inject(&(a + b).encode());
-            sh.inject(&(b + a).encode());
-            sh.inject(&(a + zero).encode());
-            sh.inject(&(zero + a).encode());
-            sh.inject(&(a + (-a)).encode());
-            sh.inject(&((-a) + a).encode());
+            sh.absorb(EmulatedScalar, &(a + b).encode());
+            sh.absorb(EmulatedScalar, &(b + a).encode());
+            sh.absorb(EmulatedScalar, &(a + zero).encode());
+            sh.absorb(EmulatedScalar, &(zero + a).encode());
+            sh.absorb(EmulatedScalar, &(a + (-a)).encode());
+            sh.absorb(EmulatedScalar, &((-a) + a).encode());
 
-            sh.inject(&(a - b).encode());
-            sh.inject(&(b - a).encode());
-            sh.inject(&(a - zero).encode());
-            sh.inject(&(zero - a).encode());
-            sh.inject(&(a - a).encode());
+            sh.absorb(EmulatedScalar, &(a - b).encode());
+            sh.absorb(EmulatedScalar, &(b - a).encode());
+            sh.absorb(EmulatedScalar, &(a - zero).encode());
+            sh.absorb(EmulatedScalar, &(zero - a).encode());
+            sh.absorb(EmulatedScalar, &(a - a).encode());
 
-            sh.inject(&(-a).encode());
-            sh.inject(&a.half().encode());
-            sh.inject(&a.double().encode());
+            sh.absorb(EmulatedScalar, &(-a).encode());
+            sh.absorb(EmulatedScalar, &a.half().encode());
+            sh.absorb(EmulatedScalar, &a.double().encode());
 
-            sh.inject(&(a * b).encode());
-            sh.inject(&(b * a).encode());
-            sh.inject(&(a * zero).encode());
-            sh.inject(&(zero * a).encode());
+            sh.absorb(EmulatedScalar, &(a * b).encode());
+            sh.absorb(EmulatedScalar, &(b * a).encode());
+            sh.absorb(EmulatedScalar, &(a * zero).encode());
+            sh.absorb(EmulatedScalar, &(zero * a).encode());
 
-            sh.inject(&(a / b).encode());
+            sh.absorb(EmulatedScalar, &(a / b).encode());
 
-            sh.inject(&a.abs().sqrt().encode());
+            sh.absorb(EmulatedScalar, &a.abs().sqrt().encode());
         }
 
         // Reference hash was computed on 64-bit x86, where all
         // operations have been verified by comparing with the native
         // SSE2 support.
         let mut buf = [0u8; 32];
-        sh.flip();
-        sh.extract(&mut buf);
+        sh.finish().squeeze(EmulatedScalar, &mut buf);
         assert!(
             buf[..]
                 == from_hex("5948a632a0797439aa8e7ed9abc554512a9374812057684565f60e6a42702994")
@@ -476,9 +484,10 @@ mod tests {
         assert!(FLR::default().encode() == FLR::ZERO.encode());
 
         let mut rng = SHAKE256_PRNG::new(&b"fpops"[..]);
+        let mut next_u16 = || rng.next_u16();
         for _ in 0..1024 {
-            let a = rand_fp(&mut rng);
-            let b = rand_fp(&mut rng);
+            let a = rand_fp(&mut next_u16);
+            let b = rand_fp(&mut next_u16);
 
             let r = (a + b).encode();
             assert!((a + &b).encode() == r);

@@ -44,6 +44,20 @@ impl Removal {
         Self(Some(Shared::new(completion.boxed())))
     }
 
+    /// Share a batch result delivered through a oneshot.
+    #[cfg(any(target_os = "linux", test, feature = "test-utils"))]
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn from_receiver(
+        receiver: commonware_utils::channel::oneshot::Receiver<Result<(), Error>>,
+    ) -> Self {
+        // Shared waits for a wake after Pending. With no budget, Tokio can defer the
+        // first poll before the receiver registers its waker. Even a clone with budget
+        // left could then miss a result that has already arrived.
+        Self::submitted(
+            tokio::task::unconstrained(receiver).map(|result| result.unwrap_or(Err(Error::Closed))),
+        )
+    }
+
     /// The result, if available without waiting. While another holder polls the shared
     /// future, this can return `None` even if the removal has just finished.
     pub fn peek(&self) -> Option<Result<(), Error>> {
