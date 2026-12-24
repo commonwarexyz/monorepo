@@ -999,6 +999,119 @@ fn critical_verification_dispatches_under_bulk_permit_saturation() {
 }
 
 #[test]
+fn smaller_critical_jobs_cannot_starve_an_older_wide_critical_job() {
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            committee,
+            mut verifier_rx,
+            ..
+        } = fixture.admit_first();
+        let generation = driver.tasks.generation();
+        let capacity = driver
+            .machine
+            .machine()
+            .profile()
+            .resources()
+            .max_verification_batch();
+        assert!(capacity >= 48);
+
+        let sized_critical = |sequence: u64, count: usize| {
+            let job_id = JobId::new(sequence);
+            let items = (0..count)
+                .map(|index| {
+                    let artifact = Artifact::Nullification(
+                        committee.nullification(View::new(4 + index as u64)),
+                    );
+                    let ticket = VerificationTicket::new(
+                        job_id,
+                        artifact.id::<Sha256>(),
+                        Observation::new(sequence, index as u32),
+                    );
+                    VerificationItem::new(ticket, Arc::new(artifact), Vec::new())
+                })
+                .collect();
+            VerifyJob::new(Issued::new(job_id, generation), items)
+        };
+        let bulk_job = |sequence: u64| {
+            let job_id = JobId::new(sequence);
+            let artifact = Artifact::TransactionBlock(
+                committee.signed_block(ChainId::new(1), Sha256::hash(&[b"bulk alongside wide"])),
+            );
+            let ticket = VerificationTicket::new(
+                job_id,
+                artifact.id::<Sha256>(),
+                Observation::new(sequence, 0),
+            );
+            VerifyJob::new(
+                Issued::new(job_id, generation),
+                vec![VerificationItem::new(
+                    ticket,
+                    Arc::new(artifact),
+                    Vec::new(),
+                )],
+            )
+        };
+
+        // Hold 17 critical units (job A). Queue a 32-unit critical job B, a 17-unit critical job
+        // C, and a bulk job. B does not fit (32 > 48 - 17), C must not bypass B, and the bulk job
+        // still dispatches on its independent pool.
+        let held = driver
+            .tasks
+            .reserve_units(TaskClass::CriticalVerification, 17)
+            .unwrap();
+        let wide = sized_critical(10, 32);
+        let small = sized_critical(11, 17);
+        let bulk = bulk_job(12);
+        driver
+            .execute_capabilities(
+                vec![
+                    Capability::Verify(wide),
+                    Capability::Verify(small),
+                    Capability::Verify(bulk),
+                ],
+                &Span::none(),
+            )
+            .unwrap();
+        let dispatched = verifier_rx
+            .try_recv()
+            .expect("the bulk job must dispatch even while the fast queue waits on its wide head");
+        assert_eq!(dispatched.job.issued().id(), JobId::new(12));
+        assert!(
+            verifier_rx.try_recv().is_err(),
+            "a smaller younger critical job must not bypass the wider head"
+        );
+        assert_eq!(driver.verification.depth().0, 2);
+
+        // Once job A finishes, the wide head B dispatches first and C waits until B frees room.
+        assert!(driver.finish_task(held).unwrap());
+        driver.schedule_pending_verifications().unwrap();
+        let next = verifier_rx
+            .try_recv()
+            .expect("freeing job A must immediately dispatch the wide head B");
+        assert_eq!(next.job.issued().id(), JobId::new(10));
+        assert!(verifier_rx.try_recv().is_err());
+        assert_eq!(driver.verification.depth().0, 1);
+
+        // Completing B dispatches C.
+        let completion =
+            verify::<Sha256, _>(&next.job, &mut test_rng(), &committee.verifier, &Sequential);
+        driver
+            .handle_runtime_event(RuntimeEvent::Verification(Completed {
+                span: Span::none(),
+                completion,
+            }))
+            .unwrap();
+        let trailing = verifier_rx
+            .try_recv()
+            .expect("completing B must dispatch C");
+        assert_eq!(trailing.job.issued().id(), JobId::new(11));
+        assert!(driver.verification.is_empty());
+        driver.shutdown_tasks();
+    });
+}
+
+#[test]
 fn verification_trace_uses_owning_round_at_info_level() {
     for unrelated_ambient in [false, true] {
         let traces = TraceStorage::default();
