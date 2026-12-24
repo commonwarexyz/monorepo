@@ -698,7 +698,12 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             .await;
             join_finalizers(
                 &context,
-                &standard_phase(started, heal.as_ref(), input.required_containers),
+                &standard_phase(
+                    started,
+                    heal.as_ref(),
+                    input.required_containers,
+                    &commonware_consensus_fuzz_core::knobs::KnobPlan::DEFAULT,
+                ),
                 finalizers,
                 &watches,
                 &participants,
@@ -709,6 +714,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             wait_safety_only(
                 &context,
                 false,
+                &commonware_consensus_fuzz_core::knobs::KnobPlan::DEFAULT,
                 heal.as_ref(),
                 input.block_filter,
                 input.required_containers,
@@ -869,6 +875,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             config,
             term_length,
             input.optimistic_views,
+            commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
             &whole_run_engines(
                 None::<&continuation::Runner<P>>,
                 config.faults as usize,
