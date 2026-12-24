@@ -31,8 +31,8 @@ events and fails if one of them is a forbidden site.
 ### Non-goals
 
 - Message-only, prefix, substring or field matching.
-- Faulty-Net, Twins, ByzzFuzz, Mallory, Chaos, gray-failure, knobs, rollback, ghost, flood,
-  blackout and prefix (trusted continuation) runs. Their adversaries or dedicated runners may
+- Faulty-Net, Twins, ByzzFuzz, Mallory, Chaos, gray-failure, rollback, ghost, flood, blackout
+  and prefix (trusted continuation) runs. Their adversaries or dedicated runners may
   legitimately reach the sites, or they run outside `run` and `run_audited_standard_once`.
 - Sites outside the voter on day one (resolver, relay mocks), and voter sites that honest runs
   reach (Section 4.4).

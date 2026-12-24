@@ -15,7 +15,6 @@ pub mod gray;
 pub mod happens_before;
 pub mod inputs;
 pub mod invariants;
-pub mod knobs;
 pub(crate) mod mallory;
 pub mod n7;
 #[cfg(test)]
@@ -1958,34 +1957,12 @@ fn check_state_bounds<P, EC>(
 }
 
 fn run_standard_once<P: simplex::Simplex>(
-    input: FuzzInput,
-    state_coverage: bool,
-    collect_audit: bool,
-    happens_before: bool,
-    warn_dispatch: Option<Dispatch>,
-    hook: Option<continuation::Hook<P>>,
-) -> Option<RunAudit> {
-    run_standard_once_with::<P>(
-        input,
-        state_coverage,
-        collect_audit,
-        happens_before,
-        warn_dispatch,
-        hook,
-        None,
-    )
-}
-
-/// [`run_standard_once`] with every honest engine built from `engines` when it is
-/// given (see [`knobs::old_target_run`]); `None` is [`run_standard_once`].
-fn run_standard_once_with<P: simplex::Simplex>(
     mut input: FuzzInput,
     state_coverage: bool,
     collect_audit: bool,
     happens_before: bool,
     warn_dispatch: Option<Dispatch>,
     hook: Option<continuation::Hook<P>>,
-    engines: Option<knobs::OldTargetEngines<P>>,
 ) -> Option<RunAudit> {
     let schedule = fault_schedule(&input, hook.is_some());
     // One run in four answers each handoff request on its own.
@@ -2158,21 +2135,6 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 .with_attribute("public_key", &validator);
             let tap = runner.as_ref().and_then(|runner| runner.tap(i));
             let spawn = || {
-                if let Some(engines) = &engines {
-                    return engines.spawn(
-                        ctx,
-                        &oracle,
-                        &participants,
-                        schemes[i].clone(),
-                        validator.clone(),
-                        relay.clone(),
-                        &input,
-                        term_length,
-                        pending,
-                        recovered,
-                        resolver,
-                    );
-                }
                 // A planted fault: this engine's application answers every
                 // verification or every certification with false.
                 #[cfg(test)]
@@ -2281,9 +2243,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
             &mut reporters,
         )
         .await;
-        // The sync point of a run whose honest applications always certify and
-        // whose engines keep the default values: a knob may set a leader timeout
-        // below an honest round trip. A quiet run has none: its own check judges
+        // The sync point of a run whose honest applications always certify. A
+        // quiet run has none: its own check judges
         // every term. Clogs and slow links leave backlogs past their heal (held
         // messages drained one per poll, a pair's link queue behind its last slow
         // arrival), so those runs have none either.
@@ -2311,7 +2272,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &mut reporters,
             )
             .await;
-            let gaps = gaps_checked::<P>(runner.is_none() && engines.is_none(), input.certify);
+            let gaps = gaps_checked::<P>(runner.is_none(), input.certify);
             let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
@@ -2339,9 +2300,6 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 && config.faults == 0
                 && !clog::clogged_run()
                 && !slow::slowed_run()
-                && engines
-                    .as_ref()
-                    .is_none_or(knobs::OldTargetEngines::at_defaults)
                 && matches!(input.certify, CertifyChoice::Always)
             {
                 honest_terms_after = wait_honest_terms(
@@ -2419,12 +2377,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 );
             }
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
-            let elector = || {
-                engines.as_ref().map_or_else(
-                    || P::elector(term_length, input.optimistic_views),
-                    |engines| engines.elector(term_length, input.optimistic_views),
-                )
-            };
+            let elector = || P::elector(term_length, input.optimistic_views);
             invariants::check_recorded_vote_invariants(
                 config.faults as usize,
                 elector(),
@@ -5716,8 +5669,6 @@ mod tests {
             CRASH_TAG ^ CRASH_PLAN_TAG,
             gray_failure::GRAY_TAG,
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
-            knobs::input::PLAN_TAG,
-            knobs::input::SCENARIO_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
             SCHEME_TAG,
             blackout::SHAPE_TAG,
@@ -5757,8 +5708,6 @@ mod tests {
             CRASH_TAG ^ CRASH_PLAN_TAG,
             gray_failure::GRAY_TAG,
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
-            knobs::input::PLAN_TAG,
-            knobs::input::SCENARIO_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
             SCHEME_TAG,
             blackout::SHAPE_TAG,

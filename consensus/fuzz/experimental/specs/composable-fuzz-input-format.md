@@ -300,7 +300,7 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 
 ## 5. Target Catalog
 
-Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 48 targets, 39 in Phase 1 (one of them retired) and 9 in Phase 2.
+Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 47 targets, 39 in Phase 1 (one of them retired) and 8 in Phase 2.
 
 | Phase | Target file(s) (count) | Extension tuple (`P`) | `degraded_victim` | `sizes::arm` in Phase 1 | Fault wrapper |
 |---|---|---|---|---|---|
@@ -323,7 +323,7 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 48 
 | **Phase 1 (retire)** | `exp_simplex_cert_mock_harsh` (1) | **Retired** (`Polarity::Harsh` removed) | - | - | - |
 | **Phase 2** | `exp_simplex_cert_mock_floor_audit` (`FloorFuzzInput`, 1) | **Unchanged in Phase 1** (the floor decoder builds `FuzzInput` directly) | Default `n - 1` | **`sizes_enable = true` set explicitly** in the floor decoder | Unwrapped |
 | **Phase 2** | `exp_simplex_cert_mock_rollback` (`RollbackInput`), `exp_simplex_cert_mock_gray_failure` (`GrayFailureInput`) (2) | **Unchanged in Phase 1** (they build `FuzzInput` from `&[]`) | Default `n - 1` | **`sizes_enable = true` set explicitly** in `rollback::decode` and `gray::decode` | Own plans |
-| **Phase 2** | `exp_simplex_cert_mock_blackout`, `exp_simplex_wots_c_blackout`, `exp_simplex_ed25519_equivocation_evidence` (cap 40), `exp_simplex_cert_mock_flood` (cap 60), `exp_simplex_cert_mock_knobs`, `exp_simplex_secp256r1_proposal_switch` (6) | **Unchanged in Phase 1** (dedicated decoders) | Default `n - 1` | Unchanged (kept on where armed today) | Unwrapped / own plans |
+| **Phase 2** | `exp_simplex_cert_mock_blackout`, `exp_simplex_wots_c_blackout`, `exp_simplex_ed25519_equivocation_evidence` (cap 40), `exp_simplex_cert_mock_flood` (cap 60), `exp_simplex_secp256r1_proposal_switch` (5) | **Unchanged in Phase 1** (dedicated decoders) | Default `n - 1` | Unchanged (kept on where armed today) | Unwrapped / own plans |
 | **Phase 2** | **Marshal** (`MarshalDisrupterInput`, Ring, scenarios) and **Glue** (`Stateful`) | **Unchanged in Phase 1**; their extensions are chosen after the Section 7 A/B benchmark | N/A | Unchanged | Generic `Clogged` / `Slowed` / `FaultEnvelope` (`PLAN_TAIL_BYTES`) unchanged |
 | **Phase 3** | Non-experimental `consensus/fuzz` | **Unchanged until Phase 3** | Unchanged | Unchanged | Unchanged |
 
