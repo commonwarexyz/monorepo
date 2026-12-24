@@ -1506,7 +1506,7 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
                 .unwrap();
 
         // Forward the exact parent or an alternate V-QC, then let the L-QC floor retire that
-        // forwarding. The live leader attaches the parent only when it forwarded the alternate.
+        // forwarding. Every proposal built on a V-QC attaches its exact parent.
         let forwarding_cursor = Cursor::zero().next().unwrap();
         restored
             .replay(DomainEvent::new(
@@ -1543,7 +1543,7 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
             panic!("the view 2 leader must propose");
         };
         assert_eq!(proposal.parent().exact().map(Arc::as_ref), Some(&parent));
-        assert_eq!(proposal.attach_parent(), !forwarded_exact_parent);
+        assert!(proposal.attach_parent());
         let artifact = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
             proposal.block().clone(),
             attestation(signer.get()),

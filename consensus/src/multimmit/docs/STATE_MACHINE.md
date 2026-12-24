@@ -32,7 +32,7 @@ After global stabilization time (GST), messages between correct participants arr
 
 The specification delivers messages sent before GST by GST plus `delta`. Here, those messages
 can be lost. The consensus resolver retrieves view exits, nullifications for skipped views, and
-DA certificates. A proposer reattaches the exact parent V-QC after a gap. Marshal retrieves
+DA certificates. A proposer attaches the exact parent V-QC to every proposal built on a V-QC. Marshal retrieves
 blocks, history records, and L-QCs.
 
 ### Blocks and votes
@@ -631,8 +631,8 @@ heights in Meta before deleting obsolete data.
    follow the admission rules for their type. An artifact waiting for a leader or an exact
    parent V-QC stays pending.
 4. The resolver fetches missing exits, nullifications for skipped views, covering L-QCs, and
-   DA certificates above the relevant chain floors. A proposal crossing skipped views includes
-   its exact parent again because a later exit can retire the original broadcast.
+   DA certificates above the relevant chain floors. Every proposal built on a V-QC attaches its
+   exact parent so followers never depend on an evictable unnamed V-QC or a retired broadcast.
 5. The core updates the affected DA, view, finality, durability, and retention indexes together.
 
 #### One copy per statement
@@ -851,10 +851,10 @@ The leader commits to the parent history, the safe tips, and the corresponding p
 heights. The heights distinguish positions in the proposal from later vote extensions.
 A closing leader carries the [frozen record](#finite-epochs).
 
-The block, exact parent, and decision to attach that parent form one signing choice. Include
-a parent V-QC after a gap or when its ID differs from the one forwarded for that view.
-Otherwise the broadcast already covers it. The proposal leaves the node only after the
-journal acknowledges its signed event.
+The block, exact parent, and decision to attach that parent form one signing choice. Every
+proposal built on a V-QC attaches its exact parent so followers cannot lose that unnamed
+parent to a V-QC variant flood before the proposal arrives. The proposal leaves the node only
+after the journal acknowledges its signed event.
 
 #### When omitting the certificate helps
 
@@ -937,7 +937,7 @@ vote. Only designated votes contribute to the selected leader's tips and payment
    can include additional eligible messages up to `n`. Match each result to its own job and
    immutable transcript.
 2. Forward the first new V-QC for a view. A larger certificate for that view can still become
-   the parent of a proposal. Attach it to that proposal if the broadcast covers another ID.
+   the parent of a proposal, and every proposal built on a V-QC attaches its exact parent.
    An exit of a later view waits as a volatile record until the node reaches that view. Only the
    V-QC of a finality floor is forwarded early. An exit of a view the node skipped is not
    forwarded.
@@ -1042,8 +1042,8 @@ It can raise its signing and view floors and adopt this anchor before retrieving
 producer history.
 
 If the node still owes the first V-QC broadcast for that current or future view, it forwards
-the derived V-QC before advancing the floor. If it already forwarded another V-QC, it attaches
-the derived certificate to any proposal that selects it. Agreement can resume in the same
+the derived V-QC before advancing the floor, and any proposal built on it attaches the derived
+certificate. Agreement can resume in the same
 epoch while Marshal recovers the missing records for delivery.
 
 With at most `f` faulty or unavailable participants, the remaining validators can produce
