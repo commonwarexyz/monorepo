@@ -2373,6 +2373,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-quasi"
+version = "2026.12.0"
+dependencies = [
+ "arbitrary",
+ "blake3",
+ "bytes",
+ "commonware-allocator",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
+ "commonware-cryptography-sha2",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-simd",
+ "commonware-utils",
+ "criterion",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha2 0.11.0",
+ "sha3",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "commonware-cryptography-sha2"
 version = "2026.12.0"
 dependencies = [

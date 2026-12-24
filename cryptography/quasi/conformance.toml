@@ -1,0 +1,35 @@
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<PublicKey<QuasiBlake3Q1>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiBlake3Q0>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiBlake3Q16>>"]
+n_cases = 64
+hash = "463eefb76d691cff5d1f99b101a14d9f7adb22cc04870e22384b9193c800cb88"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiBlake3Q1>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiBlake3Q2>>"]
+n_cases = 64
+hash = "48d459a14aca9f04027947bfddb8bc6de4d675fff25ce05999fe04b7eb58b224"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiBlake3Q32>>"]
+n_cases = 64
+hash = "353991e9c6be6a513c4978520f8747135ec5693e0a16822b800568c0954444f7"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiBlake3Q8>>"]
+n_cases = 64
+hash = "99f0789fde39ef39c171ccad89f3714d74dfb3c9b874c7d06e0408b49c83bc4f"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiSha256Q1>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiSha3Q1>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
