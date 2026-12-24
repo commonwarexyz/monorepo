@@ -685,6 +685,8 @@ pub(crate) struct Proofs<E: Context, S: Scheme, D: Digest> {
     uncut: VecDeque<(u64, Row<D>)>,
     /// Keys of records and L-QCs queued or not yet durable.
     pending: HashSet<D>,
+    /// Highest view reported for a pending record after it was queued.
+    record_views: HashMap<D, View>,
     /// L-QCs whose cut entries are queued or not yet durable.
     pending_cuts: HashSet<CertificateId<D>>,
 }
@@ -741,6 +743,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             queued: Vec::new(),
             uncut: VecDeque::new(),
             pending: HashSet::new(),
+            record_views: HashMap::new(),
             pending_cuts: HashSet::new(),
         })
     }
@@ -777,6 +780,19 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         record: Arc<TipRecord<D>>,
     ) -> bool {
         if self.known(&commitment) {
+            if let Some(entry) = self.index.records.get_mut(&commitment) {
+                entry.view = entry.view.max(view);
+            } else if view > View::zero() && self.pending.contains(&commitment) {
+                self.record_views
+                    .entry(commitment)
+                    .and_modify(|held| *held = (*held).max(view))
+                    .or_insert(view);
+                for (row, _) in &mut self.queued {
+                    if row.kind == Kind::Record && row.key == commitment {
+                        row.number = row.number.max(view.get());
+                    }
+                }
+            }
             return false;
         }
         let row = Row::new(Kind::Record, commitment, record.parent(), view.get());
@@ -876,13 +892,18 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             lqcs: Vec::new(),
         };
         let durable = self.log.durable();
-        while let Some((position, row)) =
+        while let Some((position, mut row)) =
             self.uncut.pop_front_if(|(position, _)| *position < durable)
         {
             if row.kind == Kind::Cut {
                 self.pending_cuts.remove(&CertificateId::new(row.key));
             } else {
                 self.pending.remove(&row.key);
+                if row.kind == Kind::Record
+                    && let Some(view) = self.record_views.remove(&row.key)
+                {
+                    row.number = row.number.max(view.get());
+                }
             }
             match index_row(&mut self.index, position, &row)
                 .map_err(|_| Error::Inconsistent("finalized history forked"))?
@@ -1376,6 +1397,58 @@ mod tests {
 
             // The base's own record stays indexed, so a floor at the base stays servable.
             assert!(proofs.index().record(&chain[1].0).is_some());
+        });
+    }
+
+    #[test]
+    fn reinserting_a_known_record_updates_its_view() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut proofs = TestProofs::open(context.child("first"), config(), base(), None)
+                .await
+                .unwrap();
+            let chain = records(base(), 2);
+            let unproven = records(Sha256::hash(&[b"unproven"]), 3);
+
+            // A floor L-QC at view 9 on chain[0].
+            let floor_proof = prove(chain[0].0);
+            let floor_id = floor_proof.id();
+            assert!(proofs.insert_record(chain[0].0, View::new(9), chain[0].1.clone()));
+            assert!(proofs.insert_lqc(&floor_proof));
+
+            // 1. Durable record: stored with view 0, then updated to view 12 after flush.
+            assert!(proofs.insert_record(unproven[0].0, View::zero(), unproven[0].1.clone()));
+            // 2. Queued record: stored with view 0, then updated to view 13 before append starts.
+            assert!(proofs.insert_record(unproven[1].0, View::zero(), unproven[1].1.clone()));
+            assert!(!proofs.insert_record(unproven[1].0, View::new(13), unproven[1].1.clone()));
+            flush(&mut proofs).await;
+            assert!(!proofs.insert_record(unproven[0].0, View::new(12), unproven[0].1.clone()));
+
+            // 3. Uncut record: appended with view 0, then updated to view 14 before mark_durable.
+            assert!(proofs.insert_record(unproven[2].0, View::zero(), unproven[2].1.clone()));
+            let append = proofs.start_append().unwrap();
+            proofs.finish(append.run().await.unwrap());
+            assert!(!proofs.insert_record(unproven[2].0, View::new(14), unproven[2].1.clone()));
+            flush(&mut proofs).await;
+
+            assert_eq!(
+                proofs.index().record(&unproven[0].0).unwrap().view,
+                View::new(12)
+            );
+            assert_eq!(
+                proofs.index().record(&unproven[1].0).unwrap().view,
+                View::new(13)
+            );
+            assert_eq!(
+                proofs.index().record(&unproven[2].0).unwrap().view,
+                View::new(14)
+            );
+
+            // Rebasing to the view-9 floor must retain all three newer records.
+            proofs.rebase(chain[0].0, Some(floor_id)).unwrap();
+            assert!(proofs.index().record(&unproven[0].0).is_some());
+            assert!(proofs.index().record(&unproven[1].0).is_some());
+            assert!(proofs.index().record(&unproven[2].0).is_some());
         });
     }
 
