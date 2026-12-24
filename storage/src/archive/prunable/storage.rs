@@ -452,6 +452,11 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         (index / self.items_per_section) * self.items_per_section
     }
 
+    /// See [Archive::retained_start].
+    const fn retained_start(&self) -> u64 {
+        self.section(self.publisher.view().oldest_allowed)
+    }
+
     /// Returns the section holding `index`, if any of its records are retained.
     fn section_of(&self, index: u64) -> Option<&Section<T::Key>> {
         self.sections.get(self.section(index))
@@ -763,7 +768,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
         // Only crossing a section boundary releases index records, values and recovery markers.
         let start = self.section(min);
-        let previous = self.section(oldest_allowed);
+        let previous = self.retained_start();
         debug!(min, "pruning archive");
         let mut removed = 0;
         if start > previous {
@@ -891,8 +896,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
         // Publishing a marker for the partly pruned section would force a metadata
         // sync before deletion. An empty sync can still publish it.
-        let defer_marker = (!self.pending.is_empty() && !self.pruned.is_empty())
-            .then(|| self.section(self.publisher.view().oldest_allowed));
+        let defer_marker =
+            (!self.pending.is_empty() && !self.pruned.is_empty()).then(|| self.retained_start());
 
         // An ended marker leaves the pending writes buffered. Publish only sections
         // for which the journal submitted a data batch.
@@ -1058,6 +1063,14 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
             .clone()
             .unwrap_or_else(|| Removal::ready(Ok(())));
         Ok((Self(inner), removal))
+    }
+
+    /// Return the first index of the oldest section that pruning keeps, whether or not it holds a
+    /// record. Returns 0 until a prune passes a section. The index is at most the boundary of
+    /// [Self::prune] and resets on restart. Pruning a reopened archive to the earlier value hides
+    /// nothing from the kept sections.
+    pub fn retained_start(&self) -> u64 {
+        self.0.retained_start()
     }
 
     /// Wait for all submitted deletions. A failure is fatal to the archive.

@@ -243,6 +243,7 @@ fn main() {
             Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(1),
             Duration::from_secs(60),
+            Sequential,
         ));
 
         // Every validator is named by its Ed25519 key and connects under one suite.

@@ -113,6 +113,9 @@
 //! [Archive::prune] waits for deletion. [Archive::start_prune] returns a handle so writes can
 //! continue. [Archive::wait_for_removals] waits for all deletions without pruning further.
 //!
+//! [Archive::retained_start] returns the start of section B. Pruning to it after a restart hides
+//! section A again and leaves all of B visible.
+//!
 //! Ongoing writes can defer the recovery marker for the partly pruned section (B). Pruning
 //! clears markers before deletion. Recovery checks values past each marker, or from the start
 //! of any unmarked section whose index survives.
@@ -2945,6 +2948,40 @@ mod tests {
                 archive.get(Identifier::Key(&U64::new(0))).await.unwrap(),
                 None
             );
+        });
+    }
+
+    /// The retained start moves only when a prune releases a section. Pruning a reopened archive
+    /// to it restores the kept section's hidden prefix and still ignores puts below it.
+    #[test_traced]
+    fn test_retained_start_restores_kept_sections() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut archive = SectionArchive::init(context.child("seed"), section_config())
+                .await
+                .unwrap();
+            for index in 0..12 {
+                archive = archive.put(index, U64::new(index), &index).await.unwrap();
+            }
+            archive = archive.sync().await.unwrap();
+            assert_eq!(archive.retained_start(), 0);
+
+            // Sections hold four indices. A lower prune does not move the boundary back.
+            for (min, expected) in [(3, 0), (4, 4), (6, 4), (5, 4), (10, 8)] {
+                archive = archive.prune(min).await.unwrap();
+                assert_eq!(archive.retained_start(), expected, "prune({min})");
+            }
+            assert_eq!(archive.first_index(), Some(10));
+            let retained = archive.retained_start();
+            drop(archive);
+
+            let archive = SectionArchive::init(context.child("reopen"), section_config())
+                .await
+                .unwrap();
+            assert_eq!(archive.retained_start(), 0);
+            let archive = archive.prune(retained).await.unwrap();
+            let archive = archive.put(7, U64::new(7), &7).await.unwrap();
+            assert_eq!(archive.retained_start(), retained);
+            assert_eq!(archive.ranges().collect::<Vec<_>>(), [(8, 11)]);
         });
     }
 
