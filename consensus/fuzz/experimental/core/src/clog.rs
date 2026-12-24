@@ -668,7 +668,7 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Tap<P, R> {
     }
 }
 
-impl<P: Array, R: commonware_p2p::Receiver<Name = P> + Send + 'static> Tap<P, R> {
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Tap<P, R> {
     /// Registers the receiver of `node` for [`drain`], behind the hold at
     /// `hold` (its address) or plain.
     fn register(mut self, node: P, hold: Option<usize>) -> Self {
@@ -761,7 +761,7 @@ trait Drainable: Send + Sync {
     fn oldest(&self) -> u64;
 }
 
-impl<P: Array, R: commonware_p2p::Receiver<Name = P> + Send> Drainable for TapShared<P, R> {
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Drainable for TapShared<P, R> {
     /// Reads with the waker of the receiver's last wait, so the wait that
     /// the read empties the wrapped receiver under still wakes at the next
     /// delivery.
@@ -1502,7 +1502,7 @@ pub fn wrap<P: Array>(
 
 /// [`wrap`] over any receiver `receiver` of node `key`, registered for
 /// [`drain`].
-fn wrap_any<P: Array, R: commonware_p2p::Receiver<Name = P> + Send + 'static>(
+fn wrap_any<P: Array, R: commonware_p2p::Receiver<Name = P>>(
     context: &deterministic::Context,
     key: &P,
     receiver: R,
