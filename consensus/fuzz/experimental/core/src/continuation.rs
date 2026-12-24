@@ -3224,15 +3224,15 @@ impl<P: Simplex> PrefixContext<P> {
 }
 
 /// The link [crate::setup_network] gives the directed edge `from` -> `to` of a
-/// Standard run over `n` participants, `None` where a static partition cuts it.
-pub fn standard_link(input: &FuzzInput, n: usize, from: usize, to: usize) -> Option<Link> {
+/// Standard run, `None` where a static partition cuts it.
+pub fn standard_link(input: &FuzzInput, from: usize, to: usize) -> Option<Link> {
     if let Some(partition) = input.partition.set_partition()
         && !partition.connected(from, to)
     {
         return None;
     }
-    let last = n.checked_sub(1);
-    if input.degraded_links_active() && (Some(from) == last || Some(to) == last) {
+    let victim = input.degraded_victim;
+    if input.degraded_links_active() && (from == victim || to == victim) {
         return Some(crate::degraded_link());
     }
     Some(crate::default_link())
@@ -3618,6 +3618,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: N4F0C4.n as usize - 1,
             configuration: N4F0C4,
             partition: crate::utils::Partition::Connected,
             strategy: crate::strategy::StrategyChoice::AnyScope,
@@ -3626,6 +3627,33 @@ mod tests {
             certify: CertifyChoice::SingleCancel { target_idx: 1 },
             block_filter: crate::BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
+            sizes_enable: true,
+        }
+    }
+
+    /// The link oracle gives the degraded link to every edge of the input's
+    /// victim, which need not be the last node, and the default link elsewhere.
+    #[test]
+    fn standard_link_degrades_the_edges_of_the_victim() {
+        let mut input = test_input();
+        input.configuration = N4F1C3;
+        input.degraded_network = true;
+        input.degraded_victim = 1;
+        for from in 0..4 {
+            for to in (0..4).filter(|to| *to != from) {
+                let expected = if from == 1 || to == 1 {
+                    crate::degraded_link()
+                } else {
+                    crate::default_link()
+                };
+                let link =
+                    standard_link(&input, from, to).expect("a connected run links every pair");
+                assert_eq!(
+                    (link.latency, link.jitter, link.success_rate),
+                    (expected.latency, expected.jitter, expected.success_rate),
+                    "{from} -> {to}"
+                );
+            }
         }
     }
 
@@ -3656,7 +3684,7 @@ mod tests {
                     epoch: Epoch::new(EPOCH),
                     relay: Some(relay.clone()),
                     oracle,
-                    base_link: Box::new(move |from, to| standard_link(&links, 4, from, to)),
+                    base_link: Box::new(move |from, to| standard_link(&links, from, to)),
                 },
                 <P as Simplex>::elector(TermLength::ONE, ViewDelta::zero()),
             );
@@ -3709,6 +3737,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: N4F0C4.n as usize - 1,
             configuration: N4F0C4,
             partition: crate::utils::Partition::Connected,
             strategy: crate::strategy::StrategyChoice::AnyScope,
@@ -3720,6 +3749,7 @@ mod tests {
                 target_idx: 0,
             },
             reporting: ReporterWiring::Solo,
+            sizes_enable: true,
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

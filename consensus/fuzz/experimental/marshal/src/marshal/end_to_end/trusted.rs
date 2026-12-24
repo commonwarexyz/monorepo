@@ -371,6 +371,7 @@ fn plan_twins<P: Simplex>(
         slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
+        degraded_victim: N4F1C3.n as usize - 1,
         configuration: N4F1C3,
         partition: Partition::Connected,
         strategy: input.strategy,
@@ -379,6 +380,7 @@ fn plan_twins<P: Simplex>(
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     };
     let hook = Hook::plan_marshal(prefix, observer, &mut scratch, true);
     input.raw_bytes = scratch.raw_bytes;
@@ -444,6 +446,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
         slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: input.degraded_network,
+        degraded_victim: N4F1C3.n as usize - 1,
         configuration: N4F1C3,
         partition: input.partition.clone(),
         strategy: input.strategy,
@@ -452,6 +455,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     }
 }
 

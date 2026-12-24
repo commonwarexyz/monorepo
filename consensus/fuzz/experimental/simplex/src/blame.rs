@@ -1933,6 +1933,7 @@ fn base(scenario: &Scenario, raw_bytes: Vec<u8>) -> BaseInput {
         slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
+        degraded_victim: N4F1C3.n as usize - 1,
         configuration: N4F1C3,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,
@@ -1941,6 +1942,7 @@ fn base(scenario: &Scenario, raw_bytes: Vec<u8>) -> BaseInput {
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     }
 }
 

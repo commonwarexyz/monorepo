@@ -21,10 +21,10 @@
 //!   it lasts 1 to 5 s, and the heal would release clogs drawn over 30 s
 //!   before most of them start;
 //! - the Byzantine nodes are persistent faults; a cut makes every node
-//!   [`Fault::Partitioned`] and degraded links make the last node
-//!   [`Fault::Slowed`] until GST; the clogs and slow links go through
-//!   [`FaultEnvelope::admit`], the clogs until their end or GST, the slow links
-//!   until GST.
+//!   [`Fault::Partitioned`] and degraded links make the victim
+//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`] until GST; the clogs
+//!   and slow links go through [`FaultEnvelope::admit`], the clogs until their
+//!   end or GST, the slow links until GST.
 //!
 //! The Standard runner then heals at GST and opens the budget's measured
 //! window ([`open_window`]), which panics if a temporary fault is still
@@ -174,7 +174,12 @@ pub(crate) fn prepare(
         }
     }
     if input.degraded_links_active() {
-        grant(&mut budget, n - 1, Fault::Slowed, temporary(gst));
+        grant(
+            &mut budget,
+            input.degraded_victim,
+            Fault::Slowed,
+            temporary(gst),
+        );
     }
     envelope.fit_clogs(gst);
     envelope.admit(
@@ -196,7 +201,10 @@ mod tests {
         tests::panic_without_progress_after_gst,
     };
     use arbitrary::{Arbitrary as _, Unstructured};
-    use commonware_consensus_fuzz_core::BlockFilterChoice;
+    use commonware_consensus_fuzz_core::{
+        BlockFilterChoice,
+        fault_envelope::{PLAN_SLOT_BYTES, Plans},
+    };
     use commonware_utils::TestRng;
     use rand::Rng as _;
     use std::{collections::BTreeMap, panic};
@@ -276,6 +284,31 @@ mod tests {
         let partition = Partition::Adaptive(Vec::new());
         own.inner.partition = partition.clone();
         assert_eq!(prepare(own).0.inner.partition, partition);
+    }
+
+    /// The third sub-slot of a plan slot ([`Plans::from_slot`]) reaches every
+    /// cut the cut axis draws for a connected input.
+    #[test]
+    fn the_third_sub_slot_of_a_plan_slot_reaches_every_cut() {
+        let inner = decode(&[]).inner;
+        assert!(inner.partition.is_connected());
+        let mut rng = TestRng::new(0);
+        let mut cuts = Vec::new();
+        for _ in 0..512 {
+            let mut slot = [0u8; PLAN_SLOT_BYTES];
+            rng.fill_bytes(&mut slot);
+            slot[0] = 6;
+            let (envelope, _) = prepare(FaultEnvelope::new(inner.clone(), Plans::from_slot(slot)));
+            let Partition::Static(cut) = envelope.inner.partition else {
+                panic!("the cut axis cuts a connected input");
+            };
+            if !cuts.contains(&cut) {
+                cuts.push(cut);
+            }
+        }
+        for cut in &SetPartition::N4[1..] {
+            assert!(cuts.contains(cut), "{cut:?} never drawn");
+        }
     }
 
     /// The empty input and each pinned input run to the same report twice.

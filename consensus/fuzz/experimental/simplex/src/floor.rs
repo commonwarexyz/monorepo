@@ -210,6 +210,7 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
             slow_certifiers: false,
             handoff,
             degraded_network,
+            degraded_victim: configuration.n as usize - 1,
             configuration,
             partition,
             strategy,
@@ -218,6 +219,7 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
             certify: CertifyChoice::Always,
             block_filter: BlockFilterChoice::None,
             reporting,
+            sizes_enable: true,
             tape,
             raw_bytes,
         },
@@ -972,6 +974,7 @@ mod tests {
                 slow_certifiers: false,
                 handoff: Handoff::Wait,
                 degraded_network: false,
+                degraded_victim: configuration.n as usize - 1,
                 configuration,
                 partition,
                 strategy: StrategyChoice::AnyScope,
@@ -980,6 +983,7 @@ mod tests {
                 certify: CertifyChoice::Always,
                 block_filter: BlockFilterChoice::None,
                 reporting: ReporterWiring::Solo,
+                sizes_enable: true,
             },
         }
     }

@@ -1572,4 +1572,26 @@ mod tests {
             );
         }
     }
+
+    /// The framed ghost extensions give the mild plan, a connected network and
+    /// no degraded links on the empty and all-zero inputs.
+    #[test]
+    fn the_ghost_extensions_are_mild_on_zero_inputs() {
+        use commonware_consensus_fuzz_core::{
+            extensions::{BaseExt, GhostExt, GhostNetExt, StandardN4, TermExt},
+            framing::FramedInput,
+        };
+
+        type Framed = FramedInput<(BaseExt<StandardN4>, TermExt, GhostNetExt, GhostExt)>;
+        let prefix = Framed::PREFIX_LEN;
+        for raw in [Vec::new(), vec![0; prefix], vec![0; prefix + 8]] {
+            let framed = Framed::decode(&raw);
+            assert_eq!(
+                GhostPlan::from_byte(framed.extensions.3.byte),
+                GhostPlan::from_byte(0)
+            );
+            let input = framed.into_fuzz_input();
+            assert!(input.partition.is_connected() && !input.degraded_network);
+        }
+    }
 }

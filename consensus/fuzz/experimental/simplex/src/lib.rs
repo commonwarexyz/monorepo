@@ -734,7 +734,14 @@ where
         *cut.lock() = Some(input.partition.clone());
     }
     if input.degraded_links_active() {
-        setup_degraded_network(oracle, participants, baseline, initial.as_ref()).await;
+        setup_degraded_network(
+            oracle,
+            participants,
+            input.degraded_victim,
+            baseline,
+            initial.as_ref(),
+        )
+        .await;
     }
     slow::start(
         context,
@@ -4893,7 +4900,19 @@ pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
 /// Unlike [`fuzz`], this is an explicit opt-in used only by dedicated audit
 /// targets. It runs the same basic and vote invariants as Standard mode, then
 /// dispatches the additional audit invariants through [`invariants::check`].
-pub fn fuzz_audit<P: simplex::Simplex>(mut input: FuzzInput) {
+/// A first raw byte divisible by 4 asks for rejected certification
+/// ([`fuzz_audit_with`]).
+pub fn fuzz_audit<P: simplex::Simplex>(input: FuzzInput) {
+    let reject_cert = input.raw_bytes.first().is_some_and(|byte| byte % 4 == 0);
+    fuzz_audit_with::<P>(input, reject_cert);
+}
+
+/// [`fuzz_audit`] with the rejected-certification choice given: when
+/// `reject_cert` is set, the input certifies with [`CertifyChoice::Always`],
+/// and the instantiation names a Byzantine-led view the run reaches
+/// ([`simplex::Simplex::audit_rejection_view`]), every correct validator
+/// rejects certification of that view.
+pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: bool) {
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     // Rejected certification is sampled only for instantiations that expose a
     // statically known Byzantine-led view. General fuzz targets never receive
@@ -4901,7 +4920,7 @@ pub fn fuzz_audit<P: simplex::Simplex>(mut input: FuzzInput) {
     // certifiable-by-construction payload. Under stable terms the view lies
     // inside the Byzantine leader's term, after its first view.
     if input.certify == CertifyChoice::Always
-        && input.raw_bytes.first().is_some_and(|byte| byte % 4 == 0)
+        && reject_cert
         && let Some(view) = P::audit_rejection_view(
             input.configuration,
             P::effective_term_length(input.term_length),
@@ -4926,13 +4945,23 @@ pub fn fuzz_audit<P: simplex::Simplex>(mut input: FuzzInput) {
 /// node omits every notarize vote and finalization certificate received from
 /// the network.
 ///
-/// The selected victim is derived from the first raw input byte. All
-/// non-notarize votes remain connected, as do notarization and nullification
-/// certificates on both the certificate and resolver channels.
+/// The selected victim is the first raw input byte modulo the node count of
+/// the forced four-node configuration ([`fuzz_audit_notarize_omission_with`]).
+/// All non-notarize votes remain connected, as do notarization and
+/// nullification certificates on both the certificate and resolver channels.
 pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
+    force_notarize_omission(&mut input);
+    let victim = notarize_omission_victim(&input);
+    fuzz_audit_notarize_omission_with::<P>(input, victim);
+}
+
+/// [`fuzz_audit_notarize_omission`] with the omitting node given: node
+/// `victim` modulo the node count of the forced four-node configuration.
+pub fn fuzz_audit_notarize_omission_with<P: simplex::Simplex>(mut input: FuzzInput, victim: usize) {
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     force_notarize_omission(&mut input);
-    let omission = NotarizeOmission::new(notarize_omission_victim(&input));
+    let n = usize::try_from(input.configuration.n).expect("node count exceeds usize");
+    let omission = NotarizeOmission::new(victim % n);
 
     print_fuzz_input::<P>(Mode::Standard, &input);
     let raw_bytes = input.raw_bytes.clone();
@@ -5334,6 +5363,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: N4F0C4.n as usize - 1,
             configuration: N4F0C4,
             partition: Partition::Connected,
             strategy: StrategyChoice::AnyScope,
@@ -5342,6 +5372,7 @@ mod tests {
             certify: CertifyChoice::Always,
             block_filter: BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
+            sizes_enable: true,
         }
     }
 
@@ -7796,6 +7827,7 @@ mod tests {
             slow_certifiers: false,
             handoff: Handoff::Vote(()),
             degraded_network: false,
+            degraded_victim: N4F1C3.n as usize - 1,
             configuration: N4F1C3,
             partition: Partition::Adaptive(Vec::new()),
             strategy: StrategyChoice::SmallScope {
@@ -7807,6 +7839,7 @@ mod tests {
             certify: CertifyChoice::Always,
             block_filter: BlockFilterChoice::None,
             reporting: ReporterWiring::EmptySlot,
+            sizes_enable: true,
         };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
     }
@@ -8188,12 +8221,14 @@ mod tests {
             slow_certifiers: true,
             handoff: Handoff::Wait,
             degraded_network: false,
+            degraded_victim: N4F1C3.n as usize - 1,
             strategy: StrategyChoice::AnyScope,
             mailbox_size: DEFAULT_MAILBOX_SIZE,
             forwarding: ForwardPolicy::Disabled,
             certify: CertifyChoice::Always,
             block_filter: BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
+            sizes_enable: true,
         }
     }
 

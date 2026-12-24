@@ -424,6 +424,11 @@ impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Clogged<I> {
 }
 
 impl<I> Clogged<I> {
+    /// The input `inner` with the clogs `plan`.
+    pub fn new(inner: I, plan: ClogPlan) -> Self {
+        Self { inner, plan }
+    }
+
     /// Runs `f` on the inner input with the plan armed on this thread: every
     /// [`attach`] that `f` reaches gets the plan. The plan is disarmed when `f`
     /// returns or unwinds. [`log`], [`log_origin`] and [`held_messages`] are
@@ -1678,7 +1683,7 @@ impl<P: Array, R: fmt::Debug> fmt::Debug for Receiver<P, R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         CertifyChoice, FuzzInput, N4F1C3, ReporterWiring, block_relay, ingress, setup_network,
@@ -3049,7 +3054,7 @@ mod tests {
     /// bytes `b, b + 1, ...`, one direction, starts one step `g` apart in clog
     /// order, all held together after the last start, and releases one step
     /// `g` apart.
-    fn is_swizzle(clogs: &[Clog]) -> bool {
+    pub(crate) fn is_swizzle(clogs: &[Clog]) -> bool {
         if clogs.len() < 2 {
             return false;
         }

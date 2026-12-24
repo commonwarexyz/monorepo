@@ -56,6 +56,7 @@ fn driver_input(configuration: Configuration) -> DriverInput {
         slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
+        degraded_victim: configuration.n as usize - 1,
         configuration,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,
@@ -64,6 +65,7 @@ fn driver_input(configuration: Configuration) -> DriverInput {
         certify: CertifyChoice::Always,
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
+        sizes_enable: true,
     }
 }
 
