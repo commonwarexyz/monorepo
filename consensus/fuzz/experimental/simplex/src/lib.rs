@@ -84,6 +84,7 @@ use commonware_utils::{
 };
 pub use floor::{FloorFuzzInput, FloorMode, fuzz_floor_audit};
 use futures::future::join_all;
+pub use mallory::schedule::MalloryFuzzInput;
 pub use n7::{N7AuditInput, fuzz_n7_audit};
 use rand::RngExt as _;
 use std::{
@@ -8455,14 +8456,16 @@ mod tests {
             test_input(seed, SMOKE_CONTAINERS, TermLength::ONE)
         }
 
-        /// The Mallory schedule prefix: the role byte, `NoFault` at every
-        /// step, then runtime entropy.
+        /// The Mallory schedule: the role byte, `NoFault` at every step, then
+        /// runtime entropy, which is also the runtime tape.
         fn mallory_input(role: AdversaryRole) -> FuzzInput {
             let mut input = smoke_input(SEED);
+            let entropy = input.runtime_tape().to_vec();
             let mut raw_bytes = vec![schedule::encode_role(role)];
             raw_bytes.extend([0u8; schedule::SCHEDULE_STEPS]);
-            raw_bytes.extend(input.raw_bytes.iter());
+            raw_bytes.extend(entropy.iter());
             input.raw_bytes = raw_bytes;
+            input.tape = entropy;
             input
         }
 
