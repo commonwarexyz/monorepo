@@ -131,6 +131,17 @@ where
         self
     }
 
+    /// First view of the oldest section that pruning keeps in any view-indexed archive.
+    fn retained_view(&self) -> View {
+        let retained = self
+            .verified_blocks
+            .retained_start()
+            .min(self.notarized_blocks.retained_start())
+            .min(self.notarizations.retained_start())
+            .min(self.finalizations.retained_start());
+        View::new(retained)
+    }
+
     /// Prune height-indexed archives to the given height.
     async fn prune_by_height(mut self, min_height: Height) -> Self {
         self.certified_blocks = self
@@ -995,16 +1006,15 @@ where
         let min_view = round.view();
         if let Some(prunable) = self.caches.remove(&round.epoch()) {
             let prunable = prunable.prune_by_view(min_view).await;
+            let retained = prunable.retained_view();
             self.caches.insert(round.epoch(), prunable);
 
             // Only a prune that moves past a section deletes one. An epoch that is not open
             // enforces no floor and moves none.
-            let items = self.cfg.prunable_items_per_section.get();
-            let section = View::new(min_view.get() / items * items);
-            if !section.is_zero() {
+            if !retained.is_zero() {
                 self.view_floor = self
                     .view_floor
-                    .max(Some(Round::new(round.epoch(), section)));
+                    .max(Some(Round::new(round.epoch(), retained)));
             }
         }
         self

@@ -6,6 +6,34 @@ use crate::{
 };
 use commonware_simd::{ArmV9, Operation, Simd};
 
+/// Half of a single BLAKE3 G mixing step using message word `mx`.
+macro_rules! g1_half1 {
+    ($rotate:ident; $simd:expr, $v:expr, $a:literal, $b:literal, $c:literal, $d:literal, $mx:expr) => {
+        $v[$a] = $simd.u32_add($simd.u32_add($v[$a], $v[$b]), $mx);
+        $v[$d] = $rotate::<_, 16>($simd, $v[$d], $v[$a]);
+        $v[$c] = $simd.u32_add($v[$c], $v[$d]);
+        $v[$b] = $rotate::<_, 12>($simd, $v[$b], $v[$c]);
+    };
+}
+
+/// Second half of a single BLAKE3 G mixing step using message word `my`.
+macro_rules! g1_half2 {
+    ($rotate:ident; $simd:expr, $v:expr, $a:literal, $b:literal, $c:literal, $d:literal, $my:expr) => {
+        $v[$a] = $simd.u32_add($simd.u32_add($v[$a], $v[$b]), $my);
+        $v[$d] = $rotate::<_, 8>($simd, $v[$d], $v[$a]);
+        $v[$c] = $simd.u32_add($v[$c], $v[$d]);
+        $v[$b] = $rotate::<_, 7>($simd, $v[$b], $v[$c]);
+    };
+}
+
+/// Full single BLAKE3 G mixing step.
+macro_rules! g1_vec {
+    ($rotate:ident; $simd:expr, $v:expr, $a:literal, $b:literal, $c:literal, $d:literal, $mx:expr, $my:expr) => {
+        g1_half1!($rotate; $simd, $v, $a, $b, $c, $d, $mx);
+        g1_half2!($rotate; $simd, $v, $a, $b, $c, $d, $my);
+    };
+}
+
 /// Keyed BLAKE3 for one full block per lane. The last `WORDS` little-endian words
 /// vary with each call. The preceding bytes are zeros and count toward the message length.
 ///
@@ -79,6 +107,62 @@ impl<S: Simd, const WORDS: usize, const GROUPS: usize> KeyedBlocks<S, WORDS, GRO
     }
 }
 
+/// Keyed BLAKE3 for repeated counter searches where one key and a fixed `PREFIX`-word suffix
+/// precede a single varying counter in word 15.
+///
+/// Words `0..15 - PREFIX` are zero, words `15 - PREFIX..15` hold `prefix`, and word 15 varies
+/// per call. All of round zero except the final half-G consuming word 15 is precomputed once.
+pub struct KeyedCounterBlocks<S: Simd, const PREFIX: usize> {
+    simd: S,
+    key: [S::U32; 8],
+    prefix: [S::U32; PREFIX],
+    initial: [S::U32; 16],
+}
+
+impl<S: Simd, const PREFIX: usize> KeyedCounterBlocks<S, PREFIX> {
+    /// Prepares the constant key and `PREFIX` message words (`1 <= PREFIX <= 7`).
+    #[inline(always)]
+    pub fn new(simd: S, key: [S::U32; 8], prefix: [S::U32; PREFIX]) -> Self {
+        const { assert!(PREFIX >= 1 && PREFIX <= 7) };
+
+        let zero = simd.u32_splat(0);
+        let mut msg = [zero; 16];
+        msg[15 - PREFIX..15].copy_from_slice(&prefix);
+
+        let mut v = [zero; 16];
+        v[..8].copy_from_slice(&key);
+        for i in 0..4 {
+            v[8 + i] = simd.u32_splat(IV[i]);
+        }
+        v[14] = simd.u32_splat(64);
+        v[15] = simd.u32_splat(KEYED_HASH | CHUNK_START | CHUNK_END | ROOT);
+
+        // Words 0..8 are zero, words 8..15 are constant, and only word 15 varies.
+        g4_vec!(
+            xor_rotate; simd, v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            zero, zero, zero, zero, zero, zero, zero, zero
+        );
+        g1_vec!(xor_rotate; simd, v, 0, 5, 10, 15, msg[8], msg[9]);
+        g1_vec!(xor_rotate; simd, v, 1, 6, 11, 12, msg[10], msg[11]);
+        g1_vec!(xor_rotate; simd, v, 2, 7, 8, 13, msg[12], msg[13]);
+        g1_half1!(xor_rotate; simd, v, 3, 4, 9, 14, msg[14]);
+
+        Self {
+            simd,
+            key,
+            prefix,
+            initial: v,
+        }
+    }
+
+    /// Returns the first 64 output bytes per message for `GROUPS` vectors of counter words.
+    #[inline(always)]
+    pub fn hash<const GROUPS: usize>(&self, counters: &[S::U32; GROUPS]) -> [[S::U32; 16]; GROUPS] {
+        self.simd
+            .execute(CompressCounter::<S, PREFIX, GROUPS>(self, counters))
+    }
+}
+
 struct Compress<'a, S: Simd, const W: usize, const G: usize>(
     &'a KeyedBlocks<S, W, G>,
     &'a [[S::U32; W]; G],
@@ -87,6 +171,11 @@ struct Compress<'a, S: Simd, const W: usize, const G: usize>(
 struct CompressPrefix<'a, S: Simd, const W: usize, const G: usize, const OUT: usize>(
     &'a KeyedBlocks<S, W, G>,
     &'a [[S::U32; W]; G],
+);
+
+struct CompressCounter<'a, S: Simd, const P: usize, const G: usize>(
+    &'a KeyedCounterBlocks<S, P>,
+    &'a [S::U32; G],
 );
 
 #[inline(always)]
@@ -161,6 +250,55 @@ macro_rules! compress_prefix {
     }};
 }
 
+macro_rules! compress_counter {
+    ($op:ident, $simd:ident, $rotate:ident) => {{
+        macro_rules! round {
+            ($state:expr; $m:expr,
+             $s0:literal, $s1:literal, $s2:literal, $s3:literal,
+             $s4:literal, $s5:literal, $s6:literal, $s7:literal,
+             $s8:literal, $s9:literal, $s10:literal, $s11:literal,
+             $s12:literal, $s13:literal, $s14:literal, $s15:literal) => {
+                if $s0 == 0 {
+                    // Only the second half of round-zero diagonal 3 depends on word 15.
+                    for (v, m) in $state.iter_mut().zip(&$m) {
+                        g1_half2!($rotate; $simd, v, 3, 4, 9, 14, m[15]);
+                    }
+                } else {
+                    for (v, m) in $state.iter_mut().zip(&$m) {
+                        g4_vec!(
+                            $rotate; $simd, v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                            m[$s0], m[$s2], m[$s4], m[$s6], m[$s1], m[$s3], m[$s5], m[$s7]
+                        );
+                    }
+                    for (v, m) in $state.iter_mut().zip(&$m) {
+                        g4_vec!(
+                            $rotate; $simd, v, 0, 1, 2, 3, 5, 6, 7, 4, 10, 11, 8, 9, 15, 12, 13, 14,
+                            m[$s8], m[$s10], m[$s12], m[$s14], m[$s9], m[$s11], m[$s13], m[$s15]
+                        );
+                    }
+                }
+            };
+        }
+
+        let mut messages = [[$simd.u32_splat(0); 16]; G];
+        for (m, &counter) in messages.iter_mut().zip($op.1) {
+            m[15 - P..15].copy_from_slice(&$op.0.prefix);
+            m[15] = counter;
+        }
+        let mut state = [$op.0.initial; G];
+        unroll_rounds!(round, state; messages);
+
+        let key = &$op.0.key;
+        for v in &mut state {
+            for i in 0..8 {
+                v[i] = $simd.u32_xor(v[i], v[8 + i]);
+                v[8 + i] = $simd.u32_xor(v[8 + i], key[i]);
+            }
+        }
+        state
+    }};
+}
+
 impl<S: Simd, const W: usize, const G: usize> Operation<S> for Compress<'_, S, W, G> {
     type Output = [[S::U32; 16]; G];
 
@@ -194,6 +332,23 @@ impl<S: Simd, const W: usize, const G: usize, const OUT: usize> Operation<S>
         S: ArmV9,
     {
         compress_prefix!(self, simd, xar, OUT)
+    }
+}
+
+impl<S: Simd, const P: usize, const G: usize> Operation<S> for CompressCounter<'_, S, P, G> {
+    type Output = [[S::U32; 16]; G];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        compress_counter!(self, simd, xor_rotate)
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        compress_counter!(self, simd, xar)
     }
 }
 
@@ -275,15 +430,71 @@ mod tests {
         }
     }
 
+    fn compare_counter<S: Simd, const P: usize, const G: usize>(simd: S) {
+        let key_words: [u32; 8] = array::from_fn(|i| 0x1122_3344u32.wrapping_mul((i + 1) as u32));
+        let prefix_words: [u32; P] =
+            array::from_fn(|i| 0x5566_7788u32.wrapping_mul((i + 3) as u32));
+        let key_vecs = key_words.map(|w| simd.u32_splat(w));
+        let prefix_vecs = prefix_words.map(|w| simd.u32_splat(w));
+        let kernel = KeyedCounterBlocks::<S, P>::new(simd, key_vecs, prefix_vecs);
+
+        let counters: [[u32; 16]; G] =
+            array::from_fn(|g| array::from_fn(|lane| (g * 16 + lane) as u32 + 7));
+        let counter_vecs = counters.map(|row| simd.u32_load(&row));
+        let output = kernel.hash::<G>(&counter_vecs);
+        let key_bytes: [[u8; 4]; 8] = key_words.map(u32::to_le_bytes);
+
+        for g in 0..G {
+            let words = output[g].map(|word| {
+                let mut row = [0; 16];
+                simd.u32_store(word, &mut row);
+                row
+            });
+            for lane in 0..S::U32_LANES {
+                let mut block = [0u8; 64];
+                for (dst, &w) in block[60 - 4 * P..60]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&prefix_words)
+                {
+                    *dst = w.to_le_bytes();
+                }
+                block[60..64].copy_from_slice(&counters[g][lane].to_le_bytes());
+                let mut expected = [0u8; 64];
+                blake3::Hasher::new_keyed(key_bytes.as_flattened().try_into().unwrap())
+                    .update(&block)
+                    .finalize_xof()
+                    .fill(&mut expected);
+                let actual = words.map(|row| row[lane].to_le_bytes());
+                assert_eq!(
+                    actual.as_flattened(),
+                    expected,
+                    "counter prefix={P}, group={g}, lane={lane}"
+                );
+            }
+        }
+    }
+
     impl<S: Simd> Operation<S> for Check {
         type Output = ();
 
         fn portable(self, simd: S) {
-            // The ninth suffix word is the first to affect the initial columns.
             compare::<_, 0, 1>(simd);
+            compare::<_, 4, 1>(simd);
+            compare::<_, 5, 2>(simd);
+            compare::<_, 6, 1>(simd);
             compare::<_, 8, 2>(simd);
+
+            // The ninth suffix word is the first to affect the initial columns.
             compare::<_, 9, 1>(simd);
             compare::<_, 16, 1>(simd);
+            compare_counter::<_, 1, 1>(simd);
+            compare_counter::<_, 3, 0>(simd);
+            compare_counter::<_, 3, 1>(simd);
+            compare_counter::<_, 3, 2>(simd);
+            compare_counter::<_, 5, 1>(simd);
+            compare_counter::<_, 7, 1>(simd);
         }
     }
 
