@@ -3,15 +3,13 @@
 #[cfg(feature = "mocks")]
 mod fuzz {
     use commonware_consensus_fuzz_simplex::{
-        FuzzInput, SimplexCertificateMockAttributable, TwinsCampaign, fuzz_twins_audit,
+        SimplexCertificateMockAttributable, TwinsCampaign, fuzz_twins_audit, inputs::CampaignInput,
     };
     use libfuzzer_sys::fuzz_target;
 
-    fn fuzz(input: FuzzInput) {
-        fuzz_twins_audit::<SimplexCertificateMockAttributable, TwinsCampaign>(input);
-    }
-
-    fuzz_target!(|input: FuzzInput| {
-        fuzz(input);
+    fuzz_target!(|input: CampaignInput| {
+        fuzz_twins_audit::<SimplexCertificateMockAttributable, TwinsCampaign>(
+            input.into_fuzz_input(),
+        );
     });
 }

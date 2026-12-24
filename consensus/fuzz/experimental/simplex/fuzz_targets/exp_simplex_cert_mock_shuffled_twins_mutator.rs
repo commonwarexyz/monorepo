@@ -3,11 +3,14 @@
 #[cfg(feature = "mocks")]
 mod fuzz {
     use commonware_consensus_fuzz_simplex::{
-        CodeCoverage, FuzzInput, SimplexCertificateMockCustomRoundRobin, TwinsMutator, fuzz,
+        CodeCoverage, SimplexCertificateMockCustomRoundRobin, TwinsMutator, fuzz,
+        inputs::TwinsMutatorInput,
     };
     use libfuzzer_sys::fuzz_target;
 
-    fuzz_target!(|input: FuzzInput| {
-        fuzz::<SimplexCertificateMockCustomRoundRobin, TwinsMutator, CodeCoverage>(input);
+    fuzz_target!(|input: TwinsMutatorInput| {
+        fuzz::<SimplexCertificateMockCustomRoundRobin, TwinsMutator, CodeCoverage>(
+            input.into_fuzz_input(),
+        );
     });
 }

@@ -13,6 +13,7 @@ pub mod floor;
 pub mod ghost;
 pub mod gray;
 pub mod happens_before;
+pub mod inputs;
 pub mod invariants;
 pub mod knobs;
 pub(crate) mod mallory;
@@ -4398,7 +4399,7 @@ fn run_twins_full<P: simplex::Simplex>(
     let hb_log_run = hb_log.clone();
     let execute = |warn_dispatch: Option<Dispatch>| {
         executor.start(|mut context| async move {
-            let scenario_entropy = input.raw_bytes.clone();
+            let scenario_entropy = input.runtime_tape().to_vec();
             let mut backend = MockTwinsBackend::<P>::new(
                 input,
                 role,
