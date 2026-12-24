@@ -8036,12 +8036,16 @@ mod tests {
     /// A planted control of the Disrupter's leading: in the views it leads it
     /// sends every honest node two valid conflicting proposals, and one honest
     /// node that accepts a second proposal in a view signs both, which the
-    /// Standard family reports.
+    /// Standard family reports. An engine that still holds the node's first
+    /// notarize in full reports the pair as fault evidence. One that compacted
+    /// the phase keeps only signer facts, so it blocks the node without
+    /// evidence, and the honest-block check reports that block.
     #[test]
     fn an_honest_node_that_accepts_a_second_proposal_fails_a_standard_run() {
         use trace_oracle::plant::{Fault, fail};
+        const PLANTED: usize = 1;
         let _plan = disrupter::force(equivocating_plan(false));
-        let _planted = fail(1, Fault::AcceptSecond);
+        let _planted = fail(PLANTED, Fault::AcceptSecond);
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let _ = run_standard_once::<simplex::SimplexCertificateMockAttributable>(
                 test_input(SEED, PROPERTY_TEST_CONTAINERS, TermLength::ONE),
@@ -8057,10 +8061,11 @@ mod tests {
             .downcast_ref::<String>()
             .cloned()
             .unwrap_or_default();
-        assert!(
-            message.starts_with("Invariant violation: fault evidence against correct signers"),
-            "{message}"
-        );
+        let evidence =
+            message.starts_with("Invariant violation: fault evidence against correct signers");
+        let blocked = message.starts_with(invariants::HONEST_BLOCK)
+            && message.ends_with(&format!(" blocked honest participant {PLANTED}"));
+        assert!(evidence || blocked, "{message}");
     }
 
     /// The same Disrupter, joining quorums too, against honest engines only.

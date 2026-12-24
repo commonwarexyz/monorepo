@@ -19,7 +19,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fca89247609239eeb6915e6991111866b92d7b31025e69302bbf430cc4d2c38"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -720,7 +719,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "commonware-codec"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -734,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-codec-macros"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -744,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-coding"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -768,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-cryptography"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -809,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-cryptography-crc"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -825,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-formatting"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-macros",
  "const-hex",
@@ -833,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-macros"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-macros-impl",
  "tokio",
@@ -841,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-macros-impl"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -852,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-math"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -864,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-parallel"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -878,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-runtime"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "ahash",
  "axum",
@@ -918,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-runtime-macros"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -928,14 +927,14 @@ dependencies = [
 
 [[package]]
 name = "commonware-simd"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-macros",
 ]
 
 [[package]]
 name = "commonware-storage"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -958,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "commonware-utils"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -1175,9 +1174,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1346,9 +1345,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",

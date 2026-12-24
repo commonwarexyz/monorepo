@@ -120,6 +120,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
     type CheckedShard = CheckedShard<H>;
     type Error = Error;
 
+    fn supports(config: &Config) -> bool {
+        counts(config).is_ok()
+    }
+
     /// Bounds the serialized shard, including its index and longest possible proof.
     ///
     /// # Panics
@@ -152,8 +156,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let prefix = (data.remaining() as u32).to_be_bytes();
         let mut input = prefix.as_slice().chain(data);
         let mut shards = Vec::with_capacity(k + m);
-        while input.chunk().len() < input.remaining() {
+        let mut rest = input.chunk();
+        while rest.len() < input.remaining() {
             shards.push(read_original(&mut input, width));
+            rest = input.chunk();
         }
 
         // Borrow whole shards directly from the input. Padding can span
@@ -164,7 +170,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // workers          [ copies          | parity ]
         // wire      [ head | copies          | tail | parity ]
         // ```
-        let middle = input.chunk().chunks_exact(width);
+        let middle = rest.chunks_exact(width);
         let start = shards.len();
         let end = start + middle.len();
         let mut tail = middle.remainder();

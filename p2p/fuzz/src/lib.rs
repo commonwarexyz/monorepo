@@ -9,6 +9,7 @@ use commonware_p2p::{
         peer_set_limit,
     },
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, Handle, IoBuf, Quota, Runner, Supervisor as _,
     deterministic::{self, Context},
@@ -187,6 +188,7 @@ fn handshake(
         identity,
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ))
 }
 

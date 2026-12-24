@@ -502,11 +502,14 @@ mod tests {
     /// completed, records that it chose peer state sync again.
     #[test]
     fn a_second_sync_after_completion_fails_single_sync() {
-        use crate::stateful::backend::plant;
-        let mut input = input(3, 4, 8, 0, None, 7);
-        input.joiner_crash = Some(35);
-        // The crash lands after the joiner's sync completed on the trajectory
-        // this input takes without the branch key.
+        use crate::stateful::{backend::plant, sizes};
+        // The handoff applies at most one acknowledgement window before the
+        // sync records its completion, so the joiner crashes after one more
+        // applied height, which comes after the completion.
+        let _sizes = sizes::force(sizes::Sizes::default());
+        let window = u8::try_from(sizes::MAX_PENDING_ACKS.get()).expect("a small window");
+        let mut input = input(window + 2, 4, 8, 0, None, 7);
+        input.joiner_crash = Some(APPLIED_STEPS + (window - 1) * STEPS_PER_APPLIED_HEIGHT);
         let pipeline = PipelineConfig {
             branch_key: false,
             ..input.pipeline()

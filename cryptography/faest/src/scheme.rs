@@ -445,11 +445,9 @@ impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = buf
-            .try_take_owned::<Bytes>(V::PARAMS.sig_size)
-            .map_err(|_| CodecError::EndOfBuffer)?;
+        // A certificate should retain only the signature bytes from each vote.
         Ok(Self {
-            raw,
+            raw: u8::read_vec(buf, Self::SIZE, &())?.into(),
             _variant: PhantomData,
         })
     }
@@ -748,8 +746,20 @@ mod tests {
         let sig_bytes = sig1.encode();
         assert_eq!(sig_bytes.len(), Signature::<V>::SIZE);
         assert!(Signature::<V>::decode(Copying(&sig_bytes[..sig_bytes.len() - 1])).is_err());
-        let sig_dec = Signature::<V>::decode(sig_bytes).unwrap();
+        let sig_dec = Signature::<V>::decode(sig_bytes.clone()).unwrap();
         assert_eq!(sig1, sig_dec);
+
+        // Decoding from a larger record releases the record. Clones share the signature bytes.
+        let record = Bytes::from([sig_bytes.as_ref(), &[0xff; 32]].concat());
+        let mut input = record.clone();
+        let sig_dec = Signature::<V>::read(&mut input).unwrap();
+        assert_eq!(sig1, sig_dec);
+        assert_eq!(input.len(), record.len() - Signature::<V>::SIZE);
+        drop(input);
+        assert!(record.is_unique());
+        for sig in [sig1, sig_dec] {
+            assert!(core::ptr::eq(sig.as_ref(), sig.clone().as_ref()));
+        }
 
         // Reject private key with lowest two key bits both equal to 1.
         let mut bad_sk = sk_bytes.to_vec();
