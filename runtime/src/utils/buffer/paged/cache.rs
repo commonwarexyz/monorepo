@@ -939,10 +939,14 @@ impl CacheRef {
         self.page_size
     }
 
-    /// The number of pages the page cache's Main section holds, which bounds how many warmed pages
-    /// stay cached together until read.
-    pub fn main_capacity(&self) -> usize {
-        self.cache.read().cache.main_capacity()
+    /// The most pages one [super::Sealed::warm] considers, at least one.
+    ///
+    /// Warmed pages stay cached until read only while they fit together in the page cache's Main
+    /// section. The limit is half of it, so two warms in flight fit together. A group of warms
+    /// issued together shares one limit. Keep the sum of their [super::Sealed::pages_to_warm] within
+    /// it.
+    pub fn warm_limit(&self) -> usize {
+        (self.cache.read().cache.main_capacity() / 2).max(1)
     }
 
     /// Returns a unique id for the next blob that will use this page cache. Every id must belong
@@ -4344,12 +4348,16 @@ mod tests {
 
             // Main holds 15 pages, so only the first seven covered pages are considered.
             let ranges = [(PAGE_SIZE_U64, 1), (3 * PAGE_SIZE_U64, u64::MAX)];
+            assert_eq!(cache_ref.warm_limit(), 7);
             assert_eq!(view.warm(&ranges).await.unwrap(), 7);
             assert!(is_cached(&cache_ref, id, 1));
             assert!(!is_cached(&cache_ref, id, 2));
             assert!(is_cached(&cache_ref, id, 8));
             assert!(!is_cached(&cache_ref, id, 9));
             assert_eq!(view.warm(&ranges).await.unwrap(), 0);
+
+            // The smallest cache still admits one page.
+            assert_eq!(CacheRef::new(PAGE_SIZE, NZUsize!(1)).warm_limit(), 1);
         });
     }
 
@@ -6066,7 +6074,7 @@ mod tests {
     fn test_warm_pruned_pages_do_not_consume_budget() {
         deterministic::Runner::default().start(|context| async move {
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(64));
-            let limit: u64 = Widen::widen(cache_ref.main_capacity() / 2);
+            let limit: u64 = Widen::widen(cache_ref.warm_limit());
             let bound = limit + 1;
             let pages = bound + limit + 1;
             let blob = checksummed_blob(&context, pages).await;

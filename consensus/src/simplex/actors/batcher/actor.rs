@@ -3,16 +3,20 @@ use crate::{
     Epochable, Relay, Reporter, Viewable,
     simplex::{
         Lookahead, Plan, Viewport,
-        actors::{span::MISSING_SPAN, voter},
+        actors::{offload::verify_certificate, span::MISSING_SPAN, voter},
         config::{ForwardPolicy, SkipPolicy},
         metrics::{Inbound, Peer, TimeoutReason},
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{Activity, Certificate, Proposal, Vote},
     },
     types::{Epoch, Participant, Round as Rnd, View, ViewDelta},
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::Digest;
+use commonware_codec::Read;
+use commonware_cryptography::{
+    Digest,
+    certificate::{Attester, ScopeCfg},
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, utils::codec::WrappedReceiver};
 use commonware_parallel::Strategy;
@@ -50,7 +54,7 @@ struct Current {
 pub struct Actor<E, S, B, D, Re, Rl, T>
 where
     E: Spawner + Metrics + Clock + CryptoRng,
-    S: Scheme<D>,
+    S: Attester,
     B: Blocker<Name = S::Name>,
     D: Digest,
     Re: Reporter<Activity = Activity<S, D>>,
@@ -98,7 +102,7 @@ where
 impl<E, S, B, D, Re, Rl, T> Actor<E, S, B, D, Re, Rl, T>
 where
     E: Spawner + Metrics + Clock + CryptoRng,
-    S: Scheme<D>,
+    S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>> + CertificateVerifier<D>,
     B: Blocker<Name = S::Name>,
     D: Digest,
     Re: Reporter<Activity = Activity<S, D>>,
@@ -598,13 +602,21 @@ where
                     epoch = self.epoch.traced(),
                     view = view.traced()
                 );
-                let _guard = span.entered();
 
                 // Verify the certificate.
-                if !message.verify(self.context.as_mut(), self.scheme.as_ref(), &self.strategy) {
+                let verified = verify_certificate(
+                    self.context.as_mut(),
+                    span.clone(),
+                    &self.scheme,
+                    message,
+                    &self.strategy,
+                )
+                .await;
+                let _guard = span.entered();
+                let Some(message) = verified else {
                     commonware_p2p::block!(self.blocker, sender, %view, %kind, "invalid certificate");
                     continue;
-                }
+                };
 
                 // Store and forward to voter, revisiting the round when the
                 // certificate may have unlocked already-buffered votes.

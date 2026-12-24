@@ -1240,7 +1240,7 @@ pub mod tests {
     const unsafe fn admitting_noop(_: *const ()) {}
 
     /// A waker whose next clone runs `work` outside any worker borrow.
-    fn admitting_waker(work: impl FnOnce() + 'static) -> Waker {
+    pub(crate) fn admitting_waker(work: impl FnOnce() + 'static) -> Waker {
         ON_CLONE.with(|slot| *slot.borrow_mut() = Some(Box::new(work)));
         // SAFETY: The vtable never dereferences the null data pointer.
         unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &ADMITTING_VTABLE)) }

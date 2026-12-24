@@ -12,6 +12,7 @@ use commonware_cryptography::{
     handshake::sake::X25519,
     transcript::Hasher,
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
@@ -96,6 +97,7 @@ fn exchange<H: Hasher>(
                 Identity::new(signer.public_key()).with::<H>(signer, X25519),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
+                Sequential,
             ))
         };
         let suite = |upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>, peer: PublicKey| {

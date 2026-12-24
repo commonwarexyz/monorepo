@@ -1,5 +1,4 @@
-//! Verify the certificates of multiple certificate [`Scheme`](crate::certificate::Scheme)s with
-//! one flat, static-dispatch type without trait objects.
+//! Verify certificates from multiple schemes with one statically dispatched type.
 //!
 //! When a protocol changes certificate schemes across scopes (such as consensus epochs), consumers
 //! must hold certificates from every era in one archive and type. [`crate::impl_certificate_indexed!`]
@@ -673,8 +672,8 @@ mod tests {
         Digest, Hasher as _, Sha256, Signer,
         bls12381::primitives::{ops, variant::MinPk},
         certificate::{
-            ConstantProvider, Provider as _, Roster, Scheme as _, ScopeCfg as _, Scoped, Subject,
-            Verifier,
+            Attester as _, ConstantProvider, Provider as _, Roster, ScopeCfg as _, Scoped,
+            Signer as _, Subject, Verifier,
         },
         ed25519::{self, PublicKey},
         sha256::Digest as Sha256Digest,
@@ -683,7 +682,7 @@ mod tests {
     use commonware_codec::{Decode, Encode, Read};
     use commonware_parallel::{Sequential, Strategy};
     use commonware_utils::{
-        Faults as _, N3f1, non_empty,
+        Faults as _, N3f1, NZU32, non_empty,
         ordered::{BiMap, Set},
         test_rng,
     };
@@ -913,8 +912,8 @@ mod tests {
         assert_eq!(format!("{:?}", cfg.for_scope(0u64).unwrap()), "Ed25519");
         assert_eq!(format!("{:?}", cfg.for_scope(1u64).unwrap()), "Multisig");
         assert_eq!(
-            <counted::Verifier as Verifier>::Faults::quorum(4),
-            N3f1::quorum(4)
+            <counted::Verifier as Verifier>::Faults::quorum(NZU32!(4)),
+            N3f1::quorum(NZU32!(4))
         );
         assert_eq!(
             counted::Verifier::max_certificate_size(10),

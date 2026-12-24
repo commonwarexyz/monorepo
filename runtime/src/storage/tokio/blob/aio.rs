@@ -41,6 +41,8 @@ type Completion = Result<(usize, IoBufsMut), Error>;
 /// Return the blob's `O_DIRECT` descriptor. [`crate::storage::open_direct`] opens it on first use.
 pub(super) fn direct(file: &Shared) -> Option<&File> {
     crate::storage::open_direct(&file.direct, file)
+        .ok()
+        .flatten()
 }
 
 /// Return the superset of the `len` bytes at physical `offset` aligned to a blob page, as its

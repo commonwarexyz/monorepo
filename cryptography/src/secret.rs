@@ -137,7 +137,7 @@ impl<T: CtEq> Eq for Secret<T> {}
 #[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
-    use crate::{Hasher as _, Sha3_256, transcript::Hasher as _};
+    use crate::{Hasher as _, SecretHasher as _, Sha3_256};
     use core::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -195,7 +195,7 @@ mod tests {
         let mut hasher = Sha3_256::default();
         hasher.update(b"secret");
         let state = Secret::new(hasher).expose_unwrap();
-        assert_eq!(state.snapshot(), Sha3_256::hash(&[b"secret"]).0);
+        assert_eq!(state.snapshot(), Sha3_256::hash(&[b"secret"]));
         assert_wiped(state, false);
     }
 

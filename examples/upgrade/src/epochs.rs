@@ -17,10 +17,10 @@
 //! every certificate across restarts, even when later eras share a certificate encoding:
 //!
 //! ```text
-//!   epoch       ..  C-1      C        ..   D        ..
-//!   era         ..  FnDsa    Rekeyed  ..   MlKem1024
-//!   committee   ..  FnDsa    Rekeyed  ..   Rekeyed
-//!   marshal     ..  coding   coding   ..   coding
+//!   epoch       ..  C-1      C        ..   D        ..   E ..
+//!   era         ..  FnDsa    Rekeyed  ..   MlKem1024     WotsC
+//!   committee   ..  FnDsa    Rekeyed  ..   Rekeyed       WotsC
+//!   marshal     ..  coding   coding   ..   coding        coding
 //! ```
 //!
 //! Marshal reads stored certificates while it starts, so both schedules must name their epochs
@@ -228,16 +228,18 @@ mod tests {
     #[test]
     fn names_survive_a_restart() {
         deterministic::Runner::default().start(|context| async move {
-            // Name one epoch of four eras, as a node that runs through them does.
+            // Name one epoch of each era before shutdown.
             let named = [
                 (
                     Era::Classical,
                     Dissemination::Standard,
                     Committee::Classical,
                 ),
+                (Era::MlDsa, Dissemination::Coding, Committee::MlDsa),
                 (Era::FnDsa, Dissemination::Coding, Committee::FnDsa),
                 (Era::Rekeyed, Dissemination::Coding, Committee::Rekeyed),
                 (Era::MlKem1024, Dissemination::Coding, Committee::Rekeyed),
+                (Era::WotsC, Dissemination::Coding, Committee::WotsC),
             ];
             let mut epochs =
                 Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
@@ -259,7 +261,7 @@ mod tests {
                 assert_eq!(other.get(epoch), None);
                 assert_eq!(epochs.era(epoch), Some(era));
             }
-            assert_eq!(epochs.era(Epoch::new(4)), None);
+            assert_eq!(epochs.era(Epoch::new(6)), None);
         });
     }
 
