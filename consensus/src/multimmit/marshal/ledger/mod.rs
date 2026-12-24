@@ -556,13 +556,14 @@ where
             let peers = self.take_peers(PEER_TURN);
             self.drive()?;
             let fenced = self.fenced();
+            let can_serve = self.serving < self.limits.max_serving.get();
             let input = select! {
                 event = self.jobs.next_completed() => Input::Event(event),
                 result = self.delivery.acknowledge(fenced) => Input::Ack(result),
                 message = self.mailbox.recv() => Input::Message(message),
                 _ = self.feed.signal.recv() => Input::Feed,
                 delivered = self.deliveries.recv() => Input::Delivered(delivered),
-                request = self.requests.recv() => Input::Request(request),
+                request = next_request(&mut self.requests, can_serve) => Input::Request(request),
                 digest = self.publications.1.recv() => Input::Publish(digest),
                 _ = self.context.sleep(TICK) => Input::Tick,
             };
@@ -643,6 +644,9 @@ where
             taken += 1;
         }
         for _ in 0..limit {
+            if self.serving >= self.limits.max_serving.get() {
+                break;
+            }
             let Ok(request) = self.requests.try_recv() else {
                 break;
             };
@@ -1061,5 +1065,19 @@ where
     fn drop(&mut self) {
         // This owner is the only consumer of the resolver, so cancel every request it holds.
         let _ = self.resolver.retain(|_, _| false);
+    }
+}
+
+/// Receives the next peer request once a serving slot is free.
+///
+/// Leaving excess requests in the bounded peer queue while every serving slot is occupied
+/// prevents a same-turn burst from dropping requests that can be served as soon as an in-flight
+/// read finishes. Per-peer rate isolation remains the resolver's responsibility, and
+/// closed-segment parking still drops once the parking bound is full.
+async fn next_request<T>(requests: &mut mpsc::Receiver<T>, can_serve: bool) -> Option<T> {
+    if can_serve {
+        requests.recv().await
+    } else {
+        core::future::pending().await
     }
 }

@@ -707,6 +707,46 @@ fn only_a_parked_request_opens_a_segment() {
 }
 
 #[test]
+fn requests_wait_in_the_peer_queue_while_serving_is_full() {
+    runner(70).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 70, 1).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        harness.limits.max_serving = NZUsize!(1);
+        harness.start(0).await;
+        for block in &blocks {
+            harness
+                .mailbox(0)
+                .put_block(Arc::clone(block))
+                .await
+                .unwrap();
+        }
+
+        let node = harness.nodes[0].as_ref().unwrap();
+        let mut bridge = node.bridge.clone();
+        let mut request = |block: &TestBlock| {
+            bridge.produce(Key::Blocks {
+                head: block.reference(),
+                len: NonZeroU16::MIN,
+            })
+        };
+        let encoded = |block| wire::encode_blocks::<Sha256, TestBody>(std::slice::from_ref(block));
+
+        // Enqueue a burst of competing hot-block requests immediately ahead of another peer's
+        // request in the same owner turn, repeatedly. Excess requests wait in the peer queue
+        // until serving slots free instead of being dropped immediately.
+        for _ in 0..3 {
+            let competing = (0..4).map(|_| request(&blocks[0])).collect::<Vec<_>>();
+            let trailing = request(&blocks[1]);
+            for reply in competing {
+                assert_eq!(reply.await.unwrap(), encoded(&blocks[0]));
+            }
+            assert_eq!(trailing.await.unwrap(), encoded(&blocks[1]));
+        }
+        assert_eq!(counter(&context, "ledger_serve_dropped_total"), 0);
+    });
+}
+
+#[test]
 fn records_request_for_a_durable_lqc_id_is_not_parked() {
     runner(69).start(|context| async move {
         let mut harness = Harness::new(context.child("harness"), 69, 1).await;
