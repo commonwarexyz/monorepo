@@ -39,8 +39,8 @@ pub type FastInput = FramedInput<catalog::Fast>;
 /// targets, whose runners pin the network and run no Disrupter.
 pub type CampaignInput = FramedInput<catalog::Campaign>;
 
-/// The input of the chaos target: the campaign input, the engine knobs and
-/// the congestion.
+/// The input of the chaos target: the campaign input, the engine knobs, the
+/// congestion and the storage faults.
 pub type ChaosInput = FramedInput<catalog::Chaos>;
 
 /// The input of the Twins mutator targets.

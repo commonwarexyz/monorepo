@@ -4900,6 +4900,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let raw_bytes = input.raw_bytes.clone();
     let knobs = input.knobs;
     let congestion = input.congestion;
+    let storage_io = input.storage_io;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -4950,7 +4951,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion}");
+            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {storage_io}");
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
             // panic itself, before unwinding reaches here). No work needed
@@ -5498,6 +5499,7 @@ mod tests {
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         }
     }
 
@@ -8259,6 +8261,7 @@ mod tests {
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
     }
@@ -8650,6 +8653,7 @@ mod tests {
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         }
     }
 

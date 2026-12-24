@@ -23,6 +23,7 @@ use crate::{
     extensions::{BaseExt, NetworkExt, StandardN4, StrategyExt, TermExt, WithholdExt},
     fault_envelope::PLAN_SLOT_BYTES,
     knobs::KnobPlan,
+    storage_io::StorageIoPlan,
     utils::Partition,
 };
 use arbitrary::{Arbitrary, Unstructured};
@@ -216,8 +217,8 @@ config_tuple!(A, B, C, D, E, F, G, H, I, J);
 /// more than one extension. An omitted extension leaves its mild default:
 /// [`Draft::default`] holds the fields of the mild [`BaseExt`] and
 /// [`NetworkExt`] of [`StandardN4`], [`TermExt`], [`StrategyExt`],
-/// [`WithholdExt`], [`crate::knobs::KnobsExt`] and
-/// [`crate::congestion::CongestionExt`].
+/// [`WithholdExt`], [`crate::knobs::KnobsExt`],
+/// [`crate::congestion::CongestionExt`] and [`crate::storage_io::StorageIoExt`].
 #[derive(Clone, Debug)]
 pub struct Draft {
     pub(crate) required_containers: u64,
@@ -244,6 +245,7 @@ pub struct Draft {
     pub(crate) withhold: WithholdExt,
     pub(crate) knobs: KnobPlan,
     pub(crate) congestion: CongestionPlan,
+    pub(crate) storage_io: StorageIoPlan,
 }
 
 impl Default for Draft {
@@ -272,6 +274,7 @@ impl Default for Draft {
             withhold: WithholdExt::mild_default(),
             knobs: KnobPlan::DEFAULT,
             congestion: CongestionPlan::OFF,
+            storage_io: StorageIoPlan::OFF,
         }
     }
 }
@@ -302,6 +305,7 @@ impl Draft {
             withhold,
             knobs,
             congestion,
+            storage_io,
         } = self;
 
         let degraded_victim =
@@ -334,6 +338,7 @@ impl Draft {
             sizes_enable,
             knobs,
             congestion,
+            storage_io,
             tape: tape.clone(),
             raw_bytes: tape,
         };
@@ -511,6 +516,7 @@ pub mod catalog {
             TwinConfigExt, WithholdExt,
         },
         knobs::KnobsExt,
+        storage_io::StorageIoExt,
     };
 
     /// The VRF chaos target (4 bytes). The VRF scheme ignores the term
@@ -526,9 +532,15 @@ pub mod catalog {
     /// and the Mallory header (4 bytes): their runners pin the network and run
     /// no Disrupter.
     pub type Campaign = (BaseExt<StandardN4>, TermExt);
-    /// The chaos target (10 bytes): the campaign tuple, the engine knobs and
-    /// the congestion.
-    pub type Chaos = (BaseExt<StandardN4>, TermExt, KnobsExt, CongestionExt);
+    /// The chaos target (12 bytes): the campaign tuple, the engine knobs, the
+    /// congestion and the storage faults.
+    pub type Chaos = (
+        BaseExt<StandardN4>,
+        TermExt,
+        KnobsExt,
+        CongestionExt,
+        StorageIoExt,
+    );
     /// The Twins mutator targets (5 bytes).
     pub type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
     /// The storage copy targets (5 bytes).
@@ -588,6 +600,7 @@ mod tests {
         fault_envelope::{AXES_TAG, Axes, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
         knobs::{KNOBS_TAG, KnobsExt},
         slow::SlowPlan,
+        storage_io::{STORAGE_IO_TAG, StorageIoExt},
     };
     use rand::RngExt as _;
     use std::{
@@ -634,7 +647,7 @@ mod tests {
         assert_eq!(FramedInput::<NotarizeOmission>::PREFIX_LEN, 3);
         assert_eq!(FramedInput::<Fast>::PREFIX_LEN, 4);
         assert_eq!(FramedInput::<Campaign>::PREFIX_LEN, 4);
-        assert_eq!(FramedInput::<Chaos>::PREFIX_LEN, 10);
+        assert_eq!(FramedInput::<Chaos>::PREFIX_LEN, 12);
         assert_eq!(FramedInput::<TwinsMutator>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<StorageCopy>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 10);
@@ -649,8 +662,8 @@ mod tests {
         assert_eq!(SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN, 32);
     }
 
-    /// The format's tags are `0x10..=0x1f`, each used once, and none is a tag
-    /// constant of the core crate.
+    /// The format's tags are `0x10..=0x1f` and `0x22`, each used once, and
+    /// none is a tag constant of the core crate.
     #[test]
     fn the_new_tags_are_unique_and_disjoint_from_the_core_tags() {
         let new = [
@@ -670,10 +683,11 @@ mod tests {
             MALLORY_ENTROPY_TAG,
             KNOBS_TAG,
             CONGESTION_TAG,
+            STORAGE_IO_TAG,
         ];
         let unique: BTreeSet<u8> = new.into_iter().collect();
         assert_eq!(unique.len(), new.len());
-        assert_eq!(unique, (0x10..=0x1f).collect());
+        assert_eq!(unique, (0x10..=0x1f).chain([0x22]).collect());
         for tag in [
             AXES_TAG,
             CLOG_TAG,
@@ -881,7 +895,7 @@ mod tests {
 
     /// A short input, up to `P + 8` bytes, decodes deterministically, keeps
     /// every literal byte in its place, and completes the rest from the
-    /// region's tagged `FuzzRng`: each of the 13 config extensions, whether
+    /// region's tagged `FuzzRng`: each of the 14 config extensions, whether
     /// the input covers none, part or all of its bytes, the plan slot and the
     /// tape, for every prefix length of the catalog.
     #[test]
@@ -913,9 +927,11 @@ mod tests {
                 let (_, _, ghost_net, ghost) = FramedInput::<Ghost>::decode(&raw).extensions;
                 defined_extension(&ghost_net, &raw, 4, 3, 0x1a);
                 defined_extension(&ghost, &raw, 7, 1, 0x1b);
-                let (_, _, knobs, congestion) = FramedInput::<Chaos>::decode(&raw).extensions;
+                let (_, _, knobs, congestion, storage_io) =
+                    FramedInput::<Chaos>::decode(&raw).extensions;
                 defined_extension(&knobs, &raw, 4, 4, 0x1e);
                 defined_extension(&congestion, &raw, 8, 2, 0x1f);
+                defined_extension(&storage_io, &raw, 10, 2, 0x22);
                 let (.., congestion) = FramedInput::<Standard>::decode(&raw).extensions;
                 defined_extension(&congestion, &raw, 14, 2, 0x1f);
             }
@@ -1212,6 +1228,29 @@ mod tests {
             congested += usize::from(standard.congestion.has_bandwidth_fault());
         }
         assert!(congested > 0);
+    }
+
+    /// The storage fault extension, at its offset in the chaos tuple, gives
+    /// the input its plan; a tuple without it gives no fault.
+    #[test]
+    fn the_storage_io_extension_gives_the_input_its_plan() {
+        let mut rng = commonware_utils::test_rng();
+        let mut faulted = 0;
+        for _ in 0..1_024 {
+            let raw = bytes(&mut rng, 40);
+            let plan = StorageIoExt::decode(&raw[10..12]).resolve();
+            let chaos = FramedInput::<Chaos>::decode(&raw).into_fuzz_input();
+            assert_eq!(chaos.storage_io, plan);
+            for input in [
+                FramedInput::<Standard>::decode(&raw).into_fuzz_input(),
+                FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
+                FramedInput::<N7Audit>::decode(&raw).into_fuzz_input(),
+            ] {
+                assert!(input.storage_io.is_mild());
+            }
+            faulted += usize::from(!chaos.storage_io.is_mild());
+        }
+        assert!(faulted > 0);
     }
 
     #[test]
