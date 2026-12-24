@@ -22,7 +22,7 @@ use crate::{
                 CustodyOutcome, ProductionTimer,
             },
             resolution::{CertificateCompletion, Refusal, ResolutionCompletion, ViewRequirement},
-            scheduler::WorkKey,
+            scheduler::{ProtocolComponent, WorkKey},
             verification::{JobId, Observation, VerificationTicket},
             view::{NullificationRecoveryCompletion, ViewTimer, VqcAggregateCompletion},
         },
@@ -421,8 +421,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 encoded_len: prepared.encoded_len,
             }),
         )?;
+        let retired_view = self.durable.state.retired_view;
         if self.already_held(prepared.artifact_id) {
-            self.finality.finish_lqc(prepared.issued.id());
+            if self.finality.finish_lqc(prepared.issued.id(), retired_view) {
+                self.scheduler
+                    .enqueue(WorkKey::Drive(ProtocolComponent::Finality));
+            }
             return Ok(Capabilities::new());
         }
 
@@ -434,7 +438,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             prepared.observation,
             prepared.validated.take(),
         )?;
-        self.finality.finish_lqc(prepared.issued.id());
+        if self.finality.finish_lqc(prepared.issued.id(), retired_view) {
+            self.scheduler
+                .enqueue(WorkKey::Drive(ProtocolComponent::Finality));
+        }
         Ok(capabilities)
     }
 
@@ -664,7 +671,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if self.durable.state.retired_view > certificate.view() {
             // The view aged out while aggregation was in flight, so its publication obligation
             // is already discharged and the completion cannot affect live consensus state.
-            self.finality.finish_lqc(prepared.issued.id());
+            let restaged = self
+                .finality
+                .finish_lqc(prepared.issued.id(), self.durable.state.retired_view);
+            debug_assert!(!restaged);
             return Ok((self.pending_crypto_status(), Capabilities::new()));
         }
 
