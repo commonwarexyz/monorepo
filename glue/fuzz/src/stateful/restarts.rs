@@ -187,6 +187,7 @@ async fn run<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stateful::input::MAX_RESTARTS;
     use commonware_consensus::types::TermLength;
     use commonware_utils::NZU32;
 
@@ -539,6 +540,33 @@ mod tests {
                 )),
             "{message}"
         );
+    }
+
+    /// An unpruned run, so I16 is checked, of the most restarts under stable
+    /// terms.
+    fn forced_downtime_input() -> StatefulRestartsFuzzInput {
+        let mut unpruned = input(2, 2, MAX_RESTARTS, 0);
+        unpruned.prune = None;
+        unpruned
+    }
+
+    /// Instant reboots hold every invariant, I16 included (no-panic smoke).
+    #[test]
+    fn instant_reboots_smoke() {
+        let _forced = runner::force_downtime(Duration::ZERO);
+        let _ = run_stateful_restarts(forced_downtime_input());
+    }
+
+    /// Live I16 control under the longest downtime: with every restart down
+    /// for it, the run passes, and with one node isolated at GST it fails
+    /// with `I16 violated:`, not at the runtime deadline.
+    #[test]
+    fn the_longest_downtime_fails_i16_before_the_runtime_deadline() {
+        use crate::stateful::backend::plant::Reported;
+        let _forced = runner::force_downtime(runner::MAX_RESTART_DOWNTIME);
+        let _ = run_stateful_restarts(forced_downtime_input());
+        let message = reported_failure(forced_downtime_input(), Reported::StallAfterGst(0));
+        assert!(message.starts_with("I16 violated:"), "{message}");
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

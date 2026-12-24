@@ -12,7 +12,7 @@
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 use super::net_faults;
 use super::{
-    NAMESPACE, NUM_IDENTITIES, PublicKey, RESTART_DOWNTIME, Scheme,
+    NAMESPACE, NUM_IDENTITIES, PublicKey, Scheme,
     app::{Block, CorrectApp},
     backend::Backend,
     invariants::{self, Counts, EngineObservations, RetentionWindow},
@@ -38,6 +38,8 @@ use commonware_utils::{
     sync::{Mutex, Once},
 };
 use rand::RngExt as _;
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     collections::BTreeSet, fmt, marker::PhantomData, num::NonZeroUsize, panic, sync::Arc,
     time::Duration,
@@ -563,23 +565,89 @@ pub(super) fn retention_window<B: Backend, M: Marshal>(
     }
 }
 
-/// Draw a restart schedule from the tape.
+/// The downtimes a restart draws from, set against the engines' timers
+/// (`stack.rs`): an instant reboot, two outages within one leader timeout, one
+/// leader timeout, one certification timeout, an outage of several views, one
+/// skip timeout, and one term-stall timeout.
+pub(crate) const RESTART_DOWNTIMES: [Duration; 8] = [
+    Duration::from_millis(0),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+    Duration::from_millis(3_000),
+];
+
+/// The longest of [`RESTART_DOWNTIMES`], which the bounds of the restart phase
+/// charge every restart.
+pub(crate) const MAX_RESTART_DOWNTIME: Duration = Duration::from_millis(3_000);
+
+#[cfg(test)]
+thread_local! {
+    /// The downtime every draw on this thread returns while a test forces
+    /// one ([`force_downtime`]).
+    static FORCED_DOWNTIME: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// The downtime `byte` draws: each entry of [`RESTART_DOWNTIMES`] for one byte
+/// value in eight.
+pub(crate) fn draw_downtime(byte: u8) -> Duration {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_DOWNTIME.get() {
+        return forced;
+    }
+    RESTART_DOWNTIMES[usize::from(byte) % RESTART_DOWNTIMES.len()]
+}
+
+/// Restores drawn downtimes when dropped.
+#[cfg(test)]
+pub(super) struct ForcedDowntime;
+
+#[cfg(test)]
+impl Drop for ForcedDowntime {
+    fn drop(&mut self) {
+        FORCED_DOWNTIME.set(None);
+    }
+}
+
+/// Makes every downtime drawn on this thread `downtime` until the returned
+/// guard drops, for tests: tape bytes reach a draw only through the mixing of
+/// [`FuzzRng`], so no tape picks a downtime.
+#[cfg(test)]
+pub(super) fn force_downtime(downtime: Duration) -> ForcedDowntime {
+    FORCED_DOWNTIME.set(Some(downtime));
+    ForcedDowntime
+}
+
+/// One event of a [`restart_schedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestartEvent {
+    /// Drawn delay, converted by [`paced_restarts`] into one to four heights
+    /// of victim progress.
+    pub delay: Duration,
+    /// Victim identity index in `0..nodes`.
+    pub victim: usize,
+    /// Simulated time the victim stays stopped between abort and restart.
+    pub downtime: Duration,
+}
+
+/// Draw a restart schedule from the tape: three bytes per event, for its
+/// delay, its victim, and its downtime ([`draw_downtime`]).
 ///
 /// The events are executed one at a time by a single task, which is what
 /// enforces that at most one correct identity is ever down.
-pub(crate) fn restart_schedule(
-    rng: &mut FuzzRng,
-    count: u8,
-    nodes: usize,
-) -> Vec<(Duration, usize)> {
+pub(crate) fn restart_schedule(rng: &mut FuzzRng, count: u8, nodes: usize) -> Vec<RestartEvent> {
     (0..count)
         .map(|_| {
-            let mut sample = [0u8; 2];
+            let mut sample = [0u8; 3];
             rng.fill(&mut sample[..]);
-            (
-                Duration::from_millis(50 + u64::from(sample[0] % 16) * 50),
-                usize::from(sample[1]) % nodes,
-            )
+            RestartEvent {
+                delay: Duration::from_millis(50 + u64::from(sample[0] % 16) * 50),
+                victim: usize::from(sample[1]) % nodes,
+                downtime: draw_downtime(sample[2]),
+            }
         })
         .collect()
 }
@@ -728,11 +796,6 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
     build_report::<B, M>(target, pipeline, outcome, liveness, counts)
 }
 
-/// The downtime a scheduled restart waits between abort and rejoin.
-pub(super) const fn downtime() -> Duration {
-    RESTART_DOWNTIME
-}
-
 /// The longest a scheduled restart waits for its victim's progress or for a
 /// restarted engine's new start to be recorded: long enough for a node that has
 /// just started, or has just restarted, to apply its next height without
@@ -744,11 +807,12 @@ const RESTART_PHASE_EVENT_MARGIN: Duration = Duration::from_secs(1);
 
 /// Worst-case simulated duration of a [`paced_restarts`] schedule of `restarts`
 /// events. Each event waits at most [`MAX_RESTART_WAIT`] for victim progress,
-/// stays down for [`downtime`], waits at most [`MAX_RESTART_WAIT`] in
-/// [`restart_observed`] for its new start to be recorded, and gets
-/// [`RESTART_PHASE_EVENT_MARGIN`] of poll and scheduling slack.
+/// stays down for at most [`MAX_RESTART_DOWNTIME`], waits at most
+/// [`MAX_RESTART_WAIT`] in [`restart_observed_with`] for its new start to be
+/// recorded, and gets [`RESTART_PHASE_EVENT_MARGIN`] of poll and scheduling
+/// slack.
 pub(super) fn latest_restart_phase(restarts: u8) -> Duration {
-    (MAX_RESTART_WAIT * 2 + downtime() + RESTART_PHASE_EVENT_MARGIN)
+    (MAX_RESTART_WAIT * 2 + MAX_RESTART_DOWNTIME + RESTART_PHASE_EVENT_MARGIN)
         .saturating_mul(u32::from(restarts))
 }
 
@@ -789,47 +853,35 @@ pub(super) async fn wait_for_progress(
 /// ended (when the schedule started, for the first), or after
 /// [`MAX_RESTART_WAIT`] when it has not, so a stalled node never hangs the
 /// run. The highest counts across restarts, so a restarted victim must apply
-/// new heights. Each restart waits for its new start ([`restart_observed`]).
+/// new heights. Each restart keeps its victim down for the event's downtime
+/// and waits for its new start ([`restart_observed_with`]).
 pub(super) async fn paced_restarts<B, M, EC>(
     context: &deterministic::Context,
     cluster: &Cluster<M>,
     nodes: &mut [CorrectEngine<B, M, EC>],
     observations: &[EngineObservations],
-    events: Vec<(Duration, usize)>,
+    events: Vec<RestartEvent>,
 ) where
     B: Backend,
     M: Marshal,
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     EC: ElectorConfig,
 {
-    for (delay, victim) in events {
-        let heights = 1 + (delay.as_millis() as u64).saturating_sub(50) / DELAY_MS_PER_HEIGHT;
-        let target = observations[victim].max_applied() + heights;
+    for event in events {
+        let heights = 1 + (event.delay.as_millis() as u64).saturating_sub(50) / DELAY_MS_PER_HEIGHT;
+        let target = observations[event.victim].max_applied() + heights;
         wait_for_progress(context, MAX_RESTART_WAIT, || {
-            observations[victim].max_applied() >= target
+            observations[event.victim].max_applied() >= target
         })
         .await;
-        restart_observed(context, cluster, &mut nodes[victim]).await;
+        restart_observed_with(context, cluster, &mut nodes[event.victim], event.downtime).await;
     }
 }
 
-/// Restarts `node` with [`downtime`] and waits until its new start is
-/// recorded, or [`MAX_RESTART_WAIT`] when it is not, so the checks of that
-/// start see every restart, even one that comes when the run has met its goal.
-pub(super) async fn restart_observed<B, M, EC>(
-    context: &deterministic::Context,
-    cluster: &Cluster<M>,
-    node: &mut CorrectEngine<B, M, EC>,
-) where
-    B: Backend,
-    M: Marshal,
-    MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
-    EC: ElectorConfig,
-{
-    restart_observed_with(context, cluster, node, downtime()).await;
-}
-
-/// Like [`restart_observed`], waiting `down` between abort and rejoin.
+/// Restarts `node`, waiting `down` between abort and rejoin, and waits until
+/// its new start is recorded, or [`MAX_RESTART_WAIT`] when it is not, so the
+/// checks of that start see every restart, even one that comes when the run
+/// has met its goal.
 pub(super) async fn restart_observed_with<B, M, EC>(
     context: &deterministic::Context,
     cluster: &Cluster<M>,
@@ -878,6 +930,55 @@ mod tests {
         let detail = "formatted failure";
         assert_eq!(failure(|| panic!("{detail}")), detail);
         assert!(failure(|| assert_eq!(1, 2, "control failed")).starts_with("control failed"));
+    }
+
+    /// Every downtime of the table is drawn by one byte value in eight, and
+    /// the table ascends to [`MAX_RESTART_DOWNTIME`], the downtime the bounds
+    /// of the restart phase charge every restart.
+    #[test]
+    fn every_downtime_is_drawn_equally_often() {
+        let mut drawn = std::collections::BTreeMap::new();
+        for byte in 0..=u8::MAX {
+            *drawn.entry(draw_downtime(byte)).or_insert(0usize) += 1;
+        }
+        assert_eq!(drawn.len(), RESTART_DOWNTIMES.len());
+        assert!(
+            drawn
+                .values()
+                .all(|&count| count == 256 / RESTART_DOWNTIMES.len()),
+            "{drawn:?}"
+        );
+        assert!(RESTART_DOWNTIMES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(RESTART_DOWNTIMES.last(), Some(&MAX_RESTART_DOWNTIME));
+    }
+
+    /// A schedule reads three bytes of its stream per event: its delay, its
+    /// victim and its downtime, in that order.
+    #[test]
+    fn a_schedule_draws_three_bytes_per_event() {
+        let tape: Vec<u8> = (0..32).collect();
+        let events = restart_schedule(&mut FuzzRng::new(tape.clone()), 64, 4);
+        let mut stream = FuzzRng::new(tape);
+        for event in &events {
+            let mut sample = [0u8; 3];
+            stream.fill(&mut sample[..]);
+            assert_eq!(
+                event.delay,
+                Duration::from_millis(50 + u64::from(sample[0] % 16) * 50)
+            );
+            assert_eq!(event.victim, usize::from(sample[1]) % 4);
+            assert_eq!(event.downtime, draw_downtime(sample[2]));
+        }
+    }
+
+    /// A forced downtime replaces every draw until its guard drops.
+    #[test]
+    fn a_forced_downtime_lasts_until_its_guard_drops() {
+        {
+            let _forced = force_downtime(MAX_RESTART_DOWNTIME);
+            assert!((0..=u8::MAX).all(|byte| draw_downtime(byte) == MAX_RESTART_DOWNTIME));
+        }
+        assert_eq!(draw_downtime(0), RESTART_DOWNTIMES[0]);
     }
 
     #[test]
