@@ -3923,8 +3923,7 @@ mod tests {
         }
     }
 
-    /// The positional decoder draws no victim: every input names the last node,
-    /// the one the degraded links always had.
+    /// The positional decoder draws no victim: every input names the last node.
     #[test]
     fn the_decoder_names_the_last_node_as_the_degraded_victim() {
         use rand::Rng as _;
@@ -3945,7 +3944,7 @@ mod tests {
     }
 
     /// The positional decoder draws no size gate: every input may arm the
-    /// fuzzed sizes, as every run did before the gate existed.
+    /// fuzzed sizes.
     #[test]
     fn the_decoder_enables_the_fuzzed_sizes() {
         use rand::Rng as _;
