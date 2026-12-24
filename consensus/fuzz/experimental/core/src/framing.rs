@@ -369,6 +369,21 @@ impl<T: ConfigTuple> FramedInput<T> {
         }
     }
 
+    /// Decodes the extensions of `raw` as [`Self::decode`] does, with an
+    /// empty tape: for a target that reads the bytes after the extensions
+    /// itself.
+    pub fn decode_header_only(raw: &[u8]) -> Self {
+        let extensions = if raw.is_empty() {
+            T::mild_default()
+        } else {
+            T::decode_input(raw)
+        };
+        Self {
+            extensions,
+            tape: Vec::new(),
+        }
+    }
+
     /// The extensions and then the tape. Decodes back to `self` when the tape
     /// has [`MIN_TAPE_LEN`] to [`MAX_RAW_BYTES`] bytes.
     pub fn encode(&self) -> Vec<u8> {
@@ -473,9 +488,76 @@ impl<'a, T: ConfigTuple, P: PlanExtension> Arbitrary<'a> for SlottedFramedInput<
     }
 }
 
+/// The extension tuples of the target catalog
+/// (`specs/composable-fuzz-input-format.md`, Section 5). A target reads its
+/// input as a [`FramedInput`] or [`SlottedFramedInput`] of one of them.
+pub mod catalog {
+    use crate::extensions::{
+        BaseExt, FastN4, GhostExt, GhostNetExt, LowCapVrfN4, NetworkExt, NotarizeOmissionExt,
+        RejectCertExt, StandardN4, StandardN7, StorageCopyExt, StrategyExt, TermExt, TwinConfigExt,
+        WithholdExt,
+    };
+
+    /// The VRF chaos target (4 bytes). The VRF scheme ignores the term
+    /// length and the lookahead, not the handoff decision.
+    pub type VrfChaos = (BaseExt<LowCapVrfN4>, TermExt);
+    /// The VRF Twins mutator target (5 bytes).
+    pub type VrfTwinsMutator = (BaseExt<LowCapVrfN4>, TermExt, StrategyExt);
+    /// The notarize-omission audit target (3 bytes).
+    pub type NotarizeOmission = (BaseExt<StandardN4>, NotarizeOmissionExt);
+    /// The fast target (4 bytes).
+    pub type Fast = (BaseExt<FastN4>, TermExt);
+    /// The chaos, ByzzFuzz and Twins campaign targets and the Mallory header
+    /// (4 bytes): their runners pin the network and run no Disrupter.
+    pub type Campaign = (BaseExt<StandardN4>, TermExt);
+    /// The Twins mutator targets (5 bytes).
+    pub type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
+    /// The storage copy targets (5 bytes).
+    pub type StorageCopy = (BaseExt<StandardN4>, TermExt, StorageCopyExt);
+    /// The VRF audit target (10 bytes).
+    pub type VrfAudit = (
+        BaseExt<LowCapVrfN4>,
+        TermExt,
+        NetworkExt<LowCapVrfN4>,
+        StrategyExt,
+        WithholdExt,
+    );
+    /// The ghost cluster target (8 bytes).
+    pub type Ghost = (BaseExt<StandardN4>, TermExt, GhostNetExt, GhostExt);
+    /// The twin config targets (10 bytes).
+    pub type TwinConfig = (BaseExt<StandardN4>, TermExt, TwinConfigExt);
+    /// The standard four-node targets and [`crate::FuzzInput`]'s own decoder
+    /// (10 bytes).
+    pub type Standard = (
+        BaseExt<StandardN4>,
+        TermExt,
+        NetworkExt<StandardN4>,
+        StrategyExt,
+        WithholdExt,
+    );
+    /// The four-node audit targets (11 bytes).
+    pub type Audit = (
+        BaseExt<StandardN4>,
+        TermExt,
+        NetworkExt<StandardN4>,
+        StrategyExt,
+        WithholdExt,
+        RejectCertExt,
+    );
+    /// The seven-node audit target (11 bytes).
+    pub type N7Audit = (
+        BaseExt<StandardN7>,
+        TermExt,
+        NetworkExt<StandardN7>,
+        StrategyExt,
+        WithholdExt,
+        RejectCertExt,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{catalog::*, *};
     use crate::{
         MIN_NUMBER_OF_FAULTS, N4F0C4, N7F0C7,
         extensions::*,
@@ -487,46 +569,6 @@ mod tests {
         collections::{BTreeMap, BTreeSet},
         fmt::Debug,
     };
-
-    // The extension tuples of the target catalog.
-    type VrfChaos = (BaseExt<LowCapVrfN4>,);
-    type VrfTwinsMutator = (BaseExt<LowCapVrfN4>, StrategyExt);
-    type NotarizeOmission = (BaseExt<StandardN4>, NotarizeOmissionExt);
-    type Fast = (BaseExt<FastN4>, TermExt);
-    type Campaign = (BaseExt<StandardN4>, TermExt);
-    type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
-    type StorageCopy = (BaseExt<StandardN4>, TermExt, StorageCopyExt);
-    type VrfAudit = (
-        BaseExt<LowCapVrfN4>,
-        NetworkExt<LowCapVrfN4>,
-        StrategyExt,
-        WithholdExt,
-    );
-    type Ghost = (BaseExt<StandardN4>, TermExt, GhostNetExt, GhostExt);
-    type TwinConfig = (BaseExt<StandardN4>, TermExt, TwinConfigExt);
-    type Standard = (
-        BaseExt<StandardN4>,
-        TermExt,
-        NetworkExt<StandardN4>,
-        StrategyExt,
-        WithholdExt,
-    );
-    type Audit = (
-        BaseExt<StandardN4>,
-        TermExt,
-        NetworkExt<StandardN4>,
-        StrategyExt,
-        WithholdExt,
-        RejectCertExt,
-    );
-    type N7Audit = (
-        BaseExt<StandardN7>,
-        TermExt,
-        NetworkExt<StandardN7>,
-        StrategyExt,
-        WithholdExt,
-        RejectCertExt,
-    );
 
     /// The runtime tape the format defines for a short input with extensions
     /// of `prefix` bytes, written from the definition apart from the
@@ -562,14 +604,14 @@ mod tests {
     /// The prefix lengths of the catalog.
     #[test]
     fn the_catalog_tuples_have_their_prefix_lengths() {
-        assert_eq!(FramedInput::<VrfChaos>::PREFIX_LEN, 2);
-        assert_eq!(FramedInput::<VrfTwinsMutator>::PREFIX_LEN, 3);
+        assert_eq!(FramedInput::<VrfChaos>::PREFIX_LEN, 4);
+        assert_eq!(FramedInput::<VrfTwinsMutator>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<NotarizeOmission>::PREFIX_LEN, 3);
         assert_eq!(FramedInput::<Fast>::PREFIX_LEN, 4);
         assert_eq!(FramedInput::<Campaign>::PREFIX_LEN, 4);
         assert_eq!(FramedInput::<TwinsMutator>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<StorageCopy>::PREFIX_LEN, 5);
-        assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 8);
+        assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 10);
         assert_eq!(FramedInput::<Ghost>::PREFIX_LEN, 8);
         assert_eq!(FramedInput::<TwinConfig>::PREFIX_LEN, 10);
         assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 10);
@@ -1053,10 +1095,13 @@ mod tests {
 
             let chaos = FramedInput::<VrfChaos>::decode(&raw);
             let required = chaos.extensions.0.required_containers();
+            let handoff = chaos.extensions.1.handoff_decision();
             let chaos = chaos.into_fuzz_input();
             assert_eq!(chaos.required_containers, required);
             assert!(required <= 8);
-            assert_eq!(chaos.term_length.get(), 1);
+            assert_eq!(chaos.handoff, handoff);
+            assert_eq!(chaos.configuration, crate::N4F1C3);
+            assert!(chaos.partition.is_connected() && !chaos.degraded_network);
         }
     }
 
