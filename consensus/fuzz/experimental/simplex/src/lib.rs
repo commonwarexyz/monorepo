@@ -5011,7 +5011,7 @@ mod tests {
     use super::*;
     use arbitrary::Unstructured;
     use commonware_consensus_fuzz_core::{
-        DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS, HarshFuzzInput,
+        DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS,
         MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, NAMESPACE,
         QUIET_PAIR_MIN_CONTAINERS, fuzz_runtime_timeout, strategy::StrategyChoice,
         utils::SetPartition,
@@ -5376,13 +5376,6 @@ mod tests {
         }
     }
 
-    /// The input `bytes` decode to under the harsh polarity.
-    fn harsh_input(bytes: &[u8]) -> FuzzInput {
-        <HarshFuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes))
-            .unwrap()
-            .0
-    }
-
     /// A quiet input with term length 5, optimistic views 2 and the slow-pair bit.
     fn quiet_slow_pair_input() -> FuzzInput {
         FuzzInput {
@@ -5455,51 +5448,53 @@ mod tests {
         assert_eq!(startup_view(TermLength::new(NZU32!(5))), 6);
     }
 
+    /// The configuration selector of the standard input picks `N4F1C3` for
+    /// 14 of its 16 values, the quiet pair for one and plain `N4F0C4` for the
+    /// last, whatever the other extensions hold. The quiet pair is a quiet run
+    /// with a slow pair; plain `N4F0C4` keeps its slow-certifier bit.
     #[test]
     fn configuration_draw_selects_the_quiet_pair_band() {
-        fn mild(bytes: &[u8]) -> FuzzInput {
+        use commonware_consensus_fuzz_core::framing::{FramedInput, catalog::Standard};
+        use rand::Rng as _;
+
+        fn decode(bytes: &[u8]) -> FuzzInput {
             <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes)).unwrap()
         }
-        for decode in [mild as fn(&[u8]) -> FuzzInput, harsh_input] {
-            assert_eq!(decode(&[]).configuration, N4F1C3);
-            // The five draws before the partition take their low end. The
-            // partition byte and every byte after the configuration take each
-            // end in turn, so under either polarity some input starts from an
-            // adaptive partition, some from a failing certifier and some from
-            // a withheld block.
-            for (partition, tail) in [(0, 0), (0, u8::MAX), (u8::MAX, 0), (u8::MAX, u8::MAX)] {
-                for b in 0..=u8::MAX {
-                    let mut bytes = [tail; 32];
-                    bytes[..5].fill(0);
-                    bytes[5] = partition;
-                    bytes[6] = b;
-                    let input = decode(&bytes);
-                    // The draw scales its byte to a percentile.
-                    match u32::from(b) * 100 / 256 {
-                        90..=94 => {
-                            assert_eq!(input.configuration, N4F0C4, "byte {b}");
-                            assert_eq!(input.partition, Partition::Connected, "byte {b}");
-                            assert_eq!(input.certify, CertifyChoice::Always, "byte {b}");
-                            assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {b}");
-                            assert!(input.slow_certifiers, "byte {b}");
-                            assert!(input.optimistic_views.get() >= 1, "byte {b}");
-                            assert!(
-                                input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
-                                "byte {b}"
-                            );
-                            if input.term_length.get() == 1 {
-                                assert_eq!(input.handoff, Handoff::Vote(()), "byte {b}");
-                            }
-                            assert!(quiet_run(&input, false) && slow_pair(&input, false));
+        assert_eq!(decode(&[]).configuration, N4F1C3);
+        let mut rng = commonware_utils::test_rng();
+        for _ in 0..256 {
+            let mut bytes = vec![0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let drawn = FramedInput::<Standard>::decode(&bytes);
+            for selector in 0..=15u8 {
+                let mut framed = drawn.clone();
+                framed.extensions.2.configuration = selector;
+                let input = decode(&framed.encode());
+                match selector {
+                    14 => {
+                        assert_eq!(input.configuration, N4F0C4, "{framed:?}");
+                        assert_eq!(input.partition, Partition::Connected, "{framed:?}");
+                        assert_eq!(input.certify, CertifyChoice::Always, "{framed:?}");
+                        assert_eq!(input.block_filter, BlockFilterChoice::None, "{framed:?}");
+                        assert!(input.slow_certifiers, "{framed:?}");
+                        assert!(input.optimistic_views.get() >= 1, "{framed:?}");
+                        assert!(
+                            input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
+                            "{framed:?}"
+                        );
+                        if input.term_length.get() == 1 {
+                            assert_eq!(input.handoff, Handoff::Vote(()), "{framed:?}");
                         }
-                        95..=99 => {
-                            assert_eq!(input.configuration, N4F0C4, "byte {b}");
-                            // The plain band keeps the bit its byte, the first of
-                            // the tail, gives.
-                            assert_eq!(input.slow_certifiers, tail == u8::MAX, "byte {b}");
-                        }
-                        _ => assert_eq!(input.configuration, N4F1C3, "byte {b}"),
+                        assert!(quiet_run(&input, false) && slow_pair(&input, false));
                     }
+                    15 => {
+                        assert_eq!(input.configuration, N4F0C4, "{framed:?}");
+                        assert_eq!(
+                            input.slow_certifiers, framed.extensions.2.slow_certifiers,
+                            "{framed:?}"
+                        );
+                    }
+                    _ => assert_eq!(input.configuration, N4F1C3, "{framed:?}"),
                 }
             }
         }
@@ -6981,13 +6976,23 @@ mod tests {
         });
     }
 
-    /// The root of the harsh polarity and short inputs near it run a
-    /// Standard run to its end.
+    /// Short inputs of the standard decoder run a Standard run to its end: the
+    /// empty input, one byte, and the extensions of an adaptive partition with
+    /// no tape bytes.
     #[test]
-    fn harsh_short_inputs_run_to_the_end() {
-        for bytes in [&[][..], &[9], &[9, 2, 0, 0]] {
-            let input = harsh_input(bytes);
-            assert_eq!(input.partition, Partition::Adaptive(Vec::new()));
+    fn short_inputs_run_to_the_end() {
+        use commonware_consensus_fuzz_core::framing::{FramedInput, catalog::Standard};
+
+        let mut adaptive = FramedInput::<Standard>::decode(&[]);
+        adaptive.extensions.2.partition = 2;
+        let adaptive = adaptive.encode();
+        for bytes in [&[][..], &[9], &adaptive[..]] {
+            let input =
+                <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes))
+                    .unwrap();
+            if bytes.len() > 1 {
+                assert_eq!(input.partition, Partition::Adaptive(Vec::new()));
+            }
             standard(input);
         }
     }
