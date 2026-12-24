@@ -62,9 +62,14 @@ enacts `Kill`, `Start` and `Reload` through a `Crashes` backend and every other
 action and check itself.
 
 - `Tears` is the backend of `exp_simplex_cert_mock_chaos`. Its `kill`,
-  `start` and `reload` make the calls the three arms of `enact` made before
-  the split, in the same order (`Tears::plan`, `crash_stop` or `abort_tasks`,
-  `Tears::tear`, `restart_durable`).
+  `start`, `reload_crash` and `reload_restart` make the calls the three arms
+  of `enact` made before the split, in the same order (`Tears::plan`,
+  `crash_stop` or `abort_tasks`, `Tears::tear`, `restart_durable`); a
+  `Reload` is `reload_crash` then `reload_restart`, so the storage fault plan
+  can end the victim's incarnation between the two. `start` first forgets the
+  partition's tear shadows (`ShadowStorage::forget`): after a kill the tear
+  already took them, and after a storage fault stop, which tears nothing,
+  the restart check's raw opens settle their unsynced writes.
 - `Hosts` is the backend of the new target.
 - `pin_input` pins the four input fields every Chaos episode, in one runtime
   or on hosts, overrides
