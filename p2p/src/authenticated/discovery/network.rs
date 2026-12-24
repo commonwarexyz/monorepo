@@ -3,7 +3,7 @@
 use super::{
     Upgrader,
     actors::{dialer, listener, spawner, tracker},
-    config::Config,
+    config::{Config, min_message_size},
 };
 use crate::{
     Channel,
@@ -65,8 +65,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the configured payload limit or the peer discovery message bound exceeds the
-    /// stream limit, or if capacity arithmetic overflows.
+    /// Panics if the configured payload limit exceeds the stream limit or is too small for peer
+    /// discovery messages ([`Config::max_message_size`]), or if capacity arithmetic overflows.
     pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
@@ -74,7 +74,7 @@ where
             cfg.max_message_size <= max_size::<U>(),
             "maximum message size exceeds stream limit"
         );
-        let data_frame = cfg
+        let max_frame_size = cfg
             .max_message_size
             .checked_add(MAX_PAYLOAD_OVERHEAD)
             .expect("maximum frame size overflow");
@@ -113,17 +113,15 @@ where
             ip_namespace,
         );
 
-        // Peer discovery messages share each connection's stream with application data, so the
-        // frame carries the larger of an application payload at the limit and the gossip message
-        // bound. The payload limit alone bounds application data, so peers whose gossip sizes
-        // differ admit the same application payloads.
-        let gossip = u32::try_from(cfg.max_gossip_size(info_verifier.signatures.max_size()))
-            .expect("gossip size must fit in u32");
+        // Peer discovery messages must fit the frame of an application payload at the limit. A
+        // frame sized for the local keys and peer-set capacity instead would differ between nodes,
+        // and a stream that packs messages could fill one that its peer rejects.
+        let min_message_size =
+            min_message_size::<U::Name>(cfg.max_peers_per_set, info_verifier.signatures.max_size());
         assert!(
-            gossip <= U::MAX_SIZE,
-            "largest peer discovery message exceeds stream limit"
+            Widen::<usize>::widen(cfg.max_message_size) >= min_message_size,
+            "maximum message size is below the {min_message_size} bytes peer discovery needs"
         );
-        let max_frame_size = data_frame.max(gossip);
         let max_peer_set_size: u64 = Widen::widen(cfg.max_peers_per_set.get());
 
         // Start with no tracked peer sets.
@@ -140,6 +138,7 @@ where
                 tracked_peer_sets: cfg.tracked_peer_sets,
                 peer_connection_cooldown: cfg.peer_connection_cooldown,
                 peer_gossip_max_count: cfg.peer_gossip_max_count.get(),
+                max_frame_size: Widen::widen(max_frame_size),
                 dial_fail_limit: cfg.dial_fail_limit,
                 block_duration: cfg.block_duration,
             },
@@ -342,6 +341,7 @@ mod tests {
         Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey, Signature},
     };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{
         Entry as _, SakeCupsSuite, cups,
@@ -378,6 +378,7 @@ mod tests {
                 identity,
                 Duration::from_secs(5),
                 Duration::from_secs(10),
+                Sequential,
             ));
             let entry = upgrader.keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
@@ -487,36 +488,47 @@ mod tests {
         });
     }
 
-    /// The payload limit stays the configured value on every node and only the frame grows to
-    /// carry peer gossip, so nodes whose peer-set capacities differ admit the same payloads.
-    #[test]
-    fn test_gossip_sizes_frame_not_payload_limit() {
-        const MAX_MESSAGE_SIZE: u32 = 0;
-        let make_config = |max_peers_per_set: NonZeroUsize| Config {
+    /// Returns a configuration for sets of at most `max_peers_per_set` and the given payload limit.
+    fn sized(
+        max_peers_per_set: NonZeroUsize,
+        max_message_size: usize,
+    ) -> Config<impl Upgrader<Name = PublicKey, Suite = SakeCupsSuite>> {
+        Config {
             max_peers_per_set,
             ..Config::test(
                 PrivateKey::from_seed(0),
                 SocketAddr::from(([127, 0, 0, 1], 0)),
                 Vec::new(),
-                MAX_MESSAGE_SIZE,
+                crate::max_message_size([max_message_size]),
             )
-        };
+        }
+    }
 
-        // The gossip message bound for each capacity exceeds the data frame at the payload
-        // limit and grows with capacity.
-        let data_frame: usize = Widen::widen(MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD);
-        let capacities = [NZUsize!(2), NZUsize!(200_000)];
-        let sizes =
-            capacities.map(|capacity| make_config(capacity).max_gossip_size(Signature::SIZE));
-        assert!(data_frame < sizes[0] && sizes[0] < sizes[1]);
-
-        // Each network keeps the configured payload limit and sizes its frame for its own gossip.
-        for (capacity, size) in capacities.into_iter().zip(sizes) {
+    /// Nodes with the same payload limit use the same frame, whatever their peer-set capacities.
+    /// The limit is the smallest that the larger capacity allows.
+    #[test]
+    fn test_payload_limit_sizes_frame() {
+        let limit = min_message_size::<PublicKey>(NZUsize!(200_000), Signature::SIZE);
+        for capacity in [NZUsize!(2), NZUsize!(200_000)] {
             deterministic::Runner::default().start(|context| async move {
-                let (network, _) = Network::new(context.child("network"), make_config(capacity));
-                assert_eq!(network.cfg.max_message_size, MAX_MESSAGE_SIZE);
-                assert_eq!(network.max_frame_size, u32::try_from(size).unwrap());
+                let (network, _) = Network::new(context.child("network"), sized(capacity, limit));
+                assert_eq!(
+                    Widen::<usize>::widen(network.max_frame_size),
+                    limit + Widen::<usize>::widen(MAX_PAYLOAD_OVERHEAD)
+                );
             });
         }
+    }
+
+    /// The limit must fit the larger of one address record and one bit vector.
+    #[rstest]
+    #[case::record(NZUsize!(2))]
+    #[case::bit_vec(NZUsize!(200_000))]
+    #[should_panic(expected = "bytes peer discovery needs")]
+    fn test_payload_limit_below_min(#[case] capacity: NonZeroUsize) {
+        let limit = min_message_size::<PublicKey>(capacity, Signature::SIZE) - 1;
+        deterministic::Runner::default().start(|context| async move {
+            let _ = Network::new(context.child("network"), sized(capacity, limit));
+        });
     }
 }

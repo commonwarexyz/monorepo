@@ -89,7 +89,7 @@ use std::{
 };
 
 const NAMESPACE: &[u8] = b"discovery_rollout";
-const MAX_MESSAGE_SIZE: u32 = 1_024;
+const MAX_MESSAGE_SIZE: u32 = 4 * 1_024;
 
 /// Period at which a connection sends a bit vector.
 const GOSSIP: Duration = Duration::from_secs(1);
