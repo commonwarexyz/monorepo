@@ -10,8 +10,8 @@ use crate::{
     Epochable as _,
     multimmit::{
         config::{
-            HEIGHT_WINDOW_PIPELINES, Profile, ResourceLimits, Role, Tuning,
-            VERIFIED_BLOCKS_PER_HEIGHT,
+            EARLY_ARTIFACTS_PER_SIGNER, HEIGHT_WINDOW_PIPELINES, Profile, ResourceLimits, Role,
+            Tuning, VERIFIED_BLOCKS_PER_HEIGHT,
         },
         machine::{
             capability::{Capability, ObservedBlock, ValidatorCommand},
@@ -812,4 +812,51 @@ fn forged_pending_blocks_cannot_crowd_out_the_honest_block() {
     let mut choices = Vec::new();
     drain_da_choices(&mut machine, opened, &mut choices);
     assert_eq!(choices, vec![honest]);
+}
+
+#[test]
+fn evicting_a_waiting_vote_discards_its_view_record() {
+    let limits = TEST_RESOURCES
+        .with_max_future_view_distance(16)
+        .with_max_future_artifacts(NZUsize!(16))
+        .with_max_finality_pools(NZUsize!(64));
+    let profile = Harness::observer()
+        .participants(6)
+        .resources(limits)
+        .profile();
+    let (mut machine, _) = start_profile(profile);
+    let baseline = machine.views.retained_records();
+    let count = EARLY_ARTIFACTS_PER_SIGNER as u64;
+    let farthest_view = View::new(3 + count - 1);
+
+    let mut farthest_id = None;
+    for offset in 0..count {
+        let view = 3 + offset;
+        let proposed = leader(&machine, view);
+        let vote = Artifact::Vote(view_vote(&machine, &proposed, 0));
+        farthest_id = Some(vote.id::<Sha256>());
+        let verification = observe(&mut machine, vote);
+        machine.verify(&verification, true, Until::CursorAdvance);
+    }
+    let farthest_id = farthest_id.unwrap();
+    assert!(machine.store.artifacts.contains_key(&farthest_id));
+    assert!(machine.views.recorded_views().contains(&farthest_view));
+    assert_eq!(
+        machine.views.retained_records(),
+        baseline + EARLY_ARTIFACTS_PER_SIGNER
+    );
+
+    // A closer waiting vote from the same signer evicts its farthest-ahead waiting vote through
+    // surplus_early. The evicted vote's view record must be discarded with it.
+    let closer_leader = leader(&machine, 2);
+    let closer = Artifact::Vote(view_vote(&machine, &closer_leader, 0));
+    let verification = observe(&mut machine, closer);
+    machine.verify(&verification, true, Until::CursorAdvance);
+
+    assert!(!machine.store.artifacts.contains_key(&farthest_id));
+    assert!(!machine.views.recorded_views().contains(&farthest_view));
+    assert_eq!(
+        machine.views.retained_records(),
+        baseline + EARLY_ARTIFACTS_PER_SIGNER
+    );
 }
