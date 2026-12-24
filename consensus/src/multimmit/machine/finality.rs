@@ -830,6 +830,41 @@ struct VoteRecord<S: Scheme, D: Digest> {
     artifact: Option<Held<VoteKind, S, D>>,
 }
 
+/// One pending vote candidate and the artifacts that contribute it.
+///
+/// A raw vote and a certificate copy of the same vote body merge into one candidate so repeated
+/// certificates stay bounded. Tracking each source separately lets releasing one artifact keep the
+/// other when it is still retained.
+#[derive(Clone, Debug)]
+struct PendingCandidate<S: Scheme, D: Digest> {
+    record: VoteRecord<S, D>,
+    raw: Option<(ArtifactId<D>, Observation)>,
+    certificate: Option<(ArtifactId<D>, Observation)>,
+}
+
+impl<S: Scheme, D: Digest> PendingCandidate<S, D> {
+    const fn new(record: VoteRecord<S, D>) -> Self {
+        let source = (record.id, record.observation);
+        let (raw, certificate) = if record.artifact.is_some() {
+            (Some(source), None)
+        } else {
+            (None, Some(source))
+        };
+        Self {
+            record,
+            raw,
+            certificate,
+        }
+    }
+
+    fn earliest(&self) -> Option<(ArtifactId<D>, Observation)> {
+        [self.raw, self.certificate]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(id, observation)| (observation, id))
+    }
+}
+
 /// Unverified vote claims and authenticated votes not yet settled into a pool, in arrival
 /// order.
 ///
@@ -839,7 +874,7 @@ struct VoteRecord<S: Scheme, D: Digest> {
 pub(super) struct PendingPool<S: Scheme, D: Digest> {
     claims: BTreeMap<Participant, BTreeMap<ArtifactId<D>, Observation>>,
     claim_order: BTreeSet<(Observation, Participant, ArtifactId<D>)>,
-    candidates: BTreeMap<Participant, Vec<VoteRecord<S, D>>>,
+    candidates: BTreeMap<Participant, Vec<PendingCandidate<S, D>>>,
     candidate_order: BTreeSet<(Observation, Participant, ArtifactId<D>)>,
 }
 
@@ -877,17 +912,33 @@ impl<S: Scheme, D: Digest> PendingPool<S, D> {
 
     fn insert_candidate(&mut self, signer: Participant, candidate: VoteRecord<S, D>) {
         let held = self.candidates.entry(signer).or_default();
-        if let Some(same) = held.iter_mut().find(|held| held.body == candidate.body) {
-            if same.artifact.is_none() {
-                same.artifact = candidate.artifact;
+        if let Some(same) = held
+            .iter_mut()
+            .find(|held| held.record.body == candidate.body)
+        {
+            if let Some(artifact) = candidate.artifact {
+                if same
+                    .raw
+                    .is_none_or(|(_, observation)| candidate.observation < observation)
+                {
+                    same.record.artifact = Some(artifact);
+                    same.raw = Some((candidate.id, candidate.observation));
+                }
+            } else if same
+                .certificate
+                .is_none_or(|(_, observation)| candidate.observation < observation)
+            {
+                same.certificate = Some((candidate.id, candidate.observation));
             }
-            if candidate.observation < same.observation {
+            if let Some((id, observation)) = same.earliest()
+                && (observation, id) != (same.record.observation, same.record.id)
+            {
                 self.candidate_order
-                    .remove(&(same.observation, signer, same.id));
-                same.observation = candidate.observation;
-                same.id = candidate.id;
+                    .remove(&(same.record.observation, signer, same.record.id));
+                same.record.observation = observation;
+                same.record.id = id;
                 self.candidate_order
-                    .insert((same.observation, signer, same.id));
+                    .insert((same.record.observation, signer, same.record.id));
             }
             return;
         }
@@ -896,7 +947,63 @@ impl<S: Scheme, D: Digest> PendingPool<S, D> {
         }
         self.candidate_order
             .insert((candidate.observation, signer, candidate.id));
-        held.push(candidate);
+        held.push(PendingCandidate::new(candidate));
+    }
+
+    fn release_candidate(&mut self, signer: Participant, id: ArtifactId<D>) {
+        let Some(held) = self.candidates.get_mut(&signer) else {
+            return;
+        };
+        let Some(index) = held.iter().position(|candidate| {
+            candidate.raw.is_some_and(|(raw, _)| raw == id)
+                || candidate
+                    .certificate
+                    .is_some_and(|(certificate, _)| certificate == id)
+        }) else {
+            return;
+        };
+        let candidate = &mut held[index];
+        if candidate.raw.is_some_and(|(raw, _)| raw == id) {
+            candidate.raw = None;
+            candidate.record.artifact = None;
+        }
+        if candidate
+            .certificate
+            .is_some_and(|(certificate, _)| certificate == id)
+        {
+            candidate.certificate = None;
+        }
+        match candidate.earliest() {
+            Some((next_id, next_observation)) => {
+                if (next_observation, next_id)
+                    != (candidate.record.observation, candidate.record.id)
+                {
+                    self.candidate_order.remove(&(
+                        candidate.record.observation,
+                        signer,
+                        candidate.record.id,
+                    ));
+                    candidate.record.observation = next_observation;
+                    candidate.record.id = next_id;
+                    self.candidate_order.insert((
+                        candidate.record.observation,
+                        signer,
+                        candidate.record.id,
+                    ));
+                }
+            }
+            None => {
+                let candidate = held.swap_remove(index);
+                self.candidate_order.remove(&(
+                    candidate.record.observation,
+                    signer,
+                    candidate.record.id,
+                ));
+                if held.is_empty() {
+                    self.candidates.remove(&signer);
+                }
+            }
+        }
     }
 
     fn take_candidate(
@@ -905,20 +1012,25 @@ impl<S: Scheme, D: Digest> PendingPool<S, D> {
         id: ArtifactId<D>,
     ) -> Option<VoteRecord<S, D>> {
         let held = self.candidates.get_mut(&signer)?;
-        let index = held.iter().position(|candidate| candidate.id == id)?;
+        let index = held
+            .iter()
+            .position(|candidate| candidate.record.id == id)?;
         let candidate = held.swap_remove(index);
         if held.is_empty() {
             self.candidates.remove(&signer);
         }
         self.candidate_order
-            .remove(&(candidate.observation, signer, id));
-        Some(candidate)
+            .remove(&(candidate.record.observation, signer, id));
+        Some(candidate.record)
     }
 
     fn clear_signer(&mut self, signer: Participant) {
         for candidate in self.candidates.remove(&signer).unwrap_or_default() {
-            self.candidate_order
-                .remove(&(candidate.observation, signer, candidate.id));
+            self.candidate_order.remove(&(
+                candidate.record.observation,
+                signer,
+                candidate.record.id,
+            ));
         }
         if let Some(claims) = self.claims.remove(&signer) {
             for (claim_id, observation) in claims {
@@ -1870,7 +1982,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             |state, claim| {
                 if let Some(entry) = state.pools.get_mut(&claim.pool) {
                     entry.pending.remove_claim(claim.signer, id);
-                    entry.pending.take_candidate(claim.signer, id);
+                    entry.pending.release_candidate(claim.signer, id);
                 }
                 state.settle_pool::<H>(claim.pool)?;
                 state.prune(claim.pool);

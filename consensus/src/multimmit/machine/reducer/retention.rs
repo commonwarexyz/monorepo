@@ -58,7 +58,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.retract_unneeded_resolutions();
         self.dependencies.available.retain(|dependency| {
             !matches!(dependency, Dependency::Leader { round, .. }
-                if round.view() <= transition_floor)
+            if round.view() <= transition_floor
+                && !self.dependencies.providers.get(dependency).is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        self.store
+                            .artifacts
+                            .get(id)
+                            .is_some_and(|entry| matches!(entry.state, ArtifactState::Ready))
+                    })
+                }))
         });
         let floors = RetireFloors {
             transitions: transition_floor,
