@@ -154,7 +154,7 @@ Every `ConfigExtension` maps `0` to its mild or inactive default. Known slack, d
 | `mailbox_size` | Byte 1, `0..=3` (4b) | `0..=7` -> `DEFAULT_MAILBOX_SIZE` (50%), `8..=9` -> `1`, `10` -> `2`, `11..=12` -> `4`, `13..=14` -> `512`, `15` -> `2048`. |
 | `reporting` | Byte 1, `4..=7` (4b) | 16 entries covering all nine `ReporterWiring` variants: `0..=3` `Solo`, `4..=5` `SecondSlot`, `6..=7` `EmptySlot`, `8..=10` `ProbeSecond(Ok/Backoff/Closed)`, `11..=13` `ProbeFirst(Ok/Backoff/Closed)`, `14` `ProbeSecond(Closed)`, `15` `ProbeFirst(Closed)`. |
 
-### 3.2 Config Extension `TermExt` (`LEN = 2 B`, `FALLBACK_TAG = 0x11`): every Phase 1 target except `audit_notarize_omission`
+### 3.2 Config Extension `TermExt` (`LEN = 2 B`, `FALLBACK_TAG = 0x11`): every framed target except `audit_notarize_omission`
 
 The VRF scheme rotates its leader every view (effective term length 1, no lookahead), so the three VRF targets use only `handoff`: at term length 1 every view is a term start, and a proposal on a parent that is not yet certified asks the application for its handoff decision. Their `term_length` and `optimistic_views` bits are slack.
 
@@ -292,7 +292,7 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 
 ## 5. Target Catalog
 
-Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 48 targets. 38 are framed targets, which read the format; 9 have their own decoders; `exp_simplex_cert_mock_harsh` has no tuple.
+Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 47 targets. 38 are framed targets, which read the format; 9 have their own decoders.
 
 | Decoder | Target file(s) (count) | Extension tuple (`P`) | `degraded_victim` | `sizes::arm` | Fault wrapper |
 |---|---|---|---|---|---|
@@ -312,7 +312,6 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 48 
 | **Framed** | `exp_simplex_cert_mock_twins_campaign_clog` (1) | `(Base<StandardN4>, Term, ClogExt[16B])` (**20 B**, tape at byte 20) | Unused (Twins) | Byte 0 bit 7 (~25%) | `ClogExt` -> `Clogged::new` |
 | **Framed** | `exp_simplex_cert_mock_clog`, `_slow`, `_compound` (3) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, Clog/Slow/CompoundExt[16B])` (**26 B**, tape at byte 26) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | `ClogExt` / `SlowExt` / `CompoundExt` |
 | **Framed** | `exp_simplex_cert_mock_mallory` (`MalloryFuzzInput`, 1) | `(Base<StandardN4>, Term)` (**4 B**) + unpadded `schedule` (31 B) + padded `entropy` (at least 8 B; min **43 B**) | Unused (pins Connected) | Byte 0 bit 7 (`mallory::runner::run_inner`) | Unwrapped |
-| **None** | `exp_simplex_cert_mock_harsh` (1) | **No tuple** (the format has no harsh polarity) | - | - | - |
 | **Own** | `exp_simplex_cert_mock_floor_audit` (`FloorFuzzInput`, 1) | Own decoder (builds `FuzzInput` directly) | Default `n - 1` | **`sizes_enable = true` set explicitly** in the floor decoder | Unwrapped |
 | **Own** | `exp_simplex_cert_mock_rollback` (`RollbackInput`), `exp_simplex_cert_mock_gray_failure` (`GrayFailureInput`) (2) | Own decoders (they build `FuzzInput` from `&[]`) | Default `n - 1` | **`sizes_enable = true` set explicitly** in `rollback::decode` and `gray::decode` | Own plans |
 | **Own** | `exp_simplex_cert_mock_blackout`, `exp_simplex_wots_c_blackout`, `exp_simplex_ed25519_equivocation_evidence` (cap 40), `exp_simplex_cert_mock_flood` (cap 60), `exp_simplex_cert_mock_knobs`, `exp_simplex_secp256r1_proposal_switch` (6) | Own decoders | Default `n - 1` | Ungated (armed where the runner arms sizes) | Unwrapped / own plans |
@@ -342,7 +341,6 @@ Note 1, `exp_simplex_cert_mock_faulty_net`: `FaultyNet` forces `Partition::Adapt
    - Mallory (`MalloryFuzzInput`, `simplex/src/mallory/mutator.rs`, `mallory::runner::run_inner`): `PAYLOAD_OFFSET = 4`, unpadded `base.raw_bytes` (`data.get(4..)`), padded `base.tape` (`data.get(35..)` through `MALLORY_ENTROPY_TAG = 0x1d`), mutator minimum 43 B.
    - All seven `sizes::arm` sites of the framed targets (`simplex/src/lib.rs`: `run_standard_once_with`, `run_audited_standard_once_with`, `run_twins_full`; `simplex/src/chaos/runner.rs`, `run_with`; `simplex/src/chaos/twins.rs`, `run`; `simplex/src/mallory/runner.rs`, `run_inner`; `simplex/src/ghost.rs`, `run_inner`) are gated on `input.sizes_enable` and call `sizes::arm(input.runtime_tape())` (no caller pre-XOR). `gray::decode`, the floor decoder and `rollback::decode` set `sizes_enable = true` explicitly.
    - `Clogged::new`, `Slowed::new`, `Plans::from_slot` and `ClogExt` / `SlowExt` / `CompoundExt` (`PlanExtension`) serve the four fault-wrapped framed targets; the generic `Clogged<I>` / `Slowed<I>` / `FaultEnvelope<I>` `Arbitrary` impls are separate (Section 3.11).
-   - The format has no tuple for `exp_simplex_cert_mock_harsh` and no harsh polarity (`Polarity::Harsh`).
 
 ### 6.2 Unit Tests
 
