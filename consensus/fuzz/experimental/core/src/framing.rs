@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN, 30);
     }
 
-    /// The new tags are `0x10..=0x1e`, each used once, and none is a tag
+    /// The format's tags are `0x10..=0x1e`, each used once, and none is a tag
     /// constant of the core crate.
     #[test]
     fn the_new_tags_are_unique_and_disjoint_from_the_core_tags() {
