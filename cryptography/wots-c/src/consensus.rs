@@ -41,6 +41,8 @@
 //! [EpochCommitment]. A full node uses its [EpochSuperTree] to prove membership by adding a
 //! [CertificateProof] to an ordinary [Certificate].
 //!
+//! [EpochSuperTree] arranges registered subtree roots in chunk-major order:
+//!
 //! ```text
 //!   subject + signer identity + label + VoteSignature
 //!                        |
@@ -48,29 +50,28 @@
 //!                     K(slot)
 //!                        |  SUBTREE_HEIGHT siblings from the vote
 //!                        v
-//!                       R_r  <- full validators compare with registered root r
-//!                        |  log2(NUM_ROOTS) addressed V::N-byte siblings per signer
+//!                     R_{i,r}  <- full validators compare with registered root r
+//!                        |  bind chunk r, participant index i and signer metadata hash
 //!                        v
-//!              root of the signer's roots
-//!                        |  bind participant index, identity and label
+//!                 chunk leaf (r, i)  (full V::Digest)
+//!                        |  shared multiproof over signing participants in chunk r
 //!                        v
-//!                 validator leaf
-//!                        |  shared multiproof for the signing validators
+//!                   chunk root r     (full V::Digest)
+//!                        |  shared multiproof over active chunks in 0..NUM_ROOTS
 //!                        v
-//!                validator tree root
+//!                 chunk tree root    (full V::Digest)
 //!                        |  bind chain parameters, tree dimensions and participant count
 //!                        v
-//!                 epoch super-root
+//!                 epoch super-root   (full V::Digest)
 //! ```
 //!
-//! Each internal node in a validator's upper roots tree is truncated to `V::N` bytes and
-//! addressed by `(participant_idx, label, height, node_idx)`. This preserves `8 * V::N`-bit
-//! second-preimage resistance for honest validators while halving per-signer upper paths on
-//! 16-byte profiles. On `N = 16` profiles with `NUM_ROOTS >= 2`, a Byzantine validator can search
-//! `2^64` sibling pairs at registration to collide a node in its own roots tree and produce a vote
-//! accepted by a light verifier but rejected by full validators (the same `2^64` self-collision
-//! boundary as the `V::N`-byte lower subtree). Honest unforgeability and Simplex finalization
-//! safety remain at 128 bits, and `N = 32` or `NUM_ROOTS == 1` gives 128-bit collision resistance.
+//! Every leaf and internal node in each per-chunk participant tree and in the upper chunk tree
+//! uses the variant's full `V::Digest` (256 bits), addressed by `(chunk_idx, height, node_idx)`
+//! inside each chunk tree and by `(height, node_idx)` in the upper chunk tree. Because honest
+//! and Byzantine validators share internal nodes in both trees, keeping the full digest width
+//! preserves 128-bit collision resistance everywhere above `R_{i,r}`. When signers vote in the
+//! same chunk (or a small number of chunks), they share one chunk-tree opening instead of carrying
+//! a separate `log2(NUM_ROOTS)` path per signer.
 //!
 //! Authenticate the next epoch's commitment in each certified boundary header. The
 //! count bounds decoding before a proof arrives. Verification uses the same count
@@ -97,7 +98,12 @@ use crate::{
     simd::MAX_N,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
@@ -131,7 +137,12 @@ use core::{
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 
 /// Binds each subtree parent to its position and the epoch label.
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_NODE";
@@ -145,20 +156,23 @@ const DOMAIN_VOTE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VOTE";
 /// Marks a subtree with no signing keys in a partial tree.
 const DOMAIN_EMPTY_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_ROOT";
 
-/// Combines siblings within one validator's tree of roots, bound to participant index, label,
-/// height and node index.
-const DOMAIN_LC_ROOT_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_ROOT_NODE";
+/// Binds a participant's index, identity public key and epoch label into a fixed-width digest.
+const DOMAIN_LC_SIGNER_META: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SIGNER_META";
 
-/// Commits the identity, index, label and roots of one validator.
-const DOMAIN_LC_VALIDATOR_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VALIDATOR_LEAF";
+/// Commits one participant's subtree root with its metadata inside a chunk tree.
+const DOMAIN_LC_CHUNK_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_CHUNK_LEAF";
 
-/// Pads the validator tree without inventing signing identities.
-const DOMAIN_LC_EMPTY_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_LEAF";
+/// Pads a chunk's participant tree without inventing signing identities.
+const DOMAIN_LC_EMPTY_CHUNK_LEAF: &[u8] =
+    b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_CHUNK_LEAF";
 
-/// Combines siblings in the committee tree.
+/// Combines siblings within one chunk's participant tree.
+const DOMAIN_LC_CHUNK_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_CHUNK_NODE";
+
+/// Combines siblings in the upper tree over chunk roots.
 const DOMAIN_LC_SUPER_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_NODE";
 
-/// Commits the WOTS+C parameters and unpadded committee size with the validator tree root.
+/// Commits the WOTS+C parameters and unpadded committee size with the upper chunk tree root.
 const DOMAIN_LC_SUPER_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_ROOT";
 
 /// Encodes the chain parameters and tree dimensions in little-endian order.
@@ -1834,7 +1848,7 @@ fn verify_votes_chunk<V: Variant, E: EpochConfig>(chunk: &[VoteCheckItem<'_, V, 
 }
 
 #[inline(always)]
-const fn roots_tree_depth<E: EpochConfig>() -> usize {
+const fn chunks_tree_depth<E: EpochConfig>() -> usize {
     E::NUM_ROOTS.trailing_zeros() as usize
 }
 
@@ -1847,50 +1861,174 @@ const fn validator_tree_depth(participants: u32) -> usize {
     }
 }
 
-/// Upper bound on deduplicated multiproof siblings for `signers` leaves in a tree with
-/// at most `max_participants` leaves.
-fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize {
-    if max_participants <= 1 || signers == 0 {
+/// Upper bound on deduplicated multiproof siblings for `queried` distinct leaves in a complete
+/// binary tree over `leaves` elements (padded to the next power of two).
+fn single_tree_max_hashes(leaves: u128, queried: u128) -> u128 {
+    if leaves <= 1 || queried == 0 {
         return 0;
     }
 
-    // Each signer contributes at most one sibling per level. Each proof node also covers at least
-    // one distinct leaf outside the signing set.
-    let depth = (max_participants - 1).ilog2() as usize + 1;
-    let by_depth = signers.saturating_mul(depth);
+    // Each queried leaf contributes at most one sibling per level, each proof node covers at
+    // least one distinct non-queried leaf, and each leaf pair contributes at most one sibling.
+    let depth = u128::from((leaves - 1).ilog2() + 1);
+    let padded = 1u128 << depth;
+    let by_depth = queried.saturating_mul(depth);
+    (padded / 2)
+        .min(padded.saturating_sub(queried))
+        .min(by_depth)
+}
 
-    // Each sibling pair contributes at most one proof hash. If neither leaf signs, a single
-    // ancestor can cover the pair.
-    max_participants
-        .checked_next_power_of_two()
-        .map_or(by_depth, |padded| {
-            (padded / 2)
-                .min(padded.saturating_sub(signers))
-                .min(by_depth)
-        })
+/// Exact upper bound on total multiproof siblings across all active chunk trees and the upper
+/// chunk tree for `signers` signing validators in a committee of at most `max_participants`
+/// with `num_roots` chunks.
+fn max_proof_hashes_u128(max_participants: u128, signers: u128, num_roots: u128) -> u128 {
+    let s = signers.min(max_participants);
+    if max_participants == 0 || s == 0 {
+        return 0;
+    }
+
+    // For a fixed active-chunk count k, concavity of single_tree_max_hashes implies the sum of
+    // per-chunk participant multiproofs is maximized by the most balanced split of s into k parts.
+    let k_max = s.min(num_roots);
+    let eval_k = |k: u128| -> u128 {
+        let chunk_hashes = single_tree_max_hashes(num_roots, k);
+        let q = s / k;
+        let rem = s % k;
+        let val_hashes = rem
+            .saturating_mul(single_tree_max_hashes(max_participants, q + 1))
+            .saturating_add((k - rem).saturating_mul(single_tree_max_hashes(max_participants, q)));
+        chunk_hashes.saturating_add(val_hashes)
+    };
+
+    // Both terms are non-decreasing for k <= num_roots / 2. Beyond num_roots / 2, chunk_hashes
+    // decreases at slope -1 while val_hashes stays non-decreasing at slope >= +1 until q drops
+    // below floor(padded / (2 * depth)), after which val_hashes is constant at s * depth.
+    let mut best = eval_k(1).max(eval_k(k_max));
+    if num_roots >= 2 {
+        let half_r = num_roots / 2;
+        if half_r >= 1 && half_r <= k_max {
+            best = best.max(eval_k(half_r));
+        }
+    }
+    if max_participants >= 2 {
+        let depth = u128::from((max_participants - 1).ilog2() + 1);
+        let padded = 1u128 << depth;
+        let x_star = padded / (2 * depth);
+        if x_star >= 1 {
+            let k0 = s / x_star;
+            for cand in [k0, k0.saturating_add(1)] {
+                if cand >= 1 && cand <= k_max {
+                    best = best.max(eval_k(cand));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Upper bound on total multiproof siblings in a [CertificateProof] for `signers` validators in a
+/// committee of at most `max_participants`.
+fn max_proof_hashes<E: EpochConfig>(max_participants: usize, signers: usize) -> usize {
+    let best = max_proof_hashes_u128(
+        max_participants as u128,
+        signers as u128,
+        E::NUM_ROOTS as u128,
+    );
+    usize::try_from(best.min(u128::from(u32::MAX))).unwrap_or(usize::MAX)
+}
+
+/// Upper bound on total multiproof siblings in a [CertificateProof] over any valid signer count
+/// in `1..=participants`.
+fn max_proof_hashes_for_committee<E: EpochConfig>(participants: u32) -> usize {
+    let n = u128::from(participants);
+    let r = E::NUM_ROOTS as u128;
+    if n == 0 {
+        return 0;
+    }
+
+    // Swapping max over s and k: for each k, either k chunks can each hit the padded / 2 plateau
+    // (giving k * (padded / 2), non-decreasing alongside chunk_hashes up to k_bound), or the
+    // average signer count per chunk is below the plateau and s = n maximizes the sum.
+    let mut best = max_proof_hashes_u128(n, n, r);
+    if n >= 2 {
+        let depth = u128::from((n - 1).ilog2() + 1);
+        let padded = 1u128 << depth;
+        let half = padded / 2;
+        let x_peak = half.div_ceil(depth);
+        let k_bound = n.min(r).min(n / x_peak);
+        if k_bound >= 1 {
+            let cand =
+                single_tree_max_hashes(r, k_bound).saturating_add(k_bound.saturating_mul(half));
+            best = best.max(cand);
+        }
+    }
+    usize::try_from(best.min(u128::from(u32::MAX))).unwrap_or(usize::MAX)
 }
 
 #[inline]
-fn hash_root_node<V: Variant>(
+fn hash_signer_meta<P: IdentityPublicKey, V: Variant>(
     participant_idx: u32,
+    identity: &P,
     label: &Label,
+) -> V::Digest {
+    // Length-prefix the identity separately from its participant index and epoch label.
+    let id_bytes = identity.encode();
+    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
+    let prefix_len = {
+        let mut cursor: &mut [u8] = &mut prefix;
+        UInt(id_bytes.len() as u64).write(&mut cursor);
+        MAX_U64_VARINT_SIZE - cursor.len()
+    };
+    V::Hasher::hash(&[
+        DOMAIN_LC_SIGNER_META,
+        &participant_idx.to_le_bytes(),
+        &prefix[..prefix_len],
+        id_bytes.as_ref(),
+        label,
+    ])
+}
+
+#[inline]
+fn hash_chunk_leaf<V: Variant>(
+    chunk_idx: u32,
+    participant_idx: u32,
+    signer_meta: &V::Digest,
+    subtree_root: &[u8],
+) -> V::Digest {
+    V::Hasher::hash(&[
+        DOMAIN_LC_CHUNK_LEAF,
+        &chunk_idx.to_le_bytes(),
+        &participant_idx.to_le_bytes(),
+        signer_meta,
+        &subtree_root[..V::N],
+    ])
+}
+
+#[inline]
+fn hash_empty_chunk_leaf<V: Variant>(chunk_idx: u32, leaf_idx: u32) -> V::Digest {
+    V::Hasher::hash(&[
+        DOMAIN_LC_EMPTY_CHUNK_LEAF,
+        &chunk_idx.to_le_bytes(),
+        &leaf_idx.to_le_bytes(),
+    ])
+}
+
+#[inline]
+fn hash_chunk_node<H: Hasher>(
+    chunk_idx: u32,
     height: u8,
     node_idx: u32,
-    left: &[u8],
-    right: &[u8],
-) -> [u8; MAX_N] {
-    V::Suite::hash_n(
-        &[
-            DOMAIN_LC_ROOT_NODE,
-            &participant_idx.to_le_bytes(),
-            label,
-            &[height],
-            &node_idx.to_le_bytes(),
-            &left[..V::N],
-            &right[..V::N],
-        ],
-        V::N,
-    )
+    left: &H::Digest,
+    right: &H::Digest,
+) -> H::Digest {
+    H::hash(&[
+        DOMAIN_LC_CHUNK_NODE,
+        &chunk_idx.to_le_bytes(),
+        &[height],
+        &node_idx.to_le_bytes(),
+        left,
+        right,
+    ])
 }
 
 #[inline]
@@ -1910,101 +2048,34 @@ fn hash_super_node<H: Hasher>(
 }
 
 #[inline]
-fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
-    participant_idx: u32,
-    identity: &P,
-    label: &Label,
-    roots_root: &[u8],
-) -> V::Digest {
-    // Length-prefix the identity separately from its label and root commitment.
-    let id_bytes = identity.encode();
-    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
-    let prefix_len = {
-        let mut cursor: &mut [u8] = &mut prefix;
-        UInt(id_bytes.len() as u64).write(&mut cursor);
-        MAX_U64_VARINT_SIZE - cursor.len()
-    };
-    V::Hasher::hash(&[
-        DOMAIN_LC_VALIDATOR_LEAF,
-        &participant_idx.to_le_bytes(),
-        &prefix[..prefix_len],
-        id_bytes.as_ref(),
-        label,
-        &roots_root[..V::N],
-    ])
-}
-
-#[inline]
-fn hash_empty_validator_leaf<V: Variant>(leaf_idx: u32) -> V::Digest {
-    V::Hasher::hash(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()])
-}
-
-#[inline]
 fn hash_super_root<V: Variant, E: EpochConfig>(
     participants: NonZeroU32,
-    validator_tree_root: &V::Digest,
+    chunks_tree_root: &V::Digest,
 ) -> V::Digest {
     let params = const { parameters::<V, E>() };
     V::Hasher::hash(&[
         DOMAIN_LC_SUPER_ROOT,
         &params,
         &participants.get().to_le_bytes(),
-        validator_tree_root,
+        chunks_tree_root,
     ])
 }
 
-/// Builds a validator's addressed binary Merkle tree over its registered `roots`.
-/// A single root is its own commitment.
-///
-/// ```text
-///   index     0       1 .. m      m .. 2*m
-///            unused   parents      roots
-///   root = nodes[1]
-/// ```
-fn build_roots_tree<V: Variant>(
-    participant_idx: u32,
-    label: &Label,
-    roots: &[PublicKey<V>],
-) -> Vec<PublicKey<V>> {
-    let m = roots.len();
-    debug_assert!(m.is_power_of_two());
-    let mut nodes = vec![PublicKey::zero(); 2 * m];
-    nodes[m..].clone_from_slice(roots);
-    let depth = m.trailing_zeros() as usize;
-
-    // A node at index k has children 2*k and 2*k + 1, so each level can be built in place.
-    for h in 1..=depth {
-        let count = m >> h;
-        let start = count;
-        for idx in 0..count {
-            let k = start + idx;
-            let parent = hash_root_node::<V>(
-                participant_idx,
-                label,
-                h as u8,
-                idx as u32,
-                nodes[2 * k].as_ref(),
-                nodes[2 * k + 1].as_ref(),
-            );
-            nodes[k] = PublicKey::decode(Copying(&parent[..V::N]))
-                .expect("a root tree node must have the public key width");
-        }
-    }
-    nodes
-}
-
-/// Builds the committee's binary Merkle tree over `m` validator leaves. A single leaf is its own
-/// root.
+/// Builds a binary Merkle tree over `m` power-of-two leaves using `hash_node` for each parent.
+/// A single leaf is its own root.
 ///
 /// ```text
 ///   index     0       1 .. m      m .. 2*m
 ///            unused   parents      leaves
 ///   root = nodes[1]
 /// ```
-fn build_validator_tree<H: Hasher>(leaves: &[H::Digest]) -> Vec<H::Digest> {
+fn build_binary_tree<D: Digest>(
+    leaves: &[D],
+    mut hash_node: impl FnMut(u8, u32, &D, &D) -> D,
+) -> Vec<D> {
     let m = leaves.len();
     debug_assert!(m.is_power_of_two());
-    let mut nodes = vec![H::Digest::EMPTY; 2 * m];
+    let mut nodes = vec![D::EMPTY; 2 * m];
     nodes[m..].copy_from_slice(leaves);
     let depth = m.trailing_zeros() as usize;
 
@@ -2016,64 +2087,44 @@ fn build_validator_tree<H: Hasher>(leaves: &[H::Digest]) -> Vec<H::Digest> {
             let k = start + idx;
             let left = nodes[2 * k];
             let right = nodes[2 * k + 1];
-            nodes[k] = hash_super_node::<H>(h as u8, idx as u32, &left, &right);
+            nodes[k] = hash_node(h as u8, idx as u32, &left, &right);
         }
     }
     nodes
 }
 
-fn extract_single_proof<T: Clone>(tree: &[T], leaf_idx: usize) -> Vec<T> {
-    let m = tree.len() / 2;
-    let depth = m.trailing_zeros() as usize;
-    let mut path = Vec::with_capacity(depth);
-    let mut k = m + leaf_idx;
-    for _ in 0..depth {
-        path.push(tree[k ^ 1].clone());
-        k >>= 1;
+/// Builds one chunk's padded participant Merkle tree from precomputed signer metadata digests and
+/// that chunk's contiguous packed `V::N`-byte subtree roots.
+fn build_chunk_tree<V: Variant>(
+    chunk_idx: u32,
+    padded: usize,
+    signer_metas: &[V::Digest],
+    chunk_roots: &[u8],
+) -> Vec<V::Digest> {
+    let n = signer_metas.len();
+    debug_assert_eq!(chunk_roots.len(), n * V::N);
+    let mut leaves = Vec::with_capacity(padded);
+    for (i, (meta, root)) in signer_metas
+        .iter()
+        .zip(chunk_roots.chunks_exact(V::N))
+        .enumerate()
+    {
+        leaves.push(hash_chunk_leaf::<V>(chunk_idx, i as u32, meta, root));
     }
-    path
+    for pad_idx in n..padded {
+        leaves.push(hash_empty_chunk_leaf::<V>(chunk_idx, pad_idx as u32));
+    }
+    build_binary_tree(&leaves, |h, node_idx, left, right| {
+        hash_chunk_node::<V::Hasher>(chunk_idx, h, node_idx, left, right)
+    })
 }
 
-fn eval_roots_proof<V: Variant>(
-    participant_idx: u32,
-    label: &Label,
-    mut cur: [u8; MAX_N],
-    mut idx: u32,
-    path: &[PublicKey<V>],
-) -> [u8; MAX_N] {
-    for (h, sib) in path.iter().enumerate() {
-        let is_right = (idx & 1) == 1;
-        idx >>= 1;
-        cur = if is_right {
-            hash_root_node::<V>(
-                participant_idx,
-                label,
-                (h + 1) as u8,
-                idx,
-                sib.as_ref(),
-                &cur[..V::N],
-            )
-        } else {
-            hash_root_node::<V>(
-                participant_idx,
-                label,
-                (h + 1) as u8,
-                idx,
-                &cur[..V::N],
-                sib.as_ref(),
-            )
-        };
-    }
-    cur
-}
-
-/// Generates a canonical deduplicated Merkle multiproof for strictly ascending leaf `indices`.
-fn prove_validator_multiproof<D: Digest>(tree: &[D], indices: &[u32]) -> Vec<D> {
+/// Appends a canonical deduplicated Merkle multiproof for strictly ascending leaf `indices`.
+fn prove_multiproof_into<D: Digest>(tree: &[D], indices: &[u32], proof: &mut Vec<D>) {
     let m = tree.len() / 2;
     let depth = m.trailing_zeros() as usize;
     let mut cur: Vec<u32> = indices.to_vec();
     let mut next = Vec::with_capacity(cur.len());
-    let mut proof = Vec::new();
 
     // Visit siblings from left to right at each level so the verifier can consume the proof in the
     // same order.
@@ -2096,23 +2147,21 @@ fn prove_validator_multiproof<D: Digest>(tree: &[D], indices: &[u32]) -> Vec<D> 
         }
         core::mem::swap(&mut cur, &mut next);
     }
-    proof
 }
 
-/// Reconstructs the root from leaves in strictly increasing index order. Returns `None` if a leaf
-/// is missing, the paths do not converge or the proof has too few or too many siblings.
-fn verify_validator_multiproof<H: Hasher>(
+/// Reconstructs one binary Merkle tree root from strictly increasing `(index, digest)` leaves,
+/// consuming siblings in canonical order from `proof_iter`.
+fn verify_multiproof_from<'a, D: Digest>(
     depth: usize,
-    leaves: &[Option<(u32, H::Digest)>],
-    proof: &[H::Digest],
-) -> Option<H::Digest> {
-    // An empty set or a failed vote cannot authenticate the committee root.
+    leaves: Vec<(u32, D)>,
+    proof_iter: &mut core::slice::Iter<'a, D>,
+    mut hash_node: impl FnMut(u8, u32, &D, &D) -> D,
+) -> Option<D> {
     if leaves.is_empty() {
         return None;
     }
-    let mut cur = leaves.iter().copied().collect::<Option<Vec<_>>>()?;
+    let mut cur = leaves;
     let mut next = Vec::with_capacity(cur.len());
-    let mut proof_iter = proof.iter();
 
     // Combine adjacent siblings before taking any missing hash from the proof.
     for h in 0..depth {
@@ -2122,15 +2171,15 @@ fn verify_validator_multiproof<H: Hasher>(
         while i < cur.len() {
             let (idx, hash) = cur[i];
             if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1].0 == idx + 1 {
-                let parent = hash_super_node::<H>(height, idx >> 1, &hash, &cur[i + 1].1);
+                let parent = hash_node(height, idx >> 1, &hash, &cur[i + 1].1);
                 next.push((idx >> 1, parent));
                 i += 2;
             } else {
                 let sib = proof_iter.next()?;
                 let parent = if (idx & 1) == 0 {
-                    hash_super_node::<H>(height, idx >> 1, &hash, sib)
+                    hash_node(height, idx >> 1, &hash, sib)
                 } else {
-                    hash_super_node::<H>(height, idx >> 1, sib, &hash)
+                    hash_node(height, idx >> 1, sib, &hash)
                 };
                 next.push((idx >> 1, parent));
                 i += 1;
@@ -2139,8 +2188,8 @@ fn verify_validator_multiproof<H: Hasher>(
         core::mem::swap(&mut cur, &mut next);
     }
 
-    // All indices must converge on the root and consume the proof exactly.
-    if proof_iter.next().is_some() || cur.len() != 1 || cur[0].0 != 0 {
+    // All indices must converge on the single root index 0.
+    if cur.len() != 1 || cur[0].0 != 0 {
         return None;
     }
     Some(cur[0].1)
@@ -2179,118 +2228,77 @@ impl<D: Digest> FixedSize for EpochCommitment<D> {
     const SIZE: usize = NonZeroU32::SIZE + D::SIZE;
 }
 
-/// Opens one subtree root against the commitment to a signer's registered roots.
+/// Identifies one signing validator and its epoch label inside a [CertificateProof].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct SignerProof<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct SignerProof<P: IdentityPublicKey> {
     /// Signer's identity public key.
     pub identity: P,
     /// Per-epoch WOTS+C domain-separation label.
     pub label: Label,
-
-    /// Addressed `V::N`-byte sibling nodes from the indexed subtree root to the commitment to all
-    /// registered roots.
-    roots_path: Vec<PublicKey<V>>,
-
-    /// Fixes the expected depth of the path between registered roots.
-    _epoch: PhantomData<E>,
 }
 
-impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> SignerProof<P, V, E> {
-    /// Returns a proof if `roots_path` has one sibling per level of the signer's root tree.
-    pub fn new(identity: P, label: Label, roots_path: Vec<PublicKey<V>>) -> Option<Self> {
-        if roots_path.len() != roots_tree_depth::<E>() {
-            return None;
-        }
-        Some(Self {
-            identity,
-            label,
-            roots_path,
-            _epoch: PhantomData,
-        })
-    }
-
-    /// Returns the Merkle path from the vote's subtree root `R_r` to this validator's root hash.
-    pub fn roots_path(&self) -> &[PublicKey<V>] {
-        &self.roots_path
-    }
-}
-
-impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> Write for SignerProof<P, V, E> {
+impl<P: IdentityPublicKey> Write for SignerProof<P> {
     fn write(&self, buf: &mut impl BufMut) {
         self.identity.write(buf);
         buf.put_slice(&self.label);
-        for node in &self.roots_path {
-            node.write(buf);
-        }
     }
 }
 
-impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> Read for SignerProof<P, V, E> {
+impl<P: IdentityPublicKey> Read for SignerProof<P> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let identity = P::read(buf)?;
-        let label = Label::read(buf)?;
-        let roots_path = commonware_codec::util::read_fixed_vec(buf, roots_tree_depth::<E>(), &())?;
         Ok(Self {
-            identity,
-            label,
-            roots_path,
-            _epoch: PhantomData,
+            identity: P::read(buf)?,
+            label: Label::read(buf)?,
         })
     }
 }
 
-impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> FixedSize for SignerProof<P, V, E> {
-    const SIZE: usize = P::SIZE + crate::LABEL_LEN + roots_tree_depth::<E>() * PublicKey::<V>::SIZE;
+impl<P: IdentityPublicKey> FixedSize for SignerProof<P> {
+    const SIZE: usize = P::SIZE + crate::LABEL_LEN;
 }
 
-#[cfg(feature = "arbitrary")]
-impl<'a, P: IdentityPublicKey, V: Variant, E: EpochConfig> arbitrary::Arbitrary<'a>
-    for SignerProof<P, V, E>
-where
-    P: arbitrary::Arbitrary<'a>,
-{
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let identity = u.arbitrary()?;
-        let label = u.arbitrary()?;
-        let roots_path = (0..roots_tree_depth::<E>())
-            .map(|_| u.arbitrary())
-            .collect::<arbitrary::Result<_>>()?;
-        Ok(Self {
-            identity,
-            label,
-            roots_path,
-            _epoch: PhantomData,
-        })
-    }
-}
-
-/// Opens each signer's subtree root and shares one validator multiproof across the [Certificate].
-/// Each signer's root path uses addressed `V::N`-byte nodes while the shared committee multiproof
-/// uses the variant's full digest, independent of the payload digest.
+/// Identifies the signing validators and carries the shared chunk-major Merkle multiproofs for a
+/// [Certificate]. Every node in the upper chunk-major trees uses the variant's full digest,
+/// independent of the payload digest.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CertificateProof<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
-    /// Per-signer openings in ascending participant order matching `certificate.signers`.
-    pub signers: Vec<SignerProof<P, V, E>>,
-    /// Siblings needed to reconstruct the validator tree from all signing leaves.
-    pub validator_proof: Vec<V::Digest>,
+    /// Per-signer identities and labels in ascending participant order matching
+    /// `certificate.signers`.
+    pub signers: Vec<SignerProof<P>>,
+    /// Concatenated participant multiproofs for each active chunk in ascending chunk order,
+    /// followed by the upper chunk-tree multiproof.
+    pub proof: Vec<V::Digest>,
+    /// Fixes the epoch layout (`E::NUM_ROOTS`) used to bound decoding.
+    _epoch: PhantomData<E>,
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> Write for CertificateProof<P, V, E> {
     fn write(&self, buf: &mut impl BufMut) {
         self.signers.write(buf);
-        self.validator_proof.write(buf);
+        self.proof.write(buf);
     }
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EncodeSize for CertificateProof<P, V, E> {
     fn encode_size(&self) -> usize {
-        self.signers.encode_size() + self.validator_proof.encode_size()
+        self.signers.encode_size() + self.proof.encode_size()
     }
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> CertificateProof<P, V, E> {
+    /// Constructs a [CertificateProof] from ordered signer metadata and canonical multiproof
+    /// siblings.
+    pub const fn new(signers: Vec<SignerProof<P>>, proof: Vec<V::Digest>) -> Self {
+        Self {
+            signers,
+            proof,
+            _epoch: PhantomData,
+        }
+    }
+
     fn read_cfg_inner(
         buf: &mut impl Buf,
         max_participants: usize,
@@ -2308,14 +2316,11 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> CertificateProof<P, V, E>
         }
         let signers = commonware_codec::util::read_fixed_vec(buf, signers_len, &())?;
 
-        // Bound the shared siblings by both committee size and signer count.
-        let max_hashes = max_validator_proof_hashes(max_participants, signers.len());
+        // Bound the shared siblings by committee size, signer count and chunk count.
+        let max_hashes = max_proof_hashes::<E>(max_participants, signers.len());
         let proof_len = usize::read_cfg(buf, &RangeCfg::from(0..=max_hashes))?;
-        let validator_proof = commonware_codec::util::read_fixed_vec(buf, proof_len, &())?;
-        Ok(Self {
-            signers,
-            validator_proof,
-        })
+        let proof = commonware_codec::util::read_fixed_vec(buf, proof_len, &())?;
+        Ok(Self::new(signers, proof))
     }
 
     #[cfg(feature = "arbitrary")]
@@ -2330,14 +2335,11 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> CertificateProof<P, V, E>
         let signers = (0..count)
             .map(|_| u.arbitrary())
             .collect::<arbitrary::Result<_>>()?;
-        let len = u.int_in_range(0..=max_validator_proof_hashes(8, count))?;
-        let validator_proof = (0..len)
+        let len = u.int_in_range(0..=max_proof_hashes::<E>(8, count))?;
+        let proof = (0..len)
             .map(|_| u.arbitrary())
             .collect::<arbitrary::Result<_>>()?;
-        Ok(Self {
-            signers,
-            validator_proof,
-        })
+        Ok(Self::new(signers, proof))
     }
 }
 
@@ -2413,30 +2415,36 @@ where
     }
 }
 
-/// A full node's commitment to the committee. Retains the trees needed to produce
-/// [CertificateProof]s against the [EpochCommitment].
+/// A full node's chunk-major commitment to the committee. Retains the upper chunk tree,
+/// precomputed signer metadata digests and packed transposed subtree roots so active chunk trees
+/// can be rebuilt on demand during proof generation without keeping all chunk trees in memory.
 #[derive(Clone, Debug)]
 pub struct EpochSuperTree<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
     commitment: EpochCommitment<V::Digest>,
     identities: Vec<P>,
     labels: Vec<Label>,
-    root_trees: Vec<Vec<PublicKey<V>>>,
-    validator_tree: Vec<V::Digest>,
-    _phantom: PhantomData<(V, E)>,
+    signer_metas: Vec<V::Digest>,
+    chunk_roots_raw: Vec<u8>,
+    chunks_tree: Vec<V::Digest>,
+    _phantom: PhantomData<E>,
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
-    /// Builds a commitment to the ordered committee. Returns `None` if the committee is empty, its
-    /// size exceeds `u32::MAX` or the padded tree's node count overflows `usize`.
+    /// Builds a chunk-major commitment to the ordered committee. Returns `None` if the committee
+    /// is empty, its size exceeds `u32::MAX` or a padded tree or packed root buffer overflows
+    /// `usize`.
     pub fn build(
         participants: &BiMap<P, EpochRoots<V, E>>,
         strategy: &impl Strategy,
     ) -> Option<Self> {
-        // The padded tree needs room for both the leaves and the internal nodes.
+        // Each padded chunk tree, the upper chunk tree and the transposed raw roots must fit.
         let n = participants.len();
         let count = NonZeroU32::new(n.try_into().ok()?)?;
         let padded = n.checked_next_power_of_two()?;
         padded.checked_mul(2)?;
+        E::NUM_ROOTS.checked_mul(2)?;
+        let stride = n.checked_mul(V::N)?;
+        let total_raw = E::NUM_ROOTS.checked_mul(stride)?;
 
         let entries: Vec<(u32, &P, &EpochRoots<V, E>)> = participants
             .keys()
@@ -2446,41 +2454,69 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             .map(|(i, (id, roots))| (i as u32, id, roots))
             .collect();
 
-        // Commit each validator's roots in subtree order, then bind the result to its identity.
-        let built = strategy.map_collect_vec(&entries, |&(idx, id, roots)| {
-            let r_tree = build_roots_tree::<V>(idx, &roots.label, roots.roots());
-            let val_leaf = hash_validator_leaf::<P, V>(idx, id, &roots.label, r_tree[1].as_ref());
-            (r_tree, val_leaf)
+        // Precompute each participant's metadata digest once across all chunks.
+        let signer_metas = strategy.map_collect_vec(&entries, |&(idx, id, roots)| {
+            hash_signer_meta::<P, V>(idx, id, &roots.label)
         });
 
-        // Keep the per-validator trees in participant order for proof generation.
+        // Pack registered subtree roots in chunk-major order (chunk r at r * stride..(r + 1) * stride)
+        // for cache-local chunk hashing during build and on-the-fly proving.
+        let mut chunk_roots_raw = vec![0u8; total_raw];
+        for (i, (_, _, roots)) in entries.iter().enumerate() {
+            for (r, root) in roots.roots().iter().enumerate() {
+                let off = r * stride + i * V::N;
+                chunk_roots_raw[off..off + V::N].copy_from_slice(root.as_ref());
+            }
+        }
+
+        // Compute only each chunk's root digest and discard the temporary participant tree.
+        let chunk_roots: Vec<V::Digest> = if E::NUM_ROOTS == 1 {
+            let mut leaves = strategy.map_collect_vec(&entries, |&(idx, _, roots)| {
+                hash_chunk_leaf::<V>(
+                    0,
+                    idx,
+                    &signer_metas[idx as usize],
+                    roots.roots()[0].as_ref(),
+                )
+            });
+            leaves.reserve(padded - n);
+            for pad_idx in n..padded {
+                leaves.push(hash_empty_chunk_leaf::<V>(0, pad_idx as u32));
+            }
+            vec![
+                build_binary_tree(&leaves, |h, node_idx, left, right| {
+                    hash_chunk_node::<V::Hasher>(0, h, node_idx, left, right)
+                })[1],
+            ]
+        } else {
+            let chunk_indices: Vec<usize> = (0..E::NUM_ROOTS).collect();
+            strategy.map_collect_vec(&chunk_indices, |&r| {
+                let start = r * stride;
+                let chunk_slice = &chunk_roots_raw[start..start + stride];
+                build_chunk_tree::<V>(r as u32, padded, &signer_metas, chunk_slice)[1]
+            })
+        };
+
+        // Fold the chunk roots into the upper chunk tree and retain metadata in participant order.
+        let chunks_tree = build_binary_tree(&chunk_roots, hash_super_node::<V::Hasher>);
+
         let mut identities = Vec::with_capacity(n);
         let mut labels = Vec::with_capacity(n);
-        let mut root_trees = Vec::with_capacity(n);
-        let mut val_leaves = Vec::with_capacity(padded);
-        for ((_, id, roots), (r_tree, val_leaf)) in entries.into_iter().zip(built) {
+        for (_, id, roots) in entries {
             identities.push(id.clone());
             labels.push(roots.label);
-            root_trees.push(r_tree);
-            val_leaves.push(val_leaf);
         }
 
-        // Padding leaves have their own domain and index. Commit the actual participant count at
-        // the root.
-        for pad_idx in n..padded {
-            val_leaves.push(hash_empty_validator_leaf::<V>(pad_idx as u32));
-        }
-
-        let validator_tree = build_validator_tree::<V::Hasher>(&val_leaves);
         Some(Self {
             commitment: EpochCommitment {
                 participants: count,
-                root: hash_super_root::<V, E>(count, &validator_tree[1]),
+                root: hash_super_root::<V, E>(count, &chunks_tree[1]),
             },
             identities,
             labels,
-            root_trees,
-            validator_tree,
+            signer_metas,
+            chunk_roots_raw,
+            chunks_tree,
             _phantom: PhantomData,
         })
     }
@@ -2504,10 +2540,10 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             return None;
         }
 
-        // Each vote selects a subtree of its signer by slot number.
+        // Group signing participants by chunk while preserving ascending participant order.
         let per_root = slots_per_root::<E>();
-        let mut indices = Vec::with_capacity(count);
         let mut signers = Vec::with_capacity(count);
+        let mut by_chunk: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         for (signer, vote) in certificate
             .signers
             .iter()
@@ -2517,22 +2553,35 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
                 return None;
             }
             let idx = usize::from(signer);
-            let root_idx = (vote.slot as usize) / per_root;
-            indices.push(signer.get());
+            let chunk_idx = (vote.slot as usize) / per_root;
+            by_chunk.entry(chunk_idx).or_default().push(signer.get());
             signers.push(SignerProof {
                 identity: self.identities[idx].clone(),
                 label: self.labels[idx],
-                roots_path: extract_single_proof(&self.root_trees[idx], root_idx),
-                _epoch: PhantomData,
             });
         }
 
-        // Combine the validator paths so shared siblings appear only once.
-        let validator_proof = prove_validator_multiproof(&self.validator_tree, &indices);
-        Some(CertificateProof {
-            signers,
-            validator_proof,
-        })
+        // Rebuild only the active chunk trees on the fly to emit each chunk's participant
+        // multiproof in ascending chunk order, then open the active chunk roots to the epoch root.
+        let n = self.signer_metas.len();
+        let padded = n.next_power_of_two();
+        let stride = n * V::N;
+        let mut proof = Vec::new();
+        let mut active_chunks = Vec::with_capacity(by_chunk.len());
+        for (chunk_idx, chunk_signers) in by_chunk {
+            let start = chunk_idx * stride;
+            let chunk_tree = build_chunk_tree::<V>(
+                chunk_idx as u32,
+                padded,
+                &self.signer_metas,
+                &self.chunk_roots_raw[start..start + stride],
+            );
+            prove_multiproof_into(&chunk_tree, &chunk_signers, &mut proof);
+            active_chunks.push(chunk_idx as u32);
+        }
+        prove_multiproof_into(&self.chunks_tree, &active_chunks, &mut proof);
+
+        Some(CertificateProof::new(signers, proof))
     }
 
     /// Wraps `certificate` with its upper [CertificateProof] as a self-contained
@@ -2557,16 +2606,16 @@ pub struct LightClientVerifier<P: IdentityPublicKey, V: Variant, E: EpochConfig,
 
 type LightVoteCheckItem<'a, P, V, E> = (
     u32,
-    &'a SignerProof<P, V, E>,
+    &'a SignerProof<P>,
     <V as Variant>::Digest,
     &'a VoteSignature<V, E>,
 );
 
-/// Recovers a validator leaf per vote. A failed key recovery or invalid path shape leaves its
-/// position empty.
-fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
+/// Recovers `(chunk_idx, participant_idx, chunk_leaf)` per vote. A failed key recovery or
+/// invalid path shape leaves its position empty.
+fn recover_chunk_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     chunk: &[LightVoteCheckItem<'_, P, V, E>],
-) -> Vec<Option<(u32, V::Digest)>> {
+) -> Vec<Option<(u32, u32, V::Digest)>> {
     // Recover one-time keys together and retain the signer order from the bitmap.
     let mut rec_inputs = Vec::with_capacity(chunk.len());
     for &(_, signer_proof, msg_digest, vote) in chunk {
@@ -2579,7 +2628,7 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
     }
     let recovered = recover_public_keys_batch_digests::<V>(&rec_inputs);
 
-    // Each valid key authenticates a subtree root and then the corresponding validator leaf.
+    // Each valid key authenticates a subtree root and then the corresponding chunk leaf.
     chunk
         .iter()
         .zip(recovered)
@@ -2591,20 +2640,11 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
                 pk.as_ref(),
                 vote.path.as_ref(),
             )?;
-            let roots_root = eval_roots_proof::<V>(
-                idx,
-                &signer_proof.label,
-                r_r,
-                root_idx as u32,
-                signer_proof.roots_path(),
-            );
-            let leaf = hash_validator_leaf::<P, V>(
-                idx,
-                &signer_proof.identity,
-                &signer_proof.label,
-                &roots_root[..V::N],
-            );
-            Some((idx, leaf))
+            let chunk_idx = root_idx as u32;
+            let signer_meta =
+                hash_signer_meta::<P, V>(idx, &signer_proof.identity, &signer_proof.label);
+            let leaf = hash_chunk_leaf::<V>(chunk_idx, idx, &signer_meta, &r_r[..V::N]);
+            Some((chunk_idx, idx, leaf))
         })
         .collect()
 }
@@ -2639,12 +2679,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     /// Upper bound on the encoded size of a [CertificateProof] for `participants` validators.
     pub fn max_proof_size(participants: u32) -> usize {
         let n = participants as usize;
-        let max_hashes = if participants <= 1 {
-            0usize
-        } else {
-            1usize << (validator_tree_depth(participants) - 1)
-        };
-        commonware_codec::util::max_items_size(n, SignerProof::<P, V, E>::SIZE)
+        let max_hashes = max_proof_hashes_for_committee::<E>(participants);
+        commonware_codec::util::max_items_size(n, SignerProof::<P>::SIZE)
             + commonware_codec::util::max_items_size(max_hashes, V::Digest::SIZE)
     }
 
@@ -2670,9 +2706,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
         }
 
         // Only a complete set of signer leaves can reconstruct the trusted root.
-        let recovered =
-            map_vote_batches::<V, _, _>(&items, recover_validator_leaves_chunk, strategy);
-        self.verify_leaves(&recovered, &proof.validator_proof)
+        let recovered = map_vote_batches::<V, _, _>(&items, recover_chunk_leaves_chunk, strategy);
+        self.verify_leaves(&recovered, &proof.proof)
     }
 
     /// Verifies the pooled votes once and checks each certificate against its own proof.
@@ -2695,13 +2730,12 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
                 let span = collect_vote_range(&mut items, |items| {
                     self.collect_light_votes::<F>(subject, certificate, proof, items)
                 });
-                (span, &proof.validator_proof)
+                (span, &proof.proof)
             })
             .collect();
 
         // A missing leaf invalidates only its own multiproof.
-        let recovered =
-            map_vote_batches::<V, _, _>(&items, recover_validator_leaves_chunk, strategy);
+        let recovered = map_vote_batches::<V, _, _>(&items, recover_chunk_leaves_chunk, strategy);
         spans
             .into_iter()
             .map(|(span, proof)| {
@@ -2710,11 +2744,57 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             .collect()
     }
 
-    fn verify_leaves(&self, leaves: &[Option<(u32, V::Digest)>], proof: &[V::Digest]) -> bool {
-        let depth = validator_tree_depth(self.commitment.participants.get());
-        verify_validator_multiproof::<V::Hasher>(depth, leaves, proof).is_some_and(|root| {
-            hash_super_root::<V, E>(self.commitment.participants, &root) == self.commitment.root
-        })
+    fn verify_leaves(&self, leaves: &[Option<(u32, u32, V::Digest)>], proof: &[V::Digest]) -> bool {
+        if leaves.is_empty() {
+            return false;
+        }
+
+        // Group recovered leaves by chunk while preserving strictly ascending participant order.
+        let mut by_chunk: BTreeMap<u32, Vec<(u32, V::Digest)>> = BTreeMap::new();
+        for entry in leaves {
+            let Some((chunk_idx, participant_idx, leaf)) = *entry else {
+                return false;
+            };
+            by_chunk
+                .entry(chunk_idx)
+                .or_default()
+                .push((participant_idx, leaf));
+        }
+
+        let val_depth = validator_tree_depth(self.commitment.participants.get());
+        let chunks_depth = chunks_tree_depth::<E>();
+        let mut proof_iter = proof.iter();
+
+        // Reconstruct each active chunk root in ascending chunk order.
+        let mut chunk_roots = Vec::with_capacity(by_chunk.len());
+        for (chunk_idx, chunk_leaves) in by_chunk {
+            let Some(chunk_root) = verify_multiproof_from(
+                val_depth,
+                chunk_leaves,
+                &mut proof_iter,
+                |h, node_idx, left, right| {
+                    hash_chunk_node::<V::Hasher>(chunk_idx, h, node_idx, left, right)
+                },
+            ) else {
+                return false;
+            };
+            chunk_roots.push((chunk_idx, chunk_root));
+        }
+
+        // Reconstruct the upper chunk tree root and verify no trailing siblings remain.
+        let Some(chunks_root) = verify_multiproof_from(
+            chunks_depth,
+            chunk_roots,
+            &mut proof_iter,
+            hash_super_node::<V::Hasher>,
+        ) else {
+            return false;
+        };
+        if proof_iter.next().is_some() {
+            return false;
+        }
+
+        hash_super_root::<V, E>(self.commitment.participants, &chunks_root) == self.commitment.root
     }
 
     fn collect_light_votes<'a, F: Faults>(
@@ -3162,8 +3242,8 @@ mod tests {
     use super::*;
     use crate::{
         LABEL_LEN, WotsCBlake3_192, WotsCBlake3_256, WotsCBlake3W16, WotsCBlake3W256,
-        WotsCBlake3W512, WotsCBlake3W1024, WotsCBlake3W2048, WotsCSha3W16, WotsCSha256W16,
-        WotsCSha256W256, WotsCSha256W512,
+        WotsCBlake3W256Balanced, WotsCBlake3W512, WotsCBlake3W1024, WotsCBlake3W2048, WotsCSha3W16,
+        WotsCSha256W16, WotsCSha256W256, WotsCSha256W512,
     };
     use bytes::Bytes;
     use commonware_codec::{Decode as _, Encode as _};
@@ -3745,7 +3825,7 @@ mod tests {
         proofs[1].certificate.signatures[2].slot = TreeLayout::<4, 4>::SLOTS as u32;
         proofs[3]
             .proof
-            .validator_proof
+            .proof
             .push(<WotsCBlake3W512 as Variant>::Digest::EMPTY);
         let light_items: Vec<_> = proofs
             .iter()
@@ -3881,41 +3961,39 @@ mod tests {
     }
 
     #[rstest]
-    #[case::n16(PhantomData::<WotsCBlake3W512>, 16usize)]
-    #[case::n24(PhantomData::<WotsCBlake3_192>, 24usize)]
-    #[case::n32(PhantomData::<WotsCBlake3_256>, 32usize)]
-    fn standalone_proofs_use_variant_node_and_digest_widths<V: Variant>(
+    #[case::n16(PhantomData::<WotsCBlake3W512>)]
+    #[case::n24(PhantomData::<WotsCBlake3_192>)]
+    #[case::n32(PhantomData::<WotsCBlake3_256>)]
+    fn standalone_proofs_use_fixed_signer_metadata_and_full_digest_width<V: Variant>(
         #[case] _variant: PhantomData<V>,
-        #[case] node_bytes: usize,
     ) {
-        type Opening<V> = SignerProof<ed25519::PublicKey, V, TreeLayout<4, 3>>;
+        type Opening = SignerProof<ed25519::PublicKey>;
         type Proof<V> = CertificateProof<ed25519::PublicKey, V, TreeLayout<4, 3>>;
 
-        // Four registered roots require two V::N-byte siblings.
+        // Signer metadata carries only identity and epoch label regardless of NUM_ROOTS.
         let identity = ed25519::PrivateKey::random(TestRng::new(9)).public_key();
         let label = [7; LABEL_LEN];
-        assert!(Opening::<V>::new(identity.clone(), label, vec![PublicKey::zero()]).is_none());
-        let opening =
-            Opening::<V>::new(identity, label, vec![PublicKey::zero(), PublicKey::zero()]).unwrap();
-        assert_eq!(
-            Opening::<V>::SIZE,
-            ed25519::PublicKey::SIZE + LABEL_LEN + 2 * node_bytes
-        );
+        let opening = Opening { identity, label };
+        assert_eq!(Opening::SIZE, ed25519::PublicKey::SIZE + LABEL_LEN);
 
-        // The committee multiproof keeps the variant's full digest width.
-        let proof = Proof::<V> {
-            signers: vec![opening],
-            validator_proof: vec![V::Digest::EMPTY],
-        };
+        // Every sibling in the chunk-major multiproof keeps the variant's full digest width.
+        let proof = Proof::<V>::new(vec![opening], vec![V::Digest::EMPTY]);
         let bytes = proof.encode();
-        assert_eq!(bytes.len(), 1 + Opening::<V>::SIZE + 1 + V::Digest::SIZE);
+        assert_eq!(bytes.len(), 1 + Opening::SIZE + 1 + V::Digest::SIZE);
         assert_eq!(Proof::<V>::decode_cfg(bytes.clone(), &2).unwrap(), proof);
         assert!(Proof::<V>::decode_cfg(bytes.slice(..bytes.len() - 1), &2).is_err());
+
+        // Reject proofs exceeding the bounded hash count for (max_participants, signers).
+        let limit = max_proof_hashes::<TreeLayout<4, 3>>(2, 1);
+        let too_long = Proof::<V>::new(proof.signers, vec![V::Digest::EMPTY; limit + 1]);
+        assert!(Proof::<V>::decode_cfg(too_long.encode(), &2).is_err());
     }
 
     #[test]
-    fn roots_tree_addressing_separates_participant_index_label_height_and_position() {
+    fn chunk_major_tree_addressing_separates_chunk_participant_label_height_and_position() {
         let mut rng = TestRng::new(131);
+        let id_a = ed25519::PrivateKey::random(&mut rng).public_key();
+        let id_b = ed25519::PrivateKey::random(&mut rng).public_key();
         let mut seed = [0u8; SEED_LEN];
         let mut label_a = [0u8; LABEL_LEN];
         rng.fill_bytes(&mut seed);
@@ -3925,32 +4003,55 @@ mod tests {
 
         let roots = EpochTree::<WotsCBlake3W16, TreeLayout<4, 2>>::build(seed, label_a).roots();
 
-        // Identical roots and labels at different participant indices must hash differently.
-        let tree_p0 = build_roots_tree::<WotsCBlake3W16>(0, &label_a, roots.roots());
-        let tree_p1 = build_roots_tree::<WotsCBlake3W16>(1, &label_a, roots.roots());
-        assert_ne!(tree_p0[1], tree_p1[1]);
-        assert_ne!(
-            extract_single_proof(&tree_p0, 0),
-            extract_single_proof(&tree_p1, 0)
-        );
+        // Signer metadata must separate participant index, identity and label.
+        let meta_p0 = hash_signer_meta::<_, WotsCBlake3W16>(0, &id_a, &label_a);
+        let meta_p1 = hash_signer_meta::<_, WotsCBlake3W16>(1, &id_a, &label_a);
+        let meta_id_b = hash_signer_meta::<_, WotsCBlake3W16>(0, &id_b, &label_a);
+        let meta_lb = hash_signer_meta::<_, WotsCBlake3W16>(0, &id_a, &label_b);
+        assert_ne!(meta_p0, meta_p1);
+        assert_ne!(meta_p0, meta_id_b);
+        assert_ne!(meta_p0, meta_lb);
 
-        // Identical roots and participant index with different labels must hash differently.
-        let tree_lb = build_roots_tree::<WotsCBlake3W16>(0, &label_b, roots.roots());
-        assert_ne!(tree_p0[1], tree_lb[1]);
+        // Chunk leaves must separate chunk index, participant index and empty padding leaves.
+        let leaf_c0_p0 =
+            hash_chunk_leaf::<WotsCBlake3W16>(0, 0, &meta_p0, roots.roots()[0].as_ref());
+        let leaf_c1_p0 =
+            hash_chunk_leaf::<WotsCBlake3W16>(1, 0, &meta_p0, roots.roots()[0].as_ref());
+        let leaf_c0_p1 =
+            hash_chunk_leaf::<WotsCBlake3W16>(0, 1, &meta_p0, roots.roots()[0].as_ref());
+        let empty_c0_p0 = hash_empty_chunk_leaf::<WotsCBlake3W16>(0, 0);
+        let empty_c1_p0 = hash_empty_chunk_leaf::<WotsCBlake3W16>(1, 0);
+        let empty_c0_p1 = hash_empty_chunk_leaf::<WotsCBlake3W16>(0, 1);
+        assert_ne!(leaf_c0_p0, leaf_c1_p0);
+        assert_ne!(leaf_c0_p0, leaf_c0_p1);
+        assert_ne!(leaf_c0_p0, empty_c0_p0);
+        assert_ne!(empty_c0_p0, empty_c1_p0);
+        assert_ne!(empty_c0_p0, empty_c0_p1);
 
-        // Identical child pairs at different node indices, heights, or child order must differ.
-        let a = roots.roots()[0].clone();
-        let b = roots.roots()[1].clone();
-        let repeated = [a.clone(), b.clone(), a.clone(), b.clone()];
-        let tree_rep = build_roots_tree::<WotsCBlake3W16>(0, &label_a, &repeated);
-        assert_ne!(tree_rep[2], tree_rep[3]);
+        // Chunk internal nodes must separate chunk index, height, node index, child order and
+        // upper chunk tree nodes.
+        let a = leaf_c0_p0;
+        let b = leaf_c1_p0;
+        let n_c0 = hash_chunk_node::<<WotsCBlake3W16 as Variant>::Hasher>(0, 1, 0, &a, &b);
         assert_ne!(
-            hash_root_node::<WotsCBlake3W16>(0, &label_a, 1, 0, a.as_ref(), b.as_ref()),
-            hash_root_node::<WotsCBlake3W16>(0, &label_a, 2, 0, a.as_ref(), b.as_ref())
+            n_c0,
+            hash_chunk_node::<<WotsCBlake3W16 as Variant>::Hasher>(1, 1, 0, &a, &b)
         );
         assert_ne!(
-            hash_root_node::<WotsCBlake3W16>(0, &label_a, 1, 0, a.as_ref(), b.as_ref()),
-            hash_root_node::<WotsCBlake3W16>(0, &label_a, 1, 0, b.as_ref(), a.as_ref())
+            n_c0,
+            hash_chunk_node::<<WotsCBlake3W16 as Variant>::Hasher>(0, 2, 0, &a, &b)
+        );
+        assert_ne!(
+            n_c0,
+            hash_chunk_node::<<WotsCBlake3W16 as Variant>::Hasher>(0, 1, 1, &a, &b)
+        );
+        assert_ne!(
+            n_c0,
+            hash_chunk_node::<<WotsCBlake3W16 as Variant>::Hasher>(0, 1, 0, &b, &a)
+        );
+        assert_ne!(
+            n_c0,
+            hash_super_node::<<WotsCBlake3W16 as Variant>::Hasher>(1, 0, &a, &b)
         );
     }
 
@@ -3966,7 +4067,7 @@ mod tests {
         let ns = b"ns-wide-partial";
         let mut rng = TestRng::new(137);
 
-        // Build either full 4-root trees (N=24/32) or 1-of-4 prefix trees (3 empty roots).
+        // Build either full 4-root trees (N=24/32) or 2-of-4 prefix trees (2 empty roots).
         let mut entries = Vec::with_capacity(4);
         let mut trees = Vec::with_capacity(4);
         for _ in 0..4 {
@@ -3991,9 +4092,13 @@ mod tests {
             .collect();
         let verifier = Scheme::verifier(ns, participants);
         let super_tree = verifier.epoch_super_tree(&Sequential).unwrap();
+        assert_eq!(
+            explore(|strategy| verifier.epoch_super_tree(strategy).unwrap().commitment()),
+            super_tree.commitment()
+        );
         let light = LightVerifier::<ed25519::PublicKey, V, E>::new(ns, super_tree.commitment());
 
-        // Sign in subtree 0 (the populated prefix) or subtree 2 (non-zero upper path index).
+        // Sign in subtree 0 (the populated prefix) or subtree 2 (non-zero chunk index).
         let payload = Sha256Digest::from([0x77u8; 32]);
         let subject = TestSubject::Notarize {
             view: 9,
@@ -4014,19 +4119,15 @@ mod tests {
         assert!(light.verify_proof(subject, &cert, &proof, &Sequential));
         assert!(light.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
 
-        // Flip the final byte of a signer's upper sibling to exercise the full V::N width.
-        let mut bad = light_cert;
-        let mut mutated = bad.proof.signers[0].roots_path().to_vec();
-        let mut raw = mutated[0].as_ref().to_vec();
-        raw[V::N - 1] ^= 0x80;
-        mutated[0] = PublicKey::decode(Copying(&raw[..])).unwrap();
-        bad.proof.signers[0] = SignerProof::new(
-            bad.proof.signers[0].identity.clone(),
-            bad.proof.signers[0].label,
-            mutated,
-        )
-        .unwrap();
-        assert!(!light.verify_certificate(&mut rng, subject, &bad, &Sequential));
+        // Flip the final byte of both a chunk-tree sibling and an upper chunk sibling to exercise
+        // the full V::Digest width at both levels.
+        for idx in [0usize, light_cert.proof.proof.len() - 1] {
+            let mut bad = light_cert.clone();
+            let mut raw = bad.proof.proof[idx].as_ref().to_vec();
+            raw[V::Digest::SIZE - 1] ^= 0x80;
+            bad.proof.proof[idx] = V::Digest::decode(Copying(&raw[..])).unwrap();
+            assert!(!light.verify_certificate(&mut rng, subject, &bad, &Sequential));
+        }
     }
 
     #[test]
@@ -4122,7 +4223,7 @@ mod tests {
         }
         assert_eq!(used_subtrees, [true; E::NUM_ROOTS]);
 
-        // A shared proof needs at most one sibling per validator outside the quorum.
+        // The multi-chunk proof must stay within the joint hash bound.
         let proof_a = super_tree
             .prove(&cert_a)
             .expect("the registered signers must have a proof");
@@ -4132,7 +4233,7 @@ mod tests {
         let light_cert_b = super_tree
             .prove_certificate(cert_b)
             .expect("the second quorum must admit a proof");
-        assert!(proof_a.validator_proof.len() <= N_VALIDATORS - QUORUM);
+        assert!(proof_a.proof.len() <= max_proof_hashes::<E>(N_VALIDATORS, QUORUM));
 
         // Build the verifier from the encoded checkpoint and the protocol namespace.
         let decoded = EpochCommitment::<V::Digest>::decode(commitment.encode()).unwrap();
@@ -4221,32 +4322,33 @@ mod tests {
             Signature::decode(Copying(sig_bytes.as_slice())).unwrap();
         assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_sig, &Sequential));
 
-        // Change one sibling on the path from a subtree to its validator root.
-        let mut bad_roots_path = decoded_light.clone();
-        let mut mutated_path = bad_roots_path.proof.signers[0].roots_path().to_vec();
-        mutated_path[0] = PublicKey::zero();
-        bad_roots_path.proof.signers[0] = SignerProof::new(
-            bad_roots_path.proof.signers[0].identity.clone(),
-            bad_roots_path.proof.signers[0].label,
-            mutated_path,
-        )
-        .unwrap();
-        assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_roots_path, &Sequential));
+        // Corrupt a sibling in the shared multiproof.
+        let mut bad_proof = decoded_light.clone();
+        bad_proof.proof.proof[0] = V::Digest::EMPTY;
+        assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_proof, &Sequential));
 
-        // Corrupt the shared path from the validator leaves to the committee root.
-        let mut bad_val_proof = decoded_light.clone();
-        bad_val_proof.proof.validator_proof[0] = V::Digest::EMPTY;
-        assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_val_proof, &Sequential));
+        // Truncated proofs and trailing hashes must both fail.
+        let mut truncated_proof = decoded_light.clone();
+        truncated_proof.proof.proof.pop();
+        assert!(!lc.verify_certificate(&mut rng, subject_a, &truncated_proof, &Sequential));
 
-        // A valid proof must consume every sibling supplied by the sender.
         let mut trailing_proof = decoded_light.clone();
-        trailing_proof.proof.validator_proof.push(V::Digest::EMPTY);
+        trailing_proof.proof.proof.push(V::Digest::EMPTY);
         assert!(!lc.verify_certificate(&mut rng, subject_a, &trailing_proof, &Sequential));
 
         // Signer proofs must follow the participant order in the certificate bitmap.
         let mut swapped_signers = decoded_light.clone();
         swapped_signers.proof.signers.swap(0, 1);
         assert!(!lc.verify_certificate(&mut rng, subject_a, &swapped_signers, &Sequential));
+
+        // Mutating a signer label or dropping a signer proof entry must fail.
+        let mut bad_label = decoded_light.clone();
+        bad_label.proof.signers[0].label[0] ^= 1;
+        assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_label, &Sequential));
+
+        let mut short_signers = decoded_light.clone();
+        short_signers.proof.signers.pop();
+        assert!(!lc.verify_certificate(&mut rng, subject_a, &short_signers, &Sequential));
 
         // A valid membership proof cannot make up for a missing quorum vote.
         let short_cert = Certificate::<V, E> {
@@ -4274,8 +4376,7 @@ mod tests {
             BiMap::<ed25519::PublicKey, EpochRoots<WotsCBlake3W16, TreeLayout<1, 8>>>::default();
         assert!(EpochSuperTree::build(&empty, &Sequential).is_none());
 
-        // Exercise a single leaf and padded committees. With one registered root, the signer path
-        // above it is empty.
+        // Exercise depth-0 chunk tree (NUM_ROOTS == 1) across n = 1, 3, 5, 7.
         for n in [1usize, 3, 5, 7] {
             let TestSetup {
                 schemes,
@@ -4284,6 +4385,13 @@ mod tests {
                 ..
             } = setup::<WotsCBlake3W16, TreeLayout<1, 8>>(n);
             let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
+            assert_eq!(
+                explore(|strategy| full_verifier
+                    .epoch_super_tree(strategy)
+                    .unwrap()
+                    .commitment()),
+                super_tree.commitment()
+            );
             let quorum = participants.quorum::<N3f1>() as usize;
             let lc = LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::new(
                 ns,
@@ -4301,7 +4409,9 @@ mod tests {
                 .assemble(NonEmpty::try_new(atts.into_iter()).unwrap(), &Sequential)
                 .unwrap();
             let light_cert = super_tree.prove_certificate(cert).unwrap();
-            assert!(light_cert.proof.signers[0].roots_path().is_empty());
+            if n == 1 {
+                assert!(light_cert.proof.proof.is_empty());
+            }
             assert!(lc.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
 
             // With every participant signing, the proof still needs to account for padding leaves.
@@ -4325,6 +4435,431 @@ mod tests {
             assert_eq!(roundtrip, all_light);
             assert!(lc.verify_certificate(&mut rng, subject, &roundtrip, &Sequential));
         }
+
+        // Exercise depth-0 validator tree (n == 1) paired with a multi-chunk upper tree (NUM_ROOTS == 4).
+        let TestSetup {
+            schemes,
+            verifier: full_verifier,
+            ..
+        } = setup::<WotsCBlake3W16, TreeLayout<4, 2>>(1);
+        let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
+        let lc = LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<4, 2>>::new(
+            ns,
+            super_tree.commitment(),
+        );
+        // Sign in chunk 2 (slot 8) so only the 2 chunk-tree siblings are needed.
+        schemes[0].recover_slot(7);
+        let att = schemes[0].sign_after(subject, 0).unwrap();
+        let cert = full_verifier
+            .assemble(non_empty![att], &Sequential)
+            .unwrap();
+        let light_cert = super_tree.prove_certificate(cert).unwrap();
+        assert_eq!(light_cert.proof.proof.len(), 2);
+        let decoded =
+            LightCertificate::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<4, 2>>::decode_cfg(
+                light_cert.encode(),
+                &lc.certificate_codec_config(),
+            )
+            .unwrap();
+        assert_eq!(decoded, light_cert);
+        assert!(lc.verify_certificate(&mut rng, subject, &decoded, &Sequential));
+
+        // Corrupting either chunk sibling must fail.
+        let mut bad = decoded;
+        bad.proof.proof[1] = <WotsCBlake3W16 as Variant>::Digest::EMPTY;
+        assert!(!lc.verify_certificate(&mut rng, subject, &bad, &Sequential));
+    }
+
+    #[test]
+    fn max_proof_hashes_matches_exhaustive_brute_force_and_handles_u32_max() {
+        // Exhaustively verify max_proof_hashes_u128 against every active-chunk count k and verify
+        // max_proof_hashes_for_committee against every signer count s.
+        for n in [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 33, 64, 100] {
+            for r in [1u128, 2, 4, 8, 16, 32, 64, 128] {
+                let mut exact_over_s = 0u128;
+                for s in 1..=u128::from(n) {
+                    let k_max = s.min(r);
+                    let mut exact_k = 0u128;
+                    for k in 1..=k_max {
+                        let q = s / k;
+                        let rem = s % k;
+                        let val = rem * single_tree_max_hashes(u128::from(n), q + 1)
+                            + (k - rem) * single_tree_max_hashes(u128::from(n), q);
+                        exact_k = exact_k.max(single_tree_max_hashes(r, k) + val);
+                    }
+                    let fast = max_proof_hashes_u128(u128::from(n), s, r);
+                    assert_eq!(fast, exact_k, "mismatch for n={n}, s={s}, r={r}");
+                    exact_over_s = exact_over_s.max(exact_k);
+                }
+
+                // Compare against the typed helper for matching layouts.
+                match r {
+                    1 => assert_eq!(
+                        max_proof_hashes_for_committee::<TreeLayout<1, 4>>(n) as u128,
+                        exact_over_s
+                    ),
+                    4 => assert_eq!(
+                        max_proof_hashes_for_committee::<TreeLayout<4, 4>>(n) as u128,
+                        exact_over_s
+                    ),
+                    64 => assert_eq!(
+                        max_proof_hashes_for_committee::<TreeLayout<64, 4>>(n) as u128,
+                        exact_over_s
+                    ),
+                    _ => {}
+                }
+            }
+        }
+
+        // Verify overflow safety at u32::MAX (used by UnboundedCodec) and usize::MAX.
+        let unbounded_67 = max_proof_hashes::<TreeLayout<4096, 5>>(u32::MAX as usize, 67);
+        assert_eq!(unbounded_67, 67 * 32 + 67 * 12);
+        let unbounded_1 = max_proof_hashes::<TreeLayout<4096, 5>>(u32::MAX as usize, 1);
+        assert_eq!(unbounded_1, 32 + 12);
+        let _ = max_proof_hashes::<TreeLayout<4096, 5>>(usize::MAX, u32::MAX as usize);
+        let _ = max_proof_hashes_for_committee::<TreeLayout<4096, 5>>(u32::MAX);
+
+        // Verify widest decodable CertificateProof and LightCertificate fit their size bounds.
+        type V = WotsCBlake3W512;
+        type E = TreeLayout<8, 3>;
+        for n in [1u32, 4, 7, 16, 100] {
+            let max_hashes = max_proof_hashes_for_committee::<E>(n);
+            let proof = CertificateProof::<ed25519::PublicKey, V, E>::new(
+                vec![
+                    SignerProof {
+                        identity: ed25519::PrivateKey::from_seed(1).public_key(),
+                        label: [0u8; LABEL_LEN],
+                    };
+                    n as usize
+                ],
+                vec![<V as Variant>::Digest::EMPTY; max_hashes],
+            );
+            assert!(
+                proof.encode_size() <= LightVerifier::<ed25519::PublicKey, V, E>::max_proof_size(n)
+            );
+            let cert = Certificate::<V, E> {
+                signers: Signers::new(n, (0..n).map(Participant::new)).unwrap(),
+                signatures: vec![
+                    VoteSignature {
+                        slot: 0,
+                        signature: Signature::decode(Copying(&[0u8; Signature::<V>::SIZE][..]))
+                            .unwrap(),
+                        path: [PublicKey::zero(), PublicKey::zero(), PublicKey::zero()],
+                        _epoch: PhantomData,
+                    };
+                    n as usize
+                ],
+            };
+            let light = LightCertificate {
+                certificate: cert,
+                proof,
+            };
+            assert!(
+                light.encode_size()
+                    <= LightVerifier::<ed25519::PublicKey, V, E>::max_certificate_size(n)
+            );
+        }
+    }
+
+    #[test]
+    fn light_client_single_chunk_2_chunk_and_all_distinct_chunks() {
+        type V = WotsCBlake3W16;
+        type E = TreeLayout<8, 2>;
+        const N: usize = 10;
+        const QUORUM: usize = 7;
+
+        let mut rng = TestRng::new(808);
+        let ns = b"test-wots-c-consensus";
+        let TestSetup {
+            schemes,
+            verifier: full_verifier,
+            ..
+        } = setup::<V, E>(N);
+        let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
+        let lc = LightVerifier::<ed25519::PublicKey, V, E>::new(ns, super_tree.commitment());
+        let per_root = slots_per_root::<E>();
+
+        let payload = Sha256Digest::from([0xabu8; 32]);
+        let sub_one = TestSubject::Notarize {
+            view: 1,
+            payload: &payload,
+        };
+        let sub_two = TestSubject::Notarize {
+            view: 2,
+            payload: &payload,
+        };
+        let sub_many = TestSubject::Notarize {
+            view: 3,
+            payload: &payload,
+        };
+
+        // 1. All 7 signers in chunk 0 (slots 0..4).
+        let atts_one: Vec<_> = schemes[..QUORUM]
+            .iter()
+            .map(|s| s.sign_after(sub_one, 0).unwrap())
+            .collect();
+        let cert_one = full_verifier
+            .assemble(
+                NonEmpty::try_new(atts_one.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let light_one = super_tree.prove_certificate(cert_one).unwrap();
+        assert!(light_one.proof.proof.len() <= max_proof_hashes::<E>(N, QUORUM));
+        // Exactly 3 upper chunk siblings at the tail of the proof for 1 active chunk out of 8.
+        let one_val_siblings = light_one.proof.proof.len() - 3;
+        assert!(lc.verify_certificate(&mut rng, sub_one, &light_one, &Sequential));
+
+        // Corrupt a validator sibling and a chunk sibling independently.
+        let mut bad_val = light_one.clone();
+        bad_val.proof.proof[0] = <V as Variant>::Digest::EMPTY;
+        assert!(!lc.verify_certificate(&mut rng, sub_one, &bad_val, &Sequential));
+
+        let mut bad_chunk = light_one.clone();
+        bad_chunk.proof.proof[one_val_siblings] = <V as Variant>::Digest::EMPTY;
+        assert!(!lc.verify_certificate(&mut rng, sub_one, &bad_chunk, &Sequential));
+
+        // 2. Split 7 signers across 2 chunks (chunks 1 and 2).
+        let mut atts_two = Vec::with_capacity(QUORUM);
+        for (i, scheme) in schemes[..QUORUM].iter().enumerate() {
+            let chunk = if i < 3 { 1 } else { 2 };
+            scheme.recover_slot((chunk * per_root - 1) as u64);
+            atts_two.push(scheme.sign_after(sub_two, 0).unwrap());
+        }
+        let cert_two = full_verifier
+            .assemble(
+                NonEmpty::try_new(atts_two.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let light_two = super_tree.prove_certificate(cert_two).unwrap();
+        assert!(light_two.proof.proof.len() <= max_proof_hashes::<E>(N, QUORUM));
+        assert!(lc.verify_certificate(&mut rng, sub_two, &light_two, &Sequential));
+
+        // 3. Spread 7 signers across 7 distinct chunks (chunks 1..=7, maximally distinct).
+        let mut atts_many = Vec::with_capacity(QUORUM);
+        for (i, scheme) in schemes[..QUORUM].iter().enumerate() {
+            let chunk = i + 1;
+            let slot = chunk * per_root + 1;
+            scheme.recover_slot((slot - 1) as u64);
+            atts_many.push(scheme.sign_after(sub_many, 0).unwrap());
+        }
+        let cert_many = full_verifier
+            .assemble(
+                NonEmpty::try_new(atts_many.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let light_many = super_tree.prove_certificate(cert_many).unwrap();
+        assert!(light_many.proof.proof.len() <= max_proof_hashes::<E>(N, QUORUM));
+        assert!(lc.verify_certificate(&mut rng, sub_many, &light_many, &Sequential));
+
+        // Cross-chunk forgery attempt: move a valid vote's slot into another chunk while keeping
+        // the signature and proof unchanged.
+        let mut cross_chunk = light_two.clone();
+        cross_chunk.certificate.signatures[0].slot += per_root as u32;
+        assert!(!lc.verify_certificate(&mut rng, sub_two, &cross_chunk, &Sequential));
+
+        // Pooled batch verification across 1-chunk, 2-chunk, all-distinct-chunk and invalid proofs.
+        assert_eq!(
+            explore(|strategy| {
+                lc.verify_certificates(
+                    &mut rng,
+                    &[
+                        (sub_one, &light_one),
+                        (sub_two, &light_two),
+                        (sub_many, &light_many),
+                        (sub_two, &cross_chunk),
+                        (sub_one, &bad_chunk),
+                    ],
+                    strategy,
+                )
+            }),
+            vec![true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn light_client_proof_size_100_validators_67_signers_4096_roots() {
+        type V = WotsCBlake3W256Balanced;
+        type E = TreeLayout<4096, 5>;
+        const N: usize = 100;
+        const QUORUM: usize = 67;
+
+        let mut rng = TestRng::new(10067);
+        let ns = b"test-wots-c-consensus";
+
+        // Build only the first active subtree per validator (32 keys each) so the 4096-root
+        // registration and EpochSuperTree are real while keeping test runtime fast.
+        let mut entries = Vec::with_capacity(N);
+        let mut trees = Vec::with_capacity(N);
+        for _ in 0..N {
+            let id = ed25519::PrivateKey::random(&mut rng).public_key();
+            let mut seed = [0u8; SEED_LEN];
+            let mut label = [0u8; LABEL_LEN];
+            rng.fill_bytes(&mut seed);
+            rng.fill_bytes(&mut label);
+            let tree = EpochTree::<V, E>::build_prefix(seed, label, 1, &Sequential);
+            entries.push((id, tree.roots()));
+            trees.push(tree);
+        }
+        let participants = BiMap::try_from(entries).unwrap();
+        let mut schemes: Vec<_> = trees
+            .into_iter()
+            .map(|tree| Scheme::signer(ns, participants.clone(), tree).unwrap())
+            .collect();
+        schemes.sort_by_key(|s| s.generic.signer_index().unwrap().get());
+        let full_verifier = Scheme::verifier(ns, participants);
+        let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
+        let lc = LightVerifier::<ed25519::PublicKey, V, E>::new(ns, super_tree.commitment());
+
+        let payload = Sha256Digest::from([0x11u8; 32]);
+        let subject = TestSubject::Notarize {
+            view: 1,
+            payload: &payload,
+        };
+
+        // Sign a contiguous quorum (participants 0..67) in chunk 0.
+        let atts: Vec<_> = schemes[..QUORUM]
+            .iter()
+            .map(|s| s.sign_after(subject, 0).unwrap())
+            .collect();
+        let cert = full_verifier
+            .assemble(NonEmpty::try_new(atts.into_iter()).unwrap(), &Sequential)
+            .unwrap();
+        let light_cert = super_tree.prove_certificate(cert).unwrap();
+
+        // 0..67 in a 128-leaf chunk tree needs 5 participant siblings plus 12 upper chunk siblings.
+        assert_eq!(SignerProof::<ed25519::PublicKey>::SIZE, 48);
+        assert_eq!(light_cert.proof.proof.len(), 5 + 12);
+        assert_eq!(light_cert.proof.encode_size(), 3_762);
+        assert_eq!(light_cert.certificate.encode_size(), 23_873);
+        assert_eq!(light_cert.encode_size(), 27_635);
+
+        let decoded = LightCertificate::<ed25519::PublicKey, V, E>::decode_cfg(
+            light_cert.encode(),
+            &lc.certificate_codec_config(),
+        )
+        .unwrap();
+        assert_eq!(decoded, light_cert);
+        assert!(lc.verify_certificate(&mut rng, subject, &decoded, &Sequential));
+
+        // Also check a spread 67-of-100 quorum in chunk 0 (indices where i % 3 != 2, plus 99).
+        let spread_sub = TestSubject::Finalize {
+            view: 1,
+            payload: &payload,
+        };
+        let spread_atts: Vec<_> = schemes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 2)
+            .take(QUORUM)
+            .map(|(_, s)| s.sign_after(spread_sub, 0).unwrap())
+            .collect();
+        assert_eq!(spread_atts.len(), QUORUM);
+        let spread_cert = full_verifier
+            .assemble(
+                NonEmpty::try_new(spread_atts.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let spread_light = super_tree.prove_certificate(spread_cert).unwrap();
+        assert!(spread_light.proof.proof.len() <= max_proof_hashes::<E>(N, QUORUM));
+        assert!(spread_light.proof.encode_size() <= 5_554);
+        assert!(lc.verify_certificate(&mut rng, spread_sub, &spread_light, &Sequential));
+    }
+
+    #[test]
+    fn light_client_slot_major_height_zero_end_to_end() {
+        type V = WotsCBlake3W256Balanced;
+        type E = TreeLayout<64, 0>;
+        const N: usize = 10;
+        const QUORUM: usize = 7;
+
+        let mut rng = TestRng::new(6400);
+        let ns = b"test-wots-c-consensus";
+        let TestSetup {
+            schemes,
+            verifier: full_verifier,
+            ..
+        } = setup::<V, E>(N);
+
+        // HEIGHT=0 eliminates per-vote lower Merkle paths completely (4-byte slot + WOTS sig).
+        assert_eq!(E::SUBTREE_HEIGHT, 0);
+        assert_eq!(VoteSignature::<V, E>::SIZE, 4 + Signature::<V>::SIZE);
+
+        let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
+        assert_eq!(
+            explore(|strategy| full_verifier
+                .epoch_super_tree(strategy)
+                .unwrap()
+                .commitment()),
+            super_tree.commitment()
+        );
+        let lc = LightVerifier::<ed25519::PublicKey, V, E>::new(ns, super_tree.commitment());
+
+        // Single-slot synchronized signing (all 7 signers use slot 0 -> chunk 0).
+        let payload = Sha256Digest::from([0x22u8; 32]);
+        let sub_sync = TestSubject::Notarize {
+            view: 1,
+            payload: &payload,
+        };
+        let sync_atts: Vec<_> = schemes[..QUORUM]
+            .iter()
+            .map(|s| s.sign_after(sub_sync, 0).unwrap())
+            .collect();
+        let sync_cert = full_verifier
+            .assemble(
+                NonEmpty::try_new(sync_atts.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let sync_light = super_tree.prove_certificate(sync_cert).unwrap();
+        assert!(sync_light.proof.proof.len() <= max_proof_hashes::<E>(N, QUORUM));
+        let decoded_sync = LightCertificate::<ed25519::PublicKey, V, E>::decode_cfg(
+            sync_light.encode(),
+            &lc.certificate_codec_config(),
+        )
+        .unwrap();
+        assert_eq!(decoded_sync, sync_light);
+        assert!(lc.verify_certificate(&mut rng, sub_sync, &decoded_sync, &Sequential));
+
+        // Multi-slot signing across distinct slots (each slot is its own chunk when HEIGHT == 0).
+        let sub_async = TestSubject::Finalize {
+            view: 2,
+            payload: &payload,
+        };
+        let mut async_atts = Vec::with_capacity(QUORUM);
+        for (i, scheme) in schemes[..QUORUM].iter().enumerate() {
+            let slot = (i * 5 + 3) as u64;
+            scheme.recover_slot(slot - 1);
+            async_atts.push(scheme.sign_after(sub_async, 0).unwrap());
+        }
+        let async_cert = full_verifier
+            .assemble(
+                NonEmpty::try_new(async_atts.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let async_light = super_tree.prove_certificate(async_cert).unwrap();
+        assert!(async_light.proof.proof.len() <= max_proof_hashes::<E>(N, QUORUM));
+        let decoded_async = LightCertificate::<ed25519::PublicKey, V, E>::decode_cfg(
+            async_light.encode(),
+            &lc.certificate_codec_config(),
+        )
+        .unwrap();
+        assert_eq!(decoded_async, async_light);
+        assert!(lc.verify_certificate(&mut rng, sub_async, &decoded_async, &Sequential));
+
+        // Mutating either a participant sibling or the upper slot-tree sibling must fail.
+        let mut bad_val = decoded_sync.clone();
+        bad_val.proof.proof[0] = <V as Variant>::Digest::EMPTY;
+        assert!(!lc.verify_certificate(&mut rng, sub_sync, &bad_val, &Sequential));
+
+        let mut bad_slot = decoded_sync;
+        let last = bad_slot.proof.proof.len() - 1;
+        bad_slot.proof.proof[last] = <V as Variant>::Digest::EMPTY;
+        assert!(!lc.verify_certificate(&mut rng, sub_sync, &bad_slot, &Sequential));
     }
 
     #[test]
@@ -4402,7 +4937,7 @@ mod tests {
             CodecConformance<VoteSignature<WotsCBlake3W256, Epoch2p4Roots2>> => 64,
             CodecConformance<Certificate<WotsCBlake3W256, Epoch2p4Roots2>> => 64,
             CodecConformance<EpochCommitment<Sha256Digest>> => 64,
-            CodecConformance<SignerProof<ed25519::PublicKey, WotsCBlake3W512, Epoch2p4Roots2>> => 64,
+            CodecConformance<SignerProof<ed25519::PublicKey>> => 64,
             CodecConformance<CertificateProof<ed25519::PublicKey, WotsCBlake3W512, Epoch2p4Roots2>> => 64,
             CodecConformance<LightCertificate<ed25519::PublicKey, WotsCBlake3W512, Epoch2p4Roots2>> => 64,
         }
