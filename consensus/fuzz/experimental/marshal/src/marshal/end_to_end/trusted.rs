@@ -381,6 +381,7 @@ fn plan_twins<P: Simplex>(
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
         sizes_enable: true,
+        knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
     };
     let hook = Hook::plan_marshal(prefix, observer, &mut scratch, true);
     input.raw_bytes = scratch.raw_bytes;
@@ -456,6 +457,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
         block_filter: BlockFilterChoice::None,
         reporting: ReporterWiring::Solo,
         sizes_enable: true,
+        knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
     }
 }
 

@@ -14,6 +14,7 @@ pub mod framing;
 pub mod gray_failure;
 pub mod hosts;
 pub mod ingress;
+pub mod knobs;
 pub mod network;
 pub mod progress;
 pub mod reach;
@@ -442,11 +443,14 @@ impl fmt::Debug for FuzzInputDebug<'_> {
     }
 }
 
+/// With the fuzz log on, prints the run's mode, effective term length, knob
+/// vector ([`knobs::KnobPlan`]'s `Display`) and input.
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
-            "consensus fuzz configuration: mode={mode:?} effective_term_length={:?} input={:?}",
+            "consensus fuzz configuration: mode={mode:?} effective_term_length={:?} {} input={:?}",
             P::effective_term_length(input.term_length),
+            input.knobs,
             FuzzInputDebug(input)
         );
     }
@@ -498,6 +502,10 @@ pub struct FuzzInput {
     /// Whether the run may arm fuzzed store and buffer sizes
     /// ([`sizes::arm`]); `true` on every input that does not draw it.
     pub sizes_enable: bool,
+    /// The engine knobs of every honest engine of a run whose runner applies
+    /// them ([`knobs::KnobsExt`]); the defaults on every input that does not
+    /// draw them.
+    pub knobs: knobs::KnobPlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -506,7 +514,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard four-node input of the composable format
-/// ([`framing::catalog::Standard`], 10 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 14 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -1320,6 +1328,24 @@ impl Default for EngineSettings {
     }
 }
 
+impl EngineSettings {
+    /// The settings of an engine under the knobs of `plan`: its timeout retry,
+    /// fetch timeout, fetch retry delay, view retention, skip policy and
+    /// historical vote tracking, and the [`Default`] storage sizes. The
+    /// default plan gives [`EngineSettings::default`].
+    pub fn from_knobs(plan: &knobs::KnobPlan) -> Self {
+        Self {
+            timeout_retry: plan.timeout_retry(),
+            fetch_timeout: NonZeroDuration::new_panic(plan.fetch_timeout()),
+            fetch_retry_delay: plan.fetch_retry_delay(),
+            view_retention: Delta::new(plan.view_retention()),
+            skip: plan.skip(),
+            track_historical_votes: plan.track_historical_votes(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Starts a production engine over `automaton`, `relay`, `reporter` and `blocker`
 /// with the settings every harness shares. `track_historical_votes` is the engine's
 /// setting of that name: with it, a round keeps every recorded vote until it is
@@ -2038,6 +2064,77 @@ where
     ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
+    build_validator_with_settings::<P, EC, R, _, _, _, _, _, _>(
+        existing,
+        context,
+        oracle,
+        participants,
+        scheme,
+        validator,
+        elector,
+        relay,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        partition,
+        pending,
+        recovered,
+        resolver,
+        certify,
+        handoff,
+        wiring,
+        EngineSettings::default(),
+    )
+}
+
+/// [`build_validator_with_reporter`] with the engine settings of
+/// [`start_validator_engine_with_settings`] taken from `settings`; the
+/// validator's journal frontier keeps their view retention.
+#[allow(clippy::too_many_arguments)]
+pub fn build_validator_with_settings<
+    P,
+    EC,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    existing: Option<R>,
+    context: deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    scheme: P::Scheme,
+    validator: PublicKeyOf<P>,
+    elector: EC,
+    relay: Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    partition: String,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    certify: CertifyChoice,
+    handoff: Handoff<()>,
+    wiring: ReporterWiring,
+    settings: EngineSettings,
+) -> ManagedValidator<P, R>
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    R: HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+{
     let reporter = match existing {
         Some(reporter) => reporter,
         None => {
@@ -2071,7 +2168,7 @@ where
     let automaton = reporter.automaton(&context, application.clone());
 
     let stored_scheme = scheme.clone();
-    let engine_handle = start_validator_engine::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+    let engine_handle = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         &context,
         oracle.control(validator.clone()),
         scheme,
@@ -2087,7 +2184,7 @@ where
         pending,
         recovered,
         resolver,
-        false,
+        settings,
     );
 
     ManagedValidator {
@@ -2101,7 +2198,7 @@ where
         engine_handle: Some(engine_handle),
         engine_returned: false,
         lifecycle: ValidatorLifecycle::Running,
-        frontier: durability::JournalFrontier::new(EngineSettings::default().view_retention),
+        frontier: durability::JournalFrontier::new(settings.view_retention),
     }
 }
 
@@ -3469,7 +3566,7 @@ mod tests {
         }
     }
 
-    /// The runtime tape is what follows the 10 extension bytes: empty for the
+    /// The runtime tape is what follows the 14 extension bytes: empty for the
     /// empty input, completed to eight bytes for a short input, the literal
     /// rest capped at [`MAX_RAW_BYTES`] for a long one. A hand-built input with
     /// an empty tape falls back to its raw bytes.
@@ -3480,7 +3577,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 10);
+        assert_eq!(prefix, 14);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes

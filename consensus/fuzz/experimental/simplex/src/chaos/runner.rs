@@ -16,10 +16,12 @@
 //! faults and a finishing phase drains every pending heal through the same
 //! paced, safety-checked path, so a recovery the last drawn fault scheduled
 //! (whose due step the budget cut short) still exercises restart / journal
-//! replay / reconnection safety. Once every node is healthy, a bounded terminal
-//! gate requires every reporter to observe a fresh finalization. A final
-//! fixed-window settle then lets any still-runnable recovery work emit before a
-//! last safety check.
+//! replay / reconnection safety. Once every node is healthy, an episode whose
+//! knob plan is liveness-safe ([`KnobPlan::is_liveness_safe`]) passes a bounded
+//! terminal gate, in a window stretched by its knobs, that requires every
+//! reporter to observe a fresh finalization; an episode with an aggressive knob
+//! checks safety only and skips that gate. A final fixed-window settle then lets
+//! any still-runnable recovery work emit before a last safety check.
 //!
 //! Kill is `mallory::lifecycle::crash_stop`; Start/Reload are durable restarts
 //! (same partition, retained reporter, journal replay); Disconnect/Reconnect
@@ -60,8 +62,10 @@ use commonware_consensus::{
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    CertifyChoice, FUZZ_LOG_ENV, ManagedValidator, N4F0C4, PublicKeyOf, bounds,
-    build_validator_with_reporter, clog, journaled_votes, progress,
+    CertifyChoice, EngineSettings, FUZZ_LOG_ENV, ManagedValidator, N4F0C4, PublicKeyOf, bounds,
+    build_validator_with_settings, clog, journaled_votes,
+    knobs::KnobPlan,
+    progress,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
@@ -78,46 +82,69 @@ use std::{collections::HashSet, fmt::Write as _, sync::Arc, time::Duration};
 /// Base episode step count; the hard cap is `max(CHAOS_EPISODE_STEPS,
 /// required_containers)` so the episode can attempt its finalization budget.
 pub(super) const CHAOS_EPISODE_STEPS: usize = 12;
-/// Per-step reactive boundary timeout: a step ends on the first finalization
-/// past its baseline, or after this deterministic timeout if the schedule
-/// suppressed progress. Exceeds the reload downtime so a restart never eats the
-/// whole window.
+/// Per-step reactive boundary timeout at the default knobs: a step ends on the
+/// first finalization past its baseline, or after this deterministic timeout
+/// if the schedule suppressed progress ([`step_timeout`]). Exceeds the reload
+/// downtime so a restart never eats the whole window.
 const CHAOS_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// The step timeout of an episode with an aggressive knob, which checks
+/// safety only: a step that makes no progress ends sooner.
+const CHAOS_AGGRESSIVE_STEP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Fixed deterministic downtime inside a [`Action::Reload`], between abort and
 /// rebuild.
 pub(super) const CHAOS_RESTART_DOWNTIME: Duration = Duration::from_secs(2);
 /// Upper bound of the RNG-drawn jitter before each enactment, roughly one view
 /// time: the fuzzer controls the protocol phase a fault lands in.
 const CHAOS_JITTER_MS: u64 = 2_000;
-/// Bounded wait for every node to observe a fresh finalization after the
-/// finishing phase has restored a fully healthy cluster.
+/// Bounded wait at the default knobs for every node to observe a fresh
+/// finalization after the finishing phase has restored a fully healthy
+/// cluster ([`liveness_window`]).
 const CHAOS_LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 /// Deterministic window run after the last heal, before the final safety
 /// check, so recovery work still runnable after the terminal liveness boundary
 /// gets to emit any conflicting or invalid activity before the root future
 /// returns.
 pub(crate) const CHAOS_FINISH_SETTLE: Duration = CHAOS_STEP_TIMEOUT;
-/// Leader timeout of every chaos validator.
+/// Leader timeout of every chaos validator at the default knobs.
 pub(super) const CHAOS_LEADER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Certification timeout of every chaos validator.
+/// Certification timeout of every chaos validator at the default knobs.
 pub(super) const CHAOS_CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// When the runtime of an episode of at most `steps` drawn steps times out:
-/// [`progress::DEADLINE_MARGIN`] after the longest a passing episode takes.
-/// Every drawn step and every heal the finishing phase drains takes at most the
-/// jitter, the wait for an unsynced write before a tear, the restart downtime
-/// and the step window; a drawn fault leaves at most one heal pending, so an
-/// episode enacts at most `2 * steps` actions. The liveness window and the
-/// final settle follow. A run still going then is stuck, and a missed window
-/// fails first with its own message.
-fn runtime_deadline(steps: usize) -> Duration {
+/// The step timeout of an episode under `knobs`: [`CHAOS_STEP_TIMEOUT`]
+/// stretched by the knobs ([`KnobPlan::scale_window`]), or
+/// [`CHAOS_AGGRESSIVE_STEP_TIMEOUT`] when a knob is aggressive.
+fn step_timeout(knobs: &KnobPlan) -> Duration {
+    if knobs.is_liveness_safe() {
+        knobs.scale_window(CHAOS_STEP_TIMEOUT)
+    } else {
+        CHAOS_AGGRESSIVE_STEP_TIMEOUT
+    }
+}
+
+/// The terminal liveness window of an episode under `knobs`:
+/// [`CHAOS_LIVENESS_WINDOW`] stretched by the knobs. An episode with an
+/// aggressive knob does not wait for it.
+fn liveness_window(knobs: &KnobPlan) -> Duration {
+    knobs.scale_window(CHAOS_LIVENESS_WINDOW)
+}
+
+/// When the runtime of an episode of at most `steps` drawn steps under
+/// `knobs` times out: [`progress::DEADLINE_MARGIN`] after the longest a
+/// passing episode takes. Every drawn step and every heal the finishing phase
+/// drains takes at most the jitter, the wait for an unsynced write before a
+/// tear, the restart downtime and the step window ([`step_timeout`]); a drawn
+/// fault leaves at most one heal pending, so an episode enacts at most
+/// `2 * steps` actions. The liveness window ([`liveness_window`]) and the final
+/// settle follow. A run still going then is stuck, and a missed window fails
+/// first with its own message.
+fn runtime_deadline(steps: usize, knobs: &KnobPlan) -> Duration {
     let step = Duration::from_millis(CHAOS_JITTER_MS)
         + single_node_tear::UNSYNCED_WAIT
         + CHAOS_RESTART_DOWNTIME
-        + CHAOS_STEP_TIMEOUT;
+        + step_timeout(knobs);
     let actions = u32::try_from(steps.saturating_mul(2)).unwrap_or(u32::MAX);
     step.saturating_mul(actions)
-        .saturating_add(CHAOS_LIVENESS_WINDOW + CHAOS_FINISH_SETTLE + progress::DEADLINE_MARGIN)
+        .saturating_add(liveness_window(knobs) + CHAOS_FINISH_SETTLE + progress::DEADLINE_MARGIN)
 }
 
 pub(super) fn all_nodes_reached(latest: &[u64], nodes: &HashSet<usize>, target: u64) -> bool {
@@ -602,7 +629,7 @@ pub(crate) async fn restart_durable<P: Simplex>(
         .child("validator")
         .with_attribute("public_key", &validator);
     let scheme = P::restart_scheme(mv.scheme(), commonware_consensus_fuzz_core::NAMESPACE);
-    let rebuilt = build_validator_with_reporter::<P, P::Elector, _, _, _, _, _, _, _>(
+    let rebuilt = build_validator_with_settings::<P, P::Elector, _, _, _, _, _, _, _>(
         Some(mv.reporter()),
         ctx,
         oracle,
@@ -614,8 +641,8 @@ pub(crate) async fn restart_durable<P: Simplex>(
             input.optimistic_views,
         ),
         relay.clone(),
-        CHAOS_LEADER_TIMEOUT,
-        CHAOS_CERTIFICATION_TIMEOUT,
+        input.knobs.leader_timeout(),
+        input.knobs.certification_timeout(),
         input.mailbox_size,
         input.forwarding,
         mv.partition().to_string(),
@@ -625,6 +652,7 @@ pub(crate) async fn restart_durable<P: Simplex>(
         input.certify,
         input.handoff,
         input.reporting,
+        EngineSettings::from_knobs(&input.knobs),
     );
     mv.adopt(rebuilt);
     // Stamp the retained audit log so post-restart events carry the new
@@ -844,7 +872,7 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
         .map(|(index, _)| index)
         .collect();
     let baseline = clock.baseline(&live);
-    let deadline = context.current() + CHAOS_STEP_TIMEOUT;
+    let deadline = context.current() + step_timeout(&input.knobs);
     let boundary = wait_for_step_boundary(context, clock, &live, baseline, deadline).await;
 
     #[cfg(test)]
@@ -900,7 +928,7 @@ fn run_with<P: Simplex>(
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
     let cfg = deterministic::Config::new()
         .with_rng(rng)
-        .with_timeout(Some(runtime_deadline(steps)));
+        .with_timeout(Some(runtime_deadline(steps, &input.knobs)));
     let _sizes = input
         .sizes_enable
         .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
@@ -929,7 +957,7 @@ fn run_with<P: Simplex>(
                 .child("validator")
                 .with_attribute("public_key", &validator);
             let partition = validator.to_string();
-            managed.push(build_validator_with_reporter::<P, _, _, _, _, _, _, _, _>(
+            managed.push(build_validator_with_settings::<P, _, _, _, _, _, _, _, _>(
                 None,
                 ctx,
                 &oracle,
@@ -938,8 +966,8 @@ fn run_with<P: Simplex>(
                 validator,
                 P::elector(term_length, input.optimistic_views),
                 relay.clone(),
-                CHAOS_LEADER_TIMEOUT,
-                CHAOS_CERTIFICATION_TIMEOUT,
+                input.knobs.leader_timeout(),
+                input.knobs.certification_timeout(),
                 input.mailbox_size,
                 input.forwarding,
                 partition,
@@ -949,6 +977,7 @@ fn run_with<P: Simplex>(
                 input.certify,
                 input.handoff,
                 input.reporting,
+                EngineSettings::from_knobs(&input.knobs),
             ));
         }
 
@@ -969,7 +998,8 @@ fn run_with<P: Simplex>(
 /// One chaos episode over the validators `managed`, built and running on a
 /// fully connected network, from the first step to the final checks: the fault
 /// loop, the finishing phase that drains every pending heal, the terminal
-/// liveness gate, the settle window and the full safety suite. Kill, Start and
+/// liveness gate (unless a knob of `input` is aggressive), the settle window
+/// and the full safety suite. Kill, Start and
 /// Reload go through `crashes`; everything else, including every check, is
 /// the same for every [`Crashes`] backend. Returns the auditor state.
 #[allow(clippy::too_many_arguments)]
@@ -1092,91 +1122,96 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         "chaos harness: finishing phase left unhealthy nodes: {conditions:?}",
     );
 
-    // Terminal liveness is sound only after every scheduled heal has
-    // restored the all-honest, fully connected committee. Demand one fresh
-    // finalization above the highest post-heal frontier from every node, so
-    // a single healthy reporter cannot hide another node wedged by its last
-    // trigger or restart.
-    clock.drain();
-    let live: HashSet<usize> = (0..n).collect();
-    let max_baseline = clock.baseline(&live);
-    let target = liveness_target(required_containers, max_baseline);
-    #[cfg(test)]
-    let target = if seams::take(|plant| plant == seams::Plant::StalledViolation).is_some() {
-        seams::plant_foreign_proposal::<P>(&reporters[0]);
-        u64::MAX
-    } else {
-        target
-    };
-    let deadline = context.current() + CHAOS_LIVENESS_WINDOW;
-    loop {
+    // An episode with an aggressive knob checks safety only: it has healed
+    // every fault and goes on to the settle window and the safety suite.
+    if input.knobs.is_liveness_safe() {
+        // Terminal liveness is sound only after every scheduled heal has
+        // restored the all-honest, fully connected committee. Demand one fresh
+        // finalization above the highest post-heal frontier from every node, so
+        // a single healthy reporter cannot hide another node wedged by its last
+        // trigger or restart.
         clock.drain();
-        if all_nodes_reached(&clock.latest, &live, target) {
-            break;
-        }
-        let lagging: HashSet<usize> = live
-            .iter()
-            .copied()
-            .filter(|node| clock.latest[*node] < target)
-            .collect();
-        if matches!(
-            wait_for_step_boundary(
-                context,
-                &mut clock,
-                &lagging,
-                target.saturating_sub(1),
-                deadline,
-            )
-            .await,
-            StepBoundary::Timeout
-        ) {
-            // Safety first: a violation the logs already hold is reported
-            // instead of the liveness failure.
-            check_safety_at::<P>(
-                &mut Checker::new(),
-                &reporters,
-                term_length,
-                input.optimistic_views,
-                input.handoff,
-                &stops,
-            );
-            crate::check_managed_engines(managed.iter_mut());
+        let live: HashSet<usize> = (0..n).collect();
+        let max_baseline = clock.baseline(&live);
+        let target = liveness_target(required_containers, max_baseline);
+        #[cfg(test)]
+        let target = if seams::take(|plant| plant == seams::Plant::StalledViolation).is_some() {
+            seams::plant_foreign_proposal::<P>(&reporters[0]);
+            u64::MAX
+        } else {
+            target
+        };
+        let window = liveness_window(&input.knobs);
+        let deadline = context.current() + window;
+        loop {
             clock.drain();
-            let mut diag = String::new();
-            for (node, reporter) in reporters.iter().enumerate() {
-                let reporter = reporter.inner();
-                let finalization = reporter
-                    .finalizations
-                    .lock()
-                    .keys()
-                    .copied()
-                    .max()
-                    .unwrap_or_else(View::zero);
-                let notarization = reporter
-                    .notarizations
-                    .lock()
-                    .keys()
-                    .copied()
-                    .max()
-                    .unwrap_or_else(View::zero);
-                let nullification = reporter
-                    .nullifications
-                    .lock()
-                    .keys()
-                    .copied()
-                    .max()
-                    .unwrap_or_else(View::zero);
-                let _ = write!(
-                    diag,
-                    " node{node}={{finalization={finalization} \
-                     notarization={notarization} nullification={nullification}}}"
+            if all_nodes_reached(&clock.latest, &live, target) {
+                break;
+            }
+            let lagging: HashSet<usize> = live
+                .iter()
+                .copied()
+                .filter(|node| clock.latest[*node] < target)
+                .collect();
+            if matches!(
+                wait_for_step_boundary(
+                    context,
+                    &mut clock,
+                    &lagging,
+                    target.saturating_sub(1),
+                    deadline,
+                )
+                .await,
+                StepBoundary::Timeout
+            ) {
+                // Safety first: a violation the logs already hold is reported
+                // instead of the liveness failure.
+                check_safety_at::<P>(
+                    &mut Checker::new(),
+                    &reporters,
+                    term_length,
+                    input.optimistic_views,
+                    input.handoff,
+                    &stops,
+                );
+                crate::check_managed_engines(managed.iter_mut());
+                clock.drain();
+                let mut diag = String::new();
+                for (node, reporter) in reporters.iter().enumerate() {
+                    let reporter = reporter.inner();
+                    let finalization = reporter
+                        .finalizations
+                        .lock()
+                        .keys()
+                        .copied()
+                        .max()
+                        .unwrap_or_else(View::zero);
+                    let notarization = reporter
+                        .notarizations
+                        .lock()
+                        .keys()
+                        .copied()
+                        .max()
+                        .unwrap_or_else(View::zero);
+                    let nullification = reporter
+                        .nullifications
+                        .lock()
+                        .keys()
+                        .copied()
+                        .max()
+                        .unwrap_or_else(View::zero);
+                    let _ = write!(
+                        diag,
+                        " node{node}={{finalization={finalization} \
+                         notarization={notarization} nullification={nullification}}}"
+                    );
+                }
+                panic!(
+                    "chaos: no post-heal progress from every node within \
+                     {window:?} (target={target} \
+                     max_baseline={max_baseline});{diag}"
                 );
             }
-            panic!(
-                "chaos: no post-heal progress from every node within \
-                 {CHAOS_LIVENESS_WINDOW:?} (target={target} \
-                 max_baseline={max_baseline});{diag}"
-            );
         }
     }
 
@@ -1244,6 +1279,7 @@ pub(super) mod tests {
             block_filter: BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
+            knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
         }
     }
 
@@ -1399,6 +1435,56 @@ pub(super) mod tests {
             first_log, second_log,
             "a replay must take the same decisions"
         );
+    }
+
+    /// The step window, the liveness window and the deadline follow the
+    /// knobs: stretched for a liveness-safe plan, the step window cut to 1 s for
+    /// an aggressive one.
+    #[test]
+    fn the_episode_windows_follow_the_knobs() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let default = KnobPlan::DEFAULT;
+        assert_eq!(step_timeout(&default), CHAOS_STEP_TIMEOUT);
+        assert_eq!(liveness_window(&default), CHAOS_LIVENESS_WINDOW);
+        let slow = default.with(Knob::FetchRetryDelay, Pick::Safe(2));
+        assert_eq!(step_timeout(&slow), Duration::from_millis(12_500));
+        assert_eq!(liveness_window(&slow), Duration::from_secs(300));
+        assert!(runtime_deadline(TEST_STEPS, &slow) > runtime_deadline(TEST_STEPS, &default));
+        let aggressive = default.with(Knob::LeaderTimeout, Pick::Aggressive(0));
+        assert_eq!(step_timeout(&aggressive), CHAOS_AGGRESSIVE_STEP_TIMEOUT);
+        assert!(runtime_deadline(TEST_STEPS, &aggressive) < runtime_deadline(TEST_STEPS, &default));
+    }
+
+    /// Episodes under knobs complete and replay exactly: an aggressive one,
+    /// checked for safety only, and a liveness-safe one that slows the
+    /// cluster and passes the terminal liveness gate.
+    #[test]
+    fn knob_episodes_complete_and_replay_exactly() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let _episode = crate::chaos::episode_held();
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
+        let aggressive = KnobPlan::DEFAULT
+            .with(Knob::LeaderTimeout, Pick::Aggressive(0))
+            .with(Knob::CertificationGap, Pick::Aggressive(0));
+        let slow = KnobPlan::DEFAULT
+            .with(Knob::ViewRetention, Pick::Safe(0))
+            .with(Knob::FetchRetryDelay, Pick::Safe(2));
+        for plan in [aggressive, slow] {
+            let mut input = chaos_input(7);
+            input.required_containers = PLANTED_STEPS as u64;
+            input.knobs = plan;
+            let _ = log::take();
+            let first = run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
+            let first_log = log::take();
+            let second = run_with::<SimplexCertificateMock>(input, PLANTED_STEPS);
+            assert_eq!(first, second, "{plan}: a replay must reach the same state");
+            assert_eq!(
+                first_log,
+                log::take(),
+                "{plan}: a replay must take the same decisions"
+            );
+        }
     }
 
     /// Full deterministic episodes across several seeds, then a byte-exact

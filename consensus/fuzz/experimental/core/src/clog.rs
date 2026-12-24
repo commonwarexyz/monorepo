@@ -70,7 +70,7 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
     sync::Mutex,
 };
-use futures::FutureExt as _;
+use futures::{FutureExt as _, future::BoxFuture};
 use rand::RngExt as _;
 use std::{
     any::Any,
@@ -1204,7 +1204,8 @@ pub fn wrap<P: Array>(
 /// capacity at once and then `SENDERS` messages per interval, so a capacity
 /// smaller than the senders is never exceeded at one time either. A plain
 /// receiver returns the earliest-read message whose origin has room, with no
-/// yield, so an origin with room passes ahead of one without, and yields while
+/// yield, so an origin with room passes ahead of one without, and sleeps on
+/// the runtime's clock until the first has room or a message arrives while
 /// only messages without room wait. A held receiver queues a message without
 /// room instead, not held, so it leaves through the drain above: one message
 /// per poll, in arrival order, with every message read from the network as it
@@ -1241,13 +1242,22 @@ const SENDERS: usize = 4;
 /// sender may send.
 const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 1_024);
 
-/// The runtime's clock, as a [`Receiver`] reads it for its pacing.
-type Now = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+/// The runtime's clock, as a [`Receiver`] reads it and waits on it for its
+/// pacing.
+#[derive(Clone)]
+struct Now {
+    read: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    sleep_until: Arc<dyn Fn(SystemTime) -> BoxFuture<'static, ()> + Send + Sync>,
+}
 
 /// The clock of `context`, kept by a [`Receiver`].
 fn now_of(context: &deterministic::Context) -> Now {
-    let clock = context.child("pace");
-    Arc::new(move || clock.current())
+    let clock = Arc::new(context.child("pace"));
+    let sleeper = clock.clone();
+    Now {
+        read: Arc::new(move || clock.current()),
+        sleep_until: Arc::new(move |deadline| sleeper.sleep_until(deadline).boxed()),
+    }
 }
 
 /// The messages one origin may deliver at once to a receiver of `capacity`.
@@ -1256,13 +1266,25 @@ const fn share(capacity: NonZeroUsize) -> usize {
     if share == 0 { 1 } else { share }
 }
 
+/// How far `spent` may run ahead of the clock while an allowance refilled one
+/// message per `interval` up to `burst` messages still has room for one more.
+fn tolerance(interval: Duration, burst: usize) -> Duration {
+    interval.saturating_mul(u32::try_from(burst - 1).unwrap_or(u32::MAX))
+}
+
 /// Whether an allowance spent up to `spent`, refilled one message per
 /// `interval` up to `burst` messages, has room for one more at `now` (a
 /// generic cell rate check: `spent` is the time the allowance is full again).
 fn has_room(spent: SystemTime, now: SystemTime, interval: Duration, burst: usize) -> bool {
-    let tolerance = interval.saturating_mul(u32::try_from(burst - 1).unwrap_or(u32::MAX));
-    now.checked_add(tolerance)
+    now.checked_add(tolerance(interval, burst))
         .is_none_or(|limit| spent <= limit)
+}
+
+/// The first instant at which [`has_room`] holds for the same allowance.
+fn room_at(spent: SystemTime, interval: Duration, burst: usize) -> SystemTime {
+    spent
+        .checked_sub(tolerance(interval, burst))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 /// The allowances of a [`Receiver`]: one per origin, and one for the receiver
@@ -1286,7 +1308,7 @@ impl<P: Array> Pace<P> {
     }
 
     fn now(&self) -> SystemTime {
-        (self.now)()
+        (self.now.read)()
     }
 
     /// Whether `origin` may deliver one more message at `now` to a receiver
@@ -1296,6 +1318,27 @@ impl<P: Array> Pace<P> {
             .get(origin)
             .is_none_or(|spent| has_room(*spent, now, INTERVAL, share(capacity)))
             && has_room(self.total, now, INTERVAL / SENDERS as u32, capacity.get())
+    }
+
+    /// The first instant at which [`Self::allows`] lets one of `origins`
+    /// deliver a message to a receiver of `capacity`, if any is given.
+    fn room<'a>(
+        &self,
+        origins: impl IntoIterator<Item = &'a P>,
+        capacity: NonZeroUsize,
+    ) -> Option<SystemTime>
+    where
+        P: 'a,
+    {
+        let total = room_at(self.total, INTERVAL / SENDERS as u32, capacity.get());
+        origins
+            .into_iter()
+            .map(|origin| {
+                self.origins.get(origin).map_or(total, |spent| {
+                    room_at(*spent, INTERVAL, share(capacity)).max(total)
+                })
+            })
+            .min()
     }
 
     /// Spends one message of `origin`'s allowance and of the receiver's.
@@ -1311,9 +1354,11 @@ impl<P: Array> Pace<P> {
 ///
 /// It moves every message the network has ready into its queue and returns
 /// the earliest-read one whose origin has room, with no yield. While only
-/// messages without room wait, it yields: the runtime's clock advances and
-/// refills the allowances. A message leaves only as the return value of
-/// `recv`, so a dropped future loses nothing. Under [`unpaced`] it forwards.
+/// messages without room wait, it sleeps on the runtime's clock until the
+/// first of them has room, or until a message arrives, which may come from
+/// an origin with room. It never wakes its own task: the clock or the
+/// network does, once. A message leaves only as the return value of `recv`,
+/// so a dropped future loses nothing. Under [`unpaced`] it forwards.
 struct Paced<P: Array, R> {
     inner: R,
     /// Messages read from `inner` and not yet returned, by origin, each with
@@ -1398,9 +1443,26 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> commonware_p2p::Receiver f
                 self.enqueue(origin, payload);
                 continue;
             }
-            // Only messages without room wait. Nothing is taken before the
-            // await, so a dropped future loses nothing.
-            reschedule().await;
+            // Only messages without room wait. Waking the task here instead
+            // would add a wake per waiting receiver to every poll of a task
+            // that polls several, and the deterministic runtime polls a task
+            // once per wake. Nothing is taken before the await, so a dropped
+            // future loses nothing.
+            let deadline = self
+                .pace
+                .room(self.queue.keys(), self.inner.capacity())
+                .expect("a queued message");
+            let mut room = (self.pace.now.sleep_until)(deadline);
+            let arrival = select! {
+                message = self.inner.recv() => Some(message),
+                _ = &mut room => None,
+            };
+            match arrival {
+                Some(Ok((origin, payload))) => self.enqueue(origin, payload),
+                // A closed network leaves the queue to the clock.
+                Some(Err(_)) => room.await,
+                None => {}
+            }
         }
     }
 
@@ -2542,14 +2604,54 @@ pub(crate) mod tests {
         assert_eq!(seq(queue.pop()), Some(2));
     }
 
-    /// A clock the test sets, in milliseconds.
+    /// A clock the test sets, in milliseconds. A sleep on it is over once the
+    /// clock reaches its deadline and wakes nothing: the tests poll by hand.
     fn manual_clock() -> (Arc<AtomicU64>, Now) {
         let millis = Arc::new(AtomicU64::new(0));
         let read = millis.clone();
-        let now: Now = Arc::new(move || {
+        let read: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(move || {
             SystemTime::UNIX_EPOCH + Duration::from_millis(read.load(Ordering::Relaxed))
         });
-        (millis, now)
+        let clock = read.clone();
+        let sleep_until = Arc::new(move |deadline| {
+            let clock = clock.clone();
+            futures::future::poll_fn(move |_| {
+                if clock() >= deadline {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .boxed()
+        });
+        (millis, Now { read, sleep_until })
+    }
+
+    /// [`Pace::room`] is the first instant at which [`Pace::allows`] lets one
+    /// of the given origins deliver, so a plain receiver that sleeps until
+    /// then finds a message with room, and never wakes before it.
+    #[test]
+    fn room_is_the_first_instant_an_origin_is_allowed() {
+        let keys = keys(3);
+        let (_, now) = manual_clock();
+        let at = |micros: u64| SystemTime::UNIX_EPOCH + Duration::from_micros(micros);
+        for capacity in [NZUsize!(1), NZUsize!(2), NZUsize!(8)] {
+            let mut pace = Pace::new(now.clone());
+            for (from, micros) in [(0, 0), (0, 0), (1, 100), (0, 700), (2, 1_000), (0, 2_500)] {
+                pace.spend(&keys[from], at(micros));
+                for origins in [&keys[..1], &keys[1..], &keys[..]] {
+                    let room = pace.room(origins, capacity).unwrap();
+                    let before = room - Duration::from_nanos(1);
+                    let allowed = |when| {
+                        origins
+                            .iter()
+                            .any(|origin| pace.allows(origin, capacity, when))
+                    };
+                    assert!(allowed(room), "{capacity} {from} {micros}");
+                    assert!(!allowed(before), "{capacity} {from} {micros}");
+                }
+            }
+        }
     }
 
     /// Each origin delivers a burst of its share of the capacity at once (here
@@ -2674,6 +2776,70 @@ pub(crate) mod tests {
         let mut next = Box::pin(held.recv());
         assert!((&mut next).now_or_never().is_none(), "no yield");
         assert_eq!((&mut next).now_or_never().map(read), Some((2, 0)));
+    }
+
+    /// Two plain receivers of one task, as an actor's select loop polls its
+    /// vote and certificate receivers, each with a backlog from one origin
+    /// that leaves at the quota's rate: while only messages without room
+    /// wait, neither wakes the task itself. The deterministic runtime polls a
+    /// task once per wake and keeps every wake, so two receivers that each
+    /// woke the task on every poll would double its polls at each step of
+    /// the clock. Each turn of the loop receives one message and makes one
+    /// future per receiver, and each future wakes the task at most once,
+    /// when the clock gives its message room.
+    #[test]
+    fn paced_receivers_wait_without_waking_their_task() {
+        const MESSAGES: u8 = 16;
+        const TURNS: usize = 2 * MESSAGES as usize;
+        const POLLS: usize = 2 * TURNS + 1;
+        deterministic::Runner::default().start(|context| async move {
+            let keys = keys(1);
+            let mut feeds = Vec::new();
+            let mut receivers = Vec::new();
+            for _ in 0..2 {
+                let (feed, rx) = mpsc::unbounded_channel();
+                for seq in 0..MESSAGES {
+                    feed.send((keys[0].clone(), IoBuf::from(vec![seq])))
+                        .unwrap();
+                }
+                feeds.push(feed);
+                receivers.push(Receiver::plain(&context, Feed(rx, NZUsize!(1))));
+            }
+            let (mut votes, mut certificates) = (receivers.remove(0), receivers.remove(0));
+            let mut turns = Box::pin(async move {
+                let mut received = [Vec::new(), Vec::new()];
+                for _ in 0..TURNS {
+                    let (index, (_, payload)) = select! {
+                        message = votes.recv() => (0, message.unwrap()),
+                        message = certificates.recv() => (1, message.unwrap()),
+                    };
+                    received[index].push(payload.as_ref()[0]);
+                }
+                received
+            });
+            let polls = Arc::new(AtomicUsize::new(0));
+            let counted = polls.clone();
+            let received = context
+                .child("receive")
+                .spawn(move |_| {
+                    futures::future::poll_fn(move |cx| {
+                        if counted.fetch_add(1, Ordering::Relaxed) == POLLS {
+                            return std::task::Poll::Ready(None);
+                        }
+                        turns.as_mut().poll(cx).map(Some)
+                    })
+                })
+                .await
+                .unwrap();
+            let polls = polls.load(Ordering::Relaxed);
+            let received = received.unwrap_or_else(|| {
+                panic!("the task was polled more than {POLLS} times for {TURNS} messages")
+            });
+            let sent: Vec<u8> = (0..MESSAGES).collect();
+            assert_eq!(received, [sent.clone(), sent], "each in order, none lost");
+            assert!(polls <= POLLS, "{polls} polls");
+            drop(feeds);
+        });
     }
 
     /// A held receiver applies the pacing on its way through (a capacity of

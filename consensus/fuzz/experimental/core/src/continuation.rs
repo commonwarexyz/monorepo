@@ -23,9 +23,9 @@
 //! from the read on ([Observer::dropped]).
 
 use crate::{
-    CertifyChoice, Configuration, FAULT_PHASE, FuzzInput, HarnessReporter, N4F0C4, N4F1C3,
-    NetworkChannels, PublicKeyOf, ReporterWiring, block_relay, simplex::Simplex,
-    start_validator_engine, subscriber_context::SubscriberContext, utils,
+    CertifyChoice, Configuration, EngineSettings, FAULT_PHASE, FuzzInput, HarnessReporter, N4F0C4,
+    N4F1C3, NetworkChannels, PublicKeyOf, ReporterWiring, block_relay, simplex::Simplex,
+    start_validator_engine_with_settings, subscriber_context::SubscriberContext, utils,
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
@@ -1818,8 +1818,78 @@ where
     ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
+    spawn_validator_with_settings::<P, EC, R, _, _, _, _, _, _>(
+        tap,
+        context,
+        oracle,
+        participants,
+        scheme,
+        validator,
+        elector,
+        relay,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        pending,
+        recovered,
+        resolver,
+        certify,
+        handoff,
+        wiring,
+        EngineSettings::default(),
+    )
+}
+
+/// [`spawn_validator`] with the engine settings of
+/// [`start_validator_engine_with_settings`] taken from `settings`, in every
+/// incarnation.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_validator_with_settings<
+    P,
+    EC,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    tap: Option<Arc<ReplicaTap<P>>>,
+    context: deterministic::Context,
+    oracle: &commonware_p2p::simulated::Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    scheme: P::Scheme,
+    validator: PublicKeyOf<P>,
+    elector: EC,
+    relay: Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    certify: CertifyChoice,
+    handoff: Handoff<()>,
+    wiring: ReporterWiring,
+    settings: EngineSettings,
+) -> R
+where
+    P: Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+{
     let Some(tap) = tap else {
-        return crate::spawn_filtered_validator_with_reporter::<P, EC, R, _, _, _, _, _, _>(
+        return crate::spawn_filtered_validator_with_settings_in::<P, EC, R, _, _, _, _, _, _>(
+            validator.to_string(),
             context,
             oracle,
             participants,
@@ -1837,6 +1907,7 @@ where
             certify,
             handoff,
             wiring,
+            settings,
         );
     };
     let reporter_cfg = commonware_consensus::simplex::mocks::reporter::Config {
@@ -1860,6 +1931,7 @@ where
         certify,
         handoff,
         wiring,
+        settings,
         reporter: reporter.clone(),
     };
     let dispatch = dispatcher::get_default(Dispatch::clone);
@@ -1899,6 +1971,7 @@ struct Build<P: Simplex, EC, R> {
     certify: CertifyChoice,
     handoff: Handoff<()>,
     wiring: ReporterWiring,
+    settings: EngineSettings,
     reporter: R,
 }
 
@@ -1954,7 +2027,7 @@ where
         let reporter = tap_reporter(tap, self.reporter.clone());
         let elector = tap_elector(tap, self.elector.clone());
         let blocker = tap_blocker(tap, self.oracle.control(self.validator.clone()));
-        let engine = start_validator_engine::<P, _, _, _, _, _, _, _, _, _, _, _>(
+        let engine = start_validator_engine_with_settings::<P, _, _, _, _, _, _, _, _, _, _, _>(
             &self.context,
             blocker,
             self.scheme.clone(),
@@ -1976,7 +2049,7 @@ where
                 resolver_sender,
                 gate(tap, resolver_receiver, Channel::Resolver),
             ),
-            false,
+            self.settings,
         );
         (app, engine)
     }
@@ -3628,6 +3701,7 @@ mod tests {
             block_filter: crate::BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
+            knobs: crate::knobs::KnobPlan::default(),
         }
     }
 
@@ -3750,6 +3824,7 @@ mod tests {
             },
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
+            knobs: crate::knobs::KnobPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);
