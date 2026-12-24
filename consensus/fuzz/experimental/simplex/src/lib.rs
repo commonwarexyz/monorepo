@@ -84,7 +84,7 @@ use commonware_utils::{
 };
 pub use floor::{FloorFuzzInput, FloorMode, fuzz_floor_audit};
 use futures::future::join_all;
-pub use n7::{N7FuzzInput, fuzz_n7_audit};
+pub use n7::{N7AuditInput, fuzz_n7_audit};
 use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -4935,7 +4935,11 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
 
     let raw_bytes = input.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        with_fault_summary(|| run_audited_standard_once::<P>(input))
+        let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
+        #[cfg(test)]
+        tests::AUDIT_REJECTED.set(Some(rejected));
+        #[cfg(not(test))]
+        let _ = rejected;
     }));
     if let Err(payload) = run_result {
         println!("Panicked with raw_bytes: {:?}", raw_bytes);
@@ -5042,6 +5046,10 @@ mod tests {
         /// whose victim did not omit both kinds.
         pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Whether an honest application rejected a certification in the last
+        /// run of [`fuzz_audit_with`] on this thread.
+        pub(super) static AUDIT_REJECTED: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
         /// Each fault summary printed on this thread, in order.
         pub(super) static FAULT_SUMMARIES: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
