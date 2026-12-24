@@ -52,7 +52,7 @@ use super::{
     view::{Tail, View},
 };
 use crate::{
-    Blob, Error, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions, WriteOptions,
+    BLOB_PAGE_SIZE, Blob, Error, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions, WriteOptions,
     buffer::{
         SyncState,
         paged::{ActiveChecksum, CHECKSUM_SIZE, CacheRef, Checksum, Slot},
@@ -62,7 +62,7 @@ use bytes::BufMut;
 use commonware_codec::{EncodeSize, Write};
 use commonware_cryptography::Hasher;
 use commonware_cryptography_crc::Crc32;
-use commonware_utils::Widen;
+use commonware_utils::{NZUsize, Widen};
 use std::{
     marker::PhantomData,
     num::{NonZeroU16, NonZeroUsize},
@@ -1228,8 +1228,15 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         let (crc_record, active_checksum) = Self::build_crc_record(partial_page, flushed, durable);
 
         // A persisted partial page still occupies one full physical page:
-        // [partial logical bytes, zero padding, crc record].
-        let mut padded = IoBufMut::with_capacity(physical_page_size);
+        // [partial logical bytes, zero padding, crc record]. Aligned whole blocks can be written
+        // with direct I/O without another copy.
+        let block = BLOB_PAGE_SIZE as usize;
+        let alignment = if physical_page_size.is_multiple_of(block) {
+            NZUsize!(block)
+        } else {
+            NonZeroUsize::MIN
+        };
+        let mut padded = IoBufMut::with_alignment(physical_page_size, alignment);
         padded.put_slice(partial_page);
         let zero_count = page_size - partial_len;
         if zero_count > 0 {
@@ -4870,6 +4877,12 @@ mod tests {
             assert_eq!(partial.unwrap().len, 17);
             for (page, ptr) in pointers.into_iter().enumerate() {
                 assert_eq!(physical.chunk_at(page * 2).unwrap().as_ptr(), ptr);
+            }
+
+            // Direct I/O can write the partial page in place when it fills whole blocks.
+            let last = physical.chunk_at(17 * 2).unwrap();
+            if last.len().is_multiple_of(BLOB_PAGE_SIZE as usize) {
+                assert!(last.as_ptr().addr().is_multiple_of(BLOB_PAGE_SIZE as usize));
             }
 
             // After the ownership checks, coalesce to validate payload bytes, padding, and CRCs.
