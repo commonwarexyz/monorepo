@@ -37,8 +37,9 @@ use commonware_consensus::{
     types::{Attributable, Epoch},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES, N4F0C4,
-    N4F1C3, NAMESPACE, PublicKeyOf, block_relay, clog, continuation, default_link,
+    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, N4F0C4, N4F1C3, NAMESPACE,
+    PublicKeyOf, block_relay, clog, continuation, default_link,
+    framing::{FramedInput, catalog},
     setup_network_with_keys, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
@@ -109,42 +110,42 @@ impl GhostPlan {
             ahead: ((byte >> 6) & 1) as u64,
         }
     }
-
-    /// The plan byte of an input: the first byte of a [`FuzzRng`] stream built
-    /// from all of `data`. Every input, the empty one included, gives a byte,
-    /// and a change of any input byte can change it.
-    pub fn draw_byte(data: &[u8]) -> u8 {
-        let mut byte = [0u8; 1];
-        FuzzRng::new(data.to_vec()).fill_bytes(&mut byte);
-        byte[0]
-    }
 }
 
-/// Input of `exp_simplex_cert_mock_ghost_cluster`.
+/// Input of `exp_simplex_cert_mock_ghost_cluster`: the framed input of
+/// [`catalog::Ghost`] (8 bytes, then the runtime tape).
 ///
-/// The plan is `GhostPlan::from_byte(GhostPlan::draw_byte(<whole input>))`,
-/// drawn before any byte is consumed. The whole input then decodes as the
-/// [`FuzzInput`] of the other targets, and a copy of it seeds the deterministic
-/// runtime, so a short input varies the plan, the base run and the schedule.
+/// The plan is the plan of its `GhostExt` byte, and the base run the shared
+/// input of its other extensions, which have no Byzantine strategy and no
+/// withheld block. The empty input gives `GhostPlan::from_byte(0)` and the mild
+/// base.
 #[derive(Clone, Debug)]
 pub struct GhostInput {
     /// How the two worlds are joined.
     pub plan: GhostPlan,
     /// The run fields before [`effective`] coerces them.
     pub base: FuzzInput,
-    /// Seed of the deterministic runtime: the first [`MAX_RAW_BYTES`] bytes of
-    /// the whole input, taken before any byte is consumed. `base.raw_bytes`,
-    /// which short inputs leave empty, seeds nothing.
+    /// Seed of the deterministic runtime: the runtime tape of the framed
+    /// input, the bytes after its extensions.
     pub tape: Vec<u8>,
+}
+
+impl GhostInput {
+    /// The input of a framed ghost input.
+    pub fn from_framed(framed: FramedInput<catalog::Ghost>) -> Self {
+        let plan = GhostPlan::from_byte(framed.extensions.3.byte);
+        let base = framed.into_fuzz_input();
+        Self {
+            plan,
+            tape: base.runtime_tape().to_vec(),
+            base,
+        }
+    }
 }
 
 impl Arbitrary<'_> for GhostInput {
     fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let whole = u.peek_bytes(u.len()).unwrap_or_default();
-        let plan = GhostPlan::from_byte(GhostPlan::draw_byte(whole));
-        let tape = whole[..whole.len().min(MAX_RAW_BYTES)].to_vec();
-        let base = FuzzInput::arbitrary(u)?;
-        Ok(Self { plan, base, tape })
+        FramedInput::<catalog::Ghost>::arbitrary(u).map(Self::from_framed)
     }
 }
 
@@ -964,6 +965,11 @@ mod tests {
     /// reads.
     const CORPUS_ENV: &str = "GHOST_CORPUS";
 
+    use commonware_consensus_fuzz_core::MAX_RAW_BYTES;
+
+    /// The length of the ghost input's extensions.
+    const GHOST_PREFIX_LEN: usize = FramedInput::<catalog::Ghost>::PREFIX_LEN;
+
     fn decode(bytes: &[u8]) -> GhostInput {
         GhostInput::arbitrary_take_rest(Unstructured::new(bytes)).expect("decodes")
     }
@@ -1017,8 +1023,10 @@ mod tests {
         }
     }
 
+    /// The plan is the plan of the `GhostExt` byte, byte 7, and the base the
+    /// shared input of the other extensions: neither reads the other's bytes.
     #[test]
-    fn input_draws_plan_from_whole_input() {
+    fn plan_and_base_come_from_their_own_extensions() {
         let mut rng = commonware_utils::test_rng();
         let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
         for len in 1..=64 {
@@ -1027,22 +1035,54 @@ mod tests {
             inputs.push(bytes);
         }
         for bytes in &inputs {
+            let framed = FramedInput::<catalog::Ghost>::decode(bytes);
             let input = decode(bytes);
-            assert_eq!(
-                input.plan,
-                GhostPlan::from_byte(GhostPlan::draw_byte(bytes))
-            );
-            assert_eq!(format!("{:?}", input.base), format!("{:?}", base(bytes)));
+            assert_eq!(input.plan, GhostPlan::from_byte(framed.extensions.3.byte));
+            let expected = framed.into_fuzz_input();
+            assert_eq!(format!("{:?}", input.base), format!("{expected:?}"));
+            assert_eq!(input.tape, expected.runtime_tape());
+            if bytes.len() >= GHOST_PREFIX_LEN + 8 {
+                // A new plan byte keeps the base, and new base bytes keep the plan.
+                let mut plan = bytes.clone();
+                plan[GHOST_PREFIX_LEN - 1] ^= 0x5f;
+                assert_eq!(format!("{:?}", decode(&plan).base), format!("{expected:?}"));
+                let mut base = bytes.clone();
+                base[..GHOST_PREFIX_LEN - 1]
+                    .iter_mut()
+                    .for_each(|b| *b ^= 0xff);
+                assert_eq!(decode(&base).plan, input.plan);
+            }
         }
     }
 
+    /// The empty input and the all-zero inputs of 8 and 16 bytes give plan 0,
+    /// the mild base and, for the empty input only, an empty tape.
     #[test]
-    fn one_byte_inputs_reach_every_plan_family() {
+    fn zero_inputs_have_the_zero_plan_and_the_mild_base() {
+        let mild = decode(&[]);
+        assert_eq!(mild.plan, GhostPlan::from_byte(0));
+        assert!(mild.tape.is_empty());
+        for len in [GHOST_PREFIX_LEN, GHOST_PREFIX_LEN + 8] {
+            let input = decode(&vec![0u8; len]);
+            assert_eq!(input.plan, GhostPlan::from_byte(0), "{len}");
+            let mut base = input.base.clone();
+            base.tape.clone_from(&mild.base.tape);
+            base.raw_bytes.clone_from(&mild.base.raw_bytes);
+            assert_eq!(format!("{base:?}"), format!("{:?}", mild.base), "{len}");
+            assert_eq!(input.tape.len(), 8, "{len}");
+        }
+        assert_eq!(decode(&[0u8; GHOST_PREFIX_LEN + 8]).tape, [0u8; 8]);
+    }
+
+    #[test]
+    fn plan_bytes_reach_every_plan_family() {
         let mut families = BTreeSet::new();
         let mut leads = BTreeSet::new();
         let mut ahead = BTreeSet::new();
         for b in 0..=u8::MAX {
-            let plan = decode(&[b]).plan;
+            let mut bytes = [0u8; GHOST_PREFIX_LEN];
+            bytes[GHOST_PREFIX_LEN - 1] = b;
+            let plan = decode(&bytes).plan;
             families.insert((plan.ghost, plan.silent, plan.free));
             leads.insert(plan.lead_ms);
             ahead.insert(plan.ahead);
@@ -1342,17 +1382,21 @@ mod tests {
     }
 
     #[test]
-    fn runtime_tape_is_the_capped_whole_input() {
-        for bytes in [&[][..], &[0x00], &[0x01], &[0x9f, 0x0b, 0x60]] {
-            assert_eq!(decode(bytes).tape, bytes);
-        }
-        // Short inputs use up their bytes in the base fields, yet get
-        // different, non-empty tapes.
+    fn runtime_tape_starts_after_the_extensions() {
+        assert!(decode(&[]).tape.is_empty());
+        // Short inputs get different eight-byte tapes, with their literal tape
+        // bytes in place.
         let (a, b) = (decode(&[0x01]), decode(&[0x02]));
-        assert!(a.base.raw_bytes.is_empty() && b.base.raw_bytes.is_empty());
-        assert!(!a.tape.is_empty() && a.tape != b.tape);
+        assert_eq!(a.tape.len(), 8);
+        assert_ne!(a.tape, b.tape);
+        let mut short = vec![0x9f; GHOST_PREFIX_LEN];
+        short.extend([0x0b, 0x60]);
+        assert_eq!(&decode(&short).tape[..2], &[0x0b, 0x60]);
         let long: Vec<u8> = (0..MAX_RAW_BYTES + 10).map(|i| i as u8).collect();
-        assert_eq!(decode(&long).tape, &long[..MAX_RAW_BYTES]);
+        assert_eq!(
+            decode(&long).tape,
+            &long[GHOST_PREFIX_LEN..GHOST_PREFIX_LEN + MAX_RAW_BYTES]
+        );
     }
 
     #[test]

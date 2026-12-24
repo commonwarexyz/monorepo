@@ -4029,11 +4029,28 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             .iter()
             .map(|watch| (watch.node, state_bounds::Node::index(watch.node)))
             .collect();
+        #[cfg(test)]
+        let held = tests::POST_PREFIX_HOLD
+            .get()
+            .map(|hold| state.started + hold);
         let reached = progress::race(context, &phase, async move {
             join_all(finalizers).await;
+            #[cfg(test)]
+            if let Some(until) = held {
+                context.sleep_until(until).await;
+            }
             true
         })
         .await;
+        #[cfg(test)]
+        if reached {
+            twin_config::observe::progressed(
+                context
+                    .current()
+                    .duration_since(state.started)
+                    .unwrap_or_default(),
+            );
+        }
         progress::conclude(
             &phase,
             &watches,
@@ -5047,6 +5064,11 @@ mod tests {
         /// whose victim did not omit both kinds.
         pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Holds the post-prefix progress of the Twins campaign runs on this
+        /// thread until this long after each run started, as a run whose honest
+        /// quorum finishes late.
+        pub(super) static POST_PREFIX_HOLD: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
         /// Whether an honest application rejected a certification in the last
         /// run of [`fuzz_audit_with`] on this thread.
         pub(super) static AUDIT_REJECTED: std::cell::Cell<Option<bool>> =
@@ -5842,6 +5864,19 @@ mod tests {
             }
         }
         let _restore = Restore(LEAD_IN.replace(Some(blocks)));
+        run()
+    }
+
+    /// Runs `run` with the post-prefix progress of its Twins campaign runs held
+    /// until `hold` after each run's start (see [`POST_PREFIX_HOLD`]).
+    pub(crate) fn with_post_prefix_hold<R>(hold: Duration, run: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Duration>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                POST_PREFIX_HOLD.set(self.0);
+            }
+        }
+        let _restore = Restore(POST_PREFIX_HOLD.replace(Some(hold)));
         run()
     }
 

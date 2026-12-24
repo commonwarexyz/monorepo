@@ -21,9 +21,12 @@ use commonware_consensus::{
     simplex::{ForwardPolicy, SkipBudget, SkipPolicy},
     types::{TermLength, ViewDelta},
 };
-use commonware_consensus_fuzz_core::{FuzzInput, HANDOFF_DECISIONS, MAX_RAW_BYTES, simplex};
-use commonware_utils::{FuzzRng, NonZeroDuration};
-use rand::Rng as _;
+use commonware_consensus_fuzz_core::{
+    FuzzInput, HANDOFF_DECISIONS,
+    framing::{FramedInput, catalog},
+    simplex,
+};
+use commonware_utils::NonZeroDuration;
 use std::{
     num::{NonZeroU32, NonZeroU64},
     panic,
@@ -288,15 +291,6 @@ impl ConfigPlan {
         }
     }
 
-    /// The six plan bytes of an input: the first six bytes of a [`FuzzRng`]
-    /// stream built from all of `data`. Every input, the empty one included,
-    /// gives six bytes, and a change of any input byte can change them.
-    pub fn draw_bytes(data: &[u8]) -> [u8; 6] {
-        let mut bytes = [0u8; 6];
-        FuzzRng::new(data.to_vec()).fill_bytes(&mut bytes);
-        bytes
-    }
-
     /// Writes the run base into `input`: the base term replaces
     /// `input.term_length` when set, and the run bit raises
     /// `input.required_containers` to at least 4. A plan with neither leaves
@@ -366,11 +360,11 @@ impl ConfigPlan {
 /// Input of `exp_simplex_cert_mock_twin_config` and
 /// `exp_simplex_cert_mock_twin_terms`.
 ///
-/// The plan is `ConfigPlan::from_bytes(ConfigPlan::draw_bytes(<whole input>))`,
-/// drawn before any byte is consumed, so every input length reaches every
-/// field. The whole input then decodes as the [`FuzzInput`] of the other Twins
-/// targets, and a copy of it seeds the deterministic runtime, so short inputs,
-/// whose bytes the [`FuzzInput`] fields use up, still get different schedules.
+/// The framed input of [`catalog::TwinConfig`] (10 bytes, then the runtime
+/// tape). The plan is `ConfigPlan::from_bytes` of the plan bytes of its
+/// `TwinConfigExt` (the raw slot with [`ConfigPlan::SAME_AS_PRIMARY`] XORed into
+/// byte 0, so the all-zero slot is [`ConfigPlan::PRIMARY_BYTES`]), and the
+/// inner input the shared input of its other extensions.
 #[derive(Clone, Debug)]
 pub struct TwinConfigInput {
     /// Settings of the secondary half, the Twins case and the run base.
@@ -379,19 +373,28 @@ pub struct TwinConfigInput {
     /// overrides its partition, configuration and certify choice as in every
     /// Twins target.
     pub inner: FuzzInput,
-    /// Seed of the deterministic runtime: the first [`MAX_RAW_BYTES`] bytes of
-    /// the whole input, taken before any byte is consumed. `inner.raw_bytes`
-    /// still seeds the Twins scenario.
+    /// Seed of the deterministic runtime: the runtime tape of the framed
+    /// input, the bytes after its extensions. The inner input's runtime tape,
+    /// the same bytes, seeds the Twins scenario.
     pub tape: Vec<u8>,
+}
+
+impl TwinConfigInput {
+    /// The input of a framed twin config input.
+    pub fn from_framed(framed: FramedInput<catalog::TwinConfig>) -> Self {
+        let plan = ConfigPlan::from_bytes(framed.extensions.2.plan_bytes());
+        let inner = framed.into_fuzz_input();
+        Self {
+            plan,
+            tape: inner.runtime_tape().to_vec(),
+            inner,
+        }
+    }
 }
 
 impl Arbitrary<'_> for TwinConfigInput {
     fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let whole = u.peek_bytes(u.len()).unwrap_or_default();
-        let plan = ConfigPlan::from_bytes(ConfigPlan::draw_bytes(whole));
-        let tape = whole[..whole.len().min(MAX_RAW_BYTES)].to_vec();
-        let inner = FuzzInput::arbitrary(u)?;
-        Ok(Self { plan, inner, tape })
+        FramedInput::<catalog::TwinConfig>::arbitrary(u).map(Self::from_framed)
     }
 }
 
@@ -459,7 +462,7 @@ pub(crate) mod observe {
     use commonware_cryptography::{certificate::Roster, sha256::Digest as Sha256Digest};
     use commonware_runtime::deterministic;
     use commonware_utils::ordered::Set;
-    use std::{cell::RefCell, collections::BTreeSet};
+    use std::{cell::RefCell, collections::BTreeSet, time::Duration};
 
     /// Which engine of a Twins run was built.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,6 +514,9 @@ pub(crate) mod observe {
         pub(crate) checked: Option<Checked>,
         /// The runtime auditor state at the end of the run.
         pub(crate) auditor: Option<String>,
+        /// How long after the start of a campaign run its honest quorum
+        /// finished the post-prefix progress.
+        pub(crate) progressed: Option<Duration>,
     }
 
     thread_local! {
@@ -609,14 +615,19 @@ pub(crate) mod observe {
     pub(crate) fn auditor(state: String) {
         with(|o| o.auditor = Some(state));
     }
+
+    pub(crate) fn progressed(elapsed: Duration) {
+        with(|o| o.progressed = Some(elapsed));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{observe::Engine, *};
     use crate::SimplexCertificateMock;
+    use commonware_consensus_fuzz_core::MAX_RAW_BYTES;
     use commonware_utils::test_rng;
-    use rand::RngExt as _;
+    use rand::{Rng as _, RngExt as _};
     use std::path::PathBuf;
 
     type P = SimplexCertificateMock;
@@ -636,6 +647,9 @@ mod tests {
     ];
     /// The fixed input whose secondary settings equal the primary's.
     const CONTROL: &[u8] = &[0xa8, 0x00, 0x61, 0x00, 0x00, 0x00];
+
+    /// The length of the twin config input's extensions.
+    const TWIN_CONFIG_PREFIX_LEN: usize = FramedInput::<catalog::TwinConfig>::PREFIX_LEN;
 
     fn decode(bytes: &[u8]) -> TwinConfigInput {
         TwinConfigInput::arbitrary_take_rest(Unstructured::new(bytes)).expect("decodes")
@@ -732,46 +746,86 @@ mod tests {
         observation
     }
 
+    /// The plan comes from the `TwinConfigExt` bytes, bytes 4 to 9, and the
+    /// inner input from the other extensions: neither reads the other's bytes.
     #[test]
-    fn plan_is_drawn_from_the_whole_input_and_inner_gets_every_byte() {
+    fn plan_and_inner_come_from_their_own_extensions() {
         let check = |bytes: &[u8]| {
-            let expected = FuzzInput::arbitrary(&mut Unstructured::new(bytes)).expect("decodes");
-            let plan = ConfigPlan::from_bytes(ConfigPlan::draw_bytes(bytes));
+            let framed = FramedInput::<catalog::TwinConfig>::decode(bytes);
+            let plan = ConfigPlan::from_bytes(framed.extensions.2.plan_bytes());
+            let expected = framed.into_fuzz_input();
             let by_arbitrary =
                 TwinConfigInput::arbitrary(&mut Unstructured::new(bytes)).expect("decodes");
             let by_take_rest = decode(bytes);
             for input in [by_arbitrary, by_take_rest] {
                 assert_eq!(input.plan, plan, "{bytes:02x?}");
                 assert_eq!(format!("{:?}", input.inner), format!("{expected:?}"));
+                assert_eq!(input.tape, expected.runtime_tape());
             }
         };
         check(&[]);
         for a in 0..=u8::MAX {
             check(&[a]);
-            for b in 0..=u8::MAX {
-                check(&[a, b]);
-            }
         }
         let mut rng = test_rng();
         for _ in 0..4_096 {
             let mut bytes = vec![0u8; rng.random_range(0..128)];
             rng.fill_bytes(&mut bytes);
             check(&bytes);
+            if bytes.len() >= TWIN_CONFIG_PREFIX_LEN + 8 {
+                let input = decode(&bytes);
+                // New plan bytes keep the inner input, and new inner bytes keep
+                // the plan.
+                let mut plan = bytes.clone();
+                plan[4..TWIN_CONFIG_PREFIX_LEN]
+                    .iter_mut()
+                    .for_each(|b| *b ^= 0xff);
+                assert_eq!(
+                    format!("{:?}", decode(&plan).inner),
+                    format!("{:?}", input.inner)
+                );
+                let mut inner = bytes.clone();
+                inner[..4].iter_mut().for_each(|b| *b ^= 0xff);
+                assert_eq!(decode(&inner).plan, input.plan);
+            }
+        }
+    }
+
+    /// The empty input and the all-zero inputs of 10 and 18 bytes give the
+    /// primary's plan bytes and the mild inner input.
+    #[test]
+    fn zero_inputs_have_the_primary_plan() {
+        let primary = ConfigPlan::from_bytes(ConfigPlan::PRIMARY_BYTES);
+        let mild = decode(&[]);
+        assert_eq!(mild.plan, primary);
+        assert!(mild.tape.is_empty());
+        for len in [TWIN_CONFIG_PREFIX_LEN, TWIN_CONFIG_PREFIX_LEN + 8] {
+            let input = decode(&vec![0u8; len]);
+            assert_eq!(input.plan, primary, "{len}");
+            let mut inner = input.inner.clone();
+            inner.tape.clone_from(&mild.inner.tape);
+            inner.raw_bytes.clone_from(&mild.inner.raw_bytes);
+            assert_eq!(format!("{inner:?}"), format!("{:?}", mild.inner), "{len}");
+            assert_eq!(input.tape.len(), 8, "{len}");
         }
     }
 
     #[test]
-    fn runtime_tape_is_the_capped_whole_input() {
-        for bytes in [&[][..], &[0x00], &[0x01], &[0x1a, 0x1a, 0x1a, 0x1a]] {
-            assert_eq!(decode(bytes).tape, bytes);
-        }
-        // Short inputs use up their bytes in the inner fields, yet get
-        // different, non-empty tapes.
+    fn runtime_tape_starts_after_the_extensions() {
+        assert!(decode(&[]).tape.is_empty());
+        // Short inputs get different eight-byte tapes, with their literal tape
+        // bytes in place.
         let (a, b) = (decode(&[0x01]), decode(&[0x02]));
-        assert!(a.inner.raw_bytes.is_empty() && b.inner.raw_bytes.is_empty());
-        assert!(!a.tape.is_empty() && a.tape != b.tape);
-        let long: Vec<u8> = (0..MAX_RAW_BYTES + 10).map(|i| i as u8).collect();
-        assert_eq!(decode(&long).tape, &long[..MAX_RAW_BYTES]);
+        assert_eq!(a.tape.len(), 8);
+        assert_ne!(a.tape, b.tape);
+        let mut short = vec![0x1a; TWIN_CONFIG_PREFIX_LEN];
+        short.extend([0x1b, 0x1c]);
+        assert_eq!(&decode(&short).tape[..2], &[0x1b, 0x1c]);
+        let long: Vec<u8> = (0..MAX_RAW_BYTES + 20).map(|i| i as u8).collect();
+        assert_eq!(
+            decode(&long).tape,
+            &long[TWIN_CONFIG_PREFIX_LEN..TWIN_CONFIG_PREFIX_LEN + MAX_RAW_BYTES]
+        );
     }
 
     #[test]
@@ -785,24 +839,6 @@ mod tests {
         assert!(first.auditor.is_some(), "run reached its end");
         assert_eq!(first.auditor, run_observed(input, false).auditor);
         assert_ne!(first.auditor, run_observed(other, false).auditor);
-    }
-
-    #[test]
-    fn draw_is_a_fixed_function_of_the_input() {
-        assert_eq!(ConfigPlan::draw_bytes(&[]), ConfigPlan::draw_bytes(&[]));
-        assert_ne!(ConfigPlan::draw_bytes(&[0]), ConfigPlan::draw_bytes(&[1]));
-        // Short inputs spread over every value of every plan byte.
-        let mut seen = [[false; 256]; 6];
-        for a in 0..=u8::MAX {
-            for b in 0..=u8::MAX {
-                for (i, byte) in ConfigPlan::draw_bytes(&[a, b]).iter().enumerate() {
-                    seen[i][usize::from(*byte)] = true;
-                }
-            }
-        }
-        for (i, values) in seen.iter().enumerate() {
-            assert!(values.iter().all(|v| *v), "plan byte {i}");
-        }
     }
 
     fn assert_legal(s: &HalfSettings, what: &str) {
@@ -1056,22 +1092,58 @@ mod tests {
         assert_eq!(first.auditor, second.auditor);
     }
 
-    /// A terms run whose honest quorum finalizes its 27 required containers
-    /// after the computed deadline (at about 522 of 450 simulated seconds) with
-    /// the secondary engine on term length 5 against the run's 3, on the empty
-    /// runtime tape. It passes with the doubled deadline of the terms entry.
+    /// The terms entry doubles the computed deadline. A terms run of 27
+    /// required containers with the secondary engine on term length 5 against
+    /// the run's 3, on the empty runtime tape, whose honest quorum finishes its
+    /// post-prefix progress after the single window (held there by the test)
+    /// passes within the doubled window, and the same hold fails a campaign run
+    /// without a plan, whose window is the single one.
     #[test]
     fn terms_run_past_the_computed_deadline_passes() {
-        let bytes = [0x1a, 0x1a, 0x1a, 0x1a];
-        let input = TwinConfigInput {
-            tape: Vec::new(),
-            ..decode(&bytes)
-        };
+        // Plan byte 2 sets the base term 3; plan byte 5 steps the secondary
+        // term by 2.
+        let mut input = explicit(&[0xa8, 0x00, 0x02, 0x00, 0x00, 0x10]);
+        input.inner.required_containers = 27;
+        assert!(input.tape.is_empty());
         let (inner, secondary, primary) = settings(&input, true);
         assert_eq!(inner.required_containers, 27);
         assert_eq!(primary.term_length.get(), 3);
         assert_eq!(secondary.term_length.get(), 5);
-        fuzz_twin_terms::<P>(input);
+        let (_, single) = crate::twins_window::<P>(&inner, false, false);
+        let (_, doubled) = crate::twins_window::<P>(&inner, false, true);
+        assert_eq!(doubled, single * 2);
+        let hold = single + single / 2;
+        let progressed = crate::tests::with_post_prefix_hold(hold, || run_observed(input, true))
+            .progressed
+            .expect("the honest quorum finishes");
+        assert!(
+            single < progressed && progressed <= doubled,
+            "finished at {progressed:?}, windows {single:?} and {doubled:?}"
+        );
+        let control = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            crate::tests::with_post_prefix_hold(hold, || {
+                crate::run_twins::<P>(
+                    inner,
+                    crate::TwinsRole::Campaign,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+            })
+        }))
+        .expect_err("the single window fails the held run");
+        let message = control
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with(&format!(
+                "simplex Twins: no post-prefix progress within {single:?}"
+            )),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1137,7 +1209,10 @@ mod tests {
         for path in &files {
             let bytes = std::fs::read(path).expect("corpus file");
             let input = decode(&bytes);
-            let drawn = ConfigPlan::draw_bytes(&bytes);
+            let drawn = FramedInput::<catalog::TwinConfig>::decode(&bytes)
+                .extensions
+                .2
+                .plan_bytes();
             let decoded = run_observed(input.clone(), false);
             let decoded_terms = run_observed(input.clone(), true);
             let mut line = format!(
