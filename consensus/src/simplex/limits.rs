@@ -1,17 +1,14 @@
 //! Size limits for the payloads [simplex](super) sends.
 
-use super::{
-    scheme::Scheme,
-    types::{Certificate, Vote},
-};
+use super::types::{Certificate, Vote};
 use commonware_codec::MaxEncodeSize;
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, certificate::Attester};
 use commonware_resolver::p2p::max_message_size;
 use commonware_utils::sequence::U64;
 
 /// Returns an upper bound on the payloads simplex sends for committees of at most `participants`
 /// members.
-pub fn max_payload_size<S: Scheme<D>, D: Digest>(participants: u32) -> usize {
+pub fn max_payload_size<S: Attester, D: Digest>(participants: u32) -> usize {
     // Votes and certificates go out without framing. The resolver requests a certificate by view
     // and returns one as a response value. The largest of their bounds, with every varint at its
     // widest, is the payload bound.
@@ -26,8 +23,8 @@ mod tests {
     use crate::{
         simplex::{
             scheme::{
-                bls12381_multisig, bls12381_threshold, ed25519, faest, fn_dsa, ml_dsa, secp256r1,
-                slh_dsa, wots_c,
+                Scheme, bls12381_multisig, bls12381_threshold, ed25519, faest, fn_dsa, ml_dsa,
+                secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
@@ -46,7 +43,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
@@ -225,7 +222,7 @@ mod tests {
     #[test]
     fn widest_encodings_wots_c() {
         for participants in PARTICIPANTS {
-            check(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+            check(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(
                 &mut test_rng(),
                 NAMESPACE,
                 participants,

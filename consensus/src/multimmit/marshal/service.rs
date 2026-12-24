@@ -312,7 +312,7 @@ where
     /// committee keeps publications awaiting acknowledgement. Call before [`Self::start`]. Later
     /// calls share the first call's settings.
     pub fn relay(&mut self, chain: Option<ChainId>) -> Relay<H, B, P> {
-        let retention = max_outbox_effects(self.codec.participants());
+        let retention = max_outbox_effects(self.codec);
         let staged = self
             .staged
             .get_or_insert_with(|| Arc::new(Mutex::new(Staged::new(retention, chain))));

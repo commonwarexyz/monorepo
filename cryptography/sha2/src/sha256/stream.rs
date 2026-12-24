@@ -96,10 +96,14 @@ impl Hasher {
 
     /// Returns the digest without consuming the current state.
     pub fn finalize(&self) -> [u8; 32] {
+        self.finalize_in(&mut [[0; 64]; 2])
+    }
+
+    // The caller supplies two zeroed blocks so a secret snapshot can wipe the padded input.
+    pub(crate) fn finalize_in(&self, tail: &mut [[u8; 64]; 2]) -> [u8; 32] {
         let used = self.bytes as usize % 64;
-        let mut tail = [[0u8; 64]; 2];
         tail[0][..used].copy_from_slice(&self.block[..used]);
-        finish(self.state, &mut tail, used, self.bytes)
+        finish(self.state, tail, used, self.bytes)
     }
 }
 

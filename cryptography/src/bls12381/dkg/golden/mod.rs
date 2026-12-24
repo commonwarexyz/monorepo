@@ -1168,7 +1168,7 @@ mod test_plan {
             let Some(&shift) = self.shift_degrees.get(&dealer) else {
                 return false;
             };
-            let degree = N3f1::quorum(self.num_players).saturating_sub(1);
+            let degree = N3f1::quorum(NZU32!(self.num_players)).saturating_sub(1);
             let new_degree = (degree as i32 + shift).max(0) as u32;
             new_degree != degree
         }
@@ -1185,14 +1185,8 @@ mod test_plan {
         }
 
         fn expect_failure(&self) -> bool {
-            let required = N3f1::quorum(self.num_dealers);
-            let previous_quorum = if self.reshare {
-                // In reshare, dealers == players from previous round.
-                N3f1::quorum(self.num_dealers)
-            } else {
-                0
-            };
-            let required = required.max(previous_quorum);
+            // In a reshare the dealers are the previous players, so both thresholds agree.
+            let required = N3f1::quorum(NZU32!(self.num_dealers));
             self.honest_dealer_count() < required
         }
 
