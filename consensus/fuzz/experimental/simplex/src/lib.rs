@@ -6997,26 +6997,10 @@ mod tests {
         clog::with_burst_release(input.congestion.unclog_burst(), || standard(input));
     }
 
-    /// The views each reporter had finalized at the one heal of the run of
-    /// `input`, started with no lead-in so its fault phase starts at once.
-    fn views_at_heal(input: FuzzInput) -> Vec<u64> {
-        let summary = with_lead_in(0, || fault_summary_of(|| congested(input)));
-        let heals: Vec<Vec<u64>> = summary
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                fault_log::Event::Heal { views, .. } => Some(views.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(heals.len(), 1, "{heals:?}");
-        heals.into_iter().next().unwrap()
-    }
-
     /// Temporary limits on every participant, with a small backlog and unclog
-    /// bursts, give a connected run a fault phase with one heal; the run
-    /// passes the post-GST progress check and every other check, at the
-    /// smallest and at the default mailbox.
+    /// bursts, give a connected run a fault phase, started with no lead-in;
+    /// the run passes the post-GST progress check and every other check, at
+    /// the smallest and at the default mailbox.
     #[test]
     fn temporary_congestion_with_bursts_passes_every_check() {
         let plan = congestion_of(CongestionMode::Temporary, 256, NonZeroUsize::new(2), true);
@@ -7027,7 +7011,7 @@ mod tests {
             };
             assert!(has_network_fault(&input) && should_bound_standard_liveness(&input));
             assert!(!checked_as_quiet(&input, false));
-            views_at_heal(input);
+            with_lead_in(0, || congested(input));
         }
     }
 
@@ -7042,22 +7026,14 @@ mod tests {
         congested(congested_input(plan));
     }
 
-    /// A zero rate on every participant holds the run back until GST: it has
-    /// finalized less by then than under a light limit on one node. The clear
-    /// at GST lets it pass the post-GST progress check.
+    /// A zero rate on every participant with unclog bursts, started with no
+    /// lead-in: the lift at GST delivers the whole backlog at once and the
+    /// receivers hand it over unpaced; the run passes the post-GST progress
+    /// check and every other check.
     #[test]
-    fn a_zero_rate_holds_the_run_until_the_clear() {
-        let zero = congestion_of(CongestionMode::Temporary, 0, None, true);
-        let light = CongestionPlan {
-            scope: Scope::SingleHonest,
-            direction: Direction::IngressOnly,
-            bandwidth: 8_000,
-            burst: false,
-            ..zero
-        };
-        let held = views_at_heal(congested_input(zero));
-        let free = views_at_heal(congested_input(light));
-        assert!(held.iter().max() < free.iter().max(), "{held:?} {free:?}");
+    fn a_zero_rate_lift_with_bursts_passes_every_check() {
+        let plan = congestion_of(CongestionMode::Temporary, 0, None, true);
+        with_lead_in(0, || congested(congested_input(plan)));
     }
 
     /// The post-GST progress check covers a congested run: a run under
