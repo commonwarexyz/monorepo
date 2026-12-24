@@ -1593,12 +1593,22 @@ mod tests {
         // audited oracles reject.
         for seed in 200..205 {
             let watch = Watch::default();
-            fuzz_audit_with_prefix::<SimplexCertificateMock, _, _>(
-                input(seed, 3, N4F1C3),
-                Bounce,
-                watch.clone(),
+            let mut scenario = input(seed, 3, N4F1C3);
+            let hook = Hook::plan(
+                Box::new(Bounce),
+                Arc::new(watch.clone()),
+                &mut scenario,
+                false,
             );
-            assert!(watch.seen.lock().done);
+            let run = run_audited_standard_once_with::<SimplexCertificateMock>(
+                scenario,
+                None,
+                Some(hook),
+            );
+            assert!(
+                run.traced_after_restart,
+                "seed {seed} lost the restarted voter's trace"
+            );
             let watch = Watch::default();
             fuzz_twins_audit_with_prefix::<SimplexCertificateMock, TwinsCampaign, _, _>(
                 input(seed, 3, N4F1C3),

@@ -15,7 +15,9 @@ use commonware_consensus_fuzz_core::{
     durability::{ReportedArtifacts, check_reported_durable},
     reach,
     simplex::Simplex,
-    simplex_audit::{AuditLog, AutomatonEvent, Completion, Event, RecordingReporter, summaries},
+    simplex_audit::{
+        AuditLog, AutomatonEvent, Completion, Event, RecordingReporter, VoterTraceKind, summaries,
+    },
     types::{Finalization, Notarization, Nullification, ReplicaState},
 };
 use commonware_cryptography::{
@@ -373,6 +375,7 @@ pub fn check_floor_invariants<E, S, L>(
                     );
                 }
                 Event::Activity { valid: false, .. } => {}
+                Event::VoterTrace { .. } => {}
                 Event::Automaton(event) => {
                     let (kind, round, parent) = match event {
                         AutomatonEvent::PrepareRequested { context } => {
@@ -515,6 +518,36 @@ fn term_start(view: u64, term_length: TermLength) -> u64 {
     }
     let term_length = term_length.get();
     ((view - 1) / term_length) * term_length + 1
+}
+
+fn rejection_is_effective(
+    key: (Round, Sha256Digest),
+    failed_generation: u32,
+    generation: u32,
+    effective: &BTreeSet<(Round, Sha256Digest, u32)>,
+    requests: &BTreeMap<(Round, Sha256Digest), BTreeSet<u32>>,
+) -> bool {
+    if failed_generation == generation {
+        return effective.contains(&(key.0, key.1, generation));
+    }
+    !requests.get(&key).is_some_and(|requests| {
+        requests
+            .iter()
+            .any(|&requested| requested > failed_generation)
+    })
+}
+
+fn rejected_round_covers(rejected: Round, candidate: Round, term_length: TermLength) -> bool {
+    rejected.epoch() == candidate.epoch()
+        && candidate.view() >= rejected.view()
+        && term_of(candidate.view().get(), term_length)
+            == term_of(rejected.view().get(), term_length)
+}
+
+fn finalized_past_rejection(rejected: Round, finalized: &BTreeSet<Round>) -> bool {
+    finalized
+        .iter()
+        .any(|round| round.epoch() == rejected.epoch() && round.view() >= rejected.view())
 }
 
 // First view of the term after the one containing `view`: the view a
@@ -3307,6 +3340,9 @@ fn check_fuzz_invariants_at_from<E, S, L>(
         // up front: a use of a rejection from an earlier generation can precede
         // the repeated request that leaves the proposal pending.
         let mut failed_certifications: BTreeMap<(Round, Sha256Digest), u32> = BTreeMap::new();
+        // A same-generation answer takes effect at the voter's consumption
+        // trace, which is ordered with its own requests and vote traces.
+        let mut effective_rejections: BTreeSet<(Round, Sha256Digest, u32)> = BTreeSet::new();
         let mut certify_requests: BTreeMap<(Round, Sha256Digest), BTreeSet<u32>> = BTreeMap::new();
         for recorded in &events {
             if let Event::Automaton(AutomatonEvent::CertifyRequested { round, payload }) =
@@ -3466,20 +3502,123 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                 .or_default();
             let incarnation_trigger_own_votes =
                 trigger_own_votes.entry(recorded.generation).or_default();
+            // Invariant: failed_certification_is_never_used
+            // A consumed false verdict forbids requests on the rejected
+            // proposal and its same-term descendants, including a next-term
+            // request naming one as parent, and own notarize votes above the
+            // rejected view or naming a rejected-term view as parent. The
+            // proposal's own notarize vote may still be constructed after
+            // the verdict. An own finalize in that term at or above the
+            // rejected view, or a certify request for a same-term
+            // descendant, requires certified ancestry, so a false answer is
+            // enough to reject either within the same generation.
+            //
+            // Voter requests and notarize-broadcast traces share task order
+            // with the failed-certification trace, which immediately precedes
+            // the voter's false verdict. Without that trace, a same-generation
+            // false answer cannot govern requests or notarize votes. A
+            // rejection from an earlier generation counts only if no later
+            // generation requested certification of that proposal again.
+            // Closed and canceled results do not reject.
+            // A finalization observed at or above the rejected view exempts
+            // later actions. This log-order exemption cannot cover a request
+            // dispatched before the voter reports a finalization in the same
+            // on_end; current audited targets cannot pair a local false
+            // verdict with that finalization-only parent path.
+            //
+            // Source: the Simplex Certification and Same-Term Vote Safety
+            // rules, CertifiableAutomaton::certify's restart contract, and
+            // the voter's certification_parent_ready and Round::certified.
             match &recorded.event {
+                Event::VoterTrace {
+                    kind,
+                    round,
+                    parent,
+                } => {
+                    let round = *round;
+                    if *kind == VoterTraceKind::CertifyFailed {
+                        let mut matched = false;
+                        for (&(rejected_round, payload), &generation) in &failed_certifications {
+                            if rejected_round == round && generation == recorded.generation {
+                                effective_rejections.insert((rejected_round, payload, generation));
+                                matched = true;
+                            }
+                        }
+                        assert!(
+                            matched,
+                            "voter rejection trace without a false certification result"
+                        );
+                    } else {
+                        for (&rejected, &failed) in &failed_certifications {
+                            let in_rejected_term =
+                                rejected_round_covers(rejected.0, round, term_length);
+                            let covered_vote = match kind {
+                                VoterTraceKind::Notarize => {
+                                    (in_rejected_term && round.view() > rejected.0.view())
+                                        || parent.as_ref().is_some_and(|parent| {
+                                            rejected_round_covers(
+                                                rejected.0,
+                                                Round::new(round.epoch(), *parent),
+                                                term_length,
+                                            )
+                                        })
+                                }
+                                VoterTraceKind::Finalize => in_rejected_term,
+                                VoterTraceKind::CertifyFailed => unreachable!(),
+                            };
+                            if covered_vote
+                                && !finalized_past_rejection(rejected.0, &observed_finalizations)
+                                && ((*kind == VoterTraceKind::Finalize
+                                    && failed == recorded.generation)
+                                    || rejection_is_effective(
+                                        rejected,
+                                        failed,
+                                        recorded.generation,
+                                        &effective_rejections,
+                                        &certify_requests,
+                                    ))
+                            {
+                                panic!(
+                                    "Invariant violation: failed certification used in vote: observer {observer_bytes:?}, rejected {rejected:?}, vote round {round:?}"
+                                );
+                            }
+                        }
+                    }
+                }
                 Event::Activity { valid: false, .. } => {}
                 Event::Activity {
                     valid: true,
                     activity,
                 } => {
+                    if let Activity::Finalize(vote) = activity
+                        && vote.signer() == observer_idx
+                    {
+                        for (&rejected, &failed) in &failed_certifications {
+                            let round = vote.proposal.round;
+                            if rejected_round_covers(rejected.0, round, term_length)
+                                && !finalized_past_rejection(rejected.0, &observed_finalizations)
+                                && (failed == recorded.generation
+                                    || rejection_is_effective(
+                                        rejected,
+                                        failed,
+                                        recorded.generation,
+                                        &effective_rejections,
+                                        &certify_requests,
+                                    ))
+                            {
+                                panic!(
+                                    "Invariant violation: failed certification used in vote: observer {observer_bytes:?}, rejected {rejected:?}, vote round {round:?}"
+                                );
+                            }
+                        }
+                    }
                     // The observer's own notarize vote for a term-start
                     // candidate its application answered with Vote on the
                     // immediately preceding view, held as its own notarize
                     // vote or an observed notarization. Such a vote precedes
-                    // entry into its view. A rejected certification of that
-                    // parent is not excluded: the audit records the rejection
-                    // when the application answers, not when the voter
-                    // consumes it.
+                    // entry into its view. A false certification answer does
+                    // not exclude it: the voter may construct this vote before
+                    // consuming the answer, even if the batcher reports it later.
                     //
                     // A log without application results holds no Vote answer,
                     // so there a vote with the shape of a handoff vote counts as
@@ -3949,44 +4088,57 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                                 context.parent.1,
                             );
 
-                            // Invariant: failed_certification_is_never_used
-                            // Once consensus records a rejected certification of
-                            // (round, payload), that node must not finalize it or
-                            // ask the application to build or verify a proposal
-                            // using it as parent. A rejection lost to a restart does
-                            // not count: the proposal is pending again, exactly as
-                            // before the first request completed, until the repeated
-                            // request resolves. Within one generation the rejection
-                            // counts from the application's answer. A rejection from
-                            // an earlier generation counts only if no later
-                            // generation requested certification again, since a
-                            // repeated request proves it was never durably recorded.
-                            // Closed or canceled certification is not a rejection.
-                            //
-                            // Source: the instantiated protocol's "Certification"
-                            // section states that a false result causes nullification
-                            // and that the participant refuses to build on the
-                            // rejected proposal. Upstream #5454 clarifies the restart
-                            // clause of CertifiableAutomaton::certify: until a
-                            // repeated request resolves, the proposal is pending
-                            // again, and a false result takes effect once consensus
-                            // records it.
-                            //
-                            // Reachability caveat: a finalization alone can make a
-                            // round eligible for find_parent, so this implication is
-                            // not protocol-general. Current audit targets cannot pair
-                            // a local false certification with that finalization-only
-                            // parent path; revisit this assertion if they gain one.
-                            if let Some(&failed) = failed_certifications.get(&parent) {
-                                let pending = failed != recorded.generation
-                                    && certify_requests.get(&parent).is_some_and(|requests| {
-                                        requests.iter().any(|&requested| requested > failed)
-                                    });
-                                assert!(
-                                    pending,
-                                    "Invariant violation: failed certification used as parent: observer {observer_bytes:?}, parent {parent:?}, child round {:?}, rejected in generation {failed}, used in generation {}",
-                                    context.round, recorded.generation
-                                );
+                            for (&rejected, &failed) in &failed_certifications {
+                                let direct_parent = parent == rejected;
+                                let same_term_descendant = context.round.epoch()
+                                    == rejected.0.epoch()
+                                    && context.round.view() > rejected.0.view()
+                                    && term_of(context.round.view().get(), term_length)
+                                        == term_of(rejected.0.view().get(), term_length);
+                                let parent_descendant =
+                                    rejected_round_covers(rejected.0, parent.0, term_length)
+                                        && parent.0.view() > rejected.0.view();
+                                if (direct_parent || same_term_descendant || parent_descendant)
+                                    && !finalized_past_rejection(
+                                        rejected.0,
+                                        &observed_finalizations,
+                                    )
+                                    && rejection_is_effective(
+                                        rejected,
+                                        failed,
+                                        recorded.generation,
+                                        &effective_rejections,
+                                        &certify_requests,
+                                    )
+                                {
+                                    panic!(
+                                        "Invariant violation: failed certification used as parent: observer {observer_bytes:?}, rejected {rejected:?}, child round {:?}, rejected in generation {failed}, used in generation {}",
+                                        context.round, recorded.generation
+                                    );
+                                }
+                            }
+                        }
+                        AutomatonEvent::CertifyRequested { round, .. } => {
+                            for (&rejected, &failed) in &failed_certifications {
+                                if rejected_round_covers(rejected.0, *round, term_length)
+                                    && round.view() > rejected.0.view()
+                                    && !finalized_past_rejection(
+                                        rejected.0,
+                                        &observed_finalizations,
+                                    )
+                                    && (failed == recorded.generation
+                                        || rejection_is_effective(
+                                            rejected,
+                                            failed,
+                                            recorded.generation,
+                                            &effective_rejections,
+                                            &certify_requests,
+                                        ))
+                                {
+                                    panic!(
+                                        "Invariant violation: failed certification used in certify request: observer {observer_bytes:?}, rejected {rejected:?}, requested {round:?}"
+                                    );
+                                }
                             }
                         }
                         _ => {}
@@ -8289,25 +8441,396 @@ mod tests {
         check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
     }
 
+    fn record_voter_trace(
+        reporter: &AuditReporter,
+        kind: VoterTraceKind,
+        view: u64,
+        parent: Option<u64>,
+    ) {
+        reporter.audit().record(Event::VoterTrace {
+            kind,
+            round: round(view),
+            parent: parent.map(View::new),
+        });
+    }
+
+    #[test]
+    fn answer_before_consumption_is_pending_even_after_nullify_report() {
+        rejected_view_request(2, false, false, false);
+    }
+
+    #[test]
+    fn request_in_next_term_after_rejection_is_allowed() {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let leader = leader_index(
+            &participants,
+            term_elector(term_length, ViewDelta::zero()),
+            6,
+        );
+        let mut reporter = term_audit_reporter(leader, &participants, &schemes, term_length);
+        let failed = proposal(1, 0, 0xA);
+        record_certify_result(&reporter, &failed, false);
+        record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[leader], failed.round).unwrap(),
+        ));
+        record_automaton(
+            &reporter,
+            AutomatonEvent::ProposeRequested {
+                context: Context {
+                    round: round(6),
+                    leader: participants[leader].clone(),
+                    parent: (View::new(0), digest(0xF)),
+                },
+            },
+        );
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
     #[test]
     #[should_panic(expected = "failed certification used as parent")]
-    fn failed_certification_cannot_be_used_as_a_parent() {
+    fn request_on_rejected_direct_child_is_rejected() {
+        rejected_view_request(2, true, false, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used as parent")]
+    fn request_on_rejected_same_term_descendant_is_rejected() {
+        rejected_view_request(3, true, false, false);
+    }
+
+    #[test]
+    fn request_on_same_term_descendant_before_consumption_is_allowed() {
+        rejected_view_request(3, false, false, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used as parent")]
+    fn request_on_other_payload_in_rejected_view_is_rejected() {
+        rejected_view_request(2, true, false, true);
+    }
+
+    #[test]
+    fn request_on_other_payload_before_consumption_is_allowed() {
+        rejected_view_request(2, false, false, true);
+    }
+
+    #[test]
+    fn observed_finalization_heals_rejected_descendant_request() {
+        rejected_view_request(3, true, true, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used as parent")]
+    fn next_term_request_on_rejected_term_descendant_is_rejected() {
+        next_term_parent_request(5);
+    }
+
+    #[test]
+    fn next_term_request_on_safe_parent_is_allowed() {
+        next_term_parent_request(0);
+    }
+
+    fn next_term_parent_request(parent: u64) {
         let (participants, schemes) = vote_fixture();
-        let reporter = audit_reporter(0, &participants, &schemes);
-        let failed = proposal(5, 4, 0xA);
+        let term_length = TermLength::new(NZU32!(5));
+        let leader = leader_index(
+            &participants,
+            term_elector(term_length, ViewDelta::zero()),
+            6,
+        );
+        let observer = (leader + 1) % participants.len();
+        let reporter = term_audit_reporter(observer, &participants, &schemes, term_length);
+        record_certify_result(&reporter, &proposal(1, 0, 0xA), false);
+        record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        let child = proposal(6, parent, 0xB);
+        record_automaton(
+            &reporter,
+            AutomatonEvent::VerifyRequested {
+                context: automaton_context_with_parent_digest(
+                    participants[leader].clone(),
+                    &child,
+                    digest(0xC),
+                ),
+                payload: child.payload,
+            },
+        );
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used in certify request")]
+    fn certification_of_rejected_same_term_descendant_is_rejected() {
+        certify_after_rejection(3);
+    }
+
+    #[test]
+    fn certification_in_next_term_after_rejection_is_allowed() {
+        certify_after_rejection(6);
+    }
+
+    fn certify_after_rejection(view: u64) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let reporter = term_audit_reporter(0, &participants, &schemes, term_length);
+        record_certify_result(&reporter, &proposal(1, 0, 0xA), false);
+        record_certify_request(&reporter, &proposal(view, view - 1, 0xB));
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used in vote")]
+    fn finalize_of_rejected_proposal_is_rejected_without_trace() {
+        finalize_after_rejection(1);
+    }
+
+    #[test]
+    fn finalize_in_next_term_after_rejection_is_allowed() {
+        finalize_after_rejection(6);
+    }
+
+    fn finalize_after_rejection(view: u64) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut reporter = term_audit_reporter(0, &participants, &schemes, term_length);
+        let failed = proposal(1, 0, 0xA);
         record_certify_result(&reporter, &failed, false);
-        let child = proposal(7, 5, 0xB);
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[0], failed.round).unwrap(),
+        ));
+        let safe = proposal(6, 5, 0xC);
+        record_certify_result(&reporter, &safe, true);
+        reporter.report(Activity::Notarization(notarization_activity(
+            &schemes, 6, 5, 0xC,
+        )));
+        let voted = match view {
+            1 => failed,
+            3 => proposal(3, 2, 0xB),
+            6 => safe,
+            _ => unreachable!(),
+        };
+        reporter.report(Activity::Finalize(
+            Finalize::sign(&schemes[0], voted).unwrap(),
+        ));
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
+    fn rejected_view_request(view: u64, consumed: bool, finalized: bool, other_payload: bool) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let leader = leader_index(
+            &participants,
+            term_elector(term_length, ViewDelta::zero()),
+            view,
+        );
+        let mut reporter = term_audit_reporter(leader, &participants, &schemes, term_length);
+        let failed = proposal(1, 0, 0xA);
+        record_certify_result(&reporter, &failed, false);
+        if consumed {
+            record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        }
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[leader], failed.round).unwrap(),
+        ));
+        if finalized {
+            let signers: Vec<_> = (0..participants.len())
+                .filter(|&signer| signer != leader)
+                .collect();
+            reporter.report(Activity::Finalization(finalization_activity_from(
+                &schemes, &signers, 1, 0, 0xA,
+            )));
+        }
+        let child = proposal(view, view - 1, 0xB);
         record_automaton(
             &reporter,
             AutomatonEvent::ProposeRequested {
                 context: Context {
                     round: child.round,
-                    leader: participants[0].clone(),
-                    parent: (failed.round.view(), failed.payload),
+                    leader: participants[leader].clone(),
+                    parent: (
+                        child.parent,
+                        if other_payload {
+                            digest(0xF)
+                        } else if view == 2 {
+                            failed.payload
+                        } else {
+                            digest(0xC)
+                        },
+                    ),
                 },
             },
         );
+        check_fuzz_invariants(TermLength::new(NZU32!(5)), std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used in vote")]
+    fn vote_on_rejected_same_term_descendant_is_rejected() {
+        notarize_after_rejection(2, true);
+    }
+
+    #[test]
+    fn vote_before_rejection_consumption_is_allowed() {
+        notarize_after_rejection(2, false);
+    }
+
+    #[test]
+    fn notarize_of_rejected_view_after_rejection_is_allowed() {
+        notarize_after_rejection(1, true);
+    }
+
+    fn notarize_after_rejection(view: u64, consumed: bool) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let leader = leader_index(
+            &participants,
+            term_elector(term_length, ViewDelta::zero()),
+            2,
+        );
+        let observer = (leader + 1) % participants.len();
+        let mut reporter = optimistic_audit_reporter(
+            observer,
+            &participants,
+            &schemes,
+            term_length,
+            ViewDelta::new(1),
+        );
+        let failed = proposal(1, 0, 0xA);
+        let child = proposal(2, 1, 0xB);
+        record_peer_notarization(&mut reporter, &schemes, 1, 0xA);
+        record_verify_result_with_parent_digest(
+            &reporter,
+            participants[leader].clone(),
+            &child,
+            failed.payload,
+            true,
+        );
+        record_certify_result(&reporter, &failed, false);
+        if consumed {
+            record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        }
+        record_verify_result_with_parent_digest(
+            &reporter,
+            participants[leader].clone(),
+            &failed,
+            digest(0xF),
+            true,
+        );
+        record_voter_trace(&reporter, VoterTraceKind::Notarize, view, Some(view - 1));
+        reporter.report(Activity::Notarize(
+            Notarize::sign(
+                &schemes[observer],
+                if view == 1 { failed.clone() } else { child },
+            )
+            .unwrap(),
+        ));
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[observer], failed.round).unwrap(),
+        ));
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used in vote")]
+    fn next_term_notarize_on_rejected_parent_is_rejected() {
+        next_term_notarize_on_rejected_parent(true);
+    }
+
+    #[test]
+    fn next_term_notarize_before_consumption_is_allowed() {
+        next_term_notarize_on_rejected_parent(false);
+    }
+
+    fn next_term_notarize_on_rejected_parent(consumed: bool) {
+        let (participants, schemes) = vote_fixture();
+        let reporter = audit_reporter(0, &participants, &schemes);
+        record_certify_result(&reporter, &proposal(1, 0, 0xA), false);
+        if consumed {
+            record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        }
+        record_voter_trace(&reporter, VoterTraceKind::Notarize, 2, Some(1));
         check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used in vote")]
+    fn finalize_trace_after_rejected_answer_is_rejected() {
+        finalize_trace_around_answer(true);
+    }
+
+    #[test]
+    fn finalize_trace_before_rejected_answer_is_allowed() {
+        finalize_trace_around_answer(false);
+    }
+
+    fn finalize_trace_around_answer(answer_first: bool) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let reporter = term_audit_reporter(0, &participants, &schemes, term_length);
+        let failed = proposal(1, 0, 0xA);
+        if answer_first {
+            record_certify_result(&reporter, &failed, false);
+        }
+        record_voter_trace(&reporter, VoterTraceKind::Finalize, 2, None);
+        if !answer_first {
+            record_certify_result(&reporter, &failed, false);
+        }
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "voter rejection trace without a false certification result")]
+    fn rejection_trace_without_false_answer_is_rejected() {
+        let (participants, schemes) = vote_fixture();
+        let reporter = audit_reporter(0, &participants, &schemes);
+        record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    fn batcher_lag_after_rejection_does_not_reorder_own_votes() {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let leader = leader_index(
+            &participants,
+            term_elector(term_length, ViewDelta::zero()),
+            2,
+        );
+        let observer = (leader + 1) % participants.len();
+        let mut reporter = optimistic_audit_reporter(
+            observer,
+            &participants,
+            &schemes,
+            term_length,
+            ViewDelta::new(1),
+        );
+        let failed = proposal(1, 0, 0xA);
+        let child = proposal(2, 1, 0xB);
+        record_peer_notarization(&mut reporter, &schemes, 1, 0xA);
+        record_verify_result_with_parent_digest(
+            &reporter,
+            participants[leader].clone(),
+            &child,
+            failed.payload,
+            true,
+        );
+        record_voter_trace(&reporter, VoterTraceKind::Notarize, 2, Some(1));
+        record_certify_result(&reporter, &failed, false);
+        record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[observer], failed.round).unwrap(),
+        ));
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[observer], child).unwrap(),
+        ));
+        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed certification used in vote")]
+    fn finalize_on_rejected_same_term_descendant_is_rejected() {
+        finalize_after_rejection(3);
     }
 
     /// Generation 0 of an observer whose application rejected certification of
@@ -8317,21 +8840,21 @@ mod tests {
         schemes: &[MockScheme],
     ) -> (AuditReporter, Proposal<Sha256Digest>) {
         let reporter = audit_reporter(0, participants, schemes);
-        let failed = proposal(5, 4, 0xA);
+        let failed = proposal(1, 0, 0xA);
         record_certify_request(&reporter, &failed);
         record_certify_result(&reporter, &failed, false);
         reporter.set_generation(1);
         (reporter, failed)
     }
 
-    /// A verify request for a child of `parent` in view 6, which epoch-0 round
+    /// A verify request for a child of `parent` in view 2, which epoch-0 round
     /// robin assigns to participant 2.
     fn verify_child_of(
         reporter: &AuditReporter,
         participants: &[Ed25519PublicKey],
         parent: &Proposal<Sha256Digest>,
     ) {
-        let child = proposal(6, 5, 0xB);
+        let child = proposal(2, 1, 0xB);
         record_automaton(
             reporter,
             AutomatonEvent::VerifyRequested {
@@ -8360,9 +8883,9 @@ mod tests {
     fn parent_used_before_its_repeated_request_is_pending() {
         let (participants, schemes) = vote_fixture();
         let (reporter, failed) = rejected_before_restart(&participants, &schemes);
-        // The restarted leader of view 8 prepares on the tail before replay
+        // The restarted leader of view 4 prepares on the tail before replay
         // requests its certification again.
-        let child = proposal(8, 5, 0xB);
+        let child = proposal(4, 1, 0xB);
         record_automaton(
             &reporter,
             AutomatonEvent::PrepareRequested {
@@ -8391,9 +8914,13 @@ mod tests {
     #[should_panic(expected = "failed certification used as parent")]
     fn repeated_rejection_cannot_be_used() {
         let (participants, schemes) = vote_fixture();
-        let (reporter, failed) = rejected_before_restart(&participants, &schemes);
+        let (mut reporter, failed) = rejected_before_restart(&participants, &schemes);
         record_certify_request(&reporter, &failed);
         record_certify_result(&reporter, &failed, false);
+        record_voter_trace(&reporter, VoterTraceKind::CertifyFailed, 1, None);
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[0], failed.round).unwrap(),
+        ));
         verify_child_of(&reporter, &participants, &failed);
         check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
     }

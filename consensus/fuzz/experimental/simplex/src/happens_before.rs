@@ -446,8 +446,8 @@ fn mean_pairwise_jaccard_distance(sets: &[&BTreeSet<(Token, Token)>]) -> f64 {
 /// [`commonware_consensus_fuzz_core::subscriber_context::SubscriberContext`]
 /// to propagate the subscriber that was current when the validator was started
 /// across every task that its engine and application spawn: the node's
-/// `NodeSubscriber` for a start inside its `with_default`, and the caller's
-/// for a continuation restart (`restart`). Stores no spans of its own (the
+/// `NodeSubscriber` for a start inside its `with_default`, including after a
+/// continuation restart. Stores no spans of its own (the
 /// view is read from each event's fields), avoiding the sharded-registry
 /// cross-scope span-drop panic: spans are either dummies (stand-alone) or
 /// forwarded to one shared inner registry (teed).
@@ -455,6 +455,8 @@ pub mod capture {
     use super::{Event, EventKind, NodeHistory, Summary};
     use commonware_utils::sync::Mutex;
     use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
+
+    type AuditCapture = Arc<dyn Fn(EventKind, u64, Option<u64>) + Send + Sync>;
 
     /// Shared, ordered, node-attributed event log.
     #[derive(Clone, Default)]
@@ -524,22 +526,33 @@ pub mod capture {
     /// A per-node subscriber. Wire per validator with
     /// `dispatcher::with_default(&Dispatch::new(NodeSubscriber::new(node, log)), || start_node())`.
     /// Installing it shadows the ambient default for every task that the
-    /// validator's engine and application spawn from that start (a
-    /// continuation `restart` outside `with_default` inherits the caller's
-    /// subscriber instead); [Self::with_inner] tees to that shadowed
-    /// collector so it still observes those tasks.
+    /// validator's engine and application spawn from that start. The
+    /// continuation runner carries this dispatch into restarts. [Self::with_inner]
+    /// tees to the shadowed collector so it still observes those tasks.
     pub struct NodeSubscriber {
         node: u32,
-        log: EventLog,
+        log: Option<EventLog>,
         inner: Option<tracing::Dispatch>,
+        audit: Option<AuditCapture>,
     }
 
     impl NodeSubscriber {
         pub fn new(node: u32, log: EventLog) -> Self {
             Self {
                 node,
-                log,
+                log: Some(log),
                 inner: None,
+                audit: None,
+            }
+        }
+
+        /// Capture only voter actions needed by the audit invariant.
+        pub fn for_audit(node: u32, audit: AuditCapture) -> Self {
+            Self {
+                node,
+                log: None,
+                inner: None,
+                audit: Some(audit),
             }
         }
 
@@ -554,7 +567,10 @@ pub mod capture {
 
     impl tracing::Subscriber for NodeSubscriber {
         fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
-            if m.is_event() && m.target().contains("commonware_consensus::simplex") {
+            if m.is_event()
+                && ((self.log.is_some() && m.target().contains("commonware_consensus::simplex"))
+                    || (self.audit.is_some() && m.target().ends_with("::voter::actor")))
+            {
                 return true;
             }
             match &self.inner {
@@ -610,7 +626,9 @@ pub mod capture {
                 inner.event(event);
             }
             let target = event.metadata().target();
-            if !target.contains("commonware_consensus::simplex") {
+            if (self.log.is_some() && !target.contains("commonware_consensus::simplex"))
+                || (self.log.is_none() && !target.ends_with("::voter::actor"))
+            {
                 return;
             }
             let mut v = Visitor::default();
@@ -621,12 +639,28 @@ pub mod capture {
             let Some(view) = v.view() else {
                 return;
             };
-            self.log.push(Event {
-                node: self.node,
-                view,
-                kind,
-                sender: None,
-            });
+            if let Some(log) = &self.log {
+                log.push(Event {
+                    node: self.node,
+                    view,
+                    kind,
+                    sender: None,
+                });
+            }
+            if target.ends_with("::voter::actor")
+                && matches!(
+                    v.message.as_str(),
+                    "proposal failed certification"
+                        | "broadcasting notarize"
+                        | "broadcasting finalize"
+                )
+                && let Some(audit) = &self.audit
+            {
+                let parent = (kind == EventKind::SendNotarize).then(|| {
+                    parse_parent_view(&v.blob).expect("notarize trace has no parent view")
+                });
+                audit(kind, view, parent);
+            }
         }
     }
 
@@ -658,6 +692,13 @@ pub mod capture {
     /// (e.g. `proposal=Proposal { round: Round { view: View(2) } }`).
     fn parse_view_paren(blob: &str) -> Option<u64> {
         let start = blob.find("View(")? + "View(".len();
+        let rest = &blob[start..];
+        let end = rest.find(')')?;
+        rest[..end].trim().parse().ok()
+    }
+
+    fn parse_parent_view(blob: &str) -> Option<u64> {
+        let start = blob.find("parent: View(")? + "parent: View(".len();
         let rest = &blob[start..];
         let end = rest.find(')')?;
         rest[..end].trim().parse().ok()
@@ -712,9 +753,61 @@ mod capture_tests {
         Event, EventKind,
         capture::{EventLog, NodeSubscriber},
     };
+    use commonware_consensus::{
+        simplex::types::Proposal,
+        types::{Epoch, Round, View},
+    };
+    use commonware_cryptography::sha256::Digest as Sha256Digest;
+    use commonware_utils::sync::Mutex;
+    use std::sync::Arc;
     use tracing::{Dispatch, dispatcher};
 
     const T: &str = "commonware_consensus::simplex::actors::voter::actor";
+
+    #[test]
+    fn audit_capture_records_only_voter_actions_with_parent_view() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let notarize = Proposal {
+            round: Round::new(Epoch::new(0), View::new(2)),
+            parent: View::new(1),
+            payload: Sha256Digest([0; 32]),
+        };
+        let finalize = Proposal {
+            round: Round::new(Epoch::new(0), View::new(3)),
+            parent: View::new(2),
+            payload: Sha256Digest([0; 32]),
+        };
+        let dispatch = Dispatch::new(NodeSubscriber::for_audit(
+            0,
+            Arc::new(move |kind, view, parent| recorded.lock().push((kind, view, parent))),
+        ));
+        dispatcher::with_default(&dispatch, || {
+            tracing::debug!(target: T, round = "Round { view: View(1) }", "proposal failed certification");
+            tracing::debug!(target: T, proposal = ?notarize, "broadcasting notarize");
+            tracing::debug!(target: T, proposal = ?finalize, "broadcasting finalize");
+            tracing::debug!(target: T, round = "Round { view: View(4) }", "failed to certify proposal");
+            tracing::debug!(target: T, view = 5u64, "no verifier ready");
+            tracing::debug!(target: "commonware_consensus::simplex::actors::voter::state", view = 6u64, "proposal failed certification");
+        });
+        assert_eq!(
+            *seen.lock(),
+            vec![
+                (EventKind::CertifyFailed, 1, None),
+                (EventKind::SendNotarize, 2, Some(1)),
+                (EventKind::SendFinalize, 3, None),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "notarize trace has no parent view")]
+    fn audit_capture_requires_notarize_parent_view() {
+        let dispatch = Dispatch::new(NodeSubscriber::for_audit(0, Arc::new(|_, _, _| {})));
+        dispatcher::with_default(&dispatch, || {
+            tracing::debug!(target: T, proposal = "Proposal { round: Round { view: View(2) } }", "broadcasting notarize");
+        });
+    }
 
     #[test]
     fn capture_classifies_attributes_and_extracts_view() {

@@ -36,7 +36,7 @@ use commonware_consensus::{
         mocks::{application, reporter, reporter::Reporter as MockReporter, twins},
         types::{Certificate, Vote},
     },
-    types::{Delta, Epoch, TermLength, View, ViewDelta},
+    types::{Delta, Epoch, Round, TermLength, View, ViewDelta},
 };
 pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
@@ -92,7 +92,7 @@ use std::{
     num::NonZeroUsize,
     panic,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
@@ -2566,8 +2566,14 @@ fn notarize_omission_victim(input: &FuzzInput) -> usize {
 struct AuditRun {
     /// Whether the configuration was valid, so the oracles ran.
     valid: bool,
-    /// Whether an honest application rejected a certification.
+    /// Whether an audited voter consumed a false certification result.
     rejected: bool,
+    /// Whether the voter trace captured a notarize and a finalize broadcast.
+    #[cfg(test)]
+    traced_votes: (bool, bool),
+    /// Whether a restarted voter wrote an action to its audit history.
+    #[cfg(test)]
+    traced_after_restart: bool,
     /// The runtime's auditor state at the end.
     auditor: String,
     /// The simulated time at the end.
@@ -2712,72 +2718,105 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 .with_attribute("public_key", &validator);
             let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
             let tap = runner.as_ref().and_then(|runner| runner.tap(i));
-            let reporter = if let Some(omission) = &notarize_omission
-                && omission.victim == i
-            {
-                let (sender, receiver) = pending;
-                let receiver = NotarizeOmissionReceiver::<P::Scheme, Sha256Digest, _>::new(
-                    receiver,
-                    omission.omitted_notarizes.clone(),
-                );
-                let (certificate_sender, certificate_receiver) = recovered;
-                let certificate_receiver =
-                    FinalizationOmissionReceiver::<P::Scheme, Sha256Digest, _>::new(
-                        certificate_receiver,
-                        schemes[i].clone(),
-                        FinalizationOmissionChannel::Certificate,
-                        omission.omitted_finalizations.clone(),
+            let spawn = || {
+                if let Some(omission) = &notarize_omission
+                    && omission.victim == i
+                {
+                    let (sender, receiver) = pending;
+                    let receiver = NotarizeOmissionReceiver::<P::Scheme, Sha256Digest, _>::new(
+                        receiver,
+                        omission.omitted_notarizes.clone(),
                     );
-                let (resolver_sender, resolver_receiver) = resolver;
-                let resolver_receiver =
-                    FinalizationOmissionReceiver::<P::Scheme, Sha256Digest, _>::new(
-                        resolver_receiver,
+                    let (certificate_sender, certificate_receiver) = recovered;
+                    let certificate_receiver =
+                        FinalizationOmissionReceiver::<P::Scheme, Sha256Digest, _>::new(
+                            certificate_receiver,
+                            schemes[i].clone(),
+                            FinalizationOmissionChannel::Certificate,
+                            omission.omitted_finalizations.clone(),
+                        );
+                    let (resolver_sender, resolver_receiver) = resolver;
+                    let resolver_receiver =
+                        FinalizationOmissionReceiver::<P::Scheme, Sha256Digest, _>::new(
+                            resolver_receiver,
+                            schemes[i].clone(),
+                            FinalizationOmissionChannel::Resolver,
+                            omission.omitted_finalizations.clone(),
+                        );
+                    spawn_filtered_audited_validator::<P, _, _, _, _, _, _, _>(
+                        tap,
+                        ctx,
+                        &oracle,
+                        &participants,
                         schemes[i].clone(),
-                        FinalizationOmissionChannel::Resolver,
-                        omission.omitted_finalizations.clone(),
-                    );
-                spawn_filtered_audited_validator::<P, _, _, _, _, _, _, _>(
-                    tap,
-                    ctx,
-                    &oracle,
-                    &participants,
-                    schemes[i].clone(),
-                    validator.clone(),
-                    P::elector(term_length, input.optimistic_views),
-                    relay.clone(),
-                    STANDARD_LEADER_TIMEOUT,
-                    STANDARD_CERTIFICATION_TIMEOUT,
-                    input.mailbox_size,
-                    input.forwarding,
-                    (sender, receiver),
-                    (certificate_sender, certificate_receiver),
-                    (resolver_sender, resolver_receiver),
-                    input.certify,
-                    input.handoff,
-                    input.reporting,
-                )
-            } else {
-                spawn_filtered_audited_validator::<P, _, _, _, _, _, _, _>(
-                    tap,
-                    ctx,
-                    &oracle,
-                    &participants,
-                    schemes[i].clone(),
-                    validator.clone(),
-                    P::elector(term_length, input.optimistic_views),
-                    relay.clone(),
-                    STANDARD_LEADER_TIMEOUT,
-                    STANDARD_CERTIFICATION_TIMEOUT,
-                    input.mailbox_size,
-                    input.forwarding,
-                    pending,
-                    recovered,
-                    resolver,
-                    input.certify,
-                    input.handoff,
-                    input.reporting,
-                )
+                        validator.clone(),
+                        P::elector(term_length, input.optimistic_views),
+                        relay.clone(),
+                        STANDARD_LEADER_TIMEOUT,
+                        STANDARD_CERTIFICATION_TIMEOUT,
+                        input.mailbox_size,
+                        input.forwarding,
+                        (sender, receiver),
+                        (certificate_sender, certificate_receiver),
+                        (resolver_sender, resolver_receiver),
+                        input.certify,
+                        input.handoff,
+                        input.reporting,
+                    )
+                } else {
+                    spawn_filtered_audited_validator::<P, _, _, _, _, _, _, _>(
+                        tap,
+                        ctx,
+                        &oracle,
+                        &participants,
+                        schemes[i].clone(),
+                        validator.clone(),
+                        P::elector(term_length, input.optimistic_views),
+                        relay.clone(),
+                        STANDARD_LEADER_TIMEOUT,
+                        STANDARD_CERTIFICATION_TIMEOUT,
+                        input.mailbox_size,
+                        input.forwarding,
+                        pending,
+                        recovered,
+                        resolver,
+                        input.certify,
+                        input.handoff,
+                        input.reporting,
+                    )
+                }
             };
+            let audit_slot =
+                Arc::new(OnceLock::<simplex_audit::AuditLog<P::Scheme, Sha256Digest>>::new());
+            let audit_writer = audit_slot.clone();
+            let capture = Arc::new(move |kind, view, parent: Option<u64>| {
+                let kind = match kind {
+                    happens_before::EventKind::CertifyFailed => {
+                        simplex_audit::VoterTraceKind::CertifyFailed
+                    }
+                    happens_before::EventKind::SendNotarize => {
+                        simplex_audit::VoterTraceKind::Notarize
+                    }
+                    happens_before::EventKind::SendFinalize => {
+                        simplex_audit::VoterTraceKind::Finalize
+                    }
+                    _ => return,
+                };
+                audit_writer
+                    .get()
+                    .expect("voter traced before audited engine started")
+                    .record(simplex_audit::Event::VoterTrace {
+                        kind,
+                        round: Round::new(Epoch::new(EPOCH), View::new(view)),
+                        parent: parent.map(View::new),
+                    });
+            });
+            let inner = dispatcher::get_default(Dispatch::clone);
+            let subscriber = happens_before::capture::NodeSubscriber::for_audit(i as u32, capture)
+                .with_inner(inner);
+            let dispatch = Dispatch::new(subscriber);
+            let reporter = dispatcher::with_default(&dispatch, spawn);
+            assert!(audit_slot.set(reporter.audit()).is_ok());
             reporters.push((validator, reporter));
         }
 
@@ -2879,6 +2918,10 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             let run = AuditRun {
                 valid: false,
                 rejected: false,
+                #[cfg(test)]
+                traced_votes: (false, false),
+                #[cfg(test)]
+                traced_after_restart: false,
                 auditor: context.auditor().state(),
                 end: context.current().epoch(),
             };
@@ -2907,13 +2950,33 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             reporter.audit().events().iter().any(|recorded| {
                 matches!(
                     &recorded.event,
-                    simplex_audit::Event::Automaton(
-                        simplex_audit::AutomatonEvent::CertifyCompleted {
-                            outcome: simplex_audit::Completion::Returned(false),
-                            ..
-                        }
-                    )
+                    simplex_audit::Event::VoterTrace {
+                        kind: simplex_audit::VoterTraceKind::CertifyFailed,
+                        ..
+                    }
                 )
+            })
+        });
+        #[cfg(test)]
+        let traced_votes = reporter_only
+            .iter()
+            .fold((false, false), |mut found, reporter| {
+                for recorded in reporter.audit().events() {
+                    if let simplex_audit::Event::VoterTrace { kind, .. } = recorded.event {
+                        match kind {
+                            simplex_audit::VoterTraceKind::Notarize => found.0 = true,
+                            simplex_audit::VoterTraceKind::Finalize => found.1 = true,
+                            simplex_audit::VoterTraceKind::CertifyFailed => {}
+                        }
+                    }
+                }
+                found
+            });
+        #[cfg(test)]
+        let traced_after_restart = reporter_only.iter().any(|reporter| {
+            reporter.audit().events().iter().any(|recorded| {
+                recorded.generation >= 1
+                    && matches!(recorded.event, simplex_audit::Event::VoterTrace { .. })
             })
         });
         let mut returned = invariants::returned_engines(&reporter_only);
@@ -3001,6 +3064,10 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         let run = AuditRun {
             valid: true,
             rejected: rejected_certification_observed,
+            #[cfg(test)]
+            traced_votes,
+            #[cfg(test)]
+            traced_after_restart,
             auditor: context.auditor().state(),
             end: context.current().epoch(),
         };
@@ -7659,9 +7726,12 @@ mod tests {
         // the compromised participant at index 0. Rejecting that proposal does
         // not violate any correct proposer's certifiable-by-construction duty.
         input.certify = CertifyChoice::RejectView { view: View::new(3) };
-        let (valid, rejected) = run_audited_standard_once::<simplex::SimplexCertificateMock>(input);
-        assert!(valid, "audit run was not checked");
-        assert!(rejected, "audit run did not reach false certification");
+        let run =
+            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
+        assert!(run.valid, "audit run was not checked");
+        assert!(run.rejected, "audit run did not trace voter rejection");
+        assert!(run.traced_votes.0, "audit run did not trace own notarize");
+        assert!(run.traced_votes.1, "audit run did not trace own finalize");
     }
 
     /// A live control of the invalid-report check of the audited rejection run's
