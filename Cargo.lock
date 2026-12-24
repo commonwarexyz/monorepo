@@ -2388,6 +2388,8 @@ dependencies = [
  "commonware-cryptography-sha2",
  "commonware-formatting",
  "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
  "commonware-simd",
  "commonware-utils",
  "criterion",

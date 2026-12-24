@@ -989,7 +989,6 @@ pub fn recover_public_keys_batch<V: Variant>(
 
 /// Zero-slice-lifetime batch recovery for consensus quorum verification where every item carries
 /// fixed-width symbol storage `[u8; MAX_D]` (first `V::D` bytes active).
-#[allow(dead_code)]
 pub(crate) fn recover_public_keys_batch_symbols<V: Variant>(
     items: &[(Label, u64, [u8; MAX_D], &Signature<V>)],
 ) -> Vec<PublicKey<V>> {

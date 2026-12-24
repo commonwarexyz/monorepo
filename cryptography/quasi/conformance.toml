@@ -1,3 +1,39 @@
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<Certificate<QuasiBlake3Q1,TreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "67fb3c069963a0776176bc1c0d3abd7cb439048413a0bcdf3eda53c8efb56df8"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<CertificateProof<EdPublicKey,QuasiBlake3Q1,TreeLayout<\n8,0>>>"]
+n_cases = 65536
+hash = "8429643b6c778fceaedb232c35eaf6a71c4194d9e22b45160b516dde2a5be0ee"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<EpochCommitment<<QuasiBlake3Q1asVariant>::Digest>\n>"]
+n_cases = 65536
+hash = "cf8e7a4465593143b312469302adf9c6e55aabd4c283842f8294f637151f4279"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<EpochRegistration<EdPublicKey,QuasiBlake3Q1,TreeLayout\n<8,0>>>"]
+n_cases = 65536
+hash = "eadb17f3df4f90af757aeb6564bdb590e2d08796f07188fe161e78fb12ae0286"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<EpochRoots<QuasiBlake3Q1,TreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "b8eca02bdc9667a4af8308022ac4f3585e9bf46d2254dd88c7374314280ef7b8"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<LightCertificate<EdPublicKey,QuasiBlake3Q1,TreeLayout<\n8,0>>>"]
+n_cases = 65536
+hash = "b1387bd0887f1701990473fc74196c49b8416d0c5678fda5d40c29f40921548d"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<SignerProof<EdPublicKey>>"]
+n_cases = 65536
+hash = "44c700bc2e336bfcc89bdc6838f422de0089508e725ee812209109320c2eb2d5"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<VoteSignature<QuasiBlake3Q1,TreeLayout<4,2>>>"]
+n_cases = 65536
+hash = "34d9cdfce6ed4e5593d951dd583824f110053a73941238dc32ec74cd3b76a6dd"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<VoteSignature<QuasiBlake3Q1,TreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "3f365e679d7969bdc8a8f6cb5c92debe7ec65cd9e44260de013b313d9cf7b0b5"
+
 ["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<PublicKey<QuasiBlake3Q1>>"]
 n_cases = 64
 hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"

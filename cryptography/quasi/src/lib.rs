@@ -50,11 +50,51 @@
 ))]
 extern crate alloc;
 
+// Gate the module directly so its exported macro remains accessible by absolute path.
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+pub mod consensus;
 commonware_macros::stability_mod!(ALPHA, pub mod rs);
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {
+    /// A forest of `ROOTS` complete binary Merkle trees, each `HEIGHT` edges tall.
+    ///
+    /// Setting `HEIGHT = 0` gives a pure slot-major layout with zero per-signer Merkle path bytes,
+    /// where every one-time public key is published directly as a subtree root and light-client
+    /// proofs open active slots through the chunk-major [consensus::EpochSuperTree].
+    ///
+    /// ```
+    /// use commonware_cryptography_quasi::TreeLayout;
+    ///
+    /// type SlotMajor = TreeLayout<4096, 0>;
+    /// assert_eq!(SlotMajor::SLOTS, 4096);
+    ///
+    /// type Subtree = TreeLayout<4096, 5>;
+    /// assert_eq!(Subtree::SLOTS, 131_072);
+    /// ```
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub struct TreeLayout<const ROOTS: usize, const HEIGHT: usize>;
+
+    impl<const ROOTS: usize, const HEIGHT: usize> TreeLayout<ROOTS, HEIGHT> {
+        /// Number of one-time keys across all roots.
+        pub const SLOTS: usize = {
+            assert!(ROOTS.is_power_of_two());
+            assert!(HEIGHT < u32::BITS as usize && ROOTS <= (u32::MAX as usize >> HEIGHT));
+
+            // Each packed subtree and the tree above the roots must fit in a single allocation.
+            assert!((1usize << HEIGHT) <= isize::MAX as usize / (2 * simd::chains::MAX_N));
+            assert!(ROOTS <= isize::MAX as usize / (2 * 32));
+            ROOTS << HEIGHT
+        };
+    }
+
     pub use scheme::{
         BatchItem, Blake3, Error, HashFamily, LABEL_LEN, Label, Parameters, PreparedKey,
         PublicKey, Q0, Q1, Q2, Q3, Q4, Q6, Q8, Q16, Q32, Quasi, QuasiBlake3Q0, QuasiBlake3Q1,
