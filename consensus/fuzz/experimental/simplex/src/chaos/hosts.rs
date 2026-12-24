@@ -32,6 +32,7 @@ use super::{
         self, CHAOS_CERTIFICATION_TIMEOUT, CHAOS_EPISODE_STEPS, CHAOS_LEADER_TIMEOUT,
         CHAOS_RESTART_DOWNTIME, ChaosReporter, ChaosValidator, Crashes,
     },
+    storage::StorageFaults,
 };
 use crate::mallory::lifecycle;
 use commonware_consensus::simplex::mocks::{relay, reporter};
@@ -209,7 +210,15 @@ impl<P: Simplex> Crashes<P> for Hosts<P> {
         Box::pin(self.restart(mv, participants, relay, input)).await;
     }
 
-    async fn reload(
+    async fn reload_crash(
+        &mut self,
+        mv: &mut ChaosValidator<P>,
+        _context: &deterministic::Context,
+    ) {
+        Box::pin(self.crash(mv)).await;
+    }
+
+    async fn reload_restart(
         &mut self,
         mv: &mut ChaosValidator<P>,
         context: &deterministic::Context,
@@ -218,7 +227,6 @@ impl<P: Simplex> Crashes<P> for Hosts<P> {
         relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
         input: &FuzzInput,
     ) {
-        Box::pin(self.crash(mv)).await;
         context.sleep(CHAOS_RESTART_DOWNTIME).await;
         Box::pin(self.restart(mv, participants, relay, input)).await;
     }
@@ -353,6 +361,7 @@ fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCr
             &input,
             steps,
             &mut hosts,
+            &mut StorageFaults::none(),
         )
         .await
     })

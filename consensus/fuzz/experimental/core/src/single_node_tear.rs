@@ -164,6 +164,14 @@ impl ShadowStorage {
             .any(|((partition, _), blob)| matches(partition) && blob.has_unsynced())
     }
 
+    /// Forgets the shadow of every blob of `partition`: a driver that restarts a node without a
+    /// tear calls it, since the restart's own opens on the raw runtime settle what the shadows
+    /// hold as unsynced, and a later tear must not rewrite a blob from them. The next open
+    /// through a [`TornShadowContext`] starts a new shadow.
+    pub fn forget(&self, partition: &str) {
+        self.remove(partition, None);
+    }
+
     /// Forgets every shadow, for a run on a new runtime that reuses this storage, and clears the
     /// planted fault of [`Self::forget_syncs`].
     pub fn reset(&self) {
@@ -1496,6 +1504,49 @@ mod tests {
                 state.blobs[&(PARTITION.to_owned(), b"a".to_vec())].durable,
                 [1, 1]
             );
+        });
+    }
+
+    /// A blob whose unsynced write a raw reopen made durable is rewritten from its stale shadow
+    /// by a later tear, back to the image before that write; once its partition is forgotten,
+    /// the tear leaves it alone.
+    #[test]
+    fn a_forgotten_partition_keeps_a_tear_from_restoring_a_stale_image() {
+        deterministic::Runner::default().start(|context| async move {
+            for forget in [false, true] {
+                let shadow = ShadowStorage::default();
+                let storage =
+                    TornShadowContext::new(context.child("storage"), Some(shadow.clone()));
+                let name: &[u8] = if forget { b"b" } else { b"a" };
+                let (blob, _) = storage.open(PARTITION, name).await.unwrap();
+                blob.write_at(0, vec![1; 4], WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+                blob.write_at(0, vec![2; 4], WriteOptions::default())
+                    .await
+                    .unwrap();
+                drop(blob);
+                // The restart's raw open keeps the unsynced write.
+                let (raw, _) = context.open(PARTITION, name).await.unwrap();
+                raw.write_at(0, vec![2; 4], WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+                drop(raw);
+                if forget {
+                    shadow.forget(PARTITION);
+                }
+                let outcome = tear_partition(
+                    &context,
+                    PARTITION,
+                    &shadow,
+                    &plan(false, PartialWriteMode::Prefix, 0, 0),
+                    &mut TestRng::new(1),
+                )
+                .await;
+                let expected = if forget { [2; 4] } else { [1; 4] };
+                assert_eq!(content(&context, name).await, expected, "forget={forget}");
+                assert_eq!(outcome == TearOutcome::default(), forget, "forget={forget}");
+            }
         });
     }
 
