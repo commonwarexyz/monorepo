@@ -1424,7 +1424,8 @@ mod tests {
                         )
                         .await;
 
-                        // Bounded initialization must read independently of the discarded suffix.
+                        // Bounded initialization must read independently of the discarded suffix, and
+                        // without retaining what it reads in the OS page cache.
                         let cfg = Config {
                             partition,
                             page_cache: CacheRef::new(NZU16!(72), NZUsize!(4)),
@@ -1438,7 +1439,13 @@ mod tests {
                                 .unwrap();
                         let retained = if source_section == 0 { cap } else { 0 };
                         assert_eq!(journal.size(0).unwrap(), retained);
-                        counts.push(recordings.snapshot().reads.len());
+                        let reads = recordings.snapshot().reads;
+                        assert!(
+                            reads
+                                .iter()
+                                .all(|read| read.contains(ReadOptions::DONT_CACHE))
+                        );
+                        counts.push(reads.len());
 
                         // Appending after the cap must not reconnect any discarded items.
                         (journal, _) = journal.append(0, &999).await.unwrap();
@@ -2131,8 +2138,8 @@ mod tests {
             .expect("failed to preflight");
 
             // Two 32-byte items occupy four 16-byte pages. The terminal entry spans two pages, and
-            // no earlier entry page is read before the replay.
-            assert_eq!(recordings.snapshot().reads.len(), 2);
+            // no earlier entry page is read before the replay. Both reads skip the OS page cache.
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE; 2]);
             let (journal, items) = drain(preflight).await.expect("failed to reopen");
             assert_eq!(items.len(), 2);
             journal.destroy().await.expect("failed to destroy");
