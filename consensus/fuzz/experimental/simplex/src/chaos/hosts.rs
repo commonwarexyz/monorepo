@@ -451,7 +451,7 @@ mod tests {
     /// survives, so no crash changes a durable image.
     const CLEAN: TornCrash = TornCrash {
         torn: false,
-        mode: deterministic::PartialWriteMode::Prefix,
+        mode: deterministic::PartialWriteMode::Subset,
         retention: 0,
         wait: std::time::Duration::ZERO,
     };

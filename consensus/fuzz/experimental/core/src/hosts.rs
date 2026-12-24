@@ -41,9 +41,11 @@
 //! restart would otherwise keep the previous incarnation's policy. At the crash the runtime settles
 //! the host's storage under that policy (`Host::crash`): every synced byte stays, and of each
 //! unsynced write a clean plan keeps nothing, a whole plan keeps everything, and a torn plan keeps
-//! the prefix or the subset the runtime draws at the plan's retention. The runtime keeps no unsynced
-//! resize (the plan arms no resize fault, which would also fail resizes), and its prefix is a run of
-//! kept bytes that ends at the first failed draw. No other host's storage changes. Arming a plan
+//! the subset the runtime draws at the plan's retention ([`PartialWriteMode::Subset`]). A drawn
+//! plan never uses the runtime's prefix mode: its run of kept bytes ends at the first failed draw,
+//! and a paged writer rewrites a page from its start, so that run almost always stays inside bytes
+//! that are already durable. The runtime keeps no unsynced resize (the plan arms no resize fault,
+//! which would also fail resizes). No other host's storage changes. Arming a plan
 //! replaces the host's whole fault config, so a storage config set on the runner does not reach a
 //! validator host.
 //!
@@ -128,9 +130,9 @@ const fn class(draw: u16) -> Class {
 
 /// Draws the plan of a validator host's next crash: clean with odds 1 in [`CLEAN_CRASH_ODDS`]
 /// (retention 0), whole with odds 1 in [`WHOLE_CRASH_ODDS`] (retention 100), torn otherwise
-/// (retention 0 to 100); either partial-write mode; and a wait before the crash of 0 to `turns`
-/// milliseconds, which at one millisecond per executor turn lands the crash at a drawn point of a
-/// sync suspended for `turns` turns.
+/// (retention 0 to 100); in [`PartialWriteMode::Subset`], as [`TornCrash::draw`] draws; and a
+/// wait before the crash of 0 to `turns` milliseconds, which at one millisecond per executor turn
+/// lands the crash at a drawn point of a sync suspended for `turns` turns.
 ///
 /// [`TornCrash::draw`] keeps its own odds for the drivers that crash a whole runtime.
 pub fn draw_plan(rng: &mut impl Rng, turns: u32) -> TornCrash {
@@ -139,15 +141,10 @@ pub fn draw_plan(rng: &mut impl Rng, turns: u32) -> TornCrash {
         Class::Whole => (true, 100),
         Class::Torn => (true, rng.random_range(0..=100u8)),
     };
-    let mode = if rng.random_range(0..2u8) == 0 {
-        PartialWriteMode::Prefix
-    } else {
-        PartialWriteMode::Subset
-    };
     let wait = Duration::from_millis(rng.random_range(0..=u64::from(turns)));
     TornCrash {
         torn,
-        mode,
+        mode: PartialWriteMode::Subset,
         retention,
         wait,
     }
@@ -228,7 +225,7 @@ impl<P: Simplex> Cluster<P> {
                     incarnation: 0,
                     plan: TornCrash {
                         torn: false,
-                        mode: PartialWriteMode::Prefix,
+                        mode: PartialWriteMode::Subset,
                         retention: 0,
                         wait: Duration::ZERO,
                     },
@@ -579,6 +576,7 @@ mod tests {
         let mut rng = commonware_utils::test_rng();
         for _ in 0..256 {
             let plan = draw_plan(&mut rng, SYNC_SUSPEND_TURNS);
+            assert_eq!(plan.mode, PartialWriteMode::Subset);
             assert!(plan.retention <= 100);
             assert!(plan.wait <= Duration::from_millis(u64::from(SYNC_SUSPEND_TURNS)));
             if !plan.torn {
