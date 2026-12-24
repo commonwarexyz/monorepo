@@ -83,7 +83,8 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use super::{
-    Generation, Layout, Pending, Unlinked, create_header, hold::Hold, resolve_header, sync_dir,
+    Generation, Layout, Pending, Unlinked, create_header, direct::Access, hold::Hold,
+    resolve_header, sync_dir,
 };
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, Removal,
@@ -456,7 +457,7 @@ impl crate::Storage for Storage {
                         .open(&path)
                 };
 
-                let mut file = retry_on_fd_exhaustion(&storage.pool, || {
+                let file = retry_on_fd_exhaustion(&storage.pool, || {
                     match open() {
                         Err(error) => {
                             // A path error can originate in either the partition or
@@ -481,8 +482,10 @@ impl crate::Storage for Storage {
 
                 // Handle the header. Existing blobs have their header read. New blobs and blobs left
                 // torn by an interrupted creation get a fresh header written.
+                let access = Access::new(false);
                 let existing = resolve_header(
-                    &mut file,
+                    &file,
+                    &access,
                     raw_len,
                     &storage.blob_layouts,
                     &versions,
@@ -510,8 +513,14 @@ impl crate::Storage for Storage {
                         })?;
 
                         // Retain a creation failure until the blob is removed or recreated.
-                        create_header(&mut file, &storage.blob_layouts, &versions, &generation)
-                            .inspect_err(|error| storage.pending.fail(&generation, error.clone()))?
+                        create_header(
+                            &file,
+                            &access,
+                            &storage.blob_layouts,
+                            &versions,
+                            &generation,
+                        )
+                        .inspect_err(|error| storage.pending.fail(&generation, error.clone()))?
                     }
                 };
 

@@ -9,13 +9,14 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use commonware_utils::Widen;
     use std::{
         fs::{self, File, OpenOptions},
-        io::{self, Read as _, Seek as _, SeekFrom, Write as _},
+        io,
         ops::RangeInclusive,
         os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
         path::Path,
     };
 
     pub(crate) mod direct;
+    use direct::Access;
     mod pending;
     pub(crate) use pending::{Generation, Pending, Sender};
     mod tracker;
@@ -153,9 +154,11 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         Some(bytes)
     }
 
-    /// Reads a blob's leading bytes and resolves its header (see [header::resolve]).
+    /// Reads a blob's leading bytes through `access` and resolves its header (see
+    /// [header::resolve]).
     pub(crate) fn resolve_header(
-        file: &mut File,
+        file: &File,
+        access: &Access,
         raw_len: u64,
         layouts: &RangeInclusive<Layout>,
         versions: &RangeInclusive<BlobVersion>,
@@ -163,22 +166,22 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         name: &[u8],
     ) -> Result<Option<(u64, BlobVersion, u64)>, Error> {
         let requested = Header::resolve_len(raw_len);
-        let mut raw = Vec::with_capacity(requested);
-        file.seek(SeekFrom::Start(0))?;
-        file.take(Widen::widen(requested)).read_to_end(&mut raw)?;
+        let raw = access.read_start(file, requested)?;
 
         // V0's prefix includes mutable payload that may shrink after metadata was read.
         // A complete prefix must retain the original length, which yields the logical size.
         let parse_len = if raw.len() < requested { Widen::widen(raw.len()) } else { raw_len };
-        header::resolve(&raw, parse_len, layouts, versions, partition, name)
+        header::resolve(raw.as_ref(), parse_len, layouts, versions, partition, name)
     }
 
-    /// Write and sync a fresh header, returning the new blob's size, version, and data offset.
+    /// Write a fresh header through `access` and sync it, returning the new blob's size, version,
+    /// and data offset.
     ///
     /// Callers make the blob's directory entries durable first, so a parseable header implies
     /// they are.
     pub(crate) fn create_header(
-        file: &mut File,
+        file: &File,
+        access: &Access,
         layouts: &RangeInclusive<Layout>,
         versions: &RangeInclusive<BlobVersion>,
         generation: &Generation,
@@ -190,13 +193,12 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         // Clear any previous bytes so a partial write cannot splice them into a valid header.
         file.set_len(0)
             .map_err(|e| Error::BlobResizeFailed(partition.clone(), hex(name), e.into()))?;
-        file.seek(SeekFrom::Start(0))?;
         #[cfg(test)]
         if let Some(len) = generation.pending.test.fail_creation_after.lock().take() {
-            file.write_all(&region[..len.min(region.len())])?;
+            access.write_start(file, &region[..len.min(region.len())])?;
             return Err(Error::Closed);
         }
-        file.write_all(&region)?;
+        access.write_start(file, &region)?;
         file.sync_all()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
         Ok((0, blob_version, data_offset))
@@ -2181,20 +2183,21 @@ pub(crate) mod tests {
         let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
 
         // Reading a header from a write-only descriptor preserves EBADF.
-        let mut write_only = std::fs::File::options().write(true).open(&path).unwrap();
-        let err =
-            super::resolve_header(&mut write_only, 7, &layouts, &versions, "p", b"b").unwrap_err();
+        let access = super::direct::Access::new(false);
+        let write_only = std::fs::File::options().write(true).open(&path).unwrap();
+        let err = super::resolve_header(&write_only, &access, 7, &layouts, &versions, "p", b"b")
+            .unwrap_err();
         assert!(
             matches!(&err, crate::Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EBADF)),
             "expected Io(EBADF), got {err:?}"
         );
 
         // Creating a header on a read-only descriptor fails at set_len with BlobResizeFailed.
-        let mut read_only = std::fs::File::options().read(true).open(&path).unwrap();
+        let read_only = std::fs::File::options().read(true).open(&path).unwrap();
         let pending = Arc::new(super::Pending::default());
         let (generation, _, _) = pending.admit("p", b"b", false).unwrap();
-        let err =
-            super::create_header(&mut read_only, &layouts, &versions, &generation).unwrap_err();
+        let err = super::create_header(&read_only, &access, &layouts, &versions, &generation)
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -2214,13 +2217,13 @@ pub(crate) mod tests {
             let fd = unsafe { libc::memfd_create(c"commonware_header_io_err".as_ptr(), flags) };
             assert!(fd >= 0, "{}", std::io::Error::last_os_error());
             // SAFETY: `fd` is a new descriptor that nothing else owns.
-            let mut sealed = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            let sealed = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
             // SAFETY: `fd` is the open memfd that `sealed` owns, and it allows sealing.
             let seal = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
             assert_eq!(seal, 0, "{}", std::io::Error::last_os_error());
 
-            let err =
-                super::create_header(&mut sealed, &layouts, &versions, &generation).unwrap_err();
+            let err = super::create_header(&sealed, &access, &layouts, &versions, &generation)
+                .unwrap_err();
             assert!(
                 matches!(&err, crate::Error::Io(e) if e.raw_os_error() == Some(libc::EPERM)),
                 "expected Io(EPERM), got {err:?}"

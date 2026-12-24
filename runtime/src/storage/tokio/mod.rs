@@ -60,7 +60,8 @@ impl Config {
 ///
 /// The first read or write that asks for anything else switches the blob to buffered I/O until it
 /// is reopened. From then on `DONT_CACHE` passes the `RWF_DONTCACHE` hint. A blob is buffered from
-/// the start if its filesystem or device rejects direct I/O.
+/// the start if its filesystem or device rejects direct I/O, or if the open creates it with
+/// [Layout::V0].
 ///
 /// # Directory operations
 ///
@@ -479,7 +480,7 @@ impl crate::Storage for Storage {
                     .map_err(|_| Error::PartitionCreationFailed(partition.clone()))?;
 
                 // Open the file, creating it if it doesn't exist
-                let mut file = fs::OpenOptions::new()
+                let file = fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
@@ -488,10 +489,15 @@ impl crate::Storage for Storage {
                     .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
                 let raw_len = file.metadata()?.len();
 
+                // Request direct I/O before the header, so the header also bypasses the page cache.
+                let access = Access::request(&file)
+                    .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
+
                 // Handle the header. Existing blobs have their header read. New blobs and blobs
                 // left torn by an interrupted creation get a fresh header written.
                 let existing = resolve_header(
-                    &mut file,
+                    &file,
+                    &access,
                     raw_len,
                     &blob_layouts,
                     &versions,
@@ -517,7 +523,7 @@ impl crate::Storage for Storage {
                         partitions.sync(parent, Some(&storage_directory))?;
 
                         // Retain a creation failure until the blob is removed or recreated.
-                        create_header(&mut file, &blob_layouts, &versions, &generation)
+                        create_header(&file, &access, &blob_layouts, &versions, &generation)
                             .inspect_err(|error| pending.fail(&generation, error.clone()))?
                     }
                 };
@@ -527,10 +533,6 @@ impl crate::Storage for Storage {
                 if !owed {
                     logical_size = file.metadata()?.len() - data_offset;
                 }
-
-                // The header needs no alignment, so only the blob's data uses direct I/O.
-                let access = Access::negotiate(&file)
-                    .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
 
                 // Construct the blob while still holding the partition's turn.
                 let blob = Self::Blob::new(file, access, data_offset, hold, generation);
