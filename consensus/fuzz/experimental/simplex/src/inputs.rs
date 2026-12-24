@@ -171,10 +171,10 @@ mod tests {
         }
     }
 
-    /// The switched notarize-omission target and the legacy entry pick their
-    /// victims from the same four forced nodes: a run of the switched target
-    /// omits at the node its extension byte's low two bits name (whatever the
-    /// handoff bits above them hold), and every first raw byte of the legacy
+    /// The notarize-omission target and the `FuzzInput` entry pick their
+    /// victims from the same four forced nodes: a run of the target omits at
+    /// the node its extension byte's low two bits name (whatever the handoff
+    /// bits above them hold), and every first raw byte of the `FuzzInput`
     /// entry, on a four- or a seven-node input, names one of nodes 0 to 3.
     #[test]
     fn both_notarize_omission_entries_pick_from_the_four_forced_nodes() {
