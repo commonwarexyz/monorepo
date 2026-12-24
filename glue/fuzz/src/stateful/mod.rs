@@ -298,9 +298,6 @@ pub(crate) const MAILBOX_SIZE: NonZeroUsize = NZUsize!(100);
 /// boundary.
 pub(crate) const EPOCH_LENGTH: NonZeroU64 = NZU64!(u64::MAX);
 
-/// Simulated downtime between a crash and the matching restart.
-pub(crate) const RESTART_DOWNTIME: Duration = Duration::from_millis(500);
-
 /// Source probes in the probe target. With the discovering probe they form the
 /// four-member committee, so `f + 1` is two.
 pub(crate) const NUM_SOURCES: u8 = 3;

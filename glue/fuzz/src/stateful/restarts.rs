@@ -135,6 +135,7 @@ async fn run<B: Backend>(
     // so at most one correct identity is ever down.
     let mut restart_rng = FuzzRng::new(entropy);
     let events = runner::restart_schedule(&mut restart_rng, input.restarts, correct.len());
+    runner::note_restarts(format!("{events:?}"));
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
@@ -187,6 +188,7 @@ async fn run<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stateful::input::MAX_RESTARTS;
     use commonware_consensus::types::TermLength;
     use commonware_utils::NZU32;
 
@@ -539,6 +541,33 @@ mod tests {
                 )),
             "{message}"
         );
+    }
+
+    /// An unpruned run, so I16 is checked, of the most restarts under stable
+    /// terms.
+    fn forced_downtime_input() -> StatefulRestartsFuzzInput {
+        let mut unpruned = input(2, 2, MAX_RESTARTS, 0);
+        unpruned.prune = None;
+        unpruned
+    }
+
+    /// Instant reboots hold every invariant, I16 included (no-panic smoke).
+    #[test]
+    fn instant_reboots_smoke() {
+        let _forced = runner::force_downtime(Duration::ZERO);
+        let _ = run_stateful_restarts(forced_downtime_input());
+    }
+
+    /// Live I16 control under the longest downtime: with every restart down
+    /// for it, the run passes, and with one node isolated at GST it fails
+    /// with `I16 violated:`, not at the runtime deadline.
+    #[test]
+    fn the_longest_downtime_fails_i16_before_the_runtime_deadline() {
+        use crate::stateful::backend::plant::Reported;
+        let _forced = runner::force_downtime(runner::MAX_RESTART_DOWNTIME);
+        let _ = run_stateful_restarts(forced_downtime_input());
+        let message = reported_failure(forced_downtime_input(), Reported::StallAfterGst(0));
+        assert!(message.starts_with("I16 violated:"), "{message}");
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

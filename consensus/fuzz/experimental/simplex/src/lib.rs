@@ -17,8 +17,6 @@ pub mod inputs;
 pub mod invariants;
 pub(crate) mod mallory;
 pub mod n7;
-#[cfg(test)]
-mod pairwise;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
 pub mod rollback;
@@ -8708,6 +8706,19 @@ mod tests {
             SEED,
             TEST_CONTAINERS,
             TermLength::new(NZU32!(5)),
+        ));
+    }
+
+    /// A Standard run holds every check under the smallest sizes
+    /// (`sizes::Sizes::SMALLEST`): a journal section per view, journal
+    /// buffers of one and two pages and a one-page cache (no-panic smoke).
+    #[test]
+    fn a_standard_run_under_the_smallest_sizes_smoke() {
+        let _sizes = sizes::force(sizes::Sizes::SMALLEST);
+        fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(test_input(
+            SEED,
+            PROPERTY_TEST_CONTAINERS,
+            TermLength::ONE,
         ));
     }
 

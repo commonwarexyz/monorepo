@@ -38,6 +38,7 @@ use commonware_runtime::{
     Clock, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::FuzzRng;
+use rand::RngExt as _;
 use std::{num::NonZeroU64, time::Duration};
 
 /// Label this driver reports under.
@@ -77,7 +78,7 @@ fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineCo
     };
     let latest_gst = liveness::LEAD_IN_TIMEOUT
         + JOINER_STAGE_FALLBACK
-        + runner::downtime()
+        + runner::MAX_RESTART_DOWNTIME
         + runner::MAX_RESTART_WAIT
         + runner::latest_restart_phase(input.restarts)
         + liveness::STATE_SYNC_PHASE_MARGIN;
@@ -175,7 +176,9 @@ async fn run(
     }
 
     // Phase 1 (Fault phase): start the late joiner, run any joiner crash, and
-    // run the general restart schedule over every node.
+    // run the general restart schedule over every node. The joiner crash draws
+    // its downtime from the restart stream before the schedule draws its
+    // events.
     correct.push(
         CorrectEngine::<Any, Standard, _>::start(
             &context,
@@ -186,7 +189,13 @@ async fn run(
         )
         .await,
     );
-    if let Some(steps) = input.joiner_crash {
+    let mut restart_rng = FuzzRng::new(entropy);
+    let joiner = input
+        .joiner_crash
+        .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
+    let events = runner::restart_schedule(&mut restart_rng, input.restarts, observations.len());
+    runner::note_restarts(format!("joiner crash {joiner:?}, events {events:?}"));
+    if let Some((steps, downtime)) = joiner {
         joiner_crash(
             &context,
             &observations[JOINER],
@@ -194,10 +203,8 @@ async fn run(
             usize::from(input.required_heights),
         )
         .await;
-        runner::restart_observed(&context, &cluster, &mut correct[JOINER]).await;
+        runner::restart_observed_with(&context, &cluster, &mut correct[JOINER], downtime).await;
     }
-    let mut restart_rng = FuzzRng::new(entropy);
-    let events = runner::restart_schedule(&mut restart_rng, input.restarts, observations.len());
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
@@ -566,6 +573,21 @@ mod tests {
             message.starts_with(&plant::violation("application rejected block")),
             "{message}"
         );
+    }
+
+    /// No-panic smoke: joiner crashes requested during the sync and at the
+    /// handoff, each followed by an instant reboot or the longest downtime.
+    /// The test does not observe which stage each crash reached.
+    #[test]
+    fn joiner_downtimes_smoke() {
+        for downtime in [Duration::ZERO, runner::MAX_RESTART_DOWNTIME] {
+            let _forced = runner::force_downtime(downtime);
+            for steps in [HANDOFF_STEPS / 2, HANDOFF_STEPS] {
+                let mut input = input(3, 4, 4, 0, None, 11);
+                input.joiner_crash = Some(steps);
+                let _ = run_stateful_state_sync(input);
+            }
+        }
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.
