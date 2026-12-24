@@ -443,11 +443,14 @@ impl fmt::Debug for FuzzInputDebug<'_> {
     }
 }
 
+/// With the fuzz log on, prints the run's mode, effective term length, knob
+/// vector ([`knobs::KnobPlan`]'s `Display`) and input.
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
-            "consensus fuzz configuration: mode={mode:?} effective_term_length={:?} input={:?}",
+            "consensus fuzz configuration: mode={mode:?} effective_term_length={:?} {} input={:?}",
             P::effective_term_length(input.term_length),
+            input.knobs,
             FuzzInputDebug(input)
         );
     }
@@ -2061,6 +2064,77 @@ where
     ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
+    build_validator_with_settings::<P, EC, R, _, _, _, _, _, _>(
+        existing,
+        context,
+        oracle,
+        participants,
+        scheme,
+        validator,
+        elector,
+        relay,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        partition,
+        pending,
+        recovered,
+        resolver,
+        certify,
+        handoff,
+        wiring,
+        EngineSettings::default(),
+    )
+}
+
+/// [`build_validator_with_reporter`] with the engine settings of
+/// [`start_validator_engine_with_settings`] taken from `settings`; the
+/// validator's journal frontier keeps their view retention.
+#[allow(clippy::too_many_arguments)]
+pub fn build_validator_with_settings<
+    P,
+    EC,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    existing: Option<R>,
+    context: deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    scheme: P::Scheme,
+    validator: PublicKeyOf<P>,
+    elector: EC,
+    relay: Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    partition: String,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    certify: CertifyChoice,
+    handoff: Handoff<()>,
+    wiring: ReporterWiring,
+    settings: EngineSettings,
+) -> ManagedValidator<P, R>
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    R: HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+{
     let reporter = match existing {
         Some(reporter) => reporter,
         None => {
@@ -2094,7 +2168,7 @@ where
     let automaton = reporter.automaton(&context, application.clone());
 
     let stored_scheme = scheme.clone();
-    let engine_handle = start_validator_engine::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+    let engine_handle = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         &context,
         oracle.control(validator.clone()),
         scheme,
@@ -2110,7 +2184,7 @@ where
         pending,
         recovered,
         resolver,
-        false,
+        settings,
     );
 
     ManagedValidator {
@@ -2124,7 +2198,7 @@ where
         engine_handle: Some(engine_handle),
         engine_returned: false,
         lifecycle: ValidatorLifecycle::Running,
-        frontier: durability::JournalFrontier::new(EngineSettings::default().view_retention),
+        frontier: durability::JournalFrontier::new(settings.view_retention),
     }
 }
 

@@ -204,6 +204,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice,
         fault_envelope::{PLAN_SLOT_BYTES, Plans},
+        knobs::KnobPlan,
     };
     use commonware_utils::TestRng;
     use rand::Rng as _;
@@ -236,8 +237,9 @@ mod tests {
         assert_eq!(drawn, std::collections::BTreeSet::from([false, true]));
     }
 
-    /// Three inputs that stack all three axes and check progress: two with an
-    /// adaptive cut of their own, and a connected one the cut axis cuts.
+    /// Three inputs that stack all three axes and check progress at the
+    /// default knobs: two with an adaptive cut of their own, and a connected
+    /// one the cut axis cuts.
     fn pinned() -> [FaultEnvelope<FuzzInput>; 3] {
         let adaptive = Partition::Adaptive(Vec::new());
         [
@@ -250,6 +252,7 @@ mod tests {
             assert_eq!(envelope.axes.bits(), 7, "seed {seed}");
             envelope.inner.partition = partition;
             envelope.inner.block_filter = BlockFilterChoice::None;
+            envelope.inner.knobs = KnobPlan::DEFAULT;
             envelope
         })
     }

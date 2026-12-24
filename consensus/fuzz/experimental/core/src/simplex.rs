@@ -42,9 +42,10 @@ use std::{collections::BTreeMap, time::Duration};
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The milliseconds a drawn stall timeout takes, uniformly: above the 2 s
-/// certification timeout of the Standard runner's engines (an engine refuses a
-/// stall timeout at or below its certification timeout) and up to
-/// [`DEFAULT_STALL_TIMEOUT`].
+/// certification timeout of the Standard runner's default engines (an engine
+/// refuses a stall timeout at or below its certification timeout) and up to
+/// [`DEFAULT_STALL_TIMEOUT`]. Engines with a longer certification timeout draw
+/// from above it ([`arm_stall_timeout`]).
 pub const STALL_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 2_001..=12_000;
 
 /// Mixed into every byte of a run's tape for its stall timeout draw
@@ -69,13 +70,20 @@ impl Drop for StallGuard {
 
 /// Arms the stall timeout of one run over the runtime tape `tape`: while the
 /// returned guard lives, every round-robin elector built on this thread gives
-/// its stable terms a stall timeout drawn from [`STALL_TIMEOUT_MS`] through a
-/// stream of the tape (each byte XOR [`STALL_TAG`]). An empty tape keeps
-/// [`DEFAULT_STALL_TIMEOUT`].
-pub fn arm_stall_timeout(tape: &[u8]) -> StallGuard {
+/// its stable terms a stall timeout drawn from [`STALL_TIMEOUT_MS`], above the
+/// run's `certification_timeout`, through a stream of the tape (each byte XOR
+/// [`STALL_TAG`]). An empty tape keeps [`DEFAULT_STALL_TIMEOUT`].
+///
+/// # Panics
+///
+/// Panics if `certification_timeout` is not below [`DEFAULT_STALL_TIMEOUT`].
+pub fn arm_stall_timeout(tape: &[u8], certification_timeout: Duration) -> StallGuard {
+    assert!(certification_timeout < DEFAULT_STALL_TIMEOUT);
     if !tape.is_empty() {
         let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ STALL_TAG).collect());
-        let millis = stream.random_range(STALL_TIMEOUT_MS);
+        let above = u64::try_from(certification_timeout.as_millis()).expect("below 12 s") + 1;
+        let millis =
+            stream.random_range(above.max(*STALL_TIMEOUT_MS.start())..=*STALL_TIMEOUT_MS.end());
         STALL_TIMEOUT.set(Some(Duration::from_millis(millis)));
         if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
             eprintln!("stall timeout: {millis} ms");
@@ -690,16 +698,23 @@ mod tests {
     #[test]
     fn stall_timeouts_are_drawn_in_range_and_disarmed() {
         assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
+        let default = Duration::from_secs(2);
         {
-            let _guard = arm_stall_timeout(&[]);
+            let _guard = arm_stall_timeout(&[], default);
             assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
         }
         let mut drawn = std::collections::BTreeSet::new();
         for seed in 0..=u8::MAX {
-            let _guard = arm_stall_timeout(&[seed; 16]);
-            let stall = stall_timeout();
-            assert!(STALL_TIMEOUT_MS.contains(&u64::try_from(stall.as_millis()).unwrap()));
-            drawn.insert(stall);
+            {
+                let _guard = arm_stall_timeout(&[seed; 16], default);
+                let stall = stall_timeout();
+                assert!(STALL_TIMEOUT_MS.contains(&u64::try_from(stall.as_millis()).unwrap()));
+                drawn.insert(stall);
+            }
+            // A longer certification timeout keeps every draw above it.
+            let longest = Duration::from_secs(10);
+            let _guard = arm_stall_timeout(&[seed; 16], longest);
+            assert!(stall_timeout() > longest && stall_timeout() <= DEFAULT_STALL_TIMEOUT);
         }
         assert!(drawn.len() > 1);
         assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);

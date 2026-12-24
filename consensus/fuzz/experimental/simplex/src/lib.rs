@@ -40,12 +40,14 @@ use commonware_consensus::{
 };
 pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, FUZZ_LOG_ENV,
-    FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, MAX_TERM_LENGTH, Mode, N4F0C4, N4F1C3,
-    NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS,
-    TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup,
-    TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog, continuation,
-    default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout, gray_failure,
+    BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, EngineSettings,
+    FUZZ_LOG_ENV, FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, MAX_TERM_LENGTH, Mode,
+    N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring,
+    TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter,
+    TwinsSetup, TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog,
+    continuation, default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout,
+    gray_failure,
+    knobs::KnobPlan,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -54,7 +56,7 @@ use commonware_consensus_fuzz_core::{
     run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
     setup_degraded_network, setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
-    sizes, slow, spawn_filtered_honest_validator, spawn_network_fault_scheduler,
+    sizes, slow, spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler,
     spawn_network_fault_scheduler_over, start_disrupter_with_epoch_and_relay, state_bounds,
     twins_prefix_views, types,
     utils::{
@@ -223,12 +225,14 @@ pub(crate) fn quiet_run(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether a run is checked as a quiet one, with no nullification: a quiet run
-/// (see [`quiet_run`]) with no clog, no slow link and no gray failure.
+/// (see [`quiet_run`]) with no clog, no slow link, no gray failure and no
+/// aggressive knob ([`KnobPlan::is_liveness_safe`]).
 fn checked_as_quiet(input: &FuzzInput, trusted: bool) -> bool {
     quiet_run(input, trusted)
         && !clog::clogged_run()
         && !slow::slowed_run()
         && gray_failure::armed().is_none()
+        && input.knobs.is_liveness_safe()
 }
 
 /// Whether the two highest-index validators certify slowly: a quiet run
@@ -237,12 +241,16 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
     quiet_run(input, trusted) && input.slow_certifiers
 }
 
-/// Whether a run must make progress: a valid configuration and no withheld
-/// block. A run without a network fault must finalize `required_containers`;
-/// a run with one must make progress after its GST (see [`fault_schedule`] and
-/// [`end_fault_phase`]; Ghost: [`gst_of`] and [`reach_gst`]).
+/// Whether a run must make progress: a valid configuration, no withheld
+/// block and no aggressive knob ([`KnobPlan::is_liveness_safe`]). A run
+/// without a network fault must finalize `required_containers`; a run with one
+/// must make progress after its GST (see [`fault_schedule`] and
+/// [`end_fault_phase`]; Ghost: [`gst_of`] and [`reach_gst`]). The progress
+/// windows stretch with the knobs ([`KnobPlan::scale_window`]).
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
-    input.configuration.is_valid() && matches!(input.block_filter, BlockFilterChoice::None)
+    input.configuration.is_valid()
+        && matches!(input.block_filter, BlockFilterChoice::None)
+        && input.knobs.is_liveness_safe()
 }
 
 /// Mixed into every byte of the GST stream, so that it differs from the
@@ -488,17 +496,21 @@ fn connected_window(required_containers: u64) -> Duration {
 /// [`join_finalizers`] comes first: [`connected_window`] after the start; for a
 /// run with a `gst`, its latest GST ([`gst_of`], [`FaultSchedule::latest_gst`]),
 /// `gst` plus [`post_gst_window`]; for a run with an armed gray-failure plan
-/// ([`gray`]) two of its windows. The timeout
+/// ([`gray`]) two of its windows, each window stretched by the run's knobs
+/// ([`KnobPlan::scale_window`]). The timeout
 /// also leaves room for the honest-term tail ([`honest_term_tail_max`]), which
 /// starts once the progress windows are met.
 fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> deterministic::Config {
+    let scaled = |window| input.knobs.scale_window(window);
     let window_end = match gst {
-        Some(gst) => gst + post_gst_window(input.required_containers),
-        None if gray_failure::armed().is_some() => post_gst_window(input.required_containers) * 2,
-        None => connected_window(input.required_containers),
+        Some(gst) => gst + scaled(post_gst_window(input.required_containers)),
+        None if gray_failure::armed().is_some() => {
+            scaled(post_gst_window(input.required_containers)) * 2
+        }
+        None => scaled(connected_window(input.required_containers)),
     };
     bounded_fuzz_runtime_config(tape, input.required_containers, 0).with_timeout(Some(
-        window_end + honest_term_tail_max() + progress::DEADLINE_MARGIN,
+        window_end + honest_term_tail_max(&input.knobs) + progress::DEADLINE_MARGIN,
     ))
 }
 
@@ -1162,12 +1174,14 @@ pub(crate) async fn join_counted<K: Array, T: Send + 'static>(
 ///   for the non-withheld honest validators to reach
 ///   `required_containers.max(withheld_view + 2)`, capped at
 ///   [`DROP_RECIPIENT_WAIT_CAP`].
-/// - Any other safety-only run (an invalid configuration with no GST and no
-///   withheld block) sleeps [`MAX_SLEEP_DURATION`].
+/// - Any other safety-only run (an invalid configuration or an aggressive knob,
+///   with no GST and no withheld block) sleeps [`MAX_SLEEP_DURATION`], or
+///   [`POST_HEAL_SAFETY_TAIL`] when `knobs` has an aggressive value.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_safety_only<K, R>(
     context: &deterministic::Context,
     trusted: bool,
+    knobs: &KnobPlan,
     heal: Option<&Heal>,
     block_filter: BlockFilterChoice,
     required_containers: u64,
@@ -1195,7 +1209,12 @@ pub(crate) async fn wait_safety_only<K, R>(
             participants.get(target_idx as usize),
         ),
         (None, BlockFilterChoice::None) => {
-            context.sleep(MAX_SLEEP_DURATION).await;
+            let tail = if knobs.is_liveness_safe() {
+                MAX_SLEEP_DURATION
+            } else {
+                POST_HEAL_SAFETY_TAIL
+            };
+            context.sleep(tail).await;
             return;
         }
     };
@@ -1239,25 +1258,33 @@ const HONEST_TERM_TAIL_TERMS: u64 = 4;
 const HONEST_TERM_SYNC_CAP: Duration = Duration::from_secs(30);
 
 /// Simulated time [`wait_honest_terms`] allows each view of its tail after the
-/// sync point: the leader timeout (1 s) plus the certification timeout (2 s)
-/// every engine of the standard and audited drivers runs with. A view of a run
-/// with every participant honest on loss-free links needs neither timeout.
+/// sync point at the default knobs: the default leader timeout (1 s) plus the
+/// default certification timeout (2 s). [`honest_term_window`] stretches it by
+/// the engines' knobs ([`KnobPlan::scale_window`]), so on a liveness-safe plan,
+/// the only kind the tail runs under, it covers the plan's leader plus
+/// certification timeout. A view of a run with every participant honest on
+/// loss-free links needs neither timeout.
 const HONEST_TERM_VIEW_BUDGET: Duration = Duration::from_secs(3);
 
 /// How long after its sync point [`wait_honest_terms`] gives every node to
 /// finalize its tail target: [`HONEST_TERM_VIEW_BUDGET`] for each view of
 /// [`HONEST_TERM_TAIL_TERMS`] terms plus two (the term after the frontier and
-/// the term in progress).
-fn honest_term_window(term_length: TermLength) -> Duration {
+/// the term in progress), stretched by `knobs` ([`KnobPlan::scale_window`]).
+fn honest_term_window(term_length: TermLength, knobs: &KnobPlan) -> Duration {
     let views = (HONEST_TERM_TAIL_TERMS + 2) * term_length.get();
-    HONEST_TERM_VIEW_BUDGET.saturating_mul(u32::try_from(views).unwrap_or(u32::MAX))
+    knobs.scale_window(
+        HONEST_TERM_VIEW_BUDGET.saturating_mul(u32::try_from(views).unwrap_or(u32::MAX)),
+    )
 }
 
-/// The longest tail [`wait_honest_terms`] can run: its sync search and its
-/// window at the longest term length.
-fn honest_term_tail_max() -> Duration {
+/// The longest tail [`wait_honest_terms`] can run under `knobs`: its sync
+/// search and its window at the longest term length.
+fn honest_term_tail_max(knobs: &KnobPlan) -> Duration {
     HONEST_TERM_SYNC_CAP
-        + honest_term_window(TermLength::new(commonware_utils::NZU32!(MAX_TERM_LENGTH)))
+        + honest_term_window(
+            TermLength::new(commonware_utils::NZU32!(MAX_TERM_LENGTH)),
+            knobs,
+        )
 }
 
 /// How often [`wait_honest_terms`] looks for its sync point.
@@ -1268,12 +1295,13 @@ const HONEST_TERM_POLL: Duration = Duration::from_millis(50);
 /// [`HONEST_TERM_SYNC_CAP`] for the sync point (every honest node heard a
 /// notarize or finalize of every other honest node for a view above every
 /// certificate and vote any reporter held at the gate,
-/// [`invariants::heard_after`]), then at most [`honest_term_window`] until every
-/// reporter of `reporters` has finalized [`HONEST_TERM_TAIL_TERMS`] terms past
-/// it. `summary` reads a reporter's records; the participants at the indices in
-/// `byzantine` are not honest. Returns the view the check judges terms after,
-/// one term past every certificate and vote held at the sync point, or `None`
-/// when the sync point did not come: such a run is not judged.
+/// [`invariants::heard_after`]), then at most [`honest_term_window`] under the
+/// engines' `knobs` until every reporter of `reporters` has finalized
+/// [`HONEST_TERM_TAIL_TERMS`] terms past it. `summary` reads a reporter's
+/// records; the participants at the indices in `byzantine` are not honest.
+/// Returns the view the check judges terms after, one term past every
+/// certificate and vote held at the sync point, or `None` when the sync point
+/// did not come: such a run is not judged.
 ///
 /// # Panics
 ///
@@ -1287,6 +1315,7 @@ async fn wait_honest_terms<K, R, E, S, L>(
     summary: impl Fn(&R) -> MockReporter<E, S, L, Sha256Digest>,
     byzantine: &HashSet<usize>,
     term_length: TermLength,
+    knobs: &KnobPlan,
 ) -> Option<u64>
 where
     K: Array,
@@ -1326,7 +1355,7 @@ where
     let target = after + HONEST_TERM_TAIL_TERMS * term_length.get();
     #[cfg(test)]
     let target = tests::tail_unreachable_or(target);
-    let window = honest_term_window(term_length);
+    let window = honest_term_window(term_length, knobs);
     let (mut finalizers, _) =
         spawn_finalizers(context, participants, reporters, target, None, None).await;
     let reached = select! {
@@ -1348,25 +1377,27 @@ where
 
 /// The progress window of a standard or Ghost run's wait: [`post_gst_window`]
 /// after its GST when it has a `heal`, else [`connected_window`] from
-/// `started`, the start of its runtime.
+/// `started`, the start of its runtime, stretched by the knobs of its engines
+/// (`knobs`, [`KnobPlan::scale_window`]).
 fn standard_phase(
     started: SystemTime,
     heal: Option<&Heal>,
     required_containers: u64,
+    knobs: &KnobPlan,
 ) -> Phase<'static> {
     match heal {
         Some(heal) => Phase {
             failure: NO_PROGRESS_AFTER_GST,
             name: "post-gst",
             since: heal.at,
-            window: post_gst_window(required_containers),
+            window: knobs.scale_window(post_gst_window(required_containers)),
             mode: HealMode::Progress,
         },
         None => Phase {
             failure: NO_PROGRESS,
             name: "connected",
             since: started,
-            window: connected_window(required_containers),
+            window: knobs.scale_window(connected_window(required_containers)),
             mode: HealMode::Progress,
         },
     }
@@ -1459,6 +1490,7 @@ fn spawn_filtered_audited_validator<
     certify: CertifyChoice,
     handoff: Handoff<()>,
     wiring: ReporterWiring,
+    settings: EngineSettings,
 ) -> RecordingReporter<deterministic::Context, P::Scheme, EC, Sha256Digest>
 where
     P: simplex::Simplex,
@@ -1470,7 +1502,7 @@ where
     ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
-    continuation::spawn_validator::<
+    continuation::spawn_validator_with_settings::<
         P,
         EC,
         RecordingReporter<deterministic::Context, P::Scheme, EC, Sha256Digest>,
@@ -1499,6 +1531,7 @@ where
         certify,
         handoff,
         wiring,
+        settings,
     )
 }
 
@@ -1928,7 +1961,8 @@ pub(crate) async fn check_honest_blocks_with_corrupted<K: Array>(
 }
 
 /// Checks the bounds on the state peer traffic can make an honest engine hold (see
-/// [`state_bounds`]), for every engine in `engines`.
+/// [`state_bounds`]), for every engine in `engines`, each configured with
+/// `view_retention`.
 ///
 /// Reading the metrics is an auditor event, so a driver calls this last, after it
 /// has taken the auditor state its tests pin.
@@ -1937,6 +1971,7 @@ fn check_state_bounds<P, EC>(
     configuration: Configuration,
     term_length: TermLength,
     optimistic_views: ViewDelta,
+    view_retention: ViewDelta,
     engines: &[WholeRunEngine<P, EC>],
 ) where
     P: simplex::Simplex,
@@ -1944,7 +1979,7 @@ fn check_state_bounds<P, EC>(
 {
     let metrics = context.encode();
     for (node, recorder) in engines {
-        state_bounds::check(
+        state_bounds::check_with_retention(
             &metrics,
             node,
             &recorder.audit().events(),
@@ -1952,6 +1987,7 @@ fn check_state_bounds<P, EC>(
             term_length,
             optimistic_views,
             configuration.can_finalize(),
+            view_retention,
         );
     }
 }
@@ -1969,9 +2005,9 @@ fn run_standard_once<P: simplex::Simplex>(
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
     // The engines take a stall timeout drawn per input, and every run without
     // a continuation whose input enables the fuzzed sizes a size plan.
-    let _stall = hook
-        .is_none()
-        .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
+    let _stall = hook.is_none().then(|| {
+        simplex::arm_stall_timeout(input.runtime_tape(), input.knobs.certification_timeout())
+    });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
@@ -2139,7 +2175,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 // verification or every certification with false.
                 #[cfg(test)]
                 if trace_oracle::plant::fault(i).is_some() {
-                    return continuation::spawn_validator::<
+                    return continuation::spawn_validator_with_settings::<
                         P,
                         _,
                         trace_oracle::plant::Faulty<
@@ -2165,8 +2201,8 @@ fn run_standard_once<P: simplex::Simplex>(
                         validator.clone(),
                         P::elector(term_length, input.optimistic_views),
                         relay.clone(),
-                        STANDARD_LEADER_TIMEOUT,
-                        STANDARD_CERTIFICATION_TIMEOUT,
+                        input.knobs.leader_timeout(),
+                        input.knobs.certification_timeout(),
                         input.mailbox_size,
                         input.forwarding,
                         pending,
@@ -2175,10 +2211,11 @@ fn run_standard_once<P: simplex::Simplex>(
                         input.certify,
                         input.handoff,
                         input.reporting,
+                        EngineSettings::from_knobs(&input.knobs),
                     )
                     .inner;
                 }
-                continuation::spawn_validator::<
+                continuation::spawn_validator_with_settings::<
                     P,
                     _,
                     ActivityRecorder<deterministic::Context, P::Scheme, P::Elector, Sha256Digest>,
@@ -2197,8 +2234,8 @@ fn run_standard_once<P: simplex::Simplex>(
                     validator.clone(),
                     P::elector(term_length, input.optimistic_views),
                     relay.clone(),
-                    STANDARD_LEADER_TIMEOUT,
-                    STANDARD_CERTIFICATION_TIMEOUT,
+                    input.knobs.leader_timeout(),
+                    input.knobs.certification_timeout(),
                     input.mailbox_size,
                     input.forwarding,
                     pending,
@@ -2207,6 +2244,7 @@ fn run_standard_once<P: simplex::Simplex>(
                     input.certify,
                     input.handoff,
                     input.reporting,
+                    EngineSettings::from_knobs(&input.knobs),
                 )
             };
             // Dispatch propagation: every task the engine spawns inherits this
@@ -2272,7 +2310,8 @@ fn run_standard_once<P: simplex::Simplex>(
                 &mut reporters,
             )
             .await;
-            let gaps = gaps_checked::<P>(runner.is_none(), input.certify);
+            let gaps =
+                gaps_checked::<P>(runner.is_none() && input.knobs.is_default(), input.certify);
             let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
@@ -2283,7 +2322,12 @@ fn run_standard_once<P: simplex::Simplex>(
                 gaps.as_ref(),
             )
             .await;
-            let phase = standard_phase(started, heal.as_ref(), input.required_containers);
+            let phase = standard_phase(
+                started,
+                heal.as_ref(),
+                input.required_containers,
+                &input.knobs,
+            );
             join_finalizers(
                 &context,
                 &phase,
@@ -2309,6 +2353,7 @@ fn run_standard_once<P: simplex::Simplex>(
                     |r| r.recording().inner().clone(),
                     &(0..config.faults as usize).collect(),
                     term_length,
+                    &input.knobs,
                 )
                 .await;
             }
@@ -2316,6 +2361,7 @@ fn run_standard_once<P: simplex::Simplex>(
             wait_safety_only(
                 &context,
                 runner.is_some(),
+                &input.knobs,
                 heal.as_ref(),
                 input.block_filter,
                 input.required_containers,
@@ -2462,6 +2508,7 @@ fn run_standard_once<P: simplex::Simplex>(
             config,
             term_length,
             input.optimistic_views,
+            ViewDelta::new(input.knobs.view_retention()),
             &whole_run_engines(
                 runner.as_ref(),
                 config.faults as usize,
@@ -2569,9 +2616,9 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
     // The engines take a stall timeout drawn per input, and a size plan when
     // the input enables the fuzzed sizes.
-    let _stall = hook
-        .is_none()
-        .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
+    let _stall = hook.is_none().then(|| {
+        simplex::arm_stall_timeout(input.runtime_tape(), input.knobs.certification_timeout())
+    });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
@@ -2643,7 +2690,18 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 // proves its own entry (e.g. the predecessor notarize of a
                 // pipelined handoff that no audited peer received).
                 let (pending, recovered, resolver) = channels;
-                observers.push(spawn_filtered_honest_validator::<P, _, _, _, _, _, _, _>(
+                observers.push(spawn_filtered_validator_with_settings_in::<
+                    P,
+                    _,
+                    MockReporter<deterministic::Context, P::Scheme, _, Sha256Digest>,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    validator.to_string(),
                     ctx,
                     &oracle,
                     &participants,
@@ -2651,8 +2709,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     validator,
                     P::elector(term_length, input.optimistic_views),
                     relay.clone(),
-                    STANDARD_LEADER_TIMEOUT,
-                    STANDARD_CERTIFICATION_TIMEOUT,
+                    input.knobs.leader_timeout(),
+                    input.knobs.certification_timeout(),
                     input.mailbox_size,
                     input.forwarding,
                     pending,
@@ -2661,6 +2719,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     CertifyChoice::Always,
                     input.handoff,
                     ReporterWiring::Solo,
+                    EngineSettings::from_knobs(&input.knobs),
                 ));
             } else {
                 spawn_disrupter_with_relay::<P>(
@@ -2715,8 +2774,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         validator.clone(),
                         P::elector(term_length, input.optimistic_views),
                         relay.clone(),
-                        STANDARD_LEADER_TIMEOUT,
-                        STANDARD_CERTIFICATION_TIMEOUT,
+                        input.knobs.leader_timeout(),
+                        input.knobs.certification_timeout(),
                         input.mailbox_size,
                         input.forwarding,
                         (sender, receiver),
@@ -2725,6 +2784,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         input.certify,
                         input.handoff,
                         input.reporting,
+                        EngineSettings::from_knobs(&input.knobs),
                     )
                 } else {
                     spawn_filtered_audited_validator::<P, _, _, _, _, _, _, _>(
@@ -2736,8 +2796,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         validator.clone(),
                         P::elector(term_length, input.optimistic_views),
                         relay.clone(),
-                        STANDARD_LEADER_TIMEOUT,
-                        STANDARD_CERTIFICATION_TIMEOUT,
+                        input.knobs.leader_timeout(),
+                        input.knobs.certification_timeout(),
                         input.mailbox_size,
                         input.forwarding,
                         pending,
@@ -2746,6 +2806,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         input.certify,
                         input.handoff,
                         input.reporting,
+                        EngineSettings::from_knobs(&input.knobs),
                     )
                 }
             };
@@ -2808,7 +2869,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             let omitted_validator = notarize_omission
                 .as_ref()
                 .map(|omission| &participants[omission.victim]);
-            let gaps = gaps_checked::<P>(runner.is_none(), input.certify);
+            let gaps =
+                gaps_checked::<P>(runner.is_none() && input.knobs.is_default(), input.certify);
             let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
@@ -2819,7 +2881,12 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 gaps.as_ref(),
             )
             .await;
-            let phase = standard_phase(started, heal.as_ref(), input.required_containers);
+            let phase = standard_phase(
+                started,
+                heal.as_ref(),
+                input.required_containers,
+                &input.knobs,
+            );
             join_finalizers(
                 &context,
                 &phase,
@@ -2843,6 +2910,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     |r| r.inner().clone(),
                     &(0..config.faults as usize).collect(),
                     term_length,
+                    &input.knobs,
                 )
                 .await;
             }
@@ -2853,6 +2921,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             wait_safety_only(
                 &context,
                 runner.is_some(),
+                &input.knobs,
                 heal.as_ref(),
                 input.block_filter,
                 input.required_containers,
@@ -2893,6 +2962,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 config,
                 term_length,
                 input.optimistic_views,
+                ViewDelta::new(input.knobs.view_retention()),
                 &whole_run,
             );
             return run;
@@ -3040,6 +3110,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             config,
             term_length,
             input.optimistic_views,
+            ViewDelta::new(input.knobs.view_retention()),
             &whole_run,
         );
         run
@@ -3212,6 +3283,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             self.input.configuration,
             P::effective_term_length(self.input.term_length),
             self.input.optimistic_views,
+            state_bounds::VIEW_RETENTION,
             &self.whole_run,
         );
     }
@@ -3845,6 +3917,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                         self.input.certify,
                         self.input.handoff,
                         self.input.reporting,
+                        EngineSettings::default(),
                     ),
                 )
             } else {
@@ -4786,6 +4859,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     }
 
     let raw_bytes = input.raw_bytes.clone();
+    let knobs = input.knobs;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -4833,7 +4907,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {:?}", raw_bytes);
+            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs}");
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
             // panic itself, before unwinding reaches here). No work needed
@@ -4906,6 +4980,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     print_fuzz_input::<P>(Mode::Standard, &input);
 
     let raw_bytes = input.raw_bytes.clone();
+    let knobs = input.knobs;
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
         #[cfg(test)]
@@ -4914,7 +4989,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
         let _ = rejected;
     }));
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {:?}", raw_bytes);
+        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs}");
         panic::resume_unwind(payload);
     }
 }
@@ -6309,7 +6384,7 @@ mod tests {
                 .await;
                 join_finalizers(
                     &context,
-                    &standard_phase(onset, Some(&heal), 1),
+                    &standard_phase(onset, Some(&heal), 1, &KnobPlan::DEFAULT),
                     finalizers,
                     &watches,
                     &participants,
@@ -6655,6 +6730,146 @@ mod tests {
     fn connected_stall_panics_before_the_runtime_timeout() {
         UNREACHABLE.set(true);
         standard(test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE));
+    }
+
+    /// The input of a knob test: four required containers, one Byzantine
+    /// participant, a connected network and the knobs `plan`.
+    fn knob_input(plan: KnobPlan) -> FuzzInput {
+        FuzzInput {
+            knobs: plan,
+            ..test_input(SEED, 4, TermLength::ONE)
+        }
+    }
+
+    /// The knob pairs most likely to break a run: five with an aggressive
+    /// value, which the run checks for safety only, and two liveness-safe
+    /// ones that slow it, which the run checks for progress in its stretched
+    /// windows. Each run passes its checks.
+    #[test]
+    fn high_risk_knob_pairs_pass_in_their_check_class() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let aggressive = |knob, index| (knob, Pick::Aggressive(index));
+        let safe = |knob, index| (knob, Pick::Safe(index));
+        let pairs = [
+            (
+                vec![
+                    aggressive(Knob::LeaderTimeout, 0),
+                    aggressive(Knob::CertificationGap, 0),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    aggressive(Knob::LeaderTimeout, 0),
+                    safe(Knob::SkipPolicy, 0),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    aggressive(Knob::TimeoutRetry, 0),
+                    aggressive(Knob::ViewRetention, 0),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    aggressive(Knob::FetchTimeout, 0),
+                    aggressive(Knob::FetchRetryDelay, 0),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    aggressive(Knob::ViewRetention, 0),
+                    safe(Knob::TrackHistoricalVotes, 0),
+                ],
+                false,
+            ),
+            (
+                vec![safe(Knob::LeaderTimeout, 2), safe(Knob::SkipPolicy, 0)],
+                true,
+            ),
+            (
+                vec![
+                    safe(Knob::ViewRetention, 0),
+                    safe(Knob::TrackHistoricalVotes, 0),
+                    safe(Knob::FetchRetryDelay, 2),
+                ],
+                true,
+            ),
+        ];
+        for (picks, liveness) in pairs {
+            let plan = picks
+                .into_iter()
+                .fold(KnobPlan::DEFAULT, |plan, (knob, pick)| {
+                    plan.with(knob, pick)
+                });
+            let input = knob_input(plan);
+            assert_eq!(should_bound_standard_liveness(&input), liveness, "{plan}");
+            standard(input);
+        }
+    }
+
+    /// On every liveness-safe leader and certification plan, the honest-term
+    /// window gives each view of its tail at least the plan's leader plus
+    /// certification timeout, and the runtime timeout leaves room for it.
+    #[test]
+    fn the_honest_term_window_covers_the_plan_timeouts() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let (safe, _) = Knob::LeaderTimeout.counts();
+        let (gaps, _) = Knob::CertificationGap.counts();
+        let picks = |count: u8| std::iter::once(Pick::Default).chain((0..count).map(Pick::Safe));
+        let term_length = TermLength::ONE;
+        let views = u32::try_from((HONEST_TERM_TAIL_TERMS + 2) * term_length.get()).unwrap();
+        for leader in picks(safe) {
+            for gap in picks(gaps) {
+                let plan = KnobPlan::DEFAULT
+                    .with(Knob::LeaderTimeout, leader)
+                    .with(Knob::CertificationGap, gap);
+                assert!(plan.is_liveness_safe(), "{plan}");
+                let per_view = plan.leader_timeout() + plan.certification_timeout();
+                let window = honest_term_window(term_length, &plan);
+                assert!(window >= per_view * views, "{plan}: {window:?}");
+                assert!(honest_term_tail_max(&plan) >= HONEST_TERM_SYNC_CAP + window);
+            }
+        }
+    }
+
+    /// A liveness-safe knob run is still checked for progress: with no
+    /// progress it fails with the named failure, after the connected window
+    /// stretched by its knobs (150% with skips disabled).
+    #[test]
+    fn a_liveness_safe_knob_run_without_progress_names_its_failure() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let plan = KnobPlan::DEFAULT.with(Knob::SkipPolicy, Pick::Safe(0));
+        let input = knob_input(plan);
+        let window = plan.scale_window(connected_window(input.required_containers));
+        assert!(window > connected_window(input.required_containers));
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(input)));
+        UNREACHABLE.set(false);
+        let payload = result.expect_err("a liveness-safe run without progress must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        let expected = format!("{NO_PROGRESS} within {window:?}: phase=connected;");
+        assert!(message.starts_with(&expected), "{message}");
+    }
+
+    /// An aggressive knob run checks safety only: the same run without
+    /// progress passes.
+    #[test]
+    fn an_aggressive_knob_run_checks_safety_only() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let plan = KnobPlan::DEFAULT
+            .with(Knob::LeaderTimeout, Pick::Aggressive(0))
+            .with(Knob::CertificationGap, Pick::Aggressive(0));
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(knob_input(plan))));
+        UNREACHABLE.set(false);
+        assert!(result.is_ok(), "an aggressive run checks safety only");
     }
 
     /// A live control of the honest-block check of the standard driver, end to
