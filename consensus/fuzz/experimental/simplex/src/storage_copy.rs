@@ -1174,4 +1174,13 @@ mod tests {
             }
         }
     }
+
+    /// The framed storage copy extension selects every plan value and no
+    /// other.
+    #[test]
+    fn the_storage_copy_extension_selects_every_plan() {
+        use commonware_consensus_fuzz_core::extensions::STORAGE_COPY_PLANS;
+
+        assert_eq!(u16::from(STORAGE_COPY_PLANS), u16::from(PLAN_MAX) + 1);
+    }
 }

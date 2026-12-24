@@ -1202,4 +1202,29 @@ mod tests {
             files.len()
         );
     }
+
+    /// The framed twin config extension keeps the primary's timers on the
+    /// empty and all-zero inputs: its XOR constant is this module's
+    /// [`ConfigPlan::SAME_AS_PRIMARY`].
+    #[test]
+    fn the_twin_config_extension_is_the_primary_on_zero_inputs() {
+        use commonware_consensus_fuzz_core::{
+            extensions::{
+                BaseExt, StandardN4, TWIN_CONFIG_SAME_AS_PRIMARY, TermExt, TwinConfigExt,
+            },
+            framing::FramedInput,
+        };
+
+        type Framed = FramedInput<(BaseExt<StandardN4>, TermExt, TwinConfigExt)>;
+        assert_eq!(TWIN_CONFIG_SAME_AS_PRIMARY, ConfigPlan::SAME_AS_PRIMARY);
+        let prefix = Framed::PREFIX_LEN;
+        for raw in [Vec::new(), vec![0; prefix], vec![0; prefix + 8]] {
+            let plan_bytes = Framed::decode(&raw).extensions.2.plan_bytes();
+            assert_eq!(plan_bytes, ConfigPlan::PRIMARY_BYTES, "{raw:?}");
+            assert_eq!(
+                ConfigPlan::from_bytes(plan_bytes),
+                ConfigPlan::from_bytes(ConfigPlan::PRIMARY_BYTES)
+            );
+        }
+    }
 }
