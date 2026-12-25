@@ -21,10 +21,12 @@
 //!
 //! The Twins targets and degraded-network runs check safety only: the correct
 //! nodes must agree on the chain, on the database state that chain produces,
-//! and on whether a block verifies. The restart, database-adapter, and
-//! state-sync targets also assert post-GST liveness (I16) over all four
-//! correct nodes whenever periodic pruning is disabled and no clogs or slow
-//! links are armed (pruned and degraded runs stay safety-only); the rollback
+//! and on whether a block verifies. The restart and database-adapter targets
+//! also assert post-GST liveness (I16) over all four correct nodes, and the
+//! state-sync target over its three serving nodes and over its joiner when
+//! the joiner's sync finished before GST, whenever periodic pruning is
+//! disabled and no clogs or slow links are armed (pruned and degraded runs
+//! stay safety-only); the rollback
 //! target asserts I16 on every run (all four nodes when pruning is disabled or
 //! `L` does not crash, and the surviving 3-node quorum `P`, `O1`, `O2` when
 //! pruning is enabled and `L` crashes). Every cluster target samples per-run
