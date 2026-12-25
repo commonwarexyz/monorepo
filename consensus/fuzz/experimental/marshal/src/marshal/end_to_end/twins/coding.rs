@@ -45,6 +45,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     NAMESPACE, NetworkChannels, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsSetup, TwinsTopology,
     continuation::{Channel, Hook, ReplicaTap, Role, gate, tap_elector, tap_finalized},
+    knobs::KnobPlan,
     run_twins_with_backend_and_hook,
     simplex::Simplex,
 };
@@ -333,6 +334,7 @@ where
             marshaled,
             state.genesis_commitment,
             self.input.forwarding,
+            &KnobPlan::DEFAULT,
             vote,
             certificate,
             resolver,
@@ -407,6 +409,7 @@ where
                 marshaled,
                 state.genesis_commitment,
                 self.input.forwarding,
+                &KnobPlan::DEFAULT,
                 vote,
                 certificate,
                 resolver,
@@ -512,6 +515,7 @@ where
             ),
             state.genesis_commitment,
             self.input.forwarding,
+            &KnobPlan::DEFAULT,
             (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
             (
                 certificate_sender,

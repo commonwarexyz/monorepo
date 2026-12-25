@@ -22,7 +22,7 @@ use commonware_consensus::{
     Block, BoundedBlock, CertifiableAutomaton, CertifiableBlock, Handoff, Heightable, Relay,
     Reporter,
     simplex::{
-        Engine, Floor, ForwardPolicy, Plan, SkipBudget, SkipPolicy, config,
+        Engine, Floor, ForwardPolicy, Plan, config,
         elector::Config as ElectorConfig,
         marshal::{
             Config, Start,
@@ -44,15 +44,14 @@ use commonware_consensus::{
         scheme::Scheme as SimplexScheme,
         types::{Activity, Context as SimplexContext},
     },
-    types::{
-        Delta, Epoch, FixedEpocher, Height, Round, TermLength, View, ViewDelta, coding::Commitment,
-    },
+    types::{Epoch, FixedEpocher, Height, Round, TermLength, View, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{
-    VIEWS_PER_SECTION,
+    EngineSettings,
     channel_cut::Channel as CutChannel,
     clog,
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
+    knobs::KnobPlan,
     simplex::Simplex,
     sizes,
     yielding_sync::{self, YieldingSyncContext},
@@ -69,7 +68,9 @@ use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::archive::immutable;
-use commonware_utils::{FuzzRng, NZDuration, NZU8, NZU32, NZU64, NZUsize, SystemTimeExt as _};
+use commonware_utils::{
+    FuzzRng, NZDuration, NZU8, NZU32, NZU64, NZUsize, NonZeroDuration, SystemTimeExt as _,
+};
 use rand::RngExt as _;
 use std::{
     cell::RefCell, collections::BTreeSet, fmt, future::Future, marker::PhantomData,
@@ -1018,7 +1019,8 @@ where
 }
 
 /// Starts a coding Simplex engine on caller-supplied network channels, with
-/// `blocker`; returns the engine's task.
+/// `blocker`, and its timers, view retention, skip policy and vote tracking
+/// from `knobs`; returns the engine's task.
 ///
 /// Twins uses this entry point after splitting the compromised validator's
 /// vote, certificate, and resolver channels.
@@ -1034,6 +1036,7 @@ pub(crate) fn start_engine_coding_with_networks<P: Simplex, EC, A, R, X>(
     reporter: impl Reporter<Activity = Activity<SchemeOf<P>, CommitmentOf<P>>>,
     genesis_commitment: CommitmentOf<P>,
     forwarding: ForwardPolicy,
+    knobs: &KnobPlan,
     vote: (
         impl Sender<Name = PublicKeyOf<P>>,
         impl Receiver<Name = PublicKeyOf<P>>,
@@ -1066,6 +1069,7 @@ where
         reporter,
         genesis_commitment,
         forwarding,
+        knobs,
         vote,
         certificate,
         resolver,
@@ -1086,6 +1090,7 @@ pub(crate) fn start_engine_coding_with_partition<P: Simplex, EC, A, R, X>(
     reporter: impl Reporter<Activity = Activity<SchemeOf<P>, CommitmentOf<P>>>,
     genesis_commitment: CommitmentOf<P>,
     forwarding: ForwardPolicy,
+    knobs: &KnobPlan,
     vote: (
         impl Sender<Name = PublicKeyOf<P>>,
         impl Receiver<Name = PublicKeyOf<P>>,
@@ -1106,6 +1111,7 @@ where
     R: Relay<Digest = CommitmentOf<P>, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
     X: Blocker<Name = PublicKeyOf<P>>,
 {
+    let settings = EngineSettings::from_knobs(knobs);
     let engine = Engine::new(
         YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
         config::Config {
@@ -1119,23 +1125,20 @@ where
             mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
             floor: Floor::Genesis(genesis_commitment),
-            leader_timeout: NZDuration!(Duration::from_secs(1)),
-            certification_timeout: Duration::from_secs(2),
-            timeout_retry: NZDuration!(Duration::from_secs(10)),
-            fetch_timeout: NZDuration!(Duration::from_secs(1)),
-            fetch_retry_delay: Duration::from_millis(100),
-            view_retention: Delta::new(10),
-            skip: SkipPolicy::Enabled {
-                timeout: Duration::from_secs(11),
-                budget: SkipBudget::Participants,
-            },
-            views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
-            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
-            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+            leader_timeout: NonZeroDuration::new_panic(knobs.leader_timeout()),
+            certification_timeout: knobs.certification_timeout(),
+            timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
+            fetch_timeout: settings.fetch_timeout,
+            fetch_retry_delay: settings.fetch_retry_delay,
+            view_retention: settings.view_retention,
+            skip: settings.skip,
+            views_per_section: settings.views_per_section,
+            replay_buffer: settings.replay_buffer,
+            write_buffer: settings.write_buffer,
             page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
             strategy: Sequential,
             forward: forwarding,
-            track_historical_votes: false,
+            track_historical_votes: settings.track_historical_votes,
         },
     );
     engine.start(vote, certificate, resolver)

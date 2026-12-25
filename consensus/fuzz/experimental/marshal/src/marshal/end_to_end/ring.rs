@@ -35,6 +35,7 @@ use super::{
     block_disrupter::{BlockStamps, MarshalBroadcastFault, Stamps},
     coding_stack::{CodingB, CodingCtx, CommitmentOf, DigestLookups, FaultyProposer},
     compound,
+    hetero::PhaseVerifyDelay,
     invariants::ConsensusParentDigest,
     runner::{HonestApps, dissemination_input, run_standard_disrupter_workload},
     twins::{
@@ -809,6 +810,16 @@ impl<P: Simplex> TwinsBlockBuilder<P> for RingApp<StandardApp<P>> {
         }
     }
 
+    fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        Self {
+            inner: <StandardApp<P> as TwinsBlockBuilder<P>>::with_phase_delay(
+                self.inner,
+                phase_delay,
+            ),
+            node: self.node,
+        }
+    }
+
     fn rejects(
         choice: super::app::ApplicationChoice,
         config: super::app::FaultyConfig,
@@ -1227,6 +1238,16 @@ impl<P: Simplex> TwinsBlockBuilder<P> for RingPrimary<StandardPrimaryApp<P>> {
         Self {
             inner: <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::with_ancestry_depth(
                 self.inner, depth,
+            ),
+            node: self.node,
+        }
+    }
+
+    fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        Self {
+            inner: <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::with_phase_delay(
+                self.inner,
+                phase_delay,
             ),
             node: self.node,
         }
@@ -2320,8 +2341,8 @@ mod tests {
     }
 
     /// The compound preparation of a workload input is the preparation of its
-    /// basic input: the same axes, crash, network plans and budget from the
-    /// same bytes, and the same basic input after it.
+    /// basic input: the same axes, crash, network plans, budget, settings and
+    /// channel cut from the same bytes, and the same basic input after it.
     #[test]
     fn compound_prepare_with_matches_marshal_prepare() {
         for bytes in std::iter::once(Vec::new()).chain(fixed_inputs(16)) {
@@ -2332,9 +2353,10 @@ mod tests {
                 Unstructured::new(&bytes),
             )
             .expect("decodes");
-            let (ring, ring_crash, ring_budget, ring_cut) =
+            let (ring, ring_crash, ring_budget, ring_settings, ring_cut) =
                 compound::prepare_with(ring, false, |input| &mut input.base);
-            let (plain, plain_crash, plain_budget, plain_cut) = compound::prepare(plain, false);
+            let (plain, plain_crash, plain_budget, plain_settings, plain_cut) =
+                compound::prepare(plain, false);
             assert_eq!(
                 (
                     ring.axes,
@@ -2342,6 +2364,7 @@ mod tests {
                     &ring.slow,
                     ring_crash,
                     ring_budget,
+                    ring_settings,
                     ring_cut
                 ),
                 (
@@ -2350,6 +2373,7 @@ mod tests {
                     &plain.slow,
                     plain_crash,
                     plain_budget,
+                    plain_settings,
                     plain_cut
                 ),
                 "{bytes:?}"
@@ -2469,6 +2493,143 @@ mod tests {
             );
             fuzz_marshal_coding_twins_ring_clog::<Mock>(
                 Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"),
+            );
+        }
+    }
+
+    /// Heterogeneous settings and a slow pair run on the Deferred and the
+    /// Inline ring stacks (on Inline the slow verification holds back the
+    /// node's notarize vote) through a crash, GST and the heal without a
+    /// panic.
+    #[test]
+    fn heterogeneous_settings_run_on_both_ring_stacks() {
+        use super::super::{
+            Crash, Crashed,
+            app::ApplicationChoice,
+            hetero::{Settings, VerifyDelayPlan},
+        };
+        use commonware_consensus::types::{TermLength, ViewDelta};
+        use commonware_consensus_fuzz_core::{
+            clog::CLOG_STEP,
+            hetero::{FORWARDING, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, RETENTION, TIMERS},
+            utils::Partition,
+        };
+        use commonware_utils::NZU32;
+        use std::time::Duration;
+
+        let decoded = decode(&fixed_inputs(3).last().expect("three inputs"));
+        let input = RingDisrupterInput {
+            bytes: decoded.bytes,
+            base: MarshalDisrupterInput {
+                required_containers: 3,
+                term_length: TermLength::new(NZU32!(2)),
+                optimistic_views: ViewDelta::zero(),
+                handoff: Handoff::Wait,
+                application: ApplicationChoice::AlwaysAccept,
+                degraded_network: false,
+                partition: Partition::Connected,
+                ..decoded.base
+            },
+        };
+        let settings = Settings {
+            hetero: HeteroPlan::new(
+                HeteroMode::LivenessSafe,
+                LOOKAHEAD | TIMERS | RETENTION | FORWARDING,
+                Pattern::AllDistinct,
+                1,
+            ),
+            verify_delay: VerifyDelayPlan::slow(&[1, 2], 150, 3),
+        };
+        let crashed = || Crashed {
+            inner: input.clone(),
+            crash: Some(Crash {
+                node: 0,
+                cut: 0,
+                start: CLOG_STEP * 5,
+                isolate: Duration::from_millis(500),
+                down: Duration::from_secs(1),
+                ack_delay: Duration::ZERO,
+            }),
+        };
+        settings.run(|| {
+            crashed().run(|input| {
+                run_standard_disrupter_ring::<Mock, DeferredMarshal>(MarshalChoice::Deferred, input)
+            })
+        });
+        settings.run(|| {
+            crashed().run(|input| {
+                run_standard_disrupter_ring::<Mock, InlineMarshal>(MarshalChoice::Inline, input)
+            })
+        });
+    }
+
+    /// Heterogeneous settings with a slow pair and a temporary channel cut of
+    /// node 1's broadcast and backfill compose on the Deferred and the Inline
+    /// ring compound targets, RD-2 checked as in the targets: each run carries
+    /// both plans.
+    #[test]
+    fn heterogeneous_settings_and_a_channel_cut_run_on_both_ring_stacks() {
+        use super::super::{
+            app::ApplicationChoice,
+            channel_cut,
+            hetero::{self, Settings, VerifyDelayPlan},
+        };
+        use commonware_consensus::types::{TermLength, ViewDelta};
+        use commonware_consensus_fuzz_core::{
+            channel_cut::{ChannelCutMode, ChannelCutPlan, ChannelMask, Direction, Scope},
+            fault_envelope::Plans,
+            hetero::{FORWARDING, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, RETENTION, TIMERS},
+            utils::Partition,
+        };
+        use commonware_utils::NZU32;
+
+        let decoded = decode(&fixed_inputs(3).last().expect("three inputs"));
+        let input = RingDisrupterInput {
+            bytes: decoded.bytes,
+            base: MarshalDisrupterInput {
+                required_containers: 3,
+                term_length: TermLength::new(NZU32!(2)),
+                optimistic_views: ViewDelta::zero(),
+                handoff: Handoff::Wait,
+                application: ApplicationChoice::AlwaysAccept,
+                degraded_network: false,
+                partition: Partition::Connected,
+                ..decoded.base
+            },
+        };
+        let settings = Settings {
+            hetero: HeteroPlan::new(
+                HeteroMode::LivenessSafe,
+                LOOKAHEAD | TIMERS | RETENTION | FORWARDING,
+                Pattern::AllDistinct,
+                1,
+            ),
+            verify_delay: VerifyDelayPlan::slow(&[1, 2], 150, 3),
+        };
+        let plan = ChannelCutPlan::from_marshal_parts(
+            ChannelCutMode::Temporary,
+            ChannelMask::select_marshal(31),
+            Direction::Inbound,
+            Scope::SingleHonest,
+            0,
+        );
+        let _settings = hetero::seams::force(settings);
+        let _forced = channel_cut::seams::force(plan);
+        for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
+            let report = match marshal {
+                MarshalChoice::Deferred => {
+                    run_standard_disrupter_ring_compound::<Mock, DeferredMarshal>(marshal, envelope)
+                }
+                MarshalChoice::Inline => {
+                    run_standard_disrupter_ring_compound::<Mock, InlineMarshal>(marshal, envelope)
+                }
+            };
+            assert_eq!(report.channel_cut, plan, "{marshal:?}: {report}");
+            assert_eq!(
+                (report.hetero, report.verify_delay),
+                (settings.hetero, settings.verify_delay),
+                "{marshal:?}: {report}"
             );
         }
     }
