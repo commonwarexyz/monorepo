@@ -234,14 +234,14 @@ The VRF scheme rotates its leader every view (effective term length 1, no lookah
 - **The generic wrappers are separate:** `impl<'a, I: Arbitrary<'a>> Arbitrary<'a>` for `Clogged<I>`, `Slowed<I>` and `FaultEnvelope<I>` reads its plan from the input's tail (`PLAN_TAIL_BYTES`), with `MAX_RAW_BYTES`, the minimum-size checks and `size_hint`, and serves `Clogged<[u8; 4]>`, `FaultEnvelope<u32>` (`clogged_decodes_inner_unchanged`), Marshal, Ring and Glue.
 - Constructors: `Clogged::new(inner, plan)`, `Slowed::new(inner, plan)` (like `FaultEnvelope::new`, `core/src/fault_envelope.rs`) and `Plans::from_slot(slot: [u8; 16])`.
 - `ClogExt` (`clog`, `twins_campaign_clog`): `ClogPlan::draw_some(&slot)` on non-empty inputs (`empty_baseline()` on `&[]`).
-- `SlowExt` (`slow`): `SlowPlan::draw(&slot)` on non-empty inputs (`empty_baseline()` on `&[]`; a non-empty input may yield class 0 everywhere and no spells, as `SlowPlan::draw` does).
+- `SlowExt` (`slow`): `SlowPlan::draw(&slot)` on non-empty inputs (`empty_baseline()` on `&[]`; a non-empty input may yield class 0 everywhere and no spells, as `SlowPlan::draw` does). The runner takes `SlowExt::plan_for(n)` for its committee of `n`: that plan for four validators and for the empty baseline, `SlowPlan::draw_for(n, &slot)` otherwise (`simplex/src/inputs.rs`, `slowed`).
 - `CompoundExt` (`compound`): `Plans::from_slot(slot)`, with fixed non-panicking array slices over `slot: [u8; 16]`:
   - `axes_mask = 1 + (slot[0] % 7)` (a non-empty 3-bit mask over `{CLOG = 1, SLOW = 2, THIRD = 4}`);
   - `&slot[1..6]` (5 B), the clog sub-slot: `ClogPlan::draw_some` when the `CLOG` bit is set;
   - `&slot[6..11]` (5 B), the slow sub-slot: `SlowPlan::draw` when the `SLOW` bit is set;
   - `&slot[11..16]` (5 B), the third sub-slot: the cut or crash stream when the `THIRD` bit is set.
 
-  Mutating bytes inside a sub-slot never changes `axes_mask` or another fault axis.
+  Mutating bytes inside a sub-slot never changes `axes_mask` or another fault axis. The runner takes `CompoundExt::plans_for(n)` for its committee of `n`: those plans for four validators and for the empty baseline, `Plans::from_slot_for(n, slot)` otherwise, which reads the same sub-slots and draws the slow plan with `SlowPlan::draw_for(n, ..)` (`simplex/src/inputs.rs`, `enveloped`).
 - `RUNTIME_TAPE` starts at `PREFIX_LEN` (byte 20 for `twins_campaign_clog`, byte 32 for `clog`, `slow` and `compound`) and never overlaps the 16-byte plan extension.
 
 ### 3.12 Config Extension `KnobsExt` (`LEN = 4 B`, `FALLBACK_TAG = 0x1e`): the Standard targets, `clog`, `slow`, `compound`, `attributable_n7_audit` and `chaos`

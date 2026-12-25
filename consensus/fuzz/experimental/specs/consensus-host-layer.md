@@ -55,8 +55,13 @@ through `clog::wrap` as in `setup_network`), and links every pair with
 `default_link`. It attaches no clog, slow, gray-failure or rollback plan. A
 clog hold must exist before a receiver is wrapped, and `start` wraps every
 first receiver before it returns, so a hold attached after `start` reaches only
-the receivers that restarts register later. The first target that needs clogs
-adds a step between the network start and the first registration.
+the receivers that restarts register later. `Cluster::start_with_hook` takes a
+hook that runs on the simulator host's root context, with the validators' keys,
+after the network starts and before the first registration and link: a clog
+plan, slow links or a pair hold attached there reaches every receiver the
+cluster wraps and every link it installs, at the start and after each restart
+and `relink` (`a_hook_reaches_the_first_and_the_restarted_channels`). `start`
+is `start_with_hook` with a hook that does nothing.
 
 A reporter that a validator's restart keeps must live on the simulator host:
 the mock reporter samples the context it was created with, and a crashed host's
@@ -297,7 +302,8 @@ the auditor state.
 | `validator_hosts_have_distinct_addresses_apart_from_the_simulator`, `crash_classes_have_their_documented_odds`, `drawn_plans_stay_within_their_bounds`, `joined_metrics_keep_each_hosts_samples` | Pure |
 | `a_crash_keeps_what_the_hosts_plan_allows_and_nothing_else` | Pure, a scripted storage program with no timing: under clean, whole, prefix and subset plans the synced block survives, the tail holds only the unsynced write's bytes or zeros, a prefix tail is unbroken, the crash image equals what the restarted host reads, and the other host's storage is unchanged; each holds for every draw of the runtime |
 | `a_restart_arms_the_next_plan` | Pure, a scripted program with no timing: the armed write policy matches the drawn plan at start and after a restart |
-| `a_barrier_run_replays_exactly`, `a_validator_restart_replays_exactly` | Repeatability |
+| `a_hook_reaches_the_first_and_the_restarted_channels` | Hook control, a probe run with no engines, driven by events rather than times: a slow plan attached in the hook gives the initial links their classes, and a clog plan attached there holds a probe to the held validator before its crash and another after its restart, until the release hands the second probe to the restarted incarnation |
+| `a_barrier_run_replays_exactly`, `a_validator_restart_replays_exactly`, `a_hooked_run_replays_exactly` | Repeatability |
 | `validators_crash_and_restart_on_their_hosts` | No-panic smoke: four Simplex engines, suspended syncs, two crash and restart cycles of one validator under drawn plans, journal judged on the restarted host each time, engine rebuilt, joined metrics read for every validator |
 
 ## Cost

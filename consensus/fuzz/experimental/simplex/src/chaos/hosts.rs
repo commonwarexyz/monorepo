@@ -293,7 +293,11 @@ fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCr
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
-    let executor = deterministic::Runner::new(deterministic::Config::new().with_rng(rng));
+    let executor = deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_rng(rng)
+            .with_timeout(Some(runner::runtime_deadline(steps, &input.knobs))),
+    );
     let crash_plans = FuzzRng::new(
         input
             .runtime_tape()

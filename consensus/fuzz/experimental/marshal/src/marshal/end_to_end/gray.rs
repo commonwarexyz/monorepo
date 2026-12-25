@@ -399,6 +399,7 @@ pub(crate) mod tests {
         pattern: Pattern,
     ) -> GrayFailurePlan {
         GrayFailurePlan {
+            nodes: gray_failure::NODES,
             victim,
             kind,
             direction,
