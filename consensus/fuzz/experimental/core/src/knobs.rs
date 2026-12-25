@@ -207,7 +207,10 @@ const fn budget(budget: u64) -> Option<NonZeroU64> {
 // timeouts.
 const LEADER_TIMEOUT: Row<Duration> = Row {
     default: ms(1_000),
-    safe: &[ms(250), ms(500), ms(2_000)],
+    // Above the time the slow certifiers need to certify a whole term, about
+    // 400 ms at the longest term: a waiting or staged handoff holds the
+    // term-start vote of a slow incoming leader until then.
+    safe: &[ms(500), ms(2_000)],
     // Below the 20 ms a proposal needs to reach a follower, and far above it.
     aggressive: &[ms(20), ms(5_000)],
 };
@@ -826,7 +829,7 @@ mod tests {
     fn the_knob_vector_names_the_class_and_the_changed_knobs() {
         assert_eq!(KnobPlan::DEFAULT.to_string(), "knobs=default");
         let safe = KnobPlan::DEFAULT
-            .with(Knob::LeaderTimeout, Pick::Safe(1))
+            .with(Knob::LeaderTimeout, Pick::Safe(0))
             .with(Knob::ViewRetention, Pick::Safe(0));
         assert_eq!(
             safe.to_string(),
