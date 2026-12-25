@@ -1320,6 +1320,7 @@ async fn blackout_phase<P: Simplex>(
     }
     let mut checker = Checker::new();
     check_safety::<P>(
+        base.configuration,
         &mut checker,
         &live_reporters,
         term_length,

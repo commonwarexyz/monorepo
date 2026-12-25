@@ -74,8 +74,8 @@ use commonware_consensus::{
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    CertifyChoice, EngineSettings, FUZZ_LOG_ENV, ManagedValidator, N4F0C4, PublicKeyOf, bounds,
-    build_validator_with_settings, clog, congestion, journaled_votes,
+    CertifyChoice, Configuration, EngineSettings, FUZZ_LOG_ENV, ManagedValidator, N4F0C4,
+    PublicKeyOf, bounds, build_validator_with_settings, clog, congestion, journaled_votes,
     knobs::KnobPlan,
     progress,
     simplex::Simplex,
@@ -854,7 +854,9 @@ fn finalize_votes<P: Simplex>(reporters: &[ChaosSummary<P>]) -> Vec<(u64, Sha256
 /// boundary. Every other check of [`check_safety`] reads only append-only data
 /// (the audit logs, the vote, fault and leader maps, the invalid-report
 /// counters), so it still sees every event when it runs at episode end.
+/// `configuration` is the run's committee.
 fn check_overwritable_state<P: Simplex>(
+    configuration: Configuration,
     reporters: &[ChaosReporter<P>],
     term_length: TermLength,
     optimistic_views: ViewDelta,
@@ -864,7 +866,12 @@ fn check_overwritable_state<P: Simplex>(
         .iter()
         .map(|reporter| reporter.inner().clone())
         .collect();
-    invariants::check::<P>(N4F0C4, term_length, optimistic_views, summaries.as_slice());
+    invariants::check::<P>(
+        configuration,
+        term_length,
+        optimistic_views,
+        summaries.as_slice(),
+    );
     invariants::check_vote_invariants(
         0,
         P::elector(term_length, optimistic_views),
@@ -876,10 +883,12 @@ fn check_overwritable_state<P: Simplex>(
     );
 }
 
-/// Run the full safety suite over the honest reporters. The Byzantine set is
-/// EMPTY: every node is honest and restarts are durable, so any conflicting
-/// finalization, equivocation, fault evidence, or invalid report is a finding.
+/// Run the full safety suite over the honest reporters of a run of
+/// `configuration`. The Byzantine set is EMPTY: every node is honest and
+/// restarts are durable, so any conflicting finalization, equivocation, fault
+/// evidence, or invalid report is a finding.
 pub(crate) fn check_safety<P: Simplex>(
+    configuration: Configuration,
     checker: &mut Checker,
     reporters: &[ChaosReporter<P>],
     term_length: TermLength,
@@ -887,6 +896,7 @@ pub(crate) fn check_safety<P: Simplex>(
     handoff: Handoff<()>,
 ) {
     check_safety_at::<P>(
+        configuration,
         checker,
         reporters,
         term_length,
@@ -909,6 +919,7 @@ fn record_stop<P: Simplex>(stops: &mut [Vec<usize>], reporters: &[ChaosReporter<
 /// ([`invariants::check_at_stops`]). `stops[i]` lists reporter `i`'s audit-log
 /// length at each stop point ([`record_stop`]).
 fn check_safety_at<P: Simplex>(
+    configuration: Configuration,
     checker: &mut Checker,
     reporters: &[ChaosReporter<P>],
     term_length: TermLength,
@@ -919,10 +930,8 @@ fn check_safety_at<P: Simplex>(
     // Audit-history invariants plus the basic replica-state suite over the
     // lossless per-node event logs. The logs live in the retained reporters,
     // so they hold every event, including those of a node that is down.
-    // The chaos runner pins `input.configuration = N4F0C4` before spawning,
-    // so the safety suite always judges that configuration.
     invariants::check_at_stops::<P, _, _>(
-        commonware_consensus_fuzz_core::N4F0C4,
+        configuration,
         term_length,
         optimistic_views,
         reporters,
@@ -1018,6 +1027,7 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
         seams::plant_foreign_proposal::<P>(&reporters[0]);
     }
     check_overwritable_state::<P>(
+        input.configuration,
         reporters,
         P::effective_term_length(input.term_length),
         input.optimistic_views,
@@ -1356,6 +1366,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
                 // Safety first: a violation the logs already hold is reported
                 // instead of the liveness failure.
                 check_safety_at::<P>(
+                    input.configuration,
                     &mut Checker::new(),
                     &reporters,
                     term_length,
@@ -1420,6 +1431,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     }
     clock.drain();
     check_safety_at::<P>(
+        input.configuration,
         &mut Checker::new(),
         &reporters,
         term_length,
