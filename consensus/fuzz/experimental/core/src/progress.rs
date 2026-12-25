@@ -21,11 +21,18 @@
 //! A runner sets its runtime deadline at least [`DEADLINE_MARGIN`] after the
 //! end of its last window, so this failure comes before the runtime's own
 //! `runtime timeout`.
+//!
+//! [`run_three_phase`] runs the lifecycle of a run with a GST through a
+//! [`ThreePhaseDriver`]: the fault phase, the heal and the progress gate after
+//! it, then the end-of-run safety checks. It records the run's liveness verdict
+//! in [`crate::reach`] and reads progress for a stall only on a miss under
+//! [`HealMode::Progress`]. Under [`HealMode::SafetyOnly`] the wait after the
+//! heal lasts at most the driver's safety tail ([`effective_window`]).
 
 use crate::{
     clog,
     fault_budget::{self, Fault},
-    gray_failure, rollback, slow, state_bounds,
+    gray_failure, reach, rollback, slow, state_bounds,
     utils::{BaselineTopology, apply_partition_over_topology},
 };
 use commonware_macros::select;
@@ -41,6 +48,64 @@ use std::{
 /// How much later than the end of its last progress window the runtime of a
 /// run times out, so that the named failure of [`wait`] comes first.
 pub const DEADLINE_MARGIN: Duration = Duration::from_secs(60);
+
+/// The longest a run that checks safety only waits after its heal, when its
+/// driver gives no shorter tail ([`effective_window`]). It equals
+/// [`crate::MAX_SLEEP_DURATION`] and outlasts the 10 s prune window of the
+/// multi-epoch Marshal runner.
+pub const SAFETY_TAIL_WINDOW: Duration = Duration::from_secs(15);
+
+/// How long [`await_pre_heal_messages`] waits for the honest nodes to read
+/// every message the network delivered to them before the heal
+/// ([`clog::drain`]) before it fails the run as blind.
+pub const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
+
+/// How long [`await_pre_heal_messages`] waits, once the honest nodes have read
+/// every message sent before the heal, for them to act on what they read. An
+/// engine finalizes within a few runtime cycles of reading what completes a
+/// view.
+pub const PROCESSING_ALLOWANCE: Duration = Duration::from_millis(100);
+
+/// The window of the progress wait of a run in `mode`: `progress_window` under
+/// [`HealMode::Progress`], and at most `safety_tail` under
+/// [`HealMode::SafetyOnly`], whose wait never fails.
+pub fn effective_window(
+    mode: HealMode,
+    progress_window: Duration,
+    safety_tail: Duration,
+) -> Duration {
+    match mode {
+        HealMode::Progress => progress_window,
+        HealMode::SafetyOnly => progress_window.min(safety_tail),
+    }
+}
+
+/// Waits until the messages sent before a heal have reached the honest nodes
+/// `honest` and been acted on, so the progress a runner reads next counts
+/// them: until each has crossed its link (`in_flight`, the longest a message
+/// sent before the heal takes), until each of those nodes has read every
+/// message the network delivered to it by then ([`clog::drain`]: in a clog's
+/// queue, its receivers' pacing queue or the network's receiver), and then
+/// [`PROCESSING_ALLOWANCE`] more.
+///
+/// # Panics
+///
+/// With `failure_prefix` when a node has not read those messages within
+/// [`CLOG_DRAIN_BOUND`]: the run cannot read fresh baselines.
+pub async fn await_pre_heal_messages<K: Array>(
+    context: &deterministic::Context,
+    honest: &[K],
+    in_flight: Duration,
+    failure_prefix: &str,
+) {
+    context.sleep(in_flight).await;
+    if !clog::drain(context, honest, CLOG_DRAIN_BOUND).await {
+        panic!(
+            "{failure_prefix}: an honest node left messages delivered before the heal unread for {CLOG_DRAIN_BOUND:?}"
+        );
+    }
+    context.sleep(PROCESSING_ALLOWANCE).await;
+}
 
 /// How a heal ends the network faults of a run, and whether the progress wait
 /// after it may fail.
@@ -389,6 +454,259 @@ pub fn voter_gauges(metrics: &str, engines: &[(usize, state_bounds::Node)]) -> S
     text
 }
 
+/// How the fault phase of a run ended ([`ThreePhaseDriver::run_fault_phase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultPhaseOutcome {
+    /// The faults reached GST, or ended early as the run's schedule allows:
+    /// [`run_three_phase`] heals the network ([`heal`]) and the progress gate
+    /// counts from the end of the heal.
+    Heal,
+    /// The run has no GST: it skips the heal and its progress gate counts from
+    /// `since`.
+    Connected { since: SystemTime },
+    /// Every watched node reached its target during the fault phase: the run
+    /// releases its clogs, skips the heal and the progress gate, and checks
+    /// safety.
+    CompletedBeforeGst,
+}
+
+/// The progress gate a driver plans after the heal, from baselines it reads
+/// then ([`ThreePhaseDriver::plan_post_gst`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostGstPlan {
+    /// Wait for `watches` within [`effective_window`] of `progress_window` and
+    /// `safety_tail` under the run's mode.
+    Wait {
+        watches: Vec<Watch>,
+        progress_window: Duration,
+        safety_tail: Duration,
+    },
+    /// Every watched node is already at its ceiling, so the gate measures
+    /// nothing and is skipped.
+    Unmeasured,
+}
+
+/// How the lifecycle of [`run_three_phase`] went, for the hooks that follow
+/// the progress gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineOutcome {
+    /// The run's mode.
+    pub mode: HealMode,
+    /// When the heal ended, for a run that healed.
+    pub healed_at: Option<SystemTime>,
+    /// Whether the progress gate passed: `None` when no gate ran, `Some(false)`
+    /// for a miss under [`HealMode::SafetyOnly`] or a stall the driver
+    /// excused.
+    pub gate_reached: Option<bool>,
+    /// Whether the plan measured nothing ([`PostGstPlan::Unmeasured`]).
+    pub unmeasured: bool,
+}
+
+/// The harness side of [`run_three_phase`]: the run's fault phase, its
+/// progress metric and its safety checks. Every method is called at most once
+/// per run, except [`ThreePhaseDriver::current_progress`], called once per
+/// watched node on a stall.
+pub trait ThreePhaseDriver {
+    /// The participants' key.
+    type Key: Array;
+    /// What the run returns.
+    type EndResult;
+
+    /// Whether the run checks progress after its heal.
+    fn mode(&self) -> HealMode;
+
+    /// The topology [`heal`] restores.
+    fn baseline(&self) -> BaselineTopology;
+
+    /// The start of the failure message of a stall, after a heal (`healed`) or
+    /// on a run without one.
+    fn failure_prefix(&self, healed: bool) -> &'static str;
+
+    /// The phase's name in the failure message of a stall.
+    fn gate_name(&self, healed: bool) -> &'static str {
+        if healed { "post-gst" } else { "connected" }
+    }
+
+    /// Runs the run's faults until GST or until they end early, and lifts the
+    /// temporary faults that [`heal`] does not end.
+    fn run_fault_phase(
+        &mut self,
+        context: &deterministic::Context,
+    ) -> impl Future<Output = FaultPhaseOutcome>;
+
+    /// Runs right after the heal that ended at `healed_at`, before
+    /// [`ThreePhaseDriver::plan_post_gst`] reads baselines.
+    fn after_heal(
+        &mut self,
+        _context: &deterministic::Context,
+        _healed_at: SystemTime,
+    ) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+
+    /// Reads the watched nodes' baselines and plans the progress gate; a run
+    /// that healed passes when the heal ended.
+    fn plan_post_gst(
+        &mut self,
+        context: &deterministic::Context,
+        healed_at: Option<SystemTime>,
+    ) -> impl Future<Output = PostGstPlan>;
+
+    /// Waits until every watch of `watches` reaches its target, or until
+    /// `phase` ends, and returns whether the watches reached their targets.
+    fn wait_gate(
+        &mut self,
+        context: &deterministic::Context,
+        phase: &Phase<'_>,
+        watches: &[Watch],
+    ) -> impl Future<Output = bool>;
+
+    /// The progress of `node` now.
+    fn current_progress(&mut self, node: usize) -> impl Future<Output = u64>;
+
+    /// The run's state for the failure message of `stall` (each item starting
+    /// with a space), or `None` to excuse the stall.
+    fn on_stall(&mut self, context: &deterministic::Context, stall: &Stall<'_>) -> Option<String>;
+
+    /// Runs once the progress gate is done, skipped or passed; `phase` is the
+    /// gate's phase when one ran.
+    fn after_gate(
+        &mut self,
+        _context: &deterministic::Context,
+        _phase: Option<&Phase<'_>>,
+        _outcome: PipelineOutcome,
+    ) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+
+    /// Checks the run's safety at its end and returns its result.
+    fn check_safety(
+        self,
+        context: &deterministic::Context,
+        outcome: PipelineOutcome,
+    ) -> impl Future<Output = Self::EndResult>;
+}
+
+/// Runs the lifecycle of a run with a GST through `driver`:
+///
+/// 1. Records [`reach::labels::oracle::LIVENESS_SAFETY_ONLY`] for a run under
+///    [`HealMode::SafetyOnly`].
+/// 2. Runs the fault phase. A run whose watched nodes completed during it
+///    records [`reach::labels::oracle::LIVENESS_CHECKED`] under
+///    [`HealMode::Progress`], releases its clogs ([`clog::release_all`]) and
+///    goes to the end-of-run checks. A run that reached GST heals over the
+///    driver's baseline ([`heal`]) and calls the driver's `after_heal`; its
+///    gate counts from the end of the heal. A connected run skips the heal.
+/// 3. Plans the progress gate. A plan that measures nothing records
+///    [`reach::labels::oracle::LIVENESS_UNMEASURED`] under
+///    [`HealMode::Progress`]. Otherwise the gate waits within
+///    [`effective_window`]; a miss under [`HealMode::Progress`] reads each
+///    watched node's progress and asks the driver's `on_stall`, then panics as
+///    [`conclude`] does, unless the driver excuses the stall. Under
+///    [`HealMode::Progress`] it records
+///    [`reach::labels::oracle::LIVENESS_CHECKED`] for a pass and
+///    [`reach::labels::oracle::LIVENESS_SAFETY_ONLY`] for an excused stall.
+/// 4. Calls the driver's `after_gate`, then returns its end-of-run checks.
+///
+/// A gate that passes, and every gate under [`HealMode::SafetyOnly`], reads no
+/// progress and calls no `on_stall`, so it adds no runtime event to the run.
+///
+/// # Panics
+///
+/// As [`conclude`], on a stall under [`HealMode::Progress`] that the driver
+/// does not excuse.
+pub async fn run_three_phase<D: ThreePhaseDriver>(
+    context: &deterministic::Context,
+    oracle: &Oracle<D::Key, deterministic::Context>,
+    participants: &[D::Key],
+    mut driver: D,
+) -> D::EndResult {
+    let mode = driver.mode();
+    if mode == HealMode::SafetyOnly {
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
+    let (healed_at, since) = match driver.run_fault_phase(context).await {
+        FaultPhaseOutcome::CompletedBeforeGst => {
+            if mode == HealMode::Progress {
+                reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+            }
+            clog::release_all().await;
+            let outcome = PipelineOutcome {
+                mode,
+                healed_at: None,
+                gate_reached: None,
+                unmeasured: false,
+            };
+            driver.after_gate(context, None, outcome).await;
+            return driver.check_safety(context, outcome).await;
+        }
+        FaultPhaseOutcome::Heal => {
+            heal(oracle, participants, &driver.baseline(), mode).await;
+            let healed_at = context.current();
+            driver.after_heal(context, healed_at).await;
+            (Some(healed_at), healed_at)
+        }
+        FaultPhaseOutcome::Connected { since } => (None, since),
+    };
+    let healed = healed_at.is_some();
+    let outcome = match driver.plan_post_gst(context, healed_at).await {
+        PostGstPlan::Unmeasured => {
+            if mode == HealMode::Progress {
+                reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
+            }
+            let outcome = PipelineOutcome {
+                mode,
+                healed_at,
+                gate_reached: None,
+                unmeasured: true,
+            };
+            driver.after_gate(context, None, outcome).await;
+            outcome
+        }
+        PostGstPlan::Wait {
+            watches,
+            progress_window,
+            safety_tail,
+        } => {
+            let phase = Phase {
+                failure: driver.failure_prefix(healed),
+                name: driver.gate_name(healed),
+                since,
+                window: effective_window(mode, progress_window, safety_tail),
+                mode,
+            };
+            let reached = driver.wait_gate(context, &phase, &watches).await;
+            let passed = if reached || mode == HealMode::SafetyOnly {
+                reached
+            } else {
+                let mut now = Vec::with_capacity(watches.len());
+                for watch in &watches {
+                    now.push(driver.current_progress(watch.node).await);
+                }
+                judge(&phase, &watches, now, |stall| {
+                    driver.on_stall(context, stall)
+                })
+            };
+            if mode == HealMode::Progress {
+                reach::record(if passed {
+                    reach::labels::oracle::LIVENESS_CHECKED
+                } else {
+                    reach::labels::oracle::LIVENESS_SAFETY_ONLY
+                });
+            }
+            let outcome = PipelineOutcome {
+                mode,
+                healed_at,
+                gate_reached: Some(passed),
+                unmeasured: false,
+            };
+            driver.after_gate(context, Some(&phase), outcome).await;
+            outcome
+        }
+    };
+    driver.check_safety(context, outcome).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,7 +720,467 @@ mod tests {
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_p2p::simulated::Link;
     use commonware_runtime::{Runner as _, Supervisor as _};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::{
+        cell::RefCell,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    #[test]
+    fn effective_window_caps_only_safety_only_runs() {
+        let long = Duration::from_secs(360);
+        let tail = Duration::from_secs(15);
+        assert_eq!(effective_window(HealMode::Progress, long, tail), long);
+        assert_eq!(effective_window(HealMode::SafetyOnly, long, tail), tail);
+        assert_eq!(effective_window(HealMode::SafetyOnly, tail, long), tail);
+        assert_eq!(
+            effective_window(HealMode::Progress, Duration::from_secs(3), tail),
+            Duration::from_secs(3)
+        );
+    }
+
+    /// The key of the mock driver's network.
+    type Key = crate::PublicKeyOf<SimplexCertificateMock>;
+
+    /// What a [`Mock`] driver saw, in order.
+    #[derive(Debug, Default)]
+    struct Saw {
+        /// The driver methods called, in order.
+        calls: Vec<&'static str>,
+        /// The `healed_at` that `after_heal` and `plan_post_gst` got.
+        healed_at: Vec<Option<SystemTime>>,
+        /// The gate's failure, name, start and window, when a gate ran.
+        phase: Option<(String, String, SystemTime, Duration)>,
+        /// The nodes `current_progress` read.
+        read: Vec<usize>,
+        /// The missed nodes and the node text `on_stall` got.
+        stall: Option<(Vec<usize>, String)>,
+        /// The name of the phase `after_gate` got, and the outcome.
+        after_gate: Option<(Option<String>, PipelineOutcome)>,
+        /// The outcome `check_safety` got.
+        checked: Option<PipelineOutcome>,
+        /// When the fault phase ended.
+        faults_end: Option<SystemTime>,
+    }
+
+    /// A driver whose fault phase ends with `fault`, whose plan is `plan` and
+    /// whose gate returns `reached`; it excuses a stall when `excuse`.
+    struct Mock {
+        mode: HealMode,
+        fault: FaultPhaseOutcome,
+        plan: PostGstPlan,
+        reached: bool,
+        excuse: bool,
+        seen: RefCell<Saw>,
+    }
+
+    impl Mock {
+        fn new(mode: HealMode, fault: FaultPhaseOutcome, plan: PostGstPlan, reached: bool) -> Self {
+            Self {
+                mode,
+                fault,
+                plan,
+                reached,
+                excuse: false,
+                seen: RefCell::new(Saw::default()),
+            }
+        }
+
+        fn call(&self, name: &'static str) {
+            self.seen.borrow_mut().calls.push(name);
+        }
+    }
+
+    impl ThreePhaseDriver for Mock {
+        type Key = Key;
+        type EndResult = Saw;
+
+        fn mode(&self) -> HealMode {
+            self.mode
+        }
+
+        fn baseline(&self) -> BaselineTopology {
+            self.call("baseline");
+            BaselineTopology::full_mesh(4, &default_link())
+        }
+
+        fn failure_prefix(&self, healed: bool) -> &'static str {
+            if healed {
+                "mock: no progress after GST"
+            } else {
+                "mock: no progress"
+            }
+        }
+
+        async fn run_fault_phase(&mut self, context: &deterministic::Context) -> FaultPhaseOutcome {
+            self.call("run_fault_phase");
+            context.sleep(Duration::from_secs(2)).await;
+            self.seen.borrow_mut().faults_end = Some(context.current());
+            self.fault
+        }
+
+        async fn after_heal(&mut self, _context: &deterministic::Context, healed_at: SystemTime) {
+            self.call("after_heal");
+            self.seen.borrow_mut().healed_at.push(Some(healed_at));
+        }
+
+        async fn plan_post_gst(
+            &mut self,
+            _context: &deterministic::Context,
+            healed_at: Option<SystemTime>,
+        ) -> PostGstPlan {
+            self.call("plan_post_gst");
+            self.seen.borrow_mut().healed_at.push(healed_at);
+            self.plan.clone()
+        }
+
+        async fn wait_gate(
+            &mut self,
+            _context: &deterministic::Context,
+            phase: &Phase<'_>,
+            _watches: &[Watch],
+        ) -> bool {
+            self.call("wait_gate");
+            self.seen.borrow_mut().phase = Some((
+                phase.failure.to_owned(),
+                phase.name.to_owned(),
+                phase.since,
+                phase.window,
+            ));
+            self.reached
+        }
+
+        async fn current_progress(&mut self, node: usize) -> u64 {
+            self.call("current_progress");
+            self.seen.borrow_mut().read.push(node);
+            u64::try_from(node).unwrap()
+        }
+
+        fn on_stall(
+            &mut self,
+            _context: &deterministic::Context,
+            stall: &Stall<'_>,
+        ) -> Option<String> {
+            self.call("on_stall");
+            self.seen.borrow_mut().stall = Some((stall.missed.clone(), stall.nodes.clone()));
+            (!self.excuse).then(|| " mock=state".to_owned())
+        }
+
+        async fn after_gate(
+            &mut self,
+            _context: &deterministic::Context,
+            phase: Option<&Phase<'_>>,
+            outcome: PipelineOutcome,
+        ) {
+            self.call("after_gate");
+            let name = phase.map(|phase| phase.name.to_owned());
+            self.seen.borrow_mut().after_gate = Some((name, outcome));
+        }
+
+        async fn check_safety(
+            self,
+            _context: &deterministic::Context,
+            outcome: PipelineOutcome,
+        ) -> Saw {
+            self.call("check_safety");
+            let mut seen = self.seen.into_inner();
+            seen.checked = Some(outcome);
+            seen
+        }
+    }
+
+    /// The oracle labels a run recorded.
+    type Labels = [u64; 3];
+
+    /// Runs `driver` through [`run_three_phase`] over a connected four-node
+    /// network, and returns what it saw and the liveness labels the run
+    /// recorded (checked, safety-only, unmeasured).
+    fn run_mock(driver: Mock) -> (Saw, Labels) {
+        reach::reset();
+        let seen = deterministic::Runner::seeded(1).start(|mut context| async move {
+            let baseline = BaselineTopology::full_mesh(4, &default_link());
+            let (oracle, participants, _, _registrations) =
+                setup_baseline_network::<SimplexCertificateMock>(&mut context, N4F1C3, &baseline)
+                    .await;
+            run_three_phase(&context, &oracle, &participants, driver).await
+        });
+        let labels = [
+            reach::count(reach::labels::oracle::LIVENESS_CHECKED),
+            reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY),
+            reach::count(reach::labels::oracle::LIVENESS_UNMEASURED),
+        ];
+        (seen, labels)
+    }
+
+    /// A plan of one watch, node 2 from 1 to 5, with a 360 s window and a
+    /// 15 s safety tail.
+    fn one_watch() -> PostGstPlan {
+        PostGstPlan::Wait {
+            watches: vec![Watch {
+                node: 2,
+                baseline: 1,
+                target: 5,
+            }],
+            progress_window: Duration::from_secs(360),
+            safety_tail: SAFETY_TAIL_WINDOW,
+        }
+    }
+
+    #[test]
+    fn a_run_completed_before_gst_skips_the_heal_and_the_gate() {
+        for (mode, labels) in [
+            (HealMode::Progress, [1, 0, 0]),
+            (HealMode::SafetyOnly, [0, 1, 0]),
+        ] {
+            let driver = Mock::new(
+                mode,
+                FaultPhaseOutcome::CompletedBeforeGst,
+                one_watch(),
+                true,
+            );
+            let (seen, recorded) = run_mock(driver);
+            assert_eq!(
+                seen.calls,
+                ["run_fault_phase", "after_gate", "check_safety"],
+                "{mode:?}"
+            );
+            let outcome = PipelineOutcome {
+                mode,
+                healed_at: None,
+                gate_reached: None,
+                unmeasured: false,
+            };
+            assert_eq!(seen.after_gate, Some((None, outcome)));
+            assert_eq!(seen.checked, Some(outcome));
+            assert_eq!(recorded, labels, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_connected_run_skips_the_heal_and_waits_from_its_start() {
+        let since = SystemTime::UNIX_EPOCH + Duration::from_millis(1234);
+        let driver = Mock::new(
+            HealMode::Progress,
+            FaultPhaseOutcome::Connected { since },
+            one_watch(),
+            true,
+        );
+        let (seen, labels) = run_mock(driver);
+        assert_eq!(
+            seen.calls,
+            [
+                "run_fault_phase",
+                "plan_post_gst",
+                "wait_gate",
+                "after_gate",
+                "check_safety"
+            ]
+        );
+        assert_eq!(seen.healed_at, [None]);
+        assert_eq!(
+            seen.phase,
+            Some((
+                "mock: no progress".to_owned(),
+                "connected".to_owned(),
+                since,
+                Duration::from_secs(360)
+            ))
+        );
+        let outcome = PipelineOutcome {
+            mode: HealMode::Progress,
+            healed_at: None,
+            gate_reached: Some(true),
+            unmeasured: false,
+        };
+        assert_eq!(
+            seen.after_gate,
+            Some((Some("connected".to_owned()), outcome))
+        );
+        assert_eq!(seen.checked, Some(outcome));
+        assert_eq!(labels, [1, 0, 0]);
+    }
+
+    #[test]
+    fn an_unmeasured_plan_heals_skips_the_gate_and_records_unmeasured_once() {
+        for (mode, labels) in [
+            (HealMode::Progress, [0, 0, 1]),
+            (HealMode::SafetyOnly, [0, 1, 0]),
+        ] {
+            let driver = Mock::new(mode, FaultPhaseOutcome::Heal, PostGstPlan::Unmeasured, true);
+            let (seen, recorded) = run_mock(driver);
+            assert_eq!(
+                seen.calls,
+                [
+                    "run_fault_phase",
+                    "baseline",
+                    "after_heal",
+                    "plan_post_gst",
+                    "after_gate",
+                    "check_safety"
+                ],
+                "{mode:?}"
+            );
+            let healed_at = seen.healed_at[0];
+            assert!(healed_at.is_some());
+            assert_eq!(seen.healed_at, [healed_at, healed_at]);
+            let outcome = PipelineOutcome {
+                mode,
+                healed_at,
+                gate_reached: None,
+                unmeasured: true,
+            };
+            assert_eq!(seen.after_gate, Some((None, outcome)));
+            assert_eq!(seen.checked, Some(outcome));
+            assert_eq!(recorded, labels, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_passing_progress_gate_reads_nothing_and_counts_from_the_heal() {
+        let driver = Mock::new(
+            HealMode::Progress,
+            FaultPhaseOutcome::Heal,
+            one_watch(),
+            true,
+        );
+        let (seen, labels) = run_mock(driver);
+        assert_eq!(
+            seen.calls,
+            [
+                "run_fault_phase",
+                "baseline",
+                "after_heal",
+                "plan_post_gst",
+                "wait_gate",
+                "after_gate",
+                "check_safety"
+            ]
+        );
+        let healed_at = seen.healed_at[0].expect("healed");
+        assert!(healed_at >= seen.faults_end.expect("fault phase ended"));
+        assert_eq!(
+            seen.phase,
+            Some((
+                "mock: no progress after GST".to_owned(),
+                "post-gst".to_owned(),
+                healed_at,
+                Duration::from_secs(360)
+            ))
+        );
+        assert!(seen.read.is_empty());
+        assert!(seen.stall.is_none());
+        let outcome = PipelineOutcome {
+            mode: HealMode::Progress,
+            healed_at: Some(healed_at),
+            gate_reached: Some(true),
+            unmeasured: false,
+        };
+        assert_eq!(
+            seen.after_gate,
+            Some((Some("post-gst".to_owned()), outcome))
+        );
+        assert_eq!(seen.checked, Some(outcome));
+        assert_eq!(labels, [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_progress_stall_reads_each_watch_and_names_its_failure() {
+        let plan = PostGstPlan::Wait {
+            watches: vec![
+                Watch {
+                    node: 2,
+                    baseline: 1,
+                    target: 5,
+                },
+                Watch {
+                    node: 3,
+                    baseline: 1,
+                    target: 3,
+                },
+            ],
+            progress_window: Duration::from_secs(360),
+            safety_tail: SAFETY_TAIL_WINDOW,
+        };
+        let driver = Mock::new(HealMode::Progress, FaultPhaseOutcome::Heal, plan, false);
+        let panic = catch_unwind(AssertUnwindSafe(|| run_mock(driver)))
+            .expect_err("the stall must fail the run");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a formatted panic");
+        assert_eq!(
+            message,
+            "mock: no progress after GST within 360s: phase=post-gst; \
+             node2={baseline=1 target=5 current=2} node3={baseline=1 target=3 current=3} mock=state"
+        );
+    }
+
+    #[test]
+    fn an_excused_progress_stall_is_safety_only_and_checks_safety() {
+        let mut driver = Mock::new(
+            HealMode::Progress,
+            FaultPhaseOutcome::Heal,
+            one_watch(),
+            false,
+        );
+        driver.excuse = true;
+        let (seen, labels) = run_mock(driver);
+        assert_eq!(
+            seen.calls,
+            [
+                "run_fault_phase",
+                "baseline",
+                "after_heal",
+                "plan_post_gst",
+                "wait_gate",
+                "current_progress",
+                "on_stall",
+                "after_gate",
+                "check_safety"
+            ]
+        );
+        assert_eq!(seen.read, [2]);
+        assert_eq!(
+            seen.stall,
+            Some((vec![2], " node2={baseline=1 target=5 current=2}".to_owned()))
+        );
+        let outcome = seen.checked.expect("safety checked");
+        assert_eq!(outcome.gate_reached, Some(false));
+        assert_eq!(labels, [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_safety_only_gate_is_capped_at_the_tail_and_reads_nothing() {
+        for reached in [false, true] {
+            let driver = Mock::new(
+                HealMode::SafetyOnly,
+                FaultPhaseOutcome::Heal,
+                one_watch(),
+                reached,
+            );
+            let (seen, labels) = run_mock(driver);
+            assert_eq!(
+                seen.calls,
+                [
+                    "run_fault_phase",
+                    "baseline",
+                    "after_heal",
+                    "plan_post_gst",
+                    "wait_gate",
+                    "after_gate",
+                    "check_safety"
+                ],
+                "reached={reached}"
+            );
+            let (_, _, _, window) = seen.phase.expect("a gate ran");
+            assert_eq!(window, SAFETY_TAIL_WINDOW);
+            assert!(seen.read.is_empty());
+            assert!(seen.stall.is_none());
+            let outcome = seen.checked.expect("safety checked");
+            assert_eq!(outcome.mode, HealMode::SafetyOnly);
+            assert_eq!(outcome.gate_reached, Some(reached));
+            assert_eq!(labels, [0, 1, 0], "reached={reached}");
+        }
+    }
 
     #[test]
     fn fixed_targets_ignore_the_baselines() {
