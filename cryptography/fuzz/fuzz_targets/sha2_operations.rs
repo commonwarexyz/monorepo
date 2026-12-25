@@ -2,22 +2,26 @@
 
 //! Differential fuzzing of `commonware-cryptography-sha2` against the `sha2` crate: SHA-256 and
 //! SHA-512 one-shot, multipart, paired and batched hashing (with overlapping inputs), the
-//! incremental hashers with repeated finalization and `finalize_many`, and the public block
-//! compressors on every emulated SIMD profile and on the dispatched native one.
+//! incremental hashers with repeated finalization and `finalize_many`, the public block
+//! compressors on every emulated SIMD profile and on the dispatched native one, and the crate's
+//! `Hasher` implementations against those of `commonware-cryptography`.
 
 use arbitrary::{Arbitrary, Unstructured};
+use commonware_cryptography_fuzz::hasher::{Check, Differential};
 use commonware_cryptography_sha2::{sha256, sha512};
+use commonware_parallel::{Rayon, mocks::Explorer, rayon::ThreadPoolBuilder};
 use commonware_simd::{
     Neon, Operation, Simd, X86V4C, dispatch,
     emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
 };
-use commonware_utils::{FuzzRng, TestRng};
+use commonware_utils::{FuzzRng, NZUsize, TestRng};
 use libfuzzer_sys::fuzz_target;
 use rand_core::Rng as _;
 use sha2::{
     Digest as _, Sha256, Sha512,
     block_api::{compress256, compress512},
 };
+use std::sync::LazyLock;
 
 const MAX_INPUT_BYTES: usize = 512;
 const STREAM_BYTES: usize = 1024;
@@ -48,6 +52,18 @@ const DIGEST: usize = 32;
 const OPERATION: usize = 56;
 const UPDATE: usize = 65;
 const ORDERED_UPDATE: usize = 97;
+
+/// The sha2 crate's hashers, each checked against the `sha2`-backed one of
+/// `commonware-cryptography`.
+type Sha256Scheme =
+    Differential<commonware_cryptography_sha2::Sha256, commonware_cryptography::Sha256>;
+type Sha512Scheme =
+    Differential<commonware_cryptography_sha2::Sha512, commonware_cryptography::Sha512>;
+
+/// A four-worker explorer that takes every split a hasher offers it. It is built once and reused
+/// across invocations because starting a thread pool is expensive.
+static STRATEGY: LazyLock<Explorer> =
+    LazyLock::new(|| Explorer::parallel(&Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap()));
 
 #[derive(Clone, Copy, Debug)]
 enum Backend {
@@ -101,6 +117,10 @@ enum Scenario {
     Sha512Compress {
         backend: Backend,
     },
+    /// The sha2 crate's SHA-256 `Hasher`.
+    Sha256Scheme(Check<Sha256Scheme>),
+    /// The sha2 crate's SHA-512 `Hasher`.
+    Sha512Scheme(Check<Sha512Scheme>),
 }
 
 #[derive(Debug)]
@@ -232,7 +252,7 @@ impl<'a> Arbitrary<'a> for FuzzInput {
         }
         let mut u = Unstructured::new(&stream);
         let u = &mut u;
-        let scenario = match u.int_in_range(0..=11u8)? {
+        let scenario = match u.int_in_range(0..=13u8)? {
             0 => Scenario::Sha256Hash {
                 len: message_len(u, BLOCK_256, MAX_BLOCKS)?,
             },
@@ -292,9 +312,11 @@ impl<'a> Arbitrary<'a> for FuzzInput {
                     lens
                 },
             },
-            _ => Scenario::Sha512Compress {
+            11 => Scenario::Sha512Compress {
                 backend: backend(u)?,
             },
+            12 => Scenario::Sha256Scheme(u.arbitrary()?),
+            _ => Scenario::Sha512Scheme(u.arbitrary()?),
         };
         Ok(Self {
             scenario,
@@ -648,6 +670,8 @@ fn fuzz(input: FuzzInput) {
             check_sha512_stream(rng, &updates, &suffixes)
         }
         Scenario::Sha512Compress { backend } => run!(backend, Compress512(input.seed)),
+        Scenario::Sha256Scheme(check) => check.run::<32>(&*STRATEGY),
+        Scenario::Sha512Scheme(check) => check.run::<64>(&*STRATEGY),
     }
 }
 

@@ -191,7 +191,7 @@ type Durability<D> = Option<(Participant, Arc<Mutex<ReportedArtifacts<D>>>)>;
 
 /// The start of the failure message of a run that makes no progress after its
 /// GST.
-const NO_POST_GST_PROGRESS: &str = "marshal: no post-GST progress";
+pub(super) const NO_POST_GST_PROGRESS: &str = "marshal: no post-GST progress";
 
 /// Heights left below the epoch boundary when a checked slow run heals early.
 const POST_GST_HEADROOM: u64 = 2;
@@ -621,7 +621,7 @@ fn sync_settled(read: SystemTime, crashed: SystemTime) -> bool {
 
 /// What a crash victim's marshal answered before the cut: its processed height,
 /// the finalizations it returned for its delivered heights, and when.
-struct Observed<S: CertificateScheme, C: Digest> {
+pub(super) struct Observed<S: CertificateScheme, C: Digest> {
     processed: Option<Height>,
     finalizations: Vec<(Height, Finalization<S, C>)>,
     at: SystemTime,
@@ -632,7 +632,7 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
     ///
     /// Invariant: finalization_matches_delivery. A finalization marshal returns
     /// for a delivered height finalizes the block delivered there.
-    async fn read<V, A>(
+    pub(super) async fn read<V, A>(
         context: &deterministic::Context,
         mailbox: &Mailbox<S, V>,
         application: &Application<A>,
@@ -691,6 +691,18 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
         application: &Application<A>,
         max_pending_acks: NonZeroUsize,
     ) -> AtCrash<S, C, A::Digest> {
+        let settled = sync_settled(self.at, crashed);
+        self.claiming(|_| settled, application, max_pending_acks)
+    }
+
+    /// What of the observation binds the aborted node, claiming the
+    /// finalizations at the heights `durable` says a completed sync covered.
+    pub(super) fn claiming<A: Block>(
+        self,
+        durable: impl Fn(Height) -> bool,
+        application: &Application<A>,
+        max_pending_acks: NonZeroUsize,
+    ) -> AtCrash<S, C, A::Digest> {
         let delivered = application.delivered();
         let bracket = RecoveryBracket::new(
             self.processed,
@@ -698,11 +710,11 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
             application.pending_ack_heights().len(),
             max_pending_acks,
         );
-        let finalizations = if sync_settled(self.at, crashed) {
-            self.finalizations
-        } else {
-            Vec::new()
-        };
+        let finalizations = self
+            .finalizations
+            .into_iter()
+            .filter(|(height, _)| durable(*height))
+            .collect();
         AtCrash {
             bracket,
             delivered,
@@ -732,7 +744,7 @@ fn plant_reported<D: Ord + Copy>(
 
 /// What a crash victim's marshal must recover: see [`RecoveryBracket`], its delivered
 /// blocks, and the finalizations it returned before the cut.
-struct AtCrash<S: CertificateScheme, C: Digest, D> {
+pub(super) struct AtCrash<S: CertificateScheme, C: Digest, D> {
     bracket: RecoveryBracket,
     delivered: Vec<(Height, D)>,
     finalizations: Vec<(Height, Finalization<S, C>)>,
@@ -742,7 +754,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     /// Applies a planted [`seams::CrashPlant`] to what [`Self::check`] compares, at a
     /// height above every one the run reaches.
     #[cfg(test)]
-    fn plant(&mut self, plant: Option<seams::CrashPlant>) {
+    pub(super) fn plant(&mut self, plant: Option<seams::CrashPlant>) {
         let beyond = Height::new(u64::from(u32::MAX));
         match plant {
             Some(seams::CrashPlant::LostBlock) => {
@@ -777,6 +789,31 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
         V: Variant<Commitment = C>,
         V::Block: Digestible<Digest = D>,
     {
+        self.check_retained(
+            idx,
+            from,
+            mailbox,
+            || (Height::zero(), Height::zero()),
+            stack,
+        )
+        .await;
+    }
+
+    /// [`Self::check`] over finalized stores that may have pruned: a block or a
+    /// finalization may be missing only below the height `floors` gives for its
+    /// store (blocks, then finalizations) once it is found missing, the highest
+    /// height that store started a prune below.
+    pub(super) async fn check_retained<V>(
+        &self,
+        idx: usize,
+        from: Height,
+        mailbox: &Mailbox<S, V>,
+        floors: impl Fn() -> (Height, Height),
+        stack: &str,
+    ) where
+        V: Variant<Commitment = C>,
+        V::Block: Digestible<Digest = D>,
+    {
         self.bracket.check(idx, from, stack);
         let mut seen = BTreeSet::new();
         for (height, digest) in &self.delivered {
@@ -785,7 +822,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
             }
             let restored = mailbox.get_block(*height).await.map(|block| block.digest());
             assert!(
-                restored == Some(*digest),
+                restored == Some(*digest) || (restored.is_none() && *height < floors().0),
                 "Invariant violation: node{idx} lost the block it delivered at height {} \
                  across its crash: {restored:?}; stack={stack}",
                 height.get(),
@@ -794,7 +831,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
         for (height, finalization) in &self.finalizations {
             let restored = mailbox.get_finalization(*height).await;
             assert!(
-                restored.as_ref().is_some_and(|restored| {
+                restored.as_ref().map_or(*height < floors().1, |restored| {
                     restored.round() == finalization.round()
                         && restored.proposal.payload == finalization.proposal.payload
                 }),
@@ -1996,7 +2033,7 @@ pub(crate) mod seams {
     }
 
     /// The fault planted into this crash, once.
-    pub(super) fn take_crash_plant() -> Option<CrashPlant> {
+    pub(crate) fn take_crash_plant() -> Option<CrashPlant> {
         CRASH_PLANT.with(|planted| planted.borrow_mut().take())
     }
 

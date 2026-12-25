@@ -27,7 +27,7 @@ use super::{
     runner::{self, Outcome},
     stack::{
         CERTIFICATION_TIMEOUT, FETCH_TIMEOUT, LEADER_TIMEOUT, PROBE_RETRY, RESOLVER_TIMEOUT,
-        SKIP_TIMEOUT, TERM_STALL_TIMEOUT,
+        SKIP_TIMEOUT, TERM_STALL_TIMEOUT, TIMEOUT_RETRY,
     },
 };
 use commonware_consensus::types::{TermLength, View};
@@ -177,6 +177,37 @@ pub(super) const fn state_sync_post_gst_window(
     post_gst_window(term_length, required_heights).saturating_add(state_sync_extra_window())
 }
 
+/// Post-GST time one epoch boundary adds: a marshal fetch of the boundary
+/// finalization after a hint and its resolver round trip, and the first view
+/// of the next epoch's engine (a term stall for multi-view terms, a leader
+/// timeout otherwise) with its certification and one timeout retry, plus 1 s
+/// of scheduling slack.
+pub(super) const fn epoch_transition_allowance(term_length: TermLength) -> Duration {
+    let first_view = if term_length.get() > 1 {
+        TERM_STALL_TIMEOUT
+    } else {
+        LEADER_TIMEOUT
+    };
+    FETCH_TIMEOUT
+        .saturating_add(RESOLVER_TIMEOUT)
+        .saturating_add(first_view)
+        .saturating_add(CERTIFICATION_TIMEOUT)
+        .saturating_add(TIMEOUT_RETRY)
+        .saturating_add(Duration::from_secs(1))
+}
+
+/// Timer-aware post-GST recovery window for the multi-epoch target: the window
+/// of `required_heights` heights plus one [`epoch_transition_allowance`] per
+/// boundary.
+pub(super) const fn multi_epoch_post_gst_window(
+    term_length: TermLength,
+    required_heights: u8,
+    boundaries: u8,
+) -> Duration {
+    post_gst_window(term_length, required_heights)
+        .saturating_add(epoch_transition_allowance(term_length).saturating_mul(boundaries as u32))
+}
+
 /// Deterministic runtime deadline covering `latest_gst`, `window`, and
 /// [`DEADLINE_MARGIN`], so any `I16 violated` panic fires before the runtime
 /// times out.
@@ -264,6 +295,10 @@ pub(super) enum HealMode {
 pub(super) enum TargetPolicy {
     /// Every watched node must reach at least `max(global_max + 1, required)`.
     AdvanceGlobalMax { required: u64 },
+    /// Every watched node below `ceiling` must reach at least
+    /// `max(min(global_max + 1, ceiling), required)`; a node already at
+    /// `ceiling` is not watched.
+    AdvanceGlobalMaxBelow { required: u64, ceiling: u64 },
 }
 
 impl TargetPolicy {
@@ -274,6 +309,18 @@ impl TargetPolicy {
                 let highest = baselines.iter().copied().max().unwrap_or(0);
                 highest.saturating_add(1).max(required)
             }
+            Self::AdvanceGlobalMaxBelow { required, ceiling } => {
+                let highest = baselines.iter().copied().max().unwrap_or(0);
+                highest.saturating_add(1).min(ceiling).max(required)
+            }
+        }
+    }
+
+    /// Whether a node at `baseline` after the heal is watched.
+    pub(super) const fn watches(self, baseline: u64) -> bool {
+        match self {
+            Self::AdvanceGlobalMaxBelow { ceiling, .. } => baseline < ceiling,
+            Self::AdvanceGlobalMax { .. } => true,
         }
     }
 }
@@ -381,6 +428,7 @@ pub(super) async fn end_fault_phase(
         .iter()
         .copied()
         .zip(baselines)
+        .filter(|&(_, baseline)| policy.watches(baseline))
         .map(|(node, baseline)| Watch {
             node,
             baseline,
@@ -427,8 +475,10 @@ impl WaitResult {
 
 /// Runs the bounded Phase 2 wait after [`end_fault_phase`].
 ///
-/// An empty watch set is reported as [`LivenessSkip::EmptyWatchSet`], never as
-/// passed. Under [`HealMode::Progress`], missing `phase.deadline()` aborts all
+/// An empty watch set is reported as skipped, never as passed: as
+/// [`LivenessSkip::EmptyWatchSet`] under [`HealMode::Progress`], and with its
+/// own reason under [`HealMode::SafetyOnly`]. Under [`HealMode::Progress`],
+/// missing `phase.deadline()` aborts all
 /// unfinished waiters and returns [`WaitResult::Stalled`] so the caller runs
 /// end-of-run safety checks before raising `I16 violated` via
 /// [`WaitResult::finish`]. Under [`HealMode::SafetyOnly`], missing the deadline
@@ -444,9 +494,13 @@ pub(super) async fn wait_post_gst(
     extra_state: impl FnOnce() -> String,
 ) -> WaitResult {
     if heal.watches.is_empty() {
+        let reason = match phase.mode {
+            HealMode::Progress => LivenessSkip::EmptyWatchSet,
+            HealMode::SafetyOnly(reason) => reason,
+        };
         return WaitResult::Completed {
             outcome: Outcome::Suffix,
-            liveness: LivenessOutcome::Skipped(LivenessSkip::EmptyWatchSet),
+            liveness: LivenessOutcome::Skipped(reason),
         };
     }
 
@@ -582,29 +636,38 @@ mod tests {
 
     #[test]
     fn empty_watch_set_is_reported_as_skipped() {
-        deterministic::Runner::default().start(|context| async move {
-            let phase = Phase {
-                failure: NO_PROGRESS_AFTER_GST,
-                name: "test",
-                since: context.current(),
-                window: Duration::from_secs(5),
-                mode: HealMode::Progress,
-            };
-            let heal = Heal {
-                at: phase.since,
-                watches: Vec::new(),
-                target: 1,
-            };
-            let (outcome, liveness) =
-                wait_post_gst(&context, &phase, &heal, &[], 1, View::zero(), String::new)
-                    .await
-                    .finish();
-            assert_eq!(outcome, Outcome::Suffix);
-            assert_eq!(
-                liveness,
-                LivenessOutcome::Skipped(LivenessSkip::EmptyWatchSet)
-            );
-        });
+        for (mode, reason) in [
+            (HealMode::Progress, LivenessSkip::EmptyWatchSet),
+            (
+                HealMode::SafetyOnly(LivenessSkip::PruneEnabled),
+                LivenessSkip::PruneEnabled,
+            ),
+            (
+                HealMode::SafetyOnly(LivenessSkip::DegradedNetwork),
+                LivenessSkip::DegradedNetwork,
+            ),
+        ] {
+            deterministic::Runner::default().start(|context| async move {
+                let phase = Phase {
+                    failure: NO_PROGRESS_AFTER_GST,
+                    name: "test",
+                    since: context.current(),
+                    window: Duration::from_secs(5),
+                    mode,
+                };
+                let heal = Heal {
+                    at: phase.since,
+                    watches: Vec::new(),
+                    target: 1,
+                };
+                let (outcome, liveness) =
+                    wait_post_gst(&context, &phase, &heal, &[], 1, View::zero(), String::new)
+                        .await
+                        .finish();
+                assert_eq!(outcome, Outcome::Suffix);
+                assert_eq!(liveness, LivenessOutcome::Skipped(reason));
+            });
+        }
     }
 
     #[test]

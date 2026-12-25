@@ -5,4 +5,5 @@
 
 pub mod certificate;
 pub mod fixed_bytes;
+pub mod hasher;
 pub mod reed_solomon;
