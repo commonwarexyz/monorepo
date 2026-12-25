@@ -130,6 +130,7 @@ impl Liveness {
             hetero_liveness_safe: true,
             congestion_liveness_safe: true,
             channel_cut_liveness_safe: true,
+            fault_profile_liveness_safe: true,
             prune_completed_epochs: false,
         }
     }
