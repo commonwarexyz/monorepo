@@ -28,6 +28,12 @@
 //!   crash; degraded links make the last node [`Fault::Slowed`] until GST; the
 //!   clogs and slow links go through [`FaultEnvelope::admit`].
 //!
+//! A run with an axis also draws a channel cut over its disrupter input
+//! (`channel_cut`), asked for after every other fault: a persistent cut
+//! moves the budget to [`Phase::SafetyOnly`], a temporary cut makes each honest
+//! target [`Fault::ChannelCut`] until GST, and the run gets no cut if the
+//! budget refuses one of them.
+//!
 //! The runner records the restart ([`fault_budget::healed`]) and, at the
 //! heal, opens the budget's measured window (`progress::open_window`), which
 //! panics if a temporary fault is still recorded. A run that reaches its
@@ -43,6 +49,7 @@
 use super::{
     Crash, Crashed, MarshalDisrupterInput,
     app::ApplicationChoice,
+    channel_cut,
     coding_stack::CommitmentOf,
     hetero::{self, Settings, VerifyDelayPlan},
     invariants::Liveness,
@@ -54,7 +61,9 @@ use commonware_consensus::simplex::{
     scheme::Scheme as SimplexScheme,
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, clog,
+    BYZANTINE_IDX, FAULT_PHASE,
+    channel_cut::ChannelCutPlan,
+    clog,
     fault_budget::{self, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::{Axes, CRASH_TAG, FaultEnvelope, Heal, grant},
     hetero::HeteroPlan,
@@ -84,6 +93,8 @@ pub struct Report {
     /// genesis anchor ([`super::crashed_with_state`]); `None` without a crash.
     /// Left out of the display, which pins the run.
     pub crashed_with_state: Option<bool>,
+    /// The channel cut of the run, as the budget admitted it.
+    pub channel_cut: ChannelCutPlan,
     /// The budget at the end of the run.
     pub budget: FaultBudget,
     /// The per-node settings of the honest engines.
@@ -96,12 +107,13 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "axes={} crash={} held={} slowed={} faulty_before_gst={} {} {} {}",
+            "axes={} crash={} held={} slowed={} faulty_before_gst={} {} {} {} {}",
             self.axes,
             self.crash.is_some(),
             self.held,
             self.slowed,
             self.faulty_before_gst,
+            self.channel_cut,
             self.budget,
             self.hetero,
             self.verify_delay
@@ -121,8 +133,11 @@ impl fmt::Display for Report {
 /// capacity. The disrupter sends no blocks; the clog layer releases what
 /// it holds paced, one message per poll; slow links and the cut change only the
 /// simulated network's links, and each receiver paces what an origin's link
-/// makes ready at once past one quota burst; the crashed node is checked before
-/// its abort.
+/// makes ready at once past one quota burst; a channel cut only drops
+/// messages; the crashed node is checked before its abort. Under a persistent
+/// channel cut of the broadcast or of the votes the end-of-run check needs no
+/// decoded message (`channel_cut::end_sample`): the cut can keep every block
+/// from every honest node for the whole run.
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -139,7 +154,9 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// RD-1 is checked as in every coding run. The stacked faults keep its
 /// precondition as RD-2's above: the clog layer and each receiver pace what
 /// they release, so a slow spell's backlog reaches the shard mailbox no more
-/// than one quota burst per origin at once.
+/// than one quota burst per origin at once. Under a persistent channel cut of
+/// the shards or of the votes RD-1, as RD-2, needs no decoded shard at the end
+/// of the run.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
@@ -156,8 +173,8 @@ pub(crate) fn run(
     coding: bool,
     f: impl FnOnce(MarshalDisrupterInput),
 ) -> Report {
-    let (envelope, crash, budget, settings) = prepare(envelope, coding);
-    run_prepared(envelope, crash, budget, settings, f)
+    let (envelope, crash, budget, settings, cut) = prepare(envelope, coding);
+    run_prepared(envelope, crash, budget, settings, cut, f)
 }
 
 /// [`run`] for an input `I` that holds a disrupter input, which `base` gives:
@@ -169,23 +186,25 @@ pub(crate) fn run_with<I>(
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
     f: impl FnOnce(I),
 ) -> Report {
-    let (envelope, crash, budget, settings) = prepare_with(envelope, coding, base);
-    run_prepared(envelope, crash, budget, settings, f)
+    let (envelope, crash, budget, settings, cut) = prepare_with(envelope, coding, base);
+    run_prepared(envelope, crash, budget, settings, cut, f)
 }
 
 /// The run of [`run`] or [`run_with`] after its preparation, with `settings`
-/// armed.
+/// and `cut` armed ([`channel_cut::arm`]).
 pub(crate) fn run_prepared<I>(
     envelope: FaultEnvelope<I>,
     crash: Option<Crash>,
     budget: FaultBudget,
     settings: Settings,
+    cut: ChannelCutPlan,
     f: impl FnOnce(I),
 ) -> Report {
     let axes = envelope.axes;
     let faulty_before_gst = budget.faulty();
     let run = || {
         envelope.run_gated(budget, |inner| {
+            let _cut = channel_cut::arm(cut);
             Crashed { inner, crash }.run(f);
             let crashed_with_state = super::crashed_with_state();
             let slowed = slow::log()
@@ -208,6 +227,7 @@ pub(crate) fn run_prepared<I>(
         slowed,
         faulty_before_gst,
         crashed_with_state,
+        channel_cut: cut,
         budget,
         hetero: settings.hetero,
         verify_delay: settings.verify_delay,
@@ -225,8 +245,9 @@ fn liveness(input: &MarshalDisrupterInput, coding: bool, settings: &Settings) ->
     settings.liveness(liveness, input.term_length, hetero::base(input))
 }
 
-/// The run's crash, budget and settings, with every planned fault asked for;
-/// the envelope keeps the clogs and slow links the budget grants.
+/// The run's crash, budget, settings and channel cut, with every planned
+/// fault asked for; the envelope keeps the clogs and slow links the budget
+/// grants.
 pub(crate) fn prepare(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
     coding: bool,
@@ -235,19 +256,26 @@ pub(crate) fn prepare(
     Option<Crash>,
     FaultBudget,
     Settings,
+    ChannelCutPlan,
 ) {
     prepare_with(envelope, coding, |input| input)
 }
 
 /// [`prepare`] for an input `I` that holds the disrupter input `base` gives:
 /// that input alone decides the baseline links, the liveness contract, the
-/// crash's cut, the faults of its cut and links and the settings, which its
-/// runtime tape draws ([`Settings::draw`]).
+/// crash's cut, the channel cut, the faults of its cut and links and the
+/// settings, which its runtime tape draws ([`Settings::draw`]).
 pub(crate) fn prepare_with<I>(
     mut envelope: FaultEnvelope<I>,
     coding: bool,
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
-) -> (FaultEnvelope<I>, Option<Crash>, FaultBudget, Settings) {
+) -> (
+    FaultEnvelope<I>,
+    Option<Crash>,
+    FaultBudget,
+    Settings,
+    ChannelCutPlan,
+) {
     let n = NUM_VALIDATORS as usize;
     let until_gst = Lifetime::Temporary {
         heal_by: FAULT_PHASE,
@@ -303,7 +331,9 @@ pub(crate) fn prepare_with<I>(
             slow_by: FAULT_PHASE,
         },
     );
-    (envelope, crash, budget, settings)
+    let cut = channel_cut::plan_of(envelope.axes, &base(&mut envelope.inner).raw_bytes);
+    let cut = channel_cut::admit(cut, &mut budget, n);
+    (envelope, crash, budget, settings, cut)
 }
 
 #[cfg(test)]
@@ -321,6 +351,7 @@ mod tests {
     };
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock,
+        channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope},
         fault_envelope::Plans,
         hetero::{FORWARDING, HANDOFF, HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS},
         strategy::{HeaderMutation, StrategyChoice},
@@ -399,7 +430,7 @@ mod tests {
         };
         let phase = |input: &MarshalDisrupterInput, coding: bool| {
             let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
-            let (_, _, budget, _) = prepare(envelope, coding);
+            let (_, _, budget, _, _) = prepare(envelope, coding);
             budget.phase()
         };
         for coding in [false, true] {
@@ -410,11 +441,13 @@ mod tests {
         assert_eq!(phase(&faulty, true), Phase::PreGst);
     }
 
-    /// The budget follows the settings a run with an axis draws from its
-    /// tape: it checks safety only exactly when the plan is aggressive or
-    /// gives an honest node a `Vote` handoff. The tapes reach both, a
-    /// liveness-safe plan that gives an honest node `Stage`, and a slow
-    /// verification under a measured window.
+    /// The budget follows the settings and the channel cut a run with an axis
+    /// draws from its tape: it checks safety only exactly when the plan is
+    /// aggressive, gives an honest node a `Vote` handoff or the cut is
+    /// persistent. The tapes reach both settings sides, a liveness-safe plan
+    /// that gives an honest node `Stage`, a slow verification under a measured
+    /// window, a persistent cut under settings that check progress and a
+    /// temporary cut under settings that check safety only.
     #[test]
     fn prepare_follows_the_drawn_settings() {
         let mut seen = BTreeSet::new();
@@ -425,12 +458,16 @@ mod tests {
                 let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
                 let axes = envelope.axes;
                 assert_ne!(axes.bits(), 0);
-                let (_, _, budget, settings) = prepare(envelope, coding);
+                let (_, _, budget, settings, cut) = prepare(envelope, coding);
                 assert_eq!(settings, Settings::draw(axes, &data));
+                assert!(
+                    cut == channel_cut::plan_of(axes, &data) || cut == ChannelCutPlan::OFF,
+                    "seed {seed} coding={coding}: {cut}"
+                );
                 let handoffs = handoffs(settings, &input);
                 let aggressive = matches!(settings.hetero.mode(), HeteroMode::Aggressive);
                 let vote = handoffs.contains(&Handoff::Vote(()));
-                let phase = if aggressive || vote {
+                let phase = if aggressive || vote || cut.is_persistent() {
                     Phase::SafetyOnly
                 } else {
                     Phase::PreGst
@@ -438,12 +475,15 @@ mod tests {
                 assert_eq!(
                     budget.phase(),
                     phase,
-                    "seed {seed} coding={coding}: {settings}"
+                    "seed {seed} coding={coding}: {settings} {cut}"
                 );
-                if aggressive {
-                    seen.insert("aggressive");
-                } else if vote {
-                    seen.insert("vote");
+                if aggressive || vote {
+                    seen.insert(if aggressive { "aggressive" } else { "vote" });
+                    if cut.is_temporary() {
+                        seen.insert("temporary_cut_safety_only");
+                    }
+                } else if cut.is_persistent() {
+                    seen.insert("persistent_cut_checked");
                 } else {
                     if handoffs.contains(&Handoff::Stage(())) {
                         seen.insert("stage");
@@ -456,7 +496,14 @@ mod tests {
         }
         assert_eq!(
             seen,
-            BTreeSet::from(["aggressive", "slow", "stage", "vote"]),
+            BTreeSet::from([
+                "aggressive",
+                "persistent_cut_checked",
+                "slow",
+                "stage",
+                "temporary_cut_safety_only",
+                "vote"
+            ]),
             "{seen:?}"
         );
     }
@@ -494,9 +541,10 @@ mod tests {
     #[test]
     fn the_empty_input_runs_the_fault_free_baseline() {
         for coding in [false, true] {
-            let (envelope, crash, budget, settings) = prepare(decode(&[]), coding);
+            let (envelope, crash, budget, settings, cut) = prepare(decode(&[]), coding);
             assert!(!envelope.inner.degraded_network && crash.is_none());
             assert_eq!(settings, Settings::OFF);
+            assert_eq!(cut, ChannelCutPlan::OFF);
             assert_eq!(budget.faulty(), 1);
             assert_eq!(budget.faults(BYZANTINE_IDX), vec![Fault::Byzantine]);
             assert!(budget.faults(NUM_VALIDATORS as usize - 1).is_empty());
@@ -512,6 +560,7 @@ mod tests {
                 (report.hetero, report.verify_delay),
                 (HeteroPlan::DEFAULT, VerifyDelayPlan::OFF)
             );
+            assert_eq!(report.channel_cut, ChannelCutPlan::OFF);
         }
     }
 
@@ -583,7 +632,7 @@ mod tests {
         for coding in [false, true] {
             let data = bytes(PINNED[0], 64);
             let input = checked(data.clone(), 3);
-            let (envelope, crash, mut budget, settings) =
+            let (envelope, crash, mut budget, settings, cut) =
                 prepare(FaultEnvelope::new(input, Plans::of(&data, 0)), coding);
             let victim = crash
                 .expect("a crash")
@@ -599,7 +648,7 @@ mod tests {
                 },
             );
             let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                run_prepared(envelope, crash, budget, settings, |input| {
+                run_prepared(envelope, crash, budget, settings, cut, |input| {
                     stack(input, coding)
                 })
             }))
@@ -623,7 +672,7 @@ mod tests {
     fn a_compound_stall_after_gst_names_its_failure() {
         for coding in [false, true] {
             let data = bytes(PINNED[0], 64);
-            let (_, crash, _, _) = prepare(
+            let (_, crash, _, _, _) = prepare(
                 FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0)),
                 coding,
             );
@@ -944,6 +993,460 @@ mod tests {
         };
         for coding in [false, true] {
             assert_eq!(stall(settings, coding), None, "coding={coding}");
+        }
+    }
+
+    /// The Marshal channel cut of `mode` on the channels of `bits`, in
+    /// `direction`, of node 1.
+    fn cut(mode: ChannelCutMode, bits: u8, direction: Direction) -> ChannelCutPlan {
+        cut_of(mode, bits, direction, Scope::SingleHonest)
+    }
+
+    /// The Marshal channel cut of `mode` on the channels of `bits`, in
+    /// `direction`, of `scope` from node 1.
+    fn cut_of(
+        mode: ChannelCutMode,
+        bits: u8,
+        direction: Direction,
+        scope: Scope,
+    ) -> ChannelCutPlan {
+        ChannelCutPlan::from_marshal_parts(mode, ChannelMask::from_bits(bits), direction, scope, 0)
+    }
+
+    /// The run of the checked input with `plan` forced and no other fault.
+    fn cut_run(plan: ChannelCutPlan, coding: bool) -> Report {
+        cut_run_of(checked(bytes(1, 64), 3), plan, coding)
+    }
+
+    /// The run of `input` with `plan` forced and no other fault.
+    fn cut_run_of(input: MarshalDisrupterInput, plan: ChannelCutPlan, coding: bool) -> Report {
+        let _forced = channel_cut::seams::force(plan);
+        run(
+            FaultEnvelope::new(input, Plans::of(&[], 0)),
+            coding,
+            |input| stack(input, coding),
+        )
+    }
+
+    /// A crash from 1 s, isolated for 500 ms and down for 1 s.
+    const CRASH: Crash = Crash {
+        node: 0,
+        cut: 0,
+        start: Duration::from_millis(1_000),
+        isolate: Duration::from_millis(500),
+        down: Duration::from_millis(1_000),
+        ack_delay: Duration::ZERO,
+    };
+
+    /// The run of the checked input with `plan` forced, [`CRASH`] and no other
+    /// fault.
+    fn crash_cut_run(plan: ChannelCutPlan, coding: bool) -> (Report, usize) {
+        let _forced = channel_cut::seams::force(plan);
+        crash_run(coding, Vec::new())
+    }
+
+    /// The run of the checked input with [`CRASH`], the channel cut a seam
+    /// forces and no other fault, with the post-GST targets of `missed` out of
+    /// reach. The budget holds the crash's faults as [`prepare_with`] grants
+    /// them.
+    fn crash_run(coding: bool, missed: Vec<usize>) -> (Report, usize) {
+        let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+        let (envelope, _, mut budget, settings, cut) = prepare(envelope, coding);
+        let plan = CRASH.plan(&envelope.inner.partition);
+        grant(
+            &mut budget,
+            plan.victim,
+            Fault::Crashed,
+            Lifetime::Temporary {
+                heal_by: super::super::MAX_START + plan.isolate + plan.down,
+            },
+        );
+        for node in 0..NUM_VALIDATORS as usize {
+            grant(
+                &mut budget,
+                node,
+                Fault::Partitioned,
+                Lifetime::Temporary {
+                    heal_by: FAULT_PHASE,
+                },
+            );
+        }
+        seams::reset();
+        seams::force_phase2_miss(missed);
+        let report = run_prepared(envelope, Some(CRASH), budget, settings, cut, |input| {
+            stack(input, coding)
+        });
+        let restarts = seams::take_trace()
+            .into_iter()
+            .filter(|event| matches!(event, seams::Event::Restarted(..)))
+            .count();
+        (report, restarts)
+    }
+
+    const PENDING: u8 = 0b0_0001;
+    const RECOVERED: u8 = 0b0_0010;
+    const RESOLVER: u8 = 0b0_0100;
+    const RELAY: u8 = 0b0_1000;
+    const BACKFILL: u8 = 0b1_0000;
+
+    /// The prepared run keeps the forced cut; a persistent cut makes it
+    /// safety-only and a temporary one makes node 1 channel-cut until GST.
+    #[test]
+    fn prepare_admits_the_channel_cut() {
+        for coding in [false, true] {
+            for (mode, phase, cut_node) in [
+                (ChannelCutMode::Temporary, Phase::PreGst, true),
+                (ChannelCutMode::Persistent, Phase::SafetyOnly, false),
+            ] {
+                let plan = cut(mode, RELAY | BACKFILL, Direction::Inbound);
+                let _forced = channel_cut::seams::force(plan);
+                let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+                let (_, _, budget, _, admitted) = prepare(envelope, coding);
+                assert_eq!(admitted, plan);
+                assert_eq!(budget.phase(), phase);
+                assert_eq!(budget.faults(1).contains(&Fault::ChannelCut), cut_node);
+            }
+        }
+    }
+
+    /// Runs with a channel cut and no other fault end without a panic: on
+    /// the standard stack temporary cuts of the broadcast, of the broadcast
+    /// and the backfill, of the votes and of the certificates, and a
+    /// persistent cut of the broadcast and the backfill; on the coding stack
+    /// temporary cuts of the shards and of the backfill, and a persistent cut
+    /// of the shards and the backfill.
+    #[test]
+    fn channel_cut_runs_end_without_a_panic() {
+        let runs = [
+            (
+                false,
+                cut(ChannelCutMode::Temporary, RELAY, Direction::Outbound),
+            ),
+            (
+                false,
+                cut(
+                    ChannelCutMode::Temporary,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+            ),
+            (
+                false,
+                cut(ChannelCutMode::Temporary, PENDING, Direction::Bidirectional),
+            ),
+            (
+                false,
+                cut(ChannelCutMode::Temporary, RECOVERED, Direction::Inbound),
+            ),
+            (
+                false,
+                cut(
+                    ChannelCutMode::Persistent,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+            ),
+            (
+                true,
+                cut(ChannelCutMode::Temporary, RELAY, Direction::Inbound),
+            ),
+            (
+                true,
+                cut(ChannelCutMode::Temporary, BACKFILL, Direction::Inbound),
+            ),
+            (
+                true,
+                cut(
+                    ChannelCutMode::Persistent,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+            ),
+        ];
+        for (coding, plan) in runs {
+            let report = cut_run(plan, coding);
+            assert_eq!(report.channel_cut, plan, "coding={coding}");
+        }
+    }
+
+    /// Runs whose cut keeps every honest node from receiving a broadcast block
+    /// or shard, or any vote, end without a panic on both stacks, RD-2 checked
+    /// as in the targets: temporary and persistent cuts of the broadcast of
+    /// every node, and a persistent cut of the votes of every node.
+    #[test]
+    fn all_scope_cuts_end_without_a_panic() {
+        for coding in [false, true] {
+            for plan in [
+                cut_of(
+                    ChannelCutMode::Temporary,
+                    RELAY,
+                    Direction::Inbound,
+                    Scope::All,
+                ),
+                cut_of(
+                    ChannelCutMode::Persistent,
+                    RELAY,
+                    Direction::Inbound,
+                    Scope::All,
+                ),
+                cut_of(
+                    ChannelCutMode::Persistent,
+                    PENDING,
+                    Direction::Bidirectional,
+                    Scope::All,
+                ),
+            ] {
+                let report = ingress::checked(|| cut_run(plan, coding));
+                assert_eq!(report.channel_cut, plan, "coding={coding}");
+            }
+        }
+    }
+
+    /// Runs with a cut of a backfill end without a panic on both stacks, RD-2
+    /// checked as in the targets: a persistent cut of the certificates and the
+    /// certificate backfill into node 1, and crash runs with a temporary cut of
+    /// the certificate backfill or of the block backfill of every node.
+    #[test]
+    fn backfill_cuts_end_without_a_panic() {
+        for coding in [false, true] {
+            let plan = cut(
+                ChannelCutMode::Persistent,
+                RECOVERED | RESOLVER,
+                Direction::Inbound,
+            );
+            let report = ingress::checked(|| cut_run(plan, coding));
+            assert_eq!(report.channel_cut, plan, "coding={coding}");
+            for plan in [
+                cut_of(
+                    ChannelCutMode::Temporary,
+                    RESOLVER,
+                    Direction::Bidirectional,
+                    Scope::All,
+                ),
+                cut_of(
+                    ChannelCutMode::Temporary,
+                    BACKFILL,
+                    Direction::Inbound,
+                    Scope::All,
+                ),
+            ] {
+                let (report, _) = crash_cut_run(plan, coding);
+                assert_eq!(report.channel_cut, plan, "coding={coding}");
+            }
+        }
+    }
+
+    /// Control of the liveness switch: with node 1's post-GST target out of
+    /// reach, a crash run under a temporary cut fails by name, its plan at the
+    /// end of the message, and the same run under a persistent cut, which
+    /// checks safety only, ends without a panic, on both stacks. The crash
+    /// holds phase 1 to GST, so phase 2 runs.
+    #[test]
+    fn only_a_persistent_cut_excuses_a_post_gst_stall() {
+        let modes = [ChannelCutMode::Temporary, ChannelCutMode::Persistent];
+        for coding in [false, true] {
+            for mode in modes {
+                let plan = cut(mode, RELAY | BACKFILL, Direction::Inbound);
+                let _forced = channel_cut::seams::force(plan);
+                let outcome =
+                    panic::catch_unwind(panic::AssertUnwindSafe(|| crash_run(coding, vec![1])));
+                seams::reset();
+                match (mode, outcome) {
+                    (ChannelCutMode::Persistent, Ok((report, _))) => {
+                        assert_eq!(report.channel_cut, plan, "coding={coding}");
+                    }
+                    (ChannelCutMode::Temporary, Err(payload)) => {
+                        let message = payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .unwrap_or_default();
+                        assert!(
+                            message.starts_with("marshal: no post-GST progress within"),
+                            "coding={coding}: {message}"
+                        );
+                        assert!(
+                            message.ends_with(&format!(" {plan}")),
+                            "coding={coding}: {message}"
+                        );
+                    }
+                    (mode, Ok(_)) => panic!("coding={coding}: {mode:?} run passed"),
+                    (mode, Err(_)) => panic!("coding={coding}: {mode:?} run failed"),
+                }
+            }
+        }
+    }
+
+    /// A safety-only run (a `Vote` handoff) with a temporary cut of the
+    /// broadcast of every node ends without a panic on both stacks.
+    #[test]
+    fn a_safety_only_run_with_an_all_scope_temporary_cut_ends_without_a_panic() {
+        let plan = cut_of(
+            ChannelCutMode::Temporary,
+            RELAY,
+            Direction::Inbound,
+            Scope::All,
+        );
+        for coding in [false, true] {
+            let input = MarshalDisrupterInput {
+                handoff: Handoff::Vote(()),
+                ..checked(bytes(1, 64), 3)
+            };
+            let report = ingress::checked(|| cut_run_of(input, plan, coding));
+            assert_eq!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+        }
+    }
+
+    /// A crash run with a temporary cut of the broadcast and the backfill,
+    /// started at the crash's cut, ends in the same report, with the same
+    /// restarts, when it runs again, on either stack.
+    #[test]
+    fn a_crash_run_with_a_channel_cut_is_reproducible() {
+        let plan = cut(
+            ChannelCutMode::Temporary,
+            RELAY | BACKFILL,
+            Direction::Inbound,
+        );
+        for coding in [false, true] {
+            assert_eq!(
+                crash_cut_run(plan, coding),
+                crash_cut_run(plan, coding),
+                "coding={coding}"
+            );
+        }
+    }
+
+    /// A crash run with a temporary cut whose heal the run skips stops at the
+    /// heal barrier with the budget's named panic.
+    #[test]
+    fn an_unhealed_channel_cut_stops_the_run_at_the_barrier() {
+        let plan = cut(ChannelCutMode::Temporary, RELAY, Direction::Inbound);
+        for coding in [false, true] {
+            let _unhealed = channel_cut::seams::leave_unhealed(plan);
+            let payload =
+                panic::catch_unwind(panic::AssertUnwindSafe(|| crash_run(coding, Vec::new())))
+                    .expect_err("the barrier panics");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                message
+                    .starts_with("fault budget: validator 1 still channel_cut at the heal barrier"),
+                "coding={coding}: {message}"
+            );
+            assert!(!fault_budget::armed());
+        }
+    }
+
+    /// Heterogeneous settings and a channel cut compose on both stacks, RD-2
+    /// checked as in the targets: each run carries both plans and checks
+    /// safety only when either does. Liveness-safe settings with a slow pair
+    /// under a temporary cut of node 1's broadcast and backfill, `Stage`
+    /// handoffs under a persistent cut of the same channels, and a `Vote`
+    /// handoff under a temporary cut of the broadcast of every node.
+    #[test]
+    fn heterogeneous_settings_and_a_channel_cut_run_on_both_stacks() {
+        let slow = Settings {
+            hetero: liveness_safe(
+                LOOKAHEAD | TIMERS | RETENTION | FORWARDING,
+                Pattern::AllDistinct,
+                1,
+            ),
+            verify_delay: slow_pair(),
+        };
+        let runs = [
+            (
+                slow,
+                cut(
+                    ChannelCutMode::Temporary,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+                false,
+            ),
+            (
+                stage_handoffs(),
+                cut(
+                    ChannelCutMode::Persistent,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+                true,
+            ),
+            (
+                vote_handoffs(),
+                cut_of(
+                    ChannelCutMode::Temporary,
+                    RELAY,
+                    Direction::Inbound,
+                    Scope::All,
+                ),
+                true,
+            ),
+        ];
+        for coding in [false, true] {
+            for (settings, plan, safety_only) in runs {
+                let _settings = hetero::seams::force(settings);
+                let input = two_view(checked(bytes(1, 64), 3));
+                let report = ingress::checked(|| cut_run_of(input, plan, coding));
+                assert_eq!(report.channel_cut, plan, "coding={coding}: {report}");
+                assert_eq!(
+                    (report.hetero, report.verify_delay),
+                    (settings.hetero, settings.verify_delay),
+                    "coding={coding}: {report}"
+                );
+                assert_eq!(
+                    report.budget.phase() == Phase::SafetyOnly,
+                    safety_only,
+                    "coding={coding}: {report}"
+                );
+            }
+        }
+    }
+
+    /// Control of the composed liveness switch: with node 1's post-GST target
+    /// out of reach, a crash run fails by name when both the settings and the
+    /// cut check progress (`Stage` handoffs under a temporary cut), and ends
+    /// without a panic when either checks safety only (`Stage` handoffs under
+    /// a persistent cut, a `Vote` handoff under a temporary cut), on both
+    /// stacks.
+    #[test]
+    fn a_stall_under_settings_and_a_cut_fails_only_when_both_check_progress() {
+        let temporary = cut(
+            ChannelCutMode::Temporary,
+            RELAY | BACKFILL,
+            Direction::Inbound,
+        );
+        let persistent = cut(
+            ChannelCutMode::Persistent,
+            RELAY | BACKFILL,
+            Direction::Inbound,
+        );
+        for coding in [false, true] {
+            for (settings, plan, fails) in [
+                (stage_handoffs(), temporary, true),
+                (stage_handoffs(), persistent, false),
+                (vote_handoffs(), temporary, false),
+            ] {
+                let _settings = hetero::seams::force(settings);
+                let _forced = channel_cut::seams::force(plan);
+                let outcome =
+                    panic::catch_unwind(panic::AssertUnwindSafe(|| crash_run(coding, vec![1])));
+                seams::reset();
+                let message = outcome.err().map(|payload| {
+                    payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_default()
+                });
+                match message {
+                    Some(message) => assert!(
+                        fails && message.starts_with(NO_POST_GST_PROGRESS),
+                        "coding={coding}: {settings} {plan}: {message}"
+                    ),
+                    None => assert!(!fails, "coding={coding}: {settings} {plan} passed"),
+                }
+            }
         }
     }
 

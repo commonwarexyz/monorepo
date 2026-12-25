@@ -206,6 +206,10 @@ impl Settings {
     /// from a stream over `tape` XOR [`MARSHAL_VERIFY_DELAY_TAG`]
     /// ([`VerifyDelayPlan::draw`]).
     pub fn draw(axes: Axes, tape: &[u8]) -> Self {
+        #[cfg(test)]
+        if let Some(settings) = seams::FORCED.get() {
+            return settings;
+        }
         if axes.bits() == 0 {
             return Self::OFF;
         }
@@ -397,6 +401,34 @@ impl PhaseVerifyDelay {
     }
 }
 
+/// Test seam: forced settings.
+#[cfg(test)]
+pub(crate) mod seams {
+    use super::Settings;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static FORCED: Cell<Option<Settings>> = const { Cell::new(None) };
+    }
+
+    /// The guard of [`force`]: on drop, it lifts the forced settings.
+    #[must_use = "the seam resets when the guard drops"]
+    pub(crate) struct Seam;
+
+    impl Drop for Seam {
+        fn drop(&mut self) {
+            FORCED.set(None);
+        }
+    }
+
+    /// Makes every run draw `settings` ([`Settings::draw`]) for the life of
+    /// the guard, also without an axis.
+    pub(crate) fn force(settings: Settings) -> Seam {
+        FORCED.set(Some(settings));
+        Seam
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,11 +461,11 @@ mod tests {
         TermLength::new(NZU32!(length))
     }
 
-    /// The two tags, and the disrupter input's header-mutation tag, differ
-    /// from each other and from every other tag mixed into a stream of a
-    /// Marshal or core input: the composable format's, the fault envelope's
-    /// and each of its axes as its plan reads it, the plans over the runtime
-    /// tape, and no tag at all.
+    /// The two tags, the disrupter input's header-mutation tag and the
+    /// channel cut's tag differ from each other and from every other tag
+    /// mixed into a stream of a Marshal or core input: the composable
+    /// format's, the fault envelope's and each of its axes as its plan reads
+    /// it, the plans over the runtime tape, and no tag at all.
     #[test]
     fn the_tags_are_disjoint_from_every_marshal_and_core_tag() {
         use commonware_consensus_fuzz_core::{
@@ -474,6 +506,7 @@ mod tests {
             MARSHAL_HETERO_TAG,
             MARSHAL_VERIFY_DELAY_TAG,
             super::super::input::HEADER_MUTATION_TAG,
+            super::super::channel_cut::MARSHAL_CHANNEL_CUT_TAG,
         ];
         assert_eq!(BTreeSet::from(ours).len(), ours.len());
         for tag in ours {

@@ -9,6 +9,7 @@
 
 use super::{
     app::{BlockContextRegistry, BuildableBlock, DeliveryReporter, is_term_end},
+    channel_cut,
     finalized_log::FinalizedLog,
     twins::{PublicKeyOf, SchemeOf, stack::spawn_acknowledger},
 };
@@ -46,7 +47,9 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, TermLength, View, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{
-    EngineSettings, clog,
+    EngineSettings,
+    channel_cut::Channel as CutChannel,
+    clog,
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     knobs::KnobPlan,
     simplex::Simplex,
@@ -530,7 +533,11 @@ where
 
     let control = oracle.control(validator.clone());
     let (backfill_sender, backfill_receiver) = control.register(1, TEST_QUOTA).await.unwrap();
-    let backfill_receiver = clog::wrap(&context, &validator, backfill_receiver);
+    let backfill_receiver = channel_cut::wrap(
+        &validator,
+        CutChannel::MarshalBackfill,
+        clog::wrap(&context, &validator, backfill_receiver),
+    );
     let backfill = (
         backfill_sender,
         marshal_gate(tap, backfill_receiver, MarshalChannel::Backfill),
@@ -572,7 +579,11 @@ where
     };
     let (shard_engine, shard_mailbox) = shards::Engine::new(context.child("shards"), shard_config);
     let (shard_sender, shard_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
-    let shard_receiver = clog::wrap(&context, &validator, shard_receiver);
+    let shard_receiver = channel_cut::wrap(
+        &validator,
+        CutChannel::BlockRelay,
+        clog::wrap(&context, &validator, shard_receiver),
+    );
     shard_engine.start((
         shard_sender,
         marshal_gate(tap, shard_receiver, MarshalChannel::Broadcast),

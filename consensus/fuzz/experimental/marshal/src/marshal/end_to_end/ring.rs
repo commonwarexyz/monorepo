@@ -1106,8 +1106,8 @@ where
     })
 }
 
-/// [`fuzz_marshal_standard_disrupter_ring`] under the clogs, slow links and
-/// crash of
+/// [`fuzz_marshal_standard_disrupter_ring`] under the clogs, slow links, crash
+/// and channel cut of
 /// [`fuzz_marshal_standard_compound`](super::fuzz_marshal_standard_compound),
 /// drawn from the same bytes and admitted by the same fault budget. A node
 /// that the crash restarts keeps its ledger.
@@ -2341,8 +2341,8 @@ mod tests {
     }
 
     /// The compound preparation of a workload input is the preparation of its
-    /// basic input: the same axes, crash, network plans, budget and settings
-    /// from the same bytes, and the same basic input after it.
+    /// basic input: the same axes, crash, network plans, budget, settings and
+    /// channel cut from the same bytes, and the same basic input after it.
     #[test]
     fn compound_prepare_with_matches_marshal_prepare() {
         for bytes in std::iter::once(Vec::new()).chain(fixed_inputs(16)) {
@@ -2353,9 +2353,9 @@ mod tests {
                 Unstructured::new(&bytes),
             )
             .expect("decodes");
-            let (ring, ring_crash, ring_budget, ring_settings) =
+            let (ring, ring_crash, ring_budget, ring_settings, ring_cut) =
                 compound::prepare_with(ring, false, |input| &mut input.base);
-            let (plain, plain_crash, plain_budget, plain_settings) =
+            let (plain, plain_crash, plain_budget, plain_settings, plain_cut) =
                 compound::prepare(plain, false);
             assert_eq!(
                 (
@@ -2364,7 +2364,8 @@ mod tests {
                     &ring.slow,
                     ring_crash,
                     ring_budget,
-                    ring_settings
+                    ring_settings,
+                    ring_cut
                 ),
                 (
                     plain.axes,
@@ -2372,7 +2373,8 @@ mod tests {
                     &plain.slow,
                     plain_crash,
                     plain_budget,
-                    plain_settings
+                    plain_settings,
+                    plain_cut
                 ),
                 "{bytes:?}"
             );
@@ -2559,6 +2561,77 @@ mod tests {
                 run_standard_disrupter_ring::<Mock, InlineMarshal>(MarshalChoice::Inline, input)
             })
         });
+    }
+
+    /// Heterogeneous settings with a slow pair and a temporary channel cut of
+    /// node 1's broadcast and backfill compose on the Deferred and the Inline
+    /// ring compound targets, RD-2 checked as in the targets: each run carries
+    /// both plans.
+    #[test]
+    fn heterogeneous_settings_and_a_channel_cut_run_on_both_ring_stacks() {
+        use super::super::{
+            app::ApplicationChoice,
+            channel_cut,
+            hetero::{self, Settings, VerifyDelayPlan},
+        };
+        use commonware_consensus::types::{TermLength, ViewDelta};
+        use commonware_consensus_fuzz_core::{
+            channel_cut::{ChannelCutMode, ChannelCutPlan, ChannelMask, Direction, Scope},
+            fault_envelope::Plans,
+            hetero::{FORWARDING, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, RETENTION, TIMERS},
+            utils::Partition,
+        };
+        use commonware_utils::NZU32;
+
+        let decoded = decode(&fixed_inputs(3).last().expect("three inputs"));
+        let input = RingDisrupterInput {
+            bytes: decoded.bytes,
+            base: MarshalDisrupterInput {
+                required_containers: 3,
+                term_length: TermLength::new(NZU32!(2)),
+                optimistic_views: ViewDelta::zero(),
+                handoff: Handoff::Wait,
+                application: ApplicationChoice::AlwaysAccept,
+                degraded_network: false,
+                partition: Partition::Connected,
+                ..decoded.base
+            },
+        };
+        let settings = Settings {
+            hetero: HeteroPlan::new(
+                HeteroMode::LivenessSafe,
+                LOOKAHEAD | TIMERS | RETENTION | FORWARDING,
+                Pattern::AllDistinct,
+                1,
+            ),
+            verify_delay: VerifyDelayPlan::slow(&[1, 2], 150, 3),
+        };
+        let plan = ChannelCutPlan::from_marshal_parts(
+            ChannelCutMode::Temporary,
+            ChannelMask::select_marshal(31),
+            Direction::Inbound,
+            Scope::SingleHonest,
+            0,
+        );
+        let _settings = hetero::seams::force(settings);
+        let _forced = channel_cut::seams::force(plan);
+        for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
+            let report = match marshal {
+                MarshalChoice::Deferred => {
+                    run_standard_disrupter_ring_compound::<Mock, DeferredMarshal>(marshal, envelope)
+                }
+                MarshalChoice::Inline => {
+                    run_standard_disrupter_ring_compound::<Mock, InlineMarshal>(marshal, envelope)
+                }
+            };
+            assert_eq!(report.channel_cut, plan, "{marshal:?}: {report}");
+            assert_eq!(
+                (report.hetero, report.verify_delay),
+                (settings.hetero, settings.verify_delay),
+                "{marshal:?}: {report}"
+            );
+        }
     }
 
     /// Diagnostic: replays `RING_DIAG_INPUTS` pseudo-random inputs of the two

@@ -9,6 +9,7 @@ use super::{
             FaultyConfig, NodeRole, SelectedBlockBuilderApp,
         },
         cache_pressure::{Pressure, PressureBuffer},
+        channel_cut,
         finalized_log::{FinalizedLog, LoggedBlocks, LoggedCertificates},
         hetero::PhaseVerifyDelay,
         invariants::Liveness,
@@ -38,7 +39,9 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    EngineSettings, NetworkChannels, clog,
+    EngineSettings, NetworkChannels,
+    channel_cut::Channel as CutChannel,
+    clog,
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     gray_failure,
     knobs::KnobPlan,
@@ -485,6 +488,7 @@ pub async fn setup_network<P: Simplex>(
     participants: Vec<PublicKeyOf<P>>,
 ) -> Oracle<PublicKeyOf<P>, deterministic::Context> {
     let clogs = clog::armed().then(|| context.child("clogs"));
+    channel_cut::attach(&context, &participants);
     let (network, oracle) = SimulatedNetwork::new_with_peers(
         context,
         NetworkConfig {
@@ -640,7 +644,11 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         None => {
             let (backfill_sender, backfill_receiver) =
                 control.register(1, TEST_QUOTA).await.unwrap();
-            let backfill_receiver = clog::wrap(&context, &validator, backfill_receiver);
+            let backfill_receiver = channel_cut::wrap(
+                &validator,
+                CutChannel::MarshalBackfill,
+                clog::wrap(&context, &validator, backfill_receiver),
+            );
             let backfill = (
                 backfill_sender,
                 WedgeReceiver::<SchemeOf<P>, Sha256Digest, B<P>, _>::new(
@@ -680,7 +688,11 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         },
     );
     let (broadcast_sender, broadcast_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
-    let broadcast_receiver = clog::wrap(&context, &validator, broadcast_receiver);
+    let broadcast_receiver = channel_cut::wrap(
+        &validator,
+        CutChannel::BlockRelay,
+        clog::wrap(&context, &validator, broadcast_receiver),
+    );
     let (pressure, broadcast_receiver) =
         Pressure::<P>::new(WedgeReceiver::<SchemeOf<P>, Sha256Digest, B<P>, _>::new(
             marshal_gate(tap, broadcast_receiver, MarshalChannel::Broadcast),
@@ -1146,7 +1158,13 @@ pub(crate) fn stall_state<B: Block>(
             .map_or_else(|| "?".to_owned(), |view| view.to_string());
         let _ = write!(voter, "{space}node{idx}={view}");
     }
-    format!(" pending_acks={{{pending}}} current_view={{{voter}}} stack={{{stack}}}")
+    let cut = channel_cut::armed();
+    let cut = if cut.is_active() {
+        format!(" {cut}")
+    } else {
+        String::new()
+    };
+    format!(" pending_acks={{{pending}}} current_view={{{voter}}} stack={{{stack}}}{cut}")
 }
 
 /// The stack labels the end-to-end runs on this thread built, for tests.

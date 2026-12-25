@@ -42,6 +42,7 @@ use commonware_consensus::simplex::marshal::mocks::harness::BLOCKS_PER_EPOCH;
 pub mod app;
 mod block_disrupter;
 mod cache_pressure;
+mod channel_cut;
 mod coding_disrupter;
 pub mod coding_stack;
 mod compound;

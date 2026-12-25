@@ -759,7 +759,8 @@ async fn wait_lead_in<K, R>(
 /// 5. the bandwidth and backlog limits of the congestion plan
 ///    ([`congestion::apply`]);
 /// 6. the channel cut: `channel_cut`, the run's gate, is activated
-///    ([`ChannelCutGate::activate`]);
+///    ([`ChannelCutGate::activate`]), a temporary one until GST
+///    ([`ChannelCutGate::activate_until`]);
 /// 7. the scheduler of an adaptive cut, over `baseline`, last: until then
 ///    nothing but this function changes a link, so the links that steps 2
 ///    and 3 install are the ones the cut of step 1 leaves.
@@ -845,7 +846,10 @@ where
     let in_flight = longest_in_flight(baseline, input.degraded_links_active());
     clog::start(context, participants, onset, schedule.fault_duration);
     congestion::apply(oracle, participants, &input.congestion, input.configuration).await;
-    if input.channel_cut.is_active() {
+    let gst = onset + schedule.fault_duration;
+    if input.channel_cut.is_temporary() {
+        channel_cut.activate_until(context, gst);
+    } else if input.channel_cut.is_active() {
         channel_cut.activate();
     }
     let scheduler = spawn_network_fault_scheduler_over::<P, _>(
@@ -861,7 +865,7 @@ where
     .await;
 
     FaultPhase {
-        gst: onset + schedule.fault_duration,
+        gst,
         early_heal: !input.degraded_links_active()
             && !clog::armed()
             && !slow::armed()
@@ -949,8 +953,9 @@ where
         }
     };
     healed.store(true, Ordering::Relaxed);
-    // Healed before the clogs release what they hold, so nothing sent from
-    // here is dropped, and before the barrier of the heal reads the budget.
+    // A temporary cut has dropped nothing since GST (`activate_until`), also
+    // what a clog released then; healed before the barrier of the heal reads
+    // the budget, so the barrier finds the cut healed.
     if let Some(gate) = &channel_cut {
         gate.heal();
     }
@@ -6697,6 +6702,222 @@ mod tests {
         });
     }
 
+    /// What a clog releases at GST passes a temporary channel cut, the
+    /// healthy side of
+    /// [`a_cut_without_its_gst_end_drops_what_a_clog_releases_at_gst`]: paced
+    /// or unpaced, with and without a heal that waits for a scheduler still
+    /// running at GST, every run passes [`check_gst_release`].
+    #[test]
+    fn what_a_clog_releases_at_gst_passes_a_temporary_channel_cut() {
+        for burst in [false, true] {
+            for late_heal in [false, true] {
+                clog::with_burst_release(burst, || gst_release_run(late_heal, false));
+            }
+        }
+    }
+
+    /// Planted: the receivers' cut is activated with
+    /// [`ChannelCutGate::activate`] instead of
+    /// [`ChannelCutGate::activate_until`], so it has no GST end and heals only
+    /// when `end_fault_phase` runs, after waiting for a scheduler still running
+    /// at GST; the unpaced release hands node 0 what the clog held while the
+    /// cut still holds.
+    #[test]
+    #[should_panic(expected = "CUT violated")]
+    fn a_cut_without_its_gst_end_drops_what_a_clog_releases_at_gst() {
+        clog::with_burst_release(true, || gst_release_run(true, true));
+    }
+
+    /// The shared check of [`gst_release_run`]. Panics `CUT blind` when the
+    /// run did not test the release: the clog held fewer than `min_held`, or
+    /// the probe before GST was not dropped. Otherwise panics `CUT violated`
+    /// when node 0 did not read every message sent to it.
+    fn check_gst_release(
+        held: usize,
+        min_held: usize,
+        sent: usize,
+        read: usize,
+        dropped: usize,
+        probe_read: usize,
+    ) {
+        assert!(
+            held >= min_held && dropped >= 1 && probe_read == 0,
+            "CUT blind: the clog held {held} (at least {min_held} needed), the cut dropped {dropped}, the probe was read {probe_read} times"
+        );
+        assert!(
+            read == sent,
+            "CUT violated: node 0 read {read} of {sent} messages sent to it"
+        );
+    }
+
+    /// One run of the GST release check: node 0's receives are clogged over
+    /// the whole fault phase, so the clogger releases them at GST, and a
+    /// temporary cut drops what every node receives on the pending channel
+    /// until GST. Node 1 sends one probe before GST to node 2, which no clog
+    /// holds, so the cut drops it, then sends to node 0 through the phase and
+    /// on across GST. With `late_heal`, the heal waits for a scheduler that
+    /// still runs at GST, as an adaptive cut's may, so the release comes
+    /// before the heal call; under an unpaced release a receiver polled in
+    /// the same instant gets everything at once. With `planted`, the
+    /// receivers read through a gate activated without a GST end and healed by
+    /// `end_fault_phase`. Ends with [`check_gst_release`].
+    fn gst_release_run(late_heal: bool, planted: bool) {
+        use commonware_cryptography::{Signer as _, ed25519};
+        use commonware_p2p::{
+            Receiver as _, Recipients, Sender as _,
+            simulated::{Config as NetworkConfig, Network},
+        };
+        const PHASE: Duration = Duration::from_secs(2);
+        const HELD: usize = 8;
+        const AROUND_GST: Duration = Duration::from_millis(30);
+        let mut input = FuzzInput {
+            channel_cut: channel_cut_of(
+                channel_cut::ChannelCutMode::Temporary,
+                channel_cut::ChannelMask::PENDING,
+                channel_cut::Direction::Inbound,
+                channel_cut::Scope::All,
+            ),
+            ..test_input(SEED, 1, TermLength::ONE)
+        };
+        let schedule = FaultSchedule {
+            lead_in_blocks: 0,
+            lead_in_timeout: LEAD_IN_TIMEOUT,
+            fault_duration: PHASE,
+        };
+        let plan = clog::ClogPlan::new(vec![clog::Clog {
+            node: 0,
+            dir: clog::Dir::Receive,
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
+        }]);
+        clog::Clogged { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(0).start(|context| async move {
+                let participants: Vec<_> = (0..4u64)
+                    .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+                    .collect();
+                let (network, oracle) = Network::new_with_peers(
+                    context.child("network"),
+                    NetworkConfig {
+                        max_size: 1024,
+                        max_peers_per_set: NZUsize!(participants.len()),
+                        disconnect_on_block: false,
+                        tracked_peer_sets: NZUsize!(1),
+                    },
+                    participants.clone(),
+                )
+                .await;
+                network.start();
+                clog::prepare(&participants);
+                let new_gate = || {
+                    Arc::new(ChannelCutGate::new(
+                        &input.channel_cut,
+                        &participants,
+                        input.configuration.faults as usize,
+                    ))
+                };
+                let gate = new_gate();
+                let read_gate = if planted { new_gate() } else { gate.clone() };
+                let reads: Vec<_> = participants
+                    .iter()
+                    .map(|_| Arc::new(AtomicUsize::new(0)))
+                    .collect();
+                let mut senders = Vec::new();
+                for (key, read) in participants.iter().zip(&reads) {
+                    let (sender, receiver) = oracle
+                        .control(key.clone())
+                        .register(0, commonware_runtime::Quota::per_second(NZU32!(1_024)))
+                        .await
+                        .unwrap();
+                    let mut receiver = channel_cut::ChannelCutReceiver::new(
+                        clog::wrap(&context, key, receiver),
+                        read_gate.clone(),
+                        key.clone(),
+                        Channel::Pending,
+                    );
+                    let read = read.clone();
+                    context.child("node").spawn(move |_| async move {
+                        while receiver.recv().await.is_ok() {
+                            read.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                    senders.push(sender);
+                }
+                let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+                apply_partition_over_topology(&oracle, &participants, &baseline, None).await;
+
+                let mut reporters: Vec<(_, FakeReporter)> = Vec::new();
+                let onset = context.current();
+                let mut phase = start_fault_phase::<simplex::SimplexCertificateMock, _>(
+                    &context,
+                    &schedule,
+                    &mut input,
+                    &oracle,
+                    &participants,
+                    &baseline,
+                    None,
+                    &gate,
+                    &mut reporters,
+                )
+                .await;
+                if planted {
+                    read_gate.activate();
+                    phase.channel_cut = Some(read_gate.clone());
+                }
+                let sent = Arc::new(AtomicUsize::new(0));
+                let mut sender = senders.swap_remove(1);
+                let target = participants[0].clone();
+                let probed = participants[2].clone();
+                let sending = sent.clone();
+                context.child("sender").spawn(move |context| async move {
+                    context.sleep_until(onset + PHASE / 4).await;
+                    sender.send(Recipients::One(probed), vec![0], false);
+                    let mut send = || {
+                        sender.send(Recipients::One(target.clone()), vec![1], false);
+                        sending.fetch_add(1, Ordering::Relaxed);
+                    };
+                    for _ in 0..HELD {
+                        send();
+                        context.sleep(Duration::from_millis(10)).await;
+                    }
+                    context.sleep_until(onset + PHASE - AROUND_GST).await;
+                    while context.current() < onset + PHASE + AROUND_GST {
+                        send();
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                });
+                if late_heal {
+                    phase.scheduler = Some(
+                        context
+                            .child("scheduler")
+                            .spawn(|_| std::future::pending::<()>()),
+                    );
+                }
+                let healed = AtomicBool::new(false);
+                end_fault_phase(
+                    &context,
+                    phase,
+                    &oracle,
+                    &participants,
+                    &baseline,
+                    &healed,
+                    false,
+                    1,
+                    &mut reporters,
+                )
+                .await;
+                context.sleep(Duration::from_secs(1)).await;
+                check_gst_release(
+                    clog::held_this_run(),
+                    HELD,
+                    sent.load(Ordering::Relaxed),
+                    reads[0].load(Ordering::Relaxed),
+                    read_gate.dropped_on(Channel::Pending),
+                    reads[2].load(Ordering::Relaxed),
+                );
+            });
+        });
+    }
+
     /// Planted post-GST stalls of connected runs with a network fault: a run
     /// with a clog, a run with slow links and a degraded run of four correct
     /// validators each heal at GST and then fail with the named post-GST
@@ -7162,7 +7383,7 @@ mod tests {
                 false,
             ),
             (
-                vec![safe(Knob::LeaderTimeout, 2), safe(Knob::SkipPolicy, 0)],
+                vec![safe(Knob::LeaderTimeout, 1), safe(Knob::SkipPolicy, 0)],
                 true,
             ),
             (
@@ -7247,6 +7468,69 @@ mod tests {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(knob_input(plan))));
         UNREACHABLE.set(false);
         assert!(result.is_ok(), "an aggressive run checks safety only");
+    }
+
+    /// Every leader timeout of a liveness-safe plan, the default and the
+    /// liveness-safe values, outlasts the time the slow pair of a quiet run
+    /// needs to certify a whole term at the longest term length, each
+    /// certification within three deviations of its mean: a waiting or staged
+    /// handoff holds the term-start vote of a slow incoming leader until then,
+    /// and a shorter leader timeout can nullify that view.
+    #[test]
+    fn every_liveness_safe_leader_timeout_outlasts_a_slow_pair_term() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let (mean, deviation) = SLOW_CERTIFY_LATENCY;
+        let term =
+            Duration::from_secs_f64((mean + 3.0 * deviation) * f64::from(MAX_TERM_LENGTH) / 1e3);
+        let (safe, _) = Knob::LeaderTimeout.counts();
+        for pick in std::iter::once(Pick::Default).chain((0..safe).map(Pick::Safe)) {
+            let plan = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, pick);
+            assert!(plan.leader_timeout() > term, "{plan}: {term:?}");
+        }
+    }
+
+    /// Quiet runs with the slow certifiers at the shortest liveness-safe
+    /// leader timeout: a staged handoff at term length 4 under the
+    /// Byzantine-first-leader target, and a waiting handoff at term length 5
+    /// under the Standard target (no-panic smoke).
+    #[test]
+    fn quiet_slow_pair_runs_at_the_shortest_safe_leader_timeout_smoke() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let (safe, _) = Knob::LeaderTimeout.counts();
+        let shortest = (0..safe)
+            .map(|index| KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Safe(index)))
+            .min_by_key(KnobPlan::leader_timeout)
+            .expect("a liveness-safe leader timeout");
+        let staged = FuzzInput {
+            tape: vec![0x89, 0x94, 0x60, 0x22, 0x2c, 0x54, 0xb8, 0x96],
+            required_containers: 26,
+            term_length: TermLength::new(NZU32!(4)),
+            optimistic_views: ViewDelta::new(6),
+            handoff: Handoff::Stage(()),
+            mailbox_size: NZUsize!(512),
+            forwarding: ForwardPolicy::SilentVoters,
+            reporting: ReporterWiring::SecondSlot,
+            sizes_enable: false,
+            knobs: shortest
+                .with(Knob::CertificationGap, Pick::Safe(1))
+                .with(Knob::FetchRetryDelay, Pick::Safe(0)),
+            ..quiet_slow_pair_input()
+        };
+        let waiting = FuzzInput {
+            tape: vec![0x86, 0xa5, 0x00, 0x0c, 0xf9, 0x0f, 0xe3, 0x8f],
+            required_containers: 28,
+            optimistic_views: ViewDelta::new(7),
+            handoff: Handoff::Wait,
+            mailbox_size: NZUsize!(1024),
+            sizes_enable: false,
+            knobs: shortest,
+            ..quiet_slow_pair_input()
+        };
+        for input in [&staged, &waiting] {
+            assert!(checked_as_quiet(input, false, input.term_length) && slow_pair(input, false));
+        }
+        fuzz::<SimplexCertificateMockByzantineFirstLeader, Standard, CodeCoverage>(staged);
+        fuzz_cert_mock::<Standard, CodeCoverage>(waiting);
     }
 
     /// The input of a heterogeneous-settings test: four required containers,
