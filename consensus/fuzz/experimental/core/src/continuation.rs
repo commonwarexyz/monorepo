@@ -3702,6 +3702,7 @@ mod tests {
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
             knobs: crate::knobs::KnobPlan::default(),
+            congestion: crate::congestion::CongestionPlan::default(),
         }
     }
 
@@ -3825,6 +3826,7 @@ mod tests {
             reporting: ReporterWiring::Solo,
             sizes_enable: true,
             knobs: crate::knobs::KnobPlan::default(),
+            congestion: crate::congestion::CongestionPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

@@ -22,6 +22,11 @@
 //! behind it. A receiver with an empty queue returns each message as it
 //! arrives, with no yield.
 //!
+//! A run that draws unclog bursts ([`with_burst_release`]) releases unpaced on
+//! purpose. Only the Simplex runners take them: their engines read every
+//! network channel in the task that handles each message, so a burst reaches
+//! their actors' own mailboxes and no wrapper drops it.
+//!
 //! Every wrapped receiver, held or plain, also paces each origin as one
 //! quota-bound connection does, by the runtime's clock: a burst of its share
 //! of the receiver's capacity, then the quota's rate (see [`Receiver`]). The
@@ -62,7 +67,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_macros::select;
 use commonware_p2p::{
     Message,
-    simulated::{self, Error, SplitRouter},
+    simulated::{self, Error, SplitRouter, SplitTarget},
 };
 use commonware_runtime::{Clock, Handle, IoBuf, Spawner, Supervisor, deterministic, reschedule};
 use commonware_utils::{
@@ -70,7 +75,10 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
     sync::Mutex,
 };
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::{
+    FutureExt as _,
+    future::{self, BoxFuture},
+};
 use rand::RngExt as _;
 use std::{
     any::Any,
@@ -78,7 +86,12 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     num::NonZeroUsize,
-    sync::Arc,
+    pin::pin,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{self, Poll, Waker},
     time::{Duration, SystemTime},
 };
 
@@ -554,6 +567,273 @@ impl<P: Array> Hold<P> {
     }
 }
 
+/// The network side of a wrapped [`Receiver`], which [`drain`] can read as
+/// well: the receiver it wraps, what [`drain`] read from it and the receiver
+/// has not taken yet, and what the receiver took and has not returned.
+///
+/// Every message gets a read number in the order it leaves the wrapped
+/// receiver, so a read number below a mark means a message read before it.
+struct Tap<P: Array, R> {
+    shared: Arc<TapShared<P, R>>,
+    /// The node and the hold the receiver is registered under for [`drain`]:
+    /// `None` for a receiver no [`wrap`] returned.
+    registration: Option<(P, Option<usize>)>,
+}
+
+/// A message taken from a [`Tap`], with its read number, or the wrapped
+/// receiver's error.
+type Taken<P, E> = Result<(u64, Message<P>), E>;
+
+struct TapShared<P, R> {
+    state: Mutex<TapState<P, R>>,
+    /// The read number of the earliest message the receiver took and has not
+    /// returned, or `u64::MAX` when it has none.
+    kept: Arc<AtomicU64>,
+}
+
+struct TapState<P, R> {
+    inner: R,
+    /// What [`drain`] read from `inner` and the receiver has not taken yet,
+    /// each with its read number.
+    read: VecDeque<(u64, Message<P>)>,
+    /// The read number of the next message read from `inner`.
+    next: u64,
+    /// The waker of the receiver's last wait on `inner`, which [`drain`]
+    /// leaves registered when it reads `inner`.
+    waker: Option<Waker>,
+}
+
+impl<P: Array, R> Tap<P, R> {
+    fn new(inner: R) -> Self {
+        Self {
+            shared: Arc::new(TapShared {
+                state: Mutex::new(TapState {
+                    inner,
+                    read: VecDeque::new(),
+                    next: 0,
+                    waker: None,
+                }),
+                kept: Arc::new(AtomicU64::new(u64::MAX)),
+            }),
+            registration: None,
+        }
+    }
+
+    /// Where the receiver shows the earliest message it took and has not
+    /// returned.
+    fn kept(&self) -> Arc<AtomicU64> {
+        self.shared.kept.clone()
+    }
+}
+
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Tap<P, R> {
+    /// The next message, read now or earlier, if one is ready. Nothing is
+    /// awaited.
+    fn try_take(&self) -> Option<Taken<P, R::Error>> {
+        let state = &mut *self.shared.state.lock();
+        if let Some(message) = state.read.pop_front() {
+            return Some(Ok(message));
+        }
+        let message = state.inner.recv().now_or_never()?;
+        Some(message.map(|message| state.number(message)))
+    }
+
+    /// The next message. Each poll reads the wrapped receiver with a new
+    /// `recv` and drops it before it returns, so the receiver never stays
+    /// borrowed across an await and [`drain`] can read it meanwhile; the
+    /// waker of the last poll stays registered, as the wrapped receiver's
+    /// `recv` keeps nothing else between polls, and the tap keeps it for
+    /// [`drain`]. A dropped future loses nothing.
+    async fn take(&self) -> Taken<P, R::Error> {
+        future::poll_fn(|cx| {
+            let state = &mut *self.shared.state.lock();
+            if let Some(message) = state.read.pop_front() {
+                return Poll::Ready(Ok(message));
+            }
+            if !state
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+            {
+                state.waker = Some(cx.waker().clone());
+            }
+            let polled = pin!(state.inner.recv()).poll(cx);
+            polled.map(|message| message.map(|message| state.number(message)))
+        })
+        .await
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.shared.state.lock().inner.capacity()
+    }
+}
+
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Tap<P, R> {
+    /// Registers the receiver of `node` for [`drain`], behind the hold at
+    /// `hold` (its address) or plain.
+    fn register(mut self, node: P, hold: Option<usize>) -> Self {
+        let taps = Taps::<P>::current().unwrap_or_else(|| {
+            let taps = Arc::new(Taps {
+                receivers: Mutex::new(Vec::new()),
+            });
+            TAPS.set(Some(taps.clone()));
+            taps
+        });
+        let shared: Arc<dyn Drainable> = self.shared.clone();
+        {
+            let mut receivers = taps.receivers.lock();
+            receivers.retain(|(_, _, tap)| tap.strong_count() > 0);
+            receivers.push((node.clone(), hold, Arc::downgrade(&shared)));
+        }
+        self.registration = Some((node, hold));
+        self
+    }
+}
+
+impl<P: Array> Tap<P, simulated::Receiver<P>> {
+    /// Splits the wrapped receiver ([`simulated::Receiver::split_with`]) into
+    /// two taps registered as this one was. What [`drain`] read and the
+    /// receiver has not taken goes to the halves as `router` routes it, in
+    /// read order and ahead of what arrives later.
+    fn split_with<E: Spawner, Rt: SplitRouter<P>>(self, context: E, router: Rt) -> (Self, Self) {
+        let Ok(shared) = Arc::try_unwrap(self.shared) else {
+            unreachable!("only the receiver holds its tap");
+        };
+        let state = shared.state.into_inner();
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        for (_, message) in state.read {
+            match router(&message) {
+                SplitTarget::None => {}
+                SplitTarget::Primary => first.push(message),
+                SplitTarget::Secondary => second.push(message),
+                SplitTarget::Both => {
+                    first.push(message.clone());
+                    second.push(message);
+                }
+            }
+        }
+        let (primary, secondary) = state.inner.split_with(context, router);
+        let half = |inner, read: Vec<Message<P>>| {
+            let tap = Self::new(inner);
+            {
+                let state = &mut *tap.shared.state.lock();
+                for message in read {
+                    let message = state.number(message);
+                    state.read.push_back(message);
+                }
+            }
+            match &self.registration {
+                Some((node, hold)) => tap.register(node.clone(), *hold),
+                None => tap,
+            }
+        };
+        (half(primary, first), half(secondary, second))
+    }
+}
+
+impl<P, R> TapState<P, R> {
+    /// Gives `message`, just read from `inner`, its read number.
+    const fn number(&mut self, message: Message<P>) -> (u64, Message<P>) {
+        let at = self.next;
+        self.next += 1;
+        (at, message)
+    }
+}
+
+impl<P: Array, R: fmt::Debug> fmt::Debug for Tap<P, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.shared.state.lock();
+        f.debug_struct("Tap")
+            .field("inner", &state.inner)
+            .field("read", &state.read.len())
+            .finish()
+    }
+}
+
+/// What [`drain`] reads of a wrapped receiver.
+trait Drainable: Send + Sync {
+    /// Reads every message the network has delivered to the receiver, and
+    /// returns the read number of the next one.
+    fn read_all(&self) -> u64;
+
+    /// The read number of the earliest message read and not yet returned, or
+    /// `u64::MAX` when there is none.
+    fn oldest(&self) -> u64;
+}
+
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Drainable for TapShared<P, R> {
+    /// Reads with the waker of the receiver's last wait, so the wait that
+    /// the read empties the wrapped receiver under still wakes at the next
+    /// delivery.
+    fn read_all(&self) -> u64 {
+        let state = &mut *self.state.lock();
+        let waker = state.waker.clone().unwrap_or_else(|| Waker::noop().clone());
+        let mut cx = task::Context::from_waker(&waker);
+        loop {
+            let polled = pin!(state.inner.recv()).poll(&mut cx);
+            let Poll::Ready(Ok(message)) = polled else {
+                return state.next;
+            };
+            let message = state.number(message);
+            state.read.push_back(message);
+        }
+    }
+
+    fn oldest(&self) -> u64 {
+        let read = self
+            .state
+            .lock()
+            .read
+            .front()
+            .map_or(u64::MAX, |(at, _)| *at);
+        read.min(self.kept.load(Ordering::Relaxed))
+    }
+}
+
+/// The receivers [`wrap`] returned on this thread, for [`drain`], each with
+/// its node and the address of the hold it is behind, if any. A dropped
+/// receiver's entry no longer counts.
+struct Taps<P> {
+    receivers: Mutex<Vec<Registration<P>>>,
+}
+
+/// A receiver in [`Taps`]: its node, the address of its hold, if any, and its
+/// tap.
+type Registration<P> = (P, Option<usize>, Weak<dyn Drainable>);
+
+impl<P: Array> Taps<P> {
+    /// The receivers of key type `P` on this thread, if any were registered.
+    fn current() -> Option<Arc<Self>> {
+        TAPS.with_borrow(Clone::clone)
+            .and_then(|taps| taps.downcast::<Self>().ok())
+    }
+
+    /// Reads all that the network delivered to each live receiver of `nodes`
+    /// that is plain or behind the hold at `released`, and returns each with
+    /// its mark: the read number of the next message.
+    fn marks(&self, nodes: &[P], released: Option<usize>) -> Vec<(Weak<dyn Drainable>, u64)> {
+        let receivers: Vec<_> = self
+            .receivers
+            .lock()
+            .iter()
+            .filter(|(node, hold, _)| nodes.contains(node) && (hold.is_none() || *hold == released))
+            .map(|(_, _, tap)| tap.clone())
+            .collect();
+        receivers
+            .into_iter()
+            .filter_map(|tap| {
+                let mark = tap.upgrade()?.read_all();
+                Some((tap, mark))
+            })
+            .collect()
+    }
+}
+
+/// The address of `hold`, which identifies it in [`Taps`].
+fn address<P>(hold: &Arc<Hold<P>>) -> usize {
+    Arc::as_ptr(hold) as usize
+}
+
 thread_local! {
     static ARMED: RefCell<Option<ClogPlan>> = const { RefCell::new(None) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
@@ -576,6 +856,10 @@ thread_local! {
     static RELEASED: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
     /// The pair hold of the current run, an `Arc<Hold<P>>`.
     static PAIRS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
+    /// The receivers [`wrap`] returned on this thread, an `Arc<Taps<P>>`.
+    static TAPS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
+    /// The [`drain`] calls waiting on this thread.
+    static DRAINS: Cell<usize> = const { Cell::new(0) };
     /// The planted fault of [`unpaced`]: set while held receivers release
     /// with no pacing.
     static UNPACED: Cell<bool> = const { Cell::new(false) };
@@ -595,11 +879,12 @@ impl<T: Copy + 'static> Drop for Restore<T> {
 /// Runs `f` with a planted fault in every hold-and-release layer on this
 /// thread (held receivers, the receivers' per-origin pacing, continuation
 /// gates, the packet pump): a release returns everything it frees in one poll,
-/// with no yield and without reading what arrived meanwhile, and a receiver
-/// returns what the network has ready with no pacing. Only planted-fault
-/// controls use it: a bounded
-/// mailbox behind such a layer overflows at a release of more messages than
-/// it holds. The fault is cleared when `f` returns or unwinds.
+/// with no yield and without first reading what arrived meanwhile, and a plain
+/// receiver reads everything the network has ready and returns the earliest
+/// message it read, with no pacing and no yield. Planted-fault controls
+/// use it, and [`with_burst_release`] for runs that draw unclog bursts: a
+/// bounded mailbox behind such a layer overflows at a release of more messages
+/// than it holds. The fault is cleared when `f` returns or unwinds.
 #[doc(hidden)]
 pub fn unpaced<R>(f: impl FnOnce() -> R) -> R {
     let _restore = Restore(&UNPACED, UNPACED.replace(true));
@@ -611,6 +896,15 @@ pub fn unpaced<R>(f: impl FnOnce() -> R) -> R {
 #[doc(hidden)]
 pub fn paced() -> bool {
     !UNPACED.get()
+}
+
+/// Runs `f` releasing unpaced ([`unpaced`]) when `burst` is set, and as is
+/// otherwise: a clog's release and a receiver's drain then hand the consumer
+/// everything they free at once, as a congested link that clears does. Only
+/// a runner whose consumers read every channel without a bounded mailbox in
+/// between takes a burst (see the module documentation).
+pub fn with_burst_release<R>(burst: bool, f: impl FnOnce() -> R) -> R {
+    if burst { unpaced(f) } else { f() }
 }
 
 /// Runs `f` with every held receiver reporting `capacity` in place of its
@@ -851,30 +1145,63 @@ pub async fn release_all() {
     GATE_OPEN.set(None);
 }
 
+/// A [`drain`] waiting on this thread, counted in `DRAINS` while it lives.
+struct Waiting;
+
+impl Waiting {
+    fn start() -> Self {
+        DRAINS.set(DRAINS.get() + 1);
+        Self
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        DRAINS.set(DRAINS.get() - 1);
+    }
+}
+
 /// How often [`drain`] looks at the queues.
 const DRAIN_POLL: Duration = Duration::from_millis(1);
 
-/// Waits until the wrapped receivers of every node of `nodes` have returned
-/// every message they queued, in the hold that the last [`release_all`]
-/// released, or until `bound` passes; returns whether they did. A receiver
-/// returns a message only when its consumer reads it, so a node that reads
-/// nothing keeps its queue and the wait ends at `bound`.
+/// Waits until the wrapped receivers of every node of `nodes` that are plain
+/// or behind the hold the last [`release_all`] released have returned every
+/// message the network had delivered to them when it was called, and those
+/// behind that hold every message they queued, or until `bound` passes;
+/// returns whether they did. It reads first what the network delivered and
+/// no receiver read yet, so a message still in the network's receiver counts
+/// as one in a receiver's queue does. A message delivered after the call
+/// does not extend the wait for the first set, but a receiver behind the
+/// released hold must also end with an empty queue, so a message it queues
+/// after the call does. A receiver returns a message only when its consumer
+/// reads it, so a node that reads nothing keeps its messages and the wait
+/// ends at `bound`; a dropped receiver's messages no longer count.
 ///
-/// Without such a hold for the key type `P`, or with nothing queued at those
-/// nodes, it returns true at once, with no await point.
+/// With nothing delivered and not returned at those nodes it returns true at
+/// once, with no await point.
 pub async fn drain<P: Array>(
     context: &deterministic::Context,
     nodes: &[P],
     bound: Duration,
 ) -> bool {
-    let Some(hold) = RELEASED
+    let hold = RELEASED
         .with_borrow(Clone::clone)
-        .and_then(|hold| hold.downcast::<Hold<P>>().ok())
-    else {
-        return true;
+        .and_then(|hold| hold.downcast::<Hold<P>>().ok());
+    let marks = Taps::<P>::current()
+        .map(|taps| taps.marks(nodes, hold.as_ref().map(address)))
+        .unwrap_or_default();
+    let pending = || {
+        hold.as_ref().is_some_and(|hold| hold.queued_at(nodes) > 0)
+            || marks
+                .iter()
+                .any(|(tap, mark)| tap.upgrade().is_some_and(|tap| tap.oldest() < *mark))
     };
+    if !pending() {
+        return true;
+    }
+    let _waiting = Waiting::start();
     let deadline = context.current() + bound;
-    while hold.queued_at(nodes) > 0 {
+    while pending() {
         if context.current() >= deadline {
             return false;
         }
@@ -1170,13 +1497,31 @@ pub fn wrap<P: Array>(
     key: &P,
     receiver: simulated::Receiver<P>,
 ) -> Receiver<P> {
+    wrap_any(context, key, receiver)
+}
+
+/// [`wrap`] over any receiver `receiver` of node `key`, registered for
+/// [`drain`].
+fn wrap_any<P: Array, R: commonware_p2p::Receiver<Name = P>>(
+    context: &deterministic::Context,
+    key: &P,
+    receiver: R,
+) -> Receiver<P, R> {
     let hold = ACTIVE
         .with_borrow(|active| active.as_ref().map(|active| active.hold.clone()))
         .or_else(|| PAIRS.with_borrow(Clone::clone));
     let now = now_of(context);
     match hold.and_then(|hold| hold.downcast::<Hold<P>>().ok()) {
-        Some(hold) => Receiver::held(now, receiver, key.clone(), hold),
-        None => Receiver::plain_with(now, receiver),
+        Some(hold) => {
+            let tap = Tap::new(receiver).register(key.clone(), Some(address(&hold)));
+            Receiver::held(now, tap, key.clone(), hold)
+        }
+        None => Receiver {
+            inner: Inner::Plain(Paced::new(
+                Tap::new(receiver).register(key.clone(), None),
+                now,
+            )),
+        },
     }
 }
 
@@ -1224,7 +1569,7 @@ pub struct Receiver<P: Array, R = simulated::Receiver<P>> {
 enum Inner<P: Array, R> {
     Plain(Paced<P, R>),
     Held {
-        network: R,
+        network: Tap<P, R>,
         queue: Queue<P>,
         pace: Pace<P>,
     },
@@ -1358,22 +1703,25 @@ impl<P: Array> Pace<P> {
 /// first of them has room, or until a message arrives, which may come from
 /// an origin with room. It never wakes its own task: the clock or the
 /// network does, once. A message leaves only as the return value of `recv`,
-/// so a dropped future loses nothing. Under [`unpaced`] it forwards.
+/// so a dropped future loses nothing. Under [`unpaced`] it returns the
+/// earliest-read message with no pacing, and reads the network the same way.
 struct Paced<P: Array, R> {
-    inner: R,
-    /// Messages read from `inner` and not yet returned, by origin, each with
-    /// its arrival number.
+    inner: Tap<P, R>,
+    /// Messages taken from `inner` and not yet returned, by origin, each with
+    /// its read number.
     queue: BTreeMap<P, VecDeque<(u64, IoBuf)>>,
-    arrivals: u64,
     pace: Pace<P>,
+    /// Where it shows [`drain`] the earliest message it took and has not
+    /// returned.
+    kept: Arc<AtomicU64>,
 }
 
 impl<P: Array, R> Paced<P, R> {
-    fn new(inner: R, now: Now) -> Self {
+    fn new(inner: Tap<P, R>, now: Now) -> Self {
         Self {
+            kept: inner.kept(),
             inner,
             queue: BTreeMap::new(),
-            arrivals: 0,
             pace: Pace::new(now),
         }
     }
@@ -1382,17 +1730,17 @@ impl<P: Array, R> Paced<P, R> {
 impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Paced<P, R> {
     /// Queues every message `inner` has ready now. Nothing is awaited.
     fn catch_up(&mut self) {
-        while let Some(Ok((origin, payload))) = self.inner.recv().now_or_never() {
-            self.enqueue(origin, payload);
+        while let Some(Ok((at, (origin, payload)))) = self.inner.try_take() {
+            self.enqueue(at, origin, payload);
         }
     }
 
-    fn enqueue(&mut self, origin: P, payload: IoBuf) {
+    fn enqueue(&mut self, at: u64, origin: P, payload: IoBuf) {
         self.queue
             .entry(origin)
             .or_default()
-            .push_back((self.arrivals, payload));
-        self.arrivals += 1;
+            .push_back((at, payload));
+        keep(&self.kept, &self.queue);
     }
 
     /// The earliest-read queued message whose origin has room, which it
@@ -1416,6 +1764,7 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Paced<P, R> {
         if !all {
             self.pace.spend(&origin, now);
         }
+        keep(&self.kept, &self.queue);
         Some((origin, payload))
     }
 }
@@ -1425,22 +1774,17 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> commonware_p2p::Receiver f
     type Name = P;
 
     async fn recv(&mut self) -> Result<Message<P>, R::Error> {
-        if !paced() {
-            if let Some(message) = self.pop(true) {
-                return Ok(message);
-            }
-            return self.inner.recv().await;
-        }
         loop {
             self.catch_up();
-            if let Some(message) = self.pop(false) {
+            let paced = paced();
+            if let Some(message) = self.pop(!paced) {
                 return Ok(message);
             }
             if self.queue.is_empty() {
                 // Queued in the poll that reads it, so a dropped future
                 // loses nothing.
-                let (origin, payload) = self.inner.recv().await?;
-                self.enqueue(origin, payload);
+                let (at, (origin, payload)) = self.inner.take().await?;
+                self.enqueue(at, origin, payload);
                 continue;
             }
             // Only messages without room wait. Waking the task here instead
@@ -1454,11 +1798,11 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> commonware_p2p::Receiver f
                 .expect("a queued message");
             let mut room = (self.pace.now.sleep_until)(deadline);
             let arrival = select! {
-                message = self.inner.recv() => Some(message),
+                message = self.inner.take() => Some(message),
                 _ = &mut room => None,
             };
             match arrival {
-                Some(Ok((origin, payload))) => self.enqueue(origin, payload),
+                Some(Ok((at, (origin, payload)))) => self.enqueue(at, origin, payload),
                 // A closed network leaves the queue to the clock.
                 Some(Err(_)) => room.await,
                 None => {}
@@ -1469,6 +1813,16 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> commonware_p2p::Receiver f
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
+}
+
+/// Shows [`drain`] at `kept` the earliest message of `queue`.
+fn keep<P>(kept: &AtomicU64, queue: &BTreeMap<P, VecDeque<(u64, IoBuf)>>) {
+    let oldest = queue
+        .values()
+        .filter_map(|queue| queue.front().map(|(at, _)| *at))
+        .min()
+        .unwrap_or(u64::MAX);
+    kept.store(oldest, Ordering::Relaxed);
 }
 
 impl<P: Array, R: fmt::Debug> fmt::Debug for Paced<P, R> {
@@ -1488,21 +1842,22 @@ struct Queue<P: Array> {
     me: P,
     hold: Arc<Hold<P>>,
     wake: mpsc::UnboundedReceiver<()>,
-    /// Queued messages by origin, each with its arrival number.
+    /// Queued messages by origin, each with its read number.
     queue: BTreeMap<P, VecDeque<(u64, IoBuf)>>,
-    arrivals: u64,
     len: usize,
+    /// Where it shows [`drain`] its earliest queued message.
+    kept: Arc<AtomicU64>,
 }
 
 impl<P: Array> Queue<P> {
-    fn new(me: P, hold: Arc<Hold<P>>) -> Self {
+    fn new(me: P, hold: Arc<Hold<P>>, kept: Arc<AtomicU64>) -> Self {
         Self {
             wake: hold.waker(),
             me,
             hold,
             queue: BTreeMap::new(),
-            arrivals: 0,
             len: 0,
+            kept,
         }
     }
 
@@ -1534,14 +1889,16 @@ impl<P: Array> Queue<P> {
         }
         self.len -= 1;
         self.hold.count(&self.me, -1);
+        keep(&self.kept, &self.queue);
         Some((origin, payload))
     }
 
-    /// Queues `message`, or gives it back when nothing is queued, it is not
-    /// held and `pace` allows it at `capacity` (any origin under [`unpaced`]).
+    /// Queues `message`, read with number `at`, or gives it back when nothing
+    /// is queued, it is not held and `pace` allows it at `capacity` (any
+    /// origin under [`unpaced`]).
     fn push(
         &mut self,
-        (origin, payload): Message<P>,
+        (at, (origin, payload)): (u64, Message<P>),
         pace: &mut Pace<P>,
         capacity: NonZeroUsize,
     ) -> Option<Message<P>> {
@@ -1556,30 +1913,31 @@ impl<P: Array> Queue<P> {
                 return Some((origin, payload));
             }
         }
-        self.enqueue(origin, payload, held);
+        self.enqueue(at, origin, payload, held);
         None
     }
 
-    /// Queues every message `inner` has ready now, each held or not by the hold
-    /// at this time. Nothing is awaited, so a dropped future loses nothing.
-    fn catch_up<R: commonware_p2p::Receiver<Name = P>>(&mut self, inner: &mut R) {
-        while let Some(Ok((origin, payload))) = inner.recv().now_or_never() {
+    /// Queues every message `network` has ready now, each held or not by the
+    /// hold at this time. Nothing is awaited, so a dropped future loses
+    /// nothing.
+    fn catch_up<R: commonware_p2p::Receiver<Name = P>>(&mut self, network: &Tap<P, R>) {
+        while let Some(Ok((at, (origin, payload)))) = network.try_take() {
             let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
-            self.enqueue(origin, payload, held);
+            self.enqueue(at, origin, payload, held);
         }
     }
 
-    fn enqueue(&mut self, origin: P, payload: IoBuf, held: bool) {
+    fn enqueue(&mut self, at: u64, origin: P, payload: IoBuf, held: bool) {
         if held {
             HELD.set(HELD.get() + 1);
         }
         self.queue
             .entry(origin)
             .or_default()
-            .push_back((self.arrivals, payload));
-        self.arrivals += 1;
+            .push_back((at, payload));
         self.len += 1;
         self.hold.count(&self.me, 1);
+        keep(&self.kept, &self.queue);
     }
 }
 
@@ -1603,15 +1961,15 @@ impl<P: Array, R> Receiver<P, R> {
 
     fn plain_with(now: Now, inner: R) -> Self {
         Self {
-            inner: Inner::Plain(Paced::new(inner, now)),
+            inner: Inner::Plain(Paced::new(Tap::new(inner), now)),
         }
     }
 
-    fn held(now: Now, network: R, me: P, hold: Arc<Hold<P>>) -> Self {
+    fn held(now: Now, network: Tap<P, R>, me: P, hold: Arc<Hold<P>>) -> Self {
         Self {
             inner: Inner::Held {
+                queue: Queue::new(me, hold, network.kept()),
                 network,
-                queue: Queue::new(me, hold),
                 pace: Pace::new(now),
             },
         }
@@ -1624,8 +1982,15 @@ impl<P: Array> Receiver<P> {
     /// with the same node key and clock, each half with its own allowances. A
     /// plain receiver gives plain halves.
     ///
-    /// Split before the first `recv`: a receiver must have an empty queue.
+    /// Split before the first `recv`, while no [`drain`] waits on this
+    /// thread: a receiver must have an empty queue, and a waiting drain would
+    /// lose track of the messages its tap holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics while a [`drain`] waits on this thread.
     pub fn split_with<E: Spawner, R: SplitRouter<P>>(self, context: E, router: R) -> (Self, Self) {
+        assert_eq!(DRAINS.get(), 0, "a receiver is split while a drain waits");
         match self.inner {
             Inner::Plain(paced) => {
                 debug_assert!(
@@ -1634,10 +1999,10 @@ impl<P: Array> Receiver<P> {
                 );
                 let now = paced.pace.now;
                 let (primary, secondary) = paced.inner.split_with(context, router);
-                (
-                    Self::plain_with(now.clone(), primary),
-                    Self::plain_with(now, secondary),
-                )
+                let half = |inner| Self {
+                    inner: Inner::Plain(Paced::new(inner, now.clone())),
+                };
+                (half(primary), half(secondary))
             }
             Inner::Held {
                 network,
@@ -1703,11 +2068,11 @@ where
             }
             // The message is queued in the poll that reads it, so a dropped
             // future loses nothing.
-            let message = match network.recv().now_or_never() {
+            let message = match network.try_take() {
                 Some(message) => message,
                 None => {
                     let message = select! {
-                        message = network.recv() => Some(message),
+                        message = network.take() => Some(message),
                         _ = queue.wake.recv() => None,
                     };
                     let Some(message) = message else {
@@ -2153,6 +2518,113 @@ pub(crate) mod tests {
         });
     }
 
+    /// [`drain`] waits until each listed node has returned every message the
+    /// network had delivered to it when it was called, read or not, and no
+    /// longer, with and without bursts: node 0 returns one message of its
+    /// backlog and node 1 none, and each wait ends with the last message
+    /// delivered before the call, while what arrives after the call still
+    /// waits. Planted: node 1 reads nothing, so the network's receiver keeps
+    /// its messages and a wait on it ends at its bound. A dropped receiver and
+    /// a node with no receiver have nothing to wait for.
+    #[test]
+    fn drain_waits_until_each_receiver_returns_what_the_network_delivered() {
+        const BACKLOG: u8 = 16;
+        for burst in [false, true] {
+            with_burst_release(burst, || {
+                deterministic::Runner::default().start(|context| async move {
+                    let keys = keys(3);
+                    let origin = keys[2].clone();
+                    let mut nodes = Vec::new();
+                    for key in &keys[..2] {
+                        let (feed, rx) = mpsc::unbounded_channel();
+                        for seq in 0..BACKLOG {
+                            feed.send((origin.clone(), IoBuf::from(vec![seq]))).unwrap();
+                        }
+                        nodes.push((
+                            key.clone(),
+                            feed,
+                            wrap_any(&context, key, Feed(rx, NZUsize!(1))),
+                        ));
+                    }
+                    let read =
+                        |message: Result<Message<Key>, Error>| message.unwrap().1.as_ref()[0];
+                    assert_eq!(read(nodes[0].2.recv().await), 0);
+
+                    let one = std::slice::from_ref(&nodes[1].0);
+                    let started = context.current();
+                    assert!(!super::drain(&context, one, SECOND).await);
+                    assert!(context.current() >= started + SECOND);
+
+                    for (node, feed, mut receiver) in nodes.drain(..) {
+                        let first = u8::from(node == keys[0]);
+                        let ((drained, drained_at), read_at) = futures::join!(
+                            async {
+                                let nodes = std::slice::from_ref(&node);
+                                let drained = super::drain(&context, nodes, SECOND * 10).await;
+                                (drained, context.current())
+                            },
+                            async {
+                                for seq in BACKLOG..2 * BACKLOG {
+                                    feed.send((origin.clone(), IoBuf::from(vec![seq]))).unwrap();
+                                }
+                                for seq in first..BACKLOG {
+                                    assert_eq!(read(receiver.recv().await), seq);
+                                }
+                                context.current()
+                            }
+                        );
+                        assert!(drained);
+                        assert!(drained_at >= read_at && drained_at <= read_at + DRAIN_POLL);
+                    }
+                    assert_eq!(
+                        super::drain(&context, &keys, SECOND).now_or_never(),
+                        Some(true)
+                    );
+                });
+            });
+        }
+    }
+
+    /// A [`drain`] that reads a receiver while its consumer waits on the
+    /// network leaves that wait its wake-up: a message delivered after the
+    /// drain still reaches the consumer, plain or behind a released hold.
+    #[test]
+    fn a_drain_keeps_a_waiting_receivers_wake() {
+        for held in [false, true] {
+            deterministic::Runner::default().start(|context| async move {
+                let keys = keys(2);
+                let (node, origin) = (keys[0].clone(), keys[1].clone());
+                let hold: Arc<dyn Any + Send + Sync> = Arc::new(Hold::<Key>::new());
+                if held {
+                    RELEASED.set(Some(hold.clone()));
+                    PAIRS.set(Some(hold));
+                }
+                let (feed, rx) = mpsc::unbounded_channel();
+                let mut receiver = wrap_any(&context, &node, Feed(rx, NZUsize!(1)));
+                PAIRS.set(None);
+                let (got, got_rx) = oneshot::channel();
+                context.child("consumer").spawn(move |_| async move {
+                    let message = receiver.recv().await.unwrap();
+                    got.send_lossy(message.1.as_ref()[0]);
+                    drop(receiver);
+                });
+                // The consumer waits on the network by now.
+                context.sleep(Duration::from_millis(100)).await;
+                let nodes = std::slice::from_ref(&node);
+                assert_eq!(
+                    super::drain(&context, nodes, SECOND).now_or_never(),
+                    Some(true)
+                );
+                feed.send((origin, IoBuf::from(vec![7]))).unwrap();
+                select! {
+                    message = got_rx => assert_eq!(message.unwrap(), 7),
+                    _ = context.sleep(SECOND) => panic!("the consumer never woke"),
+                }
+                RELEASED.set(None);
+            });
+        }
+    }
+
     /// A released hold lasts until a new hold starts, [`settle`] runs or the
     /// run ends, so a later [`drain`] never reads an earlier hold's queues.
     #[test]
@@ -2391,6 +2863,98 @@ pub(crate) mod tests {
         });
     }
 
+    /// A split after a [`drain`] that read messages and was dropped before
+    /// any `recv` routes what it read to the halves as the router routes
+    /// later messages, ahead of them and in read order, with and without
+    /// bursts: none is lost or repeated, and one routed to neither half
+    /// reaches neither.
+    #[test]
+    fn a_split_keeps_what_a_drain_read() {
+        for burst in [false, true] {
+            with_burst_release(burst, || {
+                deterministic::Runner::seeded(1).start(|context| async move {
+                    let mut world = World::with(context, LINK, |_, _| {}).await;
+                    for byte in 0..6u8 {
+                        world.send(0, 3, &[byte]);
+                    }
+                    world.sleep_to(IDLE).await;
+                    let node = std::slice::from_ref(&world.peers[3]);
+                    assert!(
+                        super::drain(&world.context, node, SECOND)
+                            .now_or_never()
+                            .is_none()
+                    );
+                    let receiver = world.receivers.pop().unwrap();
+                    let (mut even, mut odd) = receiver.split_with(
+                        world.context.child("split"),
+                        |(_, message): &Message<Key>| match message.as_ref()[0] {
+                            0 => SplitTarget::Both,
+                            5 => SplitTarget::None,
+                            byte if byte % 2 == 0 => SplitTarget::Primary,
+                            _ => SplitTarget::Secondary,
+                        },
+                    );
+                    for byte in 6..10u8 {
+                        world.send(0, 3, &[byte]);
+                    }
+                    let deadline = world.origin + world.now() + IDLE;
+                    for (half, bytes) in [
+                        (&mut even, vec![0, 2, 4, 6, 8]),
+                        (&mut odd, vec![0, 1, 3, 7, 9]),
+                    ] {
+                        for byte in bytes {
+                            let message =
+                                recv_on(&world.context, &world.peers, half, deadline).await;
+                            assert_eq!(message, Some((0, vec![byte])), "burst {burst}");
+                        }
+                        let message = recv_on(&world.context, &world.peers, half, deadline).await;
+                        assert_eq!(message, None, "burst {burst}");
+                    }
+                });
+            });
+        }
+    }
+
+    /// A split while a [`drain`] waits on the thread panics, with and without
+    /// bursts, instead of leaving the drain blind to the messages the split
+    /// hands the halves; once the drain is dropped, a split goes through.
+    #[test]
+    fn a_split_while_a_drain_waits_panics() {
+        for burst in [false, true] {
+            with_burst_release(burst, || {
+                deterministic::Runner::seeded(1).start(|context| async move {
+                    let mut world = World::with(context, LINK, |_, _| {}).await;
+                    world.send(0, 3, &[0]);
+                    world.sleep_to(IDLE).await;
+                    {
+                        let node = std::slice::from_ref(&world.peers[3]);
+                        let mut waiting =
+                            std::pin::pin!(super::drain(&world.context, node, SECOND));
+                        assert!(waiting.as_mut().now_or_never().is_none());
+                        let receiver = world.receivers.pop().unwrap();
+                        let context = world.context.child("split");
+                        let split = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            receiver.split_with(context, |_: &Message<Key>| SplitTarget::Primary)
+                        }));
+                        let message = split
+                            .err()
+                            .and_then(|payload| payload.downcast_ref::<String>().cloned())
+                            .expect("the split must panic");
+                        assert!(
+                            message.contains("a receiver is split while a drain waits"),
+                            "burst {burst}: {message}"
+                        );
+                    }
+                    let receiver = world.receivers.pop().unwrap();
+                    let _halves = receiver
+                        .split_with(world.context.child("split"), |_: &Message<Key>| {
+                            SplitTarget::Primary
+                        });
+                });
+            });
+        }
+    }
+
     #[test]
     fn dropped_recv_loses_nothing() {
         let plan = ClogPlan::new(vec![clog(3, Dir::Receive, 1, 2)]);
@@ -2561,6 +3125,27 @@ pub(crate) mod tests {
         unpaced(drain_under_load).check(true);
     }
 
+    /// A run without unclog bursts keeps its releases paced.
+    #[test]
+    fn a_run_without_bursts_keeps_pace() {
+        with_burst_release(false, drain_under_load).check(true);
+        assert!(paced());
+    }
+
+    /// A run with unclog bursts releases its whole queue in one poll, so the
+    /// mailbox of [`drain_under_load`] overflows; the setting ends with the
+    /// run, also when it unwinds.
+    #[test]
+    fn a_burst_run_releases_unpaced_and_restores_pacing() {
+        let burst = std::panic::catch_unwind(|| {
+            with_burst_release(true, || drain_under_load().check(true));
+        })
+        .expect_err("a burst overflows the mailbox");
+        let message = burst.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.contains("PACE violated"), "{message}");
+        assert!(paced());
+    }
+
     /// A drain reads what the network has ready and judges each message by
     /// the hold at its arrival: a message from a node whose sends are held
     /// stays queued, and the rest leave in arrival order behind the backlog.
@@ -2570,31 +3155,26 @@ pub(crate) mod tests {
             .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
             .collect();
         let hold = Arc::new(Hold::new());
-        let mut queue = Queue::new(keys[1].clone(), hold.clone());
+        let (feed, rx) = mpsc::unbounded_channel();
+        let network = Tap::new(Feed(rx, NZUsize!(1)));
+        let mut queue = Queue::new(keys[1].clone(), hold.clone(), network.kept());
         let mut pace = Pace::new(manual_clock().1);
         let message = |from: usize, seq: u8| (keys[from].clone(), IoBuf::from(vec![seq]));
         let seq = |message: Option<Message<Key>>| message.map(|(_, payload)| payload.as_ref()[0]);
         hold.set(&keys[1], false, true);
-        assert!(
-            queue
-                .push(message(0, 0), &mut pace, NonZeroUsize::MAX)
-                .is_none()
-        );
-        assert!(
-            queue
-                .push(message(0, 1), &mut pace, NonZeroUsize::MAX)
-                .is_none()
-        );
+        for sent in [message(0, 0), message(0, 1)] {
+            feed.send(sent).unwrap();
+            let read = network.try_take().expect("a message").unwrap();
+            assert!(queue.push(read, &mut pace, NonZeroUsize::MAX).is_none());
+        }
         assert_eq!(queue.ready(), None, "a held receiver releases nothing");
         hold.set(&keys[1], false, false);
         hold.set(&keys[2], true, false);
-        let (feed, rx) = mpsc::unbounded_channel();
-        let mut network = Feed(rx, NZUsize!(1));
         for message in [message(2, 2), message(0, 3)] {
             feed.send(message).unwrap();
         }
         let before = held_messages();
-        queue.catch_up(&mut network);
+        queue.catch_up(&network);
         assert_eq!(held_messages() - before, 1, "the held sender's message");
         assert_eq!(seq(queue.pop()), Some(0));
         assert_eq!(seq(queue.pop()), Some(1));
@@ -2665,7 +3245,7 @@ pub(crate) mod tests {
         let keys = keys(2);
         let (clock, now) = manual_clock();
         let (feed, rx) = mpsc::unbounded_channel();
-        let mut paced = Paced::new(Feed(rx, NZUsize!(8)), now);
+        let mut paced = Paced::new(Tap::new(Feed(rx, NZUsize!(8))), now);
         let send = |from: usize, seq: u8| {
             feed.send((keys[from].clone(), IoBuf::from(vec![seq])))
                 .unwrap();
@@ -2765,7 +3345,12 @@ pub(crate) mod tests {
         let hold = Arc::new(Hold::new());
         let (_, now) = manual_clock();
         let (feed, rx) = mpsc::unbounded_channel();
-        let mut held = Receiver::held(now, Feed(rx, NZUsize!(2)), me.clone(), hold.clone());
+        let mut held = Receiver::held(
+            now,
+            Tap::new(Feed(rx, NZUsize!(2))),
+            me.clone(),
+            hold.clone(),
+        );
         let before = held_messages();
         three(&feed);
         assert_eq!(held.recv().now_or_never().map(read), Some((0, 0)));
@@ -2858,7 +3443,12 @@ pub(crate) mod tests {
         let hold = Arc::new(Hold::new());
         let (clock, now) = manual_clock();
         let (feed, rx) = mpsc::unbounded_channel();
-        let mut receiver = Receiver::held(now, Feed(rx, NZUsize!(1)), me.clone(), hold.clone());
+        let mut receiver = Receiver::held(
+            now,
+            Tap::new(Feed(rx, NZUsize!(1))),
+            me.clone(),
+            hold.clone(),
+        );
         let send = |from: usize, seq: u8| {
             feed.send((keys[from].clone(), IoBuf::from(vec![seq])))
                 .unwrap();

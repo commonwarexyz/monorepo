@@ -223,6 +223,7 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
             reporting,
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
+            congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             tape,
             raw_bytes,
         },
@@ -989,6 +990,7 @@ mod tests {
                 reporting: ReporterWiring::Solo,
                 sizes_enable: true,
                 knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
+                congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             },
         }
     }

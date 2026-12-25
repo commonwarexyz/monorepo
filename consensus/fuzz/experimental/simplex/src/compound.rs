@@ -21,10 +21,11 @@
 //!   it lasts 1 to 5 s, and the heal would release clogs drawn over 30 s
 //!   before most of them start;
 //! - the Byzantine nodes are persistent faults; a cut makes every node
-//!   [`Fault::Partitioned`] and degraded links make the victim
-//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`] until GST; the clogs
-//!   and slow links go through [`FaultEnvelope::admit`], the clogs until their
-//!   end or GST, the slow links until GST.
+//!   [`Fault::Partitioned`], degraded links make the victim
+//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`] and temporary
+//!   congestion makes each of its targets [`Fault::Congested`] until GST; the
+//!   clogs and slow links go through [`FaultEnvelope::admit`], the clogs until
+//!   their end or GST, the slow links until GST.
 //!
 //! The Standard runner then heals at GST and opens the budget's measured
 //! window ([`open_window`]), which panics if a temporary fault is still
@@ -181,6 +182,12 @@ pub(crate) fn prepare(
             temporary(gst),
         );
     }
+    if input.congestion.is_temporary() {
+        let faults = input.configuration.faults as usize;
+        for node in input.congestion.targets(n, faults) {
+            grant(&mut budget, node, Fault::Congested, temporary(gst));
+        }
+    }
     envelope.fit_clogs(gst);
     envelope.admit(
         &mut budget,
@@ -203,6 +210,7 @@ mod tests {
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice,
+        congestion::{CongestionMode, CongestionPlan, Direction, Scope},
         fault_envelope::{PLAN_SLOT_BYTES, Plans},
         knobs::KnobPlan,
     };
@@ -253,6 +261,7 @@ mod tests {
             envelope.inner.partition = partition;
             envelope.inner.block_filter = BlockFilterChoice::None;
             envelope.inner.knobs = KnobPlan::DEFAULT;
+            envelope.inner.congestion = CongestionPlan::OFF;
             envelope
         })
     }
@@ -351,6 +360,79 @@ mod tests {
             "fault budget: validator 2 still crashed at the heal barrier"
         );
         assert!(!fault_budget::armed());
+    }
+
+    /// A congestion fault the run never heals stops it at the heal barrier
+    /// with the budget's named panic.
+    #[test]
+    fn an_unhealed_congestion_stops_the_run_at_the_barrier() {
+        let [envelope, ..] = pinned();
+        let (envelope, mut budget) = prepare(envelope);
+        let heal_by = gst_after(envelope.inner.runtime_tape());
+        grant(
+            &mut budget,
+            2,
+            Fault::Congested,
+            Lifetime::Temporary { heal_by },
+        );
+        let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            run_prepared(envelope, budget, standard_run)
+        }))
+        .expect_err("the barrier panics");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("fault budget:")
+                && message.contains("still congested at the heal barrier"),
+            "{message}"
+        );
+        assert!(!fault_budget::armed());
+    }
+
+    /// The Standard run of `input` with unclog bursts when its congestion
+    /// draws them, as the target's entry runs it.
+    fn bursting_run(input: FuzzInput) {
+        clog::with_burst_release(input.congestion.unclog_burst(), || standard_run(input));
+    }
+
+    /// Temporary limits on every node, with a small backlog and unclog
+    /// bursts, stacked on the clogs and the cut of a pinned input: the budget
+    /// grants each node its congestion until GST, and the run passes the heal
+    /// barrier, which a congestion left in place fails, and the measured
+    /// progress check.
+    #[test]
+    fn temporary_congestion_heals_before_the_measured_progress() {
+        let [mut envelope, ..] = pinned();
+        envelope.inner.congestion = CongestionPlan {
+            mode: CongestionMode::Temporary,
+            scope: Scope::All,
+            direction: Direction::Both,
+            bandwidth: 256,
+            backlog: std::num::NonZeroUsize::new(2),
+            peer_select: 0,
+            burst: true,
+        };
+        let (_, budget) = prepare(envelope.clone());
+        for node in 0..4 {
+            assert!(budget.faults(node).contains(&Fault::Congested), "{budget}");
+        }
+        run(envelope, bursting_run);
+    }
+
+    /// Unclog bursts alone on a connected input with clogs: the run passes
+    /// the heal barrier and the measured progress check.
+    #[test]
+    fn burst_only_on_a_clogged_run_passes_every_check() {
+        let mut envelope = decode(&bytes(0, 64));
+        assert_eq!(envelope.axes, Axes::new(Axes::CLOG));
+        envelope.inner.partition = Partition::Connected;
+        envelope.inner.block_filter = BlockFilterChoice::None;
+        envelope.inner.degraded_network = false;
+        envelope.inner.knobs = KnobPlan::DEFAULT;
+        envelope.inner.congestion = CongestionPlan::BURST_ONLY;
+        run(envelope, bursting_run);
     }
 
     /// A compound run that cannot progress after its GST fails with the named
