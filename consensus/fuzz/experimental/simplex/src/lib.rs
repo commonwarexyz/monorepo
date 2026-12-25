@@ -2523,11 +2523,6 @@ fn run_standard_once<P: simplex::Simplex>(
             &mut reporters,
         )
         .await;
-        reach::record(if target.is_some() {
-            reach::labels::oracle::LIVENESS_CHECKED
-        } else {
-            reach::labels::oracle::LIVENESS_SAFETY_ONLY
-        });
         // The sync point of a run whose honest applications always certify. A
         // quiet run has none: its own check judges
         // every term. Clogs and slow links leave backlogs past their heal (held
@@ -2544,6 +2539,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 target,
             )
             .await;
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
         } else if let Some(target) = target {
             #[cfg(test)]
             let target = tests::unreachable_or(target);
@@ -2587,6 +2583,7 @@ fn run_standard_once<P: simplex::Simplex>(
             )
             .await;
             check_gaps(gaps, &phase, config.faults);
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
             // Simplex promises honest terms only with every participant honest
             // (see `invariants::check_honest_terms_finalize`) and one lookahead
             // for every engine (see `FuzzInput::honest_lookaheads_agree`).
@@ -2609,6 +2606,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 .await;
             }
         } else {
+            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
             wait_safety_only(
                 &context,
                 runner.is_some(),
@@ -3126,11 +3124,6 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             &mut reporters,
         )
         .await;
-        reach::record(if target.is_some() {
-            reach::labels::oracle::LIVENESS_CHECKED
-        } else {
-            reach::labels::oracle::LIVENESS_SAFETY_ONLY
-        });
         // The sync point of a run whose honest applications always certify and
         // whose honest nodes receive every message, with no clog or slow link
         // backlog past the heal.
@@ -3171,6 +3164,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             )
             .await;
             check_gaps(gaps, &phase, config.faults);
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
             if notarize_omission.is_none()
                 && config.faults == 0
                 && !clog::clogged_run()
@@ -3190,6 +3184,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 .await;
             }
         } else {
+            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
             let omitted_validator = notarize_omission
                 .as_ref()
                 .map(|omission| &participants[omission.victim]);
@@ -7271,6 +7266,24 @@ mod tests {
                 "{configuration:?}: {message}"
             );
         }
+    }
+
+    /// The checked-liveness label follows the progress verdict: a degraded
+    /// run records it once its progress check passes, and a run whose check
+    /// fails after its GST records none.
+    #[test]
+    fn the_checked_liveness_label_follows_the_verdict() {
+        let input = FuzzInput {
+            degraded_network: true,
+            ..test_input(SEED, 4, TermLength::ONE)
+        };
+        reach::reset();
+        standard(input.clone());
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 1);
+        reach::reset();
+        let message = panic_without_progress_after_gst(|| standard(input));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
     }
 
     /// A connected degraded run that checks progress and makes none after its

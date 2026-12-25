@@ -1387,11 +1387,9 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     let checked = scale.is_liveness_safe()
         && input.congestion.is_liveness_safe()
         && input.channel_cut.is_liveness_safe();
-    reach::record(if checked {
-        reach::labels::oracle::LIVENESS_CHECKED
-    } else {
-        reach::labels::oracle::LIVENESS_SAFETY_ONLY
-    });
+    if !checked {
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
     if checked {
         // Terminal liveness is sound only after every scheduled heal has
         // restored the all-honest, fully connected committee. Demand one fresh
@@ -1497,6 +1495,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
                 );
             }
         }
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
     }
 
     // All reporters crossed the terminal frontier. Keep a short fixed

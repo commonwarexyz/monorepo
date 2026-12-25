@@ -314,8 +314,10 @@ pub mod labels {
 /// pins. `reject_cert` says whether every correct validator rejects
 /// certification of one view.
 ///
-/// The fault plans of the wrappers around the input (clogs, slow links,
-/// crashes) are not in it; their runners record them.
+/// The strategy is recorded only for a run with a Byzantine node or an
+/// adaptive partition, the two places it acts. The fault plans of the
+/// wrappers around the input (clogs, slow links, crashes) are not in it;
+/// their runners record them.
 pub fn record_fuzz_input_modes(input: &FuzzInput, term_length: TermLength, reject_cert: bool) {
     use labels::{fault, mode};
     if let Some(label) = mode::committee(input.configuration.n) {
@@ -355,7 +357,10 @@ pub fn record_fuzz_input_modes(input: &FuzzInput, term_length: TermLength, rejec
     if reject_cert {
         record(mode::REJECT_CERT_ARMED);
     }
-    record_strategy(&input.strategy);
+    // The strategy acts through a Byzantine disrupter or an adaptive partition.
+    if input.configuration.faults > 0 || matches!(input.partition, Partition::Adaptive(_)) {
+        record_strategy(&input.strategy);
+    }
     record_knobs(&input.knobs);
     if input.congestion.is_temporary() {
         record(fault::CONGESTION_TEMP);
@@ -1139,7 +1144,19 @@ mod tests {
         use labels::{fault, mode};
         type Change = fn(&mut FuzzInput);
         let cases: Vec<(Change, Vec<&str>, Vec<&str>)> = vec![
-            (|i| i.configuration = N4F0C4, vec![mode::F1], vec![mode::F0]),
+            (
+                |i| i.configuration = N4F0C4,
+                vec![mode::F1, mode::STRATEGY_ANY],
+                vec![mode::F0],
+            ),
+            (
+                |i| {
+                    i.configuration = N4F0C4;
+                    i.partition = Partition::Adaptive(Vec::new());
+                },
+                vec![mode::F1, mode::PARTITION_CONNECTED],
+                vec![mode::F0, mode::PARTITION_ADAPTIVE],
+            ),
             (|i| i.configuration = N5F1C4, vec![mode::N4], vec![mode::N5]),
             (|i| i.configuration = N6F1C5, vec![mode::N4], vec![mode::N6]),
             (

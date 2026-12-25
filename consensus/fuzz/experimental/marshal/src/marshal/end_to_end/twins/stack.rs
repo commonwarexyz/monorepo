@@ -1113,8 +1113,6 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
     };
     if liveness == Liveness::SafetyOnly {
         reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
-    } else if outcome != PostPrefix::Unmeasured {
-        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
     }
     if outcome == PostPrefix::Unmeasured {
         let saturated: Vec<(usize, u64)> = honest
@@ -1136,6 +1134,9 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             &stack,
         ))
     });
+    if liveness == Liveness::Checked && outcome != PostPrefix::Unmeasured {
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+    }
 }
 
 /// The run's state that a failure message of a marshal progress wait gives

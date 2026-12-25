@@ -550,9 +550,6 @@ async fn run_liveness_phases<BL, KEY>(
                 },
             ),
         };
-        if liveness == Liveness::Checked {
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-        }
         #[cfg(test)]
         seams::raise_phase2_targets(&mut watches);
 
@@ -589,6 +586,9 @@ async fn run_liveness_phases<BL, KEY>(
                 ))
             },
         );
+        if liveness == Liveness::Checked {
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        }
     }
 }
 

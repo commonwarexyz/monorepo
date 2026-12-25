@@ -2050,9 +2050,6 @@ async fn liveness_phases<P: Simplex>(
         }
         return;
     }
-    if liveness == Liveness::Checked {
-        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-    }
     let watches = progress::watch(&nodes, &baselines, TargetPolicy::Fixed(target));
     let lowest = baselines.iter().copied().min().unwrap_or(0);
     let window = scale.scale_window(post_gst_window(epocher, boundaries, lowest));
@@ -2082,6 +2079,9 @@ async fn liveness_phases<P: Simplex>(
             ))
         },
     );
+    if liveness == Liveness::Checked {
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+    }
 }
 
 /// Test seams of the multi-epoch runner.
