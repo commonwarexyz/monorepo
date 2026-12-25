@@ -2,18 +2,19 @@
 //! and a cut stacked on one run, coordinated by the fault budget.
 //!
 //! The input is a [`FaultEnvelope`] around the Standard [`FuzzInput`]. Its
-//! third axis is a cut: a connected input gets a static cut drawn from the
-//! envelope's cut stream, among the 14 non-trivial cuts of four nodes, so the
-//! run gets a GST; an input with its own cut keeps it. Degraded links come
-//! from the inner input, as in a Standard run, which degrades only a connected
-//! run: a connected input that the third axis cuts runs without its degraded
-//! links, and its budget does not count them.
+//! third axis is a cut: a connected input gets a static cut of its nodes drawn
+//! from the envelope's cut stream ([`SetPartition::sample_nontrivial`]: for
+//! four nodes one of their 14 non-trivial cuts), so the run gets a GST; an
+//! input with its own cut keeps it. Degraded links come from the inner input,
+//! as in a Standard run, which degrades only a connected run: a connected
+//! input that the third axis cuts runs without its degraded links, and its
+//! budget does not count them.
 //!
 //! The Standard runner runs every network fault in one fault phase, from its
 //! onset after a lead-in to GST, the fault phase's length after the onset (see
 //! `FaultSchedule`). Before the run `prepare` builds the run's [`FaultBudget`] of
-//! four validators and one tolerated fault, with its times counted from the
-//! onset:
+//! its validators and the most faults they tolerate (one for four, five or six
+//! validators), with its times counted from the onset:
 //! - a run that checks only safety (see `should_bound_standard_liveness`)
 //!   enters [`Phase::SafetyOnly`] first, so nothing is refused;
 //! - otherwise the barrier is GST;
@@ -50,7 +51,6 @@ use commonware_consensus_fuzz_core::{
     utils::{Partition, SetPartition},
 };
 use commonware_utils::{Faults as _, FuzzRng, N3f1};
-use rand::RngExt as _;
 use std::fmt;
 
 /// What one compound run did, read at its end.
@@ -148,8 +148,11 @@ pub(crate) fn prepare(
     if let Some(stream) = envelope.third(CUT_TAG)
         && envelope.inner.partition.is_connected()
     {
-        let cut = FuzzRng::new(stream).random_range(1..SetPartition::N4.len());
-        envelope.inner.partition = Partition::Static(SetPartition::n4(cut));
+        let n = envelope.inner.configuration.n as usize;
+        envelope.inner.partition = Partition::Static(SetPartition::sample_nontrivial(
+            n,
+            &mut FuzzRng::new(stream),
+        ));
     }
     let input = &envelope.inner;
     let n = input.configuration.n as usize;
@@ -217,7 +220,7 @@ mod tests {
     };
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus_fuzz_core::{
-        BlockFilterChoice,
+        BlockFilterChoice, CertifyChoice, N5F0C5, N5F1C4, N6F0C6, N6F1C5,
         channel_cut::{self, ChannelCutMode, ChannelCutPlan, ChannelMask},
         congestion::{CongestionMode, CongestionPlan, Direction, Scope},
         fault_envelope::{PLAN_SLOT_BYTES, Plans},
@@ -332,6 +335,28 @@ mod tests {
         }
         for cut in &SetPartition::N4[1..] {
             assert!(cuts.contains(cut), "{cut:?} never drawn");
+        }
+    }
+
+    /// Smoke: the connected pinned input on five and six nodes, with one and
+    /// with no Byzantine participant: the cut axis cuts it into a partition of
+    /// its nodes, and the run, with clogs and slow links too, passes every
+    /// check.
+    #[test]
+    fn compound_runs_of_five_and_six_nodes_pass() {
+        for configuration in [N5F1C4, N5F0C5, N6F1C5, N6F0C6] {
+            let [.., mut envelope] = pinned();
+            envelope.inner.configuration = configuration;
+            envelope.inner.certify = CertifyChoice::Always;
+            envelope.inner.degraded_victim = configuration.n as usize - 1;
+            let (cut, _) = prepare(envelope.clone());
+            assert!(
+                matches!(&cut.inner.partition, Partition::Static(partition)
+                    if partition.nodes() == configuration.n as usize),
+                "{configuration:?}: {:?}",
+                cut.inner.partition
+            );
+            run(envelope, standard_run);
         }
     }
 
