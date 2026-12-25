@@ -1095,8 +1095,8 @@ where
     })
 }
 
-/// [`fuzz_marshal_standard_disrupter_ring`] under the clogs, slow links and
-/// crash of
+/// [`fuzz_marshal_standard_disrupter_ring`] under the clogs, slow links, crash
+/// and channel cut of
 /// [`fuzz_marshal_standard_compound`](super::fuzz_marshal_standard_compound),
 /// drawn from the same bytes and admitted by the same fault budget. A node
 /// that the crash restarts keeps its ledger.
@@ -2332,17 +2332,25 @@ mod tests {
                 Unstructured::new(&bytes),
             )
             .expect("decodes");
-            let (ring, ring_crash, ring_budget) =
+            let (ring, ring_crash, ring_budget, ring_cut) =
                 compound::prepare_with(ring, false, |input| &mut input.base);
-            let (plain, plain_crash, plain_budget) = compound::prepare(plain, false);
+            let (plain, plain_crash, plain_budget, plain_cut) = compound::prepare(plain, false);
             assert_eq!(
-                (ring.axes, &ring.clogs, &ring.slow, ring_crash, ring_budget),
+                (
+                    ring.axes,
+                    &ring.clogs,
+                    &ring.slow,
+                    ring_crash,
+                    ring_budget,
+                    ring_cut
+                ),
                 (
                     plain.axes,
                     &plain.clogs,
                     &plain.slow,
                     plain_crash,
-                    plain_budget
+                    plain_budget,
+                    plain_cut
                 ),
                 "{bytes:?}"
             );
