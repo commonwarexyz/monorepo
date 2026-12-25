@@ -20,8 +20,8 @@
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
 //! - a run that checks only safety (a faulty application on the standard
-//!   stack, a `Vote` handoff, or [`Settings`] that make it safety-only, below)
-//!   enters [`Phase::SafetyOnly`] first;
+//!   stack, or [`Settings`] that make it safety-only, below) enters
+//!   [`Phase::SafetyOnly`] first;
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
@@ -42,9 +42,9 @@
 //!
 //! A run with an axis also draws its [`Settings`] (see [`super::hetero`]):
 //! per-node engine settings of the honest validators and a slow verification
-//! before GST, armed around the run. An aggressive plan or a `Vote` handoff on
-//! any honest node makes the run safety-only; the runner lifts the slow
-//! verification when phase 1 ends, before the heal.
+//! before GST, armed around the run. An aggressive plan makes the run
+//! safety-only; the runner lifts the slow verification when phase 1 ends,
+//! before the heal.
 
 use super::{
     Crash, Crashed, MarshalDisrupterInput,
@@ -68,6 +68,7 @@ use commonware_consensus_fuzz_core::{
     fault_envelope::{Axes, CRASH_TAG, FaultEnvelope, Heal, grant},
     hetero::HeteroPlan,
     ingress,
+    mode_liveness::ModeLivenessInput,
     simplex::Simplex,
     slow,
 };
@@ -237,12 +238,11 @@ pub(crate) fn run_prepared<I>(
 /// Whether the disrupter run of `input` under `settings` checks progress: as
 /// the runners decide it for the plain disrupter.
 fn liveness(input: &MarshalDisrupterInput, coding: bool, settings: &Settings) -> Liveness {
-    let liveness = if !coding && input.application == ApplicationChoice::Faulty {
-        Liveness::SafetyOnly
-    } else {
-        Liveness::sampled(input.handoff, input.optimistic_views, input.term_length)
+    let mode = ModeLivenessInput {
+        accepting_application: coding || input.application == ApplicationChoice::AlwaysAccept,
+        ..Liveness::mode(input.handoff, input.optimistic_views, input.term_length)
     };
-    settings.liveness(liveness, input.term_length, hetero::base(input))
+    settings.liveness(mode, input.term_length, hetero::base(input))
 }
 
 /// The run's crash, budget, settings and channel cut, with every planned
@@ -409,9 +409,9 @@ mod tests {
         }
     }
 
-    /// The budget follows the liveness contract: a `Stage` run over a multi-view
-    /// term with lookahead keeps the measured window on both stacks, while a
-    /// `Vote` run, and a faulty application on the standard stack, check safety
+    /// The budget follows the liveness contract: a `Stage` or a `Vote` run over
+    /// a multi-view term with lookahead keeps the measured window on both
+    /// stacks, while a faulty application on the standard stack checks safety
     /// only. The coding stack always runs the always-accepting application.
     #[test]
     fn prepare_keeps_checked_budget_for_stage_and_stable_terms() {
@@ -436,7 +436,7 @@ mod tests {
         };
         for coding in [false, true] {
             assert_eq!(phase(&stage, coding), Phase::PreGst, "coding={coding}");
-            assert_eq!(phase(&vote, coding), Phase::SafetyOnly, "coding={coding}");
+            assert_eq!(phase(&vote, coding), Phase::PreGst, "coding={coding}");
         }
         assert_eq!(phase(&faulty, false), Phase::SafetyOnly);
         assert_eq!(phase(&faulty, true), Phase::PreGst);
@@ -444,11 +444,11 @@ mod tests {
 
     /// The budget follows the settings and the channel cut a run with an axis
     /// draws from its tape: it checks safety only exactly when the plan is
-    /// aggressive, gives an honest node a `Vote` handoff or the cut is
-    /// persistent. The tapes reach both settings sides, a liveness-safe plan
-    /// that gives an honest node `Stage`, a slow verification under a measured
-    /// window, a persistent cut under settings that check progress and a
-    /// temporary cut under settings that check safety only.
+    /// aggressive or the cut is persistent. The tapes reach both settings
+    /// sides, liveness-safe plans that give an honest node `Stage` and `Vote`,
+    /// a slow verification under a measured window, a persistent cut under
+    /// settings that check progress and a temporary cut under settings that
+    /// check safety only.
     #[test]
     fn prepare_follows_the_drawn_settings() {
         let mut seen = BTreeSet::new();
@@ -467,8 +467,7 @@ mod tests {
                 );
                 let handoffs = handoffs(settings, &input);
                 let aggressive = matches!(settings.hetero.mode(), HeteroMode::Aggressive);
-                let vote = handoffs.contains(&Handoff::Vote(()));
-                let phase = if aggressive || vote || cut.is_persistent() {
+                let phase = if aggressive || cut.is_persistent() {
                     Phase::SafetyOnly
                 } else {
                     Phase::PreGst
@@ -478,8 +477,8 @@ mod tests {
                     phase,
                     "seed {seed} coding={coding}: {settings} {cut}"
                 );
-                if aggressive || vote {
-                    seen.insert(if aggressive { "aggressive" } else { "vote" });
+                if aggressive {
+                    seen.insert("aggressive");
                     if cut.is_temporary() {
                         seen.insert("temporary_cut_safety_only");
                     }
@@ -488,6 +487,9 @@ mod tests {
                 } else {
                     if handoffs.contains(&Handoff::Stage(())) {
                         seen.insert("stage");
+                    }
+                    if handoffs.contains(&Handoff::Vote(())) {
+                        seen.insert("vote");
                     }
                     if !settings.verify_delay.is_off() {
                         seen.insert("slow");
@@ -574,6 +576,37 @@ mod tests {
             for seed in PINNED {
                 assert_eq!(checked_run(seed, coding), checked_run(seed, coding));
             }
+        }
+    }
+
+    /// A `Vote` run over three-view terms with a lookahead of two, under the
+    /// plans its tape draws, passes through each compound entry and ends in the
+    /// same report, with the same restarts, when it runs again.
+    #[test]
+    fn a_vote_compound_run_passes_and_repeats() {
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            term_length: TermLength::new(NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Vote(()),
+            ..checked(data.clone(), 3)
+        };
+        let run = |coding: bool| {
+            seams::reset();
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let report = if coding {
+                fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+            } else {
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+            };
+            let restarts = seams::take_trace()
+                .into_iter()
+                .filter(|event| matches!(event, seams::Event::Restarted(..)))
+                .count();
+            (report, restarts)
+        };
+        for coding in [false, true] {
+            assert_eq!(run(coding), run(coding), "coding={coding}");
         }
     }
 
@@ -828,7 +861,7 @@ mod tests {
             ),
             (stage_handoffs(), input.clone(), Liveness::Checked),
             (stage_handoffs(), from_stage, Liveness::Checked),
-            (vote_handoffs(), input.clone(), Liveness::SafetyOnly),
+            (vote_handoffs(), input.clone(), Liveness::Checked),
             (
                 plan(
                     HeteroPlan::new(
@@ -986,16 +1019,25 @@ mod tests {
         }
     }
 
-    /// Control of the per-node handoff switch, safety-only side: the same
-    /// unreachable target gets no liveness verdict when the plan gives an
-    /// honest node `Vote` over the input's `Wait`.
+    /// Control of the per-node handoff switch under the cyclic elector: a
+    /// plan that gives an honest node `Vote` over the input's `Wait` keeps the
+    /// liveness verdict.
     #[test]
-    fn a_stall_under_a_vote_handoff_passes() {
+    fn a_stall_under_a_vote_handoff_names_its_failure() {
         let settings = vote_handoffs();
         let handoffs = handoffs(settings, &stalled());
         assert!(handoffs.contains(&Handoff::Vote(())), "{handoffs:?}");
         for coding in [false, true] {
-            assert_eq!(stall(settings, coding), None, "coding={coding}");
+            assert_names_its_failure(settings, coding);
+        }
+    }
+
+    /// Aggressive timers on every honest node: a plan that makes the run
+    /// safety-only on both stacks.
+    fn aggressive_timers() -> Settings {
+        Settings {
+            hetero: HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::AllDistinct, 0),
+            verify_delay: VerifyDelayPlan::OFF,
         }
     }
 
@@ -1003,10 +1045,7 @@ mod tests {
     /// an aggressive plan gets no liveness verdict.
     #[test]
     fn a_stall_under_an_aggressive_plan_passes() {
-        let settings = Settings {
-            hetero: HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::AllDistinct, 0),
-            verify_delay: VerifyDelayPlan::OFF,
-        };
+        let settings = aggressive_timers();
         for coding in [false, true] {
             assert_eq!(stall(settings, coding), None, "coding={coding}");
         }
@@ -1292,7 +1331,7 @@ mod tests {
         }
     }
 
-    /// A safety-only run (a `Vote` handoff) with a temporary cut of the
+    /// A safety-only run (an aggressive plan) with a temporary cut of the
     /// broadcast of every node ends without a panic on both stacks.
     #[test]
     fn a_safety_only_run_with_an_all_scope_temporary_cut_ends_without_a_panic() {
@@ -1303,10 +1342,8 @@ mod tests {
             Scope::All,
         );
         for coding in [false, true] {
-            let input = MarshalDisrupterInput {
-                handoff: Handoff::Vote(()),
-                ..checked(bytes(1, 64), 3)
-            };
+            let _settings = hetero::seams::force(aggressive_timers());
+            let input = checked(bytes(1, 64), 3);
             let report = ingress::checked(|| cut_run_of(input, plan, coding));
             assert_eq!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
         }
@@ -1358,8 +1395,8 @@ mod tests {
     /// checked as in the targets: each run carries both plans and checks
     /// safety only when either does. Liveness-safe settings with a slow pair
     /// under a temporary cut of node 1's broadcast and backfill, `Stage`
-    /// handoffs under a persistent cut of the same channels, and a `Vote`
-    /// handoff under a temporary cut of the broadcast of every node.
+    /// handoffs under a persistent cut of the same channels, and an
+    /// aggressive plan under a temporary cut of the broadcast of every node.
     #[test]
     fn heterogeneous_settings_and_a_channel_cut_run_on_both_stacks() {
         let slow = Settings {
@@ -1390,7 +1427,7 @@ mod tests {
                 true,
             ),
             (
-                vote_handoffs(),
+                aggressive_timers(),
                 cut_of(
                     ChannelCutMode::Temporary,
                     RELAY,
@@ -1424,7 +1461,7 @@ mod tests {
     /// out of reach, a crash run fails by name when both the settings and the
     /// cut check progress (`Stage` handoffs under a temporary cut), and ends
     /// without a panic when either checks safety only (`Stage` handoffs under
-    /// a persistent cut, a `Vote` handoff under a temporary cut), on both
+    /// a persistent cut, an aggressive plan under a temporary cut), on both
     /// stacks.
     #[test]
     fn a_stall_under_settings_and_a_cut_fails_only_when_both_check_progress() {
@@ -1442,7 +1479,7 @@ mod tests {
             for (settings, plan, fails) in [
                 (stage_handoffs(), temporary, true),
                 (stage_handoffs(), persistent, false),
-                (vote_handoffs(), temporary, false),
+                (aggressive_timers(), temporary, false),
             ] {
                 let _settings = hetero::seams::force(settings);
                 let _forced = channel_cut::seams::force(plan);

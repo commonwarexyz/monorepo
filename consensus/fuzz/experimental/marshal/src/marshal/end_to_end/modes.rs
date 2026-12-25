@@ -17,7 +17,7 @@ use commonware_consensus_fuzz_core::{
 /// Records the modes of a disrupter run of `input`: four validators, the first
 /// of them a Byzantine one that runs the input's strategy, except in a
 /// gray-failure or rollback run, whose four validators are honest. The
-/// degraded links are those of the last validator.
+/// degraded links are those of the input's degraded victim.
 pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
     let all_honest = gray_failure::armed().is_some() || rollback::armed().is_some();
     reach::record(labels::mode::N4);
@@ -31,7 +31,9 @@ pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
     reach::record_partition(&input.partition);
     if input.degraded_network {
         reach::record(labels::mode::DEGRADED_ACTIVE);
-        reach::record(labels::mode::DEGRADED_VICTIM_3);
+        if let Some(label) = labels::mode::degraded_victim(input.degraded_victim) {
+            reach::record(label);
+        }
     }
     reach::record_forwarding(input.forwarding);
     if !all_honest {
@@ -129,6 +131,38 @@ mod tests {
                     .any(|label| label.starts_with("mode_strategy_")),
                 "{recorded:?}"
             );
+        }
+    }
+
+    /// The victim label of a degraded run names the honest validator the
+    /// runner degrades: byte 0 of a connected run with degraded draw 7 and
+    /// victim selector 0, 1 or 2 degrades validator 3, 2 or 1.
+    #[test]
+    fn the_degraded_victim_label_follows_the_decoded_victim() {
+        let victims = [
+            labels::mode::DEGRADED_VICTIM_1,
+            labels::mode::DEGRADED_VICTIM_2,
+            labels::mode::DEGRADED_VICTIM_3,
+        ];
+        for (selector, victim) in [(0u8, 3usize), (1, 2), (2, 1)] {
+            let mut raw = vec![0u8; 16];
+            raw[0] = 0x38 | selector << 6;
+            let input: MarshalDisrupterInput =
+                commonware_consensus_fuzz_core::reach::decode_input(&raw).expect("decodes");
+            assert!(input.degraded_network, "{selector}");
+            assert_eq!(input.degraded_victim, victim, "{selector}");
+            let recorded = labels_of(|| record_marshal_disrupter_modes(&input));
+            assert!(
+                recorded.contains(labels::mode::DEGRADED_ACTIVE),
+                "{recorded:?}"
+            );
+            for (index, label) in victims.iter().enumerate() {
+                assert_eq!(
+                    recorded.contains(label),
+                    index + 1 == victim,
+                    "{selector}: {recorded:?}"
+                );
+            }
         }
     }
 

@@ -25,8 +25,8 @@
 //!   budget; failure to make progress panics with a per-node diagnostic. A
 //!   saturated node is excluded, and an empty checked set is counted and
 //!   reported as unmeasured. A run that `Liveness` leaves safety-only (a
-//!   `Vote` handoff, a faulty application or a forged height) gets no verdict:
-//!   the window closes silently and the run checks safety only.
+//!   faulty application, a forged height or a forged workload operation) gets
+//!   no verdict: the window closes silently and the run checks safety only.
 //!
 //! Safety invariants then assert in-order delivery and cross-node agreement.
 //!
@@ -136,6 +136,7 @@ use commonware_consensus_fuzz_core::{
     gray_failure::GrayController,
     ingress::{self, Sample},
     journaled_votes, journaled_votes_with_digest,
+    mode_liveness::ModeLivenessInput,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
@@ -860,7 +861,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
 
 /// Crypto: `P` (target uses `SimplexCertificateMock`). Marshal: standard,
 /// deferred. Cluster: `N4F1C3`, disrupter only (no Twins). Liveness: checked
-/// except under a `Vote` handoff or a faulty application. App: from fuzz input.
+/// except under a faulty application. App: from fuzz input.
 pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
     let _ = run_standard_disrupter::<P>(input, None, None, None);
 }
@@ -891,10 +892,10 @@ pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupte
 /// block of a term without a nullification, and the byzantine node proposes at
 /// view 1 alone, so only under a single-view term is that block also the
 /// uncertified parent of the next term's handoff.
-/// Under the always-accepting application, a zero height offset and a `Wait` or
-/// `Stage` handoff, at any term length and lookahead, honest nodes must still
-/// route around the byzantine-led first term and deliver the target number of
-/// ordered blocks; every other sample checks safety only. Liveness: as above.
+/// Under the always-accepting application and a zero height offset, under any
+/// handoff, term length and lookahead, honest nodes must still route around the
+/// byzantine-led first term and deliver the target number of ordered blocks;
+/// every other sample checks safety only. Liveness: as above.
 /// App: from fuzz input. Instantiate with a `P` whose elector pins the byzantine
 /// index to view 1 (see `SimplexCertificateMockByzantineFirstLeader`).
 ///
@@ -1045,37 +1046,24 @@ where
     let executor = deterministic::Runner::new(cfg);
 
     let term_length = input.term_length;
+    let application_choice = input.application;
     // A faulty application (rejecting the byzantine leader's first view on the
     // dissemination target, and the last view of every term in the fault
-    // window on the plain disrupter) or a forged height checks safety only; the
-    // poison bases force the always-accepting application. Otherwise the
-    // handoff decides (see `Liveness::sampled`).
-    let application_choice = input.application;
-    let liveness = match (application_choice, broadcast_fault) {
-        (ApplicationChoice::Faulty, _) => Liveness::SafetyOnly,
-        (ApplicationChoice::AlwaysAccept, Some(_)) => {
-            if input.height_offset == HeightOffset::Zero {
-                Liveness::sampled(input.handoff, input.optimistic_views, term_length)
-            } else {
-                Liveness::SafetyOnly
-            }
-        }
-        (ApplicationChoice::AlwaysAccept, None) => {
-            Liveness::sampled(input.handoff, input.optimistic_views, term_length)
-        }
+    // window on the plain disrupter), a forged height, a forged workload
+    // operation or a persistent channel cut checks safety only; the poison
+    // bases force the always-accepting application. A compound run's
+    // settings give each honest engine its own settings, can make the run
+    // safety-only and stretch its post-GST window.
+    let forged_height = broadcast_fault.is_some() && input.height_offset != HeightOffset::Zero;
+    let mode = ModeLivenessInput {
+        accepting_application: application_choice == ApplicationChoice::AlwaysAccept,
+        forged_workload: forged_height || workload.safety_only(),
+        channel_cut_liveness_safe: !channel_cut::is_persistent(),
+        ..Liveness::mode(input.handoff, input.optimistic_views, term_length)
     };
-    // A persistent channel cut holds after GST, so the run checks safety
-    // only.
-    let liveness = if workload.safety_only() || channel_cut::is_persistent() {
-        Liveness::SafetyOnly
-    } else {
-        liveness
-    };
-    // A compound run's settings give each honest engine its own settings, can
-    // make the run safety-only and stretch its post-GST window.
     let settings = hetero::armed();
     let base = hetero::base(&input);
-    let liveness = settings.liveness(liveness, term_length, base);
+    let liveness = settings.liveness(mode, term_length, base);
     let window = settings
         .window_scale(term_length, base)
         .scale_window(MARSHAL_LIVENESS_WINDOW);
@@ -1755,7 +1743,7 @@ pub(super) fn check_ingress<T: std::fmt::Display>(
 }
 
 /// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3`, disrupter only (no Twins).
-/// Liveness: checked except under a `Vote` handoff. App: fixed always-accept.
+/// Liveness: checked under every handoff. App: fixed always-accept.
 ///
 /// The Commitment-typed disrupter signs conflicting coding proposals with the
 /// Byzantine identity's key, so notarize and finalize equivocations reach the
@@ -2435,15 +2423,11 @@ where
         // persistent channel cut makes it safety-only too.
         let settings = hetero::armed();
         let base = hetero::base(&input);
-        let liveness = if channel_cut::is_persistent() {
-            Liveness::SafetyOnly
-        } else {
-            settings.liveness(
-                Liveness::sampled(input.handoff, input.optimistic_views, input.term_length),
-                input.term_length,
-                base,
-            )
+        let mode = ModeLivenessInput {
+            channel_cut_liveness_safe: !channel_cut::is_persistent(),
+            ..Liveness::mode(input.handoff, input.optimistic_views, input.term_length)
         };
+        let liveness = settings.liveness(mode, input.term_length, base);
         let window = settings
             .window_scale(input.term_length, base)
             .scale_window(MARSHAL_LIVENESS_WINDOW);
@@ -3139,15 +3123,76 @@ mod tests {
         fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(MAX_REQUIRED + 1));
     }
 
-    /// The healthy side of [stage_stall_fails_liveness]: under `Vote` the same
-    /// unreachable target passes, as an early handoff checks safety only.
-    #[test]
-    fn vote_stall_stays_safety_only() {
-        let input = MarshalDisrupterInput {
+    /// A disrupter input with a `Vote` handoff, three-view terms and a
+    /// lookahead of two.
+    fn vote_input(required_containers: u64) -> MarshalDisrupterInput {
+        MarshalDisrupterInput {
             handoff: Handoff::Vote(()),
-            ..stage_input(MAX_REQUIRED + 1)
+            ..stage_input(required_containers)
+        }
+    }
+
+    /// A `Vote` run over multi-view terms with lookahead checks progress under
+    /// the cyclic elector: a target in the next epoch, which no node can
+    /// reach, fails it.
+    #[test]
+    #[should_panic(expected = "marshal: no post-GST progress")]
+    fn vote_stall_fails_liveness() {
+        let input = vote_input(MAX_REQUIRED + 1);
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+    }
+
+    /// The coding stack checks the same `Vote` run.
+    #[test]
+    #[should_panic(expected = "marshal: no post-GST progress")]
+    fn coding_vote_stall_fails_liveness() {
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(vote_input(MAX_REQUIRED + 1));
+    }
+
+    /// The healthy side of [vote_stall_fails_liveness]: under a faulty
+    /// application the same unreachable target passes, as a rejecting
+    /// application checks safety only.
+    #[test]
+    fn faulty_vote_stall_stays_safety_only() {
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..vote_input(MAX_REQUIRED + 1)
         };
         let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+    }
+
+    /// A `Vote` run over multi-view terms with lookahead that must reach the
+    /// last height of its epoch holds every check on the deferred, the inline
+    /// and the coding stack, and ends in the same auditor state at the same
+    /// time when it runs again.
+    #[test]
+    fn vote_runs_pass_and_repeat() {
+        let deferred = || {
+            let (state, end, _) = run_standard_disrupter::<SimplexCertificateMock>(
+                vote_input(MAX_REQUIRED),
+                None,
+                None,
+                None,
+            );
+            (state, end)
+        };
+        let inline = || {
+            let (state, end, _) =
+                run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                    MarshalChoice::Inline,
+                    vote_input(MAX_REQUIRED),
+                    None,
+                    None,
+                    None,
+                );
+            (state, end)
+        };
+        let coding = || {
+            run_coding_disrupter::<SimplexCertificateMock>(vote_input(MAX_REQUIRED), false, None)
+        };
+        assert_eq!(deferred(), deferred());
+        assert_eq!(inline(), inline());
+        assert_eq!(coding(), coding());
     }
 
     /// A live control of the delivery tie: every honest engine's

@@ -51,7 +51,7 @@
 //! marshal serves at the end belongs to the epoch of its height, verifies
 //! under that epoch's scheme and under no adjacent epoch's
 //! (`check_epoch_certificates`). Liveness is checked as on the basic target (a
-//! `Vote` handoff or a faulty application makes the run safety-only); every
+//! faulty application makes the run safety-only); every
 //! run that prunes completed epochs is safety-only too, since raw marshal has
 //! no state sync to bring a lagging node past a pruned height. After GST every honest node
 //! below the target height must reach it within `MARSHAL_LIVENESS_WINDOW`
@@ -116,6 +116,7 @@ use commonware_consensus_fuzz_core::{
     ingress::{self, Sample},
     journaled_votes,
     knobs::KnobPlan,
+    mode_liveness::ModeLivenessInput,
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     simplex::Simplex,
@@ -539,14 +540,13 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
 /// height every other node has pruned.
 fn liveness(input: &MarshalMultiEpochInput) -> Liveness {
     let base = &input.base;
-    if base.application == ApplicationChoice::Faulty
-        || input.prune_completed_epochs
-        || channel_cut::is_persistent()
-    {
-        return Liveness::SafetyOnly;
-    }
-    let liveness = Liveness::sampled(base.handoff, base.optimistic_views, base.term_length);
-    hetero::armed().liveness(liveness, base.term_length, hetero::base(base))
+    let mode = ModeLivenessInput {
+        accepting_application: base.application == ApplicationChoice::AlwaysAccept,
+        channel_cut_liveness_safe: !channel_cut::is_persistent(),
+        prune_completed_epochs: input.prune_completed_epochs,
+        ..Liveness::mode(base.handoff, base.optimistic_views, base.term_length)
+    };
+    hetero::armed().liveness(mode, base.term_length, hetero::base(base))
 }
 
 /// The boundary deliveries of one marshal: each delivery of the last height of
@@ -2557,6 +2557,19 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    /// An unpruned `Vote` run over three-view terms with a lookahead of two
+    /// passes across two epoch boundaries and gives the same report when it
+    /// runs again.
+    #[test]
+    fn a_vote_run_passes_and_repeats() {
+        let mut vote = input(3, 2, 2, false, vec![6; 16]);
+        vote.base.handoff = Handoff::Vote(());
+        vote.base.term_length = TermLength::new(NZU32!(3));
+        vote.base.optimistic_views = ViewDelta::new(2);
+        let run = || fuzz_marshal_standard_multi_epoch::<Mock>(envelope(vote.clone(), &[]));
+        assert_eq!(run(), run());
+    }
+
     /// The empty input and small inputs with and without pruning run without a
     /// panic.
     #[test]
@@ -2924,29 +2937,42 @@ mod tests {
         assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
     }
 
-    /// Control of the safety-only switches: the node cut off from the time it
-    /// enters epoch 1 gets no liveness verdict under an aggressive plan, or
-    /// under a plan that gives an honest node `Vote` over the input's `Wait`.
+    /// Control of the per-node handoff switch and of the safety-only switch:
+    /// the node cut off from the time it enters epoch 1 fails the run by name
+    /// under a plan that gives an honest node `Vote` over the input's `Wait`,
+    /// and gets no liveness verdict under an aggressive plan.
     #[test]
-    fn a_node_cut_off_under_safety_only_settings_passes() {
+    fn a_node_cut_off_fails_under_vote_handoffs_and_passes_under_an_aggressive_plan() {
         let checked = input(2, 3, 2, false, vec![5; 16]);
         let own = hetero::base(&checked.base);
-        for plan in [
-            HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::AllDistinct, 0),
-            HeteroPlan::new(HeteroMode::LivenessSafe, HANDOFF, Pattern::AllDistinct, 0),
-        ] {
-            let settings = hetero::Settings {
-                hetero: plan,
-                verify_delay: hetero::VerifyDelayPlan::OFF,
-            };
-            assert_eq!(
-                settings.liveness(Liveness::Checked, TermLength::ONE, own),
-                Liveness::SafetyOnly,
-                "{settings}"
-            );
-            let _planted = seams::isolate(1);
-            settings.run(|| run_multi_epoch::<Mock>(checked.clone()));
-        }
+        let mode = Liveness::mode(own.handoff, own.optimistic_views, TermLength::ONE);
+        let settings = |hetero| hetero::Settings {
+            hetero,
+            verify_delay: hetero::VerifyDelayPlan::OFF,
+        };
+        let vote = settings(HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            HANDOFF,
+            Pattern::AllDistinct,
+            0,
+        ));
+        let aggressive = settings(HeteroPlan::new(
+            HeteroMode::Aggressive,
+            TIMERS,
+            Pattern::AllDistinct,
+            0,
+        ));
+        assert_eq!(vote.liveness(mode, TermLength::ONE, own), Liveness::Checked);
+        assert_eq!(
+            aggressive.liveness(mode, TermLength::ONE, own),
+            Liveness::SafetyOnly
+        );
+        let _planted = seams::isolate(1);
+        let message = failure(|| {
+            vote.run(|| run_multi_epoch::<Mock>(checked.clone()));
+        });
+        assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+        aggressive.run(|| run_multi_epoch::<Mock>(checked.clone()));
     }
 
     /// The Marshal channel cut of `mode` on node 1's block channels (the
@@ -2994,25 +3020,36 @@ mod tests {
     /// Control of the composed liveness switch: the node cut off from the
     /// time it enters epoch 1 fails the run by name under `Stage` handoffs
     /// and a temporary cut of its block channels, and gets no liveness
-    /// verdict under `Stage` handoffs and a persistent cut or under a `Vote`
-    /// handoff and a temporary cut.
+    /// verdict under `Stage` handoffs and a persistent cut or under an
+    /// aggressive plan and a temporary cut.
     #[test]
     fn a_node_cut_off_under_settings_and_a_cut_fails_only_when_both_check_progress() {
         use commonware_consensus_fuzz_core::channel_cut::ChannelCutMode;
         let checked = input(2, 3, 2, false, vec![5; 16]);
         let own = hetero::base(&checked.base);
-        let settings = |pattern| hetero::Settings {
-            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, HANDOFF, pattern, 0),
+        let mode = Liveness::mode(own.handoff, own.optimistic_views, TermLength::ONE);
+        let settings = |hetero| hetero::Settings {
+            hetero,
             verify_delay: hetero::VerifyDelayPlan::OFF,
         };
-        let stage = settings(Pattern::SplitHalf);
-        let vote = settings(Pattern::AllDistinct);
+        let stage = settings(HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            HANDOFF,
+            Pattern::SplitHalf,
+            0,
+        ));
+        let aggressive = settings(HeteroPlan::new(
+            HeteroMode::Aggressive,
+            TIMERS,
+            Pattern::AllDistinct,
+            0,
+        ));
         assert_eq!(
-            stage.liveness(Liveness::Checked, TermLength::ONE, own),
+            stage.liveness(mode, TermLength::ONE, own),
             Liveness::Checked
         );
         assert_eq!(
-            vote.liveness(Liveness::Checked, TermLength::ONE, own),
+            aggressive.liveness(mode, TermLength::ONE, own),
             Liveness::SafetyOnly
         );
         let _planted = seams::isolate(1);
@@ -3026,6 +3063,6 @@ mod tests {
         });
         assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
         run(stage, ChannelCutMode::Persistent);
-        run(vote, ChannelCutMode::Temporary);
+        run(aggressive, ChannelCutMode::Temporary);
     }
 }

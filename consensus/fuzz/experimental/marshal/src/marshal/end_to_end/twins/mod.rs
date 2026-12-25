@@ -1014,8 +1014,9 @@ where
 
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, wrapper from the
 /// input's `marshal` field. Cluster: `N4F1C3` Twins, general campaign. Liveness: checked
-/// except under a `Vote` handoff. App: from fuzz input (always-accept or faulty;
-/// the faulty one acts only inside the scripted prefix).
+/// under every handoff. App: from fuzz input (always-accept or faulty; the
+/// faulty one acts only inside the scripted prefix, so it never makes the run
+/// safety-only).
 pub fn fuzz_marshal_standard_twins(input: MarshalTwinsInput) {
     let _ = run_standard_twins(input, None);
 }
@@ -1284,6 +1285,30 @@ mod tests {
         }
     }
 
+    /// A checked post-prefix wait whose stall the workload excuses records
+    /// the run as safety-only and not as checked.
+    #[test]
+    fn an_excused_stall_records_no_checked_liveness() {
+        deterministic::Runner::default().start(|context| async move {
+            let honest = vec![(1, Application::<B<SimplexCertificateMock>>::manual_ack())];
+            let excused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            reach::reset();
+            wait_for_liveness(
+                &context,
+                &honest,
+                View::zero(),
+                1,
+                Arc::from("test"),
+                Liveness::Checked,
+                Some(excused),
+            )
+            .await;
+            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
+            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
+            reach::reset();
+        });
+    }
+
     #[test]
     fn general_stack_samples_tight_and_deep_ack_windows() {
         let deferred = MarshalChoice::Deferred;
@@ -1382,6 +1407,32 @@ mod tests {
     #[test]
     fn stage_twins_run_passes() {
         let _ = run_standard_twins(stage_twins_input(1), None);
+    }
+
+    /// [`stage_twins_input`] with a `Vote` handoff.
+    fn vote_twins_input(trailing_blocks: u8) -> MarshalTwinsInput {
+        MarshalTwinsInput {
+            handoff: Handoff::Vote(()),
+            ..stage_twins_input(trailing_blocks)
+        }
+    }
+
+    /// A `Vote` Twins run over multi-view terms with lookahead checks
+    /// post-prefix progress under the cyclic elector: more trailing blocks
+    /// than an epoch holds fail it.
+    #[test]
+    #[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]
+    fn vote_twins_stall_fails_liveness() {
+        let unreachable = u8::try_from(super::super::MAX_REQUIRED + 1).expect("an epoch fits u8");
+        let _ = run_standard_twins(vote_twins_input(unreachable), None);
+    }
+
+    /// A `Vote` Twins run over multi-view terms with lookahead passes and
+    /// ends in the same state at the same time when it runs again.
+    #[test]
+    fn vote_twins_runs_pass_and_repeat() {
+        let run = || run_standard_twins(vote_twins_input(1), None);
+        assert_eq!(run(), run());
     }
 
     /// The Twins control of the delivery tie: every honest engine's

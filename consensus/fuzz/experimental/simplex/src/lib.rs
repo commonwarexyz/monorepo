@@ -32,7 +32,7 @@ use commonware_consensus::{
     Handoff, IndexSubscription, Monitor, Viewable,
     simplex::{
         Engine, Floor, ForwardPolicy, SkipBudget, SkipPolicy, config,
-        elector::Config as ElectorConfig,
+        elector::{Config as ElectorConfig, Elector, Mode as ElectorMode},
         mocks::{application, reporter, reporter::Reporter as MockReporter, twins},
         types::{Certificate, Vote},
     },
@@ -56,6 +56,7 @@ use commonware_consensus_fuzz_core::{
     fuzz_runtime_timeout,
     gray_failure::{self, GrayController},
     hetero::WindowScale,
+    mode_liveness::{self, ElectorKind, ModeLivenessInput},
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -278,24 +279,76 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
     quiet_run(input, trusted) && input.slow_certifiers
 }
 
-/// Whether a run must make progress: a valid configuration, no withheld
-/// block, no aggressive knob or heterogeneous settings
-/// ([`FuzzInput::window_scale`]), no congestion that outlasts GST
+/// How scheme `P`'s elector picks leaders: dynamic when it elects only from
+/// the certificate that unlocks a view ([`ElectorMode::early`] is `None`, as
+/// for the threshold VRF's `Random`), so consensus never pipelines its
+/// handoffs; cyclic otherwise, as every scheduled elector of these harnesses
+/// is a round robin.
+fn elector_kind<P: simplex::Simplex>() -> ElectorKind {
+    let early = <<<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<P::Scheme>>::Mode as ElectorMode>::early::<()>();
+    if early.is_some() {
+        ElectorKind::Cyclic
+    } else {
+        ElectorKind::Dynamic
+    }
+}
+
+/// Whether a run must make progress ([`mode_liveness::evaluate`]) when its
+/// elector is `elector` and its engines run terms of `term_length`: a valid
+/// configuration, no withheld block, no aggressive knob or heterogeneous
+/// settings ([`FuzzInput::window_scale`]), no congestion that outlasts GST
 /// ([`CongestionPlan::is_liveness_safe`]), no channel cut that outlasts GST
 /// ([`ChannelCutPlan::is_liveness_safe`]) and no fault profile that does
-/// ([`fault_profile::FaultProfilePlan::is_liveness_safe`]). A run without a
-/// network fault must finalize `required_containers`; a run with one must make
-/// progress after its GST (see [`fault_schedule`] and [`end_fault_phase`];
-/// Ghost: [`gst_of`] and [`reach_gst`]). The progress windows stretch with the
+/// ([`fault_profile::FaultProfilePlan::is_liveness_safe`]). A cyclic or a
+/// dynamic elector keeps every handoff checked. A run without a network fault
+/// must finalize `required_containers`; a run with one must make progress
+/// after its GST (see [`fault_schedule`] and [`end_fault_phase`]; Ghost:
+/// [`gst_of`] and [`reach_gst`]). The progress windows stretch with the
 /// slowest engine ([`FuzzInput::window_scale`]).
+///
+/// Whether an honest engine votes early is read from the engines' own
+/// handoffs ([`FuzzInput::node_config`]). An application that answers each
+/// request on its own ([`arm_per_request`]) can also answer `Vote`; that
+/// matters only under a scheduled non-cyclic elector, which no Simplex scheme
+/// runs.
+fn standard_liveness(input: &FuzzInput, elector: ElectorKind, term_length: TermLength) -> bool {
+    let mut honest = input.configuration.faults as usize..input.configuration.n as usize;
+    mode_liveness::evaluate(ModeLivenessInput {
+        configuration_valid: input.configuration.is_valid(),
+        faults: input.configuration.faults,
+        elector,
+        handoff: input.handoff,
+        any_honest_votes_early: honest
+            .any(|node| input.node_config(node, term_length).handoff == Handoff::Vote(())),
+        term_length,
+        optimistic_views: input.optimistic_views,
+        accepting_application: true,
+        forged_workload: false,
+        withheld_block: !matches!(input.block_filter, BlockFilterChoice::None),
+        knobs_liveness_safe: input.knobs.is_liveness_safe(),
+        hetero_liveness_safe: input.hetero.is_liveness_safe(),
+        congestion_liveness_safe: input.congestion.is_liveness_safe(),
+        channel_cut_liveness_safe: input.channel_cut.is_liveness_safe(),
+        fault_profile_liveness_safe: input.fault_profile.is_liveness_safe(),
+        prune_completed_epochs: false,
+    })
+    .is_checked()
+}
+
+/// Whether a run of scheme `P` must make progress ([`standard_liveness`]
+/// under `P`'s [`elector_kind`] and effective term length).
+fn should_bound_standard_liveness_for<P: simplex::Simplex>(input: &FuzzInput) -> bool {
+    standard_liveness(
+        input,
+        elector_kind::<P>(),
+        P::effective_term_length(input.term_length),
+    )
+}
+
+/// Whether a run under a round-robin scheme must make progress
+/// ([`standard_liveness`]), for the runners that run only those.
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
-    input.configuration.is_valid()
-        && matches!(input.block_filter, BlockFilterChoice::None)
-        && input.knobs.is_liveness_safe()
-        && input.hetero.is_liveness_safe()
-        && input.congestion.is_liveness_safe()
-        && input.channel_cut.is_liveness_safe()
-        && input.fault_profile.is_liveness_safe()
+    standard_liveness(input, ElectorKind::Cyclic, input.term_length)
 }
 
 /// Mixed into every byte of the GST stream, so that it differs from the
@@ -1838,7 +1891,7 @@ async fn standard_network<P: simplex::Simplex>(
 /// and no heal. A run
 /// with a `schedule` runs its lead-in, its fault phase and its heal
 /// ([`start_fault_phase`], [`end_fault_phase`]); when it must make progress
-/// ([`should_bound_standard_liveness`]) its target is the heal's. Any other run
+/// ([`should_bound_standard_liveness_for`]) its target is the heal's. Any other run
 /// has no network fault and must finalize `required_containers` when it must
 /// make progress.
 #[allow(clippy::too_many_arguments)]
@@ -1861,7 +1914,7 @@ where
     P: simplex::Simplex,
     R: Monitor<Index = View>,
 {
-    let liveness = should_bound_standard_liveness(input);
+    let liveness = should_bound_standard_liveness_for::<P>(input);
     if let Some(runner) = runner {
         let (rebase, initial_partition) = trusted::release_standard(
             runner,
@@ -9645,6 +9698,94 @@ mod tests {
             message.starts_with("assertion `left == right` failed: invalid votes detected"),
             "{message}"
         );
+    }
+
+    /// Each scheme's elector kind: the threshold VRF's elector elects only
+    /// from certificates, and every round robin is cyclic.
+    #[test]
+    fn elector_kinds_follow_the_elector_mode() {
+        assert_eq!(
+            elector_kind::<SimplexBls12381ThresholdVrf>(),
+            ElectorKind::Dynamic
+        );
+        assert_eq!(
+            elector_kind::<SimplexCertificateMock>(),
+            ElectorKind::Cyclic
+        );
+        assert_eq!(
+            elector_kind::<SimplexCertificateMockAttributable>(),
+            ElectorKind::Cyclic
+        );
+        assert_eq!(
+            elector_kind::<SimplexCertificateMockByzantineFirstLeader>(),
+            ElectorKind::Cyclic
+        );
+        assert_eq!(
+            elector_kind::<SimplexCertificateMockCustomRoundRobin>(),
+            ElectorKind::Cyclic
+        );
+    }
+
+    /// A run with a Byzantine participant checks progress under every
+    /// handoff, term length and lookahead, under the cyclic and under the
+    /// dynamic elector, and so does one whose plan gives an honest engine a
+    /// `Vote` handoff, which only a scheduled non-cyclic elector makes
+    /// safety-only; a withheld block or an invalid configuration makes it
+    /// safety-only under both.
+    #[test]
+    fn standard_liveness_follows_the_shared_table() {
+        let both = |input: &FuzzInput| {
+            let cyclic = should_bound_standard_liveness_for::<SimplexCertificateMock>(input);
+            let dynamic = should_bound_standard_liveness_for::<SimplexBls12381ThresholdVrf>(input);
+            assert_eq!(should_bound_standard_liveness(input), cyclic);
+            assert_eq!(cyclic, dynamic, "{input:?}");
+            cyclic
+        };
+        for handoff in HANDOFF_DECISIONS {
+            for views in 1..=MAX_TERM_LENGTH {
+                let term = TermLength::new(NZU32!(views));
+                for lookahead in 0..=u64::from(views) + 2 {
+                    let input = FuzzInput {
+                        handoff,
+                        optimistic_views: ViewDelta::new(lookahead),
+                        ..test_input(SEED, 3, term)
+                    };
+                    assert!(both(&input), "{handoff:?} {term:?} {lookahead}");
+                }
+            }
+        }
+        let base = test_input(SEED, 3, TermLength::ONE);
+        let per_node_vote = FuzzInput {
+            hetero: HeteroPlan::new(
+                commonware_consensus_fuzz_core::hetero::HeteroMode::LivenessSafe,
+                commonware_consensus_fuzz_core::hetero::HANDOFF,
+                commonware_consensus_fuzz_core::hetero::Pattern::AllDistinct,
+                0,
+            ),
+            ..base.clone()
+        };
+        assert!((1..N4F1C3.n as usize).any(|node| {
+            per_node_vote.node_config(node, TermLength::ONE).handoff == Handoff::Vote(())
+        }));
+        assert!(both(&per_node_vote));
+        let scheduled = |input: &FuzzInput| {
+            standard_liveness(input, ElectorKind::ScheduledNonCyclic, TermLength::ONE)
+        };
+        assert!(scheduled(&base));
+        assert!(!scheduled(&per_node_vote));
+        let withheld = FuzzInput {
+            block_filter: BlockFilterChoice::DropRecipient {
+                view: View::new(2),
+                target_idx: 1,
+            },
+            ..base.clone()
+        };
+        assert!(!both(&withheld));
+        let invalid = FuzzInput {
+            configuration: commonware_consensus_fuzz_core::N4F3C1,
+            ..base
+        };
+        assert!(!both(&invalid));
     }
 
     #[test]
