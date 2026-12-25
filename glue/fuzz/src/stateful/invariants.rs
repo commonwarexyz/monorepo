@@ -42,6 +42,9 @@ struct Records {
     /// Arrival-ordered delivery log, so gaps, reordering, duplicates, and
     /// same-height forks all stay observable.
     delivered: Vec<(Height, Digest)>,
+    /// The engine was stopped for a restart and its next start has not
+    /// recorded its plan yet.
+    restarting: bool,
     /// The most recent block delivered at each height.
     blocks: BTreeMap<Height, Linkage>,
     /// The latest finalized tip reported by marshal.
@@ -243,6 +246,12 @@ impl EngineObservations {
         (records.max_applied, fresh)
     }
 
+    /// Record that the engine is stopped for a restart, until its next start
+    /// records its plan.
+    pub(super) fn note_stopped(&self) {
+        self.0.lock().restarting = true;
+    }
+
     /// Record a completed restart, `live` when the crash met state from the
     /// start before it ([`Self::live`]).
     pub(super) fn note_restart(&self, live: bool) {
@@ -287,6 +296,20 @@ impl EngineObservations {
             .count()
     }
 
+    /// Whether this engine's current start chose peer state sync; `None`
+    /// before its first start and while a restart has not recorded its new
+    /// start's plan.
+    pub(super) fn start_syncs(&self) -> Option<bool> {
+        let records = self.0.lock();
+        if records.restarting {
+            return None;
+        }
+        records.timeline.iter().rev().find_map(|event| match event {
+            Event::Startup(startup) => Some(startup.should_sync),
+            Event::Delivered(..) | Event::Applied(_) => None,
+        })
+    }
+
     /// How many heights this engine has applied since it last started.
     pub(super) fn applied_since_start(&self) -> usize {
         self.0
@@ -301,7 +324,9 @@ impl EngineObservations {
 
     /// Record what the startup plan decided when the engine started.
     pub(super) fn note_startup(&self, startup: Startup) {
-        self.0.lock().timeline.push(Event::Startup(startup));
+        let mut records = self.0.lock();
+        records.restarting = false;
+        records.timeline.push(Event::Startup(startup));
     }
 
     fn timeline(&self) -> Vec<Event> {
@@ -1974,6 +1999,25 @@ mod tests {
             floor_round: Some(Round::new(Epoch::zero(), View::new(1))),
             marshal_processed: None,
         }
+    }
+
+    /// Each start reports its own plan: none before the first start, none
+    /// while a restart has not recorded its new start, and applied heights do
+    /// not change it.
+    #[test]
+    fn start_syncs_follows_the_current_start() {
+        let node = EngineObservations::new();
+        assert_eq!(node.start_syncs(), None);
+        node.note_startup(sync_start());
+        node.record_applied(applied(1, b"root", 0, 0));
+        assert_eq!(node.start_syncs(), Some(true));
+        node.note_stopped();
+        assert_eq!(node.start_syncs(), None);
+        node.note_startup(Startup {
+            should_sync: false,
+            ..sync_start()
+        });
+        assert_eq!(node.start_syncs(), Some(false));
     }
 
     /// A synced database starts at the floor of the height it synced to,

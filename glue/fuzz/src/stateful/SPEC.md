@@ -165,7 +165,8 @@ produces, and on whether a block verifies.
   unified three-phase GST model (Phase 0 lead-in, Phase 1 fault phase, Phase 2 heal barrier with
   in-flight drain and processing allowance, fresh `Application::finalized` baselines,
   `TargetPolicy::AdvanceGlobalMax`, and a separate timer-derived recovery window):
-  - `restarts`, `restarts_db`, and `state_sync` assert I16 over all four nodes whenever
+  - `restarts` and `restarts_db` assert I16 over all four nodes, and `state_sync` over its three
+    serving nodes and over its joiner when the joiner's sync finished before GST (§7.4), whenever
     `prune == None` and no clogs or slow links are armed; pruned runs (`prune == Some(_)`) remain
     safety-only because `PruneControls` retains only `W + 1 + retained_marshal_blocks`, where `W`
     is the run's acknowledgement window (2, or 1 or 4 under a size plan; `sizes.rs`), so 2 to 11
@@ -187,9 +188,10 @@ produces, and on whether a block verifies.
   not watched. Its pruned runs are safety-only
   for the reason above, and its degraded runs as `restarts_db_clog`'s.
 
-  Every run MUST report whether liveness was checked (including watched count, target height, and
-  simulated GST-to-target duration) or skipped with its reason; an empty eligible set is reported
-  as skipped, never passed.
+  Every run MUST report whether liveness was checked (including watched count, target height,
+  simulated GST-to-target duration, and why a node waited for was not watched, if one was not) or
+  skipped with its reason; an empty eligible set, or one with no watched node, is reported as
+  skipped, never passed.
 
   Decision, 2026-12-18: narrowed R8 from universal safety-only to conditional post-GST liveness
   (I16) on the four all-correct recovery targets using the unified three-phase GST lifecycle
@@ -707,12 +709,26 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    crashes is GST.
 4. **Post-GST recovery and measurement (Phase 2).** When `prune == None`, the driver enters
    `HealMode::Progress`: it waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
-   per-node `max_applied` baselines, and requires every node (the joiner included) to reach
+   per-node `max_applied` baselines, and requires every watched node to reach
    `max(global_max + 1, required_heights)` and apply `required_heights` heights itself within the
-   timer-aware sync recovery window (I16). When `prune == Some(_)`, the driver runs a bounded
-   safety-only tail and reports `LivenessOutcome::Skipped(PruneEnabled)`: a joiner whose sync or
-   backfill stalls because the serving nodes pruned what it needed is a healthy timeout. I1-I4,
-   I9, I10, and I14 are checked. The joiner's first read-back, at the height above its sync
+   timer-aware sync recovery window (I16). The three serving nodes are always watched. The joiner
+   is watched only if its sync finished before GST. At GST, the instant `heal.at` records before
+   the drain, either its current start recorded a plan that did not choose peer state sync, which
+   follows a completed sync, or that start chose it and its stateful actor's `sync_done` gauge
+   reads 1, which a syncing start sets only after persisting its completed sync. A joiner stopped
+   for a restart whose new start has not recorded its plan has not finished. A joiner still
+   syncing at GST is not watched, because the target bounds neither its block rate nor how long a
+   serving node takes to serve a fetch (a fetch for operations past a serving node's latest
+   published snapshot waits for at most one publication while an apply is pending, and otherwise
+   fails and is retried), so no sync settings guarantee that the joiner catches up. Such a joiner
+   is waited for, after the watched nodes reach the target, until `SAFETY_TAIL_WINDOW` (15 s) after
+   GST or the end of the window, whichever comes first; missing it fails no I16 check, every safety
+   invariant still applies to it, and the run records
+   `LivenessOutcome::Checked { excluded: Some(SyncInProgress), .. }` (`excluded=sync-in-progress`
+   in the run record). When `prune == Some(_)`, the driver runs a
+   bounded safety-only tail and reports `LivenessOutcome::Skipped(PruneEnabled)`: a joiner whose
+   sync or backfill stalls because the serving nodes pruned what it needed is a healthy timeout.
+   I1-I4, I9, I10, and I14 are checked. The joiner's first read-back, at the height above its sync
    anchor, reads every key the sync brought in.
 5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
    engine, and I13 is checked.
@@ -926,8 +942,10 @@ state-sync, and rollback targets whose adapter is `any`, `current`, immutable st
 keyless standard, and to the members of those adapters in the database-set target. The compact
 adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
 of the clogged database-adapter and multi-epoch targets. I16 applies to all four correct nodes of
-the restart, database-adapter, state-sync and multi-epoch targets when `prune == None` and no
-clogs or slow links are armed, and to `rollback_db` on every run (all four nodes when `prune ==
+the restart, database-adapter and multi-epoch targets, and to the state-sync target's three
+serving nodes and to its joiner when the joiner's sync finished before GST (§7.4), when
+`prune == None` and no clogs or slow links are armed, and to `rollback_db` on every run (all four
+nodes when `prune ==
 None` or `!plan.crash`; the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and
 `plan.crash`). I17 applies to every run of the restart, database-adapter, clogged
 database-adapter, multi-epoch, rollback, and state-sync targets. I18 applies to the multi-epoch
@@ -1112,7 +1130,9 @@ apply to the multi-epoch target's correct nodes as to the restart target's.
   above, after a clogged run dropped decoded messages that a clog released in one poll.
 
 - **I16 — Post-GST liveness.** In the restart, database-adapter, state-sync and multi-epoch
-  targets whenever `prune == None` and no clogs or slow links are armed (all four nodes; the
+  targets whenever `prune == None` and no clogs or slow links are armed (all four nodes, except
+  that the state-sync target watches its joiner only when the joiner's sync finished before GST
+  (§7.4); the
   multi-epoch target with the capped target and window of §7.8), and in the rollback target
   on every run (all four nodes when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
   `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
@@ -1156,10 +1176,11 @@ apply to the multi-epoch target's correct nodes as to the restart target's.
     rollback) configuration. The panic is raised only after end-of-run safety checks (I9, I10,
     I13, I1-I3, I14, I15 where armed, and I17) complete, so any safety violation on a stalled run
     fails with its own invariant ID first. Passing runs record
-    `LivenessOutcome::Checked { watched, target, elapsed }`. Runs excluded by contract
-    (safety-only targets, `prune == Some(_)` on restarts/state-sync, armed clogs or slow links,
-    skipped runs, or an empty watch set) MUST record `LivenessOutcome::Skipped(reason)` on
-    `RunReport` rather than claiming a liveness pass.
+    `LivenessOutcome::Checked { watched, target, elapsed, excluded }`, where `watched` counts the
+    watched nodes and `excluded` names why a node that was waited for was not watched, if one was
+    not. Runs excluded by contract (safety-only targets, `prune == Some(_)` on
+    restarts/state-sync, armed clogs or slow links, skipped runs, or no watched node) MUST record
+    `LivenessOutcome::Skipped(reason)` on `RunReport` rather than claiming a liveness pass.
 
   Decision, 2026-12-18: added I16 under the unified three-phase GST model for all-correct recovery
   runs (all four nodes on unpruned restarts/state-sync and unpruned or non-crashing rollback;
@@ -1225,8 +1246,8 @@ no exclusion may be introduced in code.
   under a Byzantine outgoing leader), clogged/slow runs (`stateful_cert_mock_restarts_db_clog` with
   non-empty plans and no GST heal), pruned restart and state-sync runs (`prune == Some(_)`, where
   `PruneControls` can legally prune blocks or QMDB operations a restarted or late-joining node
-  needs), and the crashed leader `L` in a pruned crashing rollback run remain excluded from I16
-  per R8; stalled runs there are healthy.
+  needs), the crashed leader `L` in a pruned crashing rollback run, and a state-sync joiner still
+  syncing at GST (§7.4) remain excluded from I16 per R8; stalled runs there are healthy.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
 - **Restarting the compromised identity.** Excluded by R12.
@@ -1251,11 +1272,13 @@ no exclusion may be introduced in code.
   database-set target syncs, prunes, and reopens tuple sets with no consensus above them.
 - **Pruning in the Twins targets.** The restart, database-adapter, state-sync, and rollback
   targets prune per R24.
-- **Liveness of a pruned late joiner.** When `prune == Some(_)`, a joiner whose sync or backfill
+- **Liveness of a late joiner.** When `prune == Some(_)`, a joiner whose sync or backfill
   stalls because its serving nodes pruned the operations or marshal blocks it needs is a healthy
-  timeout (`LivenessOutcome::Skipped(PruneEnabled)`). When `prune == None`, the late joiner and
-  serving nodes are held to I16. The database-set target's bounded convergence check (§7.5)
-  continues to assert progress without consensus.
+  timeout (`LivenessOutcome::Skipped(PruneEnabled)`). When `prune == None`, the serving nodes are
+  held to I16, and the late joiner when its sync finished before GST. A joiner still syncing at
+  GST is not: a post-GST stall of its sync is not detected, while its safety invariants are still
+  checked. The database-set target's bounded convergence check (§7.5) continues to assert
+  progress without consensus.
 - **Real cryptography and non-deterministic runtimes.** Excluded by R9 and R14.
 - **Modifying any file outside `glue/fuzz/`.** Excluded by R10.
 
@@ -1394,7 +1417,10 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    - I16: one eligible node is isolated at GST by removing all of its links right at the heal
      barrier; on unpruned restart, state-sync, and rollback runs the driver panics with
      `I16 violated`, and when a workload fault (I14) is planted on the same stalled unpruned
-     restart run, `I14 violated` fires before `I16 violated`. On restart and state-sync runs with
+     restart run, `I14 violated` fires before `I16 violated`. On the state-sync target, the
+     isolated node is a joiner whose sync finished before GST; `JOINER_SYNCING_AT_GST`
+     (`state_sync.rs`), whose joiner is still syncing at GST, runs without panicking and records
+     `excluded=sync-in-progress`. On restart and state-sync runs with
      pruning enabled (and on clogged runs with clogs or slow links armed), the run passes without
      panicking and reports `LivenessOutcome::Skipped`; the database-adapter target shares
      `restarts::execute` and is covered by both the restart control and live equivalence tests. On
