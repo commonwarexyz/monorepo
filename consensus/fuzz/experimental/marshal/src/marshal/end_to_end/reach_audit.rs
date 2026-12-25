@@ -4,19 +4,27 @@
 //! each target, the decoder that records the labels its runner records before
 //! the run, and the entry that runs it.
 //!
-//! These targets decode with `Unstructured`, so they have no fixed prefix
-//! (`prefix_len: None`). A decoded input records its modes, the size plan a
-//! run without a continuation arms and the fault plans its compound
-//! preparation arms, with the runners' own recorders
+//! Each target decodes its framed input as its fuzz target does: the
+//! configuration extensions, the 16-byte fault-plan slot of a compound or
+//! multi-epoch target, then the runtime tape. Its profile's `prefix_len` is
+//! that prefix, so a nonempty input shorter than the prefix and
+//! `MIN_TAPE_LEN`, whose missing bytes the decoder fills, counts as short. A
+//! decoded input records its modes, the size plan a run without a
+//! continuation arms and the fault plans its compound preparation arms, with
+//! the runners' own recorders
 //! (`record_marshal_disrupter_modes`, `record_marshal_twins_modes`,
 //! `record_armed_faults`) in place of the run.
 
 use super::{
     compound,
-    framing::{FramedCompoundDisrupter, FramedMultiEpoch},
+    framing::{
+        FramedCompoundDisrupter, FramedInput, FramedMultiEpoch, MarshalCompoundExt, MarshalFramed,
+        MarshalSlottedFramed,
+    },
     input::{MarshalDisrupterInput, MarshalTwinsInput},
     invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
-    modes, multi_epoch,
+    modes,
+    multi_epoch::{self, MarshalMultiEpochInput},
     runner::{POST_GST_MEASURED, fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter},
     twins::fuzz_marshal_standard_twins,
 };
@@ -93,14 +101,36 @@ const MULTI_EPOCH_EXECUTE: &[&str] = &[
     multi_epoch::HINTED,
 ];
 
+/// The prefix of a framed disrupter input: its configuration extension.
+const DISRUPTER_PREFIX: usize =
+    MarshalFramed::<<MarshalDisrupterInput as FramedInput>::Config>::PREFIX_LEN;
+
+/// The prefix of a framed compound disrupter input: its configuration
+/// extension and its fault-plan slot.
+const COMPOUND_PREFIX: usize = MarshalSlottedFramed::<
+    <MarshalDisrupterInput as FramedInput>::Config,
+    MarshalCompoundExt,
+>::PREFIX_LEN;
+
+/// The prefix of a framed multi-epoch input: its configuration extensions and
+/// its fault-plan slot.
+const MULTI_EPOCH_PREFIX: usize = MarshalSlottedFramed::<
+    <MarshalMultiEpochInput as FramedInput>::Config,
+    MarshalCompoundExt,
+>::PREFIX_LEN;
+
+/// The prefix of a framed Twins input: its configuration extension.
+const TWINS_PREFIX: usize = MarshalFramed::<<MarshalTwinsInput as FramedInput>::Config>::PREFIX_LEN;
+
 const fn profile(
     target: &'static str,
+    prefix_len: usize,
     decode_required: &'static [&'static str],
     execute_required: &'static [&'static str],
 ) -> RequiredProfile {
     RequiredProfile {
         target,
-        prefix_len: None,
+        prefix_len: Some(prefix_len),
         decode_required,
         execute_required,
     }
@@ -161,6 +191,7 @@ pub const TARGETS: [Target; 6] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+            DISRUPTER_PREFIX,
             DECODE,
             DISRUPTER_EXECUTE,
         ),
@@ -174,6 +205,7 @@ pub const TARGETS: [Target; 6] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_compound",
+            COMPOUND_PREFIX,
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
@@ -189,6 +221,7 @@ pub const TARGETS: [Target; 6] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
+            MULTI_EPOCH_PREFIX,
             COMPOUND_DECODE,
             MULTI_EPOCH_EXECUTE,
         ),
@@ -204,6 +237,7 @@ pub const TARGETS: [Target; 6] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_disrupter",
+            DISRUPTER_PREFIX,
             DECODE,
             DISRUPTER_EXECUTE,
         ),
@@ -217,6 +251,7 @@ pub const TARGETS: [Target; 6] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_compound",
+            COMPOUND_PREFIX,
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
@@ -232,6 +267,7 @@ pub const TARGETS: [Target; 6] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_app_cert_mock_twins",
+            TWINS_PREFIX,
             DECODE,
             EXECUTE,
         ),
@@ -247,10 +283,10 @@ pub const TARGETS: [Target; 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marshal::end_to_end::{hetero, multi_epoch::MarshalMultiEpochInput};
+    use crate::marshal::end_to_end::hetero;
     use commonware_consensus_fuzz_core::{
         fault_envelope::FaultEnvelope,
-        reach::{CampaignReport, audit},
+        reach::{CampaignReport, audit, labels::input},
     };
     use commonware_utils::TestRng;
     use rand::Rng as _;
@@ -297,7 +333,6 @@ mod tests {
         for target in &TARGETS {
             let profile = &target.profile;
             assert!(names.insert(profile.target), "{} twice", profile.target);
-            assert_eq!(profile.prefix_len, None, "{}", profile.target);
             let file = PathBuf::from(manifest)
                 .join("fuzz_targets")
                 .join(format!("{}.rs", profile.target));
@@ -315,13 +350,42 @@ mod tests {
             let name = target.profile.target;
             let report = decode_report(target, &inputs);
             assert_eq!(report.runs, BATCH as u64);
-            assert_eq!(report.prefixed_runs, 0, "{name}");
+            assert_eq!(report.prefixed_runs, BATCH as u64, "{name}");
+            assert_eq!(report.short_inputs, 0, "{name}");
             assert_eq!(
                 report.check_gate(target.profile.decode_required),
                 Ok(()),
                 "{name}: {}",
                 report.format_text(target.profile.decode_required)
             );
+        }
+    }
+
+    /// Each profile's prefix is that of its target's framed decoder: the
+    /// configuration extensions (6 bytes on the disrupter and Twins targets,
+    /// 8 on the multi-epoch one) and the 16-byte fault-plan slot of a compound
+    /// or multi-epoch target. A 1-byte input is short on every target, and
+    /// the short share counts it.
+    #[test]
+    fn a_one_byte_input_is_short_on_every_target() {
+        for target in &TARGETS {
+            let name = target.profile.target;
+            let expected = if name.ends_with("_multi_epoch") {
+                24
+            } else if name.ends_with("_compound") {
+                22
+            } else {
+                6
+            };
+            assert_eq!(target.profile.prefix_len, Some(expected), "{name}");
+            let report = decode_report(target, &[vec![0u8]]);
+            assert_eq!(
+                (report.prefixed_runs, report.short_inputs),
+                (1, 1),
+                "{name}"
+            );
+            assert_eq!(report.check_gate(&[input::SHORT]), Ok(()), "{name}");
+            assert_eq!(report.length_summary().short_pct, Some(100.0), "{name}");
         }
     }
 
@@ -505,16 +569,17 @@ mod tests {
         (code, String::from_utf8(out).unwrap())
     }
 
-    /// The command line of the tool: the target list, and a JSON decode
-    /// audit of a corpus directory whose gate passes on the batch and fails on
-    /// a 1-byte input, with no short share for a target without a prefix.
+    /// The command line of the tool: the target list with each prefix, and a
+    /// JSON decode audit of a corpus directory whose gate passes on the batch,
+    /// with no short input, and fails on a 1-byte input, which is short.
     #[test]
     fn the_command_line_lists_targets_and_audits_a_corpus() {
         let (code, out) = run(&["--list-targets"]);
         assert_eq!(code, audit::EXIT_OK);
         for target in &TARGETS {
+            let prefix = target.profile.prefix_len.expect("a framed prefix");
             assert!(
-                out.contains(&format!("{} prefix_len=none\n", target.profile.target)),
+                out.contains(&format!("{} prefix_len={prefix}\n", target.profile.target)),
                 "{out}"
             );
         }
@@ -536,7 +601,7 @@ mod tests {
             out.starts_with(&format!("{{\"target\":\"{name}\",\"runs\":{BATCH},")),
             "{out}"
         );
-        assert!(out.contains(",\"short_pct\":null,"), "{out}");
+        assert!(out.contains(",\"short_pct\":0.00,"), "{out}");
         assert!(out.ends_with(",\"missing\":[]}\n"), "{out}");
         fs::remove_dir_all(&dir).unwrap();
 
@@ -549,7 +614,7 @@ mod tests {
             "--check-gate",
         ]);
         assert_eq!(code, audit::EXIT_GATE);
-        assert!(out.contains("short inputs: n/a\n"), "{out}");
+        assert!(out.contains("short inputs: 1 (100.00%)\n"), "{out}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
