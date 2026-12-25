@@ -1,9 +1,8 @@
 //! Tape-first input for the end-to-end poison bases, and the certificate
 //! poison's bounded retry check.
 //!
-//! [`MarshalDisrupterInput`] decodes its runtime tape last: the bytes after its
-//! configuration fields, or the whole input when the configuration uses every
-//! byte. [`FuzzInput`] copies the whole input into the tape before any field is
+//! [`MarshalDisrupterInput`] takes its runtime tape after its configuration
+//! extensions, or eight bytes padded from a shorter input. [`FuzzInput`] copies the whole input into the tape before any field is
 //! decoded, then decodes the configuration from the same bytes, so every byte
 //! of an input of any length is in its tape. Every scheduling and poison
 //! decision of a run is drawn from that tape.

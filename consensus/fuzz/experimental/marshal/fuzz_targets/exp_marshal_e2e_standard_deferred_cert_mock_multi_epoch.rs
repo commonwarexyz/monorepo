@@ -3,16 +3,16 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use commonware_consensus_fuzz_core::{SimplexCertificateMock, fault_envelope::FaultEnvelope};
+    use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_consensus_fuzz_marshal::marshal::{
-        MarshalMultiEpochInput, fuzz_marshal_standard_multi_epoch,
+        FramedMultiEpoch, fuzz_marshal_standard_multi_epoch,
     };
     use libfuzzer_sys::fuzz_target;
 
-    type FuzzInput = FaultEnvelope<MarshalMultiEpochInput>;
+    type FuzzInput = FramedMultiEpoch;
 
     fn fuzz(input: FuzzInput) {
-        let _ = fuzz_marshal_standard_multi_epoch::<SimplexCertificateMock>(input);
+        let _ = fuzz_marshal_standard_multi_epoch::<SimplexCertificateMock>(input.into_inner());
     }
 
     fuzz_target!(|input: FuzzInput| {

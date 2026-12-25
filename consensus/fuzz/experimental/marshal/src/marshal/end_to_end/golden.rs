@@ -5,6 +5,7 @@ use super::{
     app::{ApplicationChoice, FaultTable},
     block_disrupter,
     coding_stack::FaultScope,
+    input::LAST_VALIDATOR,
     runner::{force_poison, run_coding_disrupter, run_standard_disrupter},
     twins::{
         run_coding_twins, run_split_header_twins, run_standard_twins,
@@ -42,6 +43,7 @@ fn disrupter_input(
         height_offset: HeightOffset::Zero,
         application: ApplicationChoice::AlwaysAccept,
         degraded_network: false,
+        degraded_victim: LAST_VALIDATOR,
         partition,
         strategy,
         forwarding: ForwardPolicy::Disabled,

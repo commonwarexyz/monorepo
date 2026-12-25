@@ -1,37 +1,41 @@
-//! Libfuzzer-facing input for the marshal liveness targets.
+//! Libfuzzer-facing inputs of the framed marshal targets.
 //!
-//! This samples the axes the marshal liveness harness actually uses, without
-//! spending corpus bytes on unrelated simplex modes.
+//! Each input is a framed input ([`super::framing`]): bit-packed extensions at
+//! fixed offsets from byte 0, then the runtime tape. They sample the axes the
+//! marshal harness actually uses, without spending corpus bytes on unrelated
+//! simplex modes.
 
 use super::{
     MAX_REQUIRED,
     app::{ApplicationChoice, FaultTable},
     block_disrupter::HeightOffset,
     coding_stack::FaultScope,
+    framing::{
+        FORWARDING, FramedInput, MarshalConfigExt, SPLIT_TAPE_TAG, STATIC_PARTITIONS, extension,
+        fault_rounds, fault_selectors, forwarding_selector, framed_input, tape_from,
+    },
     scenario::{
         DropRule, MAX_ACTIONS, MAX_ADVANCE_MILLIS, MAX_LATENCY_MILLIS, PreGstAction, Role,
         ScenarioTemplate,
     },
     twins::stack::MarshalChoice,
 };
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     Handoff,
     simplex::{ForwardPolicy, marshal::mocks::harness::NUM_VALIDATORS},
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    HANDOFF_DECISIONS,
+    MAX_RAW_BYTES,
+    framing::MIN_TAPE_LEN,
     network::ByzantinePolicy,
-    sample_optimistic_views,
     strategy::{HeaderMutation, StrategyChoice},
     utils::{Partition, SetPartition},
 };
-use commonware_utils::{FuzzRng, NZU32};
-use rand::RngExt as _;
+use commonware_utils::NZU32;
 use std::fmt;
 
-const MIN_REQUIRED: u64 = 1;
 pub(super) const MAX_TWINS_ROUNDS: u8 = 6;
 const MAX_TWINS_TRAILING_BLOCKS: u8 = 3;
 /// Deepest ancestry walk an application performs past the parent.
@@ -39,46 +43,447 @@ pub(super) const MAX_ANCESTRY_DEPTH: u8 = 3;
 /// Highest anchor height a floor-started honest node waits for before joining.
 const MAX_FLOOR_HEIGHT: u8 = 6;
 
-fn sample_fault_rounds(
-    u: &mut arbitrary::Unstructured<'_>,
-    required_containers: u64,
-) -> arbitrary::Result<(u64, u64)> {
-    let fault_rounds_bound = u.int_in_range(1..=required_containers)?;
-    let min_fault_rounds =
-        commonware_consensus_fuzz_core::MIN_NUMBER_OF_FAULTS.min(fault_rounds_bound);
-    let max_fault_rounds = (fault_rounds_bound
-        / commonware_consensus_fuzz_core::FAULT_INJECTION_RATIO)
-        .max(min_fault_rounds);
-    let fault_rounds = u.int_in_range(min_fault_rounds..=max_fault_rounds)?;
-    Ok((fault_rounds, fault_rounds_bound))
-}
+/// Mixed into a short input to complete a [`MarshalDisrupterExt`].
+pub(crate) const MARSHAL_DISRUPTER_TAG: u8 = 0x45;
 
-/// Mixed into every byte of the runtime tape for the header mutation of a
-/// header-scoped disrupter input.
-pub(crate) const HEADER_MUTATION_TAG: u8 = 0x44;
+/// Mixed into a short input to complete a [`MarshalTwinsExt`].
+pub(crate) const MARSHAL_TWINS_TAG: u8 = 0x47;
 
-/// The parent a header-scoped fault gives an equivocating header for a draw
-/// in `0..=9`: the previous parent in eight draws of ten, so the known
-/// previous-parent attack stays heavily weighted, else one of the other
-/// payload-preserving parents.
-const fn header_mutation(draw: u8) -> HeaderMutation {
-    match draw {
-        0 => HeaderMutation::LastFinalizedParent,
-        1 => HeaderMutation::BeforeLastNotarizedParent,
-        _ => HeaderMutation::PreviousParent,
-    }
-}
+/// Mixed into a short input to complete a [`NotarizationSplitExt`].
+pub(crate) const NOTARIZATION_SPLIT_TAG: u8 = 0x49;
 
 /// Largest term length the marshal targets explore. Bounds how many consecutive
 /// views a stable leader holds; the block-dissemination "views 1 and 2" case is
 /// `term_length == 2`. A trusted continuation's term pin keeps to it.
 const MAX_TERM_LENGTH: u32 = commonware_consensus_fuzz_core::continuation::MARSHAL_MAX_TERM_LENGTH;
 
+// The two-bit term-length fields give exactly the explored term lengths.
+const _: () = assert!(MAX_TERM_LENGTH == 4);
+
+/// The degraded victim of a hand-built input: the last validator.
+pub(crate) const LAST_VALIDATOR: usize = NUM_VALIDATORS as usize - 1;
+
+/// The honest validators, the indices after the Byzantine one.
+const HONEST_VALIDATORS: u8 = NUM_VALIDATORS as u8 - 1;
+
+/// The handoff decision of a byte: `Wait`, `Stage` and `Vote` for about a
+/// third of the values each.
+const fn handoff(byte: u8) -> Handoff<()> {
+    match byte {
+        0..=85 => Handoff::Wait,
+        86..=170 => Handoff::Stage(()),
+        _ => Handoff::Vote(()),
+    }
+}
+
+/// The term length of a two-bit field.
+fn term_length(bits: u8) -> TermLength {
+    TermLength::new(NZU32!(u32::from(bits & 0x03) + 1))
+}
+
+/// The optimistic lookahead of a four-bit field under `term_length`: none at
+/// term length 1 or with bit 3 clear, else `1 + bits_0_2 % (term_length + 2)`.
+fn lookahead(bits: u8, term_length: TermLength) -> ViewDelta {
+    if term_length.get() == 1 || bits & 0x08 == 0 {
+        return ViewDelta::zero();
+    }
+    ViewDelta::new(1 + u64::from(bits & 0x07) % (term_length.get() + 2))
+}
+
+/// The byte [`handoff`] maps to `decision`.
+const fn handoff_byte(decision: Handoff<()>) -> u8 {
+    match decision {
+        Handoff::Wait => 0,
+        Handoff::Stage(()) => 86,
+        Handoff::Vote(()) => 171,
+    }
+}
+
+/// The two-bit field [`term_length`] maps to `term_length`.
+///
+/// # Panics
+///
+/// Panics if `term_length` exceeds the explored term lengths.
+fn term_bits(term_length: TermLength) -> u8 {
+    assert!(
+        term_length.get() <= u64::from(MAX_TERM_LENGTH),
+        "term length {term_length:?}"
+    );
+    (term_length.get() - 1) as u8
+}
+
+/// The four-bit field [`lookahead`] maps to `views` under `term_length`.
+///
+/// # Panics
+///
+/// Panics if no field gives `views`.
+fn lookahead_bits(views: ViewDelta, term_length: TermLength) -> u8 {
+    if views.get() == 0 {
+        return 0;
+    }
+    let bits = 0x08 | (views.get() - 1) as u8;
+    assert!(
+        views.get() <= 8 && lookahead(bits, term_length) == views,
+        "lookahead {views:?} at term length {term_length:?}"
+    );
+    bits
+}
+
+/// The fault selectors of `strategy` over `limit` rounds: the strategy
+/// selector `kind` when it has fault rounds, else the selector of the
+/// unscoped strategy, and the bound and rounds selectors. `None` when no
+/// selector gives it.
+fn strategy_selectors(
+    strategy: StrategyChoice,
+    limit: u64,
+    unscoped: u8,
+    kind: impl Fn(&StrategyChoice) -> Option<u8>,
+) -> Option<(u8, u8, u8)> {
+    let (fault_rounds_, bound) = match strategy {
+        StrategyChoice::AnyScope => return Some((unscoped, 0, 0)),
+        StrategyChoice::SmallScope {
+            fault_rounds,
+            fault_rounds_bound,
+        }
+        | StrategyChoice::FutureScope {
+            fault_rounds,
+            fault_rounds_bound,
+        }
+        | StrategyChoice::HeaderScope {
+            fault_rounds,
+            fault_rounds_bound,
+            ..
+        }
+        | StrategyChoice::SplitHeader {
+            fault_rounds,
+            fault_rounds_bound,
+        } => (fault_rounds, fault_rounds_bound),
+    };
+    let selector = kind(&strategy)?;
+    let (bound, rounds) = fault_selectors(fault_rounds_, bound, limit)?;
+    Some((selector, bound, rounds))
+}
+
+/// The configuration extension of the disrupter targets (6 bytes). Each field
+/// is its raw selector; the methods resolve them.
+///
+/// ```text
+/// Byte 0: part_band (bits 0-2) | degraded_draw (3-5) | degraded_victim (6-7)
+/// Byte 1: static_seed (0-3) | term (4-5) | forwarding (6-7)
+/// Byte 2: containers (0-4) | height_offset (5-6) | application (7)
+/// Byte 3: lookahead (0-3) | header_mutation (4-7)
+/// Byte 4: strategy (0-3) | fault_bound (4-5) | fault_rounds (6-7)
+/// Byte 5: handoff
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MarshalDisrupterExt {
+    /// `0..=2` connected, `3` a forged run, `4..=7` a static partition.
+    pub part_band: u8,
+    /// `7` draws degraded links on a connected run that is not forged.
+    pub degraded_draw: u8,
+    /// Selects the honest validator a degraded network slows.
+    pub degraded_victim: u8,
+    /// Selects the static partition.
+    pub static_seed: u8,
+    /// The term length minus 1.
+    pub term: u8,
+    /// Selects the forwarding policy.
+    pub forwarding: u8,
+    /// Selects the required containers.
+    pub containers: u8,
+    /// Selects the height offset.
+    pub height_offset: u8,
+    /// Selects the application.
+    pub application: u8,
+    /// The lookahead field.
+    pub lookahead: u8,
+    /// Selects the header mutation of a header scope.
+    pub header_mutation: u8,
+    /// Selects the strategy.
+    pub strategy: u8,
+    /// Selects the fault-rounds bound.
+    pub fault_bound: u8,
+    /// Selects the fault rounds.
+    pub fault_rounds: u8,
+    /// The handoff byte.
+    pub handoff: u8,
+}
+
+/// The partition band of a forged run: a connected, lossless run to the last
+/// height of the epoch whose Byzantine leader forges block heights.
+const FORGED_RUN_BAND: u8 = 3;
+
+impl MarshalDisrupterExt {
+    /// Whether the input is a forged run.
+    pub const fn forged_run(&self) -> bool {
+        self.part_band == FORGED_RUN_BAND
+    }
+
+    /// The partition of the run.
+    pub const fn partition(&self) -> Partition {
+        match self.part_band {
+            0..=FORGED_RUN_BAND => Partition::Connected,
+            _ => Partition::Static(SetPartition::n4(
+                1 + (self.static_seed % STATIC_PARTITIONS) as usize,
+            )),
+        }
+    }
+
+    /// The honest validator a degraded network slows: `3 - selector % 3`.
+    pub const fn degraded_victim(&self) -> usize {
+        (NUM_VALIDATORS as u8 - 1 - self.degraded_victim % HONEST_VALIDATORS) as usize
+    }
+
+    /// The containers the run requires, before a forged run's coercion.
+    pub const fn required_containers(&self) -> u64 {
+        1 + self.containers as u64 % MAX_REQUIRED
+    }
+
+    /// The height offset, before a forged run's coercion.
+    pub const fn height_offset(&self) -> HeightOffset {
+        match self.height_offset & 0x03 {
+            1 => HeightOffset::One,
+            2 => HeightOffset::Two,
+            _ => HeightOffset::Zero,
+        }
+    }
+
+    /// The application.
+    pub const fn application(&self) -> ApplicationChoice {
+        ApplicationChoice::from_selector(self.application)
+    }
+
+    /// The header mutation of a header scope.
+    pub const fn header_mutation(&self) -> HeaderMutation {
+        match self.header_mutation & 0x0f {
+            0..=11 => HeaderMutation::PreviousParent,
+            12..=13 => HeaderMutation::LastFinalizedParent,
+            _ => HeaderMutation::BeforeLastNotarizedParent,
+        }
+    }
+
+    /// The strategy over `required` containers.
+    pub fn strategy(&self, required: u64) -> StrategyChoice {
+        let (fault_rounds, fault_rounds_bound) =
+            fault_rounds(self.fault_bound, self.fault_rounds, required);
+        match self.strategy & 0x0f {
+            0 => StrategyChoice::AnyScope,
+            1 => StrategyChoice::FutureScope {
+                fault_rounds,
+                fault_rounds_bound,
+            },
+            2..=4 => StrategyChoice::HeaderScope {
+                fault_rounds,
+                fault_rounds_bound,
+                mutation: self.header_mutation(),
+            },
+            _ => StrategyChoice::SmallScope {
+                fault_rounds,
+                fault_rounds_bound,
+            },
+        }
+    }
+
+    /// The disrupter input of this extension with the runtime tape `tape`. A
+    /// forged run's coercion comes last: the required containers, height
+    /// offset and degraded links it pins replace the drawn ones, and the
+    /// strategy keeps the fault rounds of the drawn containers.
+    pub fn into_disrupter_input(self, tape: Vec<u8>) -> MarshalDisrupterInput {
+        let required = self.required_containers();
+        let term_length = term_length(self.term);
+        let connected = self.part_band < FORGED_RUN_BAND;
+        let (required_containers, height_offset, degraded_network) = if self.forged_run() {
+            (MAX_REQUIRED, HeightOffset::Two, false)
+        } else {
+            (
+                required,
+                self.height_offset(),
+                connected && self.degraded_draw & 0x07 == 7,
+            )
+        };
+        MarshalDisrupterInput {
+            raw_bytes: tape,
+            required_containers,
+            term_length,
+            optimistic_views: lookahead(self.lookahead, term_length),
+            handoff: handoff(self.handoff),
+            height_offset,
+            application: self.application(),
+            degraded_network,
+            degraded_victim: self.degraded_victim(),
+            partition: self.partition(),
+            strategy: self.strategy(required),
+            forwarding: FORWARDING[usize::from(self.forwarding & 0x03)],
+        }
+    }
+}
+
+impl MarshalDisrupterExt {
+    /// The selector of each strategy kind.
+    fn strategy_kind(strategy: &StrategyChoice) -> Option<u8> {
+        match strategy {
+            StrategyChoice::AnyScope => Some(0),
+            StrategyChoice::FutureScope { .. } => Some(1),
+            StrategyChoice::HeaderScope { .. } => Some(2),
+            StrategyChoice::SmallScope { .. } => Some(5),
+            StrategyChoice::SplitHeader { .. } => None,
+        }
+    }
+
+    /// The canonical extension of `input`'s fields: a forged run only when
+    /// nothing else decodes to them. With `free_containers` the run replaces
+    /// the required containers, so the extension takes the first containers
+    /// that give the strategy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no extension decodes to `input`'s fields.
+    pub(crate) fn of(input: &MarshalDisrupterInput, free_containers: bool) -> Self {
+        assert!(
+            (1..NUM_VALIDATORS as usize).contains(&input.degraded_victim),
+            "degraded victim {}",
+            input.degraded_victim
+        );
+        assert!(
+            !input.degraded_network || input.partition == Partition::Connected,
+            "degraded links on {:?}",
+            input.partition
+        );
+        let victim = NUM_VALIDATORS as usize - 1 - input.degraded_victim;
+        let header_mutation = match input.strategy {
+            StrategyChoice::HeaderScope { mutation, .. } => match mutation {
+                HeaderMutation::PreviousParent => 0,
+                HeaderMutation::LastFinalizedParent => 12,
+                HeaderMutation::BeforeLastNotarizedParent => 14,
+            },
+            _ => 0,
+        };
+        let (part_band, static_seed) = match &input.partition {
+            Partition::Connected => (0, 0),
+            Partition::Static(partition) => {
+                let index = (1..SetPartition::N4.len())
+                    .find(|&index| SetPartition::n4(index) == *partition)
+                    .expect("a non-trivial four-node partition");
+                (4, (index - 1) as u8)
+            }
+            other => panic!("partition {other:?}"),
+        };
+        let mut ext = Self {
+            part_band,
+            degraded_draw: if input.degraded_network { 7 } else { 0 },
+            degraded_victim: victim as u8,
+            static_seed,
+            term: term_bits(input.term_length),
+            forwarding: forwarding_selector(input.forwarding),
+            containers: 0,
+            height_offset: match input.height_offset {
+                HeightOffset::Zero => 0,
+                HeightOffset::One => 1,
+                HeightOffset::Two => 2,
+            },
+            application: match input.application {
+                ApplicationChoice::AlwaysAccept => 0,
+                ApplicationChoice::Faulty => 1,
+            },
+            lookahead: lookahead_bits(input.optimistic_views, input.term_length),
+            header_mutation,
+            strategy: 0,
+            fault_bound: 0,
+            fault_rounds: 0,
+            handoff: handoff_byte(input.handoff),
+        };
+        let selectors =
+            |required: u64| strategy_selectors(input.strategy, required, 0, Self::strategy_kind);
+        let any_containers = || {
+            (1..=MAX_REQUIRED)
+                .find_map(|required| selectors(required).map(|found| ((required - 1) as u8, found)))
+                .unwrap_or_else(|| panic!("strategy {:?}", input.strategy))
+        };
+        if !free_containers {
+            assert!(
+                (1..=MAX_REQUIRED).contains(&input.required_containers),
+                "required containers {}",
+                input.required_containers
+            );
+        }
+        let (containers, (strategy, fault_bound, fault_rounds)) =
+            match selectors(input.required_containers).filter(|_| !free_containers) {
+                Some(selectors) => ((input.required_containers - 1) as u8, selectors),
+                None if free_containers => any_containers(),
+                None => {
+                    // Only a forged run decodes to this strategy: its fault
+                    // rounds are those of the drawn containers, not of the
+                    // ones it pins.
+                    assert!(
+                        input.required_containers == MAX_REQUIRED
+                            && input.height_offset == HeightOffset::Two
+                            && !input.degraded_network
+                            && input.partition == Partition::Connected,
+                        "strategy {:?} over {} containers",
+                        input.strategy,
+                        input.required_containers
+                    );
+                    ext.part_band = FORGED_RUN_BAND;
+                    any_containers()
+                }
+            };
+        ext.containers = containers;
+        ext.strategy = strategy;
+        ext.fault_bound = fault_bound;
+        ext.fault_rounds = fault_rounds;
+        ext
+    }
+}
+
+impl MarshalConfigExt for MarshalDisrupterExt {
+    const LEN: usize = 6;
+    const FALLBACK_TAG: u8 = MARSHAL_DISRUPTER_TAG;
+
+    fn mild_default() -> Self {
+        Self::default()
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            part_band: bytes[0] & 0x07,
+            degraded_draw: (bytes[0] >> 3) & 0x07,
+            degraded_victim: bytes[0] >> 6,
+            static_seed: bytes[1] & 0x0f,
+            term: (bytes[1] >> 4) & 0x03,
+            forwarding: bytes[1] >> 6,
+            containers: bytes[2] & 0x1f,
+            height_offset: (bytes[2] >> 5) & 0x03,
+            application: bytes[2] >> 7,
+            lookahead: bytes[3] & 0x0f,
+            header_mutation: bytes[3] >> 4,
+            strategy: bytes[4] & 0x0f,
+            fault_bound: (bytes[4] >> 4) & 0x03,
+            fault_rounds: bytes[4] >> 6,
+            handoff: bytes[5],
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = (self.part_band & 0x07)
+            | (self.degraded_draw & 0x07) << 3
+            | (self.degraded_victim & 0x03) << 6;
+        out[1] =
+            (self.static_seed & 0x0f) | (self.term & 0x03) << 4 | (self.forwarding & 0x03) << 6;
+        out[2] = (self.containers & 0x1f)
+            | (self.height_offset & 0x03) << 5
+            | (self.application & 0x01) << 7;
+        out[3] = (self.lookahead & 0x0f) | (self.header_mutation & 0x0f) << 4;
+        out[4] = (self.strategy & 0x0f)
+            | (self.fault_bound & 0x03) << 4
+            | (self.fault_rounds & 0x03) << 6;
+        out[5] = self.handoff;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MarshalDisrupterInput {
-    /// Runtime tape: the bytes after the configuration, or the whole input
-    /// when the configuration uses every byte, so that a short input still
-    /// seeds the runtime. Only the empty input has an empty tape.
+    /// Runtime tape: empty for the empty input, at least eight bytes
+    /// otherwise.
     pub raw_bytes: Vec<u8>,
     pub required_containers: u64,
     /// Leadership term length every engine runs. The block-dissemination
@@ -86,7 +491,7 @@ pub struct MarshalDisrupterInput {
     /// the whole first term (views `1..=term_length`).
     pub term_length: TermLength,
     /// Optimistic lookahead every honest engine's elector is built with; zero
-    /// for half the inputs.
+    /// at term length 1 and for half the other inputs.
     pub optimistic_views: ViewDelta,
     /// Handoff decision every honest application returns for a term-start
     /// proposal whose parent is not yet certified.
@@ -101,145 +506,261 @@ pub struct MarshalDisrupterInput {
     /// always accept.
     pub application: ApplicationChoice,
     pub degraded_network: bool,
+    /// The honest validator whose links a degraded network makes lossy.
+    pub degraded_victim: usize,
     pub partition: Partition,
     pub strategy: StrategyChoice,
     pub forwarding: ForwardPolicy,
 }
 
-/// Values of the partition draw that select a forged run: a connected, lossless
-/// run to the last height of the epoch whose Byzantine leader forges block heights.
-const FORGED_RUN_BAND: std::ops::RangeInclusive<u8> = 40..=49;
+impl FramedInput for MarshalDisrupterInput {
+    type Config = (MarshalDisrupterExt,);
 
-impl Arbitrary<'_> for MarshalDisrupterInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let input = u
-            .peek_bytes(u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES))
-            .unwrap_or_default();
-        let partition_draw: u8 = u.int_in_range(0..=99)?;
-        let forged_run = FORGED_RUN_BAND.contains(&partition_draw);
-        let partition = match partition_draw {
-            0..=49 => Partition::Connected,
-            _ => Partition::Static(SetPartition::n4(u.int_in_range(1..=14)?)),
-        };
+    fn from_frame((ext,): Self::Config, tape: Vec<u8>, _raw: &[u8]) -> Self {
+        ext.into_disrupter_input(tape)
+    }
 
-        let degraded_network = partition == Partition::Connected && u.int_in_range(0..=9)? == 0;
-        let required_containers = u.int_in_range(MIN_REQUIRED..=MAX_REQUIRED)?;
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-
-        let mut strategy = match u.int_in_range(0..=9)? {
-            0 => StrategyChoice::AnyScope,
-            1 => {
-                let (fault_rounds, fault_rounds_bound) =
-                    sample_fault_rounds(u, required_containers)?;
-                StrategyChoice::FutureScope {
-                    fault_rounds,
-                    fault_rounds_bound,
-                }
-            }
-            // The mutation comes from the runtime tape below, so a header
-            // scope moves no later byte of the input.
-            2..=3 => {
-                let (fault_rounds, fault_rounds_bound) =
-                    sample_fault_rounds(u, required_containers)?;
-                StrategyChoice::HeaderScope {
-                    fault_rounds,
-                    fault_rounds_bound,
-                    mutation: HeaderMutation::PreviousParent,
-                }
-            }
-            _ => {
-                let (fault_rounds, fault_rounds_bound) =
-                    sample_fault_rounds(u, required_containers)?;
-                StrategyChoice::SmallScope {
-                    fault_rounds,
-                    fault_rounds_bound,
-                }
-            }
-        };
-
-        let forwarding = match u.int_in_range(0..=2)? {
-            0 => ForwardPolicy::Disabled,
-            1 => ForwardPolicy::SilentVoters,
-            _ => ForwardPolicy::SilentLeader,
-        };
-        let optimistic_views = ViewDelta::new(sample_optimistic_views(u, term_length)?);
-        let handoff = *u.choose(&HANDOFF_DECISIONS)?;
-        let height_offset = u.arbitrary()?;
-        let application = u.arbitrary()?;
-
-        let raw_bytes = if u.is_empty() {
-            input.to_vec()
-        } else {
-            let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
-            u.bytes(remaining)?.to_vec()
-        };
-        if let StrategyChoice::HeaderScope { mutation, .. } = &mut strategy {
-            let tape: Vec<u8> = raw_bytes.iter().map(|b| b ^ HEADER_MUTATION_TAG).collect();
-            *mutation = header_mutation(FuzzRng::new(tape).random_range(0..=9));
-        }
-        let (required_containers, height_offset, degraded_network) = if forged_run {
-            (MAX_REQUIRED, HeightOffset::Two, false)
-        } else {
-            (required_containers, height_offset, degraded_network)
-        };
-
-        Ok(Self {
-            raw_bytes,
-            required_containers,
-            term_length,
-            optimistic_views,
-            handoff,
-            height_offset,
-            application,
-            degraded_network,
-            partition,
-            strategy,
-            forwarding,
-        })
+    fn to_frame(&self) -> (Self::Config, Vec<u8>) {
+        (
+            (MarshalDisrupterExt::of(self, false),),
+            self.raw_bytes.clone(),
+        )
     }
 }
 
-fn role(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Role> {
-    Ok(match u.int_in_range(0..=3)? {
+framed_input!(MarshalDisrupterInput);
+
+/// The configuration extension of the notarization/block-split scenario
+/// target (3 bytes).
+///
+/// ```text
+/// Byte 0:     template (bits 0-3) | forwarding (4-7)
+/// Bytes 1..3: four 3-bit omission lanes, little-endian, lane 0 lowest
+/// ```
+///
+/// The split-notarization wedge is the target's primary quarry, so the
+/// all-zero bytes select it with every omission armed and the most aggressive
+/// forwarding policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NotarizationSplitExt {
+    /// `0..=10` split notarization, `11..=13` connected, `14..=15` partitioned.
+    pub template: u8,
+    /// `0..=12` silent voters, `13..=14` silent leader, `15` disabled.
+    pub forwarding: u8,
+    /// The omission lanes; a lane other than 7 arms its omission.
+    pub lanes: u16,
+}
+
+/// The lane value that disarms an omission.
+const DISARMED_LANE: u16 = 7;
+
+impl NotarizationSplitExt {
+    /// The scenario template.
+    pub const fn template(&self) -> ScenarioTemplate {
+        match self.template & 0x0f {
+            0..=10 => ScenarioTemplate::SplitNotarization,
+            11..=13 => ScenarioTemplate::Connected,
+            _ => ScenarioTemplate::Partitioned,
+        }
+    }
+
+    /// The forwarding policy. The attack needs the most aggressive one to mean
+    /// anything: every correct node that certifies the attack view pushes its
+    /// block to the peers that did not vote for it, the victim included.
+    pub const fn forwarding(&self) -> ForwardPolicy {
+        match self.forwarding & 0x0f {
+            0..=12 => ForwardPolicy::SilentVoters,
+            13..=14 => ForwardPolicy::SilentLeader,
+            _ => ForwardPolicy::Disabled,
+        }
+    }
+
+    /// Whether lane `lane` arms its omission.
+    const fn armed(&self, lane: u16) -> bool {
+        (self.lanes >> (3 * lane)) & 0x07 != DISARMED_LANE
+    }
+
+    /// The byzantine omissions.
+    pub const fn byzantine_policy(&self) -> ByzantinePolicy {
+        ByzantinePolicy {
+            omit_future_notarize_votes: self.armed(0),
+            ignore_inbound_notarize_votes: self.armed(1),
+            omit_certificate_announcements: self.armed(2),
+            omit_notarized_responses: self.armed(3),
+        }
+    }
+
+    /// The canonical extension of `template`, `forwarding` and `policy`.
+    fn of(template: ScenarioTemplate, forwarding: ForwardPolicy, policy: ByzantinePolicy) -> Self {
+        let lane = |armed: bool| if armed { 0 } else { DISARMED_LANE };
+        Self {
+            template: match template {
+                ScenarioTemplate::SplitNotarization => 0,
+                ScenarioTemplate::Connected => 11,
+                ScenarioTemplate::Partitioned => 14,
+            },
+            forwarding: match forwarding {
+                ForwardPolicy::SilentVoters => 0,
+                ForwardPolicy::SilentLeader => 13,
+                ForwardPolicy::Disabled => 15,
+            },
+            lanes: lane(policy.omit_future_notarize_votes)
+                | lane(policy.ignore_inbound_notarize_votes) << 3
+                | lane(policy.omit_certificate_announcements) << 6
+                | lane(policy.omit_notarized_responses) << 9,
+        }
+    }
+}
+
+impl MarshalConfigExt for NotarizationSplitExt {
+    const LEN: usize = 3;
+    const FALLBACK_TAG: u8 = NOTARIZATION_SPLIT_TAG;
+
+    fn mild_default() -> Self {
+        Self::default()
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            template: bytes[0] & 0x0f,
+            forwarding: bytes[0] >> 4,
+            lanes: u16::from_le_bytes([bytes[1], bytes[2]]),
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = (self.template & 0x0f) | (self.forwarding & 0x0f) << 4;
+        out[1..3].copy_from_slice(&self.lanes.to_le_bytes());
+    }
+}
+
+/// The action kinds of a pre-GST action byte, `byte % ACTION_KINDS`.
+const ACTION_KINDS: u8 = 100;
+
+/// The role of a byte.
+const fn role(byte: u8) -> Role {
+    match byte % 4 {
         0 => Role::HolderA,
         1 => Role::Byzantine,
         2 => Role::HolderB,
         _ => Role::Victim,
-    })
+    }
 }
 
-fn drop_rule(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<DropRule> {
-    Ok(if u.int_in_range(0..=1)? == 0 {
+/// The byte of a role, the inverse of [`role`].
+const fn role_byte(role: Role) -> u8 {
+    match role {
+        Role::HolderA => 0,
+        Role::Byzantine => 1,
+        Role::HolderB => 2,
+        Role::Victim => 3,
+    }
+}
+
+/// The drop rule of a byte.
+const fn drop_rule(byte: u8) -> DropRule {
+    if byte % 2 == 0 {
         DropRule::HolderNotarizeSplit
     } else {
         DropRule::VictimNotarizationRebroadcast
-    })
+    }
 }
 
-fn pre_gst_action(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<PreGstAction> {
-    Ok(match u.int_in_range(0..=99)? {
-        0..=29 => PreGstAction::AdvanceTime(u.int_in_range(0..=MAX_ADVANCE_MILLIS)?),
-        30..=49 => PreGstAction::RemoveLink {
-            from: role(u)?,
-            to: role(u)?,
-        },
-        50..=74 => PreGstAction::SetLink {
-            from: role(u)?,
-            to: role(u)?,
-            latency_ms: u.int_in_range(0..=MAX_LATENCY_MILLIS)?,
-        },
-        75..=87 => PreGstAction::EnableDrop(drop_rule(u)?),
-        _ => PreGstAction::DisableDrop(drop_rule(u)?),
-    })
+/// The byte of a drop rule, the inverse of [`drop_rule`].
+const fn drop_rule_byte(rule: DropRule) -> u8 {
+    match rule {
+        DropRule::HolderNotarizeSplit => 0,
+        DropRule::VictimNotarizationRebroadcast => 1,
+    }
+}
+
+/// The little-endian `u16` at the start of `bytes`, modulo `max + 1`.
+fn bounded_u16(bytes: &[u8], max: u16) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]]) % (max + 1)
+}
+
+/// The pre-GST action at the start of `bytes` and the bytes it takes: a kind
+/// byte, then its fixed parameter bytes. `None` when they run out.
+fn decode_action(bytes: &[u8]) -> Option<(PreGstAction, usize)> {
+    let (&kind, params) = bytes.split_first()?;
+    let (action, len) = match kind % ACTION_KINDS {
+        0..=29 => (
+            PreGstAction::AdvanceTime(bounded_u16(params.get(..2)?, MAX_ADVANCE_MILLIS)),
+            2,
+        ),
+        30..=49 => {
+            let params = params.get(..2)?;
+            (
+                PreGstAction::RemoveLink {
+                    from: role(params[0]),
+                    to: role(params[1]),
+                },
+                2,
+            )
+        }
+        50..=74 => {
+            let params = params.get(..4)?;
+            (
+                PreGstAction::SetLink {
+                    from: role(params[0]),
+                    to: role(params[1]),
+                    latency_ms: bounded_u16(&params[2..], MAX_LATENCY_MILLIS),
+                },
+                4,
+            )
+        }
+        75..=87 => (PreGstAction::EnableDrop(drop_rule(*params.first()?)), 1),
+        _ => (PreGstAction::DisableDrop(drop_rule(*params.first()?)), 1),
+    };
+    Some((action, 1 + len))
+}
+
+/// Appends the canonical bytes of `action`, which [`decode_action`] reads
+/// back to `action`.
+///
+/// # Panics
+///
+/// Panics if a duration is out of range.
+fn encode_action(action: &PreGstAction, out: &mut Vec<u8>) {
+    match *action {
+        PreGstAction::AdvanceTime(millis) => {
+            assert!(millis <= MAX_ADVANCE_MILLIS, "advance of {millis} ms");
+            out.push(0);
+            out.extend_from_slice(&millis.to_le_bytes());
+        }
+        PreGstAction::RemoveLink { from, to } => {
+            out.extend_from_slice(&[30, role_byte(from), role_byte(to)]);
+        }
+        PreGstAction::SetLink {
+            from,
+            to,
+            latency_ms,
+        } => {
+            assert!(
+                latency_ms <= MAX_LATENCY_MILLIS,
+                "latency of {latency_ms} ms"
+            );
+            out.extend_from_slice(&[50, role_byte(from), role_byte(to)]);
+            out.extend_from_slice(&latency_ms.to_le_bytes());
+        }
+        PreGstAction::EnableDrop(rule) => out.extend_from_slice(&[75, drop_rule_byte(rule)]),
+        PreGstAction::DisableDrop(rule) => out.extend_from_slice(&[88, drop_rule_byte(rule)]),
+    }
 }
 
 /// Structured fuzz input for the Standard Marshal notarization/block-split
 /// harness.
 ///
-/// The template and the byzantine omissions are weighted so a minimal input
-/// selects the split notarization/block wedge with every omission armed and no
-/// generated action; larger inputs reshape the pre-GST topology, latency, drop
-/// rules, byzantine behaviour and attack timing around it.
+/// Its bytes are a three-byte header, then an action count byte
+/// (`count % (MAX_ACTIONS + 1)`), then up to that many pre-GST actions, each
+/// a kind byte and its fixed parameter bytes, then the runtime tape: the rest
+/// of the input when it has at least eight bytes, else eight bytes padded
+/// under its own tag. The actions stop where their parameter bytes run
+/// out. The empty input has the mild header, no action and an empty tape, so
+/// a minimal input selects the split notarization/block wedge with every
+/// omission armed and no generated action; larger inputs reshape the pre-GST
+/// topology, latency, drop rules, byzantine behaviour and attack timing
+/// around it.
 #[derive(Debug, Clone)]
 pub struct NotarizationBlockSplitScenarioInput {
     /// Byte tape used by the deterministic runtime and the application's fault
@@ -255,57 +776,96 @@ pub struct NotarizationBlockSplitScenarioInput {
     pub forwarding: ForwardPolicy,
 }
 
-impl Arbitrary<'_> for NotarizationBlockSplitScenarioInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        // The split-notarization wedge is this target's primary quarry, so it
-        // stays the default and the heavily weighted template.
-        let template = match u.int_in_range(0..=9)? {
-            0..=6 => ScenarioTemplate::SplitNotarization,
-            7..=8 => ScenarioTemplate::Connected,
-            _ => ScenarioTemplate::Partitioned,
+impl NotarizationBlockSplitScenarioInput {
+    /// Decodes `raw`: a 3-byte configuration extension, an action count,
+    /// the actions and then the runtime tape.
+    pub fn decode(raw: &[u8]) -> Self {
+        let header = if raw.is_empty() {
+            NotarizationSplitExt::mild_default()
+        } else {
+            extension::<NotarizationSplitExt>(raw, 0)
         };
-
-        let action_count = u.int_in_range(0..=MAX_ACTIONS)?;
-        let mut actions = Vec::with_capacity(action_count);
-        for _ in 0..action_count {
-            actions.push(pre_gst_action(u)?);
+        let mut cursor = NotarizationSplitExt::LEN;
+        let mut actions = Vec::new();
+        if let Some(&count) = raw.get(cursor) {
+            cursor += 1;
+            let count = usize::from(count) % (MAX_ACTIONS + 1);
+            while actions.len() < count {
+                let Some((action, len)) = decode_action(&raw[cursor..]) else {
+                    break;
+                };
+                actions.push(action);
+                cursor += len;
+            }
         }
-
-        // Every omission stays armed unless the input turns it off, so the
-        // known attack survives mutation of the surrounding axes.
-        let mut omission = || u.int_in_range(0..=9).map(|sample| sample != 9);
-        let byzantine_policy = ByzantinePolicy {
-            omit_future_notarize_votes: omission()?,
-            ignore_inbound_notarize_votes: omission()?,
-            omit_certificate_announcements: omission()?,
-            omit_notarized_responses: omission()?,
-        };
-
-        // The attack needs the most aggressive forwarding policy to mean
-        // anything: every correct node that certifies the attack view pushes
-        // its block to the peers that did not vote for it, the victim included.
-        let forwarding = match u.int_in_range(0..=9)? {
-            0..=7 => ForwardPolicy::SilentVoters,
-            8 => ForwardPolicy::SilentLeader,
-            _ => ForwardPolicy::Disabled,
-        };
-
-        let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
-        let raw_bytes = u.bytes(remaining)?.to_vec();
-
-        Ok(Self {
-            raw_bytes,
-            template,
+        Self {
+            raw_bytes: tape_from(raw, cursor, SPLIT_TAPE_TAG),
+            template: header.template(),
             actions,
-            byzantine_policy,
-            forwarding,
-        })
+            byzantine_policy: header.byzantine_policy(),
+            forwarding: header.forwarding(),
+        }
+    }
+
+    /// The bytes of this input, which [`Self::decode`] reads back to it:
+    /// empty for the empty input, else the header, the action count, the
+    /// actions and then the tape.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no input decodes to this input's fields: more than
+    /// `MAX_ACTIONS` actions, a duration out of range, an empty tape with a
+    /// header other than the mild one or with actions, or a tape of one to
+    /// seven or more than `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0u8; NotarizationSplitExt::LEN];
+        NotarizationSplitExt::of(self.template, self.forwarding, self.byzantine_policy)
+            .encode(&mut out);
+        if self.raw_bytes.is_empty() {
+            let mut mild = vec![0u8; NotarizationSplitExt::LEN];
+            NotarizationSplitExt::mild_default().encode(&mut mild);
+            assert!(
+                out == mild && self.actions.is_empty(),
+                "only the empty input has an empty tape"
+            );
+            return Vec::new();
+        }
+        assert!(
+            (MIN_TAPE_LEN..=MAX_RAW_BYTES).contains(&self.raw_bytes.len()),
+            "no input has a tape of {} bytes",
+            self.raw_bytes.len()
+        );
+        assert!(
+            self.actions.len() <= MAX_ACTIONS,
+            "{} actions",
+            self.actions.len()
+        );
+        out.push(self.actions.len() as u8);
+        for action in &self.actions {
+            encode_action(action, &mut out);
+        }
+        out.extend_from_slice(&self.raw_bytes);
+        out
+    }
+}
+
+impl<'a> Arbitrary<'a> for NotarizationBlockSplitScenarioInput {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self::decode(u.bytes(u.len())?))
+    }
+
+    fn arbitrary_take_rest(u: Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self::decode(u.take_rest()))
+    }
+
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (0, None)
     }
 }
 
 /// An honest node held back at startup and started from `Start::Floor` once
 /// the cluster has finalized its anchor.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloorStart {
     /// Position among the honest nodes, in spawn order.
     pub slot: u8,
@@ -353,6 +913,284 @@ impl fmt::Display for MarshalMode {
     }
 }
 
+/// The configuration extension of the Twins targets (6 bytes). Each field is
+/// its raw selector; the methods resolve them.
+///
+/// ```text
+/// Byte 0: marshal (bit 0) | rounds (1-3) | sustained (4) | trailing (5-6) | fault_table (7)
+/// Byte 1: case_selector (0-5) | forwarding (6-7)
+/// Byte 2: strategy (0-3) | fault_bound (4-5) | fault_rounds (6-7)
+/// Byte 3: floor_on (0-1) | floor_slot (2-3) | floor_height (4-6) | fault_scope (7)
+/// Byte 4: term (0-1) | lookahead (2-5) | header_mutation (6-7)
+/// Byte 5: handoff
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MarshalTwinsExt {
+    /// `0` the deferred wrapper, `1` the inline one.
+    pub marshal: u8,
+    /// Selects the Twins rounds.
+    pub rounds: u8,
+    /// Whether one partition pattern repeats across the prefix.
+    pub sustained: u8,
+    /// Selects the trailing blocks.
+    pub trailing_blocks: u8,
+    /// Selects the fault table.
+    pub fault_table: u8,
+    /// The case selector, `0..=63`.
+    pub case_selector: u8,
+    /// Selects the forwarding policy.
+    pub forwarding: u8,
+    /// Selects the strategy.
+    pub strategy: u8,
+    /// Selects the fault-rounds bound.
+    pub fault_bound: u8,
+    /// Selects the fault rounds.
+    pub fault_rounds: u8,
+    /// `3` starts one honest node from a floor.
+    pub floor_on: u8,
+    /// Selects the floor-started node.
+    pub floor_slot: u8,
+    /// Selects the floor height.
+    pub floor_height: u8,
+    /// Selects the fault scope.
+    pub fault_scope: u8,
+    /// The term length minus 1.
+    pub term: u8,
+    /// The lookahead field.
+    pub lookahead: u8,
+    /// Selects the header mutation of a header scope.
+    pub header_mutation: u8,
+    /// The handoff byte.
+    pub handoff: u8,
+}
+
+impl MarshalTwinsExt {
+    /// The marshal wrapper.
+    pub const fn marshal(&self) -> MarshalMode {
+        if self.marshal & 0x01 == 0 {
+            MarshalMode::StandardDeferred
+        } else {
+            MarshalMode::StandardInline
+        }
+    }
+
+    /// The Twins rounds, `1..=MAX_TWINS_ROUNDS`.
+    pub const fn rounds(&self) -> u8 {
+        1 + (self.rounds & 0x07) % MAX_TWINS_ROUNDS
+    }
+
+    /// The header mutation of a header scope.
+    pub const fn header_mutation(&self) -> HeaderMutation {
+        match self.header_mutation & 0x03 {
+            0..=1 => HeaderMutation::PreviousParent,
+            2 => HeaderMutation::LastFinalizedParent,
+            _ => HeaderMutation::BeforeLastNotarizedParent,
+        }
+    }
+
+    /// The strategy; header-scoped equivocation is the dominant one.
+    pub fn strategy(&self) -> StrategyChoice {
+        let (fault_rounds, fault_rounds_bound) =
+            fault_rounds(self.fault_bound, self.fault_rounds, self.rounds().into());
+        match self.strategy & 0x0f {
+            0 => StrategyChoice::AnyScope,
+            1 => StrategyChoice::FutureScope {
+                fault_rounds,
+                fault_rounds_bound,
+            },
+            2 => StrategyChoice::SmallScope {
+                fault_rounds,
+                fault_rounds_bound,
+            },
+            _ => StrategyChoice::HeaderScope {
+                fault_rounds,
+                fault_rounds_bound,
+                mutation: self.header_mutation(),
+            },
+        }
+    }
+
+    /// The floor-started node, for a quarter of the selectors.
+    pub const fn floor(&self) -> Option<FloorStart> {
+        if self.floor_on & 0x03 != 3 {
+            return None;
+        }
+        Some(FloorStart {
+            slot: (self.floor_slot & 0x03) % HONEST_VALIDATORS,
+            height: 1 + (self.floor_height & 0x07) % MAX_FLOOR_HEIGHT,
+        })
+    }
+
+    /// The Twins input of this extension with the runtime tape `tape`.
+    pub fn into_twins_input(self, tape: Vec<u8>) -> MarshalTwinsInput {
+        let term_length = term_length(self.term);
+        MarshalTwinsInput {
+            marshal: self.marshal(),
+            raw_bytes: tape,
+            rounds: self.rounds(),
+            case_selector: u16::from(self.case_selector & 0x3f),
+            sustained: self.sustained & 0x01 != 0,
+            strategy: self.strategy(),
+            trailing_blocks: 1 + (self.trailing_blocks & 0x03) % MAX_TWINS_TRAILING_BLOCKS,
+            forwarding: FORWARDING[usize::from(self.forwarding & 0x03)],
+            floor: self.floor(),
+            term_length,
+            optimistic_views: lookahead(self.lookahead, term_length),
+            handoff: handoff(self.handoff),
+            fault_table: if self.fault_table & 0x01 == 0 {
+                FaultTable::Sampled
+            } else {
+                FaultTable::RejectTermEnds
+            },
+            fault_scope: if self.fault_scope & 0x01 == 0 {
+                FaultScope::Term
+            } else {
+                FaultScope::TermEnd
+            },
+        }
+    }
+}
+
+impl MarshalTwinsExt {
+    /// The selector of each strategy kind.
+    fn strategy_kind(strategy: &StrategyChoice) -> Option<u8> {
+        match strategy {
+            StrategyChoice::AnyScope => Some(0),
+            StrategyChoice::FutureScope { .. } => Some(1),
+            StrategyChoice::SmallScope { .. } => Some(2),
+            StrategyChoice::HeaderScope { .. } => Some(3),
+            StrategyChoice::SplitHeader { .. } => None,
+        }
+    }
+
+    /// The canonical extension of `input`'s fields.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no extension decodes to `input`'s fields.
+    fn of(input: &MarshalTwinsInput) -> Self {
+        let marshal = match input.marshal {
+            MarshalMode::StandardDeferred => 0,
+            MarshalMode::StandardInline => 1,
+            MarshalMode::Coding => panic!("decoding gives a standard mode"),
+        };
+        assert!(
+            (1..=MAX_TWINS_ROUNDS).contains(&input.rounds),
+            "rounds {}",
+            input.rounds
+        );
+        assert!(
+            (1..=MAX_TWINS_TRAILING_BLOCKS).contains(&input.trailing_blocks),
+            "trailing blocks {}",
+            input.trailing_blocks
+        );
+        let case_selector = u8::try_from(input.case_selector).expect("case selector") & 0x3f;
+        assert_eq!(
+            u16::from(case_selector),
+            input.case_selector,
+            "case selector"
+        );
+        let (strategy, fault_bound, fault_rounds) =
+            strategy_selectors(input.strategy, input.rounds.into(), 0, Self::strategy_kind)
+                .unwrap_or_else(|| panic!("strategy {:?}", input.strategy));
+        let (floor_on, floor_slot, floor_height) = match input.floor {
+            None => (0, 0, 0),
+            Some(FloorStart { slot, height }) => {
+                assert!(slot < HONEST_VALIDATORS, "floor slot {slot}");
+                assert!(
+                    (1..=MAX_FLOOR_HEIGHT).contains(&height),
+                    "floor height {height}"
+                );
+                (3, slot, height - 1)
+            }
+        };
+        Self {
+            marshal,
+            rounds: input.rounds - 1,
+            sustained: u8::from(input.sustained),
+            trailing_blocks: input.trailing_blocks - 1,
+            fault_table: match input.fault_table {
+                FaultTable::Sampled => 0,
+                FaultTable::RejectTermEnds => 1,
+            },
+            case_selector,
+            forwarding: forwarding_selector(input.forwarding),
+            strategy,
+            fault_bound,
+            fault_rounds,
+            floor_on,
+            floor_slot,
+            floor_height,
+            fault_scope: match input.fault_scope {
+                FaultScope::Term => 0,
+                FaultScope::TermEnd => 1,
+            },
+            term: term_bits(input.term_length),
+            lookahead: lookahead_bits(input.optimistic_views, input.term_length),
+            header_mutation: match input.strategy {
+                StrategyChoice::HeaderScope { mutation, .. } => match mutation {
+                    HeaderMutation::PreviousParent => 0,
+                    HeaderMutation::LastFinalizedParent => 2,
+                    HeaderMutation::BeforeLastNotarizedParent => 3,
+                },
+                _ => 0,
+            },
+            handoff: handoff_byte(input.handoff),
+        }
+    }
+}
+
+impl MarshalConfigExt for MarshalTwinsExt {
+    const LEN: usize = 6;
+    const FALLBACK_TAG: u8 = MARSHAL_TWINS_TAG;
+
+    fn mild_default() -> Self {
+        Self::default()
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            marshal: bytes[0] & 0x01,
+            rounds: (bytes[0] >> 1) & 0x07,
+            sustained: (bytes[0] >> 4) & 0x01,
+            trailing_blocks: (bytes[0] >> 5) & 0x03,
+            fault_table: bytes[0] >> 7,
+            case_selector: bytes[1] & 0x3f,
+            forwarding: bytes[1] >> 6,
+            strategy: bytes[2] & 0x0f,
+            fault_bound: (bytes[2] >> 4) & 0x03,
+            fault_rounds: bytes[2] >> 6,
+            floor_on: bytes[3] & 0x03,
+            floor_slot: (bytes[3] >> 2) & 0x03,
+            floor_height: (bytes[3] >> 4) & 0x07,
+            fault_scope: bytes[3] >> 7,
+            term: bytes[4] & 0x03,
+            lookahead: (bytes[4] >> 2) & 0x0f,
+            header_mutation: bytes[4] >> 6,
+            handoff: bytes[5],
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = (self.marshal & 0x01)
+            | (self.rounds & 0x07) << 1
+            | (self.sustained & 0x01) << 4
+            | (self.trailing_blocks & 0x03) << 5
+            | (self.fault_table & 0x01) << 7;
+        out[1] = (self.case_selector & 0x3f) | (self.forwarding & 0x03) << 6;
+        out[2] = (self.strategy & 0x0f)
+            | (self.fault_bound & 0x03) << 4
+            | (self.fault_rounds & 0x03) << 6;
+        out[3] = (self.floor_on & 0x03)
+            | (self.floor_slot & 0x03) << 2
+            | (self.floor_height & 0x07) << 4
+            | (self.fault_scope & 0x01) << 7;
+        out[4] =
+            (self.term & 0x03) | (self.lookahead & 0x0f) << 2 | (self.header_mutation & 0x03) << 6;
+        out[5] = self.handoff;
+    }
+}
+
 /// Input for the end-to-end marshal Twins mutators.
 #[derive(Debug, Clone)]
 pub struct MarshalTwinsInput {
@@ -383,8 +1221,8 @@ pub struct MarshalTwinsInput {
     /// Leadership term length every engine runs; the scripted prefix spans
     /// `rounds * term_length` views.
     pub term_length: TermLength,
-    /// Optimistic lookahead every engine's elector is built with; zero for half
-    /// the inputs.
+    /// Optimistic lookahead every engine's elector is built with; zero at term
+    /// length 1 and for half the other inputs.
     pub optimistic_views: ViewDelta,
     /// Handoff decision every honest application returns for a term-start
     /// proposal whose parent is not yet certified.
@@ -397,255 +1235,16 @@ pub struct MarshalTwinsInput {
     pub fault_scope: FaultScope,
 }
 
-impl Arbitrary<'_> for MarshalTwinsInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        // First, so that libFuzzer's short inputs reach both wrappers.
-        let marshal = if u.arbitrary()? {
-            MarshalMode::StandardInline
-        } else {
-            MarshalMode::StandardDeferred
-        };
-        let rounds = u.int_in_range(1..=MAX_TWINS_ROUNDS)?;
-        let case_selector = u.arbitrary()?;
-        let sustained = u.arbitrary()?;
-        let strategy = match u.int_in_range(0..=9)? {
-            0 => StrategyChoice::AnyScope,
-            1 => {
-                let (fault_rounds, fault_rounds_bound) = sample_fault_rounds(u, rounds.into())?;
-                StrategyChoice::FutureScope {
-                    fault_rounds,
-                    fault_rounds_bound,
-                }
-            }
-            2 => {
-                let (fault_rounds, fault_rounds_bound) = sample_fault_rounds(u, rounds.into())?;
-                StrategyChoice::SmallScope {
-                    fault_rounds,
-                    fault_rounds_bound,
-                }
-            }
-            // Header-scoped equivocation is this target's primary quarry.
-            _ => {
-                let (fault_rounds, fault_rounds_bound) = sample_fault_rounds(u, rounds.into())?;
-                let mutation = header_mutation(u.int_in_range(0..=9)?);
-                StrategyChoice::HeaderScope {
-                    fault_rounds,
-                    fault_rounds_bound,
-                    mutation,
-                }
-            }
-        };
-        let trailing_blocks = u.int_in_range(1..=MAX_TWINS_TRAILING_BLOCKS)?;
-        let forwarding = match u.int_in_range(0..=2)? {
-            0 => ForwardPolicy::Disabled,
-            1 => ForwardPolicy::SilentVoters,
-            _ => ForwardPolicy::SilentLeader,
-        };
-        // Exhausted input keeps every node at genesis.
-        let floor = if u.int_in_range(0..=3)? == 3 {
-            Some(FloorStart {
-                slot: u.int_in_range(0..=NUM_VALIDATORS as u8 - 2)?,
-                height: u.int_in_range(1..=MAX_FLOOR_HEIGHT)?,
-            })
-        } else {
-            None
-        };
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-        let optimistic_views = ViewDelta::new(sample_optimistic_views(u, term_length)?);
-        let handoff = *u.choose(&HANDOFF_DECISIONS)?;
-        let fault_table = u.arbitrary()?;
-        let fault_scope = u.arbitrary()?;
-        let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
-        let raw_bytes = if remaining == 0 {
-            vec![0]
-        } else {
-            u.bytes(remaining)?.to_vec()
-        };
-        Ok(Self {
-            marshal,
-            raw_bytes,
-            rounds,
-            case_selector,
-            sustained,
-            strategy,
-            trailing_blocks,
-            forwarding,
-            floor,
-            term_length,
-            optimistic_views,
-            handoff,
-            fault_table,
-            fault_scope,
-        })
+impl FramedInput for MarshalTwinsInput {
+    type Config = (MarshalTwinsExt,);
+
+    fn from_frame((ext,): Self::Config, tape: Vec<u8>, _raw: &[u8]) -> Self {
+        ext.into_twins_input(tape)
+    }
+
+    fn to_frame(&self) -> (Self::Config, Vec<u8>) {
+        ((MarshalTwinsExt::of(self),), self.raw_bytes.clone())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The first byte gives the mode (its low bit picks the inline wrapper) and
-    /// nothing else; an exhausted input gives the deferred one.
-    #[test]
-    fn twins_mode_is_decoded_from_the_first_byte() {
-        let decode = |bytes: &[u8]| {
-            MarshalTwinsInput::arbitrary(&mut arbitrary::Unstructured::new(bytes)).unwrap()
-        };
-        assert_eq!(decode(&[]).marshal, MarshalMode::StandardDeferred);
-        let rest = [5, 0, 7, 1, 9, 3, 2, 8, 4, 6, 1, 0, 2, 2, 0xAB, 0xCD];
-        for (first, mode) in [
-            (0, MarshalMode::StandardDeferred),
-            (1, MarshalMode::StandardInline),
-            (2, MarshalMode::StandardDeferred),
-            (0xFF, MarshalMode::StandardInline),
-        ] {
-            let bytes: Vec<u8> = std::iter::once(first).chain(rest).collect();
-            let input = decode(&bytes);
-            assert_eq!(input.marshal, mode, "first byte {first}");
-            let deferred = decode(&std::iter::once(0).chain(rest).collect::<Vec<_>>());
-            assert_eq!(
-                format!("{input:?}").replacen(&format!("{mode:?}"), "StandardDeferred", 1),
-                format!("{deferred:?}"),
-                "first byte {first}"
-            );
-        }
-    }
-
-    fn decode_disrupter(bytes: &[u8]) -> MarshalDisrupterInput {
-        MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(bytes)).unwrap()
-    }
-
-    /// The configuration of `input`, without its tape.
-    fn configuration(input: &MarshalDisrupterInput) -> String {
-        let mut input = input.clone();
-        input.raw_bytes.clear();
-        format!("{input:?}")
-    }
-
-    /// The empty input has no tape and every one-byte input has its byte as
-    /// its tape.
-    #[test]
-    fn disrupter_short_inputs_get_a_tape() {
-        assert!(decode_disrupter(&[]).raw_bytes.is_empty());
-        for byte in 0..=u8::MAX {
-            assert_eq!(decode_disrupter(&[byte]).raw_bytes, [byte], "byte {byte}");
-        }
-    }
-
-    /// An input the configuration uses up to its last byte has the whole
-    /// input as its tape; one byte more, or any longer input, has exactly the
-    /// bytes past the configuration, at most `MAX_RAW_BYTES`.
-    #[test]
-    fn disrupter_tape_falls_back_only_when_the_configuration_uses_every_byte() {
-        let max = commonware_consensus_fuzz_core::MAX_RAW_BYTES;
-        for step in [1u8, 37, 101, 251] {
-            let bytes: Vec<u8> = (0..max + 256)
-                .map(|i| (i as u8).wrapping_mul(step).wrapping_add(step >> 1))
-                .collect();
-            let long = decode_disrupter(&bytes[..256]);
-            let used = 256 - long.raw_bytes.len();
-            assert!(used > 1, "step {step}: {used} configuration bytes");
-            assert_eq!(long.raw_bytes, &bytes[used..256], "step {step}");
-
-            let capped = decode_disrupter(&bytes);
-            assert_eq!(capped.raw_bytes, &bytes[used..used + max], "step {step}");
-            assert_eq!(configuration(&capped), configuration(&long));
-
-            let boundary = decode_disrupter(&bytes[..used]);
-            assert_eq!(boundary.raw_bytes, &bytes[..used], "step {step}");
-            assert_eq!(configuration(&boundary), configuration(&long));
-
-            let past = decode_disrupter(&bytes[..=used]);
-            assert_eq!(past.raw_bytes, [bytes[used]], "step {step}");
-            assert_eq!(configuration(&past), configuration(&long));
-        }
-    }
-
-    #[test]
-    fn forged_run_band_sets_its_fields_for_exactly_its_bytes() {
-        for byte in 0..=u8::MAX {
-            let input =
-                MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(&[byte]))
-                    .unwrap();
-            let forged = input.required_containers == MAX_REQUIRED
-                && input.height_offset == HeightOffset::Two
-                && !input.degraded_network
-                && input.partition == Partition::Connected;
-            assert_eq!(
-                forged,
-                FORGED_RUN_BAND.contains(&(byte % 100)),
-                "byte {byte}"
-            );
-        }
-    }
-
-    /// A header scope reads the bytes of a small scope: two inputs that differ
-    /// only in the strategy draw (2 against 4) decode to the same fields and
-    /// tape. The empty input keeps the any scope.
-    #[test]
-    fn a_header_scope_moves_no_later_byte() {
-        assert!(matches!(
-            decode_disrupter(&[]).strategy,
-            StrategyChoice::AnyScope
-        ));
-        let mut rest = [0u8; 48];
-        rand::Rng::fill_bytes(&mut commonware_utils::TestRng::new(0), &mut rest);
-        // A connected partition, reliable links, the containers, the term
-        // length, then the strategy draw.
-        let input = |strategy: u8| decode_disrupter(&[&[0, 1, 0, 0, strategy][..], &rest].concat());
-        let mut header = input(2);
-        let small = input(4);
-        let StrategyChoice::HeaderScope {
-            fault_rounds,
-            fault_rounds_bound,
-            ..
-        } = header.strategy
-        else {
-            panic!("strategy {:?}", header.strategy);
-        };
-        assert!(
-            matches!(small.strategy, StrategyChoice::SmallScope { .. }),
-            "{:?}",
-            small.strategy
-        );
-        header.strategy = StrategyChoice::SmallScope {
-            fault_rounds,
-            fault_rounds_bound,
-        };
-        assert_eq!(format!("{header:?}"), format!("{small:?}"));
-    }
-
-    /// The disrupter input draws every strategy, the header-scoped one with
-    /// every header mutation, the previous parent among them.
-    #[test]
-    fn disrupter_inputs_reach_every_header_mutation() {
-        let mut strategies = std::collections::BTreeSet::new();
-        let mut mutations = std::collections::BTreeSet::new();
-        for seed in 0..512 {
-            let mut bytes = [0u8; 64];
-            rand::Rng::fill_bytes(&mut commonware_utils::TestRng::new(seed), &mut bytes);
-            let strategy = decode_disrupter(&bytes).strategy;
-            if let StrategyChoice::HeaderScope { mutation, .. } = strategy {
-                mutations.insert(format!("{mutation:?}"));
-            }
-            let name = format!("{strategy:?}");
-            strategies.insert(name.split([' ', '{']).next().unwrap_or_default().to_owned());
-        }
-        assert_eq!(
-            strategies,
-            ["AnyScope", "FutureScope", "HeaderScope", "SmallScope"]
-                .map(str::to_owned)
-                .into(),
-        );
-        assert_eq!(
-            mutations,
-            [
-                "BeforeLastNotarizedParent",
-                "LastFinalizedParent",
-                "PreviousParent"
-            ]
-            .map(str::to_owned)
-            .into(),
-        );
-    }
-}
+framed_input!(MarshalTwinsInput);

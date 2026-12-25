@@ -66,8 +66,9 @@ use super::{
     },
     channel_cut, compound, crash,
     finalized_log::FinalizedLog,
+    framing::{FramedInput, MarshalConfigExt, framed_input},
     hetero,
-    input::MAX_TWINS_ROUNDS,
+    input::{MAX_TWINS_ROUNDS, MarshalDisrupterExt},
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
     runner::{
         MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress, delivered,
@@ -81,7 +82,6 @@ use super::{
         },
     },
 };
-use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_codec::Read;
@@ -230,31 +230,129 @@ pub struct MarshalMultiEpochInput {
     pub base: MarshalDisrupterInput,
 }
 
-impl<'a> Arbitrary<'a> for MarshalMultiEpochInput {
-    /// The knobs come first; the runtime tape is the whole input, so inputs too
-    /// short to leave a byte past the knobs still seed different schedules.
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let tape = u
-            .peek_bytes(u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES))
-            .unwrap_or_default()
-            .to_vec();
-        let epoch_length = u.int_in_range(MIN_EPOCH_LENGTH..=MAX_EPOCH_LENGTH)?;
-        let boundaries = u.int_in_range(1..=MAX_BOUNDARIES)?;
-        let post_boundary_blocks = u.int_in_range(1..=epoch_length)?;
-        let prune_completed_epochs = u.arbitrary()?;
-        let mut base = MarshalDisrupterInput::arbitrary(u)?;
-        base.raw_bytes = tape;
+/// Mixed into a short input to complete a [`MarshalMultiEpochExt`].
+pub(crate) const MARSHAL_MULTI_EPOCH_TAG: u8 = 0x46;
+
+/// The epoch combinations byte 0 of a [`MarshalMultiEpochExt`] selects: each
+/// epoch length with each boundary count.
+const EPOCH_COMBINATIONS: u8 = (MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH + 1) * MAX_BOUNDARIES;
+
+/// The epoch knobs of the multi-epoch target (2 bytes), before the disrupter
+/// extension. Each field is its raw selector; the methods resolve them.
+///
+/// ```text
+/// Byte 0: epochs (val = b0 % 9: epoch_length = 2 + val % 3, boundaries = 1 + val / 3)
+/// Byte 1: post_boundary (bits 0-2) | prune (3) | unused (4-7)
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MarshalMultiEpochExt {
+    /// Selects the epoch length and the boundaries.
+    pub(crate) epochs: u8,
+    /// Selects the heights of the last epoch.
+    pub(crate) post_boundary: u8,
+    /// Whether every honest node prunes the epochs it completed.
+    pub(crate) prune: u8,
+}
+
+impl MarshalMultiEpochExt {
+    /// Heights per epoch.
+    pub(crate) const fn epoch_length(&self) -> u8 {
+        let val = self.epochs % EPOCH_COMBINATIONS;
+        MIN_EPOCH_LENGTH + val % (MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH + 1)
+    }
+
+    /// Epoch boundaries to cross.
+    pub(crate) const fn boundaries(&self) -> u8 {
+        let val = self.epochs % EPOCH_COMBINATIONS;
+        1 + val / (MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH + 1)
+    }
+
+    /// Heights to deliver in the last epoch.
+    pub(crate) const fn post_boundary_blocks(&self) -> u8 {
+        1 + (self.post_boundary & 0x07) % self.epoch_length()
+    }
+
+    /// The canonical extension of `input`'s knobs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a knob is out of its range.
+    fn of(input: &MarshalMultiEpochInput) -> Self {
+        assert!(
+            (MIN_EPOCH_LENGTH..=MAX_EPOCH_LENGTH).contains(&input.epoch_length)
+                && (1..=MAX_BOUNDARIES).contains(&input.boundaries)
+                && (1..=input.epoch_length).contains(&input.post_boundary_blocks),
+            "epoch knobs {input:?}"
+        );
+        Self {
+            epochs: (input.boundaries - 1) * (MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH + 1)
+                + (input.epoch_length - MIN_EPOCH_LENGTH),
+            post_boundary: input.post_boundary_blocks - 1,
+            prune: u8::from(input.prune_completed_epochs),
+        }
+    }
+}
+
+impl MarshalConfigExt for MarshalMultiEpochExt {
+    const LEN: usize = 2;
+    const FALLBACK_TAG: u8 = MARSHAL_MULTI_EPOCH_TAG;
+
+    fn mild_default() -> Self {
+        Self::default()
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            epochs: bytes[0],
+            post_boundary: bytes[1] & 0x07,
+            prune: (bytes[1] >> 3) & 0x01,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = self.epochs;
+        out[1] = (self.post_boundary & 0x07) | (self.prune & 0x01) << 3;
+    }
+}
+
+impl FramedInput for MarshalMultiEpochInput {
+    type Config = (MarshalMultiEpochExt, MarshalDisrupterExt);
+
+    fn from_frame((epochs, base): Self::Config, tape: Vec<u8>, _raw: &[u8]) -> Self {
+        let (epoch_length, boundaries, post_boundary_blocks) = (
+            epochs.epoch_length(),
+            epochs.boundaries(),
+            epochs.post_boundary_blocks(),
+        );
+        let mut base = base.into_disrupter_input(tape);
         base.required_containers =
             target_height(epoch_length, boundaries, post_boundary_blocks).get();
-        Ok(Self {
+        Self {
             epoch_length,
             boundaries,
             post_boundary_blocks,
-            prune_completed_epochs,
+            prune_completed_epochs: epochs.prune != 0,
             base,
-        })
+        }
+    }
+
+    fn to_frame(&self) -> (Self::Config, Vec<u8>) {
+        // The target height replaces the base's required containers.
+        assert!(
+            self.base.required_containers == self.target_height().get(),
+            "required containers {} other than the target height {}",
+            self.base.required_containers,
+            self.target_height()
+        );
+        let base = MarshalDisrupterExt::of(&self.base, true);
+        (
+            (MarshalMultiEpochExt::of(self), base),
+            self.base.raw_bytes.clone(),
+        )
     }
 }
+
+framed_input!(MarshalMultiEpochInput);
 
 impl MarshalMultiEpochInput {
     /// The epocher of the run.
@@ -1714,7 +1812,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
         setup_network_links::<P>(&mut oracle, &participants).await;
         if base.degraded_network {
-            degrade::<P>(&mut oracle, &participants).await;
+            degrade::<P>(&mut oracle, &participants, base.degraded_victim).await;
         }
         if let Some(partition) = base.partition.set_partition()
             && crash.is_none()
@@ -1958,15 +2056,15 @@ fn honest_keys<P: Simplex>(
         .collect()
 }
 
-/// Gives the last validator's links the degraded link of the basic target
+/// Gives validator `victim`'s links the degraded link of the basic target
 /// until GST.
 async fn degrade<P: Simplex>(
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     participants: &[PublicKeyOf<P>],
+    victim: usize,
 ) {
-    let victim = participants.len() - 1;
     let degraded = super::runner::degraded_link();
-    for peer in 0..victim {
+    for peer in (0..participants.len()).filter(|peer| *peer != victim) {
         for (from, to) in [(victim, peer), (peer, victim)] {
             commonware_consensus_fuzz_core::utils::set_link(
                 oracle,
@@ -2206,7 +2304,10 @@ pub(super) mod seams {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::runner::seams as runner_seams, *};
+    use super::{
+        super::{input::LAST_VALIDATOR, runner::seams as runner_seams},
+        *,
+    };
     use commonware_consensus::{
         Handoff,
         simplex::ForwardPolicy,
@@ -2224,7 +2325,7 @@ mod tests {
     type Mock = SimplexCertificateMock;
 
     fn decode(data: &[u8]) -> FaultEnvelope<MarshalMultiEpochInput> {
-        FaultEnvelope::arbitrary_take_rest(Unstructured::new(data)).expect("decodes")
+        super::super::framing::FramedMultiEpoch::decode(data).into_inner()
     }
 
     /// A checked base input: single-view terms, no lookahead, handoff `Wait`,
@@ -2239,6 +2340,7 @@ mod tests {
             height_offset: super::super::HeightOffset::Zero,
             application: ApplicationChoice::AlwaysAccept,
             degraded_network: false,
+            degraded_victim: LAST_VALIDATOR,
             partition: Partition::Connected,
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
