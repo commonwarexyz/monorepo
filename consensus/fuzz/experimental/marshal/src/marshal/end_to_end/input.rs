@@ -659,7 +659,7 @@ const fn role_byte(role: Role) -> u8 {
 
 /// The drop rule of a byte.
 const fn drop_rule(byte: u8) -> DropRule {
-    if byte % 2 == 0 {
+    if byte.is_multiple_of(2) {
         DropRule::HolderNotarizeSplit
     } else {
         DropRule::VictimNotarizationRebroadcast
