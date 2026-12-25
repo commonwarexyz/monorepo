@@ -12,10 +12,10 @@
 //! - [`HeteroPlan`] (`core/src/hetero.rs`) gives each honest validator its own
 //!   optimistic lookahead, engine timers, view retention with vote tracking,
 //!   forwarding policy and handoff decision ([`Settings::node`]). Each honest
-//!   engine starts, and restarts, with its own settings. An aggressive plan,
-//!   or a `Vote` handoff on any honest node, makes the run safety-only
-//!   ([`Settings::liveness`]); a liveness-safe one stretches the post-GST
-//!   window by its slowest engine ([`Settings::window_scale`]).
+//!   engine starts, and restarts, with its own settings. An aggressive plan
+//!   makes the run safety-only ([`Settings::liveness`]); a liveness-safe one
+//!   stretches the post-GST window by its slowest engine
+//!   ([`Settings::window_scale`]).
 //! - [`VerifyDelayPlan`] makes one or two honest validators verify slowly
 //!   before GST: each sleeps 125% to 150% of its own certification timeout
 //!   in its first two or three verifications, so the view's certification
@@ -37,6 +37,7 @@ use commonware_consensus_fuzz_core::{
     fault_envelope::Axes,
     hetero::{HeteroExt, HeteroPlan, NodeConfig, WindowScale},
     knobs::KnobPlan,
+    mode_liveness::ModeLivenessInput,
 };
 use commonware_runtime::{Clock as _, deterministic};
 use commonware_utils::FuzzRng;
@@ -237,23 +238,24 @@ impl Settings {
         HONEST.map(move |node| self.node(node, term_length, base))
     }
 
-    /// The liveness contract of a run whose own decision is `liveness`: also
-    /// safety-only under an aggressive plan, and when any honest engine
-    /// answers its handoffs with `Vote`, which can legally lose an incoming
-    /// term ([`Liveness::sampled`]).
+    /// The liveness contract of a run whose own modes are `mode`, under these
+    /// settings ([`Liveness::decide`]): also safety-only under an aggressive
+    /// plan; the handoffs of the honest engines' own settings tell whether
+    /// one votes early.
     pub(crate) fn liveness(
         &self,
-        liveness: Liveness,
+        mode: ModeLivenessInput,
         term_length: TermLength,
         base: NodeConfig,
     ) -> Liveness {
         let vote = self
             .honest(term_length, base)
             .any(|node| node.handoff == Handoff::Vote(()));
-        if !self.hetero.is_liveness_safe() || vote {
-            return Liveness::SafetyOnly;
-        }
-        liveness
+        Liveness::decide(ModeLivenessInput {
+            hetero_liveness_safe: self.hetero.is_liveness_safe(),
+            any_honest_votes_early: vote,
+            ..mode
+        })
     }
 
     /// How the honest engines stretch the run's progress windows: by the
@@ -589,13 +591,15 @@ mod tests {
         }
     }
 
-    /// An aggressive plan, or a `Vote` handoff on any honest engine (the
-    /// run's own or one the plan gives), makes the run safety-only; a
-    /// liveness-safe plan that keeps every honest engine on `Wait` or `Stage`
-    /// keeps the run's decision, whatever its slow verification.
+    /// An aggressive plan makes the run safety-only. A liveness-safe plan
+    /// keeps the run's decision, whatever its slow verification: a `Vote`
+    /// handoff on an honest engine (the run's own or one the plan gives)
+    /// stays checked under the cyclic elector, and a rejecting application
+    /// stays safety-only.
     #[test]
-    fn aggressive_plans_and_vote_handoffs_check_safety_only() {
+    fn aggressive_plans_check_safety_only_and_vote_handoffs_stay_checked() {
         let length = term(2);
+        let mode = |base: NodeConfig| Liveness::mode(base.handoff, base.optimistic_views, length);
         let aggressive = Settings {
             hetero: HeteroPlan::new(
                 HeteroMode::Aggressive,
@@ -607,11 +611,10 @@ mod tests {
         };
         let base = base_with(Handoff::Wait);
         assert_eq!(
-            aggressive.liveness(Liveness::Checked, length, base),
+            aggressive.liveness(mode(base), length, base),
             Liveness::SafetyOnly
         );
         let mut vote_seen = false;
-        let mut checked_seen = false;
         for salt in 0..64 {
             for handoff in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
                 let settings = Settings {
@@ -624,28 +627,25 @@ mod tests {
                     verify_delay: VerifyDelayPlan::draw(tape(u64::from(salt))),
                 };
                 let base = base_with(handoff);
-                let vote = settings
+                vote_seen |= settings
                     .honest(length, base)
                     .any(|node| node.handoff == Handoff::Vote(()));
-                let expected = if vote {
-                    vote_seen = true;
-                    Liveness::SafetyOnly
-                } else {
-                    checked_seen = true;
-                    Liveness::Checked
-                };
                 assert_eq!(
-                    settings.liveness(Liveness::Checked, length, base),
-                    expected,
+                    settings.liveness(mode(base), length, base),
+                    Liveness::Checked,
                     "{settings} {handoff:?}"
                 );
+                let rejecting = ModeLivenessInput {
+                    accepting_application: false,
+                    ..mode(base)
+                };
                 assert_eq!(
-                    settings.liveness(Liveness::SafetyOnly, length, base),
+                    settings.liveness(rejecting, length, base),
                     Liveness::SafetyOnly
                 );
             }
         }
-        assert!(vote_seen && checked_seen);
+        assert!(vote_seen);
     }
 
     /// A delayed verification sleeps the delay for the first verifications

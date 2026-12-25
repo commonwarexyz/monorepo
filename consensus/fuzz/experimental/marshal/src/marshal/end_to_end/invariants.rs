@@ -26,7 +26,13 @@ use commonware_consensus::{
     },
     types::{Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
-use commonware_consensus_fuzz_core::{network::CertificatePoison, reach, simplex::Simplex};
+use commonware_consensus_fuzz_core::{
+    N4F1C3,
+    mode_liveness::{self, ElectorKind, LivenessDecision, ModeLivenessInput},
+    network::CertificatePoison,
+    reach,
+    simplex::Simplex,
+};
 use commonware_cryptography::{Digest, Digestible, Hasher, sha256::Digest as Sha256Digest};
 use commonware_utils::{Array, sync::Mutex};
 use std::{
@@ -87,36 +93,78 @@ pub const SINGLE_CERTIFIER_TERM_START: &str = "term_start_single_certifier";
 /// a single honest certifier of the outgoing term's last block.
 pub const SINGLE_CERTIFIER_QUORUM: &str = "term_start_single_certifier_quorum";
 
-/// Whether a run's end-of-run oracle also demands post-GST progress.
+/// Whether a run's end-of-run oracle also demands post-GST progress: the
+/// shared table's decision ([`mode_liveness::evaluate`]) without its reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Liveness {
     /// A run that stalls after GST fails.
     Checked,
-    /// A stall is allowed by contract (an early handoff trusts the outgoing
-    /// leader): the run checks safety only.
+    /// A stall is allowed by contract ([`mode_liveness::SafetyOnlyReason`]):
+    /// the run checks safety only.
     SafetyOnly,
 }
 
+impl From<LivenessDecision> for Liveness {
+    fn from(decision: LivenessDecision) -> Self {
+        match decision {
+            LivenessDecision::Checked => Self::Checked,
+            LivenessDecision::SafetyOnly(_) => Self::SafetyOnly,
+        }
+    }
+}
+
 impl Liveness {
+    /// The modes of a marshal run whose handoff, lookahead and term length
+    /// are sampled, every other axis liveness-safe: `N4F1C3` under a round
+    /// robin (the block-dissemination elector is one after its first term),
+    /// every honest engine at the run's handoff, an always-accepting
+    /// application, no forged workload, no withheld block, default knobs,
+    /// homogeneous settings, no congestion or channel cut past GST and no
+    /// pruning. A runner changes the axes it samples.
+    pub(crate) fn mode(
+        handoff: Handoff<()>,
+        optimistic_views: ViewDelta,
+        term_length: TermLength,
+    ) -> ModeLivenessInput {
+        ModeLivenessInput {
+            configuration_valid: N4F1C3.is_valid(),
+            faults: N4F1C3.faults,
+            elector: ElectorKind::Cyclic,
+            handoff,
+            any_honest_votes_early: handoff == Handoff::Vote(()),
+            term_length,
+            optimistic_views,
+            accepting_application: true,
+            forged_workload: false,
+            withheld_block: false,
+            knobs_liveness_safe: true,
+            hetero_liveness_safe: true,
+            congestion_liveness_safe: true,
+            channel_cut_liveness_safe: true,
+            prune_completed_epochs: false,
+        }
+    }
+
+    /// The decision for a run whose modes are `mode`.
+    pub(crate) fn decide(mode: ModeLivenessInput) -> Self {
+        mode_liveness::evaluate(mode).into()
+    }
+
     /// The decision for a run whose handoff, lookahead and term length are
-    /// sampled: every run checks post-GST (or post-prefix) progress except
-    /// under `Handoff::Vote`.
+    /// sampled, every other axis liveness-safe ([`Self::mode`]): checked
+    /// under every handoff, as the round robin is cyclic.
     ///
-    /// `Handoff::Wait` and `Handoff::Stage` preserve bounded liveness under
-    /// `N4F1C3` across stable multi-view terms and intra-term optimistic
-    /// lookahead, given honest applications and loss-free post-GST links: a
-    /// `Stage` leader holds its vote until the parent certifies and rebuilds
-    /// on a replacement parent. `Handoff::Vote` trusts the outgoing leader and
-    /// can legally lose an incoming term, so it stays safety-only.
+    /// `Handoff::Wait` and `Handoff::Stage` cast no early vote. Under
+    /// `Handoff::Vote` the Byzantine leader's term and its honest successor's,
+    /// whose early vote can be stranded on an uncertified parent, can fail to
+    /// finalize; the next term has an honest leader with an honest
+    /// predecessor, so it finalizes after GST.
     pub(crate) fn sampled(
         handoff: Handoff<()>,
-        _optimistic_views: ViewDelta,
-        _term_length: TermLength,
+        optimistic_views: ViewDelta,
+        term_length: TermLength,
     ) -> Self {
-        match handoff {
-            Handoff::Wait | Handoff::Stage(()) => Self::Checked,
-            Handoff::Vote(()) => Self::SafetyOnly,
-        }
+        Self::decide(Self::mode(handoff, optimistic_views, term_length))
     }
 }
 
@@ -2143,23 +2191,56 @@ mod tests {
         check_no_rejected_delivery(0, &blocks, &|_: &TestContext| true, "test");
     }
 
+    /// Every sampled handoff, term length and lookahead checks progress: the
+    /// marshal elector is a cyclic round robin.
     #[test]
     fn liveness_sampled_matches_protocol_contract() {
-        let terms = [1, 2, 5].map(|views| TermLength::new(commonware_utils::NZU32!(views)));
         for handoff in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
-            let expected = match handoff {
-                Handoff::Vote(()) => Liveness::SafetyOnly,
-                Handoff::Wait | Handoff::Stage(()) => Liveness::Checked,
-            };
-            for lookahead in [0, 1, 3].map(ViewDelta::new) {
-                for term in terms {
+            for views in 1..=4u32 {
+                let term = TermLength::new(commonware_utils::NZU32!(views));
+                for lookahead in (0..=u64::from(views) + 2).map(ViewDelta::new) {
                     assert_eq!(
                         Liveness::sampled(handoff, lookahead, term),
-                        expected,
+                        Liveness::Checked,
                         "{handoff:?} {lookahead:?} {term:?}"
                     );
                 }
             }
+        }
+    }
+
+    /// A marshal run keeps the table's decision: a rejecting application, a
+    /// forged workload, a channel cut past GST or pruned epochs make a `Vote`
+    /// run safety-only, and the run without them is checked.
+    #[test]
+    fn liveness_keeps_the_table_decision() {
+        let three = TermLength::new(commonware_utils::NZU32!(3));
+        let base = Liveness::mode(Handoff::Vote(()), ViewDelta::new(2), three);
+        assert_eq!(Liveness::decide(base), Liveness::Checked);
+        let unsafe_modes = [
+            ModeLivenessInput {
+                accepting_application: false,
+                ..base
+            },
+            ModeLivenessInput {
+                forged_workload: true,
+                ..base
+            },
+            ModeLivenessInput {
+                channel_cut_liveness_safe: false,
+                ..base
+            },
+            ModeLivenessInput {
+                hetero_liveness_safe: false,
+                ..base
+            },
+            ModeLivenessInput {
+                prune_completed_epochs: true,
+                ..base
+            },
+        ];
+        for mode in unsafe_modes {
+            assert_eq!(Liveness::decide(mode), Liveness::SafetyOnly, "{mode:?}");
         }
     }
 
