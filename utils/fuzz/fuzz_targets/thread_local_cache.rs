@@ -14,7 +14,7 @@ use libfuzzer_sys::fuzz_target;
 use rand_core::Rng as _;
 use std::{
     cell::{Cell, RefCell},
-    thread::{self, LocalKey},
+    thread::LocalKey,
 };
 
 /// Bytes of the stream an input is sampled from, several times the largest input, and of the
@@ -294,17 +294,21 @@ fn run(ops: &[Op]) {
             }
         }
     }
+
+    // Slots outlive one input on the fuzzing thread: empty each one so the next input starts with
+    // both slots empty, and check that it held no guard and the value of its last drop.
+    for which in [Which::First, Which::Second] {
+        let left = slot(which).with(|cell| cell.replace((false, None)));
+        assert_eq!(
+            left,
+            (false, model.cached(which).take()),
+            "a slot must hold no guard and its last dropped value"
+        );
+    }
 }
 
 fn fuzz(input: FuzzInput) {
-    // Slots outlive one iteration of the fuzzing thread, so each input runs on a new thread that
-    // starts with both slots empty and destroys them when it ends.
-    thread::scope(|scope| {
-        scope
-            .spawn(|| run(&input.ops))
-            .join()
-            .expect("input thread panicked");
-    });
+    run(&input.ops);
 }
 
 fuzz_target!(|input: FuzzInput| {
