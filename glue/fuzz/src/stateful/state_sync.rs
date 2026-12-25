@@ -18,14 +18,18 @@
 //! nodes is fuzz-controlled, so the joiner may find the operations its
 //! targets need already pruned; pruned runs stay safety-only and a sync that
 //! then stalls is a healthy timeout, while unpruned runs assert post-GST
-//! liveness (I16) over all four nodes, the joiner included.
+//! liveness (I16) over the three serving nodes, and over the joiner when its
+//! sync finished before GST. A joiner still syncing at GST is waited for but
+//! judged only by the safety invariants: the target bounds neither its block
+//! rate nor how long a serving node takes to serve a fetch, so no sync
+//! settings guarantee the joiner catches up.
 
 use super::{
     JOINER_CRASH_STEP, NUM_IDENTITIES,
     backend::Any,
     input::{PruneControls, StatefulStateSyncFuzzInput},
     invariants::EngineObservations,
-    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy},
+    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, Watch},
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RunReport},
     stack::{PipelineConfig, SYNC_CONFIG, round_robin},
@@ -35,7 +39,7 @@ use commonware_consensus::types::View;
 use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
+    Clock, Metrics as _, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
@@ -210,7 +214,12 @@ async fn run(
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
     // The joiner counts only heights it applied itself, above its sync.
     let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
-    let heal = liveness::end_fault_phase(
+    // The joiner's sync state is read at GST, the instant `end_fault_phase`
+    // records before its drain.
+    let gst = context.current();
+    let synced_at_gst = mode == HealMode::Progress
+        && joiner_synced(observations[JOINER].start_syncs(), &context.encode());
+    let mut heal = liveness::end_fault_phase(
         &context,
         HealNetwork {
             oracle: &cluster.oracle,
@@ -225,6 +234,12 @@ async fn run(
         },
     )
     .await;
+    assert_eq!(heal.at, gst, "the joiner's sync state is read at GST");
+    if mode == HealMode::Progress {
+        for watch in heal.watches.iter_mut().filter(|watch| watch.node == JOINER) {
+            *watch = joiner_watch(*watch, synced_at_gst);
+        }
+    }
     let phase = Phase {
         failure: liveness::NO_PROGRESS_AFTER_GST,
         name: "state-sync-post-gst",
@@ -247,6 +262,52 @@ async fn run(
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts)
+}
+
+/// How Phase 2 holds the joiner's `watch`: watched as any other node when its
+/// current start had finished startup state sync or recovery at GST, and
+/// otherwise waited for but not watched.
+fn joiner_watch(watch: Watch, synced: bool) -> Watch {
+    Watch {
+        unwatched: (!synced).then_some(LivenessSkip::SyncInProgress),
+        ..watch
+    }
+}
+
+/// Whether the joiner's sync has finished, given whether its current start
+/// chose peer state sync (`None` while a restart has not recorded its new
+/// start) and `metrics`, an encoding of the run's metrics: a start that did
+/// not choose it follows a completed sync, and one that did has finished once
+/// its `sync_done` gauge reports it.
+fn joiner_synced(start_syncs: Option<bool>, metrics: &str) -> bool {
+    match start_syncs {
+        Some(false) => true,
+        Some(true) => joiner_sync_done(metrics),
+        None => false,
+    }
+}
+
+/// The stateful actor's gauge of whether its start has finished startup state
+/// sync or recovery, under the correct engines' metric prefix. A syncing
+/// start sets it to 1 only after it persists its completed sync, and an
+/// aborted engine's metrics leave the registry.
+const SYNC_DONE: &str = "correct_stateful_sync_done";
+
+/// Whether `metrics`, an encoding of the run's metrics, reports the joiner's
+/// `sync_done` gauge at 1. A joiner that has not registered it, or whose
+/// metrics left with its aborted engine, does not.
+fn joiner_sync_done(metrics: &str) -> bool {
+    let index = format!("index=\"{JOINER}\"");
+    metrics.lines().any(|line| {
+        let Some((series, value)) = line.trim().rsplit_once(' ') else {
+            return false;
+        };
+        series
+            .strip_prefix(SYNC_DONE)
+            .and_then(|rest| rest.strip_prefix('{'))
+            .and_then(|rest| rest.strip_suffix('}'))
+            .is_some_and(|labels| value == "1" && labels.split(',').any(|label| label == index))
+    })
 }
 
 /// The stage of the joiner's lifecycle its crash meets, from its input's
@@ -320,6 +381,7 @@ async fn joiner_crash(
 mod tests {
     use super::*;
     use crate::stateful::MAX_JOINER_CRASH_STEPS;
+    use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus::types::TermLength;
     use commonware_utils::{NZU32, NZU64};
 
@@ -600,22 +662,106 @@ mod tests {
         assert!(!rendered.contains("171"));
     }
 
-    /// Live I16 control on the state-sync target: unpruned runs check I16 over
-    /// all four nodes (joiner included) and fail with `I16 violated:` when the
-    /// joiner is isolated at GST, while pruned runs stay safety-only.
+    /// The joiner is watched as any other node when its sync had finished at
+    /// GST, and otherwise waited for but not watched.
+    #[test]
+    fn joiner_is_watched_only_when_its_sync_finished() {
+        let watch = Watch {
+            node: JOINER,
+            baseline: 8,
+            target: 57,
+            unwatched: None,
+        };
+        assert_eq!(joiner_watch(watch, true), watch);
+        assert_eq!(
+            joiner_watch(watch, false),
+            Watch {
+                unwatched: Some(LivenessSkip::SyncInProgress),
+                ..watch
+            }
+        );
+    }
+
+    /// A start that chose peer state sync has finished it only when its own
+    /// `sync_done` gauge is 1: not at 0, even after a handoff applied heights,
+    /// and at 1 whether or not the handoff applied any. A start that did not
+    /// choose it follows a completed sync, whatever its gauge reads while it
+    /// recovers; a restart whose new start is not recorded has not finished.
+    /// Other engines' gauges do not count.
+    #[test]
+    fn joiner_synced_reads_the_plan_and_the_joiners_gauge() {
+        let help = "# HELP correct_stateful_sync_done Whether startup state sync or recovery is complete\n\
+                    # TYPE correct_stateful_sync_done gauge\n";
+        let serving = "correct_stateful_sync_done{index=\"0\"} 1\n\
+                       correct_stateful_sync_done{index=\"13\"} 1\n";
+        let joiner = |value| format!("correct_stateful_sync_done{{index=\"{JOINER}\"}} {value}\n");
+        let syncing = Some(true);
+        assert!(!joiner_synced(
+            syncing,
+            &format!("{help}{serving}{}", joiner(0))
+        ));
+        assert!(joiner_synced(
+            syncing,
+            &format!("{help}{serving}{}", joiner(1))
+        ));
+        assert!(!joiner_synced(syncing, &format!("{help}{serving}")));
+        assert!(!joiner_synced(
+            syncing,
+            &format!("{help}correct_stateful_sync_done_other{{index=\"{JOINER}\"}} 1\n")
+        ));
+        assert!(joiner_synced(Some(false), &format!("{help}{serving}")));
+        assert!(!joiner_synced(
+            None,
+            &format!("{help}{serving}{}", joiner(1))
+        ));
+    }
+
+    /// An input whose joiner, with a fetch batch of one and an
+    /// acknowledgement window of four, is still syncing at GST.
+    const JOINER_SYNCING_AT_GST: [u8; 8] = [0x10, 0x3b, 0x24, 0xcb, 0x10, 0x3b, 0x10, 0x3b];
+
+    /// No-panic smoke: [`JOINER_SYNCING_AT_GST`], as libFuzzer decodes it.
+    #[test]
+    fn joiner_syncing_at_gst_smoke() {
+        let input = StatefulStateSyncFuzzInput::arbitrary_take_rest(Unstructured::new(
+            &JOINER_SYNCING_AT_GST,
+        ))
+        .expect("every input decodes");
+        println!("{}", run_stateful_state_sync(input));
+    }
+
+    /// Live I16 control on the state-sync target: a joiner that crashes after
+    /// applying three heights, one more than the acknowledgement window its
+    /// handoff covers under the default sizes, restarts with its completed
+    /// sync durable and so finished before GST. Unpruned runs then watch all
+    /// four nodes and fail with `I16 violated:` when the joiner is isolated at
+    /// GST, while pruned runs stay safety-only.
     #[test]
     fn unpruned_state_sync_checks_i16_and_detects_post_gst_stall() {
         use crate::stateful::{
             backend::plant::{self, Reported},
             liveness::{LivenessOutcome, LivenessSkip},
+            sizes,
         };
 
-        let unpruned = input(2, 3, 16, 0, None, 0);
+        let _sizes = sizes::force(sizes::Sizes::default());
+        let unpruned = StatefulStateSyncFuzzInput {
+            joiner_crash: Some(APPLIED_STEPS + STEPS_PER_APPLIED_HEIGHT),
+            ..input(4, 3, 16, 0, None, 0)
+        };
+        assert_eq!(
+            JoinerStage::of(APPLIED_STEPS + STEPS_PER_APPLIED_HEIGHT),
+            JoinerStage::Applied(3)
+        );
         let healthy = synced(unpruned.clone());
         assert!(
             matches!(
                 healthy.liveness,
-                LivenessOutcome::Checked { watched: 4, .. }
+                LivenessOutcome::Checked {
+                    watched: 4,
+                    excluded: None,
+                    ..
+                }
             ),
             "{healthy}"
         );

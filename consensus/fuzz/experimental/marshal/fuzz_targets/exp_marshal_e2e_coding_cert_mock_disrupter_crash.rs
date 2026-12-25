@@ -4,11 +4,13 @@
 mod fuzz {
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_consensus_fuzz_marshal::marshal::{
-        Crashed, MarshalDisrupterInput, fuzz_marshal_coding_disrupter,
+        FramedCrashedDisrupter, fuzz_marshal_coding_disrupter,
     };
     use libfuzzer_sys::fuzz_target;
 
-    fuzz_target!(|input: Crashed<MarshalDisrupterInput>| {
-        input.run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
+    fuzz_target!(|input: FramedCrashedDisrupter| {
+        input
+            .into_inner()
+            .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
     });
 }

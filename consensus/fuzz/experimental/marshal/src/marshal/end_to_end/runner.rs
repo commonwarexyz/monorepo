@@ -206,9 +206,9 @@ const POST_GST_UNMEASURED_SATURATED: &str = "marshal_post_gst_unmeasured_saturat
 /// A checked slow run whose headroom trigger ended phase 1 before GST.
 const POST_GST_HEADROOM_HEAL: &str = "marshal_post_gst_headroom_heal";
 
-/// Honest validator whose certificate backfill the poison target attacks. The
-/// degraded-network path degrades the last participant's links, so this is the
-/// node that falls behind and backfills.
+/// Honest validator whose certificate backfill the poison target attacks.
+/// [`force_poison`] makes it the degraded victim, whose lossy links make it
+/// the node that falls behind and backfills.
 const POISON_IDX: usize = NUM_VALIDATORS as usize - 1;
 
 /// Payload of the notarization the poisoned response serves. No node proposes
@@ -254,6 +254,7 @@ impl fmt::Debug for MarshalDisrupterInputDebug<'_> {
             .field("height_offset", &input.height_offset)
             .field("application", &input.application)
             .field("degraded_network", &input.degraded_network)
+            .field("degraded_victim", &input.degraded_victim)
             .field("partition", &input.partition)
             .field("strategy", &input.strategy)
             .field("forwarding", &input.forwarding)
@@ -265,7 +266,7 @@ fn always_accepts<C>(_choice: ApplicationChoice, _config: FaultyConfig, _context
     false
 }
 
-/// The lossy link a degraded network gives every edge of the last participant.
+/// The lossy link a degraded network gives every edge of its victim.
 pub(super) const fn degraded_link() -> Link {
     Link {
         latency: Duration::from_millis(50),
@@ -274,16 +275,19 @@ pub(super) const fn degraded_link() -> Link {
     }
 }
 
+/// Gives every edge of participant `victim_idx` the [`degraded_link`].
 async fn apply_degraded_network<P: Simplex>(
     oracle: &mut commonware_p2p::simulated::Oracle<PublicKeyOf<P>, deterministic::Context>,
     participants: &[PublicKeyOf<P>],
+    victim_idx: usize,
 ) {
-    let Some(victim) = participants.last() else {
-        return;
-    };
-    let victim_idx = participants.len() - 1;
+    let victim = &participants[victim_idx];
     let degraded = degraded_link();
-    for (peer_idx, peer) in participants.iter().enumerate().take(victim_idx) {
+    for (peer_idx, peer) in participants
+        .iter()
+        .enumerate()
+        .filter(|(peer_idx, _)| *peer_idx != victim_idx)
+    {
         set_link(
             oracle,
             victim.clone(),
@@ -1097,7 +1101,7 @@ where
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
         setup_network_links::<P>(&mut oracle, &participants).await;
         if input.degraded_network {
-            apply_degraded_network::<P>(&mut oracle, &participants).await;
+            apply_degraded_network::<P>(&mut oracle, &participants, input.degraded_victim).await;
         }
         let mut runner = hook.map(|hook| {
             trusted::start_runner(
@@ -1108,7 +1112,7 @@ where
                 &oracle,
                 term_length,
                 input.optimistic_views,
-                input.degraded_network,
+                input.degraded_network.then_some(input.degraded_victim),
             )
         });
         // A gray-failure run: four honest nodes, one degraded from here unless its
@@ -1795,6 +1799,7 @@ pub(super) fn force_poison(input: &mut MarshalDisrupterInput) {
     // would move on, so lossy links are the only fault that produces one.
     input.partition = Partition::Connected;
     input.degraded_network = true;
+    input.degraded_victim = POISON_IDX;
     // The poison oracle reads a stall, which only the liveness check observes,
     // so these bases keep the extensions pinned.
     input.term_length = TermLength::ONE;
@@ -2397,7 +2402,7 @@ where
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
         setup_network_links::<P>(&mut oracle, &participants).await;
         if input.degraded_network {
-            apply_degraded_network::<P>(&mut oracle, &participants).await;
+            apply_degraded_network::<P>(&mut oracle, &participants, input.degraded_victim).await;
         }
         let mut runner = hook.map(|hook| {
             trusted::start_runner(
@@ -2408,7 +2413,7 @@ where
                 &oracle,
                 input.term_length,
                 input.optimistic_views,
-                input.degraded_network,
+                input.degraded_network.then_some(input.degraded_victim),
             )
         });
         // A gray-failure run: four honest nodes, one degraded from here unless its
@@ -3061,6 +3066,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
+        super::input::LAST_VALIDATOR,
         crash::{Crash, Crashed},
         *,
     };
@@ -3080,6 +3086,7 @@ mod tests {
             height_offset: HeightOffset::Zero,
             application: ApplicationChoice::AlwaysAccept,
             degraded_network: false,
+            degraded_victim: LAST_VALIDATOR,
             partition: Partition::Connected,
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
@@ -4086,16 +4093,11 @@ mod tests {
     /// sampled mode otherwise.
     #[test]
     fn dissemination_fault_is_late_evict_exactly_for_any_scope() {
-        use arbitrary::Arbitrary as _;
         let mut rng = FuzzRng::new(b"dissemination_fault".to_vec());
         let (mut any_scope, mut other) = (0, 0);
         for len in 0..2_000usize {
             let bytes: Vec<u8> = (0..len % 97).map(|_| rng.random()).collect();
-            let Ok(input) =
-                MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(&bytes))
-            else {
-                continue;
-            };
+            let input = MarshalDisrupterInput::decode(&bytes);
             let fault = dissemination_fault(&input);
             if matches!(input.strategy, StrategyChoice::AnyScope) {
                 any_scope += 1;
@@ -4163,30 +4165,36 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    /// A connected degraded run with slow links, on either wrapper: until GST
-    /// each pair runs its class over its own link, the degraded link with its
-    /// success rate on the last node's six edges. Class-3 delays keep this
-    /// fixture below the headroom trigger until GST. The heal gives every pair
-    /// the loss-free `LINK`, and every measured honest node then progresses.
+    /// A connected degraded run with slow links, on either wrapper and with
+    /// each honest validator as the degraded victim: until GST each pair runs
+    /// its class over its own link, the degraded link with its success rate on
+    /// the victim's six edges. Class-3 delays keep this fixture below the
+    /// headroom trigger until GST. The heal gives every pair the loss-free
+    /// `LINK`, and every measured honest node then progresses.
     #[test]
     fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
-        // `(sender + receiver) % 4` on each pair: classes 0, 1 and 3 on the last
-        // node's edges.
+        // `(sender + receiver) % 4` on each pair.
         let plan = varied_slow_plan();
-        let last = NUM_VALIDATORS as usize - 1;
-        for inline in [false, true] {
+        for (inline, victim) in [false, true]
+            .into_iter()
+            .flat_map(|inline| (1..NUM_VALIDATORS as usize).map(move |victim| (inline, victim)))
+        {
             let input = MarshalDisrupterInput {
                 degraded_network: true,
+                degraded_victim: victim,
                 ..smoke_input(vec![0], 2)
             };
             let (end, log) = slow_run(inline, input, plan.clone());
-            assert!(end > FAULT_PHASE, "inline={inline} ends at {end:?}");
+            assert!(
+                end > FAULT_PHASE,
+                "inline={inline} victim={victim} ends at {end:?}"
+            );
             slow::check_log_healed(
                 &log,
                 &plan,
                 &slow::MARSHAL_CLASSES,
                 |sender, receiver| {
-                    if sender == last || receiver == last {
+                    if sender == victim || receiver == victim {
                         degraded_link()
                     } else {
                         LINK.clone()

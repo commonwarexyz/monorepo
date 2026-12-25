@@ -1964,10 +1964,7 @@ mod tests {
 
     #[test]
     fn forged_run_input_passes_the_coding_disrupter() {
-        let input = <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(
-            arbitrary::Unstructured::new(&[0x28]),
-        )
-        .unwrap();
+        let input = MarshalDisrupterInput::decode(&[0x03]);
         byzantine::reset();
         super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
     }
@@ -2088,11 +2085,7 @@ mod tests {
         let (mut runs, mut armed, mut bursts, mut accepted) = (0u64, 0u64, 0u64, 0u64);
         for path in paths {
             let bytes = std::fs::read(&path).unwrap();
-            let Ok(input) = <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(
-                arbitrary::Unstructured::new(&bytes),
-            ) else {
-                continue;
-            };
+            let input = MarshalDisrupterInput::decode(&bytes);
             byzantine::reset();
             super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
             let (sent, total) = burst_stats();

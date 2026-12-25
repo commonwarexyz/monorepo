@@ -10,33 +10,35 @@
 //! rollback, or any other target: every hook here does nothing unless
 //! [`NetFaults::run`] armed a plan on this thread.
 //!
-//! Both plans come from the input's tail, from disjoint bytes: the slow plan
-//! from the last [`PLAN_TAIL_BYTES`], the clog plan from the
-//! [`PLAN_TAIL_BYTES`] before them. The input itself decodes from all bytes,
-//! exactly as the database-adapter target's does. The clogs and the spells are
-//! drawn for the consensus fuzzers' 30 s fault phase, and a restart run here
-//! ends within about 10 s, so both fit into [`FAULT_WINDOW`]: every clog's
-//! start and length are divided by [`CLOG_SCALE`], and the spells are fitted
-//! with [`SlowPlan::fit_spells`]. No clog holds anything before the cluster's
-//! first applied height, or before [`clog::ONSET_FALLBACK`] when it comes
-//! later ([`clog::gated`]); each clog keeps its drawn end.
+//! Both plans come from one 16-byte plan slot right after the inner input's
+//! config extensions ([`NetFaultsExt`]): the clog plan from its first 8 bytes,
+//! the slow plan from its last 8, so a mutation of one never moves the other,
+//! the inner input's extensions or its tape. The empty input has neither plan.
+//! The clogs and the spells are drawn for the consensus fuzzers' 30 s fault
+//! phase, and a restart run here ends within about 10 s, so both fit into
+//! [`FAULT_WINDOW`]: every clog's start and length are divided by
+//! [`CLOG_SCALE`], and the spells are fitted with [`SlowPlan::fit_spells`]. No
+//! clog holds anything before the cluster's first applied height, or before
+//! [`clog::ONSET_FALLBACK`] when it comes later ([`clog::gated`]); each clog
+//! keeps its drawn end.
 
 use super::{
     PublicKey,
     db_restarts::run_stateful_db_restarts,
+    framing::{FramedInner, FramedInput, PLAN_SLOT_BYTES, PlanExtension, SlottedFramedInput},
     input::StatefulDbRestartsFuzzInput,
     invariants::EngineObservations,
     runner::{self, LINK, Reportable, RunReport},
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus_fuzz_core::{
-    clog::{self, Clog, ClogPlan, Clogged, PLAN_TAIL_BYTES},
+    clog::{self, Clog, ClogPlan, Clogged},
     ingress::{self, Sample},
     slow::{self, SlowPlan, Slowed},
 };
 use commonware_p2p::simulated::{Link, Oracle, Receiver};
 use commonware_runtime::{Metrics as _, Supervisor as _, deterministic};
-use std::{fmt, time::Duration};
+use std::{fmt, ops::Range, time::Duration};
 
 /// Every drawn clog starts and lasts this many times sooner and shorter, so
 /// that it lands within [`FAULT_WINDOW`].
@@ -61,28 +63,88 @@ pub struct NetFaults<I> {
     pub slow: SlowPlan,
 }
 
-impl<'a, I: Arbitrary<'a>> NetFaults<I> {
-    /// The plans of the fuzzer's input `data`. An input no longer than the
-    /// minimum size of `I` has neither plan, and one no longer than that size
-    /// plus [`PLAN_TAIL_BYTES`] has no clog plan, so the empty and minimal
-    /// inputs keep the fault-free baseline and the two plans never read the
-    /// same byte. Both plans end within the first 10 s of the run
-    /// (`FAULT_WINDOW`).
-    pub fn plans_of(data: &[u8]) -> (ClogPlan, SlowPlan) {
-        let minimum = I::size_hint(0).0;
-        let clogs = if data.len() <= minimum + PLAN_TAIL_BYTES {
-            ClogPlan::default()
-        } else {
-            scaled(&ClogPlan::draw(&data[..data.len() - PLAN_TAIL_BYTES]))
-        };
-        let slow = if data.len() <= minimum {
-            SlowPlan::default()
-        } else {
-            let mut slow = SlowPlan::draw(data);
-            slow.fit_spells(FAULT_WINDOW);
-            slow
-        };
-        (clogs, slow)
+/// The bytes of the plan slot the clog plan is drawn from.
+const CLOG_SUBSLOT: Range<usize> = 0..8;
+
+/// The bytes of the plan slot the slow plan is drawn from.
+const SLOW_SUBSLOT: Range<usize> = 8..PLAN_SLOT_BYTES;
+
+/// The plan slot of a clogged target: the clog plan from its first 8 bytes,
+/// scaled by [`CLOG_SCALE`], and the slow plan from its last 8, fitted into
+/// [`FAULT_WINDOW`]. The empty input has neither plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NetFaultsExt {
+    /// The slot the plans were drawn from.
+    pub(crate) slot: [u8; PLAN_SLOT_BYTES],
+    /// The clogs of the run.
+    pub(crate) clogs: ClogPlan,
+    /// The slow links of the run.
+    pub(crate) slow: SlowPlan,
+}
+
+impl PlanExtension for NetFaultsExt {
+    const FALLBACK_TAG: u8 = 0x39;
+
+    fn empty_baseline() -> Self {
+        Self {
+            slot: [0; PLAN_SLOT_BYTES],
+            clogs: ClogPlan::default(),
+            slow: SlowPlan::default(),
+        }
+    }
+
+    fn decode_slot(slot: &[u8; PLAN_SLOT_BYTES]) -> Self {
+        let mut slow = SlowPlan::draw(&slot[SLOW_SUBSLOT]);
+        slow.fit_spells(FAULT_WINDOW);
+        Self {
+            slot: *slot,
+            clogs: scaled(&ClogPlan::draw(&slot[CLOG_SUBSLOT])),
+            slow,
+        }
+    }
+
+    fn encode_slot(&self, out: &mut [u8; PLAN_SLOT_BYTES]) {
+        *out = self.slot;
+    }
+}
+
+#[expect(
+    private_bounds,
+    reason = "the framing traits stay inside the crate, which instantiates NetFaults with its own framed inputs only"
+)]
+impl<I: FramedInner> NetFaults<I> {
+    /// Decodes the fuzzer's input `raw` in one pass: the inner input's config
+    /// extensions, the 16-byte plan slot and the tape.
+    pub fn decode(raw: &[u8]) -> Self {
+        let SlottedFramedInput {
+            extensions,
+            plan,
+            tape,
+        } = SlottedFramedInput::<I::Config, NetFaultsExt>::decode(raw);
+        Self {
+            inner: I::from_framed(FramedInput { extensions, tape }),
+            clogs: plan.clogs,
+            slow: plan.slow,
+        }
+    }
+
+    /// The bytes of the inner input's extensions, `slot` and the inner tape:
+    /// they decode to the inner input with the plans of `slot` when the tape
+    /// has `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode_with_slot(&self, slot: [u8; PLAN_SLOT_BYTES]) -> Vec<u8>
+    where
+        I: Clone,
+    {
+        let FramedInput { extensions, tape } = self.inner.clone().into_framed();
+        SlottedFramedInput {
+            extensions,
+            plan: NetFaultsExt {
+                slot,
+                ..NetFaultsExt::empty_baseline()
+            },
+            tape,
+        }
+        .encode()
     }
 }
 
@@ -103,34 +165,13 @@ fn scaled(plan: &ClogPlan) -> ClogPlan {
     )
 }
 
-impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for NetFaults<I> {
+impl<'a, I: FramedInner> Arbitrary<'a> for NetFaults<I> {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let (clogs, slow) = Self::plans_of(u.peek_bytes(u.len()).unwrap_or_default());
-        Ok(Self {
-            inner: I::arbitrary(u)?,
-            clogs,
-            slow,
-        })
+        Ok(Self::decode(u.bytes(u.len())?))
     }
 
     fn arbitrary_take_rest(u: Unstructured<'a>) -> arbitrary::Result<Self> {
-        let (clogs, slow) = Self::plans_of(u.peek_bytes(u.len()).unwrap_or_default());
-        Ok(Self {
-            inner: I::arbitrary_take_rest(u)?,
-            clogs,
-            slow,
-        })
-    }
-
-    /// The lower bound of `I`; the plans read bytes beyond those `I` needs.
-    fn size_hint(depth: usize) -> (usize, Option<usize>) {
-        (I::size_hint(depth).0, None)
-    }
-
-    fn try_size_hint(
-        depth: usize,
-    ) -> Result<(usize, Option<usize>), arbitrary::MaxRecursionReached> {
-        Ok((I::try_size_hint(depth)?.0, None))
+        Ok(Self::decode(u.take_rest()))
     }
 }
 
@@ -312,15 +353,25 @@ pub(super) fn wrap(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::stateful::input::{DatabaseKind, PruneControls};
+    use crate::stateful::{
+        framing::{
+            ConfigTuple, MIN_TAPE_LEN,
+            tests::{
+                Framed, boundary_reach_and_locality, defined_region, framed_contract, random_bytes,
+            },
+        },
+        input::{DatabaseKind, DbRestartsLayout, PruneControls},
+    };
     use commonware_consensus::types::TermLength;
     use commonware_consensus_fuzz_core::{
         clog::{CLOG_WINDOW, Dir},
         slow::{NODES, Spell},
     };
-    use commonware_utils::{NZU32, NZUsize};
+    use commonware_utils::{NZU32, NZUsize, TestRng};
+    use rand::RngExt as _;
+    use std::collections::BTreeSet;
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..96u8)
@@ -420,8 +471,7 @@ mod tests {
     }
 
     fn decode(bytes: &[u8]) -> StatefulDbRestartsClogFuzzInput {
-        StatefulDbRestartsClogFuzzInput::arbitrary_take_rest(Unstructured::new(bytes))
-            .expect("every input decodes")
+        StatefulDbRestartsClogFuzzInput::decode(bytes)
     }
 
     /// No clog holds anything before the cluster's first applied height: a
@@ -531,58 +581,186 @@ mod tests {
         slow.spells().len()
     }
 
-    /// The slow plan reads the last [`PLAN_TAIL_BYTES`] bytes and the clog
-    /// plan the [`PLAN_TAIL_BYTES`] before them, both fitted into
-    /// [`FAULT_WINDOW`] (the clogs scaled by [`CLOG_SCALE`]); an input of at
-    /// most [`PLAN_TAIL_BYTES`] bytes has a slow plan only, and the empty
-    /// input neither.
-    #[test]
-    fn the_plans_read_disjoint_tail_bytes() {
-        let none = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&[]);
-        assert_eq!(none, (ClogPlan::default(), SlowPlan::default()));
-        let mut spells = 0;
-        for len in 1..=PLAN_TAIL_BYTES {
-            let data = bytes(1, len as u32);
-            let (clogs, slow) = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&data);
-            assert!(clogs.is_empty(), "{len} bytes drew a clog plan");
-            spells += assert_fitted(&slow, &data);
-            assert!(!slow.is_empty(), "{len} bytes drew no slow plan");
+    impl<I: FramedInner + Clone + for<'a> Arbitrary<'a>> Framed for NetFaults<I> {
+        const PREFIX: usize = <I::Config as ConfigTuple>::LEN + PLAN_SLOT_BYTES;
+
+        fn decode(raw: &[u8]) -> Self {
+            Self::decode(raw)
         }
-        let mut clogged = 0;
-        for seed in 0..32 {
-            let data = bytes(seed, 64);
-            let (clogs, slow) = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&data);
-            let drawn = ClogPlan::draw(&data[..data.len() - PLAN_TAIL_BYTES]);
-            assert_eq!(clogs.clogs().len(), drawn.clogs().len());
-            for (clog, drawn) in clogs.clogs().iter().zip(drawn.clogs()) {
+
+        /// Encodes with the slot `raw` decodes its plans from; the empty
+        /// input, which has no slot, with the all-zero one.
+        fn encode_from(&self, raw: &[u8]) -> Vec<u8> {
+            let config = <I::Config as ConfigTuple>::LEN;
+            let slot = if raw.is_empty() {
+                vec![0; PLAN_SLOT_BYTES]
+            } else {
+                defined_region(raw, config, PLAN_SLOT_BYTES, 0x39)
+            };
+            self.encode_with_slot(slot.try_into().unwrap())
+        }
+
+        fn tape(&self) -> Vec<u8> {
+            self.inner.clone().into_framed().tape
+        }
+
+        fn same_plans(&self, other: &Self) -> bool {
+            self.clogs == other.clogs && self.slow == other.slow
+        }
+    }
+
+    /// The canonical bytes of the inner input of `input`.
+    fn inner_bytes<I: FramedInner + Clone>(input: &NetFaults<I>) -> Vec<u8> {
+        input.inner.clone().into_framed().encode()
+    }
+
+    /// The plans of `slot`.
+    fn slot_plans(slot: &[u8]) -> (ClogPlan, SlowPlan) {
+        let plan = NetFaultsExt::decode_slot(&slot.try_into().unwrap());
+        (plan.clogs, plan.slow)
+    }
+
+    /// Checks the plan slot of `NetFaults<I>` on decoded plans:
+    /// - the empty input has neither plan;
+    /// - a short input draws both from the slot it completes under the slot's
+    ///   tag, and its config is the inner input's own; inputs of 1 to 16 bytes
+    ///   already reach clogs and slow links;
+    /// - a normal input draws both from its literal slot; a mutation of one
+    ///   half of the slot moves neither the other plan nor the inner input,
+    ///   and a mutation of a config or tape byte moves no plan;
+    /// - an input encoded with a slot decodes to its inner input and that
+    ///   slot's plans.
+    pub(crate) fn plan_slot_contract<I: FramedInner + Clone>() {
+        let config = <I::Config as ConfigTuple>::LEN;
+        let prefix = config + PLAN_SLOT_BYTES;
+        let empty = NetFaults::<I>::decode(&[]);
+        assert!(empty.clogs.is_empty() && empty.slow.is_empty());
+
+        let mut rng = commonware_utils::test_rng();
+        for len in 1..prefix + MIN_TAPE_LEN {
+            let (mut clogged, mut slowed) = (false, false);
+            let mut plans = BTreeSet::new();
+            for _ in 0..256 {
+                let data = random_bytes(&mut rng, len);
+                let input = NetFaults::<I>::decode(&data);
+                let slot = defined_region(&data, config, PLAN_SLOT_BYTES, 0x39);
+                let (clogs, slow) = slot_plans(&slot);
+                assert_eq!((&input.clogs, &input.slow), (&clogs, &slow), "{data:?}");
+                let inner = FramedInput::<I::Config>::decode(&data).encode();
+                assert_eq!(inner_bytes(&input)[..config], inner[..config]);
+                clogged |= !input.clogs.is_empty();
+                slowed |= !input.slow.is_empty();
+                plans.insert(format!("{:?}", (&input.clogs, &input.slow)));
+            }
+            assert!(plans.len() > 1, "{len} bytes draw one plan pair");
+            if len <= PLAN_SLOT_BYTES {
+                assert!(
+                    clogged && slowed,
+                    "{len} bytes reach no clog or no slow link"
+                );
+            }
+        }
+
+        for _ in 0..512 {
+            let len = rng.random_range(prefix + MIN_TAPE_LEN..prefix + 96);
+            let data = random_bytes(&mut rng, len);
+            let input = NetFaults::<I>::decode(&data);
+            let (clogs, slow) = slot_plans(&data[config..prefix]);
+            assert_eq!((&input.clogs, &input.slow), (&clogs, &slow));
+
+            let flip = |range: Range<usize>, rng: &mut TestRng| {
+                let mut other = data.clone();
+                other[rng.random_range(range)] ^= rng.random_range(1..=u8::MAX);
+                NetFaults::<I>::decode(&other)
+            };
+            let moved = flip(config..config + 8, &mut rng);
+            assert_eq!(moved.slow, input.slow);
+            assert_eq!(inner_bytes(&moved), inner_bytes(&input));
+            let moved = flip(config + 8..prefix, &mut rng);
+            assert_eq!(moved.clogs, input.clogs);
+            assert_eq!(inner_bytes(&moved), inner_bytes(&input));
+            for range in [0..config, prefix..len] {
+                let moved = flip(range, &mut rng);
+                assert_eq!((&moved.clogs, &moved.slow), (&input.clogs, &input.slow));
+            }
+
+            let slot: [u8; PLAN_SLOT_BYTES] =
+                random_bytes(&mut rng, PLAN_SLOT_BYTES).try_into().unwrap();
+            let decoded = NetFaults::<I>::decode(&input.encode_with_slot(slot));
+            let (clogs, slow) = slot_plans(&slot);
+            assert_eq!(inner_bytes(&decoded), inner_bytes(&input));
+            assert_eq!((&decoded.clogs, &decoded.slow), (&clogs, &slow));
+        }
+    }
+
+    /// The bytes of the inner input's extensions.
+    const CONFIG: usize = 5;
+
+    #[test]
+    fn the_clogged_input_keeps_the_format_contract() {
+        assert_eq!(
+            SlottedFramedInput::<DbRestartsLayout, NetFaultsExt>::PREFIX_LEN,
+            21
+        );
+        assert_eq!(CONFIG, <DbRestartsLayout as ConfigTuple>::LEN);
+        framed_contract::<StatefulDbRestartsClogFuzzInput>();
+        boundary_reach_and_locality::<StatefulDbRestartsClogFuzzInput>(&[0..1, 1..2, 2..3, 3..5]);
+        plan_slot_contract::<StatefulDbRestartsFuzzInput>();
+    }
+
+    /// The scaled clogs and the fitted spells stay inside [`FAULT_WINDOW`],
+    /// which is the consensus fault phase divided by [`CLOG_SCALE`].
+    #[test]
+    fn the_plans_fit_the_fault_window() {
+        assert_eq!(CLOG_SCALE, 3);
+        assert_eq!(FAULT_WINDOW, CLOG_WINDOW / CLOG_SCALE);
+    }
+
+    /// A normal input draws the clog plan from the first 8 bytes of its slot,
+    /// scaled by [`CLOG_SCALE`], and the slow plan from the last 8, fitted
+    /// into [`FAULT_WINDOW`].
+    #[test]
+    fn the_plans_read_disjoint_sub_slots() {
+        let mut rng = commonware_utils::test_rng();
+        let (mut clogged, mut spells) = (0, 0);
+        for _ in 0..512 {
+            let len = rng.random_range(CONFIG + PLAN_SLOT_BYTES + MIN_TAPE_LEN..96);
+            let data = random_bytes(&mut rng, len);
+            let input = decode(&data);
+            let clogs_slot = &data[CONFIG..CONFIG + 8];
+            let slow_slot = &data[CONFIG + 8..CONFIG + PLAN_SLOT_BYTES];
+            let drawn = ClogPlan::draw(clogs_slot);
+            assert_eq!(input.clogs.clogs().len(), drawn.clogs().len());
+            for (clog, drawn) in input.clogs.clogs().iter().zip(drawn.clogs()) {
                 assert_eq!((clog.node, clog.dir), (drawn.node, drawn.dir));
                 assert_eq!(clog.start, drawn.start / CLOG_SCALE);
-                assert_eq!(clog.length, drawn.length / CLOG_SCALE);
-                assert!(!clog.length.is_zero(), "{clog:?}");
+                assert_eq!(
+                    clog.length,
+                    (drawn.length / CLOG_SCALE).max(Duration::from_millis(1))
+                );
                 assert!(
                     clog.start + clog.length <= CLOG_WINDOW / CLOG_SCALE,
                     "{clog:?}"
                 );
             }
-            spells += assert_fitted(&slow, &data);
-            clogged += usize::from(!clogs.is_empty());
-
-            // A byte of the last tail moves only the slow plan, and a byte of
-            // the tail before it only the clog plan.
-            for (index, moves_clogs) in [(data.len() - 1, false), (data.len() - 17, true)] {
-                let mut other = data.clone();
-                other[index] ^= 0xff;
-                let (other_clogs, other_slow) =
-                    NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&other);
-                if moves_clogs {
-                    assert_eq!(other_slow, slow);
-                } else {
-                    assert_eq!(other_clogs, clogs);
-                }
-            }
+            spells += assert_fitted(&input.slow, slow_slot);
+            clogged += usize::from(!input.clogs.is_empty());
         }
         assert!(clogged > 0, "no input drew a clog plan");
         assert!(spells > 0, "no input drew a spell");
+    }
+
+    /// The slot an input is encoded with is the slot it writes.
+    #[test]
+    fn the_plan_slot_encodes_its_bytes() {
+        let mut rng = commonware_utils::test_rng();
+        for _ in 0..64 {
+            let slot: [u8; PLAN_SLOT_BYTES] =
+                random_bytes(&mut rng, PLAN_SLOT_BYTES).try_into().unwrap();
+            let mut out = [0u8; PLAN_SLOT_BYTES];
+            NetFaultsExt::decode_slot(&slot).encode_slot(&mut out);
+            assert_eq!(out, slot);
+        }
     }
 
     /// The empty input runs the database-adapter target's baseline: no clog,

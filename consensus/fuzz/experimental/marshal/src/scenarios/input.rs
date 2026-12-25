@@ -1,33 +1,30 @@
 //! Libfuzzer-facing input for the scenario-based marshal target.
 //!
-//! A minimal input selects the scenario in the adversarial `N4F1C3` config
-//! with a connected network; larger inputs pick the honest `N4F0C4` config and
-//! reshape the pre-GST topology, byzantine strategy, and forwarding around it.
+//! The input is a framed input: a 5-byte configuration extension, then the
+//! runtime tape. The empty input and all-zero bytes select the first scenario
+//! in the adversarial `N4F1C3` config with a connected, reliable network;
+//! other bytes pick the honest `N4F0C4` config and reshape the pre-GST
+//! topology, byzantine strategy, and forwarding around it.
 
+use crate::marshal::end_to_end::framing::{
+    FORWARDING, FramedInput, MarshalConfigExt, STATIC_PARTITIONS, fault_rounds, fault_selectors,
+    forwarding_selector, framed_input,
+};
 use arbitrary::Arbitrary;
-use commonware_consensus::simplex::{ForwardPolicy, marshal::mocks::harness::BLOCKS_PER_EPOCH};
+use commonware_consensus::simplex::{
+    ForwardPolicy,
+    marshal::mocks::harness::{BLOCKS_PER_EPOCH, NUM_VALIDATORS},
+};
 use commonware_consensus_fuzz_core::{
     Configuration, N4F0C4, N4F1C3,
     utils::{Partition, SetPartition},
 };
 
-const MIN_REQUIRED: u64 = 1;
 /// Highest fresh block height this single-epoch harness can require.
 const MAX_REQUIRED: u64 = BLOCKS_PER_EPOCH.get() - 1;
 
-fn sample_fault_rounds(
-    u: &mut arbitrary::Unstructured<'_>,
-    required_containers: u64,
-) -> arbitrary::Result<(u64, u64)> {
-    let fault_rounds_bound = u.int_in_range(1..=required_containers)?;
-    let min_fault_rounds =
-        commonware_consensus_fuzz_core::MIN_NUMBER_OF_FAULTS.min(fault_rounds_bound);
-    let max_fault_rounds = (fault_rounds_bound
-        / commonware_consensus_fuzz_core::FAULT_INJECTION_RATIO)
-        .max(min_fault_rounds);
-    let fault_rounds = u.int_in_range(min_fault_rounds..=max_fault_rounds)?;
-    Ok((fault_rounds, fault_rounds_bound))
-}
+/// Mixed into a short input to complete a [`MarshalScenarioPrefixExt`].
+pub(crate) const MARSHAL_SCENARIO_PREFIX_TAG: u8 = 0x48;
 
 /// The concrete scenario a run replays as its prefix. Each variant names an
 /// authoritative `consensus/src/simplex/marshal` test it faithfully reproduces.
@@ -131,52 +128,244 @@ pub struct MarshalScenarioPrefixInput {
     pub fault_rounds_bound: u64,
     pub required_containers: u64,
     pub degraded_network: bool,
+    /// The honest validator whose links a degraded network makes lossy.
+    pub degraded_victim: usize,
     pub partition: Partition,
     pub forwarding: ForwardPolicy,
 }
 
-impl Arbitrary<'_> for MarshalScenarioPrefixInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let scenario = ScenarioKind::arbitrary(u)?;
-        let config = match u.int_in_range(0..=1)? {
-            0 => N4F1C3,
-            _ => N4F0C4,
-        };
-        let fault_plan = FaultPlan::arbitrary(u)?;
+impl ScenarioKind {
+    /// Every scenario, in declaration order.
+    const ALL: [Self; 6] = [
+        Self::StandardCertifyMissingCandidateFetchesByRound,
+        Self::StandardCertifyFirstBlockFetchesGenesisParent,
+        Self::StandardVerifyHeightLieParentFetchIsRoundBound,
+        Self::StandardCertifyBumpsNotarizedFetchForPendingVerify,
+        Self::StandardVerifyMissingCandidateWaitsWithoutFetching,
+        Self::StandardGetBlockByHeightAndLatest,
+    ];
+}
 
-        let partition = match u.int_in_range(0..=99)? {
-            0..=49 => Partition::Connected,
-            _ => Partition::Static(SetPartition::n4(u.int_in_range(1..=14)?)),
-        };
-        let degraded_network = partition == Partition::Connected && u.int_in_range(0..=9)? == 0;
-        let required_containers = u.int_in_range(MIN_REQUIRED..=MAX_REQUIRED)?;
+/// The block faults of each two-bit selector.
+const BLOCK_FAULTS: [BlockFault; 4] = [
+    BlockFault::Omit,
+    BlockFault::Partition,
+    BlockFault::Equivocate,
+    BlockFault::Omit,
+];
 
-        let (fault_rounds, fault_rounds_bound) = sample_fault_rounds(u, required_containers)?;
+/// The backfill faults of each two-bit selector.
+const BACKFILL_FAULTS: [BackfillFault; 4] = [
+    BackfillFault::Withhold,
+    BackfillFault::ServeError,
+    BackfillFault::Poison,
+    BackfillFault::Withhold,
+];
 
-        let forwarding = match u.int_in_range(0..=2)? {
-            0 => ForwardPolicy::Disabled,
-            1 => ForwardPolicy::SilentVoters,
-            _ => ForwardPolicy::SilentLeader,
-        };
+/// The configuration extension of the scenario-prefix targets (5 bytes).
+/// Each field is its raw selector; [`MarshalScenarioPrefixInput`] resolves
+/// them.
+///
+/// ```text
+/// Byte 0: scenario (b0 % 6)
+/// Byte 1: honest (bit 0) | block_fault (1-2) | backfill (3-4) | silent (5) | forwarding (6-7)
+/// Byte 2: partition_static (0) | static_seed (1-4) | degraded_draw (5-7)
+/// Byte 3: containers (0-4) | degraded_victim (5-6) | unused (7)
+/// Byte 4: fault_bound (0-1) | fault_rounds (2-3) | unused (4-7)
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MarshalScenarioPrefixExt {
+    /// Selects the scenario.
+    pub(crate) scenario: u8,
+    /// `0` the adversarial `N4F1C3` configuration, `1` the honest `N4F0C4`.
+    pub(crate) honest: u8,
+    /// Selects the block fault.
+    pub(crate) block_fault: u8,
+    /// Selects the backfill fault.
+    pub(crate) backfill: u8,
+    /// `0` corrupts the consensus channels, `1` leaves them silent.
+    pub(crate) silent: u8,
+    /// Selects the forwarding policy.
+    pub(crate) forwarding: u8,
+    /// `1` selects a static partition.
+    pub(crate) partition_static: u8,
+    /// Selects the static partition.
+    pub(crate) static_seed: u8,
+    /// `7` draws degraded links on a connected run.
+    pub(crate) degraded_draw: u8,
+    /// Selects the required containers.
+    pub(crate) containers: u8,
+    /// Selects the validator a degraded network slows.
+    pub(crate) degraded_victim: u8,
+    /// Selects the fault-rounds bound.
+    pub(crate) fault_bound: u8,
+    /// Selects the fault rounds.
+    pub(crate) fault_rounds: u8,
+}
 
-        let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
-        let raw_bytes = if remaining == 0 {
-            vec![0]
+impl MarshalConfigExt for MarshalScenarioPrefixExt {
+    const LEN: usize = 5;
+    const FALLBACK_TAG: u8 = MARSHAL_SCENARIO_PREFIX_TAG;
+
+    fn mild_default() -> Self {
+        Self::default()
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            scenario: bytes[0],
+            honest: bytes[1] & 0x01,
+            block_fault: (bytes[1] >> 1) & 0x03,
+            backfill: (bytes[1] >> 3) & 0x03,
+            silent: (bytes[1] >> 5) & 0x01,
+            forwarding: bytes[1] >> 6,
+            partition_static: bytes[2] & 0x01,
+            static_seed: (bytes[2] >> 1) & 0x0f,
+            degraded_draw: bytes[2] >> 5,
+            containers: bytes[3] & 0x1f,
+            degraded_victim: (bytes[3] >> 5) & 0x03,
+            fault_bound: bytes[4] & 0x03,
+            fault_rounds: (bytes[4] >> 2) & 0x03,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = self.scenario;
+        out[1] = (self.honest & 0x01)
+            | (self.block_fault & 0x03) << 1
+            | (self.backfill & 0x03) << 3
+            | (self.silent & 0x01) << 5
+            | (self.forwarding & 0x03) << 6;
+        out[2] = (self.partition_static & 0x01)
+            | (self.static_seed & 0x0f) << 1
+            | (self.degraded_draw & 0x07) << 5;
+        out[3] = (self.containers & 0x1f) | (self.degraded_victim & 0x03) << 5;
+        out[4] = (self.fault_bound & 0x03) | (self.fault_rounds & 0x03) << 2;
+    }
+}
+
+impl FramedInput for MarshalScenarioPrefixInput {
+    type Config = (MarshalScenarioPrefixExt,);
+
+    fn from_frame((ext,): Self::Config, tape: Vec<u8>, _raw: &[u8]) -> Self {
+        let config = if ext.honest & 0x01 == 0 {
+            N4F1C3
         } else {
-            u.bytes(remaining)?.to_vec()
+            N4F0C4
         };
-
-        Ok(Self {
-            raw_bytes,
-            scenario,
+        let partition = if ext.partition_static & 0x01 == 0 {
+            Partition::Connected
+        } else {
+            Partition::Static(SetPartition::n4(
+                1 + usize::from((ext.static_seed & 0x0f) % STATIC_PARTITIONS),
+            ))
+        };
+        let required_containers = 1 + u64::from(ext.containers & 0x1f) % MAX_REQUIRED;
+        let (fault_rounds, fault_rounds_bound) =
+            fault_rounds(ext.fault_bound, ext.fault_rounds, required_containers);
+        // The victims are the honest validators: every validator but the
+        // Byzantine one of `N4F1C3`, every validator of `N4F0C4`.
+        let candidates = if config == N4F1C3 {
+            NUM_VALIDATORS as u8 - 1
+        } else {
+            NUM_VALIDATORS as u8
+        };
+        Self {
+            raw_bytes: tape,
+            scenario: ScenarioKind::ALL[usize::from(ext.scenario) % ScenarioKind::ALL.len()],
             config,
-            fault_plan,
+            fault_plan: FaultPlan {
+                block_fault: BLOCK_FAULTS[usize::from(ext.block_fault & 0x03)],
+                backfill: BACKFILL_FAULTS[usize::from(ext.backfill & 0x03)],
+                consensus: if ext.silent & 0x01 == 0 {
+                    ConsensusMutation::Corrupt
+                } else {
+                    ConsensusMutation::Silent
+                },
+            },
             fault_rounds,
             fault_rounds_bound,
             required_containers,
-            degraded_network,
+            degraded_network: partition == Partition::Connected && ext.degraded_draw & 0x07 == 7,
+            degraded_victim: usize::from(
+                NUM_VALIDATORS as u8 - 1 - (ext.degraded_victim & 0x03) % candidates,
+            ),
             partition,
-            forwarding,
-        })
+            forwarding: FORWARDING[usize::from(ext.forwarding & 0x03)],
+        }
+    }
+
+    fn to_frame(&self) -> (Self::Config, Vec<u8>) {
+        let honest = if self.config == N4F1C3 {
+            0
+        } else {
+            assert!(self.config == N4F0C4, "configuration {:?}", self.config);
+            1
+        };
+        assert!(
+            !self.degraded_network || self.partition == Partition::Connected,
+            "degraded links on {:?}",
+            self.partition
+        );
+        let (partition_static, static_seed) = match &self.partition {
+            Partition::Connected => (0, 0),
+            Partition::Static(partition) => {
+                let index = (1..SetPartition::N4.len())
+                    .find(|&index| SetPartition::n4(index) == *partition)
+                    .expect("a non-trivial four-node partition");
+                (1, (index - 1) as u8)
+            }
+            other => panic!("partition {other:?}"),
+        };
+        assert!(
+            (1..=MAX_REQUIRED).contains(&self.required_containers),
+            "required containers {}",
+            self.required_containers
+        );
+        let (fault_bound, fault_rounds) = fault_selectors(
+            self.fault_rounds,
+            self.fault_rounds_bound,
+            self.required_containers,
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "fault rounds {} of {}",
+                self.fault_rounds, self.fault_rounds_bound
+            )
+        });
+        let victim = (NUM_VALIDATORS as usize - 1)
+            .checked_sub(self.degraded_victim)
+            .expect("a validator");
+        assert!(
+            honest == 1 || victim < NUM_VALIDATORS as usize - 1,
+            "victim {victim}"
+        );
+        let ext = MarshalScenarioPrefixExt {
+            scenario: ScenarioKind::ALL
+                .iter()
+                .position(|kind| *kind == self.scenario)
+                .expect("a scenario") as u8,
+            honest,
+            block_fault: BLOCK_FAULTS
+                .iter()
+                .position(|fault| *fault == self.fault_plan.block_fault)
+                .expect("a block fault") as u8,
+            backfill: BACKFILL_FAULTS
+                .iter()
+                .position(|fault| *fault == self.fault_plan.backfill)
+                .expect("a backfill fault") as u8,
+            silent: u8::from(self.fault_plan.consensus == ConsensusMutation::Silent),
+            forwarding: forwarding_selector(self.forwarding),
+            partition_static,
+            static_seed,
+            degraded_draw: if self.degraded_network { 7 } else { 0 },
+            containers: (self.required_containers - 1) as u8,
+            degraded_victim: victim as u8,
+            fault_bound,
+            fault_rounds,
+        };
+        ((ext,), self.raw_bytes.clone())
     }
 }
+
+framed_input!(MarshalScenarioPrefixInput);

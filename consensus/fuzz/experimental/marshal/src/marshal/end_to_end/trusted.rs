@@ -452,7 +452,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
         slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: input.degraded_network,
-        degraded_victim: N4F1C3.n as usize - 1,
+        degraded_victim: input.degraded_victim,
         configuration: N4F1C3,
         partition: input.partition.clone(),
         strategy: input.strategy,
@@ -527,8 +527,8 @@ where
 
 /// Starts the runner of a marshal disrupter base after its links exist and before any
 /// engine starts: participant 0 is B, and the base starts one actor for it. The base's
-/// link is the ordinary marshal link, or the degraded one on the last participant's
-/// edges.
+/// link is the ordinary marshal link, or the degraded one on the edges of the
+/// `degraded` victim.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_runner<P: Simplex>(
     hook: Hook<P>,
@@ -538,9 +538,8 @@ pub(super) fn start_runner<P: Simplex>(
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     term_length: TermLength,
     optimistic_views: ViewDelta,
-    degraded: bool,
+    degraded: Option<usize>,
 ) -> Runner<P> {
-    let last = participants.len().checked_sub(1);
     Runner::start(
         hook,
         context,
@@ -556,11 +555,13 @@ pub(super) fn start_runner<P: Simplex>(
             relay: None,
             oracle: oracle.clone(),
             base_link: Box::new(move |from, to| {
-                Some(if degraded && (Some(from) == last || Some(to) == last) {
-                    degraded_link()
-                } else {
-                    LINK
-                })
+                Some(
+                    if degraded.is_some_and(|victim| from == victim || to == victim) {
+                        degraded_link()
+                    } else {
+                        LINK
+                    },
+                )
             }),
         },
         P::elector(term_length, PINNED_OPTIMISTIC_VIEWS),

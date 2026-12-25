@@ -1,18 +1,23 @@
-//! The libFuzzer-facing input and its hand-written `Arbitrary`.
+//! The libFuzzer-facing inputs, their config extensions and their decoders.
 //!
-//! Structured knobs are drawn first so their weights are explicit and shrinking
-//! stays monotone; the remaining bytes become the run's tape, which seeds both
-//! the deterministic runtime and every sampler in the harness. The tape is
-//! never printed in `Debug` output.
+//! Every input reads the composable static-extension format of
+//! [`super::framing`]: fixed config extensions from byte 0, then the run's
+//! byte tape, which seeds the deterministic runtime and every sampler in the
+//! harness. The probe input puts its event program between its header and its
+//! tape. The tape is never printed in `Debug` output.
 
 use super::{
-    MAX_ADVANCE_STEPS, MAX_EXTRA_HEIGHTS, MAX_JOIN_AFTER, MAX_JOINER_CRASH_STEPS,
+    MAX_ADVANCE_STEPS, MAX_CASES, MAX_EXTRA_HEIGHTS, MAX_JOIN_AFTER, MAX_JOINER_CRASH_STEPS,
     MAX_MAINTENANCE_INTERVAL, MAX_MINIMUM_EPOCH, MAX_POST_HEIGHTS, MAX_PREFIX_ROUNDS,
     MAX_PROBE_EVENTS, MAX_RAW_PAYLOAD, MAX_REQUIRED_HEIGHTS, MAX_RETAINED_BLOCKS,
     MAX_SERVED_HEIGHTS, MAX_SOURCE_HEIGHT, MAX_SYNC_BATCH, MAX_TERM_LENGTH, NUM_SOURCES,
-    app::FaultArming, stack::PipelineConfig,
+    app::FaultArming,
+    framing::{
+        ConfigExtension, FramedInput, MIN_TAPE_LEN, PROBE_TAPE_TAG, extension, framed_arbitrary,
+        index_aligned_pad,
+    },
+    stack::PipelineConfig,
 };
-use arbitrary::Arbitrary;
 use commonware_consensus::types::TermLength;
 use commonware_glue::stateful::PruneConfig;
 use commonware_utils::{NZU32, NZU64, NZUsize};
@@ -24,28 +29,432 @@ pub(crate) const MAX_RAW_BYTES: usize = 32_768;
 /// Largest restart schedule a run may draw.
 pub(super) const MAX_RESTARTS: u8 = 3;
 
-/// The tape: every byte the structured knobs left, or one zero byte so a run
-/// always has entropy to seed from.
-pub(crate) fn tape(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Vec<u8>> {
-    let remaining = u.len().min(MAX_RAW_BYTES);
-    if remaining == 0 {
-        Ok(vec![0])
-    } else {
-        Ok(u.bytes(remaining)?.to_vec())
-    }
-}
-
 /// Draws, beside one for each length of the prefix, that script every round.
 const WHOLE_RUN_DRAWS: u8 = 4;
 
-/// Draw the adversarial prefix of a twins run: the number of leading rounds
-/// the twins scenario scripts, or `None` if it scripts every round.
-pub(crate) fn prefix(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Option<u8>> {
-    // Every length is as likely as any other, and one draw in five scripts
-    // every round.
-    let sample = u.int_in_range(0..=MAX_PREFIX_ROUNDS + WHOLE_RUN_DRAWS - 1)?;
-    Ok((sample < MAX_PREFIX_ROUNDS).then_some(sample + 1))
+/// Most requests a database-set sync keeps outstanding at once.
+const MAX_OUTSTANDING_REQUESTS: u8 = 4;
+
+/// Largest target-update channel a database-set sync uses.
+const MAX_UPDATE_CHANNEL_SIZE: u8 = 4;
+
+/// Largest density, out of eight, of delayed or divergent peer answers.
+const MAX_PEER_DENSITY: u8 = 4;
+
+/// A three-bit fault lane with this value disarms its deviation.
+const DISARMED_LANE: u16 = 0x07;
+
+// The bit widths of the extensions below hold exactly these ranges.
+const _: () = {
+    assert!(MAX_TERM_LENGTH == 4);
+    assert!(MAX_MAINTENANCE_INTERVAL == 8);
+    assert!(MAX_RETAINED_BLOCKS == 6);
+    assert!(MAX_CASES == 64);
+    assert!(MAX_SYNC_BATCH == 16);
+    assert!(MAX_SERVED_HEIGHTS == 8);
+    assert!(MAX_RESTARTS == 3);
+    assert!(MAX_MINIMUM_EPOCH == 1);
+    assert!(NUM_SOURCES == 3);
+    assert!(SetShape::ALL.len() == 8);
+};
+
+/// Leader term length `1..=MAX_TERM_LENGTH` from its two-bit field.
+fn term_length(bits: u8) -> TermLength {
+    TermLength::new(NZU32!(u32::from(bits & 0x03) + 1))
 }
+
+/// The two-bit field of a leader term length.
+fn term_bits(term_length: TermLength) -> u8 {
+    (term_length.get().saturating_sub(1) as u8) & 0x03
+}
+
+/// The run length and leader term of a cluster target (1 byte).
+///
+/// `required_heights` (bits 0..=5): `1 + bits % MAX_REQUIRED_HEIGHTS`;
+/// `term_length` (bits 6..=7): `1 + bits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunBaseExt {
+    pub(crate) required_heights: u8,
+    pub(crate) term_length: TermLength,
+}
+
+impl ConfigExtension for RunBaseExt {
+    const LEN: usize = 1;
+    const FALLBACK_TAG: u8 = 0x30;
+
+    fn mild_default() -> Self {
+        Self {
+            required_heights: 1,
+            term_length: term_length(0),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            required_heights: 1 + (bytes[0] & 0x3f) % MAX_REQUIRED_HEIGHTS,
+            term_length: term_length(bytes[0] >> 6),
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] =
+            (self.required_heights.saturating_sub(1) & 0x3f) | (term_bits(self.term_length) << 6);
+    }
+}
+
+/// The database every node manages (1 byte): `DatabaseKind::ALL[byte % 6]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DatabaseExt {
+    pub(crate) database: DatabaseKind,
+}
+
+impl ConfigExtension for DatabaseExt {
+    const LEN: usize = 1;
+    const FALLBACK_TAG: u8 = 0x31;
+
+    fn mild_default() -> Self {
+        Self {
+            database: DatabaseKind::Any,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            database: DatabaseKind::ALL[usize::from(bytes[0]) % DatabaseKind::ALL.len()],
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = self.database.tag();
+    }
+}
+
+/// Periodic pruning, or none (2 bytes); zero is no pruning.
+///
+/// Byte 0: the mode (bits 0..=1), `maintenance_interval - 1` (bits 2..=4) and
+/// `retained_marshal_blocks` (bits 5..=7, 7 reads as 0). Byte 1:
+/// `retained_qmdb_blocks`, modulo `retained_marshal_blocks + 1`. With `HALF`
+/// false a mode of 0 is no pruning (a quarter of the bytes); with `HALF` true
+/// bit 0 clear is no pruning (half of them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PruneExt<const HALF: bool> {
+    pub(crate) prune: Option<PruneControls>,
+}
+
+impl<const HALF: bool> ConfigExtension for PruneExt<HALF> {
+    const LEN: usize = 2;
+    const FALLBACK_TAG: u8 = 0x32;
+
+    fn mild_default() -> Self {
+        Self { prune: None }
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let (b0, b1) = (bytes[0], bytes[1]);
+        let enabled = if HALF { b0 & 0x01 != 0 } else { b0 & 0x03 != 0 };
+        let prune = enabled.then(|| {
+            let marshal = b0 >> 5;
+            let retained_marshal_blocks = if marshal > MAX_RETAINED_BLOCKS {
+                0
+            } else {
+                marshal
+            };
+            PruneControls {
+                maintenance_interval: 1 + ((b0 >> 2) & 0x07),
+                retained_marshal_blocks,
+                retained_qmdb_blocks: b1 % (retained_marshal_blocks + 1),
+            }
+        });
+        Self { prune }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        let [b0, b1] = match self.prune {
+            None => [0, 0],
+            Some(prune) => [
+                1 | ((prune.maintenance_interval.saturating_sub(1) & 0x07) << 2)
+                    | ((prune.retained_marshal_blocks & 0x07) << 5),
+                prune.retained_qmdb_blocks,
+            ],
+        };
+        out[0] = b0;
+        out[1] = b1;
+    }
+}
+
+/// The restart schedule's length (1 byte): `1 + byte % MAX_RESTARTS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestartsExt {
+    pub(crate) restarts: u8,
+}
+
+impl ConfigExtension for RestartsExt {
+    const LEN: usize = 1;
+    const FALLBACK_TAG: u8 = 0x33;
+
+    fn mild_default() -> Self {
+        Self { restarts: 1 }
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            restarts: 1 + bytes[0] % MAX_RESTARTS,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = self.restarts.saturating_sub(1);
+    }
+}
+
+/// The Twins scenario controls (4 bytes).
+///
+/// Byte 0: `case_selector` (bits 0..=5) and `sustained` (bit 6). Byte 1: the
+/// prefix, `byte % 20`: below `MAX_PREFIX_ROUNDS` it scripts that many rounds
+/// plus one, otherwise every round. Bytes 2..=3, little-endian: one three-bit
+/// lane per deviation (reject, abstain, divergent, decline), armed unless the
+/// lane is 7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TwinsExt {
+    pub(crate) case_selector: u16,
+    pub(crate) sustained: bool,
+    pub(crate) prefix: Option<u8>,
+    pub(crate) faults: FaultArming,
+}
+
+impl ConfigExtension for TwinsExt {
+    const LEN: usize = 4;
+    const FALLBACK_TAG: u8 = 0x34;
+
+    fn mild_default() -> Self {
+        Self::decode(&[0; Self::LEN])
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let sample = bytes[1] % (MAX_PREFIX_ROUNDS + WHOLE_RUN_DRAWS);
+        let word = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let armed = |shift: u16| (word >> shift) & DISARMED_LANE != DISARMED_LANE;
+        Self {
+            case_selector: u16::from(bytes[0] & 0x3f),
+            sustained: bytes[0] & 0x40 != 0,
+            prefix: (sample < MAX_PREFIX_ROUNDS).then_some(sample + 1),
+            faults: FaultArming {
+                reject_verification: armed(0),
+                abstain_verification: armed(3),
+                divergent_proposal: armed(6),
+                decline_proposal: armed(9),
+            },
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = (self.case_selector % MAX_CASES as u16) as u8 | (u8::from(self.sustained) << 6);
+        out[1] = match self.prefix {
+            Some(rounds) => rounds.saturating_sub(1),
+            None => MAX_PREFIX_ROUNDS,
+        };
+        let lane = |armed: bool| if armed { 0 } else { DISARMED_LANE };
+        let word = lane(self.faults.reject_verification)
+            | (lane(self.faults.abstain_verification) << 3)
+            | (lane(self.faults.divergent_proposal) << 6)
+            | (lane(self.faults.decline_proposal) << 9);
+        out[2..4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// The late joiner's controls (3 bytes).
+///
+/// Byte 0: `join_after`, `1 + byte % MAX_JOIN_AFTER`. Byte 1: `sync_batch - 1`
+/// (bits 0..=3), whether the joiner crashes (bit 4) and `restarts` (bits
+/// 5..=6). Byte 2: the joiner's crash steps, modulo
+/// `MAX_JOINER_CRASH_STEPS + 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StateSyncExt {
+    pub(crate) join_after: u8,
+    pub(crate) sync_batch: NonZeroU64,
+    pub(crate) joiner_crash: Option<u8>,
+    pub(crate) restarts: u8,
+}
+
+impl ConfigExtension for StateSyncExt {
+    const LEN: usize = 3;
+    const FALLBACK_TAG: u8 = 0x35;
+
+    fn mild_default() -> Self {
+        Self {
+            join_after: 1,
+            sync_batch: NZU64!(1),
+            joiner_crash: None,
+            restarts: 0,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let (b0, b1, b2) = (bytes[0], bytes[1], bytes[2]);
+        Self {
+            join_after: 1 + b0 % MAX_JOIN_AFTER,
+            sync_batch: NZU64!(u64::from(b1 & 0x0f) + 1),
+            joiner_crash: (b1 & 0x10 != 0).then_some(b2 % (MAX_JOINER_CRASH_STEPS + 1)),
+            restarts: (b1 >> 5) & 0x03,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = self.join_after.saturating_sub(1);
+        out[1] = (self.sync_batch.get().saturating_sub(1) as u8 & 0x0f)
+            | (u8::from(self.joiner_crash.is_some()) << 4)
+            | ((self.restarts & 0x03) << 5);
+        out[2] = self.joiner_crash.unwrap_or(0);
+    }
+}
+
+/// The database-set target's controls (5 bytes).
+///
+/// Byte 0: `shape` (bits 0..=2), `served_heights - 1` (bits 3..=5) and
+/// `max_outstanding_requests - 1` (bits 6..=7). Byte 1: `fetch_batch_size - 1`
+/// (bits 0..=3) and `apply_batch_size - 1` (bits 4..=7). Byte 2:
+/// `extra_heights`, bits 0..=5 modulo `MAX_EXTRA_HEIGHTS + 1`, and
+/// `update_channel_size - 1` (bits 6..=7). Byte 3: `post_heights`, bits 0..=3
+/// modulo `MAX_POST_HEIGHTS + 1`, and the divergent density, bits 4..=7 modulo
+/// `MAX_PEER_DENSITY + 1`. Byte 4: the delayed density, modulo
+/// `MAX_PEER_DENSITY + 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DbSyncExt {
+    pub(crate) shape: SetShape,
+    pub(crate) served_heights: u8,
+    pub(crate) extra_heights: u8,
+    pub(crate) post_heights: u8,
+    pub(crate) sync: SyncControls,
+    pub(crate) peer: PeerControls,
+}
+
+impl ConfigExtension for DbSyncExt {
+    const LEN: usize = 5;
+    const FALLBACK_TAG: u8 = 0x36;
+
+    fn mild_default() -> Self {
+        Self::decode(&[0; Self::LEN])
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let (b0, b1, b2, b3, b4) = (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]);
+        Self {
+            shape: SetShape::ALL[usize::from(b0 & 0x07)],
+            served_heights: 1 + ((b0 >> 3) & 0x07),
+            extra_heights: (b2 & 0x3f) % (MAX_EXTRA_HEIGHTS + 1),
+            post_heights: (b3 & 0x0f) % (MAX_POST_HEIGHTS + 1),
+            sync: SyncControls {
+                fetch_batch_size: NZU64!(u64::from(b1 & 0x0f) + 1),
+                apply_batch_size: NZU64!(u64::from(b1 >> 4) + 1),
+                max_outstanding_requests: 1 + (b0 >> 6) % MAX_OUTSTANDING_REQUESTS,
+                update_channel_size: 1 + (b2 >> 6) % MAX_UPDATE_CHANNEL_SIZE,
+            },
+            peer: PeerControls {
+                divergent: (b3 >> 4) % (MAX_PEER_DENSITY + 1),
+                delayed: b4 % (MAX_PEER_DENSITY + 1),
+            },
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        let batch = |size: NonZeroU64| size.get().saturating_sub(1) as u8 & 0x0f;
+        out[0] = self.shape.index()
+            | ((self.served_heights.saturating_sub(1) & 0x07) << 3)
+            | ((self.sync.max_outstanding_requests.saturating_sub(1) & 0x03) << 6);
+        out[1] = batch(self.sync.fetch_batch_size) | (batch(self.sync.apply_batch_size) << 4);
+        out[2] = (self.extra_heights & 0x3f)
+            | ((self.sync.update_channel_size.saturating_sub(1) & 0x03) << 6);
+        out[3] = (self.post_heights & 0x0f) | ((self.peer.divergent & 0x0f) << 4);
+        out[4] = self.peer.delayed;
+    }
+}
+
+/// Source heights `0..=MAX_SOURCE_HEIGHT` are the digits of the source word
+/// in this radix.
+const SOURCE_RADIX: u16 = MAX_SOURCE_HEIGHT as u16 + 1;
+
+/// Every combination of source heights.
+const SOURCE_COMBINATIONS: u16 = SOURCE_RADIX.pow(NUM_SOURCES as u32);
+
+/// The probe target's header (3 bytes).
+///
+/// Bytes 0..=1, little-endian, modulo the 216 combinations: the source heights
+/// as base-6 digits, source 0 lowest. Byte 2: whether each source is
+/// unverifiable (bits 0..=2) and the minimum epoch (bit 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeHeaderExt {
+    pub(crate) sources: [u8; NUM_SOURCES as usize],
+    pub(crate) unverifiable: [bool; NUM_SOURCES as usize],
+    pub(crate) minimum_epoch: u8,
+}
+
+impl ConfigExtension for ProbeHeaderExt {
+    const LEN: usize = 3;
+    const FALLBACK_TAG: u8 = 0x38;
+
+    fn mild_default() -> Self {
+        Self {
+            sources: [0; NUM_SOURCES as usize],
+            unverifiable: [false; NUM_SOURCES as usize],
+            minimum_epoch: 0,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let mut word = u16::from_le_bytes([bytes[0], bytes[1]]) % SOURCE_COMBINATIONS;
+        let mut sources = [0u8; NUM_SOURCES as usize];
+        for source in &mut sources {
+            *source = (word % SOURCE_RADIX) as u8;
+            word /= SOURCE_RADIX;
+        }
+        let mut unverifiable = [false; NUM_SOURCES as usize];
+        for (index, source) in unverifiable.iter_mut().enumerate() {
+            *source = bytes[2] & (1 << index) != 0;
+        }
+        Self {
+            sources,
+            unverifiable,
+            minimum_epoch: (bytes[2] >> NUM_SOURCES) & 0x01,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        let word = self.sources.iter().rev().fold(0u16, |word, source| {
+            word * SOURCE_RADIX + u16::from(*source) % SOURCE_RADIX
+        });
+        out[0..2].copy_from_slice(&word.to_le_bytes());
+        let flags = self
+            .unverifiable
+            .iter()
+            .enumerate()
+            .fold(0u8, |flags, (index, source)| {
+                flags | (u8::from(*source) << index)
+            });
+        out[2] = flags | ((self.minimum_epoch & 0x01) << NUM_SOURCES);
+    }
+}
+
+/// The extensions of the Twins targets (5 bytes).
+pub(crate) type TwinsLayout = (RunBaseExt, TwinsExt);
+
+/// The extensions of the database-adapter Twins targets (6 bytes).
+pub(crate) type TwinsDbLayout = (DatabaseExt, RunBaseExt, TwinsExt);
+
+/// The extensions of the restart target (4 bytes).
+pub(crate) type RestartsLayout = (RunBaseExt, RestartsExt, PruneExt<false>);
+
+/// The extensions of the database-adapter restart target and of the inner
+/// input of the clogged one (5 bytes).
+pub(crate) type DbRestartsLayout = (DatabaseExt, RunBaseExt, RestartsExt, PruneExt<false>);
+
+/// The extensions of the rollback target (4 bytes).
+pub(crate) type RollbackDbLayout = (DatabaseExt, RunBaseExt, PruneExt<false>);
+
+/// The extensions of the state-sync target (6 bytes).
+pub(crate) type StateSyncLayout = (RunBaseExt, StateSyncExt, PruneExt<true>);
+
+/// The extensions of the database-set target (5 bytes).
+pub(crate) type DbSyncLayout = (DbSyncExt,);
 
 /// One run of the stateful twins target.
 #[derive(Clone)]
@@ -72,6 +481,52 @@ pub struct StatefulTwinsFuzzInput {
 }
 
 impl StatefulTwinsFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`TwinsLayout`).
+    pub fn decode(raw: &[u8]) -> Self {
+        let FramedInput {
+            extensions: (base, twins),
+            tape,
+        } = FramedInput::<TwinsLayout>::decode(raw);
+        Self::from_parts(base, twins, tape)
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        FramedInput {
+            extensions: self.parts(),
+            tape: self.raw_bytes.clone(),
+        }
+        .encode()
+    }
+
+    fn from_parts(base: RunBaseExt, twins: TwinsExt, raw_bytes: Vec<u8>) -> Self {
+        Self {
+            case_selector: twins.case_selector,
+            sustained: twins.sustained,
+            prefix: twins.prefix,
+            faults: twins.faults,
+            required_heights: base.required_heights,
+            term_length: base.term_length,
+            raw_bytes,
+        }
+    }
+
+    const fn parts(&self) -> (RunBaseExt, TwinsExt) {
+        (
+            RunBaseExt {
+                required_heights: self.required_heights,
+                term_length: self.term_length,
+            },
+            TwinsExt {
+                case_selector: self.case_selector,
+                sustained: self.sustained,
+                prefix: self.prefix,
+                faults: self.faults,
+            },
+        )
+    }
+
     /// Deterministic per-run pipeline configuration seeded from this input's
     /// decoded controls and byte tape.
     pub(super) fn pipeline(&self) -> PipelineConfig {
@@ -107,69 +562,6 @@ impl fmt::Debug for StatefulTwinsFuzzInput {
     }
 }
 
-/// The bounded controls decoded before the twins target's byte tape.
-struct TwinsControls {
-    case_selector: u16,
-    sustained: bool,
-    prefix: Option<u8>,
-    faults: FaultArming,
-    required_heights: u8,
-    term_length: TermLength,
-}
-
-impl TwinsControls {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let case_selector = u.arbitrary()?;
-        let sustained = u.arbitrary()?;
-        let prefix = prefix(u)?;
-
-        // Every deviation stays armed unless the input turns it off, so the
-        // adversary keeps its reach as the surrounding axes mutate.
-        let mut armed = || u.int_in_range(0..=9).map(|sample| sample != 9);
-        let faults = FaultArming {
-            reject_verification: armed()?,
-            abstain_verification: armed()?,
-            divergent_proposal: armed()?,
-            decline_proposal: armed()?,
-        };
-
-        let required_heights = u.int_in_range(1..=MAX_REQUIRED_HEIGHTS)?;
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-        Ok(Self {
-            case_selector,
-            sustained,
-            prefix,
-            faults,
-            required_heights,
-            term_length,
-        })
-    }
-}
-
-impl Arbitrary<'_> for StatefulTwinsFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let TwinsControls {
-            case_selector,
-            sustained,
-            prefix,
-            faults,
-            required_heights,
-            term_length,
-        } = TwinsControls::arbitrary(u)?;
-        let raw_bytes = tape(u)?;
-
-        Ok(Self {
-            case_selector,
-            sustained,
-            prefix,
-            faults,
-            required_heights,
-            term_length,
-            raw_bytes,
-        })
-    }
-}
-
 /// One run of the database-adapter twins target: the twins target's controls
 /// over a selected adapter class.
 #[derive(Clone)]
@@ -181,6 +573,35 @@ pub struct StatefulTwinsDbFuzzInput {
 }
 
 impl StatefulTwinsDbFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`TwinsDbLayout`) in one pass.
+    pub fn decode(raw: &[u8]) -> Self {
+        let FramedInput {
+            extensions: (database, base, twins),
+            tape,
+        } = FramedInput::<TwinsDbLayout>::decode(raw);
+        Self {
+            database: database.database,
+            twins: StatefulTwinsFuzzInput::from_parts(base, twins, tape),
+        }
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let (base, twins) = self.twins.parts();
+        FramedInput {
+            extensions: (
+                DatabaseExt {
+                    database: self.database,
+                },
+                base,
+                twins,
+            ),
+            tape: self.twins.raw_bytes.clone(),
+        }
+        .encode()
+    }
+
     /// Deterministic per-run pipeline configuration of the twins run this
     /// input dispatches to.
     pub(super) fn pipeline(&self) -> PipelineConfig {
@@ -194,14 +615,6 @@ impl fmt::Debug for StatefulTwinsDbFuzzInput {
             .field("database", &self.database)
             .field("twins", &self.twins)
             .finish()
-    }
-}
-
-impl Arbitrary<'_> for StatefulTwinsDbFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let database = u.arbitrary()?;
-        let twins = u.arbitrary()?;
-        Ok(Self { database, twins })
     }
 }
 
@@ -230,19 +643,6 @@ impl PruneControls {
             retained_marshal_blocks: usize::from(self.retained_marshal_blocks),
             retained_qmdb_blocks: usize::from(self.retained_qmdb_blocks),
         }
-    }
-}
-
-impl Arbitrary<'_> for PruneControls {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let maintenance_interval = u.int_in_range(1..=MAX_MAINTENANCE_INTERVAL)?;
-        let retained_marshal_blocks = u.int_in_range(0..=MAX_RETAINED_BLOCKS)?;
-        let retained_qmdb_blocks = u.int_in_range(0..=retained_marshal_blocks)?;
-        Ok(Self {
-            maintenance_interval,
-            retained_marshal_blocks,
-            retained_qmdb_blocks,
-        })
     }
 }
 
@@ -299,6 +699,40 @@ const fn restart_knob_bytes(
 }
 
 impl StatefulRestartsFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`RestartsLayout`).
+    pub fn decode(raw: &[u8]) -> Self {
+        let FramedInput {
+            extensions: (base, restarts, prune),
+            tape,
+        } = FramedInput::<RestartsLayout>::decode(raw);
+        Self {
+            required_heights: base.required_heights,
+            term_length: base.term_length,
+            restarts: restarts.restarts,
+            prune: prune.prune,
+            raw_bytes: tape,
+        }
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        FramedInput::<RestartsLayout> {
+            extensions: (
+                RunBaseExt {
+                    required_heights: self.required_heights,
+                    term_length: self.term_length,
+                },
+                RestartsExt {
+                    restarts: self.restarts,
+                },
+                PruneExt { prune: self.prune },
+            ),
+            tape: self.raw_bytes.clone(),
+        }
+        .encode()
+    }
+
     /// Deterministic per-run pipeline configuration seeded from this input's
     /// decoded controls and byte tape.
     pub(super) fn pipeline(&self) -> PipelineConfig {
@@ -321,61 +755,6 @@ impl fmt::Debug for StatefulRestartsFuzzInput {
             .field("prune", &self.prune)
             .field("raw_bytes_len", &self.raw_bytes.len())
             .finish()
-    }
-}
-
-/// The bounded controls decoded before a restart run's byte tape.
-pub(super) struct RestartControls {
-    pub(super) required_heights: u8,
-    pub(super) term_length: TermLength,
-    pub(super) restarts: u8,
-    pub(super) prune: Option<PruneControls>,
-}
-
-impl RestartControls {
-    /// Draw the restart controls, which the database-adapter target shares.
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let required_heights = u.int_in_range(1..=MAX_REQUIRED_HEIGHTS)?;
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-
-        // A run with no restart exercises nothing this target exists for, so the
-        // schedule always has at least one event.
-        let restarts = u.int_in_range(1..=MAX_RESTARTS)?;
-
-        // Three quarters of runs prune so retention stays well exercised, while
-        // one quarter leave pruning off so post-GST liveness (I16) checks
-        // unpruned recovery.
-        let prune = if u.int_in_range(0..=3)? == 3 {
-            None
-        } else {
-            Some(u.arbitrary()?)
-        };
-        Ok(Self {
-            required_heights,
-            term_length,
-            restarts,
-            prune,
-        })
-    }
-}
-
-impl Arbitrary<'_> for StatefulRestartsFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let RestartControls {
-            required_heights,
-            term_length,
-            restarts,
-            prune,
-        } = RestartControls::arbitrary(u)?;
-        let raw_bytes = tape(u)?;
-
-        Ok(Self {
-            required_heights,
-            term_length,
-            restarts,
-            prune,
-            raw_bytes,
-        })
     }
 }
 
@@ -408,7 +787,7 @@ impl DatabaseKind {
         Self::KeylessCompact,
     ];
 
-    /// Stable byte tag for pipeline stream seeding.
+    /// Stable byte tag for pipeline stream seeding: the selector index.
     const fn tag(self) -> u8 {
         match self {
             Self::Any => 0,
@@ -418,13 +797,6 @@ impl DatabaseKind {
             Self::KeylessStandard => 4,
             Self::KeylessCompact => 5,
         }
-    }
-}
-
-impl Arbitrary<'_> for DatabaseKind {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let selector = u.int_in_range(0..=Self::ALL.len() - 1)?;
-        Ok(Self::ALL[selector])
     }
 }
 
@@ -447,6 +819,51 @@ pub struct StatefulDbRestartsFuzzInput {
 }
 
 impl StatefulDbRestartsFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`DbRestartsLayout`).
+    pub fn decode(raw: &[u8]) -> Self {
+        Self::from_layout(FramedInput::decode(raw))
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        self.clone().into_layout().encode()
+    }
+
+    fn from_layout(framed: FramedInput<DbRestartsLayout>) -> Self {
+        let FramedInput {
+            extensions: (database, base, restarts, prune),
+            tape,
+        } = framed;
+        Self {
+            database: database.database,
+            required_heights: base.required_heights,
+            term_length: base.term_length,
+            restarts: restarts.restarts,
+            prune: prune.prune,
+            raw_bytes: tape,
+        }
+    }
+
+    fn into_layout(self) -> FramedInput<DbRestartsLayout> {
+        FramedInput {
+            extensions: (
+                DatabaseExt {
+                    database: self.database,
+                },
+                RunBaseExt {
+                    required_heights: self.required_heights,
+                    term_length: self.term_length,
+                },
+                RestartsExt {
+                    restarts: self.restarts,
+                },
+                PruneExt { prune: self.prune },
+            ),
+            tape: self.raw_bytes,
+        }
+    }
+
     /// Deterministic per-run pipeline configuration matching the restart
     /// controls that this run dispatches to.
     pub(super) fn pipeline(&self) -> PipelineConfig {
@@ -474,6 +891,19 @@ impl StatefulDbRestartsFuzzInput {
     }
 }
 
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+impl super::framing::FramedInner for StatefulDbRestartsFuzzInput {
+    type Config = DbRestartsLayout;
+
+    fn from_framed(framed: FramedInput<Self::Config>) -> Self {
+        Self::from_layout(framed)
+    }
+
+    fn into_framed(self) -> FramedInput<Self::Config> {
+        self.into_layout()
+    }
+}
+
 impl fmt::Debug for StatefulDbRestartsFuzzInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatefulDbRestartsFuzzInput")
@@ -484,28 +914,6 @@ impl fmt::Debug for StatefulDbRestartsFuzzInput {
             .field("prune", &self.prune)
             .field("raw_bytes_len", &self.raw_bytes.len())
             .finish()
-    }
-}
-
-impl Arbitrary<'_> for StatefulDbRestartsFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let database = u.arbitrary()?;
-        let RestartControls {
-            required_heights,
-            term_length,
-            restarts,
-            prune,
-        } = RestartControls::arbitrary(u)?;
-        let raw_bytes = tape(u)?;
-
-        Ok(Self {
-            database,
-            required_heights,
-            term_length,
-            restarts,
-            prune,
-            raw_bytes,
-        })
     }
 }
 
@@ -529,6 +937,40 @@ pub struct StatefulRollbackDbFuzzInput {
 }
 
 impl StatefulRollbackDbFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`RollbackDbLayout`).
+    pub fn decode(raw: &[u8]) -> Self {
+        let FramedInput {
+            extensions: (database, base, prune),
+            tape,
+        } = FramedInput::<RollbackDbLayout>::decode(raw);
+        Self {
+            database: database.database,
+            required_heights: base.required_heights,
+            term_length: base.term_length,
+            prune: prune.prune,
+            raw_bytes: tape,
+        }
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        FramedInput::<RollbackDbLayout> {
+            extensions: (
+                DatabaseExt {
+                    database: self.database,
+                },
+                RunBaseExt {
+                    required_heights: self.required_heights,
+                    term_length: self.term_length,
+                },
+                PruneExt { prune: self.prune },
+            ),
+            tape: self.raw_bytes.clone(),
+        }
+        .encode()
+    }
+
     /// Deterministic per-run pipeline configuration seeded from this input's
     /// decoded controls and byte tape.
     pub(super) fn pipeline(&self) -> PipelineConfig {
@@ -555,31 +997,6 @@ impl fmt::Debug for StatefulRollbackDbFuzzInput {
             .field("prune", &self.prune)
             .field("raw_bytes_len", &self.raw_bytes.len())
             .finish()
-    }
-}
-
-impl Arbitrary<'_> for StatefulRollbackDbFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let database = u.arbitrary()?;
-        let required_heights = u.int_in_range(1..=MAX_REQUIRED_HEIGHTS)?;
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-        // Three quarters of runs prune and one quarter leave pruning off so
-        // post-GST liveness (I16) checks unpruned rollback recovery, matching
-        // the restart targets.
-        let prune = if u.int_in_range(0..=3)? == 3 {
-            None
-        } else {
-            Some(u.arbitrary()?)
-        };
-        let raw_bytes = tape(u)?;
-
-        Ok(Self {
-            database,
-            required_heights,
-            term_length,
-            prune,
-            raw_bytes,
-        })
     }
 }
 
@@ -614,6 +1031,46 @@ pub struct StatefulStateSyncFuzzInput {
 }
 
 impl StatefulStateSyncFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`StateSyncLayout`).
+    pub fn decode(raw: &[u8]) -> Self {
+        let FramedInput {
+            extensions: (base, sync, prune),
+            tape,
+        } = FramedInput::<StateSyncLayout>::decode(raw);
+        Self {
+            required_heights: base.required_heights,
+            term_length: base.term_length,
+            join_after: sync.join_after,
+            sync_batch: sync.sync_batch,
+            joiner_crash: sync.joiner_crash,
+            restarts: sync.restarts,
+            prune: prune.prune,
+            raw_bytes: tape,
+        }
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        FramedInput::<StateSyncLayout> {
+            extensions: (
+                RunBaseExt {
+                    required_heights: self.required_heights,
+                    term_length: self.term_length,
+                },
+                StateSyncExt {
+                    join_after: self.join_after,
+                    sync_batch: self.sync_batch,
+                    joiner_crash: self.joiner_crash,
+                    restarts: self.restarts,
+                },
+                PruneExt { prune: self.prune },
+            ),
+            tape: self.raw_bytes.clone(),
+        }
+        .encode()
+    }
+
     /// Deterministic per-run pipeline configuration seeded from this input's
     /// decoded controls and byte tape.
     pub(super) fn pipeline(&self) -> PipelineConfig {
@@ -654,39 +1111,6 @@ impl fmt::Debug for StatefulStateSyncFuzzInput {
     }
 }
 
-impl Arbitrary<'_> for StatefulStateSyncFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let required_heights = u.int_in_range(1..=MAX_REQUIRED_HEIGHTS)?;
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-        let join_after = u.int_in_range(1..=MAX_JOIN_AFTER)?;
-        let sync_batch = NZU64!(u.int_in_range(1..=MAX_SYNC_BATCH)?);
-        let joiner_crash = if u.arbitrary()? {
-            Some(u.int_in_range(0..=MAX_JOINER_CRASH_STEPS)?)
-        } else {
-            None
-        };
-        let restarts = u.int_in_range(0..=MAX_RESTARTS)?;
-
-        // Pruning competes with serving the joiner, so half the runs prune.
-        let prune = if u.arbitrary()? {
-            Some(u.arbitrary()?)
-        } else {
-            None
-        };
-        let raw_bytes = tape(u)?;
-        Ok(Self {
-            required_heights,
-            term_length,
-            join_after,
-            sync_batch,
-            joiner_crash,
-            restarts,
-            prune,
-            raw_bytes,
-        })
-    }
-}
-
 /// One shape of database set the database-set target can sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetShape {
@@ -710,12 +1134,14 @@ impl SetShape {
         Self::Pair,
         Self::Triple,
     ];
-}
 
-impl Arbitrary<'_> for SetShape {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let selector = u.int_in_range(0..=Self::ALL.len() - 1)?;
-        Ok(Self::ALL[selector])
+    /// The shape's selector index in [`Self::ALL`].
+    const fn index(self) -> u8 {
+        match self {
+            Self::Single(database) => database.tag(),
+            Self::Pair => 6,
+            Self::Triple => 7,
+        }
     }
 }
 
@@ -733,17 +1159,6 @@ pub struct SyncControls {
     pub update_channel_size: u8,
 }
 
-impl Arbitrary<'_> for SyncControls {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        Ok(Self {
-            fetch_batch_size: NZU64!(u.int_in_range(1..=MAX_SYNC_BATCH)?),
-            apply_batch_size: NZU64!(u.int_in_range(1..=MAX_SYNC_BATCH)?),
-            max_outstanding_requests: u.int_in_range(1..=4)?,
-            update_channel_size: u.int_in_range(1..=4)?,
-        })
-    }
-}
-
 /// How the peers of a database-set run answer, as densities out of eight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerControls {
@@ -751,15 +1166,6 @@ pub struct PeerControls {
     pub divergent: u8,
     /// Answers served after a delay.
     pub delayed: u8,
-}
-
-impl Arbitrary<'_> for PeerControls {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        Ok(Self {
-            divergent: u.int_in_range(0..=4)?,
-            delayed: u.int_in_range(0..=4)?,
-        })
-    }
 }
 
 /// One run of the database-set target: a state sync of one set shape from a
@@ -784,6 +1190,42 @@ pub struct StatefulDbSyncFuzzInput {
     pub raw_bytes: Vec<u8>,
 }
 
+impl StatefulDbSyncFuzzInput {
+    /// Decodes the fuzzer's input `raw` (`DbSyncLayout`).
+    pub fn decode(raw: &[u8]) -> Self {
+        let FramedInput {
+            extensions: (ext,),
+            tape,
+        } = FramedInput::<DbSyncLayout>::decode(raw);
+        Self {
+            shape: ext.shape,
+            served_heights: ext.served_heights,
+            extra_heights: ext.extra_heights,
+            post_heights: ext.post_heights,
+            sync: ext.sync,
+            peer: ext.peer,
+            raw_bytes: tape,
+        }
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        FramedInput::<DbSyncLayout> {
+            extensions: (DbSyncExt {
+                shape: self.shape,
+                served_heights: self.served_heights,
+                extra_heights: self.extra_heights,
+                post_heights: self.post_heights,
+                sync: self.sync,
+                peer: self.peer,
+            },),
+            tape: self.raw_bytes.clone(),
+        }
+        .encode()
+    }
+}
+
 impl fmt::Debug for StatefulDbSyncFuzzInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatefulDbSyncFuzzInput")
@@ -795,27 +1237,6 @@ impl fmt::Debug for StatefulDbSyncFuzzInput {
             .field("peer", &self.peer)
             .field("raw_bytes_len", &self.raw_bytes.len())
             .finish()
-    }
-}
-
-impl Arbitrary<'_> for StatefulDbSyncFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let shape = u.arbitrary()?;
-        let served_heights = u.int_in_range(1..=MAX_SERVED_HEIGHTS)?;
-        let extra_heights = u.int_in_range(0..=MAX_EXTRA_HEIGHTS)?;
-        let post_heights = u.int_in_range(0..=MAX_POST_HEIGHTS)?;
-        let sync = u.arbitrary()?;
-        let peer = u.arbitrary()?;
-        let raw_bytes = tape(u)?;
-        Ok(Self {
-            shape,
-            served_heights,
-            extra_heights,
-            post_heights,
-            sync,
-            peer,
-            raw_bytes,
-        })
     }
 }
 
@@ -888,43 +1309,134 @@ pub enum ProbeEvent {
     },
 }
 
-impl Arbitrary<'_> for ProbeEvent {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        Ok(match u.int_in_range(0..=9u8)? {
-            0 => Self::Subscribe,
-            1 => Self::Unsubscribe,
-            2 => Self::Attach {
-                node: u.int_in_range(0..=NUM_SOURCES)?,
-            },
-            3 => Self::Release {
-                source: u.int_in_range(0..=NUM_SOURCES - 1)?,
-            },
-            4 => Self::Duplicate {
-                source: u.int_in_range(0..=NUM_SOURCES - 1)?,
-            },
-            5 => Self::Replay {
-                source: u.int_in_range(0..=NUM_SOURCES - 1)?,
-            },
-            6 => Self::Truncate {
-                source: u.int_in_range(0..=NUM_SOURCES - 1)?,
-                keep: u.arbitrary()?,
-            },
-            7 => Self::Fragment {
-                origin: u.int_in_range(0..=NUM_SOURCES)?,
-                source: u.int_in_range(0..=NUM_SOURCES - 1)?,
-                keep: u.arbitrary()?,
-            },
-            8 => {
-                let len = u.int_in_range(1..=MAX_RAW_PAYLOAD)?;
-                Self::Junk {
-                    origin: u.int_in_range(0..=NUM_SOURCES)?,
-                    payload: u.bytes(usize::from(len))?.to_vec(),
-                }
+/// The kinds of [`ProbeEvent`], selected by the first byte of an event
+/// modulo this count.
+const PROBE_EVENT_KINDS: u8 = 10;
+
+impl ProbeEvent {
+    /// Decodes the event at the start of `bytes` and returns it with the bytes
+    /// after it, or `None` when `bytes` end before the event's parameters.
+    ///
+    /// The first byte, modulo [`PROBE_EVENT_KINDS`], selects the variant in
+    /// declaration order; each parameter takes one byte. A junk event reads its
+    /// payload length (`1 + byte % MAX_RAW_PAYLOAD`), then its origin, then up
+    /// to that many payload bytes, at least one.
+    fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let (&kind, rest) = bytes.split_first()?;
+        // A node or an origin: the discovering probe or the non-member, or a
+        // source.
+        let identity = |byte: u8| byte % (NUM_SOURCES + 1);
+        let source = |byte: u8| byte % NUM_SOURCES;
+        Some(match kind % PROBE_EVENT_KINDS {
+            0 => (Self::Subscribe, rest),
+            1 => (Self::Unsubscribe, rest),
+            2 => {
+                let (&node, rest) = rest.split_first()?;
+                (
+                    Self::Attach {
+                        node: identity(node),
+                    },
+                    rest,
+                )
             }
-            _ => Self::Advance {
-                steps: u.int_in_range(1..=MAX_ADVANCE_STEPS)?,
-            },
+            3 => {
+                let (&byte, rest) = rest.split_first()?;
+                (
+                    Self::Release {
+                        source: source(byte),
+                    },
+                    rest,
+                )
+            }
+            4 => {
+                let (&byte, rest) = rest.split_first()?;
+                (
+                    Self::Duplicate {
+                        source: source(byte),
+                    },
+                    rest,
+                )
+            }
+            5 => {
+                let (&byte, rest) = rest.split_first()?;
+                (
+                    Self::Replay {
+                        source: source(byte),
+                    },
+                    rest,
+                )
+            }
+            6 => {
+                let ([byte, keep], rest) = rest.split_first_chunk()?;
+                (
+                    Self::Truncate {
+                        source: source(*byte),
+                        keep: *keep,
+                    },
+                    rest,
+                )
+            }
+            7 => {
+                let ([from, byte, keep], rest) = rest.split_first_chunk()?;
+                (
+                    Self::Fragment {
+                        origin: identity(*from),
+                        source: source(*byte),
+                        keep: *keep,
+                    },
+                    rest,
+                )
+            }
+            8 => {
+                let ([len, from], rest) = rest.split_first_chunk()?;
+                let len = usize::from(1 + len % MAX_RAW_PAYLOAD);
+                let available = rest.len().min(len);
+                if available == 0 {
+                    return None;
+                }
+                let (payload, rest) = rest.split_at(available);
+                (
+                    Self::Junk {
+                        origin: identity(*from),
+                        payload: payload.to_vec(),
+                    },
+                    rest,
+                )
+            }
+            _ => {
+                let (&steps, rest) = rest.split_first()?;
+                (
+                    Self::Advance {
+                        steps: 1 + steps % MAX_ADVANCE_STEPS,
+                    },
+                    rest,
+                )
+            }
         })
+    }
+
+    /// Appends the bytes [`Self::decode`] reads back as this event, for an
+    /// event whose fields are in their ranges.
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Subscribe => out.push(0),
+            Self::Unsubscribe => out.push(1),
+            Self::Attach { node } => out.extend([2, *node]),
+            Self::Release { source } => out.extend([3, *source]),
+            Self::Duplicate { source } => out.extend([4, *source]),
+            Self::Replay { source } => out.extend([5, *source]),
+            Self::Truncate { source, keep } => out.extend([6, *source, *keep]),
+            Self::Fragment {
+                origin,
+                source,
+                keep,
+            } => out.extend([7, *origin, *source, *keep]),
+            Self::Junk { origin, payload } => {
+                out.extend([8, payload.len().saturating_sub(1) as u8, *origin]);
+                out.extend_from_slice(payload);
+            }
+            Self::Advance { steps } => out.extend([9, steps.saturating_sub(1)]),
+        }
     }
 }
 
@@ -947,6 +1459,74 @@ pub struct StatefulProbeFuzzInput {
     pub raw_bytes: Vec<u8>,
 }
 
+impl StatefulProbeFuzzInput {
+    /// Decodes the fuzzer's input `raw`: the 3-byte header at byte 0, the
+    /// event count at byte 3 (modulo `MAX_PROBE_EVENTS + 1`), up to that many
+    /// events, and the tape.
+    ///
+    /// The empty input has the mild header, no event and an empty tape. Any
+    /// other input completes a short header as every short framed input does,
+    /// stops its events where its bytes end, and takes the bytes after its
+    /// events as its tape, completed to `MIN_TAPE_LEN` under its own tag when
+    /// there are fewer.
+    pub fn decode(raw: &[u8]) -> Self {
+        if raw.is_empty() {
+            return Self::from_parts(ProbeHeaderExt::mild_default(), Vec::new(), Vec::new());
+        }
+        let header = extension::<ProbeHeaderExt>(raw, 0);
+        let mut events = Vec::new();
+        let mut literal: &[u8] = &[];
+        if let Some((count, mut rest)) =
+            raw.get(ProbeHeaderExt::LEN..).and_then(<[u8]>::split_first)
+        {
+            for _ in 0..count % (MAX_PROBE_EVENTS + 1) {
+                let Some((event, after)) = ProbeEvent::decode(rest) else {
+                    break;
+                };
+                events.push(event);
+                rest = after;
+            }
+            literal = rest;
+        }
+        let raw_bytes = if literal.len() >= MIN_TAPE_LEN {
+            literal[..literal.len().min(MAX_RAW_BYTES)].to_vec()
+        } else {
+            index_aligned_pad(raw, literal, PROBE_TAPE_TAG)
+        };
+        Self::from_parts(header, events, raw_bytes)
+    }
+
+    /// The header, the event count, every event and then the tape. Decodes
+    /// back to this input when it has at most `MAX_PROBE_EVENTS` events, each
+    /// in its ranges with a junk payload of 1 to `MAX_RAW_PAYLOAD` bytes, and
+    /// a tape of `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0u8; ProbeHeaderExt::LEN];
+        ProbeHeaderExt {
+            sources: self.sources,
+            unverifiable: self.unverifiable,
+            minimum_epoch: self.minimum_epoch,
+        }
+        .encode(&mut out);
+        out.push(self.events.len() as u8);
+        for event in &self.events {
+            event.encode(&mut out);
+        }
+        out.extend_from_slice(&self.raw_bytes);
+        out
+    }
+
+    fn from_parts(header: ProbeHeaderExt, events: Vec<ProbeEvent>, raw_bytes: Vec<u8>) -> Self {
+        Self {
+            sources: header.sources,
+            unverifiable: header.unverifiable,
+            minimum_epoch: header.minimum_epoch,
+            events,
+            raw_bytes,
+        }
+    }
+}
+
 impl fmt::Debug for StatefulProbeFuzzInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatefulProbeFuzzInput")
@@ -959,70 +1539,425 @@ impl fmt::Debug for StatefulProbeFuzzInput {
     }
 }
 
-impl Arbitrary<'_> for StatefulProbeFuzzInput {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let mut sources = [0u8; NUM_SOURCES as usize];
-        for source in &mut sources {
-            *source = u.int_in_range(0..=MAX_SOURCE_HEIGHT)?;
-        }
-        let mut unverifiable = [false; NUM_SOURCES as usize];
-        for source in &mut unverifiable {
-            *source = u.arbitrary()?;
-        }
-        let minimum_epoch = u.int_in_range(0..=MAX_MINIMUM_EPOCH)?;
-        let count = u.int_in_range(0..=MAX_PROBE_EVENTS)?;
-        let events = (0..count)
-            .map(|_| u.arbitrary())
-            .collect::<arbitrary::Result<Vec<_>>>()?;
-        let raw_bytes = tape(u)?;
-
-        Ok(Self {
-            sources,
-            unverifiable,
-            minimum_epoch,
-            events,
-            raw_bytes,
-        })
-    }
-}
+framed_arbitrary!(
+    StatefulTwinsFuzzInput,
+    StatefulTwinsDbFuzzInput,
+    StatefulRestartsFuzzInput,
+    StatefulDbRestartsFuzzInput,
+    StatefulRollbackDbFuzzInput,
+    StatefulStateSyncFuzzInput,
+    StatefulDbSyncFuzzInput,
+    StatefulProbeFuzzInput,
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arbitrary::Unstructured;
+    use crate::stateful::framing::{
+        TAPE_PAD_TAG,
+        tests::{
+            Framed, boundary_reach_and_locality, defined_region, extension_round_trips,
+            framed_contract, random_bytes,
+        },
+    };
+    use std::collections::BTreeSet;
+
+    macro_rules! framed {
+        ($($input:ty => $prefix:expr),+ $(,)?) => {$(
+            impl Framed for $input {
+                const PREFIX: usize = $prefix;
+
+                fn decode(raw: &[u8]) -> Self {
+                    Self::decode(raw)
+                }
+
+                fn encode_from(&self, _: &[u8]) -> Vec<u8> {
+                    self.encode()
+                }
+
+                fn tape(&self) -> Vec<u8> {
+                    self.raw_bytes.clone()
+                }
+            }
+        )+};
+    }
+
+    framed!(
+        StatefulTwinsFuzzInput => 5,
+        StatefulRestartsFuzzInput => 4,
+        StatefulDbRestartsFuzzInput => 5,
+        StatefulRollbackDbFuzzInput => 4,
+        StatefulStateSyncFuzzInput => 6,
+        StatefulDbSyncFuzzInput => 5,
+    );
+
+    impl Framed for StatefulTwinsDbFuzzInput {
+        const PREFIX: usize = 6;
+
+        fn decode(raw: &[u8]) -> Self {
+            Self::decode(raw)
+        }
+
+        fn encode_from(&self, _: &[u8]) -> Vec<u8> {
+            self.encode()
+        }
+
+        fn tape(&self) -> Vec<u8> {
+            self.twins.raw_bytes.clone()
+        }
+    }
+
+    impl Framed for StatefulProbeFuzzInput {
+        const PREFIX: usize = 4;
+        const FIXED: bool = false;
+        const TAPE_TAG: u8 = PROBE_TAPE_TAG;
+        // The longest event is a junk event: its kind, length and origin
+        // bytes and up to `MAX_RAW_PAYLOAD` payload bytes.
+        const MAX_VARIABLE: usize = MAX_PROBE_EVENTS as usize * (3 + MAX_RAW_PAYLOAD as usize);
+
+        fn decode(raw: &[u8]) -> Self {
+            Self::decode(raw)
+        }
+
+        fn encode_from(&self, _: &[u8]) -> Vec<u8> {
+            self.encode()
+        }
+
+        fn tape(&self) -> Vec<u8> {
+            self.raw_bytes.clone()
+        }
+    }
 
     #[test]
+    fn the_layouts_have_their_prefix_lengths() {
+        assert_eq!(FramedInput::<TwinsLayout>::PREFIX_LEN, 5);
+        assert_eq!(FramedInput::<TwinsDbLayout>::PREFIX_LEN, 6);
+        assert_eq!(FramedInput::<RestartsLayout>::PREFIX_LEN, 4);
+        assert_eq!(FramedInput::<DbRestartsLayout>::PREFIX_LEN, 5);
+        assert_eq!(FramedInput::<RollbackDbLayout>::PREFIX_LEN, 4);
+        assert_eq!(FramedInput::<StateSyncLayout>::PREFIX_LEN, 6);
+        assert_eq!(FramedInput::<DbSyncLayout>::PREFIX_LEN, 5);
+    }
+
+    #[test]
+    fn config_extensions_round_trip() {
+        extension_round_trips::<RunBaseExt>();
+        extension_round_trips::<DatabaseExt>();
+        extension_round_trips::<PruneExt<false>>();
+        extension_round_trips::<PruneExt<true>>();
+        extension_round_trips::<RestartsExt>();
+        extension_round_trips::<TwinsExt>();
+        extension_round_trips::<StateSyncExt>();
+        extension_round_trips::<DbSyncExt>();
+        extension_round_trips::<ProbeHeaderExt>();
+    }
+
+    #[test]
+    fn inputs_keep_the_format_contract() {
+        framed_contract::<StatefulTwinsFuzzInput>();
+        framed_contract::<StatefulTwinsDbFuzzInput>();
+        framed_contract::<StatefulRestartsFuzzInput>();
+        framed_contract::<StatefulDbRestartsFuzzInput>();
+        framed_contract::<StatefulRollbackDbFuzzInput>();
+        framed_contract::<StatefulStateSyncFuzzInput>();
+        framed_contract::<StatefulDbSyncFuzzInput>();
+        framed_contract::<StatefulProbeFuzzInput>();
+    }
+
+    /// The empty input runs the mildest run of each target: no pruning, the
+    /// fewest heights and restarts, every Twins deviation armed, no event and
+    /// an empty tape.
+    #[test]
+    fn the_empty_input_decodes_to_the_mild_defaults() {
+        let twins = StatefulTwinsDbFuzzInput::decode(&[]);
+        assert_eq!(twins.database, DatabaseKind::Any);
+        let twins = twins.twins;
+        assert_eq!(
+            (twins.case_selector, twins.sustained, twins.prefix),
+            (0, false, Some(1))
+        );
+        assert_eq!(
+            twins.faults,
+            FaultArming {
+                reject_verification: true,
+                abstain_verification: true,
+                divergent_proposal: true,
+                decline_proposal: true,
+            }
+        );
+        assert_eq!((twins.required_heights, twins.term_length.get()), (1, 1));
+
+        let restarts = StatefulDbRestartsFuzzInput::decode(&[]);
+        assert_eq!(restarts.database, DatabaseKind::Any);
+        assert_eq!((restarts.required_heights, restarts.restarts), (1, 1));
+        assert_eq!(restarts.prune, None);
+
+        let sync = StatefulStateSyncFuzzInput::decode(&[]);
+        assert_eq!(
+            (sync.join_after, sync.sync_batch.get(), sync.joiner_crash),
+            (1, 1, None)
+        );
+        assert_eq!((sync.restarts, sync.prune), (0, None));
+
+        let db_sync = StatefulDbSyncFuzzInput::decode(&[]);
+        assert_eq!(db_sync.shape, SetShape::Single(DatabaseKind::Any));
+        assert_eq!(
+            (
+                db_sync.served_heights,
+                db_sync.extra_heights,
+                db_sync.post_heights
+            ),
+            (1, 0, 0)
+        );
+
+        let probe = StatefulProbeFuzzInput::decode(&[]);
+        assert_eq!(probe.sources, [0; 3]);
+        assert!(probe.events.is_empty() && probe.raw_bytes.is_empty());
+    }
+
+    /// With the rest of the input zero, exactly 64 of the 256 values of the
+    /// first prune byte (byte 2) give no pruning on the restart and rollback
+    /// targets.
+    #[test]
     fn prune_none_share_is_one_quarter() {
-        let empty_restarts = StatefulRestartsFuzzInput::arbitrary(&mut Unstructured::new(&[]))
-            .expect("empty input decodes");
-        assert!(empty_restarts.prune.is_some());
-
-        let empty_rollback = StatefulRollbackDbFuzzInput::arbitrary(&mut Unstructured::new(&[]))
-            .expect("empty input decodes");
-        assert!(empty_rollback.prune.is_some());
-
-        // Across all 256 byte values for the prune selector byte (4th byte of
-        // RestartControls and 4th byte of StatefulRollbackDbFuzzInput), exactly
-        // 64 of 256 (1/4) select `prune == None`.
         let mut restart_none = 0usize;
         let mut rollback_none = 0usize;
-        for selector in 0..=255u8 {
-            let restart_bytes = [0u8, 0, 0, selector, 0, 0, 0, 0];
-            let restarts =
-                StatefulRestartsFuzzInput::arbitrary(&mut Unstructured::new(&restart_bytes))
-                    .expect("restart input decodes");
-            restart_none += usize::from(restarts.prune.is_none());
-
-            let rollback_bytes = [0u8, 0, 0, selector, 0, 0, 0, 0];
-            let rollback =
-                StatefulRollbackDbFuzzInput::arbitrary(&mut Unstructured::new(&rollback_bytes))
-                    .expect("rollback input decodes");
-            rollback_none += usize::from(rollback.prune.is_none());
+        for selector in 0..=u8::MAX {
+            let mut raw = [0u8; 4 + MIN_TAPE_LEN];
+            raw[2] = selector;
+            restart_none += usize::from(StatefulRestartsFuzzInput::decode(&raw).prune.is_none());
+            rollback_none += usize::from(StatefulRollbackDbFuzzInput::decode(&raw).prune.is_none());
         }
-        assert_eq!(restart_none, 64, "restarts prune == None share must be 1/4");
-        assert_eq!(
-            rollback_none, 64,
-            "rollback prune == None share must be 1/4"
+        assert_eq!(restart_none, 64);
+        assert_eq!(rollback_none, 64);
+    }
+
+    /// Exactly half of the values of the first prune byte (byte 4) give no
+    /// pruning on the state-sync target.
+    #[test]
+    fn state_sync_prune_none_share_is_one_half() {
+        let none = (0..=u8::MAX)
+            .filter(|selector| {
+                let mut raw = [0u8; 6 + MIN_TAPE_LEN];
+                raw[4] = *selector;
+                StatefulStateSyncFuzzInput::decode(&raw).prune.is_none()
+            })
+            .count();
+        assert_eq!(none, 128);
+    }
+
+    /// Each deviation is armed by exactly 7 of every 8 values of its lane.
+    #[test]
+    fn twins_deviations_are_armed_seven_times_in_eight() {
+        let mut armed = [0usize; 4];
+        for word in 0..=u16::MAX {
+            let [lo, hi] = word.to_le_bytes();
+            let faults = TwinsExt::decode(&[0, 0, lo, hi]).faults;
+            for (count, on) in armed.iter_mut().zip([
+                faults.reject_verification,
+                faults.abstain_verification,
+                faults.divergent_proposal,
+                faults.decline_proposal,
+            ]) {
+                *count += usize::from(on);
+            }
+        }
+        assert_eq!(armed, [(1 << 16) * 7 / 8; 4]);
+
+        let prefixes: BTreeSet<_> = (0..=u8::MAX)
+            .map(|byte| TwinsExt::decode(&[0, byte, 0, 0]).prefix)
+            .collect();
+        let mut expected: BTreeSet<_> = (1..=MAX_PREFIX_ROUNDS).map(Some).collect();
+        expected.insert(None);
+        assert_eq!(prefixes, expected);
+    }
+
+    /// Half of the values of the control byte crash the joiner, at every
+    /// step count `0..=MAX_JOINER_CRASH_STEPS`.
+    #[test]
+    fn the_joiner_crashes_in_half_of_the_draws() {
+        let crashes = (0..=u8::MAX)
+            .filter(|byte| StateSyncExt::decode(&[0, *byte, 0]).joiner_crash.is_some())
+            .count();
+        assert_eq!(crashes, 128);
+        let steps: BTreeSet<_> = (0..=u8::MAX)
+            .filter_map(|byte| StateSyncExt::decode(&[0, 0x10, byte]).joiner_crash)
+            .collect();
+        assert_eq!(steps, (0..=MAX_JOINER_CRASH_STEPS).collect());
+    }
+
+    /// The probe header reaches every combination of source heights.
+    #[test]
+    fn the_probe_header_reaches_every_source_triple() {
+        let triples: BTreeSet<_> = (0..=u16::MAX)
+            .map(|word| {
+                let [lo, hi] = word.to_le_bytes();
+                ProbeHeaderExt::decode(&[lo, hi, 0]).sources
+            })
+            .collect();
+        assert_eq!(triples.len(), 216);
+        assert!(
+            triples
+                .iter()
+                .flatten()
+                .all(|height| *height <= MAX_SOURCE_HEIGHT)
         );
+    }
+
+    /// Every kind of probe event, junk of every payload length included,
+    /// encodes to bytes that decode back to it.
+    #[test]
+    fn probe_events_round_trip() {
+        let mut events = vec![
+            ProbeEvent::Subscribe,
+            ProbeEvent::Unsubscribe,
+            ProbeEvent::Attach { node: 3 },
+            ProbeEvent::Release { source: 2 },
+            ProbeEvent::Duplicate { source: 1 },
+            ProbeEvent::Replay { source: 0 },
+            ProbeEvent::Truncate {
+                source: 2,
+                keep: 200,
+            },
+            ProbeEvent::Fragment {
+                origin: 3,
+                source: 1,
+                keep: 9,
+            },
+            ProbeEvent::Advance {
+                steps: MAX_ADVANCE_STEPS,
+            },
+        ];
+        for len in 1..=MAX_RAW_PAYLOAD {
+            events.push(ProbeEvent::Junk {
+                origin: len % (NUM_SOURCES + 1),
+                payload: (0..len).collect(),
+            });
+        }
+        let tape: Vec<u8> = (0..MIN_TAPE_LEN as u8).collect();
+        for chunk in events.chunks(usize::from(MAX_PROBE_EVENTS)) {
+            let input = StatefulProbeFuzzInput {
+                sources: [1, 4, 5],
+                unverifiable: [true, false, true],
+                minimum_epoch: 1,
+                events: chunk.to_vec(),
+                raw_bytes: tape.clone(),
+            };
+            let decoded = StatefulProbeFuzzInput::decode(&input.encode());
+            assert_eq!(decoded.sources, input.sources);
+            assert_eq!(decoded.unverifiable, input.unverifiable);
+            assert_eq!(decoded.minimum_epoch, input.minimum_epoch);
+            assert_eq!(decoded.events, input.events);
+            assert_eq!(decoded.raw_bytes, input.raw_bytes);
+        }
+    }
+
+    /// Every prefix of an encoded program decodes to a prefix of its events,
+    /// and only a junk event may come out shorter than it went in.
+    #[test]
+    fn truncated_probe_programs_decode_to_event_prefixes() {
+        let input = StatefulProbeFuzzInput {
+            sources: [2, 0, 3],
+            unverifiable: [false; 3],
+            minimum_epoch: 0,
+            events: vec![
+                ProbeEvent::Fragment {
+                    origin: 1,
+                    source: 2,
+                    keep: 4,
+                },
+                ProbeEvent::Junk {
+                    origin: 0,
+                    payload: vec![9; 12],
+                },
+                ProbeEvent::Truncate { source: 1, keep: 3 },
+                ProbeEvent::Advance { steps: 4 },
+            ],
+            raw_bytes: vec![5; MIN_TAPE_LEN],
+        };
+        let encoded = input.encode();
+        for len in 0..=encoded.len() {
+            let decoded = StatefulProbeFuzzInput::decode(&encoded[..len]);
+            assert!(decoded.events.len() <= input.events.len());
+            for (index, (event, original)) in decoded.events.iter().zip(&input.events).enumerate() {
+                let last = index + 1 == decoded.events.len();
+                match (event, original) {
+                    (
+                        ProbeEvent::Junk { origin, payload },
+                        ProbeEvent::Junk {
+                            origin: original_origin,
+                            payload: original_payload,
+                        },
+                    ) if last => {
+                        assert_eq!(origin, original_origin);
+                        assert!(original_payload.starts_with(payload) && !payload.is_empty());
+                    }
+                    _ => assert_eq!(event, original, "{len} bytes"),
+                }
+            }
+            assert!(len == 0 || decoded.raw_bytes.len() >= MIN_TAPE_LEN);
+        }
+    }
+
+    /// A short input fills each region it does not cover from its own tag,
+    /// keeping its literal bytes, in one pass over the whole input.
+    #[test]
+    fn short_inputs_complete_each_region_under_its_tag() {
+        let mut rng = commonware_utils::test_rng();
+        for len in 1..6 + MIN_TAPE_LEN {
+            for _ in 0..64 {
+                let raw = random_bytes(&mut rng, len);
+                let region = |offset, len, tag| defined_region(&raw, offset, len, tag);
+
+                let sync = StatefulStateSyncFuzzInput::decode(&raw);
+                let base = RunBaseExt::decode(&region(0, 1, 0x30));
+                let ext = StateSyncExt::decode(&region(1, 3, 0x35));
+                let prune = PruneExt::<true>::decode(&region(4, 2, 0x32));
+                assert_eq!(
+                    (sync.required_heights, sync.term_length),
+                    (base.required_heights, base.term_length)
+                );
+                assert_eq!(
+                    (
+                        sync.join_after,
+                        sync.sync_batch,
+                        sync.joiner_crash,
+                        sync.restarts
+                    ),
+                    (
+                        ext.join_after,
+                        ext.sync_batch,
+                        ext.joiner_crash,
+                        ext.restarts
+                    )
+                );
+                assert_eq!(sync.prune, prune.prune);
+
+                let twins = StatefulTwinsDbFuzzInput::decode(&raw);
+                assert_eq!(
+                    twins.database,
+                    DatabaseExt::decode(&region(0, 1, 0x31)).database
+                );
+                let base = RunBaseExt::decode(&region(1, 1, 0x30));
+                let ext = TwinsExt::decode(&region(2, 4, 0x34));
+                assert_eq!(twins.twins.required_heights, base.required_heights);
+                assert_eq!(
+                    (
+                        twins.twins.case_selector,
+                        twins.twins.prefix,
+                        twins.twins.faults
+                    ),
+                    (ext.case_selector, ext.prefix, ext.faults)
+                );
+                assert_eq!(twins.twins.raw_bytes, region(6, MIN_TAPE_LEN, TAPE_PAD_TAG));
+            }
+        }
+    }
+
+    #[test]
+    fn boundary_inputs_reach_every_field_and_mutate_locally() {
+        boundary_reach_and_locality::<StatefulStateSyncFuzzInput>(&[0..1, 1..4, 4..6]);
+        boundary_reach_and_locality::<StatefulTwinsDbFuzzInput>(&[0..1, 1..2, 2..6]);
+        boundary_reach_and_locality::<StatefulProbeFuzzInput>(&[0..2, 2..3]);
     }
 }

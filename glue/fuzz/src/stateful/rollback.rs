@@ -130,9 +130,7 @@ pub struct RollbackPlan {
 
 impl RollbackPlan {
     /// Draws the plan from `tape`, each byte XOR [`ROLLBACK_TAG`]. Every field
-    /// is in its documented range. The empty input's tape, one zero byte,
-    /// crashes `L` at the longest stage delay with `P` unconfined (see the
-    /// tests).
+    /// is in its documented range, also for the empty input's empty tape.
     pub fn draw(tape: &[u8]) -> Self {
         let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ ROLLBACK_TAG).collect());
         let term_offset = stream.random_range(1..=MAX_TERM_OFFSET);
@@ -767,7 +765,6 @@ async fn run<B: Backend>(
 mod tests {
     use super::*;
     use crate::stateful::NAMESPACE;
-    use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_codec::Encode as _;
     use commonware_consensus::simplex::types::{
         Certificate, Finalize, Notarize, Nullification, Nullify, Proposal,
@@ -811,10 +808,16 @@ mod tests {
         }
     }
 
-    /// The input libFuzzer's empty input decodes to.
-    fn empty() -> StatefulRollbackDbFuzzInput {
-        StatefulRollbackDbFuzzInput::arbitrary(&mut Unstructured::new(&[]))
-            .expect("the empty input decodes")
+    /// A run on the `any` backend with aggressive pruning and the one-byte
+    /// tape `[0]`, whose plan crashes `L`.
+    fn pruned_crash() -> StatefulRollbackDbFuzzInput {
+        StatefulRollbackDbFuzzInput {
+            database: DatabaseKind::Any,
+            required_heights: 1,
+            term_length: terms(1),
+            prune: Some(AGGRESSIVE_PRUNE),
+            raw_bytes: vec![0],
+        }
     }
 
     /// The leaders the engines named, checked against the lookup.
@@ -863,25 +866,23 @@ mod tests {
         ELECTIONS.with(|cell| *cell.borrow_mut() = Some(elections));
     }
 
+    /// The empty input runs the mildest rollback: the `any` backend, one
+    /// height, single-view terms, no pruning and an empty tape, whose plan's
+    /// fields are in their documented ranges.
     #[test]
-    fn the_empty_input_crashes_the_leader_late() {
-        let input = empty();
+    fn the_empty_input_decodes_to_the_mild_baseline() {
+        let input = StatefulRollbackDbFuzzInput::decode(&[]);
         assert_eq!(input.database, DatabaseKind::Any);
         assert_eq!(input.required_heights, 1);
         assert_eq!(input.term_length, terms(1));
-        assert_eq!(input.prune, Some(AGGRESSIVE_PRUNE));
-        assert_eq!(input.raw_bytes, vec![0]);
-        assert_eq!(
-            RollbackPlan::draw(&input.raw_bytes),
-            RollbackPlan {
-                term_offset: MAX_TERM_OFFSET,
-                peer: 0,
-                confine_peer: false,
-                crash: true,
-                stage_delay: Duration::from_millis(STAGE_DELAYS_MS[STAGE_DELAYS_MS.len() - 1]),
-                down: Duration::ZERO,
-            }
-        );
+        assert_eq!(input.prune, None);
+        assert!(input.raw_bytes.is_empty());
+        let plan = RollbackPlan::draw(&input.raw_bytes);
+        assert!((1..=MAX_TERM_OFFSET).contains(&plan.term_offset));
+        assert!(plan.peer < 3);
+        assert!(STAGE_DELAYS_MS.contains(&(plan.stage_delay.as_millis() as u64)));
+        assert!(plan.down <= DOWN_STEP * u32::from(MAX_DOWN_STEPS));
+        assert_eq!(plan.down.as_millis() % DOWN_STEP.as_millis(), 0);
     }
 
     #[test]
@@ -1343,9 +1344,9 @@ mod tests {
         };
         assert!(message.starts_with("I16 violated:"), "{message}");
 
-        // Pruned + crashing (`empty()` draws `plan.crash == true` and
+        // Pruned + crashing (`pruned_crash()` draws `plan.crash == true` and
         // `prune == Some(AGGRESSIVE_PRUNE)`): only `P`, `O1`, `O2` are watched.
-        let pruned_crash = empty();
+        let pruned_crash = pruned_crash();
         let baseline = run_stateful_rollback_db(pruned_crash.clone());
         assert!(baseline.plan.crash, "{baseline}");
         assert!(

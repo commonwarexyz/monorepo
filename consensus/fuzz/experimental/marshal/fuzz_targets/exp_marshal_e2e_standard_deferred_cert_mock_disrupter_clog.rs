@@ -2,9 +2,9 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use commonware_consensus_fuzz_core::{SimplexCertificateMock, clog::Clogged, ingress};
+    use commonware_consensus_fuzz_core::{SimplexCertificateMock, ingress};
     use commonware_consensus_fuzz_marshal::marshal::{
-        MarshalDisrupterInput, fuzz_marshal_standard_disrupter,
+        FramedCloggedDisrupter, fuzz_marshal_standard_disrupter,
     };
     use libfuzzer_sys::fuzz_target;
 
@@ -16,7 +16,11 @@ mod fuzz {
     // capacity.
     // The disrupter sends no blocks, and the clog layer releases what it holds
     // paced, one message per poll.
-    fuzz_target!(|input: Clogged<MarshalDisrupterInput>| {
-        ingress::checked(|| input.run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>));
+    fuzz_target!(|input: FramedCloggedDisrupter| {
+        ingress::checked(|| {
+            input
+                .into_inner()
+                .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>)
+        });
     });
 }

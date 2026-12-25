@@ -48,6 +48,7 @@ pub mod coding_stack;
 mod compound;
 mod crash;
 pub(crate) mod finalized_log;
+pub(crate) mod framing;
 #[cfg(test)]
 mod golden;
 pub mod gray;
@@ -71,6 +72,11 @@ pub use compound::{
 };
 pub use crash::{
     Crash, Crashed, MAX_ACK_DELAY, MAX_DOWN, MAX_ISOLATE, MAX_START, crashed_with_state,
+};
+pub use framing::{
+    FramedCloggedDisrupter, FramedCloggedTwins, FramedCompoundDisrupter, FramedCrashedDisrupter,
+    FramedMultiEpoch, FramedRingCloggedDisrupter, FramedRingCloggedTwins,
+    FramedRingCompoundDisrupter, FramedSlowedDisrupter,
 };
 pub use gray::{fuzz_marshal_coding_gray_failure, fuzz_marshal_standard_gray_failure};
 pub use hetero::{MARSHAL_HETERO_TAG, MARSHAL_VERIFY_DELAY_TAG, PhaseVerifyDelay, VerifyDelayPlan};

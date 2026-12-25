@@ -16,7 +16,10 @@
 //!   [`wait_post_gst`] races per-node waiters against a separate timer-aware
 //!   window counted from GST. Missing the window returns [`WaitResult::Stalled`]
 //!   so callers run end-of-run safety checks before [`WaitResult::finish`]
-//!   panics with `I16 violated`.
+//!   panics with `I16 violated`. A node that is waited for but not watched
+//!   ([`Watch::unwatched`]) fails nothing, and holds the wait open until at
+//!   most [`SAFETY_TAIL_WINDOW`] or the window after GST, whichever is
+//!   shorter.
 //! - Under [`HealMode::SafetyOnly`], baselines are read immediately, no
 //!   liveness panic can fire, and the skipped reason is recorded explicitly on
 //!   [`super::runner::RunReport`].
@@ -229,6 +232,11 @@ pub enum LivenessSkip {
     EmptyWatchSet,
     /// The run never started (for example, no Twins case).
     SkippedRun,
+    /// The state-sync joiner was still syncing at GST. The target bounds
+    /// neither its block rate nor how long a serving node takes to serve a
+    /// fetch, so no sync settings guarantee the joiner catches up: it is
+    /// waited for, but only the safety invariants judge it.
+    SyncInProgress,
 }
 
 impl fmt::Display for LivenessSkip {
@@ -239,6 +247,7 @@ impl fmt::Display for LivenessSkip {
             Self::DegradedNetwork => f.write_str("degraded-network"),
             Self::EmptyWatchSet => f.write_str("empty-watch-set"),
             Self::SkippedRun => f.write_str("skipped-run"),
+            Self::SyncInProgress => f.write_str("sync-in-progress"),
         }
     }
 }
@@ -256,6 +265,8 @@ pub enum LivenessOutcome {
         /// Simulated duration from GST (`heal.at`) until all watched nodes
         /// satisfied their post-GST target.
         elapsed: Duration,
+        /// Why a node that was waited for was not watched, if one was not.
+        excluded: Option<LivenessSkip>,
     },
     /// Post-GST liveness was not checked for a documented contract reason.
     Skipped(LivenessSkip),
@@ -268,12 +279,17 @@ impl fmt::Display for LivenessOutcome {
                 watched,
                 target,
                 elapsed,
+                excluded,
             } => {
                 write!(
                     f,
-                    "checked(watched={watched},target={target},elapsed_ms={})",
+                    "checked(watched={watched},target={target},elapsed_ms={}",
                     elapsed.as_millis()
-                )
+                )?;
+                if let Some(reason) = excluded {
+                    write!(f, ",excluded={reason}")?;
+                }
+                f.write_str(")")
             }
             Self::Skipped(reason) => write!(f, "skipped({reason})"),
         }
@@ -325,7 +341,8 @@ impl TargetPolicy {
     }
 }
 
-/// One node watched during Phase 2.
+/// One node waited for during Phase 2, watched unless
+/// [`Watch::unwatched`] says why not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Watch {
     /// Participant/engine index.
@@ -334,6 +351,9 @@ pub(super) struct Watch {
     pub(super) baseline: u64,
     /// Applied height this node must reach within the post-GST window.
     pub(super) target: u64,
+    /// Why missing the window does not fail I16, if it does not: the node is
+    /// waited for, but not watched.
+    pub(super) unwatched: Option<LivenessSkip>,
 }
 
 /// Bounded post-GST wait configuration.
@@ -363,7 +383,8 @@ impl Phase<'_> {
 pub(super) struct Heal {
     /// The GST instant (start of the post-GST window).
     pub(super) at: SystemTime,
-    /// Watched eligible nodes with their post-heal baselines and targets.
+    /// Nodes waited for, watched or not, with their post-heal baselines and
+    /// targets.
     pub(super) watches: Vec<Watch>,
     /// Shared target height computed from the post-heal baselines.
     pub(super) target: u64,
@@ -433,6 +454,7 @@ pub(super) async fn end_fault_phase(
             node,
             baseline,
             target,
+            unwatched: None,
         })
         .collect();
 
@@ -477,11 +499,15 @@ impl WaitResult {
 ///
 /// An empty watch set is reported as skipped, never as passed: as
 /// [`LivenessSkip::EmptyWatchSet`] under [`HealMode::Progress`], and with its
-/// own reason under [`HealMode::SafetyOnly`]. Under [`HealMode::Progress`],
-/// missing `phase.deadline()` aborts all
+/// own reason under [`HealMode::SafetyOnly`]; so is a set with no watched
+/// node, with the reason one was not watched. Under [`HealMode::Progress`],
+/// a watched node missing `phase.deadline()` aborts all
 /// unfinished waiters and returns [`WaitResult::Stalled`] so the caller runs
 /// end-of-run safety checks before raising `I16 violated` via
-/// [`WaitResult::finish`]. Under [`HealMode::SafetyOnly`], missing the deadline
+/// [`WaitResult::finish`]. Once every watched node reached its target, nodes
+/// waited for but not watched get until `phase.since + SAFETY_TAIL_WINDOW` or
+/// `phase.deadline()`, whichever comes first, and missing it ends the wait
+/// with [`Outcome::Timeout`]. Under [`HealMode::SafetyOnly`], missing the deadline
 /// aborts all unfinished waiters and returns [`WaitResult::Completed`] with
 /// `(Outcome::Timeout, LivenessOutcome::Skipped(reason))`.
 pub(super) async fn wait_post_gst(
@@ -517,46 +543,67 @@ pub(super) async fn wait_post_gst(
         required_heights,
         scripted_through,
     );
+    // Under Progress, nodes waited for but not watched do not hold the
+    // window: they wait after the watched nodes, up to the shorter tail.
+    let unwatched = |watch: &Watch| phase.mode == HealMode::Progress && watch.unwatched.is_some();
+    let (mut watched, mut others): (Vec<_>, Vec<_>) = waiters
+        .iter_mut()
+        .zip(&heal.watches)
+        .partition(|(_, watch)| !unwatched(watch));
     let reached = select! {
-        _ = join_all(waiters.iter_mut()) => true,
+        _ = join_all(watched.iter_mut().map(|(waiter, _)| &mut **waiter)) => true,
         _ = context.sleep_until(phase.deadline()) => false,
     };
-    if !reached {
+    let elapsed = context
+        .current()
+        .duration_since(phase.since)
+        .unwrap_or(Duration::ZERO);
+    let tail = phase.since + phase.window.min(SAFETY_TAIL_WINDOW);
+    let others_reached = !reached
+        || others.is_empty()
+        || select! {
+            _ = join_all(others.iter_mut().map(|(waiter, _)| &mut **waiter)) => true,
+            _ = context.sleep_until(tail) => false,
+        };
+    let watched: Vec<Watch> = watched.into_iter().map(|(_, watch)| *watch).collect();
+    let excluded = others.iter().find_map(|(_, watch)| watch.unwatched);
+    drop(others);
+    let every_node_reached = reached && others_reached;
+    if !every_node_reached {
         for waiter in waiters {
             waiter.abort();
         }
     }
+    let outcome = if every_node_reached {
+        Outcome::Suffix
+    } else {
+        Outcome::Timeout
+    };
 
     match phase.mode {
         HealMode::SafetyOnly(reason) => WaitResult::Completed {
-            outcome: if reached {
-                Outcome::Suffix
-            } else {
-                Outcome::Timeout
-            },
+            outcome,
             liveness: LivenessOutcome::Skipped(reason),
         },
+        HealMode::Progress if watched.is_empty() => WaitResult::Completed {
+            outcome,
+            liveness: LivenessOutcome::Skipped(excluded.unwrap_or(LivenessSkip::EmptyWatchSet)),
+        },
+        HealMode::Progress if reached => WaitResult::Completed {
+            outcome,
+            liveness: LivenessOutcome::Checked {
+                watched: watched.len(),
+                target: heal.target,
+                elapsed,
+                excluded,
+            },
+        },
         HealMode::Progress => {
-            if reached {
-                let elapsed = context
-                    .current()
-                    .duration_since(phase.since)
-                    .unwrap_or(Duration::ZERO);
-                return WaitResult::Completed {
-                    outcome: Outcome::Suffix,
-                    liveness: LivenessOutcome::Checked {
-                        watched: heal.watches.len(),
-                        target: heal.target,
-                        elapsed,
-                    },
-                };
-            }
-            let current: Vec<u64> = heal
-                .watches
+            let current: Vec<u64> = watched
                 .iter()
                 .map(|watch| observations[watch.node].max_applied())
                 .collect();
-            WaitResult::Stalled(format_stall(phase, &heal.watches, &current, &extra_state()))
+            WaitResult::Stalled(format_stall(phase, &watched, &current, &extra_state()))
         }
     }
 }
@@ -687,6 +734,7 @@ mod tests {
                     node: 0,
                     baseline: 0,
                     target: 1,
+                    unwatched: None,
                 }],
                 target: 1,
             };
@@ -729,6 +777,7 @@ mod tests {
                     node: 0,
                     baseline: 2,
                     target: 3,
+                    unwatched: None,
                 }],
                 target: 3,
             };
@@ -750,5 +799,108 @@ mod tests {
             .downcast_ref::<String>()
             .expect("I16 panics with a formatted message");
         assert_eq!(message, expected);
+    }
+
+    /// A node that is waited for but not watched fails nothing: it holds the
+    /// wait open until the safety-only tail or the window, whichever is
+    /// shorter, and the run records why it was not watched. A watched node
+    /// still fails at its deadline, and a set with no watched node is
+    /// skipped with the reason.
+    #[test]
+    fn unwatched_nodes_wait_up_to_the_safety_tail_and_fail_nothing() {
+        let watch = |node, target, unwatched| Watch {
+            node,
+            baseline: 0,
+            target,
+            unwatched,
+        };
+        let run = |watches: Vec<Watch>, window| {
+            deterministic::Runner::default().start(|context| async move {
+                let observations = [EngineObservations::new(), EngineObservations::new()];
+                let phase = Phase {
+                    failure: NO_PROGRESS_AFTER_GST,
+                    name: "state-sync-post-gst",
+                    since: context.current(),
+                    window,
+                    mode: HealMode::Progress,
+                };
+                let heal = Heal {
+                    at: phase.since,
+                    watches,
+                    target: 5,
+                };
+                let wait = wait_post_gst(
+                    &context,
+                    &phase,
+                    &heal,
+                    &observations,
+                    0,
+                    View::zero(),
+                    String::new,
+                )
+                .await;
+                (wait, context.current().duration_since(phase.since).unwrap())
+            })
+        };
+        let reached = watch(0, 0, None);
+        let syncing = watch(1, 5, Some(LivenessSkip::SyncInProgress));
+
+        for (window, waited) in [
+            (Duration::from_secs(50), SAFETY_TAIL_WINDOW),
+            (Duration::from_millis(50), Duration::from_millis(50)),
+        ] {
+            let (wait, elapsed) = run(vec![reached, syncing], window);
+            assert_eq!(elapsed, waited);
+            assert!(
+                matches!(
+                    wait,
+                    WaitResult::Completed {
+                        outcome: Outcome::Timeout,
+                        liveness: LivenessOutcome::Checked {
+                            watched: 1,
+                            target: 5,
+                            excluded: Some(LivenessSkip::SyncInProgress),
+                            ..
+                        },
+                    }
+                ),
+                "{wait:?}"
+            );
+        }
+
+        let (wait, _) = run(vec![reached, watch(1, 5, None)], Duration::from_millis(50));
+        let WaitResult::Stalled(message) = wait else {
+            panic!("a watched node past its deadline stalls: {wait:?}");
+        };
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+
+        let (wait, _) = run(vec![syncing], Duration::from_millis(50));
+        assert_eq!(
+            wait,
+            WaitResult::Completed {
+                outcome: Outcome::Timeout,
+                liveness: LivenessOutcome::Skipped(LivenessSkip::SyncInProgress),
+            }
+        );
+    }
+
+    /// The run record names why a node was not watched, and is unchanged
+    /// when every node was.
+    #[test]
+    fn checked_record_names_the_excluded_reason() {
+        let checked = |excluded| LivenessOutcome::Checked {
+            watched: 3,
+            target: 57,
+            elapsed: Duration::from_millis(201),
+            excluded,
+        };
+        assert_eq!(
+            checked(None).to_string(),
+            "checked(watched=3,target=57,elapsed_ms=201)"
+        );
+        assert_eq!(
+            checked(Some(LivenessSkip::SyncInProgress)).to_string(),
+            "checked(watched=3,target=57,elapsed_ms=201,excluded=sync-in-progress)"
+        );
     }
 }

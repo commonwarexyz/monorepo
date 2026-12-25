@@ -875,8 +875,8 @@ mod tests {
             "PIPELINE_TAG must decorrelate the stream: only {differs_from_untagged}/256 differed"
         );
 
-        // Short inputs whose tape is the fallback `[0]` still reach every
-        // handoff decision and lookahead value across real decoded knob tuples.
+        // A fixed one-byte tape `[0]` still reaches every handoff decision and
+        // lookahead value across knob tuples: the knobs alone vary the stream.
         use super::super::input::{PruneControls, StatefulRestartsFuzzInput};
         let mut short_handoffs = BTreeSet::new();
         let mut short_lookaheads = BTreeSet::new();
@@ -912,12 +912,12 @@ mod tests {
         assert_eq!(
             short_handoffs,
             BTreeSet::from(["wait", "stage", "vote"]),
-            "short inputs with `[0]` tape must reach every handoff decision"
+            "a fixed `[0]` tape must reach every handoff decision"
         );
         assert_eq!(
             short_lookaheads,
             (0..=u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG).collect(),
-            "short inputs with `[0]` tape must reach every optimistic lookahead value"
+            "a fixed `[0]` tape must reach every optimistic lookahead value"
         );
 
         assert_eq!(
