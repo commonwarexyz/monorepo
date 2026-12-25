@@ -106,6 +106,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch"
+path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow"
 path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow.rs"
 test = false

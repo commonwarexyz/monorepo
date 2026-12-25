@@ -369,6 +369,8 @@ where
             prune: None,
             sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
+            #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+            epochs: None,
         },
         primary_channels,
     ));
@@ -397,6 +399,8 @@ where
             prune: None,
             sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
+            #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+            epochs: None,
         },
         secondary_channels,
     ));

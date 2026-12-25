@@ -20,10 +20,7 @@
 //! proposal, and verification on the consensus side of the boundary; the
 //! stateful actor, which is the system under test, is reached exactly as before.
 
-use super::{
-    Ctx, Digest, EPOCH_LENGTH, PublicKey, Scheme, app::Block, backend::Runtime,
-    stack::ChannelReceiver,
-};
+use super::{Ctx, Digest, PublicKey, Scheme, app::Block, backend::Runtime, stack::ChannelReceiver};
 use commonware_actor::Feedback;
 use commonware_codec::Read;
 use commonware_consensus::{
@@ -37,7 +34,7 @@ use commonware_consensus::{
         },
         types::Activity,
     },
-    types::{Epoch, View},
+    types::{Epoch, FixedEpocher, View},
 };
 use commonware_cryptography::{Digest as DigestTrait, Digested, certificate::ConstantProvider};
 use commonware_p2p::{Sender as SenderTrait, simulated::Oracle};
@@ -93,13 +90,15 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
         channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
     ) -> Self::Buffer;
 
-    /// Wrap the erased stateful mailbox into the Simplex automaton, relay, and reporter.
+    /// Wrap the erased stateful mailbox into the Simplex automaton, relay, and
+    /// reporter, which place heights in epochs by `epocher`.
     fn automaton(
         context: Runtime,
         application: ErasedApplication<Self>,
         marshal: MarshalMailbox<Scheme, Self::Variant>,
         buffer: Self::Buffer,
         provider: Provider,
+        epocher: FixedEpocher,
     ) -> Self::Automaton;
 
     /// Codec configuration for decoding dissemination messages off the wire.
@@ -282,11 +281,6 @@ where
     }
 }
 
-/// The epocher every marshal wrapper is built with: one epoch spans the run.
-fn epocher() -> commonware_consensus::types::FixedEpocher {
-    commonware_consensus::types::FixedEpocher::new(EPOCH_LENGTH)
-}
-
 #[cfg(any(
     test,
     feature = "stateful-cert-mock-restarts",
@@ -325,13 +319,8 @@ mod standard {
         type Payload = Digest;
         type Variant = StandardVariant<Block<Self>>;
         type Buffer = buffered::Mailbox<PublicKey, Block<Self>>;
-        type Automaton = Deferred<
-            Runtime,
-            Scheme,
-            ErasedApplication<Self>,
-            Block<Self>,
-            commonware_consensus::types::FixedEpocher,
-        >;
+        type Automaton =
+            Deferred<Runtime, Scheme, ErasedApplication<Self>, Block<Self>, FixedEpocher>;
         type Wire = Block<Self>;
 
         fn genesis_parent() -> Self::Payload {
@@ -380,8 +369,9 @@ mod standard {
             marshal: MarshalMailbox<Scheme, Self::Variant>,
             _buffer: Self::Buffer,
             _provider: Provider,
+            epocher: FixedEpocher,
         ) -> Self::Automaton {
-            Deferred::new(context, application, marshal, epocher())
+            Deferred::new(context, application, marshal, epocher)
         }
 
         fn wire_cfg() -> <Self::Wire as Read>::Cfg {}
@@ -451,7 +441,7 @@ mod coding {
             Sha256,
             Provider,
             Sequential,
-            commonware_consensus::types::FixedEpocher,
+            FixedEpocher,
         >;
         type Wire = Shard<Block<Self>, Erasure, Sha256>;
 
@@ -517,6 +507,7 @@ mod coding {
             marshal: MarshalMailbox<Scheme, Self::Variant>,
             buffer: Self::Buffer,
             provider: Provider,
+            epocher: FixedEpocher,
         ) -> Self::Automaton {
             Marshaled::new(
                 context,
@@ -526,7 +517,7 @@ mod coding {
                     shards: buffer,
                     verifier_provider: provider,
                     strategy: Sequential,
-                    epocher: epocher(),
+                    epocher,
                 },
             )
         }

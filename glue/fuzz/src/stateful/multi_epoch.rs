@@ -1,0 +1,1496 @@
+//! The multi-epoch driver: the restart cluster of four correct identities over
+//! the `any` backend, with short epochs, crossing one to three epoch
+//! boundaries under paced restarts, clogs, slow links and periodic pruning.
+//!
+//! Every node runs the standard marshal over a scheme for each epoch
+//! `0..=MAX_EPOCHS`, all over the same four identities and one signing ledger,
+//! each under its own namespace ([`epoch_namespace`]), so a certificate of one
+//! epoch never verifies under the scheme of another. The round-robin elector
+//! shifts the leader order by one participant per epoch. Each node's engine
+//! runs an epoch orchestrator ([`orchestrate`]) in place of one Simplex engine:
+//! - the vote, certificate and resolver channels are split by a [`Muxer`] into
+//!   one subchannel per epoch. A vote or certificate that arrives on the
+//!   subchannel of a later epoch (up to `MAX_EPOCHS`) hints marshal at the last
+//!   height of the current epoch, naming its sender;
+//! - on every start the orchestrator enters the epoch of the height after
+//!   marshal's processed one. The engine of an epoch above zero starts from the
+//!   block at the last height of the epoch before, read from marshal, or from
+//!   the boundary payload the node recorded when it crossed, which survives its
+//!   restarts;
+//! - marshal's delivery of the last height of the current epoch is held
+//!   unacknowledged ([`Boundary`]) while the orchestrator checks the
+//!   finalizations marshal serves for the epoch's heights (I19), records the
+//!   boundary payload, stops the epoch's engine and starts the next epoch's,
+//!   each with its own journal partition; then it acknowledges the boundary.
+//!   Until then marshal's processed height stays below the boundary, so
+//!   neither pruning nor a restart passes it before the node entered the next
+//!   epoch.
+//!
+//! The run requires every node to apply the [`target_height`] of the input,
+//! the `post_boundary_blocks`-th height of epoch `boundaries`. Post-GST
+//! liveness (I16) is checked as on the clogged database-adapter target: when
+//! pruning is off and no clog or slow link is armed. Every node below the last
+//! height of epoch [`MAX_EPOCHS`] must then apply at least that target and one
+//! height past the highest any node applied before GST, capped at that last
+//! height, within the window of [`liveness::multi_epoch_post_gst_window`] for
+//! the height it must reach. Such a run whose post-GST wait completed also
+//! requires every node to have entered every epoch up to `boundaries` (I18).
+
+use super::{
+    MAX_TERM_LENGTH, NUM_IDENTITIES, PublicKey, Scheme,
+    app::Block,
+    backend::Any,
+    input::{MAX_RAW_BYTES, PruneControls, tape},
+    invariants::EngineObservations,
+    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, WaitResult},
+    marshal::{Marshal, Standard},
+    net_faults::{self, NetFaults, NetFaultsReport},
+    runner::{self, CorrectEngine, NodeConfig, Reportable, RunReport},
+    stack::{PipelineConfig, SimplexConfig, round_robin, start_simplex},
+    trace_oracle, yielding_sync,
+};
+use arbitrary::{Arbitrary, Unstructured};
+use bytes::Bytes;
+use commonware_actor::Feedback;
+use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_consensus::{
+    Epochable as _, Heightable as _, Reporter,
+    simplex::marshal::{
+        Update,
+        core::{Mailbox as MarshalMailbox, Variant},
+    },
+    types::{Epoch, Epocher as _, FixedEpocher, Height, TermLength, View},
+};
+use commonware_consensus_fuzz_core::{clog::ClogPlan, ingress::Sample, slow::SlowPlan};
+use commonware_cryptography::certificate::{Scoped, mocks::Shared};
+use commonware_macros::select;
+use commonware_p2p::{
+    Manager as _, Message, Receiver as ReceiverTrait, Sender as SenderTrait,
+    simulated::Oracle,
+    utils::mux::{Builder as _, Muxer},
+};
+use commonware_parallel::Sequential;
+use commonware_runtime::{
+    Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    telemetry::traces::collector::TraceStorage,
+};
+use commonware_utils::{
+    FuzzRng, NZU32, NZU64, Participant, TryCollect as _,
+    acknowledgement::{Acknowledgement as _, Exact},
+    channel::mpsc,
+    ordered::Set,
+    sync::Mutex,
+    test_rng,
+    vec::NonEmptyVec,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+/// The highest epoch a node holds a scheme for. A target height lies in epoch
+/// 3 at most; epoch 4 is the headroom a cluster may enter past it.
+pub const MAX_EPOCHS: u64 = 4;
+/// The fewest heights per epoch.
+pub const MIN_EPOCH_LENGTH: u8 = 2;
+/// The most heights per epoch.
+pub const MAX_EPOCH_LENGTH: u8 = 4;
+/// The most epoch boundaries a run must cross.
+pub const MAX_BOUNDARIES: u8 = 3;
+/// The largest restart schedule a run may draw.
+pub const MAX_RESTARTS: u8 = 3;
+/// The start of every epoch's namespace; the epoch's number follows it.
+const NAMESPACE_PREFIX: &str = "_COMMONWARE_GLUE_FUZZ_MULTI_EPOCH_E";
+/// Label this driver reports under.
+const TARGET: &str = "glue-stateful-multi-epoch";
+/// How often a run reads the epochs every node entered while it waits for
+/// them.
+const ENTRY_POLL: Duration = Duration::from_millis(10);
+/// How long a run whose post-GST wait completed waits for every orchestrator
+/// to start the engine of the target's epoch: a node can apply heights past a
+/// boundary before its orchestrator releases it.
+const ENTRY_WINDOW: Duration = Duration::from_secs(5);
+
+/// The namespace of `epoch`'s schemes.
+pub fn epoch_namespace(epoch: Epoch) -> Vec<u8> {
+    format!("{NAMESPACE_PREFIX}{}", epoch.get()).into_bytes()
+}
+
+/// The `post_boundary_blocks`-th height of epoch `boundaries` with epochs of
+/// `epoch_length` heights: epoch `e` spans heights `e * epoch_length` to
+/// `(e + 1) * epoch_length - 1`, height 0 being genesis.
+pub const fn target_height(epoch_length: u8, boundaries: u8, post_boundary_blocks: u8) -> u64 {
+    (boundaries as u64 * epoch_length as u64 + post_boundary_blocks as u64).saturating_sub(1)
+}
+
+/// One run of the multi-epoch target.
+#[derive(Clone)]
+pub struct StatefulMultiEpochFuzzInput {
+    /// Heights per epoch: `MIN_EPOCH_LENGTH..=MAX_EPOCH_LENGTH`.
+    pub epoch_length: u8,
+    /// Epoch boundaries to cross: `1..=MAX_BOUNDARIES`.
+    pub boundaries: u8,
+    /// Heights to apply in the last epoch: `1..=epoch_length`.
+    pub post_boundary_blocks: u8,
+    /// Leader term length.
+    pub term_length: TermLength,
+    /// Scheduled crash/restart events over the correct identities:
+    /// `0..=MAX_RESTARTS`.
+    pub restarts: u8,
+    /// Periodic marshal and QMDB pruning, or none.
+    pub prune: Option<PruneControls>,
+    /// Whether the run keeps the clogs and slow links its bytes draw; a run
+    /// without them checks I16 when it does not prune.
+    pub network_faults: bool,
+    /// Byte tape seeding the deterministic runtime, the restart schedule and
+    /// the pipeline configuration: the whole input.
+    pub raw_bytes: Vec<u8>,
+}
+
+impl StatefulMultiEpochFuzzInput {
+    /// The height every node must apply.
+    pub const fn target_height(&self) -> u64 {
+        target_height(
+            self.epoch_length,
+            self.boundaries,
+            self.post_boundary_blocks,
+        )
+    }
+
+    /// The last height of epoch `MAX_EPOCHS`, above which no node holds a
+    /// scheme.
+    pub const fn ceiling_height(&self) -> u64 {
+        let epoch_length = if self.epoch_length == 0 {
+            1
+        } else {
+            self.epoch_length as u64
+        };
+        (MAX_EPOCHS + 1) * epoch_length - 1
+    }
+
+    /// The epocher of the run.
+    pub fn epocher(&self) -> FixedEpocher {
+        FixedEpocher::new(NZU64!(u64::from(self.epoch_length.max(1))))
+    }
+
+    /// Deterministic per-run pipeline configuration seeded from this input's
+    /// decoded controls and byte tape.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        let (prune, maintenance, marshal, qmdb) = self.prune.map_or((0, 0, 0, 0), |prune| {
+            (
+                1,
+                prune.maintenance_interval,
+                prune.retained_marshal_blocks,
+                prune.retained_qmdb_blocks,
+            )
+        });
+        let knobs = [
+            self.epoch_length,
+            self.boundaries,
+            self.post_boundary_blocks,
+            self.term_length.get() as u8,
+            self.restarts,
+            prune,
+            maintenance,
+            marshal,
+            qmdb,
+        ];
+        PipelineConfig::draw(&knobs, &self.raw_bytes, self.term_length)
+    }
+}
+
+impl fmt::Debug for StatefulMultiEpochFuzzInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatefulMultiEpochFuzzInput")
+            .field("epoch_length", &self.epoch_length)
+            .field("boundaries", &self.boundaries)
+            .field("post_boundary_blocks", &self.post_boundary_blocks)
+            .field("term_length", &self.term_length)
+            .field("restarts", &self.restarts)
+            .field("prune", &self.prune)
+            .field("network_faults", &self.network_faults)
+            .field("raw_bytes_len", &self.raw_bytes.len())
+            .finish()
+    }
+}
+
+impl Arbitrary<'_> for StatefulMultiEpochFuzzInput {
+    /// The knobs come first, packed into two bytes so that every one-byte
+    /// input already varies the faults: the first byte picks `epoch_length`,
+    /// `boundaries`, `restarts`, whether to prune and `network_faults`; the
+    /// second picks `post_boundary_blocks` and `term_length`. Each knob is at
+    /// its smallest on exhausted bytes, so the empty input runs two heights per
+    /// epoch across one boundary to height 2, single-view terms, no restart, no
+    /// pruning and no network fault. The prune controls follow when pruning is
+    /// on. The tape is the whole input, so short inputs still seed different
+    /// schedules.
+    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        let whole = u
+            .peek_bytes(u.len().min(MAX_RAW_BYTES))
+            .unwrap_or_default()
+            .to_vec();
+        let mut shape = u32::from(u.arbitrary::<u8>()?);
+        let mut pace = u32::from(u.arbitrary::<u8>()?);
+        let digit = |byte: &mut u32, radix: u32| {
+            let value = *byte % radix;
+            *byte /= radix;
+            value
+        };
+        let lengths = u32::from(MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH) + 1;
+        let epoch_length = MIN_EPOCH_LENGTH + narrow(digit(&mut shape, lengths));
+        let boundaries = 1 + narrow(digit(&mut shape, u32::from(MAX_BOUNDARIES)));
+        let restarts = narrow(digit(&mut shape, u32::from(MAX_RESTARTS) + 1));
+        let pruned = digit(&mut shape, 2) == 1;
+        let network_faults = digit(&mut shape, 2) == 1;
+        let post_boundary_blocks = 1 + narrow(digit(&mut pace, u32::from(epoch_length)));
+        let term = 1 + digit(&mut pace, MAX_TERM_LENGTH);
+        let term_length = TermLength::new(NZU32!(term));
+        let prune = if pruned { Some(u.arbitrary()?) } else { None };
+        let rest = tape(u)?;
+        Ok(Self {
+            epoch_length,
+            boundaries,
+            post_boundary_blocks,
+            term_length,
+            restarts,
+            prune,
+            network_faults,
+            raw_bytes: if whole.is_empty() { rest } else { whole },
+        })
+    }
+}
+
+/// A packed knob digit, which is below 256.
+fn narrow(digit: u32) -> u8 {
+    u8::try_from(digit).expect("a knob digit fits in a byte")
+}
+
+/// The input of `stateful_cert_mock_multi_epoch`: the multi-epoch input with
+/// the clogs and slow links of its run.
+pub type StatefulMultiEpochClogFuzzInput = NetFaults<StatefulMultiEpochFuzzInput>;
+
+/// One node's epochs: its scheme of every epoch, the epocher, and what
+/// survives its restarts (the boundary payloads it recorded, the epochs it
+/// entered, the engines it started from a recorded boundary payload, and the
+/// finalizations it checked under I19).
+#[derive(Clone)]
+pub(super) struct Epochs {
+    epocher: FixedEpocher,
+    schemes: Arc<[Arc<Scheme>]>,
+    participants: Set<PublicKey>,
+    anchors: Arc<Mutex<BTreeMap<Epoch, Bytes>>>,
+    entered: Arc<Mutex<BTreeSet<Epoch>>>,
+    anchor_floors: Arc<AtomicUsize>,
+    certificates: Arc<AtomicUsize>,
+}
+
+impl Epochs {
+    fn new(epocher: FixedEpocher, schemes: Vec<Scheme>, participants: Set<PublicKey>) -> Self {
+        Self {
+            epocher,
+            schemes: schemes.into_iter().map(Arc::new).collect(),
+            participants,
+            anchors: Arc::default(),
+            entered: Arc::default(),
+            anchor_floors: Arc::default(),
+            certificates: Arc::default(),
+        }
+    }
+
+    /// The scheme of epoch `e` at index `e`.
+    pub(super) fn schemes(&self) -> Arc<[Arc<Scheme>]> {
+        self.schemes.clone()
+    }
+
+    /// The epocher of the run.
+    pub(super) fn epocher(&self) -> FixedEpocher {
+        self.epocher.clone()
+    }
+
+    fn scheme(&self, epoch: Epoch) -> Option<Arc<Scheme>> {
+        self.schemes
+            .get(usize::try_from(epoch.get()).ok()?)
+            .cloned()
+    }
+
+    fn last(&self, epoch: Epoch) -> Height {
+        self.epocher
+            .last(epoch)
+            .expect("the epocher covers every epoch")
+    }
+
+    fn enter(&self, epoch: Epoch) {
+        #[cfg(test)]
+        if seams::forgotten() == Some(epoch) {
+            return;
+        }
+        self.entered.lock().insert(epoch);
+    }
+
+    /// Every epoch this node entered.
+    fn entered(&self) -> BTreeSet<Epoch> {
+        self.entered.lock().clone()
+    }
+}
+
+/// What [`Boundary`] hands the orchestrator: the epoch whose last height
+/// marshal delivered, and that delivery's acknowledgement.
+pub(super) type Delivery = (Epoch, Exact);
+
+/// The marshal reporter that holds a node's boundaries: it acknowledges every
+/// delivered block at once except the last height of an epoch below
+/// [`MAX_EPOCHS`], whose acknowledgement it hands to the orchestrator.
+pub(super) struct Boundary<M> {
+    epocher: FixedEpocher,
+    sender: mpsc::UnboundedSender<Delivery>,
+    _marshal: PhantomData<fn() -> M>,
+}
+
+impl<M> Boundary<M> {
+    /// A reporter over the epochs of `epochs`, and the orchestrator's end of
+    /// its deliveries.
+    pub(super) fn channel(epochs: &Epochs) -> (Self, mpsc::UnboundedReceiver<Delivery>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (
+            Self {
+                epocher: epochs.epocher(),
+                sender,
+                _marshal: PhantomData,
+            },
+            receiver,
+        )
+    }
+}
+
+impl<M> Clone for Boundary<M> {
+    fn clone(&self) -> Self {
+        Self {
+            epocher: self.epocher.clone(),
+            sender: self.sender.clone(),
+            _marshal: PhantomData,
+        }
+    }
+}
+
+impl<M: Marshal> Reporter for Boundary<M> {
+    type Activity = Update<Block<M>>;
+
+    fn report(&mut self, update: Self::Activity) -> Feedback {
+        if let Update::Block(block, ack) = update {
+            let info = self
+                .epocher
+                .containing(block.height())
+                .expect("the epocher covers every height");
+            if block.height() != info.last() || info.epoch().get() >= MAX_EPOCHS {
+                ack.acknowledge();
+            } else if self.sender.send((info.epoch(), ack)).is_err() {
+                return Feedback::Closed;
+            }
+        }
+        Feedback::Ok
+    }
+}
+
+/// What the orchestrator drives: the elector, the automaton every epoch's
+/// engine shares, the node's marshal and the boundaries it delivers, the
+/// genesis payload, and the node's journal prefix and page cache.
+pub(super) struct Consensus<M: Marshal, EC> {
+    pub(super) elector: EC,
+    pub(super) automaton: M::Automaton,
+    pub(super) marshal: MarshalMailbox<Scheme, M::Variant>,
+    pub(super) boundaries: mpsc::UnboundedReceiver<Delivery>,
+    pub(super) genesis: M::Payload,
+    pub(super) partition_prefix: String,
+    pub(super) page_cache: CacheRef,
+}
+
+/// The epoch orchestrator of one start of a node (see the module
+/// documentation). It runs until the node is crashed.
+pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
+    context: deterministic::Context,
+    oracle: Oracle<PublicKey, deterministic::Context>,
+    identity: PublicKey,
+    epochs: Epochs,
+    consensus: Consensus<M, EC>,
+    channels: (
+        (VS, impl ReceiverTrait<Name = PublicKey>),
+        (CS, impl ReceiverTrait<Name = PublicKey>),
+        (RS, impl ReceiverTrait<Name = PublicKey>),
+    ),
+) where
+    M: Marshal,
+    EC: super::stack::ElectorConfig,
+    VS: SenderTrait<Name = PublicKey>,
+    CS: SenderTrait<Name = PublicKey>,
+    RS: SenderTrait<Name = PublicKey>,
+{
+    let (vote, certificate, resolver) = channels;
+    let (mux, mut votes, mut vote_backup) =
+        Muxer::builder(context.child("vote_mux"), vote.0, vote.1)
+            .with_backup()
+            .build();
+    mux.start();
+    let (mux, mut certificates, mut certificate_backup) = Muxer::builder(
+        context.child("certificate_mux"),
+        certificate.0,
+        certificate.1,
+    )
+    .with_backup()
+    .build();
+    mux.start();
+    let (mux, mut resolvers) = Muxer::new(context.child("resolver_mux"), resolver.0, resolver.1);
+    mux.start();
+
+    let marshal = consensus.marshal.clone();
+    let mut boundaries = consensus.boundaries;
+    let next = marshal
+        .get_processed()
+        .await
+        .map_or(Height::zero(), |processed| processed.height().next());
+    let mut epoch = epochs
+        .epocher
+        .containing(next)
+        .expect("the epocher covers every height")
+        .epoch();
+    if epoch.get() > MAX_EPOCHS {
+        epoch = Epoch::new(MAX_EPOCHS);
+    }
+    let mut held: Option<Exact> = None;
+    loop {
+        let floor = floor::<M>(&marshal, &epochs, epoch, consensus.genesis).await;
+        let _ = oracle
+            .manager()
+            .track(epoch.get(), epochs.participants.clone());
+        let subchannel = epoch.get();
+        let vote = votes.register(subchannel).await.expect("vote muxer runs");
+        let certificate = certificates
+            .register(subchannel)
+            .await
+            .expect("certificate muxer runs");
+        let resolver = resolvers
+            .register(subchannel)
+            .await
+            .expect("resolver muxer runs");
+        let scheme = epochs
+            .scheme(epoch)
+            .expect("a node holds a scheme for every epoch");
+        let engine = start_simplex::<M, EC>(
+            yielding_sync::YieldingSyncContext::new(
+                context.child("engine").with_attribute("epoch", epoch),
+                yielding_sync::turns(),
+            ),
+            &oracle,
+            identity.clone(),
+            SimplexConfig {
+                scheme: Scheme::clone(&scheme),
+                elector: consensus.elector.clone(),
+                automaton: consensus.automaton.clone(),
+                partition: format!("{}-simplex-e{}", consensus.partition_prefix, epoch.get()),
+                epoch,
+                floor,
+                page_cache: consensus.page_cache.clone(),
+            },
+            vote,
+            certificate,
+            resolver,
+        );
+        epochs.enter(epoch);
+        // The boundary of the epoch before stays unprocessed until this
+        // epoch's engine runs.
+        if let Some(ack) = held.take() {
+            ack.acknowledge();
+        }
+
+        // The last epoch with a scheme has no successor: [`Boundary`]
+        // acknowledges its heights itself, and its engine runs on.
+        let ack = loop {
+            select! {
+                delivery = boundaries.recv() => {
+                    let Some((closed, ack)) = delivery else {
+                        // Marshal stopped: the node is being crashed.
+                        return;
+                    };
+                    assert_eq!(
+                        closed, epoch,
+                        "marshal delivers the boundary of the epoch the node is in",
+                    );
+                    break ack;
+                },
+                message = vote_backup.recv() => hint(&marshal, &epochs, epoch, message),
+                message = certificate_backup.recv() => hint(&marshal, &epochs, epoch, message),
+            }
+        };
+        #[cfg(test)]
+        if let Some(stall) = seams::take_handoff_stall() {
+            context.sleep(stall).await;
+        }
+        check_epoch_certificates::<M>(&marshal, &epochs, epoch, &identity).await;
+        let block = marshal
+            .get_block(epochs.last(epoch))
+            .await
+            .expect("marshal keeps a delivered boundary block until the node acknowledges it");
+        let next = epoch.next();
+        epochs
+            .anchors
+            .lock()
+            .insert(next, M::Variant::commitment(&block).encode());
+        engine.abort();
+        let _ = engine.await;
+        held = Some(ack);
+        epoch = next;
+    }
+}
+
+/// The payload `epoch`'s engine starts from: `genesis` for epoch 0; otherwise
+/// the block at the last height of the epoch before, as marshal serves it, or
+/// the boundary payload the node recorded when it crossed.
+async fn floor<M: Marshal>(
+    marshal: &MarshalMailbox<Scheme, M::Variant>,
+    epochs: &Epochs,
+    epoch: Epoch,
+    genesis: M::Payload,
+) -> M::Payload {
+    let Some(previous) = epoch.previous() else {
+        return genesis;
+    };
+    #[cfg(test)]
+    let from_marshal = !seams::anchors_only();
+    #[cfg(not(test))]
+    let from_marshal = true;
+    if from_marshal && let Some(block) = marshal.get_block(epochs.last(previous)).await {
+        let payload = M::Variant::commitment(&block);
+        epochs
+            .anchors
+            .lock()
+            .entry(epoch)
+            .or_insert_with(|| payload.encode());
+        return payload;
+    }
+    epochs.anchor_floors.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    if seams::anchors_lost() {
+        epochs.anchors.lock().clear();
+    }
+    let anchor = epochs
+        .anchors
+        .lock()
+        .get(&epoch)
+        .cloned()
+        .expect("a node records the boundary payload before it enters the next epoch");
+    M::Payload::decode(anchor).expect("a recorded boundary payload decodes")
+}
+
+/// Hints marshal at the last height of `epoch` when a backup message came on
+/// the subchannel of a later epoch that has a scheme.
+fn hint<V: Variant>(
+    marshal: &MarshalMailbox<Scheme, V>,
+    epochs: &Epochs,
+    epoch: Epoch,
+    message: Option<(u64, Message<PublicKey>)>,
+) {
+    let Some((subchannel, (from, _))) = message else {
+        return;
+    };
+    if subchannel > epoch.get() && subchannel <= MAX_EPOCHS {
+        marshal.hint_finalized(epochs.last(epoch), NonEmptyVec::new(from));
+    }
+}
+
+/// I19: every finalization `marshal` of `identity` serves for a height of
+/// `epoch` is of that epoch, verifies under the epoch's scheme and under no
+/// adjacent epoch's. A height whose finalization marshal no longer serves
+/// (pruned, or finalized only by a descendant) is skipped.
+async fn check_epoch_certificates<M: Marshal>(
+    marshal: &MarshalMailbox<Scheme, M::Variant>,
+    epochs: &Epochs,
+    epoch: Epoch,
+    identity: &PublicKey,
+) {
+    let first = epochs
+        .epocher
+        .first(epoch)
+        .expect("the epocher covers every epoch");
+    let last = epochs.last(epoch);
+    let verifies =
+        |finalization: &commonware_consensus::simplex::types::Finalization<Scheme, M::Payload>,
+         epoch: Epoch| {
+            epochs.scheme(epoch).is_some_and(|scheme| {
+                finalization.verify(&mut test_rng(), &Scoped::full(scheme), &Sequential)
+            })
+        };
+    for height in first.get().max(1)..=last.get() {
+        let Some(finalization) = marshal.get_finalization(Height::new(height)).await else {
+            continue;
+        };
+        assert_eq!(
+            finalization.epoch(),
+            epoch,
+            "I19 violated: the marshal of {identity} serves a finalization of epoch {} at \
+             height {height}, which is in epoch {epoch}",
+            finalization.epoch(),
+        );
+        assert!(
+            verifies(&finalization, epoch),
+            "I19 violated: the marshal of {identity} serves a finalization at height {height} \
+             that does not verify under the scheme of epoch {epoch}",
+        );
+        for adjacent in [epoch.previous(), Some(epoch.next())].into_iter().flatten() {
+            assert!(
+                !verifies(&finalization, adjacent),
+                "I19 violated: the marshal of {identity} serves a finalization of epoch {epoch} \
+                 at height {height} that verifies under the scheme of epoch {adjacent}",
+            );
+        }
+        epochs.certificates.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The schemes of `participants` for every epoch `0..=MAX_EPOCHS`, by
+/// participant and then epoch, recording into one ledger.
+fn epoch_schemes(participants: &[PublicKey], shared_namespace: bool) -> Vec<Vec<Scheme>> {
+    let set: Set<PublicKey> = participants
+        .iter()
+        .cloned()
+        .try_collect()
+        .expect("participants are unique");
+    let shared = Shared::default();
+    let by_epoch: Vec<Vec<Scheme>> = (0..=MAX_EPOCHS)
+        .map(|epoch| {
+            let namespace = if shared_namespace {
+                epoch_namespace(Epoch::zero())
+            } else {
+                epoch_namespace(Epoch::new(epoch))
+            };
+            (0..participants.len())
+                .map(|index| {
+                    Scheme::signer(
+                        &namespace,
+                        set.clone(),
+                        Participant::new(u32::try_from(index).expect("committee size fits in u32")),
+                        shared.clone(),
+                    )
+                    .expect("every index is a participant")
+                })
+                .collect()
+        })
+        .collect();
+    (0..participants.len())
+        .map(|index| {
+            by_epoch
+                .iter()
+                .map(|schemes| schemes[index].clone())
+                .collect()
+        })
+        .collect()
+}
+
+/// What a run of the multi-epoch target measured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiEpochReport {
+    /// What the cluster's checks compared, with the clogs and slow links.
+    pub faults: NetFaultsReport,
+    /// The height every node had to apply.
+    pub target: u64,
+    /// The highest epoch each node entered, by engine.
+    pub epochs: Vec<(usize, Epoch)>,
+    /// Engines started from a recorded boundary payload, marshal no longer
+    /// serving the boundary block.
+    pub anchor_floors: usize,
+    /// Finalizations checked under I19.
+    pub certificates: usize,
+}
+
+impl MultiEpochReport {
+    /// The lowest epoch every node entered.
+    pub fn lowest_epoch(&self) -> Epoch {
+        self.epochs
+            .iter()
+            .map(|(_, epoch)| *epoch)
+            .min()
+            .unwrap_or(Epoch::zero())
+    }
+}
+
+impl fmt::Display for MultiEpochReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} target={} epochs={:?} anchor_floors={} epoch_certificates={}",
+            self.faults,
+            self.target,
+            self.epochs
+                .iter()
+                .map(|(engine, epoch)| (*engine, epoch.get()))
+                .collect::<Vec<_>>(),
+            self.anchor_floors,
+            self.certificates,
+        )
+    }
+}
+
+impl Reportable for MultiEpochReport {
+    fn measured(&self) -> bool {
+        self.faults.measured()
+    }
+}
+
+/// `input` without its clogs and slow links when its network-fault knob is
+/// off.
+fn with_network_faults(
+    mut input: StatefulMultiEpochClogFuzzInput,
+) -> StatefulMultiEpochClogFuzzInput {
+    if !input.inner.network_faults {
+        input.clogs = ClogPlan::default();
+        input.slow = SlowPlan::default();
+    }
+    input
+}
+
+/// libFuzzer entry point.
+pub fn fuzz_stateful_cert_mock_multi_epoch(input: StatefulMultiEpochClogFuzzInput) {
+    let input = with_network_faults(input);
+    let raw_bytes = input.inner.raw_bytes.clone();
+    let controls = format!(
+        "{:?} {} clogs={:?} slow={:?}",
+        input.inner,
+        input.inner.pipeline(),
+        input.clogs,
+        input.slow,
+    );
+    runner::report_input(&controls, &raw_bytes, || run_stateful_multi_epoch(input));
+}
+
+/// Run one multi-epoch case with the input's clogs and slow links, and return
+/// what it measured.
+///
+/// A run is fully determined by its input.
+pub fn run_stateful_multi_epoch(input: StatefulMultiEpochClogFuzzInput) -> MultiEpochReport {
+    let input = with_network_faults(input);
+    let mut measured = None;
+    let faults = input.run(|inner| {
+        let (run, epochs) = execute(inner);
+        measured = Some(epochs);
+        run
+    });
+    let Measured {
+        target,
+        epochs,
+        anchor_floors,
+        certificates,
+    } = measured.expect("the run returns what it measured");
+    MultiEpochReport {
+        faults,
+        target,
+        epochs,
+        anchor_floors,
+        certificates,
+    }
+}
+
+/// What a run measured beyond its [`RunReport`].
+struct Measured {
+    target: u64,
+    epochs: Vec<(usize, Epoch)>,
+    anchor_floors: usize,
+    certificates: usize,
+}
+
+/// Runs one case over the cluster of four correct nodes and returns its
+/// report and what it measured of the epochs.
+fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
+    let pipeline = input.pipeline();
+    let mode = if net_faults::degraded() {
+        HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
+    } else if input.prune.is_some() {
+        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
+    } else {
+        HealMode::Progress
+    };
+    // The longest post-GST window any run of this input waits: the one for the
+    // last height with a scheme.
+    let window = liveness::multi_epoch_post_gst_window(
+        input.term_length,
+        u8::try_from(input.ceiling_height()).expect("the ceiling height fits in u8"),
+        MAX_EPOCHS as u8,
+    );
+    let latest_gst = runner::latest_restart_phase(input.restarts);
+    let entropy = input.raw_bytes.clone();
+    let config = deterministic::Config::new()
+        .with_rng(FuzzRng::new(entropy.clone()))
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let _sizes = super::sizes::arm(&entropy);
+    trace_oracle::run_with_oracle(|trace| {
+        deterministic::Runner::new(config)
+            .start(|context| run(context, input, entropy, pipeline, mode, trace))
+    })
+}
+
+async fn run(
+    mut context: deterministic::Context,
+    input: StatefulMultiEpochFuzzInput,
+    entropy: Vec<u8>,
+    pipeline: PipelineConfig,
+    mode: HealMode,
+    trace: TraceStorage,
+) -> (RunReport, Measured) {
+    let cluster = runner::setup::<Any, Standard>(&mut context).await;
+    let elector = round_robin(input.term_length, pipeline.optimistic_views);
+    let prune = input.prune.map(PruneControls::config);
+    let target = input.target_height();
+    #[cfg(test)]
+    let shared_namespace = seams::shared_namespace();
+    #[cfg(not(test))]
+    let shared_namespace = false;
+    let schemes = epoch_schemes(&cluster.participants, shared_namespace);
+    let participants: Set<PublicKey> = cluster
+        .participants
+        .iter()
+        .cloned()
+        .try_collect()
+        .expect("participants are unique");
+
+    let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
+        .map(|_| EngineObservations::new())
+        .collect();
+    let epochs: Vec<Epochs> = schemes
+        .into_iter()
+        .map(|schemes| Epochs::new(input.epocher(), schemes, participants.clone()))
+        .collect();
+    let mut correct = Vec::with_capacity(observations.len());
+    for (index, node) in observations.iter().enumerate() {
+        let config = NodeConfig {
+            epochs: Some(epochs[index].clone()),
+            ..NodeConfig::new(elector.clone(), prune, pipeline)
+        };
+        correct.push(
+            CorrectEngine::<Any, Standard, _>::start(
+                &context,
+                &cluster,
+                index,
+                config,
+                node.clone(),
+            )
+            .await,
+        );
+    }
+
+    // The clogs of a clogged run start at its first applied height.
+    net_faults::open_on_progress(&context, &observations);
+
+    // Phases 0 and 1: paced restarts, at most one node down at a time.
+    let mut restart_rng = FuzzRng::new(entropy);
+    let events = runner::restart_schedule(&mut restart_rng, input.restarts, correct.len());
+    runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
+
+    // Phase 2: heal barrier, then every node below the ceiling must apply the
+    // target height and make fresh progress.
+    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let heal = liveness::end_fault_phase(
+        &context,
+        HealNetwork {
+            oracle: &cluster.oracle,
+            participants: &cluster.participants,
+            link: &runner::LINK,
+        },
+        &watched,
+        &observations,
+        mode,
+        TargetPolicy::AdvanceGlobalMaxBelow {
+            required: target,
+            ceiling: input.ceiling_height(),
+        },
+    )
+    .await;
+    let boundaries = input
+        .epocher()
+        .containing(Height::new(heal.target))
+        .map_or(MAX_EPOCHS, |info| info.epoch().get());
+    let window = liveness::multi_epoch_post_gst_window(
+        input.term_length,
+        u8::try_from(heal.target).expect("a post-GST target fits in u8"),
+        u8::try_from(boundaries).expect("an epoch fits in u8"),
+    );
+    let phase = Phase {
+        failure: liveness::NO_PROGRESS_AFTER_GST,
+        name: "multi-epoch-post-gst",
+        since: heal.at,
+        window,
+        mode,
+    };
+    let wait = liveness::wait_post_gst(
+        &context,
+        &phase,
+        &heal,
+        &observations,
+        usize::try_from(target).expect("a target height fits in usize"),
+        View::zero(),
+        || {
+            let entered: Vec<_> = epochs
+                .iter()
+                .map(|epochs| {
+                    epochs
+                        .entered()
+                        .into_iter()
+                        .map(|e| e.get())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            format!(" {pipeline} entered={entered:?}")
+        },
+    )
+    .await;
+
+    // The end-of-run checks also cover the wait for epoch entries.
+    let entries = mode == HealMode::Progress && matches!(wait, WaitResult::Completed { .. });
+    if entries {
+        let deadline = context.current() + ENTRY_WINDOW;
+        while !entered_every_epoch(&epochs, input.boundaries) && context.current() < deadline {
+            context.sleep(ENTRY_POLL).await;
+        }
+    }
+    net_faults::check_ingress(&context, &watched, Sample::Required);
+    trace_oracle::check(&trace);
+    let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
+    let (outcome, liveness) = wait.finish();
+    if entries {
+        check_epochs_entered(&epochs, input.boundaries);
+    }
+    let report = runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts);
+    let highest = epochs
+        .iter()
+        .enumerate()
+        .map(|(engine, epochs)| {
+            (
+                engine,
+                epochs.entered().last().copied().unwrap_or(Epoch::zero()),
+            )
+        })
+        .collect();
+    let sum = |count: fn(&Epochs) -> &AtomicUsize| {
+        epochs
+            .iter()
+            .map(|epochs| count(epochs).load(Ordering::Relaxed))
+            .sum()
+    };
+    let measured = Measured {
+        target,
+        epochs: highest,
+        anchor_floors: sum(|epochs| &epochs.anchor_floors),
+        certificates: sum(|epochs| &epochs.certificates),
+    };
+    (report, measured)
+}
+
+/// Whether every node entered every epoch `0..=boundaries`.
+fn entered_every_epoch(epochs: &[Epochs], boundaries: u8) -> bool {
+    epochs.iter().all(|epochs| {
+        let entered = epochs.entered();
+        (0..=u64::from(boundaries)).all(|epoch| entered.contains(&Epoch::new(epoch)))
+    })
+}
+
+/// I18: on a run whose post-GST wait under [`HealMode::Progress`] completed,
+/// every node entered every epoch `0..=boundaries` within [`ENTRY_WINDOW`] of
+/// the wait's end.
+fn check_epochs_entered(epochs: &[Epochs], boundaries: u8) {
+    for (engine, epochs) in epochs.iter().enumerate() {
+        let entered = epochs.entered();
+        for epoch in 0..=u64::from(boundaries) {
+            assert!(
+                entered.contains(&Epoch::new(epoch)),
+                "I18 violated: engine {engine} never entered epoch {epoch}; entered={:?}",
+                entered.iter().map(|epoch| epoch.get()).collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
+/// Test seams of the multi-epoch driver.
+#[cfg(test)]
+pub(super) mod seams {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static SHARED_NAMESPACE: Cell<bool> = const { Cell::new(false) };
+        static FORGOTTEN: Cell<Option<Epoch>> = const { Cell::new(None) };
+        static ANCHORS_ONLY: Cell<bool> = const { Cell::new(false) };
+        static ANCHORS_LOST: Cell<bool> = const { Cell::new(false) };
+        static HANDOFF_STALL: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// Resets a planted seam when it drops, also when the test unwinds.
+    #[must_use = "the seam resets when the guard drops"]
+    pub(crate) struct Planted(fn());
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// Plants a marshal that never serves a boundary block to the floor of an
+    /// engine, so every engine above epoch 0 starts from a recorded boundary
+    /// payload.
+    pub(crate) fn use_anchors_only() -> Planted {
+        ANCHORS_ONLY.set(true);
+        Planted(|| ANCHORS_ONLY.set(false))
+    }
+
+    pub(super) fn anchors_only() -> bool {
+        ANCHORS_ONLY.get()
+    }
+
+    /// Plants a node that loses every boundary payload it recorded.
+    pub(crate) fn lose_anchors() -> Planted {
+        ANCHORS_LOST.set(true);
+        Planted(|| ANCHORS_LOST.set(false))
+    }
+
+    pub(super) fn anchors_lost() -> bool {
+        ANCHORS_LOST.get()
+    }
+
+    /// Plants one namespace for every epoch's schemes.
+    pub(crate) fn share_namespace() -> Planted {
+        SHARED_NAMESPACE.set(true);
+        Planted(|| SHARED_NAMESPACE.set(false))
+    }
+
+    pub(super) fn shared_namespace() -> bool {
+        SHARED_NAMESPACE.get()
+    }
+
+    /// Plants a node record that drops every entry into `epoch`.
+    pub(crate) fn forget(epoch: Epoch) -> Planted {
+        FORGOTTEN.set(Some(epoch));
+        Planted(|| FORGOTTEN.set(None))
+    }
+
+    pub(super) fn forgotten() -> Option<Epoch> {
+        FORGOTTEN.get()
+    }
+
+    /// Stalls the first orchestrator handed a boundary for `stall` before it
+    /// goes on, while marshal holds the boundary unacknowledged.
+    pub(crate) fn stall_handoff(stall: Duration) -> Planted {
+        HANDOFF_STALL.set(Some(stall));
+        Planted(|| HANDOFF_STALL.set(None))
+    }
+
+    pub(super) fn take_handoff_stall() -> Option<Duration> {
+        HANDOFF_STALL.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stateful::backend::plant::{self, Reported};
+    use commonware_consensus::{
+        simplex::{
+            elector::{Config as ElectorConfig, Elector},
+            mocks::scheme::fixture_with,
+            types::{Finalization, Finalize, Proposal},
+        },
+        types::{Round, ViewDelta},
+    };
+    use commonware_consensus_fuzz_core::{
+        clog::{Clog, ClogPlan, Dir},
+        slow::SlowPlan,
+    };
+    use commonware_cryptography::{Hasher as _, Sha256, certificate::Roster as _};
+    use commonware_utils::non_empty;
+
+    fn tape(seed: u8) -> Vec<u8> {
+        (0..96u8)
+            .map(|byte| byte.wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn input(
+        epoch_length: u8,
+        boundaries: u8,
+        post_boundary_blocks: u8,
+        restarts: u8,
+        prune: Option<PruneControls>,
+        seed: u8,
+    ) -> StatefulMultiEpochFuzzInput {
+        StatefulMultiEpochFuzzInput {
+            epoch_length,
+            boundaries,
+            post_boundary_blocks,
+            term_length: TermLength::new(NZU32!(1)),
+            restarts,
+            prune,
+            network_faults: true,
+            raw_bytes: tape(seed),
+        }
+    }
+
+    fn decode(data: &[u8]) -> StatefulMultiEpochClogFuzzInput {
+        StatefulMultiEpochClogFuzzInput::arbitrary_take_rest(Unstructured::new(data))
+            .expect("every input decodes")
+    }
+
+    /// `inner` with neither clogs nor slow links.
+    fn connected(inner: StatefulMultiEpochFuzzInput) -> StatefulMultiEpochClogFuzzInput {
+        NetFaults {
+            inner,
+            clogs: ClogPlan::default(),
+            slow: SlowPlan::default(),
+        }
+    }
+
+    const AGGRESSIVE_PRUNE: PruneControls = PruneControls {
+        maintenance_interval: 1,
+        retained_marshal_blocks: 0,
+        retained_qmdb_blocks: 0,
+    };
+
+    #[test]
+    fn target_height_is_inside_the_last_epoch() {
+        for epoch_length in MIN_EPOCH_LENGTH..=MAX_EPOCH_LENGTH {
+            let epocher = FixedEpocher::new(NZU64!(u64::from(epoch_length)));
+            for boundaries in 1..=MAX_BOUNDARIES {
+                for post in 1..=epoch_length {
+                    let target = Height::new(target_height(epoch_length, boundaries, post));
+                    let info = epocher.containing(target).unwrap();
+                    assert_eq!(info.epoch(), Epoch::new(u64::from(boundaries)));
+                    assert_eq!(target.get() - info.first().get() + 1, u64::from(post));
+                    assert!(info.epoch().get() < MAX_EPOCHS);
+                }
+            }
+        }
+        assert_eq!(target_height(2, 1, 1), 2);
+        assert_eq!(target_height(4, 3, 4), 15);
+    }
+
+    /// The empty input decodes to the smallest fault-free run.
+    #[test]
+    fn empty_input_decodes_to_the_baseline() {
+        let input = decode(&[]);
+        let inner = &input.inner;
+        assert_eq!(
+            (
+                inner.epoch_length,
+                inner.boundaries,
+                inner.post_boundary_blocks,
+                inner.term_length.get(),
+                inner.restarts,
+                inner.prune,
+                inner.network_faults,
+            ),
+            (2, 1, 1, 1, 0, None, false)
+        );
+        assert!(input.clogs.clogs().is_empty());
+        assert_eq!(input.slow, SlowPlan::default());
+    }
+
+    /// Two inputs too short to leave a byte past the knobs seed different
+    /// runtime tapes.
+    #[test]
+    fn short_inputs_seed_different_runtime_tapes() {
+        assert_ne!(decode(&[1]).inner.raw_bytes, decode(&[2]).inner.raw_bytes);
+        assert_eq!(decode(&[]).inner.raw_bytes, vec![0]);
+    }
+
+    /// One-byte inputs reach every restart count, both pruning choices and
+    /// both network-fault choices.
+    #[test]
+    fn one_byte_inputs_reach_every_fault() {
+        let decoded: Vec<_> = (0..=u8::MAX).map(|byte| decode(&[byte]).inner).collect();
+        let restarts: BTreeSet<u8> = decoded.iter().map(|input| input.restarts).collect();
+        assert_eq!(restarts, (0..=MAX_RESTARTS).collect());
+        for pruned in [false, true] {
+            assert!(decoded.iter().any(|input| input.prune.is_some() == pruned));
+        }
+        for faults in [false, true] {
+            assert!(decoded.iter().any(|input| input.network_faults == faults));
+        }
+        assert!(
+            decoded.iter().any(|input| {
+                input.restarts > 0 && input.prune.is_none() && !input.network_faults
+            })
+        );
+    }
+
+    /// Every input decodes to knobs inside their ranges.
+    #[test]
+    fn decoded_knobs_stay_in_range() {
+        for first in 0..=u8::MAX {
+            for second in [0, 1, 2, 3, 4, 7, 15, 16, 63, 64, 255] {
+                let input = decode(&[first, second, 0xff, 0xff, 0xff]).inner;
+                assert!((MIN_EPOCH_LENGTH..=MAX_EPOCH_LENGTH).contains(&input.epoch_length));
+                assert!((1..=MAX_BOUNDARIES).contains(&input.boundaries));
+                assert!((1..=input.epoch_length).contains(&input.post_boundary_blocks));
+                assert!((1..=u64::from(MAX_TERM_LENGTH)).contains(&input.term_length.get()));
+                assert!(input.restarts <= MAX_RESTARTS);
+            }
+        }
+    }
+
+    /// A long input whose network-fault knob is off runs without clogs and
+    /// slow links, whatever plans its bytes draw; with the knob on it keeps
+    /// them.
+    #[test]
+    fn the_network_fault_knob_decides_the_plans() {
+        let mut data = vec![0u8; 64];
+        for (index, byte) in data.iter_mut().enumerate().skip(2) {
+            *byte = (index as u8).wrapping_mul(37);
+        }
+        let off = decode(&data);
+        assert!(!off.inner.network_faults);
+        let off = with_network_faults(off);
+        assert!(off.clogs.clogs().is_empty());
+        assert_eq!(off.slow, SlowPlan::default());
+        // The network-fault digit of the first byte has weight 3 * 3 * 4 * 2.
+        data[0] = 72;
+        let on = decode(&data);
+        assert!(on.inner.network_faults);
+        let drawn = (on.clogs.clone(), on.slow.clone());
+        let kept = with_network_faults(on);
+        assert_eq!((kept.clogs, kept.slow), drawn);
+    }
+
+    /// The post-GST target is one height past the highest applied before GST,
+    /// at least the input's target and at most the last height with a scheme,
+    /// and a node already at that height is not watched.
+    #[test]
+    fn the_post_gst_target_is_fresh_below_the_ceiling() {
+        let input = input(2, 1, 1, 0, None, 0);
+        assert_eq!(input.ceiling_height(), 9);
+        let policy = TargetPolicy::AdvanceGlobalMaxBelow {
+            required: input.target_height(),
+            ceiling: input.ceiling_height(),
+        };
+        assert_eq!(policy.target(&[0, 0, 0, 0]), 2);
+        assert_eq!(policy.target(&[2, 3, 2, 2]), 4);
+        assert_eq!(policy.target(&[8, 9, 12, 3]), 9);
+        assert!(policy.watches(8));
+        assert!(!policy.watches(9));
+    }
+
+    /// The window adds one transition allowance per boundary, longer for
+    /// multi-view terms.
+    #[test]
+    fn the_window_grows_with_every_boundary() {
+        let rotating = TermLength::new(NZU32!(1));
+        let stable = TermLength::new(NZU32!(2));
+        assert_eq!(
+            liveness::epoch_transition_allowance(rotating),
+            Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            liveness::epoch_transition_allowance(stable),
+            Duration::from_millis(5_750)
+        );
+        assert_eq!(
+            liveness::multi_epoch_post_gst_window(rotating, 7, 3),
+            liveness::post_gst_window(rotating, 7) + Duration::from_millis(3 * 3_000)
+        );
+    }
+
+    /// Each epoch's scheme is over the same identities in the same order, and
+    /// the round-robin elector moves the first leader of an epoch one
+    /// participant on per epoch, through every participant.
+    #[test]
+    fn epochs_rotate_leaders_over_the_same_identities() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let fixture = fixture_with::<false, true, true, _>(
+                &mut context,
+                super::super::NAMESPACE,
+                NUM_IDENTITIES,
+            );
+            let schemes = epoch_schemes(&fixture.participants, false);
+            let set: Set<PublicKey> = fixture.participants.iter().cloned().try_collect().unwrap();
+            for (index, by_epoch) in schemes.iter().enumerate() {
+                assert_eq!(by_epoch.len(), MAX_EPOCHS as usize + 1);
+                for scheme in by_epoch {
+                    assert_eq!(
+                        scheme.me().and_then(|me| me.signer()),
+                        Some(Participant::new(index as u32))
+                    );
+                    assert_eq!(scheme.participants(), &set);
+                }
+            }
+            let elector = <_ as ElectorConfig<Scheme>>::build(
+                round_robin(TermLength::new(NZU32!(1)), ViewDelta::zero()),
+                &set,
+            );
+            let leaders: Vec<_> = (0..4)
+                .map(|epoch| {
+                    Elector::<Scheme>::elect(
+                        &elector,
+                        Round::new(Epoch::new(epoch), View::new(1)),
+                        (),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                leaders.iter().collect::<BTreeSet<_>>().len(),
+                4,
+                "{leaders:?}"
+            );
+            for epoch in 0..3 {
+                assert_eq!(
+                    leaders[epoch + 1].get(),
+                    (leaders[epoch].get() + 1) % 4,
+                    "{leaders:?}"
+                );
+            }
+        });
+    }
+
+    /// A finalization of epoch 0 verifies under epoch 0's scheme and not
+    /// under epoch 1's, and with one namespace for both it verifies under
+    /// both.
+    #[test]
+    fn a_certificate_verifies_under_its_own_epoch_only() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let fixture = fixture_with::<false, true, true, _>(
+                &mut context,
+                super::super::NAMESPACE,
+                NUM_IDENTITIES,
+            );
+            for shared in [false, true] {
+                let schemes = epoch_schemes(&fixture.participants, shared);
+                let proposal = Proposal::new(
+                    Round::new(Epoch::zero(), View::new(1)),
+                    View::zero(),
+                    Sha256::hash(&[b"block"]),
+                );
+                let votes: Vec<_> = schemes
+                    .iter()
+                    .map(|by_epoch| Finalize::sign(&by_epoch[0], proposal.clone()).unwrap())
+                    .collect();
+                let finalization =
+                    Finalization::from_finalizes(&schemes[0][0], non_empty![@&votes], &Sequential)
+                        .unwrap();
+                let under = |epoch: usize| {
+                    finalization.verify(
+                        &mut test_rng(),
+                        &Scoped::full(Arc::new(schemes[0][epoch].clone())),
+                        &Sequential,
+                    )
+                };
+                assert!(under(0));
+                assert_eq!(under(1), shared);
+            }
+        });
+    }
+
+    /// The empty input and small inputs with restarts, clogs and pruning run
+    /// without a panic.
+    #[test]
+    fn small_inputs_run() {
+        let clog = |node, start| Clog {
+            node,
+            dir: Dir::Receive,
+            start: Duration::from_millis(start),
+            length: Duration::from_millis(1_500),
+        };
+        run_stateful_multi_epoch(decode(&[]));
+        run_stateful_multi_epoch(connected(input(2, 3, 2, 3, None, 3)));
+        run_stateful_multi_epoch(NetFaults {
+            inner: input(3, 3, 1, 2, None, 11),
+            clogs: ClogPlan::new(vec![clog(1, 1_000), clog(2, 2_000)]),
+            slow: SlowPlan::default(),
+        });
+        run_stateful_multi_epoch(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7)));
+    }
+
+    /// Every engine above epoch 0 starting from a recorded boundary payload,
+    /// across pruned restarts, runs without a panic.
+    #[test]
+    fn boundary_payloads_restart_pruned_nodes() {
+        let _planted = seams::use_anchors_only();
+        run_stateful_multi_epoch(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7)));
+    }
+
+    /// Control of the boundary-payload fallback: the same run with every
+    /// recorded payload lost fails where an engine reads one.
+    #[test]
+    fn lost_boundary_payloads_fail_the_fallback() {
+        let _planted = seams::use_anchors_only();
+        let _lost = seams::lose_anchors();
+        let message = runner::failure(|| {
+            run_stateful_multi_epoch(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7)))
+        });
+        assert!(
+            message.starts_with("a node records the boundary payload"),
+            "{message}"
+        );
+    }
+
+    /// A node whose handoff stalls for 3 s while the other nodes go on, under
+    /// aggressive pruning and restarts, runs without a panic: marshal keeps
+    /// the boundary it holds unacknowledged.
+    #[test]
+    fn a_stalled_handoff_under_pruning_runs() {
+        let _planted = seams::stall_handoff(Duration::from_secs(3));
+        run_stateful_multi_epoch(connected(input(4, 3, 4, 2, Some(AGGRESSIVE_PRUNE), 17)));
+    }
+
+    /// I6: a replayed input measures the same.
+    #[test]
+    fn replay_is_reproducible() {
+        let first = run_stateful_multi_epoch(connected(input(3, 2, 2, 2, None, 21)));
+        let second = run_stateful_multi_epoch(connected(input(3, 2, 2, 2, None, 21)));
+        assert_eq!(first, second);
+    }
+
+    /// Control of I16 across a boundary: a node cut off at GST, before epoch 1,
+    /// fails the run by name before the runtime times out.
+    #[test]
+    fn a_node_cut_off_before_the_boundary_fails_i16() {
+        let _planted = plant::report(Reported::StallAfterGst(2));
+        let message =
+            runner::failure(|| run_stateful_multi_epoch(connected(input(2, 2, 1, 0, None, 5))));
+        assert!(
+            message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
+            "{message}"
+        );
+    }
+
+    /// Control of fresh post-GST progress: a node cut off after GST fails I16
+    /// in a run whose restarts carry every node past the target height before
+    /// GST.
+    #[test]
+    fn a_node_cut_off_past_the_target_fails_i16() {
+        let _planted = plant::report(Reported::StallAfterGst(2));
+        let message =
+            runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 1, None, 5))));
+        assert!(
+            message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
+            "{message}"
+        );
+    }
+
+    /// Control of I18: a node record that drops the entry into epoch 1 fails
+    /// the checked run.
+    #[test]
+    fn a_missing_epoch_entry_fails_i18() {
+        let _planted = seams::forget(Epoch::new(1));
+        let message =
+            runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 9))));
+        assert!(message.starts_with("I18 violated"), "{message}");
+    }
+
+    /// Control of I19: with one namespace for every epoch, a finalization of
+    /// epoch 0 verifies under epoch 1's scheme.
+    #[test]
+    fn one_namespace_for_every_epoch_fails_i19() {
+        let _planted = seams::share_namespace();
+        let message =
+            runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 13))));
+        assert!(message.starts_with("I19 violated"), "{message}");
+    }
+}

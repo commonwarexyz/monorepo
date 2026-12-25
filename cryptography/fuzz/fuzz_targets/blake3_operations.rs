@@ -3,8 +3,8 @@
 //! Differential fuzzing of `commonware-cryptography-blake3` against the `blake3` crate: one-shot,
 //! multipart and paired hashing, keyed hashing and key derivation, the batched APIs, hash chains,
 //! the incremental hasher with extendable output and seeking, the subtree primitives at low and
-//! high offsets, the digest type, and `KeyedBlocks` on every emulated SIMD profile and on the
-//! dispatched native one.
+//! high offsets, the digest type, and `KeyedBlocks` (whole blocks and digest prefixes) on every
+//! emulated SIMD profile and on the dispatched native one.
 
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_cryptography_blake3::{
@@ -25,9 +25,15 @@ const MAX_INPUT_BYTES: usize = 512;
 const STREAM_BYTES: usize = 1024;
 /// Long enough for several 32-chunk batches and multi-level parent reductions.
 const MAX_CHUNKS: usize = 80;
-/// Whole subtrees of these sizes, in chunks, take the widest tree kernels. One-shot scenarios
-/// alone draw them, so incremental scenarios stay fast.
-const WIDE_SUBTREES: [usize; 3] = [128, 256, 512];
+/// Whole trees of these sizes, in chunks: subtrees for the widest tree kernels, roots of exactly 8
+/// and 16 chunks, and subtrees of more than one 512-chunk tile. One-shot scenarios alone draw
+/// them, so incremental scenarios stay fast.
+const WHOLE_TREES: [usize; 7] = [128, 256, 512, 8, 16, 1024, 2048];
+/// A one-shot hash merges whole subtrees of this many chunks only in longer messages.
+const HUGE_TREE: usize = 32768;
+/// About one `Hash` input in this many hashes a tree of `HUGE_TREE` chunks, because each costs two
+/// 32 MiB hashes.
+const HUGE_ODDS: u64 = 256;
 const MAX_PARTS: usize = 8;
 const MAX_SHORT_PART: usize = 32;
 const MAX_PAIR_PARTS: usize = 4;
@@ -84,7 +90,9 @@ enum Backend {
 }
 
 /// Suffix words per message and register groups of a `KeyedBlocks`. With at most eight suffix
-/// words, the first round's column steps depend only on the keys.
+/// words, the first round's column steps depend only on the keys. Each layout also checks one of
+/// the digest prefixes WOTS+C takes (4, 6 or 8 words), so every profile builds one prefix kernel
+/// per layout.
 #[derive(Clone, Copy, Debug)]
 enum Layout {
     Eight,
@@ -170,18 +178,33 @@ fn message_len(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
     })
 }
 
-/// One-shot lengths, including whole wide subtrees with an optional partial chunk after them.
+/// One-shot lengths, including whole trees with an optional partial chunk after them.
 fn one_shot_len(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
     if u.int_in_range(0..=4u8)? != 0 {
         return message_len(u);
     }
-    let chunks = *u.choose(&WIDE_SUBTREES)?;
+    let chunks = *u.choose(&WHOLE_TREES)?;
+    tree_len(u, chunks)
+}
+
+/// A whole tree of `chunks` chunks with an optional partial chunk after it.
+fn tree_len(u: &mut Unstructured<'_>, chunks: usize) -> arbitrary::Result<usize> {
     Ok(CHUNK_LEN * chunks
         + match u.int_in_range(0..=2u8)? {
             0 => 0,
             1 => 1,
             _ => u.int_in_range(0..=CHUNK_LEN - 1)?,
         })
+}
+
+/// Whether an input hashes a tree of `HUGE_TREE` chunks. The choice hashes all of the input's
+/// bytes (FNV-1a), so a mutant of such an input repeats it only by chance and the cost stays rare
+/// while the fuzzer mutates it.
+fn huge(input: &[u8]) -> bool {
+    let hash = input.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    hash % HUGE_ODDS == 0
 }
 
 /// A nonzero chunk counter that a subtree of `2^log2` chunks may start at, leaving room for the
@@ -296,6 +319,8 @@ fn batch_lens(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<usize>> {
 
 impl<'a> Arbitrary<'a> for FuzzInput {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        // The whole input, also the bytes past `MAX_INPUT_BYTES` that the scenario ignores.
+        let huge = huge(u.peek_bytes(u.len()).unwrap_or_default());
         let raw = u.bytes(u.len().min(MAX_INPUT_BYTES))?.to_vec();
         let mut stream = raw.clone();
         if stream.len() < STREAM_BYTES {
@@ -307,7 +332,11 @@ impl<'a> Arbitrary<'a> for FuzzInput {
         let u = &mut u;
         let scenario = match u.int_in_range(0..=13u8)? {
             0 => Scenario::Hash {
-                len: one_shot_len(u)?,
+                len: if huge {
+                    tree_len(u, HUGE_TREE)?
+                } else {
+                    one_shot_len(u)?
+                },
             },
             1 => Scenario::Parts {
                 lens: parts_shape(u)?,
@@ -825,7 +854,7 @@ fn pack<S: Simd, const N: usize, const G: usize>(
     packed
 }
 
-fn check_keyed_blocks<S: Simd, const W: usize, const G: usize>(simd: S, seed: u64) {
+fn check_keyed_blocks<S: Simd, const W: usize, const G: usize, const P: usize>(simd: S, seed: u64) {
     let mut rng = TestRng::new(seed);
     let messages = G * S::U32_LANES;
     let mut keys = vec![[0u8; KEY_LEN]; messages];
@@ -840,16 +869,12 @@ fn check_keyed_blocks<S: Simd, const W: usize, const G: usize>(simd: S, seed: u6
         let tails: Vec<[u32; W]> = (0..messages)
             .map(|_| core::array::from_fn(|_| rng.next_u32()))
             .collect();
-        let output = blocks.hash(&pack(simd, |i| tails[i]));
+        let tail = pack(simd, |i| tails[i]);
+        let output = blocks.hash(&tail);
+        let prefix = blocks.hash_prefix::<P>(&tail);
         for (group, vectors) in output.iter().enumerate() {
-            let mut words = vec![[0u32; 16]; S::U32_LANES];
-            for (word, vector) in vectors.iter().enumerate() {
-                let mut column = vec![0u32; S::U32_LANES];
-                simd.u32_store(*vector, &mut column);
-                for (lane, value) in column.into_iter().enumerate() {
-                    words[lane][word] = value;
-                }
-            }
+            let words = unpack(simd, vectors);
+            let prefix = unpack(simd, &prefix[group]);
             for (lane, words) in words.iter().enumerate() {
                 let index = group * S::U32_LANES + lane;
                 // The message is zeros followed by the suffix words in little-endian order.
@@ -865,30 +890,54 @@ fn check_keyed_blocks<S: Simd, const W: usize, const G: usize>(simd: S, seed: u6
                     .fill(&mut expected);
                 let got: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
                 assert_eq!(got, expected, "keyed block of message {index}");
+                let digest: Vec<u32> = expected
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect();
+                assert_eq!(
+                    prefix[lane],
+                    digest[..P],
+                    "{P} digest words of message {index}"
+                );
             }
         }
     }
 }
 
-/// Runs a `KeyedBlocks` check with the token that dispatch selects on this host.
-struct Native<const W: usize, const G: usize>(u64);
+/// The words of each lane of `vectors`, one message per lane.
+fn unpack<S: Simd, const N: usize>(simd: S, vectors: &[S::U32; N]) -> Vec<[u32; N]> {
+    let mut words = vec![[0u32; N]; S::U32_LANES];
+    for (word, vector) in vectors.iter().enumerate() {
+        let mut column = vec![0u32; S::U32_LANES];
+        simd.u32_store(*vector, &mut column);
+        for (lane, value) in column.into_iter().enumerate() {
+            words[lane][word] = value;
+        }
+    }
+    words
+}
 
-impl<S: Simd, const W: usize, const G: usize> Operation<S> for Native<W, G> {
+/// Runs a `KeyedBlocks` check with the token that dispatch selects on this host.
+struct Native<const W: usize, const G: usize, const P: usize>(u64);
+
+impl<S: Simd, const W: usize, const G: usize, const P: usize> Operation<S> for Native<W, G, P> {
     type Output = ();
 
     fn portable(self, simd: S) {
-        check_keyed_blocks::<S, W, G>(simd, self.0);
+        check_keyed_blocks::<S, W, G, P>(simd, self.0);
     }
 }
 
-fn keyed_blocks<const W: usize, const G: usize>(backend: Backend, seed: u64) {
+fn keyed_blocks<const W: usize, const G: usize, const P: usize>(backend: Backend, seed: u64) {
     match backend {
-        Backend::Scalar => check_keyed_blocks::<_, W, G>(EmulatedScalar, seed),
-        Backend::X86V3 => check_keyed_blocks::<_, W, G>(EmulatedX86V3, seed),
-        Backend::X86V4C => check_keyed_blocks::<_, W, G>(EmulatedX86V4C, seed),
-        Backend::ArmV9 => check_keyed_blocks::<_, W, G>(EmulatedArmV9, seed),
-        Backend::Neon => check_keyed_blocks::<_, W, G>(EmulatedNeon, seed),
-        Backend::Native => dispatch(Native::<W, G>(seed)),
+        Backend::Scalar => check_keyed_blocks::<_, W, G, P>(EmulatedScalar, seed),
+        Backend::X86V3 => check_keyed_blocks::<_, W, G, P>(EmulatedX86V3, seed),
+        Backend::X86V4C => check_keyed_blocks::<_, W, G, P>(EmulatedX86V4C, seed),
+        Backend::ArmV9 => check_keyed_blocks::<_, W, G, P>(EmulatedArmV9, seed),
+        Backend::Neon => check_keyed_blocks::<_, W, G, P>(EmulatedNeon, seed),
+        Backend::Native => dispatch(Native::<W, G, P>(seed)),
     }
 }
 
@@ -935,10 +984,10 @@ fn fuzz(input: FuzzInput) {
             cut,
         } => check_offset_subtree(rng, &mode, counter, len, cut),
         Scenario::KeyedBlocks { backend, layout } => match layout {
-            Layout::Eight => keyed_blocks::<8, 1>(backend, input.seed),
-            Layout::EightTwoGroups => keyed_blocks::<8, 2>(backend, input.seed),
-            Layout::NineTwoGroups => keyed_blocks::<9, 2>(backend, input.seed),
-            Layout::Sixteen => keyed_blocks::<16, 1>(backend, input.seed),
+            Layout::Eight => keyed_blocks::<8, 1, 4>(backend, input.seed),
+            Layout::EightTwoGroups => keyed_blocks::<8, 2, 4>(backend, input.seed),
+            Layout::NineTwoGroups => keyed_blocks::<9, 2, 8>(backend, input.seed),
+            Layout::Sixteen => keyed_blocks::<16, 1, 6>(backend, input.seed),
         },
     }
 }

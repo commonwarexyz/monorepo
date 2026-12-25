@@ -55,8 +55,9 @@ pub mod store;
 pub use ancestry_stream::{AncestryStreamInput, fuzz_marshal_ancestry_stream};
 pub use end_to_end::{
     CompoundReport, Crash, Crashed, DropRule, FloorStart, MarshalDisrupterInput, MarshalMode,
-    MarshalTwinsInput, NotarizationBlockSplitScenarioInput, PreGstAction, RingDisrupterInput,
-    RingTwinsInput, Role, ScenarioTemplate, crashed_with_state, fuzz_marshal_coding_block_poison,
+    MarshalMultiEpochInput, MarshalTwinsInput, MultiEpochReport, MultiEpochSimplex,
+    NotarizationBlockSplitScenarioInput, PreGstAction, RingDisrupterInput, RingTwinsInput, Role,
+    ScenarioTemplate, crashed_with_state, fuzz_marshal_coding_block_poison,
     fuzz_marshal_coding_block_poison_with_prefix, fuzz_marshal_coding_compound,
     fuzz_marshal_coding_disrupter, fuzz_marshal_coding_disrupter_with_prefix,
     fuzz_marshal_coding_gray_failure, fuzz_marshal_coding_rollback, fuzz_marshal_coding_twins,
@@ -73,8 +74,9 @@ pub use end_to_end::{
     fuzz_marshal_standard_gray_failure, fuzz_marshal_standard_inline_cert_mock_twins_split_header,
     fuzz_marshal_standard_inline_cert_mock_twins_split_header_with_prefix,
     fuzz_marshal_standard_inline_disrupter, fuzz_marshal_standard_inline_disrupter_ring,
-    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_rollback,
-    fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_ring,
-    fuzz_marshal_standard_twins_ring_clog, fuzz_marshal_standard_twins_with_prefix, poison_tape,
+    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_multi_epoch,
+    fuzz_marshal_standard_rollback, fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins,
+    fuzz_marshal_standard_twins_ring, fuzz_marshal_standard_twins_ring_clog,
+    fuzz_marshal_standard_twins_with_prefix, poison_tape,
 };
 pub use store::{MarshalActorStoreInput, fuzz_marshal_actor_store};
