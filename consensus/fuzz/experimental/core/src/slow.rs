@@ -49,7 +49,7 @@
 use crate::{
     FAULT_PHASE,
     clog::PLAN_TAIL_BYTES,
-    utils::{BaselineTopology, SetPartition},
+    utils::{BaselineTopology, MAX_PARTITION_NODES, SetPartition},
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_macros::select;
@@ -66,9 +66,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// A plan has a class for each directed pair among the first this many
-/// participants. A pair with a participant past them, such as node 4 or 5 of a
-/// five- or six-node run, keeps its underlying link.
+/// The committee size of a plan from [`SlowPlan::new`], [`SlowPlan::draw`] and
+/// [`SlowPlan::default`]. [`SlowPlan::new_for`] and [`SlowPlan::draw_for`] take
+/// any size from 2 to [`MAX_PARTITION_NODES`]. A plan has a class for each
+/// directed pair among its participants; a pair with a participant past them
+/// keeps its underlying link.
 pub const NODES: usize = 4;
 
 /// The number of speed classes.
@@ -170,11 +172,15 @@ pub enum Churn {
     LossOnly,
 }
 
-/// The slow links of one run: a class for each directed pair among the first
-/// [`NODES`] participants, and the pairs' slow spells.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The slow links of one run: a class for each directed pair among its first
+/// [`SlowPlan::nodes`] participants, and the pairs' slow spells. The default
+/// plan has [`NODES`] participants and slows nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlowPlan {
-    classes: [[u8; NODES]; NODES],
+    /// The number of participants, 2 to [`MAX_PARTITION_NODES`].
+    nodes: usize,
+    /// The class of each directed pair, at `sender * nodes + receiver`.
+    classes: Vec<u8>,
     /// Ordered by start.
     spells: Vec<Spell>,
     churn: Churn,
@@ -183,14 +189,41 @@ pub struct SlowPlan {
     spell_window: Option<Duration>,
 }
 
+impl Default for SlowPlan {
+    fn default() -> Self {
+        Self::new([[0; NODES]; NODES])
+    }
+}
+
 impl SlowPlan {
-    /// The plan with class `classes[sender][receiver]` on each directed pair.
+    /// The plan of [`NODES`] participants with class `classes[sender][receiver]`
+    /// on each directed pair ([`Self::new_for`]).
     ///
     /// # Panics
     ///
-    /// Panics if a class is not below [`CLASSES`], or if a pair of a node with
-    /// itself has a class other than 0.
+    /// Panics as [`Self::new_for`] does.
     pub fn new(classes: [[u8; NODES]; NODES]) -> Self {
+        Self::new_for(NODES, classes.iter().map(|row| row.to_vec()).collect())
+    }
+
+    /// The plan of `nodes` participants with class `classes[sender][receiver]`
+    /// on each directed pair.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nodes` is not from 2 to [`MAX_PARTITION_NODES`], if
+    /// `classes` is not `nodes` rows of `nodes` classes, if a class is not
+    /// below [`CLASSES`], or if a pair of a node with itself has a class other
+    /// than 0.
+    pub fn new_for(nodes: usize, classes: Vec<Vec<u8>>) -> Self {
+        assert!(
+            (2..=MAX_PARTITION_NODES).contains(&nodes),
+            "a slow plan has 2 to {MAX_PARTITION_NODES} nodes, not {nodes}"
+        );
+        assert!(
+            classes.len() == nodes && classes.iter().all(|row| row.len() == nodes),
+            "a slow plan of {nodes} nodes has {nodes} rows of {nodes} classes"
+        );
         for (sender, row) in classes.iter().enumerate() {
             for (receiver, class) in row.iter().enumerate() {
                 assert!(
@@ -204,11 +237,17 @@ impl SlowPlan {
             }
         }
         Self {
-            classes,
+            nodes,
+            classes: classes.into_iter().flatten().collect(),
             spells: Vec::new(),
             churn: Churn::Slow,
             spell_window: None,
         }
+    }
+
+    /// The number of participants whose pairs the plan classes.
+    pub const fn nodes(&self) -> usize {
+        self.nodes
     }
 
     /// The plan with the spells `spells` added.
@@ -216,13 +255,15 @@ impl SlowPlan {
     /// # Panics
     ///
     /// Panics if a spell is on a pair of a node with itself or past the first
-    /// [`NODES`] participants, has no length, or starts before the end of an
-    /// earlier spell on its pair.
+    /// [`Self::nodes`] participants, has no length, or starts before the end
+    /// of an earlier spell on its pair.
     pub fn with_spells(mut self, mut spells: Vec<Spell>) -> Self {
         spells.sort_by_key(|spell| (spell.start, spell.sender, spell.receiver));
         for (index, spell) in spells.iter().enumerate() {
             assert!(
-                spell.sender < NODES && spell.receiver < NODES && spell.sender != spell.receiver,
+                spell.sender < self.nodes
+                    && spell.receiver < self.nodes
+                    && spell.sender != spell.receiver,
                 "spell on {}->{}",
                 spell.sender,
                 spell.receiver
@@ -249,25 +290,40 @@ impl SlowPlan {
         self
     }
 
-    /// The plan of the fuzzer's input `data`. Pure: the same bytes give the same
-    /// plan.
+    /// The plan of [`NODES`] participants for the fuzzer's input `data`
+    /// ([`Self::draw_for`]).
+    pub fn draw(data: &[u8]) -> Self {
+        Self::draw_for(NODES, data)
+    }
+
+    /// The plan of `nodes` participants for the fuzzer's input `data`. Pure:
+    /// the same bytes give the same plan.
     ///
     /// The plan is a [`FuzzRng`] stream over the last [`PLAN_TAIL_BYTES`] bytes
     /// of `data`, each XOR a tag; it takes no byte from any decoder. The empty
-    /// input has the empty plan. Otherwise each directed pair, sender by sender
-    /// and then receiver by receiver, gets a class drawn uniformly from the
-    /// [`CLASSES`] classes. Then, in the same pair order, each pair gets 0, 1, 3
-    /// or 10 spells. Each spell starts at a millisecond drawn uniformly in
-    /// [`FAULT_PHASE`], lasts 5, 20, 50 or 100 ms, and adds a latency drawn
-    /// uniformly in 1 ms steps up to 250 ms, 1 s, 2.5 s or 5 s. A spell that
-    /// starts before an earlier one on its pair ends is left out.
-    pub fn draw(data: &[u8]) -> Self {
+    /// input has the empty plan ([`Self::default`]). Otherwise each directed
+    /// pair, sender by sender and then receiver by receiver, gets a class drawn
+    /// uniformly from the [`CLASSES`] classes. Then, in the same pair order,
+    /// each pair gets 0, 1, 3 or 10 spells. Each spell starts at a millisecond
+    /// drawn uniformly in [`FAULT_PHASE`], lasts 5, 20, 50 or 100 ms, and adds
+    /// a latency drawn uniformly in 1 ms steps up to 250 ms, 1 s, 2.5 s or
+    /// 5 s. A spell that starts before an earlier one on its pair ends is left
+    /// out.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nodes` is not from 2 to [`MAX_PARTITION_NODES`].
+    pub fn draw_for(nodes: usize, data: &[u8]) -> Self {
+        assert!(
+            (2..=MAX_PARTITION_NODES).contains(&nodes),
+            "a slow plan has 2 to {MAX_PARTITION_NODES} nodes, not {nodes}"
+        );
         if data.is_empty() {
             return Self::default();
         }
         let tail = &data[data.len().saturating_sub(PLAN_TAIL_BYTES)..];
         let mut stream = FuzzRng::new(tail.iter().map(|byte| byte ^ PLAN_TAG).collect());
-        let mut classes = [[0u8; NODES]; NODES];
+        let mut classes = vec![vec![0u8; nodes]; nodes];
         for (sender, row) in classes.iter_mut().enumerate() {
             for (receiver, class) in row.iter_mut().enumerate() {
                 if sender != receiver {
@@ -276,8 +332,8 @@ impl SlowPlan {
             }
         }
         let mut spells = Vec::new();
-        for sender in 0..NODES {
-            for receiver in (0..NODES).filter(|receiver| *receiver != sender) {
+        for sender in 0..nodes {
+            for receiver in (0..nodes).filter(|receiver| *receiver != sender) {
                 let count = SPELL_COUNTS[stream.random_range(0..SPELL_COUNTS.len())];
                 let mut pair: Vec<Spell> = (0..count)
                     .map(|_| {
@@ -305,17 +361,17 @@ impl SlowPlan {
                 spells.extend(pair);
             }
         }
-        Self::new(classes).with_spells(spells)
+        Self::new_for(nodes, classes).with_spells(spells)
     }
 
     /// The class of the link from `sender` to `receiver`: 0 for a pair with a
-    /// participant past the first [`NODES`].
+    /// participant past the first [`Self::nodes`].
     pub fn class(&self, sender: usize, receiver: usize) -> u8 {
-        self.classes
-            .get(sender)
-            .and_then(|row| row.get(receiver))
-            .copied()
-            .unwrap_or(0)
+        if sender < self.nodes && receiver < self.nodes {
+            self.classes[sender * self.nodes + receiver]
+        } else {
+            0
+        }
     }
 
     /// The spells, ordered by start.
@@ -325,7 +381,7 @@ impl SlowPlan {
 
     /// Whether the plan slows nothing: every class is 0 and there is no spell.
     pub fn is_empty(&self) -> bool {
-        self.classes.iter().flatten().all(|class| *class == 0) && self.spells.is_empty()
+        self.classes.iter().all(|class| *class == 0) && self.spells.is_empty()
     }
 
     /// Fits the spells, drawn over [`FAULT_PHASE`], into `window`, a fault phase
@@ -484,9 +540,10 @@ enum SlowPhase {
 struct Active {
     plan: SlowPlan,
     table: &'static ClassTable,
-    /// The underlying link of each pair: the last one the harness asked for
-    /// before GST.
-    underlying: [[Option<Link>; NODES]; NODES],
+    /// The underlying link of each pair among the plan's participants, at
+    /// `sender * nodes + receiver`: the last one the harness asked for before
+    /// GST.
+    underlying: Vec<Option<Link>>,
     after_gst: bool,
     /// Whether [`link`] gives the heal's own link after GST ([`gst_to_heal`]).
     heal_own: bool,
@@ -532,6 +589,21 @@ impl Drop for Armed {
     }
 }
 
+impl Active {
+    /// The slot of the pair from `sender` to `receiver` in `underlying`;
+    /// `None` for a pair with a participant past the plan's.
+    fn slot(&self, sender: usize, receiver: usize) -> Option<usize> {
+        let nodes = self.plan.nodes();
+        (sender < nodes && receiver < nodes).then(|| sender * nodes + receiver)
+    }
+
+    /// The underlying link of the pair from `sender` to `receiver`, if any.
+    fn underlying(&self, sender: usize, receiver: usize) -> Option<&Link> {
+        self.slot(sender, receiver)
+            .and_then(|slot| self.underlying[slot].as_ref())
+    }
+}
+
 /// Starts the armed plan with the classes of `table`, on a network whose links
 /// the harness has not installed yet.
 ///
@@ -545,10 +617,11 @@ pub fn attach(table: &'static ClassTable) {
     if plan.is_empty() {
         return;
     }
+    let pairs = plan.nodes() * plan.nodes();
     ACTIVE.set(Some(Active {
         plan,
         table,
-        underlying: Default::default(),
+        underlying: vec![None; pairs],
         after_gst: false,
         heal_own: false,
         phase: None,
@@ -616,12 +689,9 @@ pub async fn start<P: Array>(
                 continue;
             }
             let base = active
-                .underlying
-                .get(sender)
-                .and_then(|row| row.get(receiver))
+                .underlying(sender, receiver)
+                .or_else(|| baseline.link(sender, receiver))
                 .cloned()
-                .flatten()
-                .or_else(|| baseline.link(sender, receiver).cloned())
                 .expect("an edge of the baseline has a link");
             slowed.push((sender, receiver, base));
         }
@@ -660,8 +730,9 @@ pub fn slowest(base: &Link) -> Link {
         let Some(active) = active else {
             return base.clone();
         };
-        let (latency, jitter) = (0..NODES)
-            .flat_map(|sender| (0..NODES).map(move |receiver| (sender, receiver)))
+        let nodes = active.plan.nodes();
+        let (latency, jitter) = (0..nodes)
+            .flat_map(|sender| (0..nodes).map(move |receiver| (sender, receiver)))
             .map(|(sender, receiver)| {
                 active.table[usize::from(active.plan.class(sender, receiver))]
             })
@@ -709,8 +780,9 @@ pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
 fn resolve(sender: usize, receiver: usize, base: &Link) -> Option<(Link, bool)> {
     ACTIVE.with_borrow_mut(|active| {
         let active = active.as_mut()?;
-        let underlying =
-            (sender < NODES && receiver < NODES).then(|| &mut active.underlying[sender][receiver]);
+        let underlying = active
+            .slot(sender, receiver)
+            .map(|slot| &mut active.underlying[slot]);
         let link = match (underlying, active.phase) {
             (Some(_), Some(SlowPhase::PostGst)) => base.clone(),
             (Some(underlying), Some(SlowPhase::LeadIn)) => {
@@ -802,7 +874,7 @@ fn record(sender: usize, receiver: usize, link: &Link, after_gst: bool, spell: O
 fn class_link(sender: usize, receiver: usize) -> Option<Link> {
     ACTIVE.with_borrow(|active| {
         let active = active.as_ref()?;
-        let underlying = active.underlying.get(sender)?.get(receiver)?.as_ref()?;
+        let underlying = active.underlying(sender, receiver)?;
         Some(active.table[usize::from(active.plan.class(sender, receiver))].apply(underlying))
     })
 }
@@ -981,7 +1053,7 @@ pub fn spells_origin() -> Option<SystemTime> {
 
 /// Checks the links of a run of `plan` with the classes of `table`, as [`log`]
 /// gives them: before GST the last link that [`link`] gave each directed pair
-/// among the first [`NODES`] participants is `underlying(sender, receiver)`
+/// among the plan's participants is `underlying(sender, receiver)`
 /// slowed by the pair's class, and after GST each pair gets
 /// `underlying(sender, receiver)` exactly once.
 ///
@@ -1014,8 +1086,9 @@ pub fn check_log_healed(
     let speed = |link: &Link| (link.latency, link.jitter, link.success_rate);
     let logged = |call: &LinkCall| (call.latency, call.jitter, call.success_rate);
     let mut pairs = 0;
-    for sender in 0..NODES {
-        for receiver in (0..NODES).filter(|receiver| *receiver != sender) {
+    let nodes = plan.nodes();
+    for sender in 0..nodes {
+        for receiver in (0..nodes).filter(|receiver| *receiver != sender) {
             pairs += 1;
             let base = underlying(sender, receiver);
             let class = usize::from(plan.class(sender, receiver));
@@ -1133,6 +1206,67 @@ mod tests {
         }
     }
 
+    /// A plan of four participants decodes as [`SlowPlan::draw`] does, and the
+    /// empty input gives the empty plan at every size.
+    #[test]
+    fn a_four_node_draw_is_the_default_draw() {
+        for seed in 0u16..512 {
+            let data = seed.to_le_bytes();
+            assert_eq!(SlowPlan::draw_for(NODES, &data), SlowPlan::draw(&data));
+        }
+        for nodes in 2..=MAX_PARTITION_NODES {
+            assert_eq!(SlowPlan::draw_for(nodes, &[]), SlowPlan::default());
+        }
+    }
+
+    /// A plan of seven participants has a class on each of its 42 directed
+    /// pairs and spells on pairs past the first four.
+    #[test]
+    fn a_seven_node_draw_covers_its_pairs() {
+        let plans: Vec<SlowPlan> = (0u16..2000)
+            .map(|seed| SlowPlan::draw_for(7, &seed.to_le_bytes()))
+            .collect();
+        let mut pairs = 0;
+        for sender in 0..7 {
+            assert!(plans.iter().all(|plan| plan.class(sender, sender) == 0));
+            for receiver in (0..7).filter(|receiver| *receiver != sender) {
+                let drawn: BTreeSet<u8> = plans
+                    .iter()
+                    .map(|plan| plan.class(sender, receiver))
+                    .collect();
+                assert_eq!(drawn.len(), CLASSES, "{sender}->{receiver}");
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 42);
+        assert!(plans.iter().all(|plan| plan.nodes() == 7));
+        assert!(
+            plans
+                .iter()
+                .flat_map(SlowPlan::spells)
+                .any(|spell| spell.sender >= NODES && spell.receiver >= NODES)
+        );
+        assert!(plans.iter().all(|plan| plan.class(0, 7) == 0));
+    }
+
+    /// Spells may name any participant of the plan, and none past it.
+    #[test]
+    fn spells_take_every_participant_of_the_plan() {
+        let spell = |sender, receiver| Spell {
+            sender,
+            receiver,
+            start: Duration::ZERO,
+            length: Duration::from_millis(5),
+            extra: Duration::from_millis(1),
+        };
+        let rows = vec![vec![0u8; 7]; 7];
+        let plan = SlowPlan::new_for(7, rows.clone()).with_spells(vec![spell(4, 6), spell(6, 5)]);
+        assert_eq!(plan.spells().len(), 2);
+        let past =
+            std::panic::catch_unwind(|| SlowPlan::new_for(7, rows).with_spells(vec![spell(7, 0)]));
+        assert!(past.is_err());
+    }
+
     #[test]
     fn draw_covers_every_class_on_every_pair() {
         assert!(SlowPlan::draw(&[]).is_empty());
@@ -1212,6 +1346,58 @@ mod tests {
         assert!(!slowed_run());
         let after: Vec<bool> = calls.iter().map(|call| call.after_gst).collect();
         assert_eq!(after, [false, false, false, false, true, true, true]);
+    }
+
+    /// A plan of [`MAX_PARTITION_NODES`] participants slows the pairs past
+    /// the first four by their classes until GST, bounds them by `slowest`,
+    /// leaves a pair past the plan alone, and restores each pair's underlying
+    /// link after GST.
+    #[test]
+    fn a_plan_of_eight_slows_every_pair_until_gst() {
+        let nodes = MAX_PARTITION_NODES;
+        let mut classes = vec![vec![0u8; nodes]; nodes];
+        classes[5][7] = 3;
+        classes[7][4] = 1;
+        let plan = SlowPlan::new_for(nodes, classes);
+        let degraded = degraded_link();
+        let underlying = |sender: usize, receiver: usize| {
+            if (sender, receiver) == (7, 4) {
+                degraded.clone()
+            } else {
+                default_link()
+            }
+        };
+        let calls = Slowed::new((), plan.clone()).run(|()| {
+            attach(&SIMPLEX_CLASSES);
+            assert_eq!(
+                speed(&slowest(&default_link())),
+                speed(&SIMPLEX_CLASSES[3].apply(&default_link()))
+            );
+            for sender in 0..nodes {
+                for receiver in (0..nodes).filter(|receiver| *receiver != sender) {
+                    let class = usize::from(plan.class(sender, receiver));
+                    let base = underlying(sender, receiver);
+                    assert_eq!(
+                        speed(&link(sender, receiver, &base)),
+                        speed(&SIMPLEX_CLASSES[class].apply(&base)),
+                        "{sender}->{receiver}"
+                    );
+                }
+            }
+            assert_eq!(speed(&link(0, nodes, &degraded)), speed(&degraded));
+            futures::executor::block_on(gst());
+            for sender in 0..nodes {
+                for receiver in (0..nodes).filter(|receiver| *receiver != sender) {
+                    assert_eq!(
+                        speed(&link(sender, receiver, &default_link())),
+                        speed(&underlying(sender, receiver)),
+                        "{sender}->{receiver} after GST"
+                    );
+                }
+            }
+            log()
+        });
+        check_log(&calls, &plan, &SIMPLEX_CLASSES, underlying);
     }
 
     #[test]
@@ -1397,7 +1583,7 @@ mod tests {
                 ACTIVE.set(Some(Active {
                     plan: plan.clone(),
                     table: &SIMPLEX_CLASSES,
-                    underlying: Default::default(),
+                    underlying: vec![None; plan.nodes() * plan.nodes()],
                     after_gst: false,
                     heal_own: false,
                     phase: Some(SlowPhase::FaultPhase),

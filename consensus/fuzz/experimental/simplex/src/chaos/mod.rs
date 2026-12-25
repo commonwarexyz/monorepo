@@ -52,7 +52,8 @@
 //! indefinite-run bug classes such as slow leaks (an episode is bounded by its
 //! finalization budget); and the reference's unexpected-death check (the
 //! deterministic runtime already propagates any engine task panic into the
-//! run).
+//! run; under a storage plan it catches only the victim's stop on an injected
+//! failure, see [`storage`]).
 //!
 //! The same episode also runs with every validator on a simulated machine of
 //! its own ([`hosts`]): there Kill and Reload crash the validator's host, and
@@ -62,6 +63,7 @@ pub(crate) mod hosts;
 pub(crate) mod log;
 pub(crate) mod runner;
 pub(crate) mod schedule;
+mod storage;
 pub(crate) mod twins;
 pub(crate) mod watch;
 

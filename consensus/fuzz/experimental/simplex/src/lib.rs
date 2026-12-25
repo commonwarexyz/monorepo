@@ -40,9 +40,10 @@ pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, EngineSettings,
     FUZZ_LOG_ENV, FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, MAX_TERM_LENGTH, Mode,
-    N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring,
-    TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter,
-    TwinsSetup, TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config,
+    N4F0C4, N4F1C3, N7F0C7, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf,
+    ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector,
+    TwinsReporter, TwinsSetup, TwinsTopology, VIEWS_PER_SECTION, block_relay,
+    bounded_fuzz_runtime_config,
     channel_cut::{self, Channel, ChannelCutGate, ChannelCutPlan},
     clog,
     congestion::{self, CongestionPlan},
@@ -511,6 +512,31 @@ fn check_gaps(gaps: Option<Advances>, phase: &Phase<'_>, faults: u32) {
             progress_gap_bound(faults, simplex::stall_timeout()),
         );
     }
+}
+
+/// The committees the gray-failure and rollback decoders draw for a non-empty
+/// input, each entry equally likely: four honest validators for half the
+/// draws, five or six for an eighth each, and seven for a quarter. Every one is
+/// fault-free, so the validators without one victim are a quorum.
+const DRAWN_COMMITTEES: [Configuration; 8] = [
+    N4F0C4,
+    N4F0C4,
+    N4F0C4,
+    N4F0C4,
+    Configuration::new(5, 0, 5),
+    Configuration::new(6, 0, 6),
+    N7F0C7,
+    N7F0C7,
+];
+
+/// The committee of a gray-failure or rollback input whose bytes are `bytes`:
+/// [`N4F0C4`] for the empty input, otherwise one of [`DRAWN_COMMITTEES`] drawn
+/// from `stream`.
+pub(crate) fn draw_committee(bytes: &[u8], stream: &mut FuzzRng) -> Configuration {
+    if bytes.is_empty() {
+        return N4F0C4;
+    }
+    DRAWN_COMMITTEES[stream.random_range(0..DRAWN_COMMITTEES.len())]
 }
 
 /// How long after its GST a run has to reach its progress target:
@@ -5068,6 +5094,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let congestion = input.congestion;
     let hetero = input.hetero;
     let channel_cut = input.channel_cut;
+    let storage_io = input.storage_io;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -5119,7 +5146,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
         }
         Err(payload) => {
             println!(
-                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
+                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {storage_io}"
             );
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
@@ -5676,6 +5703,7 @@ mod tests {
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         }
     }
 
@@ -8938,6 +8966,7 @@ mod tests {
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
     }
@@ -9331,6 +9360,7 @@ mod tests {
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         }
     }
 

@@ -1,31 +1,36 @@
-//! Rollback: a role-aware fault schedule on four validators.
+//! Rollback: a role-aware fault schedule on four to [`MAX_PARTITION_NODES`]
+//! validators.
 //!
 //! The schedule asks the elector for the leader `L` of a target view `v`, picks
-//! one peer `P`, and names the two others `O1` and `O2`. A driver then runs
-//! three network steps on the [`Controller`]:
+//! one peer `P`, and names every other validator one of the others, `O1`,
+//! `O2`, and so on. A driver then runs three network steps on the
+//! [`Controller`]:
 //!
 //! 1. [`Controller::stage`], just before `L` can propose `v`: what `L` sends to
-//!    `O1` and `O2` is held at their receivers ([`clog::PairHold`]) or its links
+//!    the others is held at their receivers ([`clog::PairHold`]) or its links
 //!    are removed, so `L`'s proposal reaches only `P`. With
 //!    [`RollbackPlan::isolate_peer`], `P` and the others are also kept apart.
 //! 2. [`Controller::supersede`], after `L` voted for its proposal and a decoded
 //!    delay: `P` and the others meet again, and the driver crashes `L` or keeps
-//!    it apart from every peer ([`RollbackPlan::crash`]). `P`, `O1` and `O2` are a
-//!    quorum: they nullify `v` and finalize past it.
+//!    it apart from every peer ([`RollbackPlan::crash`]). `P` and the others,
+//!    every validator but `L`, are a quorum, and `L` and `P` are not: they
+//!    nullify `v` and finalize past it.
 //! 3. [`Controller::rejoin`]: the driver restarts `L` on its storage, and every
-//!    held message is delivered, so `O1` and `O2` receive `L`'s stale messages
-//!    for `v`.
+//!    held message is delivered, so the others receive `L`'s stale messages for
+//!    `v`.
 //!
 //! Peers verify a proposal only from the leader's own notarize vote, so `P`'s
-//! vote alone does not carry it to `O1` or `O2`. The driver records what each
-//! node saw ([`Sighting`]): a run whose proposal reached `O1` or `O2`, or was
-//! never made, is vacuous, which [`report`] counts and no oracle fails.
+//! vote alone does not carry it to the others. The driver records what each
+//! node saw ([`Sighting`]): a run whose proposal reached one of the others, or
+//! was never made, is vacuous, which [`report`] counts and no oracle fails.
 //!
 //! A target opts in with [`run`]. The plan reaches the network builders through
 //! a thread-local, like [`crate::gray_failure`]: [`attach`] starts the pair hold
 //! that the receivers registered next join.
 
-use crate::{PublicKeyOf, clog, fault_log, progress::Watch, simplex::Simplex};
+use crate::{
+    PublicKeyOf, clog, fault_log, progress::Watch, simplex::Simplex, utils::MAX_PARTITION_NODES,
+};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     simplex::elector::{Config as ElectorConfig, Elector, Mode as _},
@@ -44,7 +49,9 @@ use std::{any::Any, cell::RefCell, collections::BTreeSet, fmt, time::Duration};
 /// base stream over the same bytes.
 pub const ROLLBACK_TAG: u8 = 0xa4;
 
-/// The participants of a rollback run.
+/// The participants of a plan from [`RollbackPlan::draw`] and of
+/// [`Roles::new`]. [`RollbackPlan::draw_for`] and [`Roles::new_for`] take 4 to
+/// [`MAX_PARTITION_NODES`].
 pub const NODES: usize = 4;
 
 /// The highest term offset: the target view is the first view of the
@@ -107,14 +114,16 @@ impl RollbackInput {
     }
 }
 
-/// One rollback of a run of [`NODES`] participants.
+/// One rollback of a run of `nodes` participants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RollbackPlan {
+    /// The number of participants, 4 to [`MAX_PARTITION_NODES`].
+    pub nodes: usize,
     /// Which eligible term holds the target view, 1 to [`MAX_TERM_OFFSET`]
     /// (see [`target`]).
     pub term_offset: u8,
-    /// Which of the three participants other than `L`, in index order, is
-    /// `P`: 0 to 2.
+    /// Which of the `nodes - 1` participants other than `L`, in index order,
+    /// is `P`: 0 to `nodes - 2`.
     pub peer: u8,
     /// Remove links instead of holding messages. A held message is delivered
     /// at its release; a message sent over a removed link is lost.
@@ -133,13 +142,26 @@ pub struct RollbackPlan {
 }
 
 impl RollbackPlan {
-    /// Decodes a plan from `stream`. Every field is in its documented range.
-    /// The fault mode ([`RollbackPlan::cut`]) and the stage delay are decoded in
-    /// reverse, so the empty input gives a hold, `P` connected, a crash and the
-    /// longest stage delay: its rollback stages.
+    /// Decodes a plan of [`NODES`] participants ([`Self::draw_for`]).
     pub fn draw(stream: &mut FuzzRng) -> Self {
+        Self::draw_for(stream, NODES)
+    }
+
+    /// Decodes a plan of `nodes` participants from `stream`. Every field is in
+    /// its documented range. The fault mode ([`RollbackPlan::cut`]) and the
+    /// stage delay are decoded in reverse, so the empty input gives a hold, `P`
+    /// connected, a crash and the longest stage delay: its rollback stages.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nodes` is not from 4 to [`MAX_PARTITION_NODES`].
+    pub fn draw_for(stream: &mut FuzzRng, nodes: usize) -> Self {
+        assert!(
+            (NODES..=MAX_PARTITION_NODES).contains(&nodes),
+            "a rollback has {NODES} to {MAX_PARTITION_NODES} nodes, not {nodes}"
+        );
         let term_offset = stream.random_range(1..=MAX_TERM_OFFSET);
-        let peer = stream.random_range(0..3u8);
+        let peer = stream.random_range(0..(nodes - 1) as u8);
         let cut = stream.random_range(0..2u8) == 0;
         let isolate_peer = stream.random_range(0..2u8) == 1;
         let crash = stream.random_range(0..2u8) == 1;
@@ -149,6 +171,7 @@ impl RollbackPlan {
         );
         let down = DOWN_STEP * u32::from(stream.random_range(0..=MAX_DOWN_STEPS));
         Self {
+            nodes,
             term_offset,
             peer,
             cut,
@@ -183,29 +206,64 @@ pub struct Roles {
     pub leader: usize,
     /// `P`: the one peer that receives `L`'s proposal.
     pub peer: usize,
-    /// `O1` and `O2`, in index order.
-    pub others: [usize; 2],
+    /// The others, in index order, then zeros up to the capacity.
+    others: [usize; MAX_PARTITION_NODES - 2],
+    /// How many of `others` are participants.
+    others_len: usize,
 }
 
 impl Roles {
-    /// The roles for the leader `leader` and the plan's choice of peer.
+    /// The roles of [`NODES`] participants ([`Self::new_for`]).
     ///
     /// # Panics
     ///
-    /// Panics unless `leader` is below [`NODES`].
+    /// Panics as [`Self::new_for`] does.
     pub fn new(leader: usize, peer: u8) -> Self {
-        assert!(leader < NODES, "the leader is a participant");
-        let candidates: Vec<usize> = (0..NODES).filter(|node| *node != leader).collect();
-        let peer = candidates[usize::from(peer) % candidates.len()];
-        let others: Vec<usize> = candidates
-            .into_iter()
-            .filter(|node| *node != peer)
-            .collect();
+        Self::new_for(NODES, leader, peer)
+    }
+
+    /// The roles of `nodes` participants for the leader `leader` and the
+    /// plan's choice of peer: `P` is the `peer`-th participant other than
+    /// `leader` in index order, modulo their number, and every participant
+    /// but those two is one of the others.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `nodes` is from 4 to [`MAX_PARTITION_NODES`] and `leader`
+    /// is below `nodes`.
+    pub fn new_for(nodes: usize, leader: usize, peer: u8) -> Self {
+        assert!(
+            (NODES..=MAX_PARTITION_NODES).contains(&nodes),
+            "a rollback has {NODES} to {MAX_PARTITION_NODES} nodes, not {nodes}"
+        );
+        assert!(leader < nodes, "the leader is a participant");
+        let ordinal = usize::from(peer) % (nodes - 1);
+        let peer = (0..nodes)
+            .filter(|node| *node != leader)
+            .nth(ordinal)
+            .expect("the ordinal is below the number of candidates");
+        let mut others = [0; MAX_PARTITION_NODES - 2];
+        let mut others_len = 0;
+        for node in (0..nodes).filter(|node| *node != leader && *node != peer) {
+            others[others_len] = node;
+            others_len += 1;
+        }
         Self {
             leader,
             peer,
-            others: [others[0], others[1]],
+            others,
+            others_len,
         }
+    }
+
+    /// The others: every participant but `L` and `P`, in index order.
+    pub fn others(&self) -> &[usize] {
+        &self.others[..self.others_len]
+    }
+
+    /// The number of participants the roles cover: `L`, `P` and the others.
+    pub const fn nodes(&self) -> usize {
+        self.others_len + 2
     }
 }
 
@@ -257,8 +315,8 @@ pub fn target_view(
     View::new(start.get() + u64::from(plan.term_offset.max(1) - 1) * term_length.get())
 }
 
-/// The target view of `plan` ([`target_view`]) and its roles. `leader` gives
-/// the leader of a view.
+/// The target view of `plan` ([`target_view`]) and its roles among the plan's
+/// participants. `leader` gives the leader of a view.
 pub fn target(
     plan: &RollbackPlan,
     term_length: TermLength,
@@ -266,7 +324,7 @@ pub fn target(
     leader: impl Fn(View) -> usize,
 ) -> (View, Roles) {
     let view = target_view(plan, term_length, optimistic_views);
-    (view, Roles::new(leader(view), plan.peer))
+    (view, Roles::new_for(plan.nodes, leader(view), plan.peer))
 }
 
 /// The view whose first certificate starts the stage of a rollback of `view`:
@@ -323,11 +381,11 @@ pub struct Sighting {
     pub proposed: bool,
     /// `P` received `L`'s vote for it.
     pub peer_saw: bool,
-    /// `O1` or `O2` received `L`'s vote for it.
+    /// One of the others received `L`'s vote for it.
     pub others_saw: bool,
     /// Some node reported a notarization of the target view.
     pub notarized: bool,
-    /// `O1` or `O2` reported a nullification of the target view.
+    /// One of the others reported a nullification of the target view.
     pub nullified: bool,
 }
 
@@ -368,8 +426,8 @@ impl Report {
     }
 
     /// The rollback did not stage ([`Sighting::staged`]): `L` did not propose,
-    /// `P` did not receive `L`'s vote for its proposal, or `O1`, `O2` or a
-    /// notarization saw that proposal.
+    /// `P` did not receive `L`'s vote for its proposal, or one of the others or
+    /// a notarization saw that proposal.
     pub fn vacuous(&self) -> bool {
         self.sighting.is_some_and(|sighting| !sighting.staged())
     }
@@ -423,7 +481,9 @@ pub fn describe() -> Option<String> {
         REPORT.with_borrow(|report| match report.target {
             Some((view, roles)) => format!(
                 "{plan} view={view} leader={} peer={} others={:?}",
-                roles.leader, roles.peer, roles.others
+                roles.leader,
+                roles.peer,
+                roles.others()
             ),
             None => plan.to_string(),
         })
@@ -482,9 +542,10 @@ impl<P: Array> Controller<P> {
     ///
     /// # Panics
     ///
-    /// Panics without an armed plan, unless there are [`NODES`] participants,
-    /// or if the plan holds messages and the network builder did not [`attach`]
-    /// the pair hold.
+    /// Panics without an armed plan, unless there are as many participants as
+    /// the plan has and `roles` cover that many ([`Roles::nodes`]), or if the
+    /// plan holds messages and the network builder did not [`attach`] the pair
+    /// hold.
     pub fn new(
         view: View,
         roles: Roles,
@@ -493,7 +554,16 @@ impl<P: Array> Controller<P> {
         link: &Link,
     ) -> Self {
         let plan = armed().expect("a rollback plan is armed");
-        assert_eq!(participants.len(), NODES, "a rollback has four nodes");
+        assert_eq!(
+            participants.len(),
+            plan.nodes,
+            "a rollback has the plan's nodes"
+        );
+        assert_eq!(
+            roles.nodes(),
+            plan.nodes,
+            "a rollback's roles cover the plan's nodes"
+        );
         let hold = (!plan.cut).then(|| {
             HOLD.with_borrow(|hold| {
                 hold.as_ref()
@@ -518,18 +588,18 @@ impl<P: Array> Controller<P> {
         &self.roles
     }
 
-    /// Holds or cuts `L`'s pairs to `O1` and `O2`, and with `isolate_peer` the
+    /// Holds or cuts `L`'s pairs to the others, and with `isolate_peer` the
     /// pairs between `P` and the others, both ways.
     pub async fn stage(&mut self, context: &deterministic::Context, isolate_peer: bool) {
-        let Roles {
-            leader,
-            peer,
-            others,
-        } = self.roles;
-        let mut pairs: BTreeSet<(usize, usize)> =
-            others.iter().map(|other| (leader, *other)).collect();
+        let roles = self.roles;
+        let (leader, peer) = (roles.leader, roles.peer);
+        let mut pairs: BTreeSet<(usize, usize)> = roles
+            .others()
+            .iter()
+            .map(|other| (leader, *other))
+            .collect();
         if isolate_peer {
-            for other in others {
+            for &other in roles.others() {
                 pairs.insert((peer, other));
                 pairs.insert((other, peer));
             }
@@ -540,15 +610,19 @@ impl<P: Array> Controller<P> {
         });
     }
 
-    /// Opens the pairs between `P` and the others, keeps `L`'s pairs to `O1`
-    /// and `O2` closed, and with `isolate_leader` closes every pair of `L`,
-    /// both ways.
+    /// Opens the pairs between `P` and the others, keeps `L`'s pairs to the
+    /// others closed, and with `isolate_leader` closes every pair of `L`, both
+    /// ways.
     pub async fn supersede(&mut self, context: &deterministic::Context, isolate_leader: bool) {
-        let Roles { leader, others, .. } = self.roles;
-        let mut pairs: BTreeSet<(usize, usize)> =
-            others.iter().map(|other| (leader, *other)).collect();
+        let roles = self.roles;
+        let leader = roles.leader;
+        let mut pairs: BTreeSet<(usize, usize)> = roles
+            .others()
+            .iter()
+            .map(|other| (leader, *other))
+            .collect();
         if isolate_leader {
-            for node in (0..NODES).filter(|node| *node != leader) {
+            for node in (0..self.participants.len()).filter(|node| *node != leader) {
                 pairs.insert((leader, node));
                 pairs.insert((node, leader));
             }
@@ -627,6 +701,7 @@ mod tests {
 
     fn plan(term_offset: u8, peer: u8) -> RollbackPlan {
         RollbackPlan {
+            nodes: NODES,
             term_offset,
             peer,
             cut: false,
@@ -647,6 +722,7 @@ mod tests {
         assert_eq!(
             plan,
             RollbackPlan {
+                nodes: NODES,
                 term_offset: MAX_TERM_OFFSET,
                 peer: 1,
                 cut: false,
@@ -675,11 +751,68 @@ mod tests {
         for leader in 0..NODES {
             for peer in 0..3 {
                 let roles = Roles::new(leader, peer);
-                let mut nodes = vec![roles.leader, roles.peer, roles.others[0], roles.others[1]];
+                let mut nodes = vec![roles.leader, roles.peer];
+                nodes.extend_from_slice(roles.others());
                 nodes.sort_unstable();
                 assert_eq!(nodes, vec![0, 1, 2, 3]);
-                assert!(roles.others[0] < roles.others[1]);
+                assert!(roles.others().is_sorted());
             }
+        }
+    }
+
+    /// A plan of four participants decodes as [`RollbackPlan::draw`] does.
+    #[test]
+    fn a_four_node_draw_is_the_default_draw() {
+        for seed in 0u16..512 {
+            let input = RollbackInput::new(seed.to_le_bytes().to_vec());
+            assert_eq!(
+                RollbackPlan::draw_for(&mut input.rollback(), NODES),
+                RollbackPlan::draw(&mut input.rollback())
+            );
+        }
+    }
+
+    /// A plan of each size picks any validator other than `L` as `P`, and its
+    /// roles name one leader, one peer and every other validator once.
+    #[test]
+    fn roles_of_every_size_cover_the_nodes_once() {
+        for nodes in NODES..=MAX_PARTITION_NODES {
+            let peers: BTreeSet<u8> = (0u16..512)
+                .map(|seed| {
+                    RollbackPlan::draw_for(
+                        &mut RollbackInput::new(seed.to_le_bytes().to_vec()).rollback(),
+                        nodes,
+                    )
+                })
+                .inspect(|plan| assert_eq!(plan.nodes, nodes))
+                .map(|plan| plan.peer)
+                .collect();
+            assert_eq!(peers, (0..nodes as u8 - 1).collect(), "{nodes} nodes");
+            for leader in 0..nodes {
+                for peer in 0..nodes as u8 - 1 {
+                    let roles = Roles::new_for(nodes, leader, peer);
+                    assert_eq!(roles.leader, leader);
+                    assert_ne!(roles.peer, leader);
+                    assert_eq!(roles.nodes(), nodes);
+                    assert_eq!(roles.others().len(), nodes - 2);
+                    assert!(roles.others().is_sorted());
+                    let mut covered = vec![roles.leader, roles.peer];
+                    covered.extend_from_slice(roles.others());
+                    covered.sort_unstable();
+                    assert_eq!(covered, (0..nodes).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plans_and_roles_refuse_a_size_out_of_range() {
+        for nodes in [NODES - 1, MAX_PARTITION_NODES + 1] {
+            let drawn = std::panic::catch_unwind(|| {
+                RollbackPlan::draw_for(&mut RollbackInput::new(vec![1]).rollback(), nodes)
+            });
+            assert!(drawn.is_err(), "{nodes} nodes");
+            assert!(std::panic::catch_unwind(|| Roles::new_for(nodes, 0, 0)).is_err());
         }
     }
 
@@ -861,6 +994,45 @@ mod tests {
         assert_eq!(report().plan, Some(plan));
     }
 
+    /// The controller refuses roles of another committee than the plan's.
+    #[test]
+    fn the_controller_refuses_roles_of_another_committee() {
+        let plan = RollbackPlan {
+            cut: true,
+            ..plan(1, 0)
+        };
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(plan, || {
+                deterministic::Runner::seeded(1).start(|mut context| async move {
+                    let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                    input.configuration = N4F0C4;
+                    input.partition = Partition::Connected;
+                    input.degraded_network = false;
+                    let (oracle, participants, _, _) =
+                        setup_network::<SimplexCertificateMock>(&mut context, &input).await;
+                    Controller::new(
+                        View::new(5),
+                        Roles::new_for(5, 0, 0),
+                        &oracle,
+                        &participants,
+                        &default_link(),
+                    );
+                })
+            })
+        }))
+        .expect_err("roles of five nodes on a plan of four are refused");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with(
+                "assertion `left == right` failed: a rollback's roles cover the plan's nodes"
+            ),
+            "{message}"
+        );
+    }
+
     /// A plan that cuts links holds no message: it attaches no pair hold, and
     /// its count of held messages is zero.
     #[test]
@@ -947,7 +1119,7 @@ mod tests {
                 let (oracle, participants, _, mut registrations) =
                     setup_network::<SimplexCertificateMock>(&mut context, &input).await;
                 let roles = Roles::new(0, 0);
-                assert_eq!((roles.peer, roles.others), (1, [2, 3]));
+                assert_eq!((roles.peer, roles.others()), (1, &[2, 3][..]));
                 let mut controller =
                     Controller::new(View::new(5), roles, &oracle, &participants, &default_link());
                 let index: BTreeMap<_, _> = participants
@@ -983,7 +1155,7 @@ mod tests {
                     for peer in &participants[1..] {
                         senders[0].send(Recipients::One(peer.clone()), vec![round], false);
                     }
-                    for other in roles.others {
+                    for &other in roles.others() {
                         senders[1].send(
                             Recipients::One(participants[other].clone()),
                             vec![10 + round],

@@ -3694,6 +3694,7 @@ mod tests {
             congestion: crate::congestion::CongestionPlan::default(),
             hetero: crate::hetero::HeteroPlan::default(),
             channel_cut: crate::channel_cut::ChannelCutPlan::default(),
+            storage_io: crate::storage_io::StorageIoPlan::default(),
         }
     }
 
@@ -3877,6 +3878,7 @@ mod tests {
             congestion: crate::congestion::CongestionPlan::default(),
             hetero: crate::hetero::HeteroPlan::default(),
             channel_cut: crate::channel_cut::ChannelCutPlan::default(),
+            storage_io: crate::storage_io::StorageIoPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

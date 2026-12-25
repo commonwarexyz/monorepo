@@ -382,14 +382,11 @@ impl<K: Array, D: Digest> Driver<K, D> {
     fn sighting(&self) -> Sighting {
         let view = self.view;
         let saw = |node: usize| voted(&self.records[node].lock(), view);
-        let Roles {
-            leader,
-            peer,
-            others,
-        } = self.roles;
+        let roles = self.roles;
+        let others = roles.others();
         Sighting {
-            proposed: saw(leader),
-            peer_saw: saw(peer),
+            proposed: saw(roles.leader),
+            peer_saw: saw(roles.peer),
             others_saw: others.iter().any(|other| saw(*other)),
             notarized: self.records.iter().any(|record| {
                 record
@@ -904,6 +901,7 @@ mod tests {
     fn plans() -> [RollbackPlan; 3] {
         [
             RollbackPlan {
+                nodes: rollback::NODES,
                 term_offset: 1,
                 peer: 0,
                 cut: true,
@@ -913,6 +911,7 @@ mod tests {
                 down: Duration::ZERO,
             },
             RollbackPlan {
+                nodes: rollback::NODES,
                 term_offset: 2,
                 peer: 1,
                 cut: false,
@@ -922,6 +921,7 @@ mod tests {
                 down: DOWN_STEP,
             },
             RollbackPlan {
+                nodes: rollback::NODES,
                 term_offset: 3,
                 peer: 2,
                 cut: true,

@@ -1,21 +1,21 @@
 //! Gray-failure runs of the Standard Simplex runner
 //! (`exp_simplex_cert_mock_gray_failure`).
 //!
-//! Four honest validators run on a connected, loss-free network, and one of
-//! them, the victim, is degraded as its [`GrayFailurePlan`] says
+//! Four to seven honest validators run on a connected, loss-free network, and
+//! one of them, the victim, is degraded as its [`GrayFailurePlan`] says
 //! ([`gray_failure`]). The run has two phases:
 //!
-//! 1. Under the gray failure, the three other validators must finalize the
-//!    run's target within the post-GST window (`post_gst_window`): a quorum
-//!    without the victim.
-//! 2. The controller heals every pair of the victim; then all four must
+//! 1. Under the gray failure, the other validators must finalize the run's
+//!    target within the post-GST window (`post_gst_window`): a quorum without
+//!    the victim.
+//! 2. The controller heals every pair of the victim; then all of them must
 //!    finalize one above the highest view any of them had finalized
 //!    ([`TargetPolicy::AdvanceGlobalMax`]) within the same window, so the victim
 //!    catches up.
 //!
 //! A phase that misses its window panics with each watched node's state and the
 //! plan ([`commonware_consensus_fuzz_core::progress::wait`]). The run then checks the Standard runner's safety
-//! invariants over all four engines and that no validator blocked another.
+//! invariants over all engines and that no validator blocked another.
 
 use crate::{
     NO_PROGRESS, join_finalizers, post_gst_window, run_standard_once, spawn_finalizers,
@@ -28,7 +28,7 @@ use commonware_consensus::{
     types::{TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode, N4F0C4,
+    BlockFilterChoice, CertifyChoice, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode,
     ReporterWiring, draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size,
     gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
     print_fuzz_input,
@@ -51,16 +51,17 @@ pub const TARGETS: RangeInclusive<u64> = 2..=12;
 ///
 /// The base stream gives the target ([`TARGETS`]), the term length, the
 /// forwarding policy, the mailbox size, the reporter wiring, the seed of the
-/// runtime's tape and last the lookahead and handoff
-/// ([`draw_lookahead_and_handoff`]). The rest is fixed: four honest validators
-/// ([`N4F0C4`]) on a connected network without degraded links, every validator
-/// certifies, no block is withheld, and the 1 s and 2 s
-/// timeouts of the runner. The gray stream gives the plan.
+/// runtime's tape, the lookahead and handoff ([`draw_lookahead_and_handoff`])
+/// and last the committee (`draw_committee`): four honest validators
+/// ([`N4F0C4`](commonware_consensus_fuzz_core::N4F0C4)) for the
+/// empty input, otherwise four to seven. The rest is fixed: a connected
+/// network without degraded links, every validator certifies, no block is
+/// withheld, and the 1 s and 2 s timeouts of the runner. The gray stream gives
+/// the plan, of the committee's size.
 pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
     let mut base = input.base();
     let mut run =
         FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).expect("the empty input decodes");
-    run.configuration = N4F0C4;
     run.partition = Partition::Connected;
     run.degraded_network = false;
     run.certify = CertifyChoice::Always;
@@ -81,12 +82,14 @@ pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
     run.reporting = ReporterWiring::arbitrary(&mut Unstructured::new(&knobs[4..]))
         .expect("a short input decodes");
     run.raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
+    run.configuration = crate::draw_committee(input.bytes(), &mut base);
+    let nodes = run.configuration.n as usize;
     // This decoder draws neither the size gate nor a degraded victim: every
     // run may arm the fuzzed sizes, and the victim is the last node.
     run.sizes_enable = true;
-    run.degraded_victim = N4F0C4.n as usize - 1;
-    (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
-    let plan = GrayFailurePlan::draw(&mut input.gray(), run.required_containers);
+    run.degraded_victim = nodes - 1;
+    let plan = GrayFailurePlan::draw_for(&mut input.gray(), nodes, run.required_containers);
     (run, plan)
 }
 
@@ -109,7 +112,7 @@ pub fn fuzz<P: simplex::Simplex>(input: GrayFailureInput) {
 }
 
 /// The two phases of a gray-failure run whose engines run (see the module
-/// docs). `reporters` holds the four honest engines' reporters in participant
+/// docs). `reporters` holds the honest engines' reporters in participant
 /// order; `target` is the run's target.
 ///
 /// # Panics
@@ -153,7 +156,7 @@ pub(crate) async fn phases<K, R>(
     #[cfg(test)]
     tests::plant_phase1(oracle, participants).await;
 
-    // Phase 1: the three others finalize the target without the victim.
+    // Phase 1: the others finalize the target without the victim.
     let (finalizers, watches) = spawn_finalizers(
         context,
         participants,
@@ -181,7 +184,7 @@ pub(crate) async fn phases<K, R>(
     .await;
     gray_failure::record_phase("gray-1", &watches, fault_log::now(context));
 
-    // Phase 2: heal the victim; all four finalize one above the highest view.
+    // Phase 2: heal the victim; all finalize one above the highest view.
     controller.heal(context).await;
     #[cfg(test)]
     tests::plant_phase2(oracle, participants, plan.victim).await;
@@ -193,7 +196,7 @@ pub(crate) async fn phases<K, R>(
         .targets(&baselines)
         .first()
         .copied()
-        .expect("four reporters");
+        .expect("the run has reporters");
     let (finalizers, watches) = spawn_finalizers(
         context,
         participants,
@@ -231,10 +234,14 @@ pub(crate) async fn phases<K, R>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{RunAudit, SimplexCertificateMock};
-    use commonware_consensus_fuzz_core::gray_failure::{Direction, Event, GrayKind, Pattern};
+    use crate::{DRAWN_COMMITTEES, RunAudit, SimplexCertificateMock};
+    use commonware_consensus_fuzz_core::{
+        N4F0C4, N7F0C7,
+        gray_failure::{Direction, Event, GrayKind, Pattern},
+    };
     use std::{
         cell::Cell,
+        collections::BTreeSet,
         panic::{AssertUnwindSafe, catch_unwind},
     };
 
@@ -296,6 +303,36 @@ pub(crate) mod tests {
         run
     }
 
+    /// [`run_input`] on seven honest validators, the victim the last, as the
+    /// decoder draws them.
+    fn seven_node_input(target: u64, seed: u64) -> FuzzInput {
+        let mut run = run_input(target, 1, seed);
+        run.configuration = N7F0C7;
+        run.degraded_victim = N7F0C7.n as usize - 1;
+        run
+    }
+
+    /// A plan of seven participants that degrades `victim`'s pairs with the
+    /// peers of `peer_mask` from genesis for the whole phase.
+    fn seven_node_plan(
+        victim: usize,
+        kind: GrayKind,
+        direction: Direction,
+        peer_mask: u8,
+    ) -> GrayFailurePlan {
+        GrayFailurePlan {
+            nodes: 7,
+            ..plan(
+                victim,
+                kind,
+                direction,
+                peer_mask,
+                StartTrigger::Genesis,
+                Pattern::Continuous,
+            )
+        }
+    }
+
     /// Runs `run` with `plan` armed and returns its audit.
     fn gray_run(run: FuzzInput, plan: GrayFailurePlan) -> RunAudit {
         gray_failure::run(plan, || {
@@ -312,6 +349,7 @@ pub(crate) mod tests {
         pattern: Pattern,
     ) -> GrayFailurePlan {
         GrayFailurePlan {
+            nodes: gray_failure::NODES,
             victim,
             kind,
             direction,
@@ -323,8 +361,8 @@ pub(crate) mod tests {
 
     /// Checks the report of a passing run of `plan`: the pairs were degraded
     /// before the first phase passed, only pairs of the victim were touched,
-    /// and the second phase watched all four nodes, the victim below its
-    /// target at the start.
+    /// and the second phase watched every node, the victim below its target at
+    /// the start.
     fn check_report(plan: GrayFailurePlan) {
         let report = gray_failure::report();
         assert_eq!(report.plan, Some(plan));
@@ -353,7 +391,7 @@ pub(crate) mod tests {
                 .all(|(sender, receiver)| *sender == plan.victim || *receiver == plan.victim),
             "{report:?}"
         );
-        assert_eq!(phase2.1.len(), 4);
+        assert_eq!(phase2.1.len(), plan.nodes);
         let victim = phase2
             .1
             .iter()
@@ -373,9 +411,19 @@ pub(crate) mod tests {
 
     #[test]
     fn decoding_keeps_the_run_honest_and_connected() {
+        assert_eq!(
+            decode(&GrayFailureInput::new(Vec::new())).0.configuration,
+            N4F0C4
+        );
+        let mut sizes = BTreeSet::new();
         for seed in 0u16..200 {
             let (run, plan) = decode(&GrayFailureInput::new(seed.to_le_bytes().to_vec()));
-            assert_eq!(run.configuration, N4F0C4);
+            assert!(DRAWN_COMMITTEES.contains(&run.configuration));
+            assert_eq!(run.configuration.faults, 0);
+            assert_eq!(plan.nodes, run.configuration.n as usize);
+            assert!(plan.victim < plan.nodes);
+            assert_eq!(run.degraded_victim, plan.nodes - 1);
+            sizes.insert(plan.nodes);
             assert!(run.partition.is_connected());
             assert!(!run.degraded_network);
             assert!(TARGETS.contains(&run.required_containers));
@@ -386,6 +434,7 @@ pub(crate) mod tests {
                 assert!(k < run.required_containers);
             }
         }
+        assert_eq!(sizes, BTreeSet::from([4, 5, 6, 7]));
     }
 
     /// Every value of every plan dimension, each in a passing run.
@@ -469,6 +518,45 @@ pub(crate) mod tests {
         gray_run(run_input(4, 1, 3), plan);
         check_report(plan);
         assert!(commonware_consensus_fuzz_core::clog::held_messages() > 0);
+    }
+
+    /// Seven validators run each kind of gray failure without a failed check.
+    #[test]
+    fn seven_validators_run_every_kind() {
+        let plans = [
+            seven_node_plan(6, GrayKind::Hold, Direction::Both, 0b11_1111),
+            seven_node_plan(
+                2,
+                GrayKind::Slow {
+                    latency_ms: 4000,
+                    jitter_ms: 500,
+                },
+                Direction::Inbound,
+                0b10_0101,
+            ),
+            seven_node_plan(
+                4,
+                GrayKind::Lossy {
+                    drop_pct: 95,
+                    latency_ms: 500,
+                },
+                Direction::Outbound,
+                0b01_1010,
+            ),
+        ];
+        for plan in plans {
+            gray_run(seven_node_input(3, 7), plan);
+        }
+    }
+
+    #[test]
+    fn replaying_a_seven_validator_run_gives_the_same_run() {
+        let plan = seven_node_plan(5, GrayKind::Hold, Direction::Both, 0b01_0110);
+        let first = gray_run(seven_node_input(3, 11), plan);
+        let report = gray_failure::report();
+        let second = gray_run(seven_node_input(3, 11), plan);
+        assert_eq!(first.auditor_state, second.auditor_state);
+        assert_eq!(report, gray_failure::report());
     }
 
     #[test]

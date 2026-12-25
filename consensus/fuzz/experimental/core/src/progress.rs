@@ -565,6 +565,7 @@ mod tests {
     #[test]
     fn a_progress_wait_that_misses_names_the_rollback_plan() {
         let plan = rollback::RollbackPlan {
+            nodes: rollback::NODES,
             term_offset: 2,
             peer: 1,
             cut: true,

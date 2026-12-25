@@ -16,7 +16,7 @@ use crate::{
     clog::ClogPlan,
     fault_envelope::{PLAN_SLOT_BYTES, Plans},
     framing::{ConfigExtension, Draft, PlanExtension},
-    slow::SlowPlan,
+    slow::{self, SlowPlan},
     strategy::StrategyChoice,
     utils::{Partition, SetPartition},
 };
@@ -907,8 +907,25 @@ impl PlanExtension for ClogExt {
 pub struct SlowExt {
     /// The raw slot.
     pub slot: [u8; PLAN_SLOT_BYTES],
-    /// The slow links.
+    /// The slow links of a four-node run ([`slow::NODES`]).
     pub plan: SlowPlan,
+}
+
+impl SlowExt {
+    /// The slow links of a run of `n` validators: [`Self::plan`] for
+    /// [`slow::NODES`] validators and for the empty baseline, which slows
+    /// nothing; otherwise [`SlowPlan::draw_for`] over the slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it draws and `n` is not a size [`SlowPlan::draw_for`] takes.
+    pub fn plan_for(&self, n: usize) -> SlowPlan {
+        if n == slow::NODES || self.plan == SlowPlan::default() {
+            self.plan.clone()
+        } else {
+            SlowPlan::draw_for(n, &self.slot)
+        }
+    }
 }
 
 impl PlanExtension for SlowExt {
@@ -938,8 +955,26 @@ impl PlanExtension for SlowExt {
 pub struct CompoundExt {
     /// The raw slot.
     pub slot: [u8; PLAN_SLOT_BYTES],
-    /// The plans.
+    /// The plans of a four-node run ([`slow::NODES`]).
     pub plans: Plans,
+}
+
+impl CompoundExt {
+    /// The plans of a run of `n` validators: [`Self::plans`] for
+    /// [`slow::NODES`] validators and for the empty baseline, which arms no
+    /// axis; otherwise [`Plans::from_slot_for`] over the slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it draws, the slow bit is set and `n` is not a size
+    /// [`SlowPlan::draw_for`] takes.
+    pub fn plans_for(&self, n: usize) -> Plans {
+        if n == slow::NODES || self.plans == Plans::default() {
+            self.plans.clone()
+        } else {
+            Plans::from_slot_for(n, self.slot)
+        }
+    }
 }
 
 impl PlanExtension for CompoundExt {
@@ -1043,6 +1078,37 @@ mod tests {
         writes_back_its_slot::<ClogExt>(|ext| ext.plan.is_empty());
         writes_back_its_slot::<SlowExt>(|ext| ext.plan == SlowPlan::default());
         writes_back_its_slot::<CompoundExt>(|ext| ext.plans == Plans::default());
+    }
+
+    /// The empty baseline slows nothing at every committee size, a four-node
+    /// run keeps the decoded plans, and a larger one draws its own from the
+    /// slot.
+    #[test]
+    fn plan_extensions_size_their_plans_to_the_committee() {
+        assert_eq!(SlowExt::empty_baseline().plan_for(7), SlowPlan::default());
+        assert_eq!(CompoundExt::empty_baseline().plans_for(7), Plans::default());
+        // The all-zero slot of a decoded input is not the empty baseline.
+        let zero = [0u8; PLAN_SLOT_BYTES];
+        assert_eq!(
+            SlowExt::decode_slot(&zero).plan_for(7),
+            SlowPlan::draw_for(7, &zero)
+        );
+        assert_eq!(
+            CompoundExt::decode_slot(&zero).plans_for(7),
+            Plans::from_slot_for(7, zero)
+        );
+        let mut rng = commonware_utils::test_rng();
+        for _ in 0..256 {
+            let mut slot = [0u8; PLAN_SLOT_BYTES];
+            rng.fill_bytes(&mut slot);
+            let slowed = SlowExt::decode_slot(&slot);
+            assert_eq!(slowed.plan_for(slow::NODES), slowed.plan);
+            assert_eq!(slowed.plan_for(7), SlowPlan::draw_for(7, &slot));
+            let compound = CompoundExt::decode_slot(&slot);
+            assert_eq!(compound.plans_for(slow::NODES), compound.plans);
+            assert_eq!(compound.plans_for(7), Plans::from_slot_for(7, slot));
+            assert_eq!(compound.plans_for(7).axes, compound.plans.axes);
+        }
     }
 
     /// The all-zero slot arms the clog and compound plans, and the slow plan

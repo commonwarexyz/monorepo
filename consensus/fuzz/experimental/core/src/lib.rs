@@ -28,6 +28,7 @@ pub mod single_node_tear;
 pub mod sizes;
 pub mod slow;
 pub mod state_bounds;
+pub mod storage_io;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
 pub mod strategy;
@@ -43,7 +44,6 @@ pub mod yielding_sync;
 use crate::{
     disrupter::Disrupter,
     simplex_audit::{ActivityRecorder, RecordingAutomaton, RecordingReporter},
-    single_node_tear::TornShadowContext,
     strategy::{
         AnyScope, FutureScope, HeaderScope, SmallScope, SplitHeader, Strategy, StrategyChoice,
     },
@@ -52,7 +52,6 @@ use crate::{
         Action, BaselineTopology, Partition, SetPartition, apply_partition_over_topology,
         link_peers, register,
     },
-    yielding_sync::YieldingSyncContext,
 };
 use arbitrary::Arbitrary;
 use commonware_actor::Feedback;
@@ -455,6 +454,7 @@ impl fmt::Debug for FuzzInputDebug<'_> {
             .field("congestion", &format_args!("{}", input.congestion))
             .field("hetero", &format_args!("{}", input.hetero))
             .field("channel_cut", &format_args!("{}", input.channel_cut))
+            .field("storage_io", &format_args!("{}", input.storage_io))
             .finish()
     }
 }
@@ -462,8 +462,10 @@ impl fmt::Debug for FuzzInputDebug<'_> {
 /// With the fuzz log on, prints the run's mode, effective term length, knob
 /// vector ([`knobs::KnobPlan`]'s `Display`) and input, whose congestion is its
 /// congestion vector ([`congestion::CongestionPlan`]'s `Display`), whose
-/// heterogeneous settings are [`hetero::HeteroPlan`]'s `Display` and whose
-/// channel cut is [`channel_cut::ChannelCutPlan`]'s `Display`.
+/// heterogeneous settings are [`hetero::HeteroPlan`]'s `Display`, whose
+/// channel cut is [`channel_cut::ChannelCutPlan`]'s `Display` and whose
+/// storage faults are its storage fault vector
+/// ([`storage_io::StorageIoPlan`]'s `Display`).
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
@@ -537,6 +539,10 @@ pub struct FuzzInput {
     /// runner applies it ([`channel_cut::ChannelCutExt`]); no cut on every
     /// input that does not draw it.
     pub channel_cut: channel_cut::ChannelCutPlan,
+    /// The storage faults on one victim validator of a run whose runner
+    /// applies them ([`storage_io::StorageIoExt`]); no fault on every input
+    /// that does not draw it.
+    pub storage_io: storage_io::StorageIoPlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -1301,6 +1307,14 @@ where
         self.engine_returned
     }
 
+    /// Forgets every engine return recorded so far (see
+    /// [`Self::engine_returned`]), for a return the driver caused and judged
+    /// itself, such as a stop on a storage failure it injected. Call it after
+    /// the engine handle was taken, so the return cannot be recorded again.
+    pub fn excuse_engine_return(&mut self) {
+        self.engine_returned = false;
+    }
+
     /// Take the application handle for a crash/restart abort, leaving `None`.
     pub fn take_app_handle(&mut self) -> Option<Handle<()>> {
         self.app_handle.take()
@@ -1758,16 +1772,11 @@ where
         forward: forwarding,
         track_historical_votes: settings.track_historical_votes,
     };
-    let engine = Engine::new(
-        YieldingSyncContext::new(
-            TornShadowContext::new(
-                SubscriberContext::new(context.child("engine")),
-                single_node_tear::current(),
-            ),
-            yielding_sync::turns(),
-        ),
-        engine_cfg,
+    let storage = storage_io::engine_storage(
+        SubscriberContext::new(context.child("engine")),
+        &engine_cfg.partition,
     );
+    let engine = Engine::new(storage, engine_cfg);
     engine.start(
         (vote_sender, vote_receiver),
         (certificate_sender, certificate_receiver),
@@ -1901,6 +1910,41 @@ where
     votes
 }
 
+/// One record of a voter journal: its section, its offset in the section and
+/// its encoded artifact.
+pub type JournalRecord = (u64, u64, Vec<u8>);
+
+/// Reads the voter journal in `partition` as [`journaled_votes`] does, and
+/// returns every record it replays, in replay order, or the error that stopped
+/// the open or the replay. The journal is opened on a child of `context` with
+/// the attribute `read = read`.
+///
+/// # Panics
+///
+/// Panics when a blob of the journal is still open after
+/// [`JOURNAL_RELEASE_PASSES`] executor passes.
+pub async fn try_journaled_votes<P: simplex::Simplex>(
+    context: deterministic::Context,
+    scheme: &P::Scheme,
+    partition: &str,
+    read: u64,
+) -> Result<Vec<JournalRecord>, JournalError> {
+    let context = context.with_attribute("read", read);
+    let mut replay =
+        try_open_voter_journal::<P::Scheme, Sha256Digest>(&context, scheme, partition).await?;
+    let mut records = Vec::new();
+    while let Some(item) = replay.next().await {
+        let (section, offset, _, artifact) = item?;
+        records.push((
+            section,
+            offset,
+            commonware_codec::Encode::encode(&artifact).to_vec(),
+        ));
+    }
+    drop(replay);
+    Ok(records)
+}
+
 /// Opens the voter journal in `partition` on a child of `context`, as
 /// [`start_validator_engine`] configures it, retrying while the runtime reports
 /// one of its blobs as open (see [`journaled_votes`]).
@@ -1909,6 +1953,22 @@ async fn open_voter_journal<S, D>(
     scheme: &S,
     partition: &str,
 ) -> Recovery<deterministic::Context, Artifact<S, D>>
+where
+    S: CertificateScheme<Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>>,
+    D: Digest,
+{
+    try_open_voter_journal(context, scheme, partition)
+        .await
+        .unwrap_or_else(|error| panic!("unable to open the voter journal: {error:?}"))
+}
+
+/// [`open_voter_journal`], returning the error of an open that fails for any
+/// other reason than a blob still open.
+async fn try_open_voter_journal<S, D>(
+    context: &deterministic::Context,
+    scheme: &S,
+    partition: &str,
+) -> Result<Recovery<deterministic::Context, Artifact<S, D>>, JournalError>
 where
     S: CertificateScheme<Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
@@ -1929,7 +1989,7 @@ where
         )
         .await;
         match opened {
-            Ok(replay) => return replay,
+            Ok(replay) => return Ok(replay),
             Err(JournalError::Runtime(RuntimeError::BlobAlreadyOpen(_, blob))) => {
                 assert!(
                     passes < JOURNAL_RELEASE_PASSES,
@@ -1939,7 +1999,7 @@ where
                 passes += 1;
                 reschedule().await;
             }
-            Err(error) => panic!("unable to open the voter journal: {error:?}"),
+            Err(error) => return Err(error),
         }
     }
 }

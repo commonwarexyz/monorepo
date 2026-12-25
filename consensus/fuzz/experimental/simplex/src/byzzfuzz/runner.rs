@@ -683,6 +683,7 @@ mod tests {
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         }
     }
 

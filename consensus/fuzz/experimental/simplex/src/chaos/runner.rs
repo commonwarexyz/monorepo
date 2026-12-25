@@ -57,6 +57,12 @@
 //! covered are cut as a crash cuts them, so the durable restart replays the
 //! torn journal (`consensus/fuzz/experimental/specs/single-node-torn-writes.md`).
 //!
+//! The input's storage plan ([`super::storage`]) fails the storage of one
+//! victim validator: I/O errors while it runs or at a restart, after which it
+//! must stop and is restarted, or a bit flip in a closed journal blob at a
+//! crash, after which it stays down. Such an episode runs its runtime with
+//! caught panics and judges every engine at each step boundary.
+//!
 //! The loop itself ([`episode`]) does not know how a validator crashes: it
 //! enacts Kill, Start and Reload through a [`Crashes`] backend. [`run`] crashes
 //! a validator inside the episode's one runtime with [`Tears`];
@@ -65,6 +71,7 @@
 use super::{
     log,
     schedule::{Action, Condition, Schedule},
+    storage::{STORAGE_IO_EXTRA, StorageFaults},
     watch::Checker,
 };
 use crate::{
@@ -83,8 +90,8 @@ use commonware_consensus::{
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    CertifyChoice, EngineSettings, FUZZ_LOG_ENV, FuzzInput, ManagedValidator, N4F0C4, PublicKeyOf,
-    bounds, build_validator_with_settings,
+    CertifyChoice, Configuration, EngineSettings, FUZZ_LOG_ENV, FuzzInput, ManagedValidator,
+    N4F0C4, PublicKeyOf, bounds, build_validator_with_settings,
     channel_cut::{self, ChannelCutGate, ChannelCutPlan},
     clog, congestion,
     hetero::WindowScale,
@@ -97,6 +104,8 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::{Error as SimError, Link, Oracle};
+#[cfg(test)]
+use commonware_runtime::Spawner as _;
 use commonware_runtime::{Clock, Runner, Supervisor, deterministic};
 use commonware_utils::{Array, FuzzRng};
 use rand::RngExt as _;
@@ -161,7 +170,7 @@ fn liveness_window(scale: WindowScale) -> Duration {
 /// `2 * steps` actions. The liveness window ([`liveness_window`]) and the final
 /// settle follow. A run still going then is stuck, and a missed window fails
 /// first with its own message.
-fn runtime_deadline(steps: usize, scale: WindowScale) -> Duration {
+pub(super) fn runtime_deadline(steps: usize, scale: WindowScale) -> Duration {
     let step = Duration::from_millis(CHAOS_JITTER_MS)
         + single_node_tear::UNSYNCED_WAIT
         + CHAOS_RESTART_DOWNTIME
@@ -399,6 +408,43 @@ pub(crate) mod seams {
         /// receiver that the network delivers a message to and nobody reads
         /// ([`plant_unread`]).
         UnreadAtFinish,
+        /// At the faulty restart of a storage restart plan, a failure the
+        /// controller draws is counted and the operation goes on, as a storage
+        /// stack that swallowed it would.
+        SwallowRestartFailure,
+        /// When a storage I/O error plan arms, a failure the controller draws
+        /// is counted and the operation goes on, as a storage stack that
+        /// swallowed it would.
+        SwallowLiveFailure,
+        /// When a storage I/O error plan arms, the first failure the
+        /// controller draws is swallowed as with [`Plant::SwallowLiveFailure`],
+        /// and later ones are not.
+        SwallowFirstFailure,
+        /// When a storage I/O error plan arms, a failure the controller draws
+        /// is swallowed as with [`Plant::SwallowLiveFailure`]; at the
+        /// victim's next restart its vote channel closes, so its engine
+        /// returns with failures injected and no storage panic.
+        ReturnAfterSwallowedFailure,
+        /// From the arm of a storage I/O error plan to the victim's next Kill
+        /// or Reload, a failure the controller draws is swallowed as with
+        /// [`Plant::SwallowLiveFailure`], and the crash waits a while first,
+        /// as in the time between a step boundary and a crash. Failures after
+        /// the crash are delivered.
+        SwallowBeforeCrash,
+        /// At the flip of a storage bit flip plan, the read before the flip
+        /// counts as empty, so every record the journal replays after it is
+        /// new.
+        FlipAddsRecord,
+        /// At the first step boundary of an armed storage plan, a task that
+        /// is not the victim's panics.
+        StrayPanic,
+        /// In the settle window after the terminal liveness gate of a run
+        /// with a storage plan, a task that is not the victim's panics.
+        StrayPanicAtFinish,
+        /// Before the first Kill or Reload, the crashed validator's engine
+        /// returns as with [`Plant::ReturnBeforeAbort`], and a task that is
+        /// not the victim's panics.
+        StrayPanicBeforeAbort,
     }
 
     /// A receiver of validator 0 on a channel no engine reads, wrapped as a
@@ -592,9 +638,14 @@ pub(super) trait Crashes<P: Simplex> {
         input: &commonware_consensus_fuzz_core::FuzzInput,
     );
 
-    /// [`Action::Reload`]: crash `mv` and restart it on its durable storage
-    /// after [`CHAOS_RESTART_DOWNTIME`].
-    async fn reload(
+    /// The crash of [`Action::Reload`]: crash `mv`, for
+    /// [`Self::reload_restart`] to restart.
+    async fn reload_crash(&mut self, mv: &mut ChaosValidator<P>, context: &deterministic::Context);
+
+    /// The restart of [`Action::Reload`]: restart `mv`, crashed by
+    /// [`Self::reload_crash`], on its durable storage after
+    /// [`CHAOS_RESTART_DOWNTIME`].
+    async fn reload_restart(
         &mut self,
         mv: &mut ChaosValidator<P>,
         context: &deterministic::Context,
@@ -621,6 +672,13 @@ impl<P: Simplex> Crashes<P> for Tears<PublicKeyOf<P>> {
         relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
         input: &commonware_consensus_fuzz_core::FuzzInput,
     ) {
+        // A start after a kill finds no shadow, which the tear took. One
+        // after a stop that tore nothing, as a storage fault plan restarts a
+        // stopped victim, forgets the stopped engine's shadows: the restart
+        // check's raw opens settle their unsynced writes.
+        if let Some((shadow, _)) = &self.armed {
+            shadow.forget(mv.partition());
+        }
         restart_durable(
             mv,
             context,
@@ -634,7 +692,15 @@ impl<P: Simplex> Crashes<P> for Tears<PublicKeyOf<P>> {
         .await
     }
 
-    async fn reload(
+    async fn reload_crash(&mut self, mv: &mut ChaosValidator<P>, context: &deterministic::Context) {
+        // The tear lands after the abort and before the restart reads the
+        // journal, whose own abort is then a no-op.
+        let plan = self.plan(context, mv.partition()).await;
+        lifecycle::abort_tasks(mv).await;
+        self.tear(context, mv.idx(), mv.partition(), plan).await;
+    }
+
+    async fn reload_restart(
         &mut self,
         mv: &mut ChaosValidator<P>,
         context: &deterministic::Context,
@@ -643,11 +709,6 @@ impl<P: Simplex> Crashes<P> for Tears<PublicKeyOf<P>> {
         relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
         input: &commonware_consensus_fuzz_core::FuzzInput,
     ) {
-        // The tear lands after the abort and before the restart reads the
-        // journal, whose own abort is then a no-op.
-        let plan = self.plan(context, mv.partition()).await;
-        lifecycle::abort_tasks(mv).await;
-        self.tear(context, mv.idx(), mv.partition(), plan).await;
         restart_durable(
             mv,
             context,
@@ -752,6 +813,7 @@ async fn enact<P: Simplex, C: Crashes<P>>(
     relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
     input: &commonware_consensus_fuzz_core::FuzzInput,
     crashes: &mut C,
+    storage: &mut StorageFaults,
 ) {
     #[cfg(test)]
     if let Action::Kill(i) | Action::Reload(i) = action
@@ -759,17 +821,47 @@ async fn enact<P: Simplex, C: Crashes<P>>(
     {
         crate::tests::close_vote_channel_of(context, oracle, managed[i].validator()).await;
     }
+    #[cfg(test)]
+    if let Action::Kill(i) | Action::Reload(i) = action
+        && seams::take(|plant| plant == seams::Plant::StrayPanicBeforeAbort).is_some()
+    {
+        crate::tests::close_vote_channel_of(context, oracle, managed[i].validator()).await;
+        let planted = context.child("stray").spawn(|_| async move {
+            panic!("a planted panic before the crash");
+        });
+        assert!(
+            planted.await.is_err(),
+            "the runtime catches the planted panic"
+        );
+    }
+    // The lifecycle futures are boxed: with the storage faults around the
+    // backend's, they are past the compiler's layout depth in the cluster's
+    // future of the hosts layout.
     match action {
-        Action::Kill(i) => crashes.kill(&mut managed[i], context).await,
+        Action::Kill(i) => Box::pin(storage.kill(&mut managed[i], context, crashes)).await,
         Action::Start(i) => {
-            crashes
-                .start(&mut managed[i], context, oracle, participants, relay, input)
-                .await
+            Box::pin(storage.start(
+                &mut managed[i],
+                context,
+                oracle,
+                participants,
+                relay,
+                input,
+                crashes,
+            ))
+            .await
         }
         Action::Reload(i) => {
-            crashes
-                .reload(&mut managed[i], context, oracle, participants, relay, input)
-                .await
+            Box::pin(storage.reload(
+                &mut managed[i],
+                context,
+                oracle,
+                participants,
+                relay,
+                input,
+                crashes,
+            ))
+            .await
         }
         Action::Disconnect(i) => net.disconnect(i).await,
         Action::Reconnect(i) => net.reconnect(i).await,
@@ -799,7 +891,9 @@ fn finalize_votes<P: Simplex>(reporters: &[ChaosSummary<P>]) -> Vec<(u64, Sha256
 /// boundary. Every other check of [`check_safety`] reads only append-only data
 /// (the audit logs, the vote, fault and leader maps, the invalid-report
 /// counters), so it still sees every event when it runs at episode end.
+/// `configuration` is the run's committee.
 fn check_overwritable_state<P: Simplex>(
+    configuration: Configuration,
     reporters: &[ChaosReporter<P>],
     term_length: TermLength,
     optimistic_views: ViewDelta,
@@ -809,7 +903,12 @@ fn check_overwritable_state<P: Simplex>(
         .iter()
         .map(|reporter| reporter.inner().clone())
         .collect();
-    invariants::check::<P>(N4F0C4, term_length, optimistic_views, summaries.as_slice());
+    invariants::check::<P>(
+        configuration,
+        term_length,
+        optimistic_views,
+        summaries.as_slice(),
+    );
     invariants::check_vote_invariants(
         0,
         P::elector(term_length, optimistic_views),
@@ -821,10 +920,12 @@ fn check_overwritable_state<P: Simplex>(
     );
 }
 
-/// Run the full safety suite over the honest reporters. The Byzantine set is
-/// EMPTY: every node is honest and restarts are durable, so any conflicting
-/// finalization, equivocation, fault evidence, or invalid report is a finding.
+/// Run the full safety suite over the honest reporters of a run of
+/// `configuration`. The Byzantine set is EMPTY: every node is honest and
+/// restarts are durable, so any conflicting finalization, equivocation, fault
+/// evidence, or invalid report is a finding.
 pub(crate) fn check_safety<P: Simplex>(
+    configuration: Configuration,
     checker: &mut Checker,
     reporters: &[ChaosReporter<P>],
     term_length: TermLength,
@@ -832,6 +933,7 @@ pub(crate) fn check_safety<P: Simplex>(
     handoff: Handoff<()>,
 ) {
     check_safety_at::<P>(
+        configuration,
         checker,
         reporters,
         term_length,
@@ -854,6 +956,7 @@ fn record_stop<P: Simplex>(stops: &mut [Vec<usize>], reporters: &[ChaosReporter<
 /// ([`invariants::check_at_stops`]). `stops[i]` lists reporter `i`'s audit-log
 /// length at each stop point ([`record_stop`]).
 fn check_safety_at<P: Simplex>(
+    configuration: Configuration,
     checker: &mut Checker,
     reporters: &[ChaosReporter<P>],
     term_length: TermLength,
@@ -864,10 +967,8 @@ fn check_safety_at<P: Simplex>(
     // Audit-history invariants plus the basic replica-state suite over the
     // lossless per-node event logs. The logs live in the retained reporters,
     // so they hold every event, including those of a node that is down.
-    // The chaos runner pins `input.configuration = N4F0C4` before spawning,
-    // so the safety suite always judges that configuration.
     invariants::check_at_stops::<P, _, _>(
-        commonware_consensus_fuzz_core::N4F0C4,
+        configuration,
         term_length,
         optimistic_views,
         reporters,
@@ -929,6 +1030,7 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
     stops: &mut [Vec<usize>],
     reporters: &[ChaosReporter<P>],
     crashes: &mut C,
+    storage: &mut StorageFaults,
 ) -> StepBoundary {
     enact(
         action,
@@ -940,6 +1042,7 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
         relay,
         input,
         crashes,
+        storage,
     )
     .await;
 
@@ -962,12 +1065,24 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
     }
     let term_length = P::effective_term_length(input.term_length);
     check_overwritable_state::<P>(
+        input.configuration,
         reporters,
         term_length,
         input.max_honest_optimistic_views(term_length),
         input.handoff,
     );
     record_stop::<P>(stops, reporters);
+    Box::pin(storage.check_engines(
+        managed,
+        conditions,
+        context,
+        oracle,
+        participants,
+        relay,
+        input,
+        crashes,
+    ))
+    .await;
     boundary
 }
 
@@ -1008,9 +1123,15 @@ fn run_with<P: Simplex>(
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
+    let faulted = !input.storage_io.is_mild();
+    let mut deadline = runtime_deadline(steps, input.window_scale());
+    if faulted {
+        deadline += STORAGE_IO_EXTRA;
+    }
     let cfg = deterministic::Config::new()
         .with_rng(rng)
-        .with_timeout(Some(runtime_deadline(steps, input.window_scale())));
+        .with_timeout(Some(deadline))
+        .with_catch_panics(faulted);
     let _sizes = input
         .sizes_enable
         .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
@@ -1033,6 +1154,9 @@ fn run_with<P: Simplex>(
             commonware_consensus_fuzz_core::Mode::Chaos,
             &input,
         );
+        // The scope lives until the episode ends, so every engine of the
+        // victim, restarts included, is built with the controller.
+        let (mut storage, _scope) = StorageFaults::arm(&input, &participants);
 
         let n = input.configuration.n as usize;
         let term_length = P::effective_term_length(input.term_length);
@@ -1091,6 +1215,7 @@ fn run_with<P: Simplex>(
             steps,
             &mut tears,
             Some(&gate),
+            &mut storage,
         )
         .await
     })
@@ -1117,6 +1242,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     steps: usize,
     crashes: &mut C,
     channel_cut: Option<&ChannelCutGate<PublicKeyOf<P>>>,
+    storage: &mut StorageFaults,
 ) -> String {
     let n = input.configuration.n as usize;
     let quorum = bounds::quorum(input.configuration.n) as usize;
@@ -1153,6 +1279,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     let mut step = 0usize;
     loop {
         step += 1;
+        storage.begin_step(step);
 
         let action = schedule.next_action(context);
         let jitter = Duration::from_millis(context.random_range(0..=CHAOS_JITTER_MS));
@@ -1178,6 +1305,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
             &mut stops,
             &reporters,
             crashes,
+            storage,
         )
         .await;
 
@@ -1192,7 +1320,9 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     // Finishing phase: stop drawing faults and drain every pending heal
     // through the same paced, safety-checked path, so a recovery scheduled
     // by the last drawn fault (whose due step the episode budget cut short)
-    // still exercises restart / journal replay / reconnection safety.
+    // still exercises restart / journal replay / reconnection safety. No
+    // storage fault is injected from here on.
+    storage.finish();
     while let Some(heal) = schedule.drain_heal() {
         step += 1;
         log::push(format!(
@@ -1214,6 +1344,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
             &mut stops,
             &reporters,
             crashes,
+            storage,
         )
         .await;
     }
@@ -1261,8 +1392,11 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
             None => None,
         };
         await_pre_heal_messages(context, participants, in_flight).await;
+        // A validator a storage flip took stays down and is not judged.
         clock.drain();
-        let live: HashSet<usize> = (0..n).collect();
+        let live: HashSet<usize> = (0..n)
+            .filter(|node| storage.down_for_good() != Some(*node))
+            .collect();
         let max_baseline = clock.baseline(&live);
         let target = liveness_target(required_containers, max_baseline);
         #[cfg(test)]
@@ -1298,6 +1432,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
                 // Safety first: a violation the logs already hold is reported
                 // instead of the liveness failure.
                 check_safety_at::<P>(
+                    input.configuration,
                     &mut Checker::new(),
                     &reporters,
                     term_length,
@@ -1305,6 +1440,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
                     input.handoff,
                     &stops,
                 );
+                storage.check_stray_panic();
                 crate::check_managed_engines(managed.iter_mut());
                 clock.drain();
                 let mut diag = String::new();
@@ -1349,8 +1485,19 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     // All reporters crossed the terminal frontier. Keep a short fixed
     // window so any still-runnable work emits before the final safety check.
     context.sleep(CHAOS_FINISH_SETTLE).await;
+    #[cfg(test)]
+    if seams::take(|plant| plant == seams::Plant::StrayPanicAtFinish).is_some() {
+        let planted = context.child("stray").spawn(|_| async move {
+            panic!("a planted panic in the settle window");
+        });
+        assert!(
+            planted.await.is_err(),
+            "the runtime catches the planted panic"
+        );
+    }
     clock.drain();
     check_safety_at::<P>(
+        input.configuration,
         &mut Checker::new(),
         &reporters,
         term_length,
@@ -1358,6 +1505,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         input.handoff,
         &stops,
     );
+    storage.check_stray_panic();
     crate::check_managed_engines(managed.iter_mut());
     let state = context.auditor().state();
     #[cfg(test)]
@@ -1370,6 +1518,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     }
     // Every participant is honest.
     crate::check_honest_blocks(oracle, participants, &HashSet::new()).await;
+    storage.check_stray_panic();
     state
 }
 
@@ -1378,8 +1527,12 @@ pub(super) mod tests {
     use super::*;
     use commonware_consensus::{Handoff, simplex::ForwardPolicy};
     use commonware_consensus_fuzz_core::{
-        BlockFilterChoice, ReporterWiring, hetero::HeteroPlan, knobs::KnobPlan,
-        simplex::SimplexCertificateMock, strategy::StrategyChoice,
+        BlockFilterChoice, ReporterWiring,
+        hetero::HeteroPlan,
+        knobs::KnobPlan,
+        simplex::SimplexCertificateMock,
+        storage_io::{Ops, RESTART_OPS, StorageIoMode, StorageIoPlan},
+        strategy::StrategyChoice,
     };
     use std::num::NonZeroUsize;
 
@@ -1414,6 +1567,7 @@ pub(super) mod tests {
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         }
     }
 
@@ -1853,5 +2007,373 @@ pub(super) mod tests {
             run_with::<SimplexCertificateMock>(chaos_input(seed), TEST_STEPS);
             let _ = log::take();
         }
+    }
+
+    /// The storage plan of mode `mode` failing `ops` at 100 % on validator
+    /// `victim` from step `step` on.
+    fn storage_plan(mode: StorageIoMode, ops: Ops, victim: usize, step: usize) -> StorageIoPlan {
+        StorageIoPlan {
+            mode,
+            ops,
+            rate: 100,
+            victim_select: u8::try_from(victim).unwrap(),
+            trigger_step: u8::try_from(step.min(7)).unwrap(),
+            bit: 3,
+        }
+    }
+
+    /// The input of the storage episodes: seed 7 at [`PLANTED_STEPS`], with
+    /// the default storage sizes, so a voter journal section holds sixteen
+    /// views and its blob grows past one page.
+    fn storage_input() -> FuzzInput {
+        let mut input = chaos_input(7);
+        input.required_containers = PLANTED_STEPS as u64;
+        input.sizes_enable = false;
+        input
+    }
+
+    /// The auditor state and the decision log of the episode of `input`,
+    /// run as the fuzz entry runs it.
+    fn storage_episode(input: &FuzzInput) -> (String, Vec<String>) {
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
+        let _ = log::take();
+        let state = run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
+        (state, log::take())
+    }
+
+    /// The message the episode of `input` fails with while `plant` is
+    /// planted.
+    fn planted_storage_failure(input: &FuzzInput, plant: seams::Plant) -> String {
+        let _planted = seams::plant(plant);
+        let payload =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| storage_episode(input)))
+                .expect_err("the planted episode must fail");
+        let _ = log::take();
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a check fails with a formatted message")
+    }
+
+    /// The `(step, action, validator)` of every Kill, Start and Reload the
+    /// drawn steps of an unfaulted episode enacted, from its decision log.
+    fn lifecycle(log: &[String]) -> Vec<(usize, &'static str, usize)> {
+        let mut actions = Vec::new();
+        for line in log {
+            let Some(rest) = line.strip_prefix("step=") else {
+                continue;
+            };
+            let (step, rest) = rest.split_once(' ').unwrap();
+            let rest = rest.strip_prefix("action=").unwrap();
+            for name in ["Kill", "Start", "Reload"] {
+                if let Some(node) = rest.strip_prefix(name).and_then(|r| r.strip_prefix('(')) {
+                    let node = node.split_once(')').unwrap().0;
+                    actions.push((step.parse().unwrap(), name, node.parse().unwrap()));
+                }
+            }
+        }
+        actions
+    }
+
+    /// The first `(step, validator)` of a lifecycle action of the unfaulted
+    /// storage episode that `names` accepts.
+    fn first_action(log: &[String], names: &[&str]) -> (usize, usize) {
+        lifecycle(log)
+            .into_iter()
+            .find(|(_, name, _)| names.contains(name))
+            .map(|(step, _, node)| (step, node))
+            .expect("the unfaulted episode crashes and restarts a validator")
+    }
+
+    /// The lines of `log` that start with `prefix`.
+    fn lines<'a>(log: &'a [String], prefix: &str) -> Vec<&'a String> {
+        log.iter().filter(|line| line.starts_with(prefix)).collect()
+    }
+
+    /// Runs the faulted episode of `input` twice: it passes every check and
+    /// replays exactly. Returns its decision log.
+    fn passes_and_replays(input: &FuzzInput) -> Vec<String> {
+        let (first, first_log) = storage_episode(input);
+        let (second, second_log) = storage_episode(input);
+        let plan = input.storage_io;
+        assert_eq!(first, second, "{plan}: a replay must reach the same state");
+        assert_eq!(
+            first_log, second_log,
+            "{plan}: a replay must take the same decisions"
+        );
+        first_log
+    }
+
+    /// An I/O error of each operation the live voter journal performs stops
+    /// only the victim, on a panic in the poll that received it, and the
+    /// episode, which restarts the victim on its durable storage, passes every
+    /// check, the terminal liveness gate of all four validators included. From
+    /// the first step on, which the engines' first poll follows, a scan fails
+    /// when validator 1 opens its journal at its first start, an open when an
+    /// append starts a section, a remove when the journal prunes, and a write
+    /// or a sync when it syncs (a synced write is a sync too); a read fails in
+    /// the journal's recovery when the restart the schedule gives the victim
+    /// opens it. The journal resizes a blob only when its recovery truncates a
+    /// torn tail, which these episodes do not reach, so resize has the
+    /// wrapper's test only.
+    #[test]
+    fn an_io_error_of_each_journal_operation_stops_only_the_victim() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (restart, restarted) = first_action(&unfaulted, &["Start", "Reload"]);
+        let cases = [
+            (Ops::OPEN, 1, 1),
+            (Ops::SCAN, 1, 1),
+            (Ops::REMOVE, 1, 1),
+            (Ops::WRITE, 1, 1),
+            (Ops::SYNC, 1, 1),
+            (Ops::READ, restarted, restart),
+        ];
+        for (ops, victim, step) in cases {
+            let mut input = storage_input();
+            input.storage_io = storage_plan(StorageIoMode::IoError, ops, victim, step);
+            let log = passes_and_replays(&input);
+            let stops = lines(&log, "storage_io stop ");
+            assert_eq!(stops.len(), 1, "{}: {log:?}", input.storage_io);
+            assert!(
+                stops[0].starts_with(&format!(
+                    "storage_io stop node={victim} ops={ops} injected="
+                )),
+                "{}: {stops:?}",
+                input.storage_io
+            );
+            assert!(!stops[0].ends_with("accepted=0"), "{stops:?}");
+        }
+    }
+
+    /// The control of the stop check of an I/O error plan: write failures the
+    /// storage swallows leave the victim running, and the episode fails.
+    #[test]
+    fn a_swallowed_live_failure_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoError, Ops::WRITE, 1, 1);
+        let message = planted_storage_failure(&input, seams::Plant::SwallowLiveFailure);
+        assert!(
+            message.starts_with(super::super::storage::LIVE_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// The control of the one-shot plan: under a plan of reads, writes and
+    /// syncs, the first failure the storage swallows is the only one
+    /// injected, so the victim keeps running and the episode fails; a second
+    /// failure would stop the victim and excuse the first. Without the plant,
+    /// the episode passes.
+    #[test]
+    fn a_first_failure_swallowed_under_a_multi_operation_plan_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let mut input = storage_input();
+        input.storage_io = storage_plan(
+            StorageIoMode::IoError,
+            Ops::READ.union(Ops::WRITE).union(Ops::SYNC),
+            1,
+            1,
+        );
+        storage_episode(&input);
+        let message = planted_storage_failure(&input, seams::Plant::SwallowFirstFailure);
+        assert!(
+            message.starts_with(super::super::storage::LIVE_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// The control of the stop check before a crash: write failures
+    /// swallowed just before the victim's Kill or Reload leave its engine
+    /// running, and the episode fails instead of the crash clearing them.
+    /// Without the plant, each episode passes.
+    #[test]
+    fn a_failure_swallowed_before_a_crash_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        for action in ["Kill", "Reload"] {
+            let (step, victim) = first_action(&unfaulted, &[action]);
+            let mut input = storage_input();
+            input.storage_io = storage_plan(StorageIoMode::IoError, Ops::WRITE, victim, step);
+            storage_episode(&input);
+            let message = planted_storage_failure(&input, seams::Plant::SwallowBeforeCrash);
+            assert!(
+                message.starts_with(super::super::storage::LIVE_FAILURE_SWALLOWED),
+                "{action}: {message}"
+            );
+        }
+    }
+
+    /// The control of the excuse of a victim's return: an engine that
+    /// returns after injected read failures without a storage panic fails the
+    /// episode.
+    #[test]
+    fn an_engine_return_after_a_swallowed_failure_fails_a_storage_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (restart, restarted) = first_action(&unfaulted, &["Start", "Reload"]);
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoError, Ops::READ, restarted, restart);
+        let message = planted_storage_failure(&input, seams::Plant::ReturnAfterSwallowedFailure);
+        assert!(
+            message.starts_with(crate::invariants::ENGINE_RETURNED),
+            "{message}"
+        );
+    }
+
+    /// A restart plan fails the opens, reads and scans of the victim's first
+    /// restart from its trigger step on; the victim stops within the restart
+    /// window, restarts without faults, and the episode passes every check.
+    #[test]
+    fn a_restart_failure_stops_the_victim_and_a_clean_restart_recovers() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, victim) = first_action(&unfaulted, &["Start", "Reload"]);
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoErrorOnRestart, RESTART_OPS, victim, step);
+        let log = passes_and_replays(&input);
+        let restarts = lines(&log, "storage_io restart ");
+        assert_eq!(restarts.len(), 1, "{log:?}");
+        assert!(
+            restarts[0].starts_with(&format!("storage_io restart node={victim} ops="))
+                && restarts[0].ends_with(" returned=true")
+                && !restarts[0].contains("injected=0 "),
+            "{restarts:?}"
+        );
+        let stops = lines(&log, "storage_io stop ");
+        assert!(
+            stops.len() == 1 && !stops[0].ends_with("accepted=0"),
+            "{stops:?}"
+        );
+    }
+
+    /// The control of the restart check: a failure the storage swallows
+    /// leaves the victim running, and the episode fails.
+    #[test]
+    fn a_swallowed_restart_failure_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, victim) = first_action(&unfaulted, &["Start", "Reload"]);
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoErrorOnRestart, RESTART_OPS, victim, step);
+        let message = planted_storage_failure(&input, seams::Plant::SwallowRestartFailure);
+        assert!(
+            message.starts_with(super::super::storage::RESTART_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// A bit flip in a non-final page of one of the victim's closed journal
+    /// blobs, at its last crash of the unfaulted episode: the journal replays
+    /// no changed or new record, the victim stays down, and the other three
+    /// validators pass every check and the terminal liveness gate.
+    #[test]
+    fn a_flipped_closed_blob_replays_no_new_record_and_the_survivors_live() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, _, victim) = lifecycle(&unfaulted)
+            .into_iter()
+            .rfind(|(_, name, _)| *name != "Start")
+            .expect("the unfaulted episode crashes a validator");
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::Bitflip, Ops::NONE, victim, step);
+        let log = passes_and_replays(&input);
+        let flips = lines(&log, "storage_io flip ");
+        assert_eq!(flips.len(), 1, "{log:?}");
+        assert!(
+            flips[0].starts_with(&format!("storage_io flip node={victim} blob=")),
+            "{flips:?}"
+        );
+    }
+
+    /// The control of the flip check: when the read before the flip counts
+    /// as empty, every record replayed after it is new, and the episode
+    /// fails.
+    #[test]
+    fn a_new_record_after_a_flip_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, _, victim) = lifecycle(&unfaulted)
+            .into_iter()
+            .rfind(|(_, name, _)| *name != "Start")
+            .expect("the unfaulted episode crashes a validator");
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::Bitflip, Ops::NONE, victim, step);
+        let message = planted_storage_failure(&input, seams::Plant::FlipAddsRecord);
+        assert!(
+            message.starts_with(super::super::storage::FLIP_DIVERGED),
+            "{message}"
+        );
+    }
+
+    /// The controls of the engine check of an armed plan: an engine that
+    /// returns on its own before a crash fails the episode, whether it is not
+    /// the victim's or the victim's with no failure injected.
+    #[test]
+    fn an_engine_return_without_an_injected_failure_fails_a_storage_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, crashed) = first_action(&unfaulted, &["Kill", "Reload"]);
+        for (victim, trigger) in [((crashed + 1) % 4, 1), (crashed, step + 1)] {
+            let mut input = storage_input();
+            input.storage_io = storage_plan(StorageIoMode::IoError, Ops::RESIZE, victim, trigger);
+            let message = planted_storage_failure(&input, seams::Plant::ReturnBeforeAbort);
+            assert!(
+                message.starts_with(crate::invariants::ENGINE_RETURNED),
+                "{}: {message}",
+                input.storage_io
+            );
+        }
+    }
+
+    /// The control of the panic check of an armed plan: a panic of a task
+    /// that is not the victim's fails the episode.
+    #[test]
+    fn a_stray_panic_fails_a_storage_episode() {
+        let _episode = crate::chaos::episode_held();
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoError, Ops::RESIZE, 0, 7);
+        let message = planted_storage_failure(&input, seams::Plant::StrayPanic);
+        assert!(
+            message.starts_with(super::super::storage::STRAY_PANIC)
+                && message.contains("a planted panic outside the victim"),
+            "{message}"
+        );
+    }
+
+    /// The control of the panic check of an engine return: when a stray
+    /// panic and the victim's engine return meet at its crash, with no
+    /// failure injected, the episode reports the panic, not the return.
+    #[test]
+    fn a_stray_panic_with_an_engine_return_is_reported_as_the_panic() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, crashed) = first_action(&unfaulted, &["Kill", "Reload"]);
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoError, Ops::RESIZE, crashed, step + 1);
+        let message = planted_storage_failure(&input, seams::Plant::StrayPanicBeforeAbort);
+        assert!(
+            message.starts_with(super::super::storage::STRAY_PANIC)
+                && message.contains("a planted panic before the crash"),
+            "{message}"
+        );
+    }
+
+    /// The control of the panic check after the last step boundary: a panic
+    /// of a task that is not the victim's in the settle window after the
+    /// terminal liveness gate fails the episode, which passes without it.
+    #[test]
+    fn a_stray_panic_after_the_last_step_fails_a_storage_episode() {
+        let _episode = crate::chaos::episode_held();
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoError, Ops::RESIZE, 0, 7);
+        storage_episode(&input);
+        let message = planted_storage_failure(&input, seams::Plant::StrayPanicAtFinish);
+        assert!(
+            message.starts_with(super::super::storage::STRAY_PANIC)
+                && message.contains("a planted panic in the settle window"),
+            "{message}"
+        );
     }
 }

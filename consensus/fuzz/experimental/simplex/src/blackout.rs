@@ -554,6 +554,7 @@ fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
         congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
         hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
         channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+        storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
     }
 }
 
@@ -1322,6 +1323,7 @@ async fn blackout_phase<P: Simplex>(
     }
     let mut checker = Checker::new();
     check_safety::<P>(
+        base.configuration,
         &mut checker,
         &live_reporters,
         term_length,
