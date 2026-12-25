@@ -137,7 +137,11 @@ pub fn fuzz<P: Simplex>(input: RollbackInput) {
 }
 
 /// Whether `reporter` holds a notarize vote of `signer` for `view`.
-fn voted<P: Simplex>(reporter: &ChaosReporter<P>, view: View, signer: &PublicKeyOf<P>) -> bool {
+pub(crate) fn voted<P: Simplex>(
+    reporter: &ChaosReporter<P>,
+    view: View,
+    signer: &PublicKeyOf<P>,
+) -> bool {
     reporter
         .inner()
         .notarizes
@@ -148,7 +152,7 @@ fn voted<P: Simplex>(reporter: &ChaosReporter<P>, view: View, signer: &PublicKey
 
 /// Whether `reporter` has reached `trigger` in terms of `term_length`
 /// ([`rollback::reached`]).
-fn reached<P: Simplex>(
+pub(crate) fn reached<P: Simplex>(
     reporter: &ChaosReporter<P>,
     trigger: View,
     term_length: TermLength,
@@ -166,7 +170,7 @@ fn reached<P: Simplex>(
 }
 
 /// The highest view `reporter` reported a finalization for; 0 for none.
-fn finalized<P: Simplex>(reporter: &ChaosReporter<P>) -> u64 {
+pub(crate) fn finalized<P: Simplex>(reporter: &ChaosReporter<P>) -> u64 {
     reporter
         .inner()
         .finalizations
@@ -177,7 +181,7 @@ fn finalized<P: Simplex>(reporter: &ChaosReporter<P>) -> u64 {
 }
 
 /// What the nodes of `roles` saw of `L`'s proposal for `view`.
-fn sighting<P: Simplex>(
+pub(crate) fn sighting<P: Simplex>(
     reporters: &[ChaosReporter<P>],
     participants: &[PublicKeyOf<P>],
     view: View,
@@ -206,7 +210,7 @@ fn sighting<P: Simplex>(
 
 /// Waits until `done` holds, reading it every [`POLL`], and returns whether it
 /// held by `deadline`.
-async fn poll_until(
+pub(crate) async fn poll_until(
     context: &deterministic::Context,
     deadline: SystemTime,
     mut done: impl FnMut() -> bool,

@@ -29,7 +29,8 @@
 //! that the receivers registered next join.
 
 use crate::{
-    PublicKeyOf, clog, fault_log, progress::Watch, simplex::Simplex, utils::MAX_PARTITION_NODES,
+    PublicKeyOf, clog, fault_log, gray_failure, progress::Watch, simplex::Simplex, slow,
+    utils::MAX_PARTITION_NODES,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
@@ -547,7 +548,7 @@ pub struct Controller<P: Array> {
 impl<P: Array> Controller<P> {
     /// The controller of the armed plan for the target `view` and its `roles`,
     /// on the network of `oracle`, whose participants are `participants` in
-    /// index order and whose links are `link`. Records the target in
+    /// index order and whose loss-free link is `link`. Records the target in
     /// [`report`].
     ///
     /// # Panics
@@ -654,7 +655,10 @@ impl<P: Array> Controller<P> {
         });
     }
 
-    /// Closes exactly the pairs of `pairs` and opens every other one.
+    /// Closes exactly the pairs of `pairs` and opens every other one. A cut
+    /// pair comes back with the link the run's other faults give it now: its
+    /// slow class and spell ([`slow::link`] of the loss-free link) and a gray
+    /// failure's degradation ([`gray_failure::over`]).
     async fn close_only(&mut self, pairs: BTreeSet<(usize, usize)>) {
         if let Some(hold) = &self.hold {
             hold.hold_only(pairs.iter().map(|&(sender, receiver)| {
@@ -676,11 +680,12 @@ impl<P: Array> Controller<P> {
                     });
             }
             for &(sender, receiver) in self.closed.difference(&pairs) {
+                let link = slow::link(sender, receiver, &self.link);
                 self.oracle
                     .add_link(
                         self.participants[sender].clone(),
                         self.participants[receiver].clone(),
-                        self.link.clone(),
+                        gray_failure::over(sender, receiver, &link),
                     )
                     .await
                     .unwrap_or_else(|error| {

@@ -38,8 +38,9 @@ use crate::mallory::lifecycle;
 use commonware_consensus::simplex::mocks::{relay, reporter};
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, Mode, NAMESPACE, NetworkChannels, PublicKeyOf,
-    build_validator_with_reporter, hosts::Cluster, print_fuzz_input, simplex::Simplex,
-    single_node_tear::TEAR_TAG, torn_crash::TornCrash, yielding_sync,
+    build_validator_with_reporter, fault_profile::FaultProfilePlan, hosts::Cluster,
+    print_fuzz_input, simplex::Simplex, single_node_tear::TEAR_TAG, torn_crash::TornCrash,
+    yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::Oracle;
@@ -281,14 +282,23 @@ pub(crate) fn run<P: Simplex>(input: FuzzInput) {
     run_with::<P>(input, steps, None);
 }
 
+/// `input` pinned as Chaos pins it ([`runner::pin_input`]), with its fault
+/// profile cleared: the hosts apply no profile, so the checks expect none.
+fn hosts_input(mut input: FuzzInput) -> FuzzInput {
+    runner::pin_input(&mut input);
+    input.fault_profile = FaultProfilePlan::OFF;
+    input
+}
+
 /// [`run`] with an explicit hard step cap and, when `plans` is set, that plan
 /// armed in place of every drawn one. Returns the auditor state at the end of
 /// the episode. Syncs are suspended as in Chaos, so a crash can land between a
 /// write and its sync and every restart runs the durability check; the scope
 /// is taken here, so the fuzz entry and the controls cannot differ in it.
-fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
+/// The episode runs `input` as [`hosts_input`] pins it.
+fn run_with<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    runner::pin_input(&mut input);
+    let input = hosts_input(input);
 
     log::clear();
 
@@ -561,6 +571,22 @@ mod tests {
     #[test]
     fn an_episode_on_hosts_replays_exactly() {
         assert_eq!(episode(7, None), episode(7, None));
+    }
+
+    /// The control of the cleared fault profile: an input with a persistent
+    /// profile turns the terminal liveness gate off, and the hosts, which apply
+    /// no profile, clear it, so their episode keeps the gate.
+    #[test]
+    fn a_fault_profile_does_not_reach_the_hosts() {
+        use commonware_consensus_fuzz_core::fault_profile::Profile;
+        let mut input = input(7);
+        input.fault_profile = FaultProfilePlan {
+            profile: Profile::PersistentGrayAndClog,
+            seed_salt: 1,
+        };
+        assert!(!runner::checks_liveness(&input));
+        let pinned = hosts_input(input);
+        assert!(pinned.fault_profile.is_mild() && runner::checks_liveness(&pinned));
     }
 
     /// The fuzz entry runs the empty input and a few short random inputs
