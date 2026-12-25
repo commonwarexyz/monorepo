@@ -378,6 +378,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
             relay,
             cut,
             healed,
+            channel_cut,
         } = standard_network::<P>(&mut context, &mut input, false).await;
         #[cfg(test)]
         tests::plant_isolated_joiner(&mut input);
@@ -589,6 +590,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                         &participants,
                         &baseline,
                         cut.as_ref(),
+                        &channel_cut,
                         &mut reporters,
                     )
                     .await,

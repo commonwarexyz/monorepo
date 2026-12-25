@@ -42,7 +42,9 @@ use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, MAX_TERM_LENGTH, Mode,
     N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring,
     TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter,
-    TwinsSetup, TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog,
+    TwinsSetup, TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config,
+    channel_cut::{self, Channel, ChannelCutGate, ChannelCutPlan},
+    clog,
     congestion::{self, CongestionPlan},
     continuation, default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout,
     gray_failure,
@@ -106,34 +108,48 @@ pub use trusted::{
     fuzz_with_prefix,
 };
 
-/// Drops mock blocks as `choice` and `partition` say. Once `healed` is set (at
-/// the run's GST) the partition part drops nothing; `choice` still applies.
+/// Drops mock blocks as `choice`, `partition` and `channel_cut` say. Once
+/// `healed` is set (at the run's GST) the partition part drops nothing;
+/// `choice` still applies, and `channel_cut` while its gate is active.
 fn configure_block_filter<P: simplex::Simplex>(
     relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
     participants: &[PublicKeyOf<P>],
     partition: &Partition,
     choice: BlockFilterChoice,
     healed: Arc<AtomicBool>,
+    channel_cut: Option<Arc<ChannelCutGate<PublicKeyOf<P>>>>,
 ) {
     let cut = (!partition.is_connected())
         .then(|| Arc::new(commonware_utils::sync::Mutex::new(Some(partition.clone()))));
-    install_block_filter::<P>(relay, participants, choice, cut, healed);
+    install_block_filter::<P>(relay, participants, choice, cut, healed, channel_cut);
+}
+
+/// The gate a block filter consults for the channel cut `plan`: `gate` when
+/// the plan is active and cuts the block relay, `None` otherwise.
+fn block_relay_gate<K>(
+    plan: &ChannelCutPlan,
+    gate: &Arc<ChannelCutGate<K>>,
+) -> Option<Arc<ChannelCutGate<K>>> {
+    (plan.is_active() && plan.cuts_block_relay()).then(|| gate.clone())
 }
 
 /// The partition part of a block filter: the partition whose sides it keeps
 /// blocks between, `None` while it drops nothing.
 type BlockCut = Arc<commonware_utils::sync::Mutex<Option<Partition>>>;
 
-/// Drops mock blocks as `choice` says and, while `cut` holds a partition and
-/// `healed` is not set, between the sides of that partition: a static one, or
-/// the one an adaptive schedule gives the block's view. Installs no filter
-/// when there is neither a recipient to drop for nor a cut.
+/// Drops mock blocks as `choice` says, those that `channel_cut` drops on the
+/// block relay ([`Channel::BlockRelay`]) and, while `cut` holds a partition
+/// and `healed` is not set, those between the sides of that partition: a
+/// static one, or the one an adaptive schedule gives the block's view.
+/// Installs no filter when there is neither a recipient to drop for, nor a
+/// channel cut, nor a partition cut.
 fn install_block_filter<P: simplex::Simplex>(
     relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
     participants: &[PublicKeyOf<P>],
     choice: BlockFilterChoice,
     cut: Option<BlockCut>,
     healed: Arc<AtomicBool>,
+    channel_cut: Option<Arc<ChannelCutGate<PublicKeyOf<P>>>>,
 ) {
     let drop_target = match choice {
         BlockFilterChoice::DropRecipient { view, target_idx } => participants
@@ -142,7 +158,7 @@ fn install_block_filter<P: simplex::Simplex>(
             .map(|target| (view, target)),
         BlockFilterChoice::None => None,
     };
-    if drop_target.is_none() && cut.is_none() {
+    if drop_target.is_none() && cut.is_none() && channel_cut.is_none() {
         return;
     }
 
@@ -152,6 +168,12 @@ fn install_block_filter<P: simplex::Simplex>(
         if let Some((view, target)) = &drop_target
             && block_view == Some(*view)
             && recipient == target
+        {
+            fault_log::reject(fault_log::Rejection::Withheld);
+            return false;
+        }
+        if let Some(gate) = &channel_cut
+            && gate.drops(recipient, Channel::BlockRelay, sender)
         {
             fault_log::reject(fault_log::Rejection::Withheld);
             return false;
@@ -227,8 +249,9 @@ pub(crate) fn quiet_run(input: &FuzzInput, trusted: bool) -> bool {
 /// (see [`quiet_run`]) with no clog, no slow link, no gray failure, no
 /// aggressive knob or heterogeneous settings ([`FuzzInput::window_scale`]), one
 /// lookahead for every honest engine under the effective term length
-/// `term_length` ([`FuzzInput::honest_lookaheads_agree`]) and no congestion
-/// ([`CongestionPlan::is_mild`]).
+/// `term_length` ([`FuzzInput::honest_lookaheads_agree`]), no congestion
+/// ([`CongestionPlan::is_mild`]) and no channel cut
+/// ([`ChannelCutPlan::is_mild`]).
 fn checked_as_quiet(input: &FuzzInput, trusted: bool, term_length: TermLength) -> bool {
     quiet_run(input, trusted)
         && !clog::clogged_run()
@@ -238,6 +261,7 @@ fn checked_as_quiet(input: &FuzzInput, trusted: bool, term_length: TermLength) -
         && input.hetero.is_liveness_safe()
         && input.honest_lookaheads_agree(term_length)
         && input.congestion.is_mild()
+        && input.channel_cut.is_mild()
 }
 
 /// Whether the two highest-index validators certify slowly: a quiet run
@@ -248,8 +272,9 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 
 /// Whether a run must make progress: a valid configuration, no withheld
 /// block, no aggressive knob or heterogeneous settings
-/// ([`FuzzInput::window_scale`]) and no congestion that outlasts GST
-/// ([`CongestionPlan::is_liveness_safe`]). A run without a network fault must
+/// ([`FuzzInput::window_scale`]), no congestion that outlasts GST
+/// ([`CongestionPlan::is_liveness_safe`]) and no channel cut that outlasts
+/// GST ([`ChannelCutPlan::is_liveness_safe`]). A run without a network fault must
 /// finalize `required_containers`; a run with one must make progress after its
 /// GST (see [`fault_schedule`] and [`end_fault_phase`]; Ghost: [`gst_of`] and
 /// [`reach_gst`]). The progress windows stretch with the slowest engine ([`FuzzInput::window_scale`]).
@@ -259,6 +284,7 @@ fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
         && input.knobs.is_liveness_safe()
         && input.hetero.is_liveness_safe()
         && input.congestion.is_liveness_safe()
+        && input.channel_cut.is_liveness_safe()
 }
 
 /// Mixed into every byte of the GST stream, so that it differs from the
@@ -376,14 +402,16 @@ impl FaultSchedule {
 
 /// Whether a run has a network fault: a cut (a static or adaptive partition),
 /// degraded links ([`FuzzInput::degraded_links_active`]), an armed clog plan
-/// ([`clog::armed`]), an armed slow plan ([`slow::armed`]) or bandwidth limits
-/// ([`CongestionPlan::has_bandwidth_fault`]). Unclog bursts alone are none.
+/// ([`clog::armed`]), an armed slow plan ([`slow::armed`]), bandwidth limits
+/// ([`CongestionPlan::has_bandwidth_fault`]) or a channel cut
+/// ([`ChannelCutPlan::is_active`]). Unclog bursts alone are none.
 fn has_network_fault(input: &FuzzInput) -> bool {
     !input.partition.is_connected()
         || input.degraded_links_active()
         || clog::armed()
         || slow::armed()
         || input.congestion.has_bandwidth_fault()
+        || input.channel_cut.is_active()
 }
 
 /// How many views the lead-in of a run on the tape `tape` waits to see
@@ -621,7 +649,7 @@ where
 
 /// The network faults of a run with a [`FaultSchedule`] from their onset to GST
 /// ([`start_fault_phase`], [`end_fault_phase`]).
-pub(crate) struct FaultPhase {
+pub(crate) struct FaultPhase<K> {
     /// The run's GST.
     gst: SystemTime,
     /// The scheduler of an adaptive cut, if it runs.
@@ -635,6 +663,9 @@ pub(crate) struct FaultPhase {
     /// The run's congestion, whose limits the heal lifts when they are
     /// temporary.
     congestion: CongestionPlan,
+    /// The gate of the run's channel cut when the cut is temporary: the heal
+    /// heals it ([`ChannelCutGate::heal`]).
+    channel_cut: Option<Arc<ChannelCutGate<K>>>,
 }
 
 /// The longest a message sent before the heal can take to cross its link: the
@@ -701,7 +732,9 @@ async fn wait_lead_in<K, R>(
 /// 4. the clogs, fitted into the fault phase ([`clog::start`]);
 /// 5. the bandwidth and backlog limits of the congestion plan
 ///    ([`congestion::apply`]);
-/// 6. the scheduler of an adaptive cut, over `baseline`, last: until then
+/// 6. the channel cut: `channel_cut`, the run's gate, is activated
+///    ([`ChannelCutGate::activate`]);
+/// 7. the scheduler of an adaptive cut, over `baseline`, last: until then
 ///    nothing but this function changes a link, so the links that steps 2
 ///    and 3 install are the ones the cut of step 1 leaves.
 ///
@@ -717,8 +750,9 @@ pub(crate) async fn start_fault_phase<P, R>(
     participants: &[PublicKeyOf<P>],
     baseline: &BaselineTopology,
     cut: Option<&BlockCut>,
+    channel_cut: &Arc<ChannelCutGate<PublicKeyOf<P>>>,
     reporters: &mut [(PublicKeyOf<P>, R)],
-) -> FaultPhase
+) -> FaultPhase<PublicKeyOf<P>>
 where
     P: simplex::Simplex,
     R: Monitor<Index = View>,
@@ -785,6 +819,9 @@ where
     let in_flight = longest_in_flight(baseline, input.degraded_links_active());
     clog::start(context, participants, onset, schedule.fault_duration);
     congestion::apply(oracle, participants, &input.congestion, input.configuration).await;
+    if input.channel_cut.is_active() {
+        channel_cut.activate();
+    }
     let scheduler = spawn_network_fault_scheduler_over::<P, _>(
         context,
         oracle,
@@ -802,17 +839,23 @@ where
         early_heal: !input.degraded_links_active()
             && !clog::armed()
             && !slow::armed()
-            && !input.congestion.has_bandwidth_fault(),
+            && !input.congestion.has_bandwidth_fault()
+            && !input.channel_cut.is_active(),
         scheduler,
         in_flight,
         congestion: input.congestion,
+        channel_cut: input
+            .channel_cut
+            .is_temporary()
+            .then(|| channel_cut.clone()),
     }
 }
 
 /// Ends the fault phase `phase` at its GST, or for an adaptive cut that is the
 /// run's only network fault when its scheduler finishes first (every scheduled
 /// view passed): stops the scheduler, sets `healed` (the block filter's
-/// partition part), lifts temporary bandwidth and backlog limits
+/// partition part), heals a temporary channel cut ([`ChannelCutGate::heal`];
+/// a persistent one stays), lifts temporary bandwidth and backlog limits
 /// ([`congestion::clear`]; persistent ones stay), heals the network to
 /// `baseline` ([`progress::heal`]), and reads each reporter's finalized view.
 /// When `liveness` holds, every message sent before the heal counts in those
@@ -834,7 +877,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn end_fault_phase<K, R>(
     context: &deterministic::Context,
-    phase: FaultPhase,
+    phase: FaultPhase<K>,
     oracle: &Oracle<K, deterministic::Context>,
     participants: &[K],
     baseline: &BaselineTopology,
@@ -853,6 +896,7 @@ where
         early_heal,
         in_flight,
         congestion,
+        channel_cut,
     } = phase;
     let at = match scheduler {
         Some(mut scheduler) if early_heal => {
@@ -879,6 +923,11 @@ where
         }
     };
     healed.store(true, Ordering::Relaxed);
+    // Healed before the clogs release what they hold, so nothing sent from
+    // here is dropped, and before the barrier of the heal reads the budget.
+    if let Some(gate) = &channel_cut {
+        gate.heal();
+    }
     let mode = if liveness {
         HealMode::Progress
     } else {
@@ -1594,6 +1643,9 @@ struct StandardNetwork<P: simplex::Simplex> {
     cut: Option<BlockCut>,
     /// Set at the heal: the block filter's partition part drops nothing.
     healed: Arc<AtomicBool>,
+    /// The gate of the run's channel cut, inactive until the fault phase
+    /// starts or a trusted continuation releases.
+    channel_cut: Arc<ChannelCutGate<PublicKeyOf<P>>>,
 }
 
 /// Builds the network and the block relay of a Standard run of `input`, after
@@ -1604,7 +1656,9 @@ struct StandardNetwork<P: simplex::Simplex> {
 /// Every other run gets the baseline topology alone
 /// ([`setup_baseline_network`]): its network faults start with its fault phase
 /// ([`start_fault_phase`]), and so does the partition part of its block filter.
-/// The `DropRecipient` part of the filter applies from the start.
+/// The `DropRecipient` part of the filter applies from the start. The gate of
+/// the input's channel cut ([`ChannelCutGate`]) is built inactive; the block
+/// filter consults it when the cut includes the block relay.
 async fn standard_network<P: simplex::Simplex>(
     context: &mut deterministic::Context,
     input: &mut FuzzInput,
@@ -1627,14 +1681,20 @@ async fn standard_network<P: simplex::Simplex>(
         setup_baseline_network::<P>(context, input.configuration, &baseline).await
     };
     let healed = Arc::new(AtomicBool::new(false));
+    let channel_cut = Arc::new(ChannelCutGate::new(
+        &input.channel_cut,
+        &participants,
+        input.configuration.faults as usize,
+    ));
     let relay = Arc::new(block_relay::Relay::new());
     // A withheld block should hold certification pending only for the
-    // DropRecipient scenario (whose liveness is left unbounded); other
-    // runs certify per the Certifier as the upstream mock does.
-    relay.set_certify_requires_block(matches!(
-        input.block_filter,
-        BlockFilterChoice::DropRecipient { .. }
-    ));
+    // DropRecipient scenario and a persistent cut of the block relay (whose
+    // liveness is left unbounded); other runs certify per the Certifier as
+    // the upstream mock does.
+    relay.set_certify_requires_block(
+        matches!(input.block_filter, BlockFilterChoice::DropRecipient { .. })
+            || (input.channel_cut.is_persistent() && input.channel_cut.cuts_block_relay()),
+    );
     // A trusted continuation sets its filter at its release.
     let cut = (!trusted && !input.partition.is_connected()).then(BlockCut::default);
     if !trusted {
@@ -1644,6 +1704,7 @@ async fn standard_network<P: simplex::Simplex>(
             input.block_filter,
             cut.clone(),
             healed.clone(),
+            block_relay_gate(&input.channel_cut, &channel_cut),
         );
     }
     #[cfg(test)]
@@ -1657,6 +1718,7 @@ async fn standard_network<P: simplex::Simplex>(
         relay,
         cut,
         healed,
+        channel_cut,
     }
 }
 
@@ -1664,7 +1726,8 @@ async fn standard_network<P: simplex::Simplex>(
 /// target the run must then reach, if any, with its heal.
 ///
 /// A trusted continuation (`runner`) releases its prefix, applies the base's
-/// adaptive cut from there and checks safety only: no target and no heal. A run
+/// adaptive cut and channel cut from there and checks safety only: no target
+/// and no heal. A run
 /// with a `schedule` runs its lead-in, its fault phase and its heal
 /// ([`start_fault_phase`], [`end_fault_phase`]); when it must make progress
 /// ([`should_bound_standard_liveness`]) its target is the heal's. Any other run
@@ -1683,6 +1746,7 @@ async fn standard_faults<P, R>(
     baseline: &BaselineTopology,
     cut: Option<&BlockCut>,
     healed: &AtomicBool,
+    channel_cut: &Arc<ChannelCutGate<PublicKeyOf<P>>>,
     reporters: &mut [(PublicKeyOf<P>, R)],
 ) -> (Option<u64>, Option<Heal>)
 where
@@ -1691,9 +1755,17 @@ where
 {
     let liveness = should_bound_standard_liveness(input);
     if let Some(runner) = runner {
-        let (rebase, initial_partition) =
-            trusted::release_standard(runner, context, input, participants, schemes, oracle, relay)
-                .await;
+        let (rebase, initial_partition) = trusted::release_standard(
+            runner,
+            context,
+            input,
+            participants,
+            schemes,
+            oracle,
+            relay,
+            channel_cut,
+        )
+        .await;
         // The scheduler runs to its last view: a continuation has no GST.
         let _scheduler = spawn_network_fault_scheduler::<P, _>(
             context,
@@ -1718,6 +1790,7 @@ where
         participants,
         baseline,
         cut,
+        channel_cut,
         reporters,
     )
     .await;
@@ -2133,6 +2206,7 @@ fn run_standard_once<P: simplex::Simplex>(
             relay,
             cut,
             healed,
+            channel_cut,
         } = standard_network::<P>(&mut context, &mut input, hook.is_some()).await;
         let mut reporters = Vec::new();
         let config = input.configuration;
@@ -2201,7 +2275,13 @@ fn run_standard_once<P: simplex::Simplex>(
         let ambiguous: Arc<[u32]> = Vec::new().into();
         for i in (config.faults as usize)..(config.n as usize) {
             let validator = participants[i].clone();
-            let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
+            // The channel cut sits under the sniffing, so a dropped message is
+            // never recorded as an arrival.
+            let (pending, recovered, resolver) = channel_cut::wrap(
+                &channel_cut,
+                &validator,
+                registrations.remove(&validator).unwrap(),
+            );
             // A planted fault: this node accepts a second proposal in a view and
             // sends the extra votes through its own vote sender.
             #[cfg(test)]
@@ -2382,6 +2462,7 @@ fn run_standard_once<P: simplex::Simplex>(
             &baseline,
             cut.as_ref(),
             &healed,
+            &channel_cut,
             &mut reporters,
         )
         .await;
@@ -2753,6 +2834,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             relay,
             cut,
             healed,
+            channel_cut,
         } = standard_network::<P>(&mut context, &mut input, hook.is_some()).await;
         let mut reporters = Vec::new();
         let config = input.configuration;
@@ -2852,7 +2934,11 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             let ctx = context
                 .child("validator")
                 .with_attribute("public_key", &validator);
-            let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
+            let (pending, recovered, resolver) = channel_cut::wrap(
+                &channel_cut,
+                &validator,
+                registrations.remove(&validator).unwrap(),
+            );
             let node = input.node_config(i, term_length);
             let tap = runner.as_ref().and_then(|runner| runner.tap(i));
             let spawn = || {
@@ -2971,6 +3057,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             &baseline,
             cut.as_ref(),
             &healed,
+            &channel_cut,
             &mut reporters,
         )
         .await;
@@ -4978,6 +5065,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let knobs = input.knobs;
     let congestion = input.congestion;
     let hetero = input.hetero;
+    let channel_cut = input.channel_cut;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -5028,7 +5116,9 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero}");
+            println!(
+                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
+            );
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
             // panic itself, before unwinding reaches here). No work needed
@@ -5104,6 +5194,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     let knobs = input.knobs;
     let congestion = input.congestion;
     let hetero = input.hetero;
+    let channel_cut = input.channel_cut;
     let run_result = clog::with_burst_release(congestion.unclog_burst(), || {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
@@ -5114,7 +5205,9 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
         }))
     });
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero}");
+        println!(
+            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
+        );
         panic::resume_unwind(payload);
     }
 }
@@ -6341,6 +6434,7 @@ mod tests {
                         &participants,
                         &baseline,
                         None,
+                        &Arc::new(ChannelCutGate::new(&ChannelCutPlan::OFF, &participants, 0)),
                         &mut reporters,
                     )
                     .await;
@@ -6529,6 +6623,7 @@ mod tests {
                     early_heal: false,
                     in_flight,
                     congestion,
+                    channel_cut: None,
                 };
                 deafen.store(true, Ordering::Relaxed);
                 let healed = AtomicBool::new(false);
@@ -7287,6 +7382,203 @@ mod tests {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| congested(input)));
         UNREACHABLE.set(false);
         assert!(result.is_ok(), "a persistent run checks safety only");
+    }
+
+    /// A channel cut of `mode` on `channels`, in `direction`, of `scope`, with
+    /// its targets starting at the first honest participant they may pick.
+    fn channel_cut_of(
+        mode: channel_cut::ChannelCutMode,
+        channels: channel_cut::ChannelMask,
+        direction: channel_cut::Direction,
+        scope: channel_cut::Scope,
+    ) -> ChannelCutPlan {
+        ChannelCutPlan {
+            mode,
+            channels,
+            direction,
+            scope,
+            peer_select: 0,
+        }
+    }
+
+    /// The input of a channel cut test: four required containers, one
+    /// Byzantine participant (node 0), a connected network and the channel
+    /// cut `plan`.
+    fn cut_input(plan: ChannelCutPlan) -> FuzzInput {
+        FuzzInput {
+            channel_cut: plan,
+            ..test_input(SEED, 4, TermLength::ONE)
+        }
+    }
+
+    /// A temporary cut gives a connected run a fault phase, keeps its progress
+    /// check and turns its quiet check off.
+    fn assert_temporary_cut_checks(input: &FuzzInput) {
+        assert!(has_network_fault(input), "{}", input.channel_cut);
+        assert!(
+            should_bound_standard_liveness(input),
+            "{}",
+            input.channel_cut
+        );
+        assert!(
+            !checked_as_quiet(input, false, input.term_length),
+            "{}",
+            input.channel_cut
+        );
+    }
+
+    /// The proposal arrives and the full block does not: temporary cuts of the
+    /// block relay alone, outbound from node 1, which leads every fourth view,
+    /// and inbound to node 2, a follower, under silent-voter forwarding and
+    /// staged handoffs. Each run heals at GST and passes the post-GST progress
+    /// check and every other check.
+    #[test]
+    fn temporary_block_relay_cuts_pass_every_check() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        let outbound = cut_input(channel_cut_of(
+            ChannelCutMode::Temporary,
+            ChannelMask::BLOCK_RELAY,
+            Direction::Outbound,
+            Scope::SingleHonest,
+        ));
+        let inbound = FuzzInput {
+            forwarding: ForwardPolicy::SilentVoters,
+            handoff: Handoff::Stage(()),
+            ..cut_input(ChannelCutPlan {
+                direction: Direction::Inbound,
+                peer_select: 1,
+                ..outbound.channel_cut
+            })
+        };
+        assert_eq!(outbound.channel_cut.targets(4, 1), [1]);
+        assert_eq!(inbound.channel_cut.targets(4, 1), [2]);
+        for input in [outbound, inbound] {
+            assert_temporary_cut_checks(&input);
+            standard(input);
+        }
+    }
+
+    /// The post-GST progress check covers a run with a cut of the block relay:
+    /// a run under a temporary cut that cannot progress fails with the named
+    /// failure.
+    #[test]
+    fn a_temporary_channel_cut_without_progress_after_gst_names_its_failure() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        let plan = channel_cut_of(
+            ChannelCutMode::Temporary,
+            ChannelMask::BLOCK_RELAY,
+            Direction::Outbound,
+            Scope::SingleHonest,
+        );
+        let message = panic_without_progress_after_gst(|| standard(cut_input(plan)));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+    }
+
+    /// The full block arrives and the proposal does not: temporary cuts of the
+    /// vote channel alone, outbound from node 1 and both ways, with the block
+    /// relay open. Each run passes the post-GST progress check and every other
+    /// check.
+    #[test]
+    fn temporary_pending_cuts_pass_every_check() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        for direction in [Direction::Outbound, Direction::Bidirectional] {
+            let plan = channel_cut_of(
+                ChannelCutMode::Temporary,
+                ChannelMask::PENDING,
+                direction,
+                Scope::SingleHonest,
+            );
+            assert!(!plan.cuts_block_relay());
+            let input = cut_input(plan);
+            assert_temporary_cut_checks(&input);
+            standard(input);
+        }
+    }
+
+    /// Temporary cuts of the resolver on every node and of the certificate
+    /// channel on half of the honest nodes pass the post-GST progress check and
+    /// every other check.
+    #[test]
+    fn temporary_resolver_and_recovered_cuts_pass_every_check() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        for (channels, scope) in [
+            (ChannelMask::RESOLVER, Scope::All),
+            (ChannelMask::RECOVERED, Scope::HalfHonest),
+        ] {
+            let input = cut_input(channel_cut_of(
+                ChannelCutMode::Temporary,
+                channels,
+                Direction::Bidirectional,
+                scope,
+            ));
+            assert_temporary_cut_checks(&input);
+            standard(input);
+        }
+    }
+
+    /// A persistent cut of the block relay, on one honest node and on every
+    /// node, outlasts GST, so the run checks safety only: it finishes, also
+    /// without progress.
+    #[test]
+    fn persistent_block_relay_cuts_check_safety_only() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        for scope in [Scope::SingleHonest, Scope::All] {
+            let input = cut_input(channel_cut_of(
+                ChannelCutMode::Persistent,
+                ChannelMask::BLOCK_RELAY,
+                Direction::Bidirectional,
+                scope,
+            ));
+            assert!(has_network_fault(&input) && !should_bound_standard_liveness(&input));
+            standard(input.clone());
+            UNREACHABLE.set(true);
+            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(input)));
+            UNREACHABLE.set(false);
+            assert!(
+                result.is_ok(),
+                "{scope:?}: a persistent cut checks safety only"
+            );
+        }
+    }
+
+    /// A run under a temporary cut of every channel but the resolver, on
+    /// half of the honest nodes, replays exactly: the same faults, the same
+    /// heal and the same views at the heal.
+    #[test]
+    fn a_channel_cut_run_replays_exactly() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        let input = cut_input(channel_cut_of(
+            ChannelCutMode::Temporary,
+            ChannelMask::from_bits(
+                ChannelMask::PENDING.bits()
+                    | ChannelMask::RECOVERED.bits()
+                    | ChannelMask::BLOCK_RELAY.bits(),
+            ),
+            Direction::Inbound,
+            Scope::HalfHonest,
+        ));
+        let first = fault_summary_of(|| standard(input.clone()));
+        assert_eq!(first, fault_summary_of(|| standard(input)));
+    }
+
+    /// The audited runner applies the cut too: a temporary cut of the vote and
+    /// certificate channels on one honest node of a fault-free run passes the
+    /// post-GST progress check and the audit.
+    #[test]
+    fn an_audited_run_with_a_temporary_channel_cut_passes() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        let input = FuzzInput {
+            channel_cut: channel_cut_of(
+                ChannelCutMode::Temporary,
+                ChannelMask::from_bits(ChannelMask::PENDING.bits() | ChannelMask::RECOVERED.bits()),
+                Direction::Bidirectional,
+                Scope::SingleHonest,
+            ),
+            ..audit_input()
+        };
+        assert_temporary_cut_checks(&input);
+        let (valid, _) = run_audited_standard_once::<simplex::SimplexCertificateMock>(input);
+        assert!(valid);
     }
 
     /// A live control of the honest-block check of the standard driver, end to

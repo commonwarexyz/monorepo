@@ -363,6 +363,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
                 &relay,
                 &input,
                 Duration::ZERO,
+                None,
             )
             .await;
         }

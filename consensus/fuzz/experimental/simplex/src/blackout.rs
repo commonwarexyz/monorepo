@@ -1129,6 +1129,7 @@ async fn blackout_phase<P: Simplex>(
                             relay_ref,
                             base_ref,
                             Duration::ZERO,
+                            None,
                         )
                         .await;
                     }

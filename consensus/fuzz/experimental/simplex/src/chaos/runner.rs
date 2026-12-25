@@ -36,6 +36,14 @@
 //! the finishing phase's last heals, before the terminal gate; an episode with
 //! persistent limits checks safety only, with no terminal gate.
 //!
+//! The input's channel cut ([`channel_cut`]) is projected onto the three P2P
+//! channels ([`ChannelCutPlan::for_p2p_only`]): the mock relay that carries
+//! the chaos engines' blocks has no cut. Its gate is active from the start of
+//! the episode, behind the receivers of every validator and of every restarted
+//! incarnation. A temporary cut heals with the finishing phase's last heals,
+//! before the clogs release what they hold; an episode with a persistent cut
+//! checks safety only, with no terminal gate.
+//!
 //! Kill is `mallory::lifecycle::crash_stop`; Start/Reload are durable restarts
 //! (same partition, retained reporter, journal replay); Disconnect/Reconnect
 //! are surgical per-edge link changes, so the harness never drops in-flight
@@ -76,7 +84,9 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, EngineSettings, FUZZ_LOG_ENV, FuzzInput, ManagedValidator, N4F0C4, PublicKeyOf,
-    bounds, build_validator_with_settings, clog, congestion,
+    bounds, build_validator_with_settings,
+    channel_cut::{self, ChannelCutGate, ChannelCutPlan},
+    clog, congestion,
     hetero::WindowScale,
     journaled_votes, progress,
     simplex::Simplex,
@@ -487,12 +497,14 @@ pub(crate) mod seams {
 
 /// The single-node tears of one episode: the shadow storage of the tear scope
 /// it runs in and the stream its plans are drawn from, or nothing outside a
-/// tear scope.
-struct Tears {
+/// tear scope, and the gate of the episode's channel cut, which the restarted
+/// incarnations' receivers sit behind.
+struct Tears<K> {
     armed: Option<(ShadowStorage, FuzzRng)>,
+    channel_cut: Option<Arc<ChannelCutGate<K>>>,
 }
 
-impl Tears {
+impl<K> Tears<K> {
     /// The plans are drawn from the input's runtime tape, each byte XORed with
     /// [`TEAR_TAG`], so they neither shift the input's decoding nor draw from
     /// the runtime's random stream. The scope's shadows are reset: the episode
@@ -507,7 +519,10 @@ impl Tears {
             let tape = input.runtime_tape().iter().map(|byte| byte ^ TEAR_TAG);
             (shadow, FuzzRng::new(tape.collect()))
         });
-        Self { armed }
+        Self {
+            armed,
+            channel_cut: None,
+        }
     }
 
     /// Draws the plan of a crash of the node on `partition`. A plan that
@@ -590,7 +605,7 @@ pub(super) trait Crashes<P: Simplex> {
     );
 }
 
-impl<P: Simplex> Crashes<P> for Tears {
+impl<P: Simplex> Crashes<P> for Tears<PublicKeyOf<P>> {
     async fn kill(&mut self, mv: &mut ChaosValidator<P>, context: &deterministic::Context) {
         let plan = self.plan(context, mv.partition()).await;
         lifecycle::crash_stop(mv).await;
@@ -614,6 +629,7 @@ impl<P: Simplex> Crashes<P> for Tears {
             relay,
             input,
             Duration::ZERO,
+            self.channel_cut.as_ref(),
         )
         .await
     }
@@ -640,6 +656,7 @@ impl<P: Simplex> Crashes<P> for Tears {
             relay,
             input,
             CHAOS_RESTART_DOWNTIME,
+            self.channel_cut.as_ref(),
         )
         .await
     }
@@ -649,8 +666,10 @@ impl<P: Simplex> Crashes<P> for Tears {
 /// re-register (overwriting mailboxes disconnects the dead incarnation), and
 /// rebuild on the SAME partition with the RETAINED reporter and the node's own
 /// settings ([`FuzzInput::node_config`]), so the engine replays its journal and
-/// backfills. `mallory::runner::restart` minus the
-/// pump/sniffer/dispatch re-wrap chaos does not install.
+/// backfills. The new incarnation's receivers sit behind `channel_cut`, the
+/// gate of the episode's channel cut, when there is one.
+/// `mallory::runner::restart` minus the pump/sniffer/dispatch re-wrap chaos
+/// does not install.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn restart_durable<P: Simplex>(
     mv: &mut ChaosValidator<P>,
@@ -660,6 +679,7 @@ pub(crate) async fn restart_durable<P: Simplex>(
     relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
     input: &FuzzInput,
     downtime: Duration,
+    channel_cut: Option<&Arc<ChannelCutGate<PublicKeyOf<P>>>>,
 ) {
     lifecycle::abort_tasks(mv).await;
     let reporter = mv.reporter();
@@ -681,9 +701,13 @@ pub(crate) async fn restart_durable<P: Simplex>(
         std::slice::from_ref(&validator),
     )
     .await;
-    let (pending, recovered, resolver) = fresh
+    let channels = fresh
         .remove(&validator)
         .expect("chaos harness: re-registration returned no channels");
+    let gate = channel_cut
+        .cloned()
+        .unwrap_or_else(|| Arc::new(ChannelCutGate::new(&ChannelCutPlan::OFF, participants, 0)));
+    let (pending, recovered, resolver) = channel_cut::wrap(&gate, &validator, channels);
 
     let ctx = context
         .child("validator")
@@ -1015,11 +1039,17 @@ fn run_with<P: Simplex>(
         let relay = Arc::new(relay::Relay::new());
         let _per_node_handoff = crate::arm_per_node_handoff(&input, &participants, term_length);
 
+        // Every validator is honest: a cut's scope counts no Byzantine one.
+        let cut = input.channel_cut.for_p2p_only();
+        let gate = Arc::new(ChannelCutGate::new(&cut, &participants, 0));
+        tears.channel_cut = Some(gate.clone());
+
         let mut managed: Vec<ChaosValidator<P>> = Vec::with_capacity(n);
         for i in 0..n {
             let validator = participants[i].clone();
             let node = input.node_config(i, term_length);
-            let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
+            let (pending, recovered, resolver) =
+                channel_cut::wrap(&gate, &validator, registrations.remove(&validator).unwrap());
             let ctx = context
                 .child("validator")
                 .with_attribute("public_key", &validator);
@@ -1047,6 +1077,9 @@ fn run_with<P: Simplex>(
                 EngineSettings::from_knobs(&node.knobs),
             ));
         }
+        if cut.is_active() {
+            gate.activate();
+        }
 
         episode::<P, _>(
             &mut context,
@@ -1057,6 +1090,7 @@ fn run_with<P: Simplex>(
             &input,
             steps,
             &mut tears,
+            Some(&gate),
         )
         .await
     })
@@ -1064,10 +1098,12 @@ fn run_with<P: Simplex>(
 
 /// One chaos episode over the validators `managed`, built and running on a
 /// fully connected network, from the first step to the final checks: the fault
-/// loop, the finishing phase that drains every pending heal and lifts
-/// temporary congestion, the terminal liveness gate (unless a knob or the
-/// heterogeneous settings of `input` are aggressive or its congestion
-/// persists), the settle window and the full safety suite. Kill, Start and
+/// loop, the finishing phase that drains every pending heal, lifts temporary
+/// congestion and heals a temporary channel cut (`channel_cut`, the gate of
+/// the episode's cut, when there is one), the terminal liveness gate (unless a
+/// knob or the heterogeneous settings of `input` are aggressive or its
+/// congestion or channel cut persists), the settle window and the full safety
+/// suite. Kill, Start and
 /// Reload go through `crashes`; everything else, including every check, is
 /// the same for every [`Crashes`] backend. Returns the auditor state.
 #[allow(clippy::too_many_arguments)]
@@ -1080,6 +1116,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     input: &commonware_consensus_fuzz_core::FuzzInput,
     steps: usize,
     crashes: &mut C,
+    channel_cut: Option<&ChannelCutGate<PublicKeyOf<P>>>,
 ) -> String {
     let n = input.configuration.n as usize;
     let quorum = bounds::quorum(input.configuration.n) as usize;
@@ -1181,6 +1218,12 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         .await;
     }
 
+    // Lifted first, so the gate drops nothing the clear or the release frees.
+    if let Some(gate) = channel_cut
+        && input.channel_cut.is_temporary()
+    {
+        gate.heal();
+    }
     if input.congestion.is_temporary() {
         congestion::clear(oracle, participants).await;
     }
@@ -1194,11 +1237,14 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         "chaos harness: finishing phase left unhealthy nodes: {conditions:?}",
     );
 
-    // An episode with an aggressive knob, aggressive heterogeneous settings or
-    // persistent congestion checks safety only: it goes on to the settle
-    // window and the safety suite.
+    // An episode with an aggressive knob, aggressive heterogeneous settings,
+    // persistent congestion or a persistent channel cut checks safety only: it
+    // goes on to the settle window and the safety suite.
     let scale = input.window_scale();
-    if scale.is_liveness_safe() && input.congestion.is_liveness_safe() {
+    if scale.is_liveness_safe()
+        && input.congestion.is_liveness_safe()
+        && input.channel_cut.is_liveness_safe()
+    {
         // Terminal liveness is sound only after every scheduled heal has
         // restored the all-honest, fully connected committee. Demand one fresh
         // finalization above the highest post-heal frontier from every node, so
@@ -1634,6 +1680,52 @@ pub(super) mod tests {
             let first = run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
             let first_log = log::take();
             let second = run_with::<SimplexCertificateMock>(input, PLANTED_STEPS);
+            assert_eq!(first, second, "{plan}: a replay must reach the same state");
+            assert_eq!(
+                first_log,
+                log::take(),
+                "{plan}: a replay must take the same decisions"
+            );
+        }
+    }
+
+    /// Episodes under a channel cut complete and replay exactly: a temporary
+    /// cut of the resolver on every node, which the finishing phase heals
+    /// before the terminal liveness gate, and a persistent cut of the
+    /// certificate channel and the resolver on one node, checked for safety
+    /// only.
+    #[test]
+    fn channel_cut_episodes_complete_and_replay_exactly() {
+        use commonware_consensus_fuzz_core::channel_cut::{
+            ChannelCutMode, ChannelMask, Direction, Scope,
+        };
+        let _episode = crate::chaos::episode_held();
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
+        let temporary = ChannelCutPlan {
+            mode: ChannelCutMode::Temporary,
+            channels: ChannelMask::RESOLVER,
+            direction: Direction::Bidirectional,
+            scope: Scope::All,
+            peer_select: 0,
+        };
+        let persistent = ChannelCutPlan {
+            mode: ChannelCutMode::Persistent,
+            channels: ChannelMask::from_bits(
+                ChannelMask::RECOVERED.bits() | ChannelMask::RESOLVER.bits(),
+            ),
+            scope: Scope::SingleHonest,
+            ..temporary
+        };
+        for plan in [temporary, persistent] {
+            let mut input = chaos_input(7);
+            input.required_containers = PLANTED_STEPS as u64;
+            input.channel_cut = plan;
+            let episode = || run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
+            let _ = log::take();
+            let first = episode();
+            let first_log = log::take();
+            let second = episode();
             assert_eq!(first, second, "{plan}: a replay must reach the same state");
             assert_eq!(
                 first_log,

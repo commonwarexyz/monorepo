@@ -13,13 +13,14 @@
 //! finalized at the release.
 
 use crate::{
-    Coverage, FuzzMode, NotarizeOmission, TwinsRole, configure_block_filter,
+    Coverage, FuzzMode, NotarizeOmission, TwinsRole, block_relay_gate, configure_block_filter,
     force_notarize_omission, notarize_omission_victim, run, run_audited_standard_once_with,
     run_twins,
 };
 use commonware_consensus::types::{Epoch, View};
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, EPOCH, FuzzInput, Mode, PublicKeyOf, block_relay,
+    channel_cut::ChannelCutGate,
     continuation::{self, Hook, Observer, Prefix, Role, Runner, Topology},
     default_link, print_fuzz_input, scheduled_partition, simplex,
     utils::{Partition, SetPartition, apply_partition},
@@ -204,8 +205,10 @@ pub(crate) fn start_standard<P: simplex::Simplex>(
 
 /// The release of a Standard driver: runs the prefix and the release, re-bases the
 /// base's view-indexed faults on the highest view finalized by then, applies the
-/// network faults the base applies at its start, and starts B's Disrupter. Returns
-/// the re-base and the partition the fault scheduler starts from.
+/// network faults the base applies at its start, activates the channel cut
+/// `channel_cut` when the input has one, and starts B's Disrupter. Returns the
+/// re-base and the partition the fault scheduler starts from.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_standard<P: simplex::Simplex>(
     runner: &mut Runner<P>,
     context: &deterministic::Context,
@@ -214,6 +217,7 @@ pub(crate) async fn release_standard<P: simplex::Simplex>(
     schemes: &[P::Scheme],
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    channel_cut: &Arc<ChannelCutGate<PublicKeyOf<P>>>,
 ) -> (u64, Option<SetPartition>) {
     let (channels, release) = runner.run().await;
     let base = release.base;
@@ -225,14 +229,18 @@ pub(crate) async fn release_standard<P: simplex::Simplex>(
     if initial.is_some() {
         apply_partition(oracle, participants, initial.as_ref(), &default_link()).await;
     }
-    // A continuation has no GST, so its filter never heals.
+    // A continuation has no GST, so its filter and its channel cut never heal.
     configure_block_filter::<P>(
         relay,
         participants,
         &input.partition,
         input.block_filter,
         Arc::default(),
+        block_relay_gate(&input.channel_cut, channel_cut),
     );
+    if input.channel_cut.is_active() {
+        channel_cut.activate();
+    }
     if let (Some(channels), Some(index)) = (channels, runner.byzantine()) {
         let ctx = context
             .child("validator")
