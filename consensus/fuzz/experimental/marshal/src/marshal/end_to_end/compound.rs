@@ -578,6 +578,37 @@ mod tests {
         }
     }
 
+    /// A `Vote` run over three-view terms with a lookahead of two, under the
+    /// plans its tape draws, passes through each compound entry and ends in the
+    /// same report, with the same restarts, when it runs again.
+    #[test]
+    fn a_vote_compound_run_passes_and_repeats() {
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            term_length: TermLength::new(NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Vote(()),
+            ..checked(data.clone(), 3)
+        };
+        let run = |coding: bool| {
+            seams::reset();
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let report = if coding {
+                fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+            } else {
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+            };
+            let restarts = seams::take_trace()
+                .into_iter()
+                .filter(|event| matches!(event, seams::Event::Restarted(..)))
+                .count();
+            (report, restarts)
+        };
+        for coding in [false, true] {
+            assert_eq!(run(coding), run(coding), "coding={coding}");
+        }
+    }
+
     /// A crash run of the checked input with a slow spell on every pair, from
     /// before its cut to after its restart, ends with the same links and the
     /// same end-of-run steps when it runs again, on either stack.

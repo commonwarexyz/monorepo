@@ -252,7 +252,7 @@ impl Settings {
             .honest(term_length, base)
             .any(|node| node.handoff == Handoff::Vote(()));
         Liveness::decide(ModeLivenessInput {
-            hetero_liveness_safe: self.hetero.is_liveness_safe(),
+            hetero_liveness_safe: mode.hetero_liveness_safe && self.hetero.is_liveness_safe(),
             any_honest_votes_early: vote,
             ..mode
         })
@@ -438,6 +438,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         continuation::MARSHAL_MAX_TERM_LENGTH,
         hetero::{HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS},
+        mode_liveness::ElectorKind,
     };
     use commonware_runtime::Runner as _;
     use commonware_utils::NZU32;
@@ -591,11 +592,14 @@ mod tests {
         }
     }
 
-    /// An aggressive plan makes the run safety-only. A liveness-safe plan
-    /// keeps the run's decision, whatever its slow verification: a `Vote`
-    /// handoff on an honest engine (the run's own or one the plan gives)
-    /// stays checked under the cyclic elector, and a rejecting application
-    /// stays safety-only.
+    /// An aggressive plan makes the run safety-only, and so does a run whose
+    /// own modes are not liveness-safe under a liveness-safe plan. A
+    /// liveness-safe plan keeps the run's decision, whatever its slow
+    /// verification: a `Vote` handoff on an honest engine (the run's own or
+    /// one the plan gives) stays checked under the cyclic elector, and a
+    /// rejecting application stays safety-only. Under a scheduled non-cyclic
+    /// elector a `Wait` or `Stage` run is safety-only exactly when the plan
+    /// gives an honest engine `Vote`.
     #[test]
     fn aggressive_plans_check_safety_only_and_vote_handoffs_stay_checked() {
         let length = term(2);
@@ -614,7 +618,16 @@ mod tests {
             aggressive.liveness(mode(base), length, base),
             Liveness::SafetyOnly
         );
+        let unsafe_hetero = ModeLivenessInput {
+            hetero_liveness_safe: false,
+            ..mode(base)
+        };
+        assert_eq!(
+            Settings::OFF.liveness(unsafe_hetero, length, base),
+            Liveness::SafetyOnly
+        );
         let mut vote_seen = false;
+        let mut no_vote_seen = false;
         for salt in 0..64 {
             for handoff in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
                 let settings = Settings {
@@ -627,9 +640,27 @@ mod tests {
                     verify_delay: VerifyDelayPlan::draw(tape(u64::from(salt))),
                 };
                 let base = base_with(handoff);
-                vote_seen |= settings
+                let vote = settings
                     .honest(length, base)
                     .any(|node| node.handoff == Handoff::Vote(()));
+                if handoff != Handoff::Vote(()) {
+                    vote_seen |= vote;
+                    no_vote_seen |= !vote;
+                    let scheduled = ModeLivenessInput {
+                        elector: ElectorKind::ScheduledNonCyclic,
+                        ..mode(base)
+                    };
+                    let expected = if vote {
+                        Liveness::SafetyOnly
+                    } else {
+                        Liveness::Checked
+                    };
+                    assert_eq!(
+                        settings.liveness(scheduled, length, base),
+                        expected,
+                        "{settings} {handoff:?}"
+                    );
+                }
                 assert_eq!(
                     settings.liveness(mode(base), length, base),
                     Liveness::Checked,
@@ -645,7 +676,7 @@ mod tests {
                 );
             }
         }
-        assert!(vote_seen);
+        assert!(vote_seen && no_vote_seen);
     }
 
     /// A delayed verification sleeps the delay for the first verifications

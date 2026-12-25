@@ -1,7 +1,7 @@
 # Design: Mode-Dependent Liveness Expansion for Marshal and Narrow Twins Mutator
 
 Status: Part 1 (Marshal) implemented. Part 2 (Simplex `TwinsRole::Mutator`) is future work and is not implemented.
-Scope: fuzz harnesses only (`consensus/fuzz/experimental/marshal/`, `consensus/fuzz/experimental/COMPONENTS.md`). Part 2 would touch `consensus/fuzz/experimental/simplex/`. No production crate edits.
+Scope: fuzz harnesses only (`consensus/fuzz/experimental/core/`, `consensus/fuzz/experimental/simplex/`, `consensus/fuzz/experimental/marshal/`, `consensus/fuzz/experimental/COMPONENTS.md`). Part 2 would change the Simplex Twins mutator in `consensus/fuzz/experimental/simplex/`. No production crate edits.
 Shared table: `consensus/fuzz/experimental/core/src/mode_liveness.rs` (Section 10).
 Companion specifications:
 - `consensus/fuzz/experimental/specs/unified-gst-model.md`
@@ -20,7 +20,7 @@ Several end-to-end consensus fuzz harnesses dropped liveness checks wholesale wh
      - `handoff.is_wait()` (`Handoff::Wait`),
      - `optimistic_views.is_zero()` (zero intra-term lookahead), and
      - `term_length == TermLength::ONE` (single-view rotating terms).
-   - Across `MarshalDisrupterInput` (`term_length` in `1..=5`, `handoff` uniform over `{Wait, Stage, Vote}`, `optimistic_views` zero half the time and positive otherwise) and `MarshalTwinsInput`, this single gate disabled post-GST liveness checks on roughly 90% or more of all sampled Marshal runs (including the `disrupter`, `clog`, `slow`, `crash`, `compound`, `twins`, `coding_twins`, `split_header` and `ring` targets).
+   - Across `MarshalDisrupterInput` (`term_length` in `1..=4`, `handoff` uniform over `{Wait, Stage, Vote}`, `optimistic_views` zero half the time and positive otherwise) and `MarshalTwinsInput`, this single gate disabled post-GST liveness checks on roughly 90% or more of all sampled Marshal runs (including the `disrupter`, `clog`, `slow`, `crash`, `compound`, `twins`, `coding_twins`, `split_header` and `ring` targets).
    - Among those three axes, **only `Handoff::Vote` can lose a term to a Byzantine outgoing leader** (`consensus/src/lib.rs`, `Handoff::Vote`: "If the quorum needs a validator whose window does not reach the vote yet, the incoming term times out"). Under the cyclic round robin that loss is bounded to two consecutive terms (Section 10.2). `Handoff::Stage` (which withholds the proposer's vote until the parent certifies or finalizes, `consensus/src/lib.rs`, `Handoff::Stage`) and `Terms::stable` with `optimistic_views` preserve bounded post-GST progress under `N4F1C3` with honest applications (`ApplicationChoice::AlwaysAccept`).
    - `compound.rs`, `liveness`, mirrors `Liveness::sampled` to decide whether `FaultBudget` enters `Phase::SafetyOnly`, so keeping both sites synchronized extends checked `FaultBudget` liveness to `Handoff::Stage`, multi-view terms and optimistic lookahead as well.
 
@@ -30,7 +30,7 @@ Several end-to-end consensus fuzz harnesses dropped liveness checks wholesale wh
 
 This design specifies:
 - **Part 1 (implemented):** Marshal's `Liveness::sampled` checks post-GST / post-prefix liveness under every handoff (`Wait`, `Stage` and `Vote`) across all sampled `term_length` and `optimistic_views` values, while `ApplicationChoice::Faulty` on the disrupter targets, non-zero `HeightOffset` on the block-dissemination target, and forged workload operations stay `Liveness::SafetyOnly`, with the epoch ceiling handled on the Twins wait as on the disrupter (Section 6.7). Simplex and Marshal take the decision from one shared table (Section 10).
-- **Part 2 (future work, probe-gated):** Narrow post-prefix liveness for Simplex `TwinsRole::Mutator` under the pinned safe subset, enabled only after a deterministic zero-false-alarm study. Decision, 2026-12-19: Part 2 is left for a later change; `consensus/fuzz/experimental/simplex` is unchanged by Part 1.
+- **Part 2 (future work, probe-gated):** Narrow post-prefix liveness for Simplex `TwinsRole::Mutator` under the pinned safe subset, enabled only after a deterministic zero-false-alarm study. Part 1 leaves the Simplex Twins mutator unchanged; the Simplex Standard liveness decision goes through the shared table (Section 10) and keeps its outcome for every scheme.
 
 ---
 
@@ -60,11 +60,13 @@ This design specifies:
 
 | File | Symbol | Change |
 |---|---|---|
+| `consensus/fuzz/experimental/core/src/mode_liveness.rs`, `consensus/fuzz/experimental/core/src/lib.rs` | `SafetyOnlyReason`, `LivenessDecision`, `ElectorKind`, `ModeLivenessInput`, `evaluate`, the `mod` line | The shared table (Section 10.1) and its unit tests: every reason, the precedence of every pair of rules, the three conditions of rule 10, and term length and lookahead deciding nothing. |
+| `consensus/fuzz/experimental/simplex/src/lib.rs` | `elector_kind`, `standard_liveness`, `should_bound_standard_liveness_for`, `should_bound_standard_liveness`, `standard_faults`; tests `elector_kinds_follow_the_elector_mode`, `standard_liveness_follows_the_shared_table` | The Simplex Standard decision goes through the table with the scheme's elector kind (`Dynamic` when `elector::Mode::early` is `None`, else `Cyclic`); `standard_faults` uses the scheme's kind, the round-robin-only callers the cyclic one. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/invariants.rs` | `Liveness`, `Liveness::mode`, `Liveness::decide`, `Liveness::sampled` | `Liveness` is the shared table's decision without its reason (`From<LivenessDecision>`). `Liveness::mode` gives a marshal run's modes (`N4F1C3`, `ElectorKind::Cyclic`, every other axis liveness-safe), `Liveness::decide` takes `mode_liveness::evaluate`'s decision, and `Liveness::sampled` returns `Liveness::Checked` for every handoff, `optimistic_views` and `term_length`. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/invariants.rs` | tests `liveness_sampled_matches_protocol_contract`, `liveness_keeps_the_table_decision` | Pure unit tests: every handoff x term length `1..=4` x lookahead `0..=term_length + 2` is checked; a rejecting application, a forged workload, a persistent channel cut, an aggressive plan or pruning makes a `Vote` run safety-only. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/runner.rs` | module docs, `run_standard_disrupter_workload`, `run_coding_disrupter`, target docs | Each runner builds its `ModeLivenessInput` (`accepting_application` from `ApplicationChoice`, `forged_workload` from a nonzero `HeightOffset` on the block-dissemination target or `workload.safety_only()`, `channel_cut_liveness_safe` from `channel_cut::is_persistent()`) and takes the decision through `hetero::Settings::liveness`. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/runner.rs` | tests `stage_stall_fails_liveness`, `coding_stage_stall_fails_liveness`, `vote_stall_fails_liveness`, `coding_vote_stall_fails_liveness`, `faulty_vote_stall_stays_safety_only`, `vote_runs_pass_and_repeat` | Planted-fault controls, a live repeatability check and no-panic smokes (Section 7). |
-| `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/compound.rs` | `liveness`, module docs, test `prepare_keeps_checked_budget_for_stage_and_stable_terms` | `liveness` builds the run's modes with `accepting_application = coding || application == AlwaysAccept` and takes the decision through `hetero::Settings::liveness`. A pure unit test confirms `prepare` keeps `FaultBudget` out of `Phase::SafetyOnly` for `Stage` and `Vote` + multi-view term + optimistic lookahead and enters `Phase::SafetyOnly` for `ApplicationChoice::Faulty` on the standard stack. |
+| `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/compound.rs` | `liveness`, module docs, tests `prepare_keeps_checked_budget_for_stage_and_stable_terms`, `a_vote_compound_run_passes_and_repeats` | `liveness` builds the run's modes with `accepting_application = coding || application == AlwaysAccept` and takes the decision through `hetero::Settings::liveness`. A pure unit test confirms `prepare` keeps `FaultBudget` out of `Phase::SafetyOnly` for `Stage` and `Vote` + multi-view term + optimistic lookahead and enters `Phase::SafetyOnly` for `ApplicationChoice::Faulty` on the standard stack. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/hetero.rs` | `Settings::liveness`, test `aggressive_plans_check_safety_only_and_vote_handoffs_stay_checked` | `Settings::liveness` sets `hetero_liveness_safe` from the plan and `any_honest_votes_early` from the honest engines' own handoffs, and decides through the shared table. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/multi_epoch.rs` | `liveness` | The run's modes add `prune_completed_epochs` and `channel_cut_liveness_safe`. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/twins/mod.rs` | `observe_liveness`, target docs, tests `stage_twins_stall_fails_liveness`, `stage_twins_run_passes`, `vote_twins_stall_fails_liveness`, `vote_twins_runs_pass_and_repeat` | `observe_liveness` calls `Liveness::sampled(self.input.handoff, self.input.optimistic_views, self.input.term_length)` and passes `self.workload.excused()`. The faulty application acts only inside the scripted prefix (Section 6.2), so the Twins runs keep `accepting_application`. |
@@ -86,16 +88,16 @@ This design specifies:
 
 ### 4.1 Protocol Soundness Argument for Marshal `Liveness::sampled`
 
-Every Marshal end-to-end target that calls `Liveness::sampled` runs `N4F1C3` (`NUM_VALIDATORS = 4`, 3 honest validators, 1 Byzantine validator, quorum = 3) with `RoundRobin` leadership (`consensus/src/fuzz/simplex/schemes.rs`, `round_robin`): rotating single-view terms (`RoundRobin::default()`, `Terms::rotating`, no optimistic window) for `term_length == 1`, and stable terms (`with_term`, i.e. `Terms::stable`, which requires a length above one, with a 12 s stall timeout) for `2 <= term_length <= MAX_TERM_LENGTH` (`5`); `optimistic_views` in `0..=term_length + 2`, and `handoff` in `{Wait, Stage, Vote}`:
+Every Marshal end-to-end target that calls `Liveness::sampled` runs `N4F1C3` (`NUM_VALIDATORS = 4`, 3 honest validators, 1 Byzantine validator, quorum = 3) with `RoundRobin` leadership (`consensus/src/fuzz/simplex/schemes.rs`, `round_robin`): rotating single-view terms (`RoundRobin::default()`, `Terms::rotating`, no optimistic window) for `term_length == 1`, and stable terms (`with_term`, i.e. `Terms::stable`, which requires a length above one, with a 12 s stall timeout) for `2 <= term_length <= MAX_TERM_LENGTH` (`4`, `continuation::MARSHAL_MAX_TERM_LENGTH`); `optimistic_views` in `0..=term_length + 2`, and `handoff` in `{Wait, Stage, Vote}`:
 
 1. **`Handoff::Wait`:** Standard wait-for-parent-certification handoff. Always live after GST.
 2. **`Handoff::Stage`:** The incoming leader may build and relay a candidate block for the term-start view while the outgoing term's final view is uncertified, **but withholds its notarize vote until the parent certifies or finalizes** (`consensus/src/lib.rs`, `Handoff::Stage`).
    - If the outgoing leader is Byzantine and stalls, withholds, or equivocates, the parent view times out and nullifies. The incoming honest leader abandons the candidate (`HandoffAbandonedReason::ParentNullify` / `AncestryInvalidated` / `AncestrySuperseded`, `consensus/src/simplex/metrics.rs`), rebuilds on the certified ancestor, and votes normally ("A replacement parent can then be proposed on", `consensus/src/simplex/mod.rs`, Pipelined Handoff).
    - No honest node's vote is cast early, so none is stranded outside an admission window. A `Stage` candidate is relayed once; a validator that loses that copy cannot vote for it before it is notarized, and the view times out. After GST every honest link is loss-free, and each validator's per-sender cache (`DEQUE_SIZE = 10` in the standard stack, `peer_buffer_size = 64` in the coding stack) holds the incoming leader's few sends between its relay and the parent's certification. Therefore `Handoff::Stage` preserves bounded post-GST liveness.
 3. **`Handoff::Vote`:** The incoming leader broadcasts its notarize vote *before* parent certification and consensus does not resend that early vote (`consensus/src/lib.rs`, `Handoff::Vote`). Under a Byzantine outgoing leader or post-GST view skew, honest nodes can legally nullify the incoming term. Under the cyclic round robin the term after it has an honest leader with an honest predecessor, so at most two consecutive terms fail to finalize (Section 10.2), and the run stays checked.
-4. **Rotating (`term_length == 1`) and stable (`2 <= term_length <= 5`) terms:**
+4. **Rotating (`term_length == 1`) and stable (`2 <= term_length <= 4`) terms:**
    - Under `RoundRobin`, at most 1 of every 4 terms is led by the Byzantine node.
-   - When the Byzantine node leads a term (up to 5 views), honest nodes time out its stalled views (`LEADER_TIMEOUT = 1 s`, `CERTIFICATION_TIMEOUT = 2 s`) and form a nullification quorum (`skip.timeout = 11 s` upper bound on staggered recovery), advancing into the next honest leader's term. A Byzantine stable leader can instead keep every per-view timer satisfied while no finalization forms (`consensus/src/simplex/elector.rs`, `Terms::stable`); the 12 s stall timeout then makes each honest node nullify, which evicts the leader for the rest of its term. Under rotating terms the next view's leader bounds that stall to one view.
+   - When the Byzantine node leads a term (up to 4 views), honest nodes time out its stalled views (`LEADER_TIMEOUT = 1 s`, `CERTIFICATION_TIMEOUT = 2 s`) and form a nullification quorum (`skip.timeout = 11 s` upper bound on staggered recovery), advancing into the next honest leader's term. A Byzantine stable leader can instead keep every per-view timer satisfied while no finalization forms (`consensus/src/simplex/elector.rs`, `Terms::stable`); the 12 s stall timeout then makes each honest node nullify, which evicts the leader for the rest of its term. Under rotating terms the next view's leader bounds that stall to one view.
    - In an honest leader's term, all 3 honest validators have loss-free post-GST links (`LINK = 100 ms +/- 1 ms`, guaranteed by `progress::heal(..., HealMode::Progress)`, which calls `slow::gst_to_heal()`). Unless the Byzantine validator interferes, every view of the honest term certifies and finalizes within a few hundred milliseconds; the last two bullets of item 5 cover its partial quorums, withheld votes and abstentions, which apply under any lookahead.
 5. **`optimistic_views > 0` (intra-term optimistic lookahead):**
    - Lookahead only allows a stable leader to propose mid-term views `v + 1 ..= v + optimistic_views` ahead of parent certification within its own term.
@@ -160,8 +162,8 @@ Existing Marshal timeouts cover worst-case multi-view Byzantine terms without re
   - `skip.timeout = 11 s`
   - stall timeout of stable terms `= 12 s` (`consensus/src/fuzz/simplex/schemes.rs`, `round_robin`)
   - `FETCH_TIMEOUT = 1 s`, `FETCH_RETRY_DELAY = 100 ms`
-- Worst-case post-GST recovery to `MAX_REQUIRED = 19` blocks (or `trailing_blocks <= 3` in Twins) with `MAX_TERM_LENGTH = 5`:
-  - At worst, post-GST starts inside a Byzantine term (1 term skip <= ~15 s including staggered `timeout_retry` / `skip.timeout`, or the 12 s stall timeout of a Byzantine stable leader that withholds finality), followed by honest terms producing 1 to 5 blocks each in < 2 s per term. Each Byzantine abstention after a partial quorum costs at most one nullified view (<= `CERTIFICATION_TIMEOUT`).
+- Worst-case post-GST recovery to `MAX_REQUIRED = 19` blocks (or `trailing_blocks <= 3` in Twins) with `MAX_TERM_LENGTH = 4`:
+  - At worst, post-GST starts inside a Byzantine term (1 term skip <= ~15 s including staggered `timeout_retry` / `skip.timeout`, or the 12 s stall timeout of a Byzantine stable leader that withholds finality), followed by honest terms producing 1 to 4 blocks each in < 2 s per term. Each Byzantine abstention after a partial quorum costs at most one nullified view (<= `CERTIFICATION_TIMEOUT`).
   - With `term_length = 1` (1 in 4 views Byzantine, so at most 7 Byzantine views across 19 blocks, each bounded by per-view timers), total post-GST time is < 50 s. With stable terms the worst case is `term_length = 2`: 19 blocks need about 10 honest terms, interleaved with at most 4 Byzantine terms of at most ~15 s each, so the total stays < 100 s.
   - Under `Handoff::Vote` the honest successor of each Byzantine term can lose its term as well (Section 10.2): at most 4 more terms of at most one stall timeout plus `LEADER_TIMEOUT` plus `CERTIFICATION_TIMEOUT` (15 s) each across 19 blocks, so the total stays below 160 s.
   - Existing budgets:
@@ -171,7 +173,7 @@ Existing Marshal timeouts cover worst-case multi-view Byzantine terms without re
 
 ### 4.4 Synchronization Across All Marshal Runners
 
-Every call site of `Liveness::sampled`:
+Every Marshal liveness decision site builds the run's `ModeLivenessInput` from `Liveness::mode` (or calls `Liveness::sampled`) and decides through `mode_liveness::evaluate`:
 
 1. **`runner.rs`, `run_standard_disrupter_workload`:**
    - `ApplicationChoice::Faulty` -> `SafetyOnly` (unchanged: the honest application rejects views, so stalls are legal).
@@ -189,6 +191,8 @@ Every call site of `Liveness::sampled`:
 4. **`twins/mod.rs` and `twins/coding.rs`, `observe_liveness`:**
    - Both pass `Liveness::sampled(self.input.handoff, self.input.optimistic_views, self.input.term_length)` and `self.workload.excused()` into `wait_for_liveness`.
    - The `ApplicationChoice::Faulty` interaction, `CasePolicy::AttackLayout` (split-header targets) and `FloorStart` are verified in Section 6.
+5. **`multi_epoch.rs`, `liveness`:**
+   - `ApplicationChoice::Faulty` (`accepting_application`), `prune_completed_epochs` and a persistent channel cut (`channel_cut_liveness_safe`) on `Liveness::mode`, decided through the armed `hetero::Settings::liveness`.
 
 ### 4.5 Part 2 (Future Work, Probe-Gated): Simplex `TwinsRole::Mutator` Post-Prefix Liveness
 
@@ -240,16 +244,16 @@ All existing safety invariants (block agreement, delivery order, certification a
    - `prefix_end` is a term boundary, so a same-term `nullify` cast inside the prefix never blocks `finalize` votes after it. Under `FaultTable::RejectTermEnds`, the rejected last block of the last prefix term is the uncertified handoff parent of the first post-prefix term: a `Stage` or `Wait` leader then builds on the certified ancestor once that parent nullifies.
 3. **Marshal `FloorStart` in Standard Twins (`twins/mod.rs`, `FLOOR_START_DEADLINE`, `observe_liveness`):**
    - `observe_liveness` spawns the held-back floor node (falling back to genesis after `FLOOR_START_DEADLINE = 60 s`) before entering `wait_for_liveness` (`360 s`).
-   - With `term_length <= 5`, a floor anchor (`MAX_FLOOR_HEIGHT = 6`) finalizes well inside `60 s`, and even if `FLOOR_START_DEADLINE` expires, the node starts from genesis and syncs within `360 s`. The split-header targets start no floor node.
+   - With `term_length <= 4`, a floor anchor (`MAX_FLOOR_HEIGHT = 6`) finalizes well inside `60 s`, and even if `FLOOR_START_DEADLINE` expires, the node starts from genesis and syncs within `360 s`. The split-header targets start no floor node.
 4. **Marshal `degraded_network` under `Liveness::Checked`:**
    - `run_liveness_phases` (`runner.rs`) passes `HealMode::Progress` to `progress::heal` whenever `liveness == Liveness::Checked`, which calls `slow::gst_to_heal()` and restores every directed pair (degraded edges included) to loss-free `LINK`. Thus no lossy link survives past GST on any newly checked `Stage` / multi-view / optimistic run.
 5. **Marshal `block_dissemination` with `HeightOffset != Zero` or `ApplicationChoice::Faulty`:**
-   - `run_standard_disrupter_workload` checks `ApplicationChoice::Faulty` and `HeightOffset::Zero` *before* calling `Liveness::sampled`, so forged-height and rejecting-application runs remain strictly `SafetyOnly`.
+   - `run_standard_disrupter_workload` sets `accepting_application` from `ApplicationChoice` and `forged_workload` from a nonzero `HeightOffset` under a broadcast fault on `Liveness::mode`, so forged-height and rejecting-application runs remain strictly `SafetyOnly` (rules 3 and 4 of Section 10.1).
 6. **Marshal Ring targets (`ring.rs`):**
    - `run_standard_disrupter_workload` overrides `liveness` to `SafetyOnly` whenever `workload.safety_only()` is true (forged fixed Byzantine block in block-dissemination Ring), and `wait_for_liveness` (`twins/stack.rs`) excuses stalls when `workload.excused()` becomes true (dynamically forged Byzantine block in Twins Ring). Both remain intact, while valid-operation Ring runs gain liveness checking under `Stage`, multi-view terms, and optimistic lookahead.
 7. **Epoch ceiling saturation (`MAX_REQUIRED = 19`):**
    - `post_gst_measurement` (`runner.rs`) already excludes nodes with `baseline >= MAX_REQUIRED` and records `POST_GST_UNMEASURED_SATURATED` when all honest nodes saturated before GST. Multi-view optimistic terms may reach `MAX_REQUIRED` faster during Phase 1; on checked slow runs without a crash, `HEADROOM_TRIGGER = 17` heals early so post-GST progress is still measured.
-   - Twins (decision, 2026-12-19, after a review finding). The Twins target counts blocks with `view > prefix_end`. Epoch 0 (`BLOCKS_PER_EPOCH = 20`) holds at most `MAX_REQUIRED = 19` fresh heights; after height 19 every marshal wrapper only re-proposes the boundary block (`standard/inline.rs`, the `last_in_epoch` check), so no later block is delivered. With `rounds` in `1..=6` (at least 4 under `AttackLayout`) and `term_length` in `1..=5`, the prefix reaches 30 views, so `rounds * term_length + trailing_blocks > 19` can hit the ceiling. Under single-view terms the prefix was at most 6 views and never did. Observed: a fixed Twins Ring input (rounds 5, term length 4, `Wait`, no lookahead) finalized height 19 on every honest node inside its 20-view prefix; every engine kept finalizing re-proposals (about 1,600 views in the window) and the old wait failed. The plain Twins targets stall the same way on that base input.
+   - Twins (decision, 2026-12-19, after a review finding). The Twins target counts blocks with `view > prefix_end`. Epoch 0 (`BLOCKS_PER_EPOCH = 20`) holds at most `MAX_REQUIRED = 19` fresh heights; after height 19 every marshal wrapper only re-proposes the boundary block (`standard/inline.rs`, the `last_in_epoch` check), so no later block is delivered. With `rounds` in `1..=6` (at least 4 under `AttackLayout`) and `term_length` in `1..=4`, the prefix reaches 24 views, so `rounds * term_length + trailing_blocks > 19` can hit the ceiling. Under single-view terms the prefix was at most 6 views and never did. Observed: a fixed Twins Ring input (rounds 5, term length 4, `Wait`, no lookahead) finalized height 19 on every honest node inside its 20-view prefix; every engine kept finalizing re-proposals (about 1,600 views in the window) and the old wait failed. The plain Twins targets stall the same way on that base input.
    - The rule mirrors `post_gst_measurement` (`twins/stack.rs`, `post_prefix`): on a checked wait with `required <= MAX_REQUIRED`, a node is done once it has `required` blocks past the prefix or has delivered height `MAX_REQUIRED`, so a lagging or floor-started node must still reach height 19. A wait that ends with every honest node done at `MAX_REQUIRED` and no block past the prefix records `POST_GST_UNMEASURED_SATURATED` (`report_unmeasured`) instead of passing silently or panicking. A wait whose window closes with a node below `MAX_REQUIRED` and short of `required` blocks fails as before, unless `excused`. A target above `MAX_REQUIRED` is never capped, so the impossible-target controls (`stage_twins_stall_fails_liveness`, the trusted-continuation control `a_twins_continuation_never_waits_for_progress`) still fail. Safety-only waits are unchanged.
 8. **Poison, gray-failure, rollback and trusted-continuation bases:** unchanged. The poison bases force `Wait`, zero lookahead and single-view terms (`force_poison`), because their backfill oracle reads a stall; the Marshal gray-failure and rollback inputs are pinned to the same values; a trusted continuation checks safety only. The Simplex gray-failure, rollback and Blackout inputs draw the term length, the lookahead and the handoff (`draw_lookahead_and_handoff`): their honest-only committees wait in the Standard runner's post-GST windows (at least 300 s; Blackout 120 s), which already hold every handoff in Standard runs, and a stranded early vote costs one term of at most one stall timeout (12 s).
 
@@ -276,7 +280,7 @@ All tests stay within the four allowed fuzz-crate test kinds (pure harness tests
 4. **Live repeatability and fast no-panic smokes:**
    - Existing Marshal disrupter, coding, compound, and Twins repeatability/smoke tests pass unchanged.
    - `runner.rs`, `stage_disrupter_runs_pass`, and `twins/mod.rs`, `stage_twins_run_passes`: a `Handoff::Stage(())`, `term_length = 3`, `optimistic_views = 2` input on the standard deferred and coding disrupters and the standard Twins target, asserting only that nothing panics.
-   - `runner.rs`, `vote_runs_pass_and_repeat`, `twins/mod.rs`, `vote_twins_runs_pass_and_repeat`, and `multi_epoch.rs`, `a_vote_run_passes_and_repeats`: a `Handoff::Vote(())`, `term_length = 3`, `optimistic_views = 2` run on the standard deferred, standard inline and coding disrupters, the standard Twins target and an unpruned multi-epoch run passes and repeats its result; `compound.rs`, `heterogeneous_settings_run_on_both_stacks`, runs a `Vote` plan on both compound stacks.
+   - `runner.rs`, `vote_runs_pass_and_repeat`, `compound.rs`, `a_vote_compound_run_passes_and_repeats`, `twins/mod.rs`, `vote_twins_runs_pass_and_repeat`, and `multi_epoch.rs`, `a_vote_run_passes_and_repeats`: a `Handoff::Vote(())`, `term_length = 3`, `optimistic_views = 2` run on the standard deferred, standard inline and coding disrupters, both compound entries (through their `FaultEnvelope`), the standard Twins target and an unpruned multi-epoch run passes and repeats its result.
 5. **(Part 2, future work) Simplex `TwinsRole::Mutator` tests in `consensus/fuzz/experimental/simplex/src/lib.rs`:**
    - Pure unit test for `should_check_twins_mutator_liveness` covering every included/excluded axis (`N4F1C3` vs invalid/other, `Wait` vs `Stage`/`Vote`, lookahead 0 vs >0, term 1 vs >1, `BlockFilterChoice`, `CertifyChoice`).
    - Deterministic planted-fault control using the existing `tests::unreachable_or` seam asserting `#[should_panic(expected = "simplex Twins: no post-prefix progress")]` (matching `NO_POST_PREFIX_PROGRESS`) for an eligible `TwinsRole::Mutator` input, and no panic for an ineligible (`Handoff::Vote`) input.
@@ -359,24 +363,26 @@ Under `N4F1C3` with a cyclic round robin, an accepting honest application, no fo
 
 ### 10.3 Probe
 
-The `Handoff::Vote` probe runs the Marshal targets with `Handoff::Vote(())` and `Liveness::Checked` forced, through their fuzz entry points, on inputs decoded from a fixed pseudo-random byte stream (1 to 160 bytes). Every disrupter, compound, multi-epoch and block-dissemination input has the always-accepting application and a zero `HeightOffset`; every multi-epoch input leaves completed epochs unpruned; every Twins input of the main families has the always-accepting application. Liveness-safe clogs, slow links, crashes, temporary channel cuts and heterogeneous settings come from the inputs' own plans. A run that another rule makes safety-only (an aggressive plan, a persistent cut) counts in the last column.
+The `Handoff::Vote` probe runs the Marshal targets through their fuzz entry points with `Handoff::Vote(())` and labels that record each run's liveness decision and outcome, on inputs decoded from a fixed pseudo-random byte stream (1 to 160 bytes). Every disrupter, compound, multi-epoch and block-dissemination input has the always-accepting application; the block-dissemination inputs also have a zero `HeightOffset`, while the coding disrupter and compound inputs keep their decoded `HeightOffset`, so the coding stacks forge block heights (`LeaderFault::ForgedHeight`) in checked runs. Every multi-epoch input leaves completed epochs unpruned; every Twins input of the main families has the always-accepting application. Liveness-safe clogs, slow links, crashes, temporary channel cuts and heterogeneous settings come from the inputs' own plans.
 
-| Family | Runs | Measured | Unmeasured (saturated) | Stall | Safety-only by another rule |
-|---|---|---|---|---|---|
-| Standard deferred disrupter | 250 | 250 | 0 | 0 | 0 |
-| Standard inline disrupter | 250 | 250 | 0 | 0 | 0 |
-| Coding disrupter | 250 | 250 | 0 | 0 | 0 |
-| Standard deferred compound | 250 | 179 | 0 | 0 | 71 |
-| Coding compound | 250 | 187 | 0 | 0 | 63 |
-| Standard deferred multi-epoch, unpruned | 250 | 161 | 21 | 0 | 68 |
-| Standard deferred block dissemination | 250 | 250 | 0 | 0 | 0 |
-| Standard Twins | 250 | 240 | 10 | 0 | 0 |
-| Coding Twins | 250 | 241 | 9 | 0 | 0 |
-| Standard deferred disrupter, clogs | 250 | 250 | 0 | 0 | 0 |
-| Standard deferred disrupter, slow links | 250 | 250 | 0 | 0 | 0 |
-| Standard deferred disrupter, crash | 250 | 250 | 0 | 0 | 0 |
-| Standard Twins, faulty application | 250 | 250 | 0 | 0 | 0 |
-| Coding Twins, faulty application | 250 | 246 | 4 | 0 | 0 |
-| **Total** | **3,500** | **3,254** | **44** | **0** | **202** |
+The columns: a run measured after GST (or after the Twins prefix) reaches its targets in the post-GST (or post-prefix) window; a run that reaches its targets before GST ends its fault phase early and gets no post-GST verdict; an unmeasured run has every honest node at the epoch ceiling; a run that another rule makes safety-only (an aggressive plan, a persistent cut) gets no liveness verdict.
 
-The checked runs cover every term length `1..=4` with every lookahead `0..=term_length + 2`, static and connected partitions, and the `AnyScope`, `FutureScope`, `HeaderScope` and `SmallScope` strategies. An honest application answers a handoff request with `Vote` in 3,004 of the 3,500 runs. No input stalls, so the table keeps cyclic, accepting-application, liveness-safe `Handoff::Vote` runs checked in both Simplex and Marshal. There is no Standard inline block-dissemination target.
+| Family | Runs | Measured after GST or prefix | Targets before GST | Unmeasured (saturated) | Stall | Safety-only by another rule |
+|---|---|---|---|---|---|---|
+| Standard deferred disrupter | 250 | 108 | 142 | 0 | 0 | 0 |
+| Standard inline disrupter | 250 | 116 | 134 | 0 | 0 | 0 |
+| Coding disrupter | 250 | 96 | 154 | 0 | 0 | 0 |
+| Standard deferred compound | 250 | 165 | 14 | 0 | 0 | 71 |
+| Coding compound | 250 | 181 | 5 | 1 | 0 | 63 |
+| Standard deferred multi-epoch, unpruned | 250 | 152 | 9 | 21 | 0 | 68 |
+| Standard deferred block dissemination | 250 | 105 | 145 | 0 | 0 | 0 |
+| Standard Twins | 250 | 240 | 0 | 10 | 0 | 0 |
+| Coding Twins | 250 | 241 | 0 | 9 | 0 | 0 |
+| Standard deferred disrupter, clogs | 250 | 108 | 142 | 0 | 0 | 0 |
+| Standard deferred disrupter, slow links | 250 | 250 | 0 | 0 | 0 | 0 |
+| Standard deferred disrupter, crash | 250 | 250 | 0 | 0 | 0 | 0 |
+| Standard Twins, faulty application | 250 | 250 | 0 | 0 | 0 | 0 |
+| Coding Twins, faulty application | 250 | 246 | 0 | 4 | 0 | 0 |
+| **Total** | **3,500** | **2,508** | **745** | **45** | **0** | **202** |
+
+The checked runs cover every term length `1..=4` with every lookahead `0..=term_length + 2`, static and connected partitions, and the `AnyScope`, `FutureScope`, `HeaderScope` and `SmallScope` strategies; 295 checked coding disrupter and compound runs have a nonzero `HeightOffset`. An honest application answers a handoff request with `Vote` in 3,004 of the 3,500 runs. No input stalls, so the table keeps cyclic, accepting-application, liveness-safe `Handoff::Vote` runs checked in both Simplex and Marshal. There is no Standard inline block-dissemination target.

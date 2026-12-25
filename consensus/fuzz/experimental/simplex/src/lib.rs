@@ -297,6 +297,12 @@ fn elector_kind<P: simplex::Simplex>() -> ElectorKind {
 /// (see [`fault_schedule`] and [`end_fault_phase`]; Ghost: [`gst_of`] and
 /// [`reach_gst`]). The progress windows stretch with the slowest engine
 /// ([`FuzzInput::window_scale`]).
+///
+/// Whether an honest engine votes early is read from the engines' own
+/// handoffs ([`FuzzInput::node_config`]). An application that answers each
+/// request on its own ([`arm_per_request`]) can also answer `Vote`; that
+/// matters only under a scheduled non-cyclic elector, which no Simplex scheme
+/// runs.
 fn standard_liveness(input: &FuzzInput, elector: ElectorKind, term_length: TermLength) -> bool {
     let mut honest = input.configuration.faults as usize..input.configuration.n as usize;
     mode_liveness::evaluate(ModeLivenessInput {
@@ -1809,7 +1815,7 @@ async fn standard_network<P: simplex::Simplex>(
 /// and no heal. A run
 /// with a `schedule` runs its lead-in, its fault phase and its heal
 /// ([`start_fault_phase`], [`end_fault_phase`]); when it must make progress
-/// ([`should_bound_standard_liveness`]) its target is the heal's. Any other run
+/// ([`should_bound_standard_liveness_for`]) its target is the heal's. Any other run
 /// has no network fault and must finalize `required_containers` when it must
 /// make progress.
 #[allow(clippy::too_many_arguments)]
@@ -9273,7 +9279,8 @@ mod tests {
     /// A run with a Byzantine participant checks progress under every
     /// handoff, term length and lookahead, under the cyclic and under the
     /// dynamic elector, and so does one whose plan gives an honest engine a
-    /// `Vote` handoff; a withheld block or an invalid configuration makes it
+    /// `Vote` handoff, which only a scheduled non-cyclic elector makes
+    /// safety-only; a withheld block or an invalid configuration makes it
     /// safety-only under both.
     #[test]
     fn standard_liveness_follows_the_shared_table() {
@@ -9311,6 +9318,11 @@ mod tests {
             per_node_vote.node_config(node, TermLength::ONE).handoff == Handoff::Vote(())
         }));
         assert!(both(&per_node_vote));
+        let scheduled = |input: &FuzzInput| {
+            standard_liveness(input, ElectorKind::ScheduledNonCyclic, TermLength::ONE)
+        };
+        assert!(scheduled(&base));
+        assert!(!scheduled(&per_node_vote));
         let withheld = FuzzInput {
             block_filter: BlockFilterChoice::DropRecipient {
                 view: View::new(2),
