@@ -24,7 +24,7 @@ use super::{
     app::ApplicationChoice,
     block_disrupter::HeightOffset,
     crash::MAX_ACK_DELAY,
-    input::MarshalDisrupterInput,
+    input::{LAST_VALIDATOR, MarshalDisrupterInput},
     runner::{
         MARSHAL_LIVENESS_WINDOW, POLL, delivered, highest_delivered, run_coding_disrupter,
         run_standard_disrupter, wait_for_targets,
@@ -128,6 +128,7 @@ pub fn decode(input: &GrayFailureInput) -> (MarshalDisrupterInput, GrayFailurePl
         height_offset: HeightOffset::Zero,
         application: ApplicationChoice::AlwaysAccept,
         degraded_network: false,
+        degraded_victim: LAST_VALIDATOR,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,
         forwarding,

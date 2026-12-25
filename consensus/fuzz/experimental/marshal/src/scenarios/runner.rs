@@ -104,22 +104,22 @@ const LIVE_FAULT_MARGIN: u64 = 5;
 /// Single-epoch delivery ceiling (epoch-0 boundary).
 const MAX_REQUIRED: u64 = BLOCKS_PER_EPOCH.get() - 1;
 
-/// Degrade the last participant's links, mirroring the disrupter runner.
+/// Degrade participant `victim_idx`'s links, mirroring the disrupter runner.
 async fn apply_degraded_network<P: Simplex>(
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     participants: &[PublicKeyOf<P>],
+    victim_idx: usize,
 ) {
-    let Some(victim) = participants.last() else {
-        return;
-    };
+    let victim = &participants[victim_idx];
     let degraded = Link {
         latency: Duration::from_millis(50),
         jitter: Duration::from_millis(50),
         success_rate: probability!(0.6),
     };
-    for peer in participants
+    for (_, peer) in participants
         .iter()
-        .take(participants.len().saturating_sub(1))
+        .enumerate()
+        .filter(|(peer_idx, _)| *peer_idx != victim_idx)
     {
         set_link(oracle, victim.clone(), peer.clone(), degraded.clone())
             .await
@@ -366,7 +366,7 @@ where
         )
         .await;
         if input.degraded_network {
-            apply_degraded_network::<P>(&oracle, &participants).await;
+            apply_degraded_network::<P>(&oracle, &participants, input.degraded_victim).await;
         }
 
         // Every engine below is an honest node's: the adversary runs none.
@@ -715,6 +715,7 @@ mod tests {
             fault_rounds_bound: 30,
             required_containers: 30,
             degraded_network: false,
+            degraded_victim: NUM_VALIDATORS as usize - 1,
             partition: Partition::Connected,
             forwarding: ForwardPolicy::Disabled,
         }

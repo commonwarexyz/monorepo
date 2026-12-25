@@ -50,9 +50,7 @@ fn twins_input(raw_bytes: Vec<u8>, rounds: u8) -> MarshalTwinsInput {
 
 /// The canonical input, which a reach check replays.
 fn canonical() -> MarshalTwinsInput {
-    use arbitrary::{Arbitrary as _, Unstructured};
-
-    MarshalTwinsInput::arbitrary(&mut Unstructured::new(&[])).unwrap()
+    MarshalTwinsInput::decode(&[])
 }
 
 /// Runs `base`'s trusted entry on `input` with `prefix`; returns what it saw.
@@ -215,9 +213,9 @@ fn the_canonical_input_yields_a_twins_case() {
     assert_eq!(input.trailing_blocks, 1);
     assert!(matches!(input.forwarding, ForwardPolicy::Disabled));
     assert!(input.floor.is_none());
-    assert_eq!(input.raw_bytes, vec![0]);
-    // With no knob byte split off, and with the one raw byte split off, every base
-    // selects a case: the runner publishes B and both checks pass.
+    assert!(input.raw_bytes.is_empty());
+    // With no raw byte, so no knob byte split off, every base selects a case: the
+    // runner publishes B and both checks pass.
     for base in TWINS {
         let watch = run_twins(base, input.clone(), Idle::new(1, 0));
         compromised(&watch);
@@ -227,7 +225,7 @@ fn the_canonical_input_yields_a_twins_case() {
         compromised(&watch);
         assert!(watch.ok(), "{base:?}: {:?}", watch.checks());
         let planned = seen.lock().planned.clone().expect("the prefix was planned");
-        assert_eq!(planned.raw_bytes, vec![0], "{base:?}");
+        assert!(planned.raw_bytes.is_empty(), "{base:?}");
     }
 }
 

@@ -2,9 +2,9 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use commonware_consensus_fuzz_core::{clog::Clogged, ingress};
+    use commonware_consensus_fuzz_core::ingress;
     use commonware_consensus_fuzz_marshal::marshal::{
-        MarshalTwinsInput, fuzz_marshal_standard_twins,
+        FramedCloggedTwins, fuzz_marshal_standard_twins,
     };
     use libfuzzer_sys::fuzz_target;
 
@@ -16,7 +16,7 @@ mod fuzz {
     // capacity.
     // The twin secondary sends no blocks, and the clog layer releases what it
     // holds paced, one message per poll.
-    fuzz_target!(|input: Clogged<MarshalTwinsInput>| {
-        ingress::checked(|| input.run(fuzz_marshal_standard_twins));
+    fuzz_target!(|input: FramedCloggedTwins| {
+        ingress::checked(|| input.into_inner().run(fuzz_marshal_standard_twins));
     });
 }

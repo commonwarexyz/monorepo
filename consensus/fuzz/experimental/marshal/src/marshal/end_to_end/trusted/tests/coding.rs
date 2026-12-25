@@ -631,11 +631,9 @@ async fn ts0002_coding(cx: &PrefixContext<Mock>, card: &Card) {
 
 #[test]
 fn card_prefixes_leave_every_coding_base_reliable() {
-    use arbitrary::{Arbitrary as _, Unstructured};
-
     // The standard card prefixes read standard payloads, so on coding they end in an
     // early miss. The coding prefix's stage depends on the run; these inputs stay reliable.
-    let canonical = MarshalDisrupterInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+    let canonical = MarshalDisrupterInput::decode(&[]);
     for base in CODING {
         for (name, input) in [
             ("canonical", canonical.clone()),

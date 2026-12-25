@@ -6,6 +6,7 @@ use crate::marshal::end_to_end::{
         poisoned_notarization,
     },
     coding_stack::CodingB,
+    input::LAST_VALIDATOR,
 };
 use bytes::{Buf as _, Bytes};
 use commonware_codec::{Encode as _, Read as _};
@@ -43,6 +44,7 @@ fn poison_input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupte
         height_offset: block_disrupter::HeightOffset::Zero,
         application: ApplicationChoice::AlwaysAccept,
         degraded_network: true,
+        degraded_victim: LAST_VALIDATOR,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,
         forwarding: ForwardPolicy::Disabled,
