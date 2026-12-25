@@ -169,10 +169,18 @@ impl SetPartition {
     ///
     /// For `n = 4` it reads exactly what the strategies' partition draw reads
     /// and returns one of `N4[1..15]`, so a four-node schedule is unchanged.
-    /// For `n = 7` it picks one of seven block shapes uniformly (5+2 and 6+1
-    /// keep a quorum of 5 on one side, 4+3 leaves no side a quorum, 3+2+2,
-    /// 3+3+1 and 2+2+2+1 split three or four ways, and 7 singletons isolate
-    /// every node) and then assigns the nodes to its blocks in a random order.
+    /// For `n = 5`, `6` and `7` it picks one of a fixed set of block shapes
+    /// uniformly and then assigns the nodes to its blocks in a random order:
+    /// - five nodes (quorum 4, `2f + 1 = 3`): 4+1 keeps a quorum on one side,
+    ///   3+2 leaves no side a quorum though one holds `2f + 1` nodes, 2+2+1 and
+    ///   2+1+1+1 split three or four ways, and 5 singletons isolate every node;
+    /// - six nodes (quorum 5, `2f + 1 = 3`): 5+1 keeps a quorum on one side,
+    ///   4+2 and 3+3 leave no side a quorum though 4 is above `2f + 1`, 3+2+1
+    ///   and 2+2+2 split three ways, and 6 singletons isolate every node;
+    /// - seven nodes (quorum 5): 5+2 and 6+1 keep a quorum on one side, 4+3
+    ///   leaves no side a quorum, 3+2+2, 3+3+1 and 2+2+2+1 split three or four
+    ///   ways, and 7 singletons isolate every node.
+    ///
     /// Any other `n` from 2 to [`MAX_PARTITION_NODES`] gets a random block count
     /// from 2 to `n`, with the first two nodes of a random order in different
     /// blocks and every other node in a random block.
@@ -195,18 +203,39 @@ impl SetPartition {
         for i in (1..n).rev() {
             order.swap(i, rng.random_range(0..=i));
         }
+        const N5_SHAPES: [&[u8]; 5] = [
+            &[4, 1],
+            &[3, 2],
+            &[2, 2, 1],
+            &[2, 1, 1, 1],
+            &[1, 1, 1, 1, 1],
+        ];
+        const N6_SHAPES: [&[u8]; 6] = [
+            &[5, 1],
+            &[4, 2],
+            &[3, 3],
+            &[3, 2, 1],
+            &[2, 2, 2],
+            &[1, 1, 1, 1, 1, 1],
+        ];
+        const N7_SHAPES: [&[u8]; 7] = [
+            &[5, 2],
+            &[6, 1],
+            &[4, 3],
+            &[3, 2, 2],
+            &[3, 3, 1],
+            &[2, 2, 2, 1],
+            &[1, 1, 1, 1, 1, 1, 1],
+        ];
+        let shapes: &[&[u8]] = match n {
+            5 => &N5_SHAPES,
+            6 => &N6_SHAPES,
+            7 => &N7_SHAPES,
+            _ => &[],
+        };
         let mut blocks = [0u8; MAX_PARTITION_NODES];
-        if n == 7 {
-            const SHAPES: [&[u8]; 7] = [
-                &[5, 2],
-                &[6, 1],
-                &[4, 3],
-                &[3, 2, 2],
-                &[3, 3, 1],
-                &[2, 2, 2, 1],
-                &[1, 1, 1, 1, 1, 1, 1],
-            ];
-            let shape = SHAPES[rng.random_range(0..SHAPES.len())];
+        if !shapes.is_empty() {
+            let shape = shapes[rng.random_range(0..shapes.len())];
             let mut position = 0;
             for (block, &size) in shape.iter().enumerate() {
                 for &node in &order[position..position + usize::from(size)] {
@@ -622,13 +651,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sample_nontrivial_n7_always_splits_seven_nodes() {
+    /// The block shapes (block sizes, largest first) of the partitions of `n`
+    /// nodes that `sample_nontrivial` draws over 256 fixed seeds, each checked
+    /// to cover `n` nodes in canonical form with at least two blocks.
+    fn drawn_shapes(n: usize) -> BTreeSet<Vec<u8>> {
         let mut shapes = BTreeSet::new();
         for seed in 0..256 {
             let mut rng = TestRng::new(seed);
-            let partition = SetPartition::sample_nontrivial(7, &mut rng);
-            assert_eq!(partition.nodes(), 7);
+            let partition = SetPartition::sample_nontrivial(n, &mut rng);
+            assert_eq!(partition.nodes(), n);
             assert_eq!(partition, SetPartition::from_blocks(partition.blocks()));
             assert!(partition.block_count() >= 2, "{partition:?}");
             let mut sizes = vec![0u8; partition.block_count()];
@@ -638,6 +669,12 @@ mod tests {
             sizes.sort_unstable_by(|a, b| b.cmp(a));
             shapes.insert(sizes);
         }
+        shapes
+    }
+
+    #[test]
+    fn sample_nontrivial_n7_always_splits_seven_nodes() {
+        let shapes = drawn_shapes(7);
         let expected: BTreeSet<Vec<u8>> = [
             vec![5, 2],
             vec![6, 1],
@@ -650,6 +687,33 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(shapes, expected);
+    }
+
+    /// Five and six nodes reach every shape of their tables, among them the
+    /// cuts that leave no side a quorum: 3+2 of five nodes and 4+2 of six.
+    #[test]
+    fn sample_nontrivial_n5_and_n6_reach_the_quorum_boundary_shapes() {
+        let five: BTreeSet<Vec<u8>> = [
+            vec![4, 1],
+            vec![3, 2],
+            vec![2, 2, 1],
+            vec![2, 1, 1, 1],
+            vec![1; 5],
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(drawn_shapes(5), five);
+        let six: BTreeSet<Vec<u8>> = [
+            vec![5, 1],
+            vec![4, 2],
+            vec![3, 3],
+            vec![3, 2, 1],
+            vec![2, 2, 2],
+            vec![1; 6],
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(drawn_shapes(6), six);
     }
 
     #[test]

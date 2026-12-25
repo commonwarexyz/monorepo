@@ -803,24 +803,10 @@ impl<'a> Pins<'a> {
         if matches!(self.domain, Domain::Marshal { .. }) {
             return true;
         }
-        self.input.configuration = configuration;
-        if configuration == N4F1C3 {
-            // Single-target certifiers are drawn only under N4F0C4.
-            if matches!(
-                self.input.certify,
-                CertifyChoice::SingleCancel { .. } | CertifyChoice::SinglePending { .. }
-            ) {
-                self.input.certify = CertifyChoice::Always;
-            }
-            // A block is withheld from an honest participant only.
-            if matches!(
-                self.input.block_filter,
-                crate::BlockFilterChoice::DropRecipient { target_idx, .. }
-                    if u32::from(target_idx) < N4F1C3.faults
-            ) {
-                self.input.block_filter = crate::BlockFilterChoice::None;
-            }
-        } else {
+        // The base may be decoded for another committee: its participant
+        // fields and certify choice are fitted to the pinned one.
+        self.input.set_configuration(configuration);
+        if configuration == N4F0C4 {
             // A continuation's N4F0C4 base runs without degraded links.
             self.input.degraded_network = false;
         }
@@ -847,7 +833,9 @@ pub struct Hook<P: Simplex> {
 
 impl<P: Simplex> Hook<P> {
     /// Plans `prefix` against `input` and binds it to `observer`. The budget is cut to
-    /// [MAX_PREFIX_BUDGET] and the release delay to [FAULT_PHASE].
+    /// [MAX_PREFIX_BUDGET] and the release delay to [FAULT_PHASE]. Every honest engine
+    /// runs the run's settings, which the pins and the topology describe: planning
+    /// clears the input's heterogeneous settings.
     pub fn plan(
         prefix: Box<dyn Prefix<P>>,
         observer: Arc<dyn Observer>,
@@ -890,6 +878,7 @@ impl<P: Simplex> Hook<P> {
         input: &mut FuzzInput,
         domain: Domain,
     ) -> Self {
+        input.hetero = crate::hetero::HeteroPlan::DEFAULT;
         let asked = prefix.plan(&mut Pins::new(input, domain));
         let budget = Budget {
             prefix: asked.prefix.min(MAX_PREFIX_BUDGET),
@@ -3703,6 +3692,8 @@ mod tests {
             sizes_enable: true,
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
+            hetero: crate::hetero::HeteroPlan::default(),
+            channel_cut: crate::channel_cut::ChannelCutPlan::default(),
             storage_io: crate::storage_io::StorageIoPlan::default(),
         }
     }
@@ -3802,6 +3793,63 @@ mod tests {
         });
     }
 
+    /// A trusted continuation runs every honest engine at the run's settings,
+    /// which its pins and its topology describe: planning, on every base,
+    /// clears the input's heterogeneous settings.
+    #[test]
+    fn planning_keeps_every_engine_at_the_run_settings() {
+        use crate::hetero::{HANDOFF, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern};
+        type P = crate::SimplexCertificateMock;
+        let plan = HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            LOOKAHEAD | HANDOFF,
+            Pattern::Outlier,
+            2,
+        );
+        let planned: [fn(&mut FuzzInput); 4] = [
+            |input| {
+                drop(Hook::<P>::plan(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                    false,
+                ))
+            },
+            |input| {
+                drop(Hook::<P>::plan(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                    true,
+                ))
+            },
+            |input| {
+                drop(Hook::<P>::plan_marshal(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                    true,
+                ))
+            },
+            |input| {
+                drop(Hook::<P>::plan_omission(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                ))
+            },
+        ];
+        for plan_in in planned {
+            let mut input = FuzzInput {
+                hetero: plan,
+                ..test_input()
+            };
+            assert!(input.hetero.forces_per_request_handoff(), "{plan}");
+            plan_in(&mut input);
+            assert!(input.hetero.is_homogeneous());
+        }
+    }
+
     #[test]
     fn pins_keep_dependent_fields_as_the_decoder_sets_them() {
         let mut input = FuzzInput {
@@ -3828,6 +3876,8 @@ mod tests {
             sizes_enable: true,
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
+            hetero: crate::hetero::HeteroPlan::default(),
+            channel_cut: crate::channel_cut::ChannelCutPlan::default(),
             storage_io: crate::storage_io::StorageIoPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
@@ -3861,6 +3911,65 @@ mod tests {
         let mut twins = Pins::new(&mut input, Domain::Twins);
         assert!(!twins.configuration(N4F0C4));
         assert_eq!(input.configuration, N4F1C3);
+    }
+
+    /// A base the standard decoder reads for five or six nodes, with degraded
+    /// links on node 4 and a block withheld from it: pinning either four-node
+    /// configuration moves the victim into the honest participants and drops
+    /// the withheld block, so the four-node network setup finds its victim. A
+    /// static partition of the base keeps its first four nodes.
+    #[test]
+    fn pins_fit_a_five_or_six_node_base_to_the_pinned_configuration() {
+        use crate::framing::{FramedInput, catalog};
+
+        for (selector, configuration) in [(12, crate::N5F1C4), (13, crate::N6F1C5)] {
+            for pinned in [N4F1C3, N4F0C4] {
+                let mut framed = FramedInput::<catalog::Standard>::decode(&[]);
+                framed.extensions.2.configuration = selector;
+                framed.extensions.2.degraded = 7;
+                framed.extensions.2.victim = 3;
+                framed.extensions.4.draw = 7;
+                framed.extensions.4.target = 3;
+                let mut input = framed.into_fuzz_input();
+                assert_eq!(input.configuration, configuration);
+                assert!(input.degraded_network);
+                assert_eq!(input.degraded_victim, 4);
+                assert!(matches!(
+                    input.block_filter,
+                    crate::BlockFilterChoice::DropRecipient { target_idx: 4, .. }
+                ));
+                assert!(Pins::new(&mut input, Domain::Simplex).configuration(pinned));
+                assert_eq!(input.configuration, pinned);
+                assert!(
+                    (pinned.faults as usize..pinned.n as usize).contains(&input.degraded_victim),
+                    "{pinned:?}: {}",
+                    input.degraded_victim
+                );
+                assert_eq!(input.block_filter, crate::BlockFilterChoice::None);
+            }
+
+            // A static partition of the base's nodes keeps its first four,
+            // as a cut or as a connected network.
+            for seed in [0x0000, 0x1234, 0x3fff] {
+                let mut framed = FramedInput::<catalog::Standard>::decode(&[]);
+                framed.extensions.2.configuration = selector;
+                framed.extensions.2.partition = 1;
+                framed.extensions.2.static_part_seed = seed;
+                let mut input = framed.into_fuzz_input();
+                let crate::utils::Partition::Static(cut) = input.partition.clone() else {
+                    panic!("seed {seed:#06x}: {:?}", input.partition);
+                };
+                assert_eq!(cut.nodes(), configuration.n as usize);
+                assert!(Pins::new(&mut input, Domain::Simplex).configuration(N4F1C3));
+                let first = crate::utils::SetPartition::from_blocks(&cut.blocks()[..4]);
+                let expected = if first.block_count() >= 2 {
+                    crate::utils::Partition::Static(first)
+                } else {
+                    crate::utils::Partition::Connected
+                };
+                assert_eq!(input.partition, expected, "seed {seed:#06x}");
+            }
+        }
     }
 
     #[test]

@@ -85,14 +85,24 @@ impl Drop for PerRequestGuard {
 /// views and between the two requests of one view. The draws come from one
 /// stream of the tape (each byte XOR [`PER_REQUEST_TAG`]) that every
 /// application shares, in request order, after the arming draw. Returns `None`,
-/// and leaves each application's run-wide decision in force, for an empty tape
+/// and leaves each application's own decision in force, for an empty tape
 /// and for the other three tapes in four.
 pub fn arm_per_request(tape: &[u8]) -> Option<PerRequestGuard> {
+    arm_per_request_with(tape, false)
+}
+
+/// [`arm_per_request`] for every non-empty tape: the arming draw is made and
+/// its result ignored, so an armed tape draws the same answers either way.
+pub fn arm_per_request_forced(tape: &[u8]) -> Option<PerRequestGuard> {
+    arm_per_request_with(tape, true)
+}
+
+fn arm_per_request_with(tape: &[u8], forced: bool) -> Option<PerRequestGuard> {
     if tape.is_empty() {
         return None;
     }
     let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ PER_REQUEST_TAG).collect());
-    if !stream.random_ratio(1, 4) {
+    if !stream.random_ratio(1, 4) && !forced {
         return None;
     }
     if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
@@ -128,18 +138,86 @@ pub fn per_request_armed() -> bool {
     PER_REQUEST.with(|armed| armed.borrow().is_some())
 }
 
+/// The static handoff decision of each application of a run, by identity.
+type PerNode = Vec<(Vec<u8>, Handoff<()>)>;
+
+thread_local! {
+    // Recorded for a run whose applications decide differently.
+    static PER_NODE: std::cell::RefCell<Option<PerNode>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Disarms the per-node handoff decisions of a run when dropped.
+pub struct PerNodeHandoffGuard(());
+
+impl Drop for PerNodeHandoffGuard {
+    fn drop(&mut self) {
+        PER_NODE.with(|armed| armed.borrow_mut().take());
+    }
+}
+
+/// Records, while the returned guard lives, the static handoff decision each
+/// application of `entries` (its identity's bytes and its decision) answers
+/// with, for the checks that ask which leader may have voted early
+/// ([`may_vote_early`], [`may_vote_early_for`], [`any_node_votes_early`]).
+/// Returns `None`, and leaves the checks on the run-wide decision `run_wide`,
+/// when every entry holds `run_wide` or the run answers per request
+/// ([`per_request_armed`]), whose answers replace every static decision.
+pub fn arm_per_node_handoff(
+    run_wide: Handoff<()>,
+    entries: impl IntoIterator<Item = (Vec<u8>, Handoff<()>)>,
+) -> Option<PerNodeHandoffGuard> {
+    let entries: Vec<_> = entries.into_iter().collect();
+    if per_request_armed() || entries.iter().all(|(_, decision)| *decision == run_wide) {
+        return None;
+    }
+    PER_NODE.with(|armed| *armed.borrow_mut() = Some(entries));
+    Some(PerNodeHandoffGuard(()))
+}
+
+/// The static decision of the application of `leader` under per-node
+/// decisions ([`arm_per_node_handoff`]), else `run_wide`.
+fn static_decision(run_wide: Handoff<()>, leader: &[u8]) -> Handoff<()> {
+    PER_NODE.with(|armed| {
+        armed
+            .borrow()
+            .as_ref()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(identity, _)| identity.as_slice() == leader)
+                    .map(|(_, decision)| *decision)
+            })
+            .unwrap_or(run_wide)
+    })
+}
+
+/// Whether some application of this thread's run answers with a static `Vote`
+/// under per-node decisions ([`arm_per_node_handoff`]).
+pub fn any_node_votes_early() -> bool {
+    PER_NODE.with(|armed| {
+        armed.borrow().as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|(_, decision)| matches!(decision, Handoff::Vote(())))
+        })
+    })
+}
+
 /// Whether the application of `leader` (its identity's bytes) may have cast a
 /// pipelined handoff vote for some term-start candidate at `view`: under
 /// per-request answers when it answered a request for `view` with `Vote`, and
-/// otherwise when the run-wide decision `run_wide` is `Vote`. For a check that
-/// exempts a term the vote may strand, whatever candidate it was for.
+/// otherwise when its static decision is `Vote`: its own under per-node
+/// decisions ([`arm_per_node_handoff`]), else the run-wide `run_wide`. For a
+/// check that exempts a term the vote may strand, whatever candidate it was
+/// for.
 pub fn may_vote_early(run_wide: Handoff<()>, leader: &[u8], view: u64) -> bool {
     PER_REQUEST.with(|armed| match armed.borrow().as_ref() {
         Some(per_request) => per_request
             .votes
             .iter()
             .any(|(identity, voted, _)| identity.as_slice() == leader && *voted == view),
-        None => matches!(run_wide, Handoff::Vote(())),
+        None => matches!(static_decision(run_wide, leader), Handoff::Vote(())),
     })
 }
 
@@ -159,15 +237,16 @@ pub fn per_request_vote(leader: &[u8], view: u64, candidate: &Sha256Digest) -> O
 /// Whether the application of `leader` may have cast a pipelined handoff vote
 /// for the term-start candidate `candidate` at `view`: under per-request
 /// answers when it answered the request that built that candidate with `Vote`
-/// ([`per_request_vote`]), and otherwise when the run-wide decision `run_wide`
-/// is `Vote`. For a check that exempts the vote itself.
+/// ([`per_request_vote`]), and otherwise when its static decision is `Vote`,
+/// as for [`may_vote_early`]. For a check that exempts the vote itself.
 pub fn may_vote_early_for(
     run_wide: Handoff<()>,
     leader: &[u8],
     view: u64,
     candidate: &Sha256Digest,
 ) -> bool {
-    per_request_vote(leader, view, candidate).unwrap_or(matches!(run_wide, Handoff::Vote(())))
+    per_request_vote(leader, view, candidate)
+        .unwrap_or_else(|| matches!(static_decision(run_wide, leader), Handoff::Vote(())))
 }
 
 /// The decision of one handoff request: drawn under per-request answers, else
@@ -1033,5 +1112,72 @@ mod tests {
         assert!(!may_vote_early(Handoff::Vote(()), b"me", 4));
         drop(guard);
         assert!(!per_request_armed());
+    }
+
+    /// A forced arming arms every non-empty tape and draws the answers an
+    /// unforced arming of the same tape draws.
+    #[test]
+    fn a_forced_arming_arms_every_tape_with_the_same_answers() {
+        assert!(arm_per_request_forced(&[]).is_none());
+        let draws = |guard: Option<PerRequestGuard>| {
+            assert!(guard.is_some() && per_request_armed());
+            let answers: Vec<_> = (0..16).map(|_| answer(Handoff::Wait)).collect();
+            drop(guard);
+            answers
+        };
+        let mut armed = 0;
+        for seed in 0u8..64 {
+            let tape = vec![seed; 16];
+            let forced = draws(arm_per_request_forced(&tape));
+            if let Some(guard) = arm_per_request(&tape) {
+                assert_eq!(draws(Some(guard)), forced);
+                armed += 1;
+            }
+        }
+        assert!(armed > 0);
+        assert!(!per_request_armed());
+    }
+
+    /// Per-node decisions answer the checks for each node by its own decision,
+    /// fall back to the run-wide one for an unknown identity, are not armed
+    /// when every node holds the run-wide decision or the run answers per
+    /// request, and disarm with their guard.
+    #[test]
+    fn per_node_decisions_answer_for_each_node() {
+        let entries = || {
+            vec![
+                (b"waits".to_vec(), Handoff::Wait),
+                (b"votes".to_vec(), Handoff::Vote(())),
+            ]
+        };
+        let any = Sha256Digest::from([0xFF; 32]);
+        let guard = arm_per_node_handoff(Handoff::Vote(()), entries()).expect("the nodes differ");
+        assert!(any_node_votes_early());
+        assert!(!may_vote_early(Handoff::Vote(()), b"waits", 3));
+        assert!(may_vote_early(Handoff::Wait, b"votes", 3));
+        assert!(!may_vote_early_for(Handoff::Vote(()), b"waits", 3, &any));
+        assert!(may_vote_early_for(Handoff::Wait, b"votes", 3, &any));
+        assert!(may_vote_early(Handoff::Vote(()), b"other", 3));
+        assert!(!may_vote_early(Handoff::Wait, b"other", 3));
+        drop(guard);
+        assert!(!any_node_votes_early());
+        assert!(may_vote_early(Handoff::Vote(()), b"waits", 3));
+
+        let alike = || {
+            [
+                (b"a".to_vec(), Handoff::Vote(())),
+                (b"b".to_vec(), Handoff::Vote(())),
+            ]
+        };
+        assert!(arm_per_node_handoff(Handoff::Vote(()), alike()).is_none());
+        let guard = arm_per_node_handoff(Handoff::Wait, alike()).expect("not the run-wide");
+        assert!(any_node_votes_early());
+        assert!(may_vote_early(Handoff::Wait, b"a", 3));
+        drop(guard);
+        assert!(arm_per_node_handoff(Handoff::Wait, Vec::new()).is_none());
+        let per_request = force_per_request([]);
+        assert!(arm_per_node_handoff(Handoff::Wait, entries()).is_none());
+        drop(per_request);
+        assert!(!any_node_votes_early());
     }
 }

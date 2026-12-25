@@ -1,6 +1,6 @@
 use crate::{BYZANTINE_IDX, Configuration};
 #[cfg(any(feature = "mocks", test))]
-use crate::{N4F1C3, N7F1C6, N7F2C5};
+use crate::{N4F1C3, N5F1C4, N6F1C5, N7F1C6, N7F2C5};
 #[cfg(any(feature = "mocks", test))]
 use crate::{attributable_mock, simplex_certificate_mock as cert_mock};
 use commonware_codec::Read;
@@ -125,6 +125,23 @@ pub(crate) fn view_in_term(term: u64, term_length: TermLength) -> View {
     } else {
         (term - 1) * length + 2
     })
+}
+
+/// The rejection view of the round-robin instantiations, for the
+/// configurations with a Byzantine participant 0 ([`BYZANTINE_IDX`]) and an
+/// honest quorum: a view of the first 1-based term that [`RoundRobin`] without
+/// a shuffle seed gives participant 0 under [`crate::EPOCH`]. Term `t` elects
+/// participant `(EPOCH + t) % n`, so that term is `n - EPOCH % n`: 3 for four,
+/// six and seven participants, 2 for five.
+#[cfg(any(feature = "mocks", test))]
+fn round_robin_rejection_view(
+    configuration: Configuration,
+    term_length: TermLength,
+) -> Option<View> {
+    let n = u64::from(configuration.n);
+    [N4F1C3, N5F1C4, N6F1C5, N7F2C5, N7F1C6]
+        .contains(&configuration)
+        .then(|| view_in_term(n - crate::EPOCH % n, term_length))
 }
 
 #[derive(Clone)]
@@ -304,11 +321,7 @@ impl Simplex for SimplexCertificateMock {
     }
 
     fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
-        // Round robin elects participant (EPOCH + term index) % n: term 3
-        // elects participant 0 for both n = 4 and n = 7.
-        [N4F1C3, N7F2C5, N7F1C6]
-            .contains(&configuration)
-            .then(|| view_in_term(3, term_length))
+        round_robin_rejection_view(configuration, term_length)
     }
 }
 
@@ -337,11 +350,7 @@ impl Simplex for SimplexCertificateMockAttributable {
     }
 
     fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
-        // Round robin elects participant (EPOCH + term index) % n: term 3
-        // elects participant 0 for both n = 4 and n = 7.
-        [N4F1C3, N7F2C5, N7F1C6]
-            .contains(&configuration)
-            .then(|| view_in_term(3, term_length))
+        round_robin_rejection_view(configuration, term_length)
     }
 }
 
@@ -518,7 +527,9 @@ impl Simplex for SimplexCertificateMockByzantineFirstLeader {
 
     fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
         // The first term is the Byzantine participant's.
-        (configuration == N4F1C3).then(|| view_in_term(1, term_length))
+        [N4F1C3, N5F1C4, N6F1C5]
+            .contains(&configuration)
+            .then(|| view_in_term(1, term_length))
     }
 }
 
@@ -909,8 +920,10 @@ mod tests {
 
     /// The rejection view of the round-robin instantiations is led by the
     /// first faulty participant in every configuration that samples it, n = 4
-    /// and n = 7 alike, at every term length, and lies inside its term when
-    /// terms are longer than one view; no other configuration samples one.
+    /// to 7, at every term length: in term 2 for five participants and term 3
+    /// for the others, inside the term when terms are longer than one view; no
+    /// other configuration samples one. The first-leader instantiation names a
+    /// view of the first term on its configurations with one fault.
     #[test]
     fn n7_audit_rejection_view_selects_byzantine_leader() {
         fn leader_of<P: Simplex>(
@@ -937,33 +950,54 @@ mod tests {
                 .elect(Round::new(Epoch::new(crate::EPOCH), view), input)
                 .get() as usize
         }
-        fn check<P: Simplex>() {
+        fn check<P: Simplex>(sampled: &[(Configuration, u64)], unsampled: &[Configuration]) {
             for length in 1..=crate::MAX_TERM_LENGTH {
                 let term_length = TermLength::new(commonware_utils::NZU32!(length));
-                for configuration in [N4F1C3, N7F2C5, N7F1C6] {
+                for &(configuration, term) in sampled {
                     let view = P::audit_rejection_view(configuration, term_length)
                         .expect("a configuration with a Byzantine participant samples a view");
+                    assert_eq!(view.term_index(term_length), term, "{configuration:?}");
                     assert_eq!(
                         leader_of::<P>(configuration, view, term_length),
-                        BYZANTINE_IDX
+                        BYZANTINE_IDX,
+                        "{configuration:?}"
                     );
                     assert!(
                         length == 1 || view.get() % u64::from(length) != 1,
                         "view {view} starts a term of length {length}"
                     );
                 }
-                for configuration in [crate::N4F0C4, crate::N4F3C1, crate::N7F0C7, crate::N7F5C2] {
+                for &configuration in unsampled {
                     assert_eq!(P::audit_rejection_view(configuration, term_length), None);
                 }
             }
         }
-        check::<SimplexCertificateMock>();
-        check::<SimplexCertificateMockAttributable>();
+        let round_robin = [
+            (N4F1C3, 3),
+            (N5F1C4, 2),
+            (N6F1C5, 3),
+            (N7F2C5, 3),
+            (N7F1C6, 3),
+        ];
+        let unsampled = [
+            crate::N4F0C4,
+            crate::N4F3C1,
+            crate::N5F0C5,
+            crate::N6F0C6,
+            crate::N7F0C7,
+            crate::N7F5C2,
+        ];
+        check::<SimplexCertificateMock>(&round_robin, &unsampled);
+        check::<SimplexCertificateMockAttributable>(&round_robin, &unsampled);
+        check::<SimplexCertificateMockByzantineFirstLeader>(
+            &[(N4F1C3, 1), (N5F1C4, 1), (N6F1C5, 1)],
+            &[N7F2C5, N7F1C6, crate::N4F0C4, crate::N5F0C5, crate::N6F0C6],
+        );
     }
 
     /// Every instantiation that claims cyclic leaders leads each run of as many
     /// consecutive terms as there are participants with every participant once,
-    /// at every term length, n = 4 and n = 7 alike.
+    /// at every term length, n = 4 to 7 alike.
     #[test]
     fn cyclic_electors_lead_every_participant_once_per_cycle() {
         fn check<P: Simplex>() {
@@ -971,7 +1005,7 @@ mod tests {
             use commonware_runtime::Runner as _;
 
             assert!(P::CYCLIC_LEADERS);
-            for n in [4, 7] {
+            for n in [4, 5, 6, 7] {
                 let participants = deterministic::Runner::seeded(0)
                     .start(|mut context| async move { P::setup(&mut context, b"cyclic", n).0 });
                 let participants = participants

@@ -552,6 +552,8 @@ fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
         sizes_enable: true,
         knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
         congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+        hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+        channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
         storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
     }
 }
@@ -1128,6 +1130,7 @@ async fn blackout_phase<P: Simplex>(
                             relay_ref,
                             base_ref,
                             Duration::ZERO,
+                            None,
                         )
                         .await;
                     }
