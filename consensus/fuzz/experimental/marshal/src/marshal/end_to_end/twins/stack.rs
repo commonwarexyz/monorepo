@@ -47,7 +47,7 @@ use commonware_consensus_fuzz_core::{
     knobs::KnobPlan,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     progress::{self, HealMode, Phase, Watch},
-    rollback,
+    reach, rollback,
     simplex::Simplex,
     sizes, slow, state_bounds,
     yielding_sync::{self, YieldingSyncContext},
@@ -1111,6 +1111,9 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             }
         } => outcome,
     };
+    if liveness == Liveness::SafetyOnly {
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
     if outcome == PostPrefix::Unmeasured {
         let saturated: Vec<(usize, u64)> = honest
             .iter()
@@ -1131,6 +1134,9 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             &stack,
         ))
     });
+    if liveness == Liveness::Checked && outcome != PostPrefix::Unmeasured {
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+    }
 }
 
 /// The run's state that a failure message of a marshal progress wait gives

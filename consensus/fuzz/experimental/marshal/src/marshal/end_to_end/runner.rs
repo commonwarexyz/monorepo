@@ -90,7 +90,7 @@ use super::{
         self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, RecoveryBracket,
         Restart,
     },
-    poison_tape,
+    modes, poison_tape,
     ring::{NoWorkload, StandardWorkload},
     rollback::{self, Schedule},
     trusted::{self, CodingActor, CodingReads, StandardActor, StandardReads},
@@ -199,7 +199,7 @@ const POST_GST_HEADROOM: u64 = 2;
 /// Highest honest height that triggers the early headroom heal.
 const HEADROOM_TRIGGER: u64 = MAX_REQUIRED - POST_GST_HEADROOM;
 /// A checked post-GST phase with at least one honest node below the boundary.
-const POST_GST_MEASURED: &str = "marshal_post_gst_measured";
+pub(crate) const POST_GST_MEASURED: &str = "marshal_post_gst_measured";
 /// A checked post-GST phase, or a checked Twins wait, whose honest nodes are
 /// all at the boundary.
 const POST_GST_UNMEASURED_SATURATED: &str = "marshal_post_gst_unmeasured_saturated";
@@ -420,6 +420,7 @@ fn post_gst_measurement(nodes: &[usize], baselines: &[u64], required: u64) -> Po
 /// node in `saturated` (with its height) is at the epoch ceiling.
 pub(super) fn report_unmeasured(saturated: &[(usize, u64)]) {
     reach::record(POST_GST_UNMEASURED_SATURATED);
+    reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
     if cfg!(not(fuzzing)) || std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
             "marshal liveness: outcome=unmeasured reason=saturated \
@@ -453,6 +454,9 @@ async fn run_liveness_phases<BL, KEY>(
     BL: Block,
     KEY: commonware_utils::Array,
 {
+    if liveness == Liveness::SafetyOnly {
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
     // Phase 1: hold the pre-GST network fault until the selected target,
     // headroom trigger or GST. The root future polls progress directly so
     // timed-out phase-1 watchers do not keep running into the post-GST phase.
@@ -494,6 +498,9 @@ async fn run_liveness_phases<BL, KEY>(
     // A temporary channel cut heals before anything held is released.
     channel_cut::heal_temporary::<KEY>();
     if phase1_early_complete {
+        if liveness == Liveness::Checked {
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        }
         clog::release_all().await;
     }
 
@@ -579,6 +586,9 @@ async fn run_liveness_phases<BL, KEY>(
                 ))
             },
         );
+        if liveness == Liveness::Checked {
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        }
     }
 }
 
@@ -1023,6 +1033,8 @@ where
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
+    modes::record_marshal_disrupter_modes(&input);
+    modes::record_armed_faults();
     let _disrupter = hook
         .is_none()
         .then(|| disrupter::arm(&input.raw_bytes, input.term_length));
@@ -1675,6 +1687,7 @@ where
         seams::push(seams::Event::CheckAllBlocks);
 
         workload.check_end();
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         // Inline verifies under the consensus context, never the one a delivered
         // block embeds, so only Deferred's deliveries answer for the
         // application's verdict on the embedded context.
@@ -2348,6 +2361,8 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = reach::RunLog::start();
     coding_disrupter::reset_records();
     coding_disrupter::reset_burst_stats();
     coding_stack::reset_encode_ledger();
@@ -2364,6 +2379,8 @@ where
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
+    modes::record_marshal_disrupter_modes(&input);
+    modes::record_armed_faults();
     let executor = deterministic::Runner::new(cfg);
     // In a crash or rollback run the syncs of every node suspend, as in the
     // standard stack.
@@ -2979,6 +2996,7 @@ where
             .await;
         }
 
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         invariants::check_all_blocks(
             &honest_apps,
             genesis_digest,
