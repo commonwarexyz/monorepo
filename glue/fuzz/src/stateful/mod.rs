@@ -37,7 +37,10 @@
 //!
 //! # Layout
 //!
-//! - `input` is the libFuzzer-facing input and its hand-written `Arbitrary`.
+//! - `framing` is the composable static-extension input format: typed config
+//!   extensions at fixed offsets from byte 0, then a bounded byte tape.
+//! - `input` holds the libFuzzer-facing inputs, their config extensions and
+//!   their decoders.
 //! - `network` splits the compromised identity's channels per the twins scenario.
 //! - `app` holds the correct and faulty applications.
 //! - `backend` holds the statically dispatched database backends: what differs
@@ -95,6 +98,7 @@ mod backend;
 mod db_restarts;
 #[cfg(feature = "stateful-db-sync")]
 mod db_sync;
+pub(crate) mod framing;
 pub(crate) mod input;
 mod invariants;
 mod liveness;
