@@ -198,9 +198,12 @@ mod tests {
         }
     }
 
+    /// The change to a checked run that triggers a rule.
+    type Trigger = fn(&mut ModeLivenessInput);
+
     /// Each rule of rules 1 to 10 with the change to a checked run that
     /// triggers it, in precedence order.
-    const RULES: [(SafetyOnlyReason, fn(&mut ModeLivenessInput)); 10] = [
+    const RULES: [(SafetyOnlyReason, Trigger); 10] = [
         (SafetyOnlyReason::InvalidConfiguration, |m| {
             m.configuration_valid = false
         }),
@@ -264,11 +267,11 @@ mod tests {
 
     #[test]
     fn an_earlier_rule_wins() {
-        let triggers: Vec<(SafetyOnlyReason, fn(&mut ModeLivenessInput))> = RULES
+        let triggers: Vec<(SafetyOnlyReason, Trigger)> = RULES
             .into_iter()
             .chain([(
                 SafetyOnlyReason::EarlyVoteUnsafeElector,
-                early_vote_unsafe as fn(&mut ModeLivenessInput),
+                early_vote_unsafe as Trigger,
             )])
             .collect();
         for (i, (first, earlier)) in triggers.iter().enumerate() {
