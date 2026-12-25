@@ -3704,6 +3704,7 @@ mod tests {
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
             storage_io: crate::storage_io::StorageIoPlan::default(),
+            fault_profile: crate::fault_profile::FaultProfilePlan::default(),
         }
     }
 
@@ -3829,6 +3830,7 @@ mod tests {
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
             storage_io: crate::storage_io::StorageIoPlan::default(),
+            fault_profile: crate::fault_profile::FaultProfilePlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

@@ -225,6 +225,8 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
             tape,
             raw_bytes,
         },
@@ -993,6 +995,8 @@ mod tests {
                 knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
                 congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
                 storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+                fault_profile:
+                    commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(),
             },
         }
     }

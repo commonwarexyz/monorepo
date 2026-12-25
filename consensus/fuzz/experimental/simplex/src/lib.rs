@@ -4927,6 +4927,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let knobs = input.knobs;
     let congestion = input.congestion;
     let storage_io = input.storage_io;
+    let fault_profile = input.fault_profile;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -4977,7 +4978,9 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {storage_io}");
+            println!(
+                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {storage_io} {fault_profile}"
+            );
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
             // panic itself, before unwinding reaches here). No work needed
@@ -5052,6 +5055,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     let raw_bytes = input.raw_bytes.clone();
     let knobs = input.knobs;
     let congestion = input.congestion;
+    let fault_profile = input.fault_profile;
     let run_result = clog::with_burst_release(congestion.unclog_burst(), || {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
@@ -5062,7 +5066,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
         }))
     });
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion}");
+        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {fault_profile}");
         panic::resume_unwind(payload);
     }
 }
@@ -5526,6 +5530,8 @@ mod tests {
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         }
     }
 
@@ -5840,8 +5846,9 @@ mod tests {
     /// plan's tag), and no tag (the inner decoder and the runtime tape).
     #[test]
     fn stream_tags_are_pairwise_distinct() {
-        use commonware_consensus_fuzz_core::fault_envelope::{
-            AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG,
+        use commonware_consensus_fuzz_core::{
+            fault_envelope::{AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
+            fault_profile::{FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG, FP_SLOW_TAG},
         };
         // The tag of the marshal crash plan, which this crate cannot name.
         const CRASH_PLAN_TAG: u8 = 0xc5;
@@ -5869,6 +5876,13 @@ mod tests {
             simplex::STALL_TAG,
             sizes::SIZES_TAG,
             disrupter::PLAN_TAG,
+            FP_CLOG_TAG,
+            FP_SLOW_TAG,
+            FP_GRAY_TAG,
+            FP_ROLLBACK_TAG,
+            FP_CUT_TAG,
+            FP_CLOG_TAG ^ clog::PLAN_TAG,
+            FP_SLOW_TAG ^ slow::PLAN_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
@@ -8288,6 +8302,8 @@ mod tests {
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
     }
@@ -8680,6 +8696,8 @@ mod tests {
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         }
     }
 

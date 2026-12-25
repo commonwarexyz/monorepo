@@ -384,6 +384,7 @@ fn plan_twins<P: Simplex>(
         knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
         congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
         storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+        fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(),
     };
     let hook = Hook::plan_marshal(prefix, observer, &mut scratch, true);
     input.raw_bytes = scratch.raw_bytes;
@@ -462,6 +463,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
         knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
         congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
         storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+        fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(),
     }
 }
 

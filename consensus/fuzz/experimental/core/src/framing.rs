@@ -22,6 +22,7 @@ use crate::{
     congestion::CongestionPlan,
     extensions::{BaseExt, NetworkExt, StandardN4, StrategyExt, TermExt, WithholdExt},
     fault_envelope::PLAN_SLOT_BYTES,
+    fault_profile::FaultProfilePlan,
     knobs::KnobPlan,
     storage_io::StorageIoPlan,
     utils::Partition,
@@ -99,7 +100,7 @@ pub trait PlanExtension: Sized {
 }
 
 /// A fixed list of config extensions, laid out one after another from offset
-/// 0. Implemented for tuples of 1 to 10 extensions.
+/// 0. Implemented for tuples of 1 to 12 extensions.
 pub trait ConfigTuple: Sized {
     /// The total length of the extensions.
     const LEN: usize;
@@ -211,6 +212,8 @@ config_tuple!(A, B, C, D, E, F, G);
 config_tuple!(A, B, C, D, E, F, G, H);
 config_tuple!(A, B, C, D, E, F, G, H, I);
 config_tuple!(A, B, C, D, E, F, G, H, I, J);
+config_tuple!(A, B, C, D, E, F, G, H, I, J, K);
+config_tuple!(A, B, C, D, E, F, G, H, I, J, K, L);
 
 /// The [`FuzzInput`] fields of a framed input as its extensions give them,
 /// before [`FramedInput::into_fuzz_input`] resolves the fields that depend on
@@ -218,7 +221,8 @@ config_tuple!(A, B, C, D, E, F, G, H, I, J);
 /// [`Draft::default`] holds the fields of the mild [`BaseExt`] and
 /// [`NetworkExt`] of [`StandardN4`], [`TermExt`], [`StrategyExt`],
 /// [`WithholdExt`], [`crate::knobs::KnobsExt`],
-/// [`crate::congestion::CongestionExt`] and [`crate::storage_io::StorageIoExt`].
+/// [`crate::congestion::CongestionExt`], [`crate::storage_io::StorageIoExt`]
+/// and [`crate::fault_profile::FaultProfileExt`].
 #[derive(Clone, Debug)]
 pub struct Draft {
     pub(crate) required_containers: u64,
@@ -246,6 +250,7 @@ pub struct Draft {
     pub(crate) knobs: KnobPlan,
     pub(crate) congestion: CongestionPlan,
     pub(crate) storage_io: StorageIoPlan,
+    pub(crate) fault_profile: FaultProfilePlan,
 }
 
 impl Default for Draft {
@@ -275,6 +280,7 @@ impl Default for Draft {
             knobs: KnobPlan::DEFAULT,
             congestion: CongestionPlan::OFF,
             storage_io: StorageIoPlan::OFF,
+            fault_profile: FaultProfilePlan::OFF,
         }
     }
 }
@@ -306,6 +312,7 @@ impl Draft {
             knobs,
             congestion,
             storage_io,
+            fault_profile,
         } = self;
 
         let degraded_victim =
@@ -339,6 +346,7 @@ impl Draft {
             knobs,
             congestion,
             storage_io,
+            fault_profile,
             tape: tape.clone(),
             raw_bytes: tape,
         };
@@ -515,6 +523,7 @@ pub mod catalog {
             RejectCertExt, StandardN4, StandardN7, StorageCopyExt, StrategyExt, TermExt,
             TwinConfigExt, WithholdExt,
         },
+        fault_profile::FaultProfileExt,
         knobs::KnobsExt,
         storage_io::StorageIoExt,
     };
@@ -532,14 +541,15 @@ pub mod catalog {
     /// and the Mallory header (4 bytes): their runners pin the network and run
     /// no Disrupter.
     pub type Campaign = (BaseExt<StandardN4>, TermExt);
-    /// The chaos target (12 bytes): the campaign tuple, the engine knobs, the
-    /// congestion and the storage faults.
+    /// The chaos target (14 bytes): the campaign tuple, the engine knobs, the
+    /// congestion, the storage faults and the fault profile.
     pub type Chaos = (
         BaseExt<StandardN4>,
         TermExt,
         KnobsExt,
         CongestionExt,
         StorageIoExt,
+        FaultProfileExt,
     );
     /// The Twins mutator targets (5 bytes).
     pub type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
@@ -558,7 +568,7 @@ pub mod catalog {
     /// The twin config targets (10 bytes).
     pub type TwinConfig = (BaseExt<StandardN4>, TermExt, TwinConfigExt);
     /// The standard four-node targets and [`crate::FuzzInput`]'s own decoder
-    /// (16 bytes).
+    /// (18 bytes).
     pub type Standard = (
         BaseExt<StandardN4>,
         TermExt,
@@ -567,6 +577,7 @@ pub mod catalog {
         WithholdExt,
         KnobsExt,
         CongestionExt,
+        FaultProfileExt,
     );
     /// The four-node audit targets (11 bytes).
     pub type Audit = (
@@ -577,7 +588,7 @@ pub mod catalog {
         WithholdExt,
         RejectCertExt,
     );
-    /// The seven-node audit target (17 bytes).
+    /// The seven-node audit target (19 bytes).
     pub type N7Audit = (
         BaseExt<StandardN7>,
         TermExt,
@@ -587,6 +598,7 @@ pub mod catalog {
         RejectCertExt,
         KnobsExt,
         CongestionExt,
+        FaultProfileExt,
     );
 }
 
@@ -598,6 +610,10 @@ mod tests {
         congestion::{CONGESTION_TAG, CongestionExt},
         extensions::*,
         fault_envelope::{AXES_TAG, Axes, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
+        fault_profile::{
+            FAULT_PROFILE_TAG, FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG, FP_SLOW_TAG,
+            FaultProfileExt,
+        },
         knobs::{KNOBS_TAG, KnobsExt},
         slow::SlowPlan,
         storage_io::{STORAGE_IO_TAG, StorageIoExt},
@@ -647,23 +663,23 @@ mod tests {
         assert_eq!(FramedInput::<NotarizeOmission>::PREFIX_LEN, 3);
         assert_eq!(FramedInput::<Fast>::PREFIX_LEN, 4);
         assert_eq!(FramedInput::<Campaign>::PREFIX_LEN, 4);
-        assert_eq!(FramedInput::<Chaos>::PREFIX_LEN, 12);
+        assert_eq!(FramedInput::<Chaos>::PREFIX_LEN, 14);
         assert_eq!(FramedInput::<TwinsMutator>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<StorageCopy>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 10);
         assert_eq!(FramedInput::<Ghost>::PREFIX_LEN, 8);
         assert_eq!(FramedInput::<TwinConfig>::PREFIX_LEN, 10);
-        assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 16);
+        assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 18);
         assert_eq!(FramedInput::<Audit>::PREFIX_LEN, 11);
-        assert_eq!(FramedInput::<N7Audit>::PREFIX_LEN, 17);
+        assert_eq!(FramedInput::<N7Audit>::PREFIX_LEN, 19);
         assert_eq!(SlottedFramedInput::<Campaign, ClogExt>::PREFIX_LEN, 20);
-        assert_eq!(SlottedFramedInput::<Standard, ClogExt>::PREFIX_LEN, 32);
-        assert_eq!(SlottedFramedInput::<Standard, SlowExt>::PREFIX_LEN, 32);
-        assert_eq!(SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN, 32);
+        assert_eq!(SlottedFramedInput::<Standard, ClogExt>::PREFIX_LEN, 34);
+        assert_eq!(SlottedFramedInput::<Standard, SlowExt>::PREFIX_LEN, 34);
+        assert_eq!(SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN, 34);
     }
 
-    /// The format's tags are `0x10..=0x1f` and `0x22`, each used once, and
-    /// none is a tag constant of the core crate.
+    /// The format's tags are `0x10..=0x1f`, `0x22` and `0x23`, each used
+    /// once, and none is a tag constant of the core crate.
     #[test]
     fn the_new_tags_are_unique_and_disjoint_from_the_core_tags() {
         let new = [
@@ -684,10 +700,11 @@ mod tests {
             KNOBS_TAG,
             CONGESTION_TAG,
             STORAGE_IO_TAG,
+            FAULT_PROFILE_TAG,
         ];
         let unique: BTreeSet<u8> = new.into_iter().collect();
         assert_eq!(unique.len(), new.len());
-        assert_eq!(unique, (0x10..=0x1f).chain([0x22]).collect());
+        assert_eq!(unique, (0x10..=0x1f).chain([0x22, 0x23]).collect());
         for tag in [
             AXES_TAG,
             CLOG_TAG,
@@ -703,6 +720,11 @@ mod tests {
             crate::single_node_tear::TEAR_TAG,
             crate::sizes::SIZES_TAG,
             crate::slow::PLAN_TAG,
+            FP_CLOG_TAG,
+            FP_SLOW_TAG,
+            FP_GRAY_TAG,
+            FP_ROLLBACK_TAG,
+            FP_CUT_TAG,
         ] {
             assert!(!unique.contains(&tag), "{tag:#04x} is taken");
         }
@@ -795,7 +817,8 @@ mod tests {
         );
         let slow = SlottedFramedInput::<Standard, SlowExt>::decode(&[]).plan;
         assert_eq!(slow.plan, SlowPlan::default());
-        let compound = SlottedFramedInput::<Standard, CompoundExt>::decode(&[0; 40]).plan;
+        let len = SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN + MIN_TAPE_LEN;
+        let compound = SlottedFramedInput::<Standard, CompoundExt>::decode(&vec![0; len]).plan;
         assert_eq!(compound.plans.axes, Axes::new(Axes::CLOG));
     }
 
@@ -830,11 +853,13 @@ mod tests {
         round_trips::<N7Audit>(false);
 
         let mut rng = commonware_utils::test_rng();
+        let config = FramedInput::<Standard>::PREFIX_LEN;
+        let prefix = SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN;
         for _ in 0..512 {
-            let len = rng.random_range(40..128);
+            let len = rng.random_range(prefix + MIN_TAPE_LEN..128);
             let raw = bytes(&mut rng, len);
             let framed = SlottedFramedInput::<Standard, CompoundExt>::decode(&raw);
-            assert_eq!(framed.plan.slot, raw[16..32]);
+            assert_eq!(framed.plan.slot, raw[config..config + 16]);
             assert_eq!(framed.encode(), raw);
             assert_eq!(
                 SlottedFramedInput::<Standard, CompoundExt>::decode(&raw),
@@ -895,19 +920,28 @@ mod tests {
 
     /// A short input, up to `P + 8` bytes, decodes deterministically, keeps
     /// every literal byte in its place, and completes the rest from the
-    /// region's tagged `FuzzRng`: each of the 14 config extensions, whether
+    /// region's tagged `FuzzRng`: each of the 15 config extensions, whether
     /// the input covers none, part or all of its bytes, the plan slot and the
     /// tape, for every prefix length of the catalog.
     #[test]
     fn short_inputs_keep_their_literal_bytes_and_complete_the_rest_as_defined() {
         let mut rng = commonware_utils::test_rng();
-        for len in 1..=17 + MIN_TAPE_LEN {
+        for len in 1..=19 + MIN_TAPE_LEN {
             for _ in 0..64 {
                 let raw = bytes(&mut rng, len);
                 let framed = FramedInput::<N7Audit>::decode(&raw);
                 assert_eq!(framed, FramedInput::<N7Audit>::decode(&raw));
-                let (base, term, network, strategy, withhold, reject, knobs, congestion) =
-                    framed.extensions;
+                let (
+                    base,
+                    term,
+                    network,
+                    strategy,
+                    withhold,
+                    reject,
+                    knobs,
+                    congestion,
+                    fault_profile,
+                ) = framed.extensions;
                 defined_extension(&base, &raw, 0, 2, 0x10);
                 defined_extension(&term, &raw, 2, 2, 0x11);
                 defined_extension(&network, &raw, 4, 4, 0x12);
@@ -916,7 +950,8 @@ mod tests {
                 defined_extension(&reject, &raw, 10, 1, 0x15);
                 defined_extension(&knobs, &raw, 11, 4, 0x1e);
                 defined_extension(&congestion, &raw, 15, 2, 0x1f);
-                assert_eq!(framed.tape, defined_tape(&raw, 17), "{raw:?}");
+                defined_extension(&fault_profile, &raw, 17, 2, 0x23);
+                assert_eq!(framed.tape, defined_tape(&raw, 19), "{raw:?}");
 
                 let (_, omission) = FramedInput::<NotarizeOmission>::decode(&raw).extensions;
                 defined_extension(&omission, &raw, 2, 1, 0x16);
@@ -927,13 +962,16 @@ mod tests {
                 let (_, _, ghost_net, ghost) = FramedInput::<Ghost>::decode(&raw).extensions;
                 defined_extension(&ghost_net, &raw, 4, 3, 0x1a);
                 defined_extension(&ghost, &raw, 7, 1, 0x1b);
-                let (_, _, knobs, congestion, storage_io) =
+                let (_, _, knobs, congestion, storage_io, fault_profile) =
                     FramedInput::<Chaos>::decode(&raw).extensions;
                 defined_extension(&knobs, &raw, 4, 4, 0x1e);
                 defined_extension(&congestion, &raw, 8, 2, 0x1f);
                 defined_extension(&storage_io, &raw, 10, 2, 0x22);
-                let (.., congestion) = FramedInput::<Standard>::decode(&raw).extensions;
+                defined_extension(&fault_profile, &raw, 12, 2, 0x23);
+                let (.., congestion, fault_profile) =
+                    FramedInput::<Standard>::decode(&raw).extensions;
                 defined_extension(&congestion, &raw, 14, 2, 0x1f);
+                defined_extension(&fault_profile, &raw, 16, 2, 0x23);
             }
         }
         defined_short_tapes::<VrfChaos>();
@@ -953,13 +991,14 @@ mod tests {
     #[test]
     fn inputs_at_the_boundaries_reach_every_mode() {
         let mut rng = commonware_utils::test_rng();
-        for len in [16, 17, 18, 24, 25] {
+        for len in [18, 19, 20, 26, 27] {
             let mut modes: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
             for _ in 0..4_096 {
                 let framed = FramedInput::<N7Audit>::decode(&bytes(&mut rng, len));
                 let reject = framed.extensions.5.reject_cert;
                 let knobs = framed.extensions.6.mode();
                 let congestion = framed.extensions.7.mode();
+                let profile = framed.extensions.8.profile();
                 let input = framed.into_fuzz_input();
                 let mut see = |name, value: String| {
                     modes.entry(name).or_default().insert(value);
@@ -967,6 +1006,7 @@ mod tests {
                 see("reject_cert", format!("{reject}"));
                 see("knobs", format!("{knobs:?}"));
                 see("congestion", format!("{congestion:?}"));
+                see("fault_profile", format!("{profile:?}"));
                 see("forwarding", format!("{:?}", input.forwarding));
                 see(
                     "strategy",
@@ -993,6 +1033,7 @@ mod tests {
                 ("reject_cert", 2),
                 ("knobs", 3),
                 ("congestion", 4),
+                ("fault_profile", 12),
                 ("forwarding", 3),
                 ("strategy", 3),
                 ("withhold", 2),
@@ -1012,7 +1053,7 @@ mod tests {
                 );
             }
         }
-        for len in [31, 32, 33, 39, 40] {
+        for len in [33, 34, 35, 41, 42] {
             let masks: BTreeSet<u8> = (0..1_024)
                 .map(|_| {
                     let raw = bytes(&mut rng, len);
@@ -1253,6 +1294,88 @@ mod tests {
         assert!(faulted > 0);
     }
 
+    /// The fault profile extension, last in each tuple that has it, gives the
+    /// input its plan, also on a quiet pair; a tuple without it gives no
+    /// profile.
+    #[test]
+    fn the_fault_profile_extension_gives_the_input_its_plan() {
+        let mut rng = commonware_utils::test_rng();
+        let (mut active, mut quiet) = (0, 0);
+        for _ in 0..1_024 {
+            let raw = bytes(&mut rng, 40);
+            let plan = |offset: usize| FaultProfileExt::decode(&raw[offset..offset + 2]).resolve();
+            let framed = FramedInput::<Standard>::decode(&raw);
+            let quiet_pair = framed.extensions.2.configuration().1;
+            let standard = framed.into_fuzz_input();
+            assert_eq!(standard.fault_profile, plan(16));
+            assert_eq!(
+                FramedInput::<Chaos>::decode(&raw)
+                    .into_fuzz_input()
+                    .fault_profile,
+                plan(12)
+            );
+            assert_eq!(
+                FramedInput::<N7Audit>::decode(&raw)
+                    .into_fuzz_input()
+                    .fault_profile,
+                plan(17)
+            );
+            for input in [
+                FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
+                FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
+            ] {
+                assert!(input.fault_profile.is_mild());
+            }
+            active += usize::from(standard.fault_profile.is_active());
+            quiet += usize::from(quiet_pair && standard.fault_profile.is_active());
+        }
+        assert!(active > 0 && quiet > 0);
+    }
+
+    /// Tuples of 11 and 12 extensions decode, encode and fill like shorter
+    /// ones.
+    #[test]
+    fn tuples_of_eleven_and_twelve_extensions_compose() {
+        type Eleven = (
+            BaseExt<StandardN4>,
+            TermExt,
+            NetworkExt<StandardN4>,
+            StrategyExt,
+            WithholdExt,
+            RejectCertExt,
+            KnobsExt,
+            CongestionExt,
+            StorageIoExt,
+            StorageCopyExt,
+            FaultProfileExt,
+        );
+        type Twelve = (
+            BaseExt<StandardN4>,
+            TermExt,
+            NetworkExt<StandardN4>,
+            StrategyExt,
+            WithholdExt,
+            RejectCertExt,
+            KnobsExt,
+            CongestionExt,
+            StorageIoExt,
+            StorageCopyExt,
+            NotarizeOmissionExt,
+            FaultProfileExt,
+        );
+        assert_eq!(FramedInput::<Eleven>::PREFIX_LEN, 22);
+        assert_eq!(FramedInput::<Twelve>::PREFIX_LEN, 23);
+        round_trips::<Eleven>(false);
+        round_trips::<Twelve>(false);
+        let raw: Vec<u8> = (0..40u8).map(|byte| byte.wrapping_mul(29)).collect();
+        assert_eq!(
+            FramedInput::<Twelve>::decode(&raw)
+                .into_fuzz_input()
+                .fault_profile,
+            FaultProfileExt::decode(&raw[21..23]).resolve()
+        );
+    }
+
     #[test]
     fn the_default_draft_is_the_fill_of_the_mild_defaults() {
         let mut draft = Draft::default();
@@ -1262,7 +1385,7 @@ mod tests {
 
     #[test]
     fn the_tape_is_capped_and_arbitrary_takes_the_whole_input() {
-        let raw = vec![7u8; 16 + MAX_RAW_BYTES + 100];
+        let raw = vec![7u8; FramedInput::<Standard>::PREFIX_LEN + MAX_RAW_BYTES + 100];
         let framed = FramedInput::<Standard>::decode(&raw);
         assert_eq!(framed.tape.len(), MAX_RAW_BYTES);
 
