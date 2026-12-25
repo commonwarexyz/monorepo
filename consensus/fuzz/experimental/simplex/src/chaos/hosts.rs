@@ -37,8 +37,9 @@ use crate::mallory::lifecycle;
 use commonware_consensus::simplex::mocks::{relay, reporter};
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, Mode, NAMESPACE, NetworkChannels, PublicKeyOf,
-    build_validator_with_reporter, hosts::Cluster, print_fuzz_input, simplex::Simplex,
-    single_node_tear::TEAR_TAG, torn_crash::TornCrash, yielding_sync,
+    build_validator_with_reporter, congestion::CongestionPlan, hetero::HeteroPlan, hosts::Cluster,
+    knobs::KnobPlan, print_fuzz_input, simplex::Simplex, single_node_tear::TEAR_TAG,
+    torn_crash::TornCrash, yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::Oracle;
@@ -278,9 +279,14 @@ pub(crate) fn run<P: Simplex>(input: FuzzInput) {
 /// the episode. Syncs are suspended as in Chaos, so a crash can land between a
 /// write and its sync and every restart runs the durability check; the scope
 /// is taken here, so the fuzz entry and the controls cannot differ in it.
+/// Every engine runs the chaos settings, so the input's knobs, congestion and
+/// heterogeneous settings are cleared and the checks expect none of them.
 fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     runner::pin_input(&mut input);
+    input.knobs = KnobPlan::DEFAULT;
+    input.congestion = CongestionPlan::OFF;
+    input.hetero = HeteroPlan::DEFAULT;
 
     log::clear();
 
@@ -548,6 +554,27 @@ mod tests {
     #[test]
     fn an_episode_on_hosts_replays_exactly() {
         assert_eq!(episode(7, None), episode(7, None));
+    }
+
+    /// The hosts run every engine at the chaos settings, also for an input
+    /// whose heterogeneous settings raise an honest engine's lookahead: its
+    /// checks expect the run's own lookahead, which the engines hold.
+    #[test]
+    fn heterogeneous_settings_do_not_reach_the_hosts() {
+        use commonware_consensus::types::{TermLength, ViewDelta};
+        use commonware_consensus_fuzz_core::{
+            N4F0C4,
+            hetero::{HeteroMode, LOOKAHEAD, Pattern},
+        };
+        let mut input = input(7);
+        input.configuration = N4F0C4;
+        input.term_length = TermLength::new(commonware_utils::NZU32!(3));
+        input.optimistic_views = ViewDelta::zero();
+        input.hetero = HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::Outlier, 0);
+        assert!(input.max_honest_optimistic_views(input.term_length) > input.optimistic_views);
+        let _episode = crate::chaos::episode_held();
+        let _ = log::take();
+        let _ = run_with::<P>(input, PLANTED_STEPS, Some(CLEAN));
     }
 
     /// The fuzz entry runs the empty input and a few short random inputs

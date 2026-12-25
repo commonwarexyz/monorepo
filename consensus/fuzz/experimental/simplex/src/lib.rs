@@ -46,7 +46,7 @@ use commonware_consensus_fuzz_core::{
     congestion::{self, CongestionPlan},
     continuation, default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout,
     gray_failure,
-    knobs::KnobPlan,
+    hetero::WindowScale,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -80,8 +80,8 @@ use commonware_runtime::{
     telemetry::traces::collector::{CollectingLayer, TraceStorage},
 };
 use commonware_utils::{
-    Array, FuzzRng, NZDuration, NZUsize, NonZeroDuration, SystemTimeExt as _, probability,
-    sequence::U64, sync::Once,
+    Array, FuzzRng, NZDuration, NZUsize, NonZeroDuration, Participant, SystemTimeExt as _,
+    probability, sequence::U64, sync::Once,
 };
 pub use floor::{FloorFuzzInput, FloorMode, fuzz_floor_audit};
 use futures::future::join_all;
@@ -225,14 +225,18 @@ pub(crate) fn quiet_run(input: &FuzzInput, trusted: bool) -> bool {
 
 /// Whether a run is checked as a quiet one, with no nullification: a quiet run
 /// (see [`quiet_run`]) with no clog, no slow link, no gray failure, no
-/// aggressive knob ([`KnobPlan::is_liveness_safe`]) and no congestion
+/// aggressive knob or heterogeneous settings ([`FuzzInput::window_scale`]), one
+/// lookahead for every honest engine under the effective term length
+/// `term_length` ([`FuzzInput::honest_lookaheads_agree`]) and no congestion
 /// ([`CongestionPlan::is_mild`]).
-fn checked_as_quiet(input: &FuzzInput, trusted: bool) -> bool {
+fn checked_as_quiet(input: &FuzzInput, trusted: bool, term_length: TermLength) -> bool {
     quiet_run(input, trusted)
         && !clog::clogged_run()
         && !slow::slowed_run()
         && gray_failure::armed().is_none()
         && input.knobs.is_liveness_safe()
+        && input.hetero.is_liveness_safe()
+        && input.honest_lookaheads_agree(term_length)
         && input.congestion.is_mild()
 }
 
@@ -243,16 +247,17 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether a run must make progress: a valid configuration, no withheld
-/// block, no aggressive knob ([`KnobPlan::is_liveness_safe`]) and no
-/// congestion that outlasts GST ([`CongestionPlan::is_liveness_safe`]). A run
-/// without a network fault must finalize `required_containers`; a run with one
-/// must make progress after its GST (see [`fault_schedule`] and
-/// [`end_fault_phase`]; Ghost: [`gst_of`] and [`reach_gst`]). The progress
-/// windows stretch with the knobs ([`KnobPlan::scale_window`]).
+/// block, no aggressive knob or heterogeneous settings
+/// ([`FuzzInput::window_scale`]) and no congestion that outlasts GST
+/// ([`CongestionPlan::is_liveness_safe`]). A run without a network fault must
+/// finalize `required_containers`; a run with one must make progress after its
+/// GST (see [`fault_schedule`] and [`end_fault_phase`]; Ghost: [`gst_of`] and
+/// [`reach_gst`]). The progress windows stretch with the slowest engine ([`FuzzInput::window_scale`]).
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
     input.configuration.is_valid()
         && matches!(input.block_filter, BlockFilterChoice::None)
         && input.knobs.is_liveness_safe()
+        && input.hetero.is_liveness_safe()
         && input.congestion.is_liveness_safe()
 }
 
@@ -501,12 +506,13 @@ fn connected_window(required_containers: u64) -> Duration {
 /// [`join_finalizers`] comes first: [`connected_window`] after the start; for a
 /// run with a `gst`, its latest GST ([`gst_of`], [`FaultSchedule::latest_gst`]),
 /// `gst` plus [`post_gst_window`]; for a run with an armed gray-failure plan
-/// ([`gray`]) two of its windows, each window stretched by the run's knobs
-/// ([`KnobPlan::scale_window`]). The timeout
+/// ([`gray`]) two of its windows, each window stretched by the slowest engine
+/// of the run ([`FuzzInput::window_scale`]). The timeout
 /// also leaves room for the honest-term tail ([`honest_term_tail_max`]), which
 /// starts once the progress windows are met.
 fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> deterministic::Config {
-    let scaled = |window| input.knobs.scale_window(window);
+    let scale = input.window_scale();
+    let scaled = |window| scale.scale_window(window);
     let window_end = match gst {
         Some(gst) => gst + scaled(post_gst_window(input.required_containers)),
         None if gray_failure::armed().is_some() => {
@@ -515,7 +521,7 @@ fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> dete
         None => scaled(connected_window(input.required_containers)),
     };
     bounded_fuzz_runtime_config(tape, input.required_containers, 0).with_timeout(Some(
-        window_end + honest_term_tail_max(&input.knobs) + progress::DEADLINE_MARGIN,
+        window_end + honest_term_tail_max(scale) + progress::DEADLINE_MARGIN,
     ))
 }
 
@@ -1213,14 +1219,15 @@ pub(crate) async fn join_counted<K: Array, T: Send + 'static>(
 ///   for the non-withheld honest validators to reach
 ///   `required_containers.max(withheld_view + 2)`, capped at
 ///   [`DROP_RECIPIENT_WAIT_CAP`].
-/// - Any other safety-only run (an invalid configuration or an aggressive knob,
-///   with no GST and no withheld block) sleeps [`MAX_SLEEP_DURATION`], or
-///   [`POST_HEAL_SAFETY_TAIL`] when `knobs` has an aggressive value.
+/// - Any other safety-only run (an invalid configuration or aggressive
+///   settings, with no GST and no withheld block) sleeps
+///   [`MAX_SLEEP_DURATION`], or [`POST_HEAL_SAFETY_TAIL`] when `scale` is not
+///   liveness-safe.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_safety_only<K, R>(
     context: &deterministic::Context,
     trusted: bool,
-    knobs: &KnobPlan,
+    scale: WindowScale,
     heal: Option<&Heal>,
     block_filter: BlockFilterChoice,
     required_containers: u64,
@@ -1248,7 +1255,7 @@ pub(crate) async fn wait_safety_only<K, R>(
             participants.get(target_idx as usize),
         ),
         (None, BlockFilterChoice::None) => {
-            let tail = if knobs.is_liveness_safe() {
+            let tail = if scale.is_liveness_safe() {
                 MAX_SLEEP_DURATION
             } else {
                 POST_HEAL_SAFETY_TAIL
@@ -1299,30 +1306,30 @@ const HONEST_TERM_SYNC_CAP: Duration = Duration::from_secs(30);
 /// Simulated time [`wait_honest_terms`] allows each view of its tail after the
 /// sync point at the default knobs: the default leader timeout (1 s) plus the
 /// default certification timeout (2 s). [`honest_term_window`] stretches it by
-/// the engines' knobs ([`KnobPlan::scale_window`]), so on a liveness-safe plan,
-/// the only kind the tail runs under, it covers the plan's leader plus
-/// certification timeout. A view of a run with every participant honest on
+/// the slowest engine ([`WindowScale::scale_window`]), so on liveness-safe
+/// settings, the only kind the tail runs under, it covers every engine's leader
+/// plus certification timeout. A view of a run with every participant honest on
 /// loss-free links needs neither timeout.
 const HONEST_TERM_VIEW_BUDGET: Duration = Duration::from_secs(3);
 
 /// How long after its sync point [`wait_honest_terms`] gives every node to
 /// finalize its tail target: [`HONEST_TERM_VIEW_BUDGET`] for each view of
 /// [`HONEST_TERM_TAIL_TERMS`] terms plus two (the term after the frontier and
-/// the term in progress), stretched by `knobs` ([`KnobPlan::scale_window`]).
-fn honest_term_window(term_length: TermLength, knobs: &KnobPlan) -> Duration {
+/// the term in progress), stretched by `scale` ([`WindowScale::scale_window`]).
+fn honest_term_window(term_length: TermLength, scale: WindowScale) -> Duration {
     let views = (HONEST_TERM_TAIL_TERMS + 2) * term_length.get();
-    knobs.scale_window(
+    scale.scale_window(
         HONEST_TERM_VIEW_BUDGET.saturating_mul(u32::try_from(views).unwrap_or(u32::MAX)),
     )
 }
 
-/// The longest tail [`wait_honest_terms`] can run under `knobs`: its sync
+/// The longest tail [`wait_honest_terms`] can run under `scale`: its sync
 /// search and its window at the longest term length.
-fn honest_term_tail_max(knobs: &KnobPlan) -> Duration {
+fn honest_term_tail_max(scale: WindowScale) -> Duration {
     HONEST_TERM_SYNC_CAP
         + honest_term_window(
             TermLength::new(commonware_utils::NZU32!(MAX_TERM_LENGTH)),
-            knobs,
+            scale,
         )
 }
 
@@ -1335,7 +1342,7 @@ const HONEST_TERM_POLL: Duration = Duration::from_millis(50);
 /// notarize or finalize of every other honest node for a view above every
 /// certificate and vote any reporter held at the gate,
 /// [`invariants::heard_after`]), then at most [`honest_term_window`] under the
-/// engines' `knobs` until every reporter of `reporters` has finalized
+/// engines' `scale` until every reporter of `reporters` has finalized
 /// [`HONEST_TERM_TAIL_TERMS`] terms past it. `summary` reads a reporter's
 /// records; the participants at the indices in `byzantine` are not honest.
 /// Returns the view the check judges terms after, one term past every
@@ -1354,7 +1361,7 @@ async fn wait_honest_terms<K, R, E, S, L>(
     summary: impl Fn(&R) -> MockReporter<E, S, L, Sha256Digest>,
     byzantine: &HashSet<usize>,
     term_length: TermLength,
-    knobs: &KnobPlan,
+    scale: WindowScale,
 ) -> Option<u64>
 where
     K: Array,
@@ -1394,7 +1401,7 @@ where
     let target = after + HONEST_TERM_TAIL_TERMS * term_length.get();
     #[cfg(test)]
     let target = tests::tail_unreachable_or(target);
-    let window = honest_term_window(term_length, knobs);
+    let window = honest_term_window(term_length, scale);
     let (mut finalizers, _) =
         spawn_finalizers(context, participants, reporters, target, None, None).await;
     let reached = select! {
@@ -1416,27 +1423,27 @@ where
 
 /// The progress window of a standard or Ghost run's wait: [`post_gst_window`]
 /// after its GST when it has a `heal`, else [`connected_window`] from
-/// `started`, the start of its runtime, stretched by the knobs of its engines
-/// (`knobs`, [`KnobPlan::scale_window`]).
+/// `started`, the start of its runtime, stretched by the slowest of its engines
+/// (`scale`, [`WindowScale::scale_window`]).
 fn standard_phase(
     started: SystemTime,
     heal: Option<&Heal>,
     required_containers: u64,
-    knobs: &KnobPlan,
+    scale: WindowScale,
 ) -> Phase<'static> {
     match heal {
         Some(heal) => Phase {
             failure: NO_PROGRESS_AFTER_GST,
             name: "post-gst",
             since: heal.at,
-            window: knobs.scale_window(post_gst_window(required_containers)),
+            window: scale.scale_window(post_gst_window(required_containers)),
             mode: HealMode::Progress,
         },
         None => Phase {
             failure: NO_PROGRESS,
             name: "connected",
             since: started,
-            window: knobs.scale_window(connected_window(required_containers)),
+            window: scale.scale_window(connected_window(required_containers)),
             mode: HealMode::Progress,
         },
     }
@@ -2000,8 +2007,8 @@ pub(crate) async fn check_honest_blocks_with_corrupted<K: Array>(
 }
 
 /// Checks the bounds on the state peer traffic can make an honest engine hold (see
-/// [`state_bounds`]), for every engine in `engines`, each configured with
-/// `view_retention`.
+/// [`state_bounds`]), for every engine in `engines`, each configured with the
+/// lookahead and view retention `settings` gives its participant.
 ///
 /// Reading the metrics is an auditor event, so a driver calls this last, after it
 /// has taken the auditor state its tests pin.
@@ -2009,8 +2016,7 @@ fn check_state_bounds<P, EC>(
     context: &deterministic::Context,
     configuration: Configuration,
     term_length: TermLength,
-    optimistic_views: ViewDelta,
-    view_retention: ViewDelta,
+    settings: impl Fn(Participant) -> (ViewDelta, ViewDelta),
     engines: &[WholeRunEngine<P, EC>],
 ) where
     P: simplex::Simplex,
@@ -2018,17 +2024,69 @@ fn check_state_bounds<P, EC>(
 {
     let metrics = context.encode();
     for (node, recorder) in engines {
+        let me = recorder.me().expect("an honest engine signs");
+        let (optimistic_views, view_retention) = settings(me);
         state_bounds::check_with_retention(
             &metrics,
             node,
             &recorder.audit().events(),
-            recorder.me().expect("an honest engine signs"),
+            me,
             term_length,
             optimistic_views,
             configuration.can_finalize(),
             view_retention,
         );
     }
+}
+
+/// The lookahead and view retention of participant `me`'s engine in a run of
+/// `input` under the effective term length `term_length`
+/// ([`FuzzInput::node_config`]), for [`check_state_bounds`].
+fn node_state_settings(
+    input: &FuzzInput,
+    term_length: TermLength,
+) -> impl Fn(Participant) -> (ViewDelta, ViewDelta) + '_ {
+    move |me| {
+        let config = input.node_config(me.get() as usize, term_length);
+        (
+            config.optimistic_views,
+            ViewDelta::new(config.knobs.view_retention()),
+        )
+    }
+}
+
+/// Arms per-request handoff answers for a run of `input`: one run in four
+/// answers each handoff request on its own ([`block_relay::arm_per_request`]),
+/// and every run whose heterogeneous settings force it
+/// ([`FuzzInput::hetero`]).
+pub(crate) fn arm_per_request(input: &FuzzInput) -> Option<block_relay::PerRequestGuard> {
+    if input.hetero.forces_per_request_handoff() {
+        block_relay::arm_per_request_forced(input.runtime_tape())
+    } else {
+        block_relay::arm_per_request(input.runtime_tape())
+    }
+}
+
+/// Records the static handoff decision of each engine of a run of `input`
+/// ([`FuzzInput::node_config`]) for the checks, when the engines decide
+/// differently ([`block_relay::arm_per_node_handoff`]).
+pub(crate) fn arm_per_node_handoff<K: AsRef<[u8]>>(
+    input: &FuzzInput,
+    participants: &[K],
+    term_length: TermLength,
+) -> Option<block_relay::PerNodeHandoffGuard> {
+    if input.hetero.is_homogeneous() {
+        return None;
+    }
+    block_relay::arm_per_node_handoff(
+        input.handoff,
+        participants.iter().enumerate().map(|(node, participant)| {
+            (
+                participant.as_ref().to_vec(),
+                input.node_config(node, term_length).handoff,
+            )
+        }),
+    )
 }
 
 fn run_standard_once<P: simplex::Simplex>(
@@ -2040,12 +2098,14 @@ fn run_standard_once<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
 ) -> Option<RunAudit> {
     let schedule = fault_schedule(&input, hook.is_some());
-    // One run in four answers each handoff request on its own.
-    let _per_request = block_relay::arm_per_request(input.runtime_tape());
+    let _per_request = arm_per_request(&input);
     // The engines take a stall timeout drawn per input, and every run without
     // a continuation whose input enables the fuzzed sizes a size plan.
     let _stall = hook.is_none().then(|| {
-        simplex::arm_stall_timeout(input.runtime_tape(), input.knobs.certification_timeout())
+        simplex::arm_stall_timeout(
+            input.runtime_tape(),
+            input.max_honest_certification_timeout(),
+        )
     });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
@@ -2077,6 +2137,10 @@ fn run_standard_once<P: simplex::Simplex>(
         let mut reporters = Vec::new();
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
+        // The cluster-wide checks allow the largest lookahead any honest engine
+        // runs with, and ask each leader's own handoff decision.
+        let max_lookahead = input.max_honest_optimistic_views(term_length);
+        let _per_node_handoff = arm_per_node_handoff(&input, &participants, term_length);
         let mut runner = hook.map(|hook| {
             trusted::start_standard(
                 hook,
@@ -2088,7 +2152,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 &relay,
             )
         });
-        let quiet = checked_as_quiet(&input, runner.is_some());
+        let quiet = checked_as_quiet(&input, runner.is_some(), term_length);
         if slow_pair(&input, runner.is_some()) {
             for slow in participants.iter().rev().take(SLOW_CERTIFIERS) {
                 relay.set_latency(
@@ -2205,6 +2269,7 @@ fn run_standard_once<P: simplex::Simplex>(
                     ),
                 )
             };
+            let node = input.node_config(i, term_length);
             let ctx = context
                 .child("validator")
                 .with_attribute("public_key", &validator);
@@ -2238,19 +2303,19 @@ fn run_standard_once<P: simplex::Simplex>(
                         &participants,
                         schemes[i].clone(),
                         validator.clone(),
-                        P::elector(term_length, input.optimistic_views),
+                        P::elector(term_length, node.optimistic_views),
                         relay.clone(),
-                        input.knobs.leader_timeout(),
-                        input.knobs.certification_timeout(),
+                        node.knobs.leader_timeout(),
+                        node.knobs.certification_timeout(),
                         input.mailbox_size,
-                        input.forwarding,
+                        node.forwarding,
                         pending,
                         recovered,
                         resolver,
                         input.certify,
-                        input.handoff,
+                        node.handoff,
                         input.reporting,
-                        EngineSettings::from_knobs(&input.knobs),
+                        EngineSettings::from_knobs(&node.knobs),
                     )
                     .inner;
                 }
@@ -2271,19 +2336,19 @@ fn run_standard_once<P: simplex::Simplex>(
                     &participants,
                     schemes[i].clone(),
                     validator.clone(),
-                    P::elector(term_length, input.optimistic_views),
+                    P::elector(term_length, node.optimistic_views),
                     relay.clone(),
-                    input.knobs.leader_timeout(),
-                    input.knobs.certification_timeout(),
+                    node.knobs.leader_timeout(),
+                    node.knobs.certification_timeout(),
                     input.mailbox_size,
-                    input.forwarding,
+                    node.forwarding,
                     pending,
                     recovered,
                     resolver,
                     input.certify,
-                    input.handoff,
+                    node.handoff,
                     input.reporting,
-                    EngineSettings::from_knobs(&input.knobs),
+                    EngineSettings::from_knobs(&node.knobs),
                 )
             };
             // Dispatch propagation: every task the engine spawns inherits this
@@ -2349,8 +2414,10 @@ fn run_standard_once<P: simplex::Simplex>(
                 &mut reporters,
             )
             .await;
-            let gaps =
-                gaps_checked::<P>(runner.is_none() && input.knobs.is_default(), input.certify);
+            let gaps = gaps_checked::<P>(
+                runner.is_none() && input.knobs.is_default() && input.hetero.is_homogeneous(),
+                input.certify,
+            );
             let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
@@ -2365,7 +2432,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 started,
                 heal.as_ref(),
                 input.required_containers,
-                &input.knobs,
+                input.window_scale(),
             );
             join_finalizers(
                 &context,
@@ -2378,12 +2445,14 @@ fn run_standard_once<P: simplex::Simplex>(
             .await;
             check_gaps(gaps, &phase, config.faults);
             // Simplex promises honest terms only with every participant honest
-            // (see `invariants::check_honest_terms_finalize`).
+            // (see `invariants::check_honest_terms_finalize`) and one lookahead
+            // for every engine (see `FuzzInput::honest_lookaheads_agree`).
             if !quiet
                 && config.faults == 0
                 && !clog::clogged_run()
                 && !slow::slowed_run()
                 && matches!(input.certify, CertifyChoice::Always)
+                && input.honest_lookaheads_agree(term_length)
             {
                 honest_terms_after = wait_honest_terms(
                     &context,
@@ -2392,7 +2461,7 @@ fn run_standard_once<P: simplex::Simplex>(
                     |r| r.recording().inner().clone(),
                     &(0..config.faults as usize).collect(),
                     term_length,
-                    &input.knobs,
+                    input.window_scale(),
                 )
                 .await;
             }
@@ -2400,7 +2469,7 @@ fn run_standard_once<P: simplex::Simplex>(
             wait_safety_only(
                 &context,
                 runner.is_some(),
-                &input.knobs,
+                input.window_scale(),
                 heal.as_ref(),
                 input.block_filter,
                 input.required_containers,
@@ -2462,13 +2531,13 @@ fn run_standard_once<P: simplex::Simplex>(
                 );
             }
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
-            let elector = || P::elector(term_length, input.optimistic_views);
+            let elector = || P::elector(term_length, max_lookahead);
             invariants::check_recorded_vote_invariants(
                 config.faults as usize,
                 elector(),
                 Epoch::new(EPOCH),
                 term_length,
-                input.optimistic_views,
+                max_lookahead,
                 input.handoff,
                 &recordings,
             );
@@ -2515,7 +2584,7 @@ fn run_standard_once<P: simplex::Simplex>(
             tests::plant_unentered_vote::<P>(&schemes, &recordings);
             invariants::check_history(term_length, &recordings);
             let states = invariants::extract(reporter_only, config.n as usize);
-            invariants::check::<P>(config, term_length, input.optimistic_views, states);
+            invariants::check::<P>(config, term_length, max_lookahead, states);
             if let Some((after, leaders, exempt, finalized, nullified)) = terms {
                 invariants::check_honest_terms_finalize(
                     term_length,
@@ -2546,8 +2615,7 @@ fn run_standard_once<P: simplex::Simplex>(
             &context,
             config,
             term_length,
-            input.optimistic_views,
-            ViewDelta::new(input.knobs.view_retention()),
+            node_state_settings(&input, term_length),
             &whole_run_engines(
                 runner.as_ref(),
                 config.faults as usize,
@@ -2651,12 +2719,14 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
 ) -> AuditRun {
     let schedule = fault_schedule(&input, hook.is_some());
-    // One run in four answers each handoff request on its own.
-    let _per_request = block_relay::arm_per_request(input.runtime_tape());
+    let _per_request = arm_per_request(&input);
     // The engines take a stall timeout drawn per input, and a size plan when
     // the input enables the fuzzed sizes.
     let _stall = hook.is_none().then(|| {
-        simplex::arm_stall_timeout(input.runtime_tape(), input.knobs.certification_timeout())
+        simplex::arm_stall_timeout(
+            input.runtime_tape(),
+            input.max_honest_certification_timeout(),
+        )
     });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
     // And what its Disrupter adds to its strategy.
@@ -2687,6 +2757,10 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         let mut reporters = Vec::new();
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
+        // The cluster-wide checks allow the largest lookahead any honest engine
+        // runs with, and ask each leader's own handoff decision.
+        let max_lookahead = input.max_honest_optimistic_views(term_length);
+        let _per_node_handoff = arm_per_node_handoff(&input, &participants, term_length);
         let mut runner = hook.map(|hook| {
             trusted::start_standard(
                 hook,
@@ -2729,6 +2803,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 // proves its own entry (e.g. the predecessor notarize of a
                 // pipelined handoff that no audited peer received).
                 let (pending, recovered, resolver) = channels;
+                let node = input.node_config(i, term_length);
                 observers.push(spawn_filtered_validator_with_settings_in::<
                     P,
                     _,
@@ -2746,19 +2821,19 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     &participants,
                     schemes[i].clone(),
                     validator,
-                    P::elector(term_length, input.optimistic_views),
+                    P::elector(term_length, node.optimistic_views),
                     relay.clone(),
-                    input.knobs.leader_timeout(),
-                    input.knobs.certification_timeout(),
+                    node.knobs.leader_timeout(),
+                    node.knobs.certification_timeout(),
                     input.mailbox_size,
-                    input.forwarding,
+                    node.forwarding,
                     pending,
                     recovered,
                     resolver,
                     CertifyChoice::Always,
-                    input.handoff,
+                    node.handoff,
                     ReporterWiring::Solo,
-                    EngineSettings::from_knobs(&input.knobs),
+                    EngineSettings::from_knobs(&node.knobs),
                 ));
             } else {
                 spawn_disrupter_with_relay::<P>(
@@ -2778,6 +2853,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 .child("validator")
                 .with_attribute("public_key", &validator);
             let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
+            let node = input.node_config(i, term_length);
             let tap = runner.as_ref().and_then(|runner| runner.tap(i));
             let spawn = || {
                 if let Some(omission) = &notarize_omission
@@ -2811,19 +2887,19 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         &participants,
                         schemes[i].clone(),
                         validator.clone(),
-                        P::elector(term_length, input.optimistic_views),
+                        P::elector(term_length, node.optimistic_views),
                         relay.clone(),
-                        input.knobs.leader_timeout(),
-                        input.knobs.certification_timeout(),
+                        node.knobs.leader_timeout(),
+                        node.knobs.certification_timeout(),
                         input.mailbox_size,
-                        input.forwarding,
+                        node.forwarding,
                         (sender, receiver),
                         (certificate_sender, certificate_receiver),
                         (resolver_sender, resolver_receiver),
                         input.certify,
-                        input.handoff,
+                        node.handoff,
                         input.reporting,
-                        EngineSettings::from_knobs(&input.knobs),
+                        EngineSettings::from_knobs(&node.knobs),
                     )
                 } else {
                     spawn_filtered_audited_validator::<P, _, _, _, _, _, _, _>(
@@ -2833,19 +2909,19 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         &participants,
                         schemes[i].clone(),
                         validator.clone(),
-                        P::elector(term_length, input.optimistic_views),
+                        P::elector(term_length, node.optimistic_views),
                         relay.clone(),
-                        input.knobs.leader_timeout(),
-                        input.knobs.certification_timeout(),
+                        node.knobs.leader_timeout(),
+                        node.knobs.certification_timeout(),
                         input.mailbox_size,
-                        input.forwarding,
+                        node.forwarding,
                         pending,
                         recovered,
                         resolver,
                         input.certify,
-                        input.handoff,
+                        node.handoff,
                         input.reporting,
-                        EngineSettings::from_knobs(&input.knobs),
+                        EngineSettings::from_knobs(&node.knobs),
                     )
                 }
             };
@@ -2908,8 +2984,10 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             let omitted_validator = notarize_omission
                 .as_ref()
                 .map(|omission| &participants[omission.victim]);
-            let gaps =
-                gaps_checked::<P>(runner.is_none() && input.knobs.is_default(), input.certify);
+            let gaps = gaps_checked::<P>(
+                runner.is_none() && input.knobs.is_default() && input.hetero.is_homogeneous(),
+                input.certify,
+            );
             let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
@@ -2924,7 +3002,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 started,
                 heal.as_ref(),
                 input.required_containers,
-                &input.knobs,
+                input.window_scale(),
             );
             join_finalizers(
                 &context,
@@ -2941,6 +3019,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 && !clog::clogged_run()
                 && !slow::slowed_run()
                 && matches!(input.certify, CertifyChoice::Always)
+                && input.honest_lookaheads_agree(term_length)
             {
                 honest_terms_after = wait_honest_terms(
                     &context,
@@ -2949,7 +3028,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     |r| r.inner().clone(),
                     &(0..config.faults as usize).collect(),
                     term_length,
-                    &input.knobs,
+                    input.window_scale(),
                 )
                 .await;
             }
@@ -2960,7 +3039,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             wait_safety_only(
                 &context,
                 runner.is_some(),
-                &input.knobs,
+                input.window_scale(),
                 heal.as_ref(),
                 input.block_filter,
                 input.required_containers,
@@ -3000,8 +3079,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 &context,
                 config,
                 term_length,
-                input.optimistic_views,
-                ViewDelta::new(input.knobs.view_retention()),
+                node_state_settings(&input, term_length),
                 &whole_run,
             );
             return run;
@@ -3069,26 +3147,27 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             invariants::check_no_invalid_reports(&summary_reporters);
             invariants::check_no_invalid_reports(&observers);
         }
-        invariants::check_recorded_vote_invariants_with_observers(
-            &byzantine,
-            P::elector(term_length, input.optimistic_views),
-            Epoch::new(EPOCH),
+        // The observer runs the run's own settings, which no honest engine may
+        // hold.
+        let observed_lookahead = max_lookahead.max(invariants::effective_lookahead(
             term_length,
             input.optimistic_views,
+        ));
+        invariants::check_recorded_vote_invariants_with_observers(
+            &byzantine,
+            P::elector(term_length, observed_lookahead),
+            Epoch::new(EPOCH),
+            term_length,
+            observed_lookahead,
             input.handoff,
             &reporter_only,
             &observers,
         );
-        invariants::check::<P>(
-            config,
-            term_length,
-            input.optimistic_views,
-            reporter_only.as_slice(),
-        );
+        invariants::check::<P>(config, term_length, max_lookahead, reporter_only.as_slice());
         #[cfg(test)]
         tests::AUDITED_LEADERS.set(invariants::term_leaders(
             &summary_reporters,
-            P::elector(term_length, input.optimistic_views),
+            P::elector(term_length, max_lookahead),
             Epoch::new(EPOCH),
             term_length,
         ));
@@ -3106,7 +3185,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 after,
                 &invariants::term_leaders(
                     &summary_reporters,
-                    P::elector(term_length, input.optimistic_views),
+                    P::elector(term_length, max_lookahead),
                     Epoch::new(EPOCH),
                     term_length,
                 ),
@@ -3148,8 +3227,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             &context,
             config,
             term_length,
-            input.optimistic_views,
-            ViewDelta::new(input.knobs.view_retention()),
+            node_state_settings(&input, term_length),
             &whole_run,
         );
         run
@@ -3321,8 +3399,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             context,
             self.input.configuration,
             P::effective_term_length(self.input.term_length),
-            self.input.optimistic_views,
-            state_bounds::VIEW_RETENTION,
+            |_| (self.input.optimistic_views, state_bounds::VIEW_RETENTION),
             &self.whole_run,
         );
     }
@@ -4900,6 +4977,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let raw_bytes = input.raw_bytes.clone();
     let knobs = input.knobs;
     let congestion = input.congestion;
+    let hetero = input.hetero;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -4950,7 +5028,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion}");
+            println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero}");
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
             // panic itself, before unwinding reaches here). No work needed
@@ -5025,6 +5103,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     let raw_bytes = input.raw_bytes.clone();
     let knobs = input.knobs;
     let congestion = input.congestion;
+    let hetero = input.hetero;
     let run_result = clog::with_burst_release(congestion.unclog_burst(), || {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
@@ -5035,7 +5114,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
         }))
     });
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion}");
+        println!("Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero}");
         panic::resume_unwind(payload);
     }
 }
@@ -5123,6 +5202,8 @@ mod tests {
         QUIET_PAIR_MIN_CONTAINERS,
         congestion::{CongestionMode, Direction, Scope},
         fuzz_runtime_timeout,
+        hetero::HeteroPlan,
+        knobs::KnobPlan,
         strategy::StrategyChoice,
         utils::SetPartition,
     };
@@ -6476,7 +6557,7 @@ mod tests {
                 .await;
                 join_finalizers(
                     &context,
-                    &standard_phase(onset, Some(&heal), 1, &KnobPlan::DEFAULT),
+                    &standard_phase(onset, Some(&heal), 1, WindowScale::DEFAULT),
                     finalizers,
                     &watches,
                     &participants,
@@ -6921,9 +7002,11 @@ mod tests {
                     .with(Knob::CertificationGap, gap);
                 assert!(plan.is_liveness_safe(), "{plan}");
                 let per_view = plan.leader_timeout() + plan.certification_timeout();
-                let window = honest_term_window(term_length, &plan);
+                let window = honest_term_window(term_length, WindowScale::of(&plan));
                 assert!(window >= per_view * views, "{plan}: {window:?}");
-                assert!(honest_term_tail_max(&plan) >= HONEST_TERM_SYNC_CAP + window);
+                assert!(
+                    honest_term_tail_max(WindowScale::of(&plan)) >= HONEST_TERM_SYNC_CAP + window
+                );
             }
         }
     }
@@ -6960,6 +7043,150 @@ mod tests {
             .with(Knob::CertificationGap, Pick::Aggressive(0));
         UNREACHABLE.set(true);
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(knob_input(plan))));
+        UNREACHABLE.set(false);
+        assert!(result.is_ok(), "an aggressive run checks safety only");
+    }
+
+    /// The input of a heterogeneous-settings test: four required containers,
+    /// one Byzantine participant, a connected network, term length three, a
+    /// run-wide `Wait` handoff decision and the plan `plan`.
+    fn hetero_input(plan: HeteroPlan) -> FuzzInput {
+        FuzzInput {
+            hetero: plan,
+            ..test_input(SEED, 4, TermLength::new(NZU32!(3)))
+        }
+    }
+
+    /// Whether some engine of `input` runs with settings other than the
+    /// run's own.
+    fn varies(input: &FuzzInput) -> bool {
+        let term_length = TermLength::new(NZU32!(3));
+        let base = input.node_config(0, term_length);
+        (1..input.configuration.n as usize).any(|node| {
+            let config = input.node_config(node, term_length);
+            config.knobs != base.knobs
+                || config.optimistic_views != base.optimistic_views
+                || std::mem::discriminant(&config.forwarding)
+                    != std::mem::discriminant(&base.forwarding)
+                || config.handoff != base.handoff
+        })
+    }
+
+    /// A liveness-safe plan on each axis changes some honest engine and the
+    /// run passes every check, progress included. The handoff axis also runs
+    /// with distinct decisions, so some engine votes early under the run-wide
+    /// `Wait`, and with a salt that forces per-request answers.
+    #[test]
+    fn liveness_safe_hetero_plans_pass_every_check() {
+        use commonware_consensus_fuzz_core::hetero::{
+            FORWARDING, HANDOFF, HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS,
+        };
+        let plan =
+            |axes, pattern, salt| HeteroPlan::new(HeteroMode::LivenessSafe, axes, pattern, salt);
+        let plans = [
+            plan(LOOKAHEAD, Pattern::SplitHalf, 0),
+            plan(TIMERS, Pattern::SplitHalf, 0),
+            plan(RETENTION, Pattern::SplitHalf, 0),
+            plan(FORWARDING, Pattern::AllDistinct, 0),
+            plan(HANDOFF, Pattern::AllDistinct, 0),
+            plan(HANDOFF, Pattern::Outlier, 2),
+        ];
+        for plan in plans {
+            let input = hetero_input(plan);
+            assert!(varies(&input), "{plan}");
+            assert!(should_bound_standard_liveness(&input), "{plan}");
+            standard(input);
+        }
+        let input = hetero_input(plans[4]);
+        assert!(
+            (0..4).any(
+                |node| input.node_config(node, TermLength::new(NZU32!(3))).handoff
+                    == Handoff::Vote(())
+            ),
+            "some engine votes early"
+        );
+        assert!(plans[5].forces_per_request_handoff());
+    }
+
+    /// The audited runner gives each engine its own settings, and a
+    /// liveness-safe plan on the lookahead, the retention and the handoff
+    /// decision passes every check, the per-node audit of early votes and the
+    /// state bounds of each engine included.
+    #[test]
+    fn a_liveness_safe_hetero_audited_run_passes_every_check() {
+        use commonware_consensus_fuzz_core::hetero::{
+            HANDOFF, HeteroMode, LOOKAHEAD, Pattern, RETENTION,
+        };
+        let input = hetero_input(HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            LOOKAHEAD | RETENTION | HANDOFF,
+            Pattern::AllDistinct,
+            0,
+        ));
+        assert!(varies(&input));
+        assert!(should_bound_standard_liveness(&input));
+        let _ =
+            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
+    }
+
+    /// A liveness-safe plan is still checked for progress: with no progress
+    /// the run fails with the named failure, after the connected window
+    /// stretched by its slowest engine. Salt 11 gives half the honest engines
+    /// the liveness-safe skip policy, skips disabled, which stretches the
+    /// window by 150%; the run's own knobs are the defaults.
+    #[test]
+    fn a_liveness_safe_hetero_run_without_progress_names_its_failure() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, Pattern, TIMERS};
+        let input = hetero_input(HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            TIMERS,
+            Pattern::SplitHalf,
+            11,
+        ));
+        assert!(input.knobs.is_default());
+        let term_length = TermLength::new(NZU32!(3));
+        assert!(
+            (0..4).any(|node| matches!(
+                input.node_config(node, term_length).knobs.skip(),
+                SkipPolicy::Disabled
+            )),
+            "some engine runs with skips disabled"
+        );
+        assert!(should_bound_standard_liveness(&input));
+        let window = input
+            .window_scale()
+            .scale_window(connected_window(input.required_containers));
+        assert!(
+            window > connected_window(input.required_containers),
+            "{window:?}"
+        );
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(input)));
+        UNREACHABLE.set(false);
+        let payload = result.expect_err("a liveness-safe run without progress must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        let expected = format!("{NO_PROGRESS} within {window:?}: phase=connected;");
+        assert!(message.starts_with(&expected), "{message}");
+    }
+
+    /// An aggressive plan checks safety only: the same run without progress
+    /// passes.
+    #[test]
+    fn an_aggressive_hetero_run_checks_safety_only() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, Pattern, TIMERS};
+        let input = hetero_input(HeteroPlan::new(
+            HeteroMode::Aggressive,
+            TIMERS,
+            Pattern::Outlier,
+            0,
+        ));
+        assert!(!should_bound_standard_liveness(&input));
+        assert!(!input.window_scale().is_liveness_safe());
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(input)));
         UNREACHABLE.set(false);
         assert!(result.is_ok(), "an aggressive run checks safety only");
     }
@@ -7011,7 +7238,7 @@ mod tests {
                 ..congested_input(plan)
             };
             assert!(has_network_fault(&input) && should_bound_standard_liveness(&input));
-            assert!(!checked_as_quiet(&input, false));
+            assert!(!checked_as_quiet(&input, false, input.term_length));
             with_lead_in(0, || congested(input));
         }
     }
@@ -8042,16 +8269,94 @@ mod tests {
     #[test]
     fn slow_links_turn_the_quiet_check_off() {
         let quiet = quiet_slow_pair_input();
-        assert!(checked_as_quiet(&quiet, false));
+        assert!(checked_as_quiet(&quiet, false, quiet.term_length));
         slow::Slowed {
             inner: (),
             plan: every_class(),
         }
         .run(|()| {
             slow::attach(&slow::SIMPLEX_CLASSES);
-            assert!(!checked_as_quiet(&quiet, false));
+            assert!(!checked_as_quiet(&quiet, false, quiet.term_length));
         });
-        assert!(checked_as_quiet(&quiet, false));
+        assert!(checked_as_quiet(&quiet, false, quiet.term_length));
+    }
+
+    /// A quiet input keeps the quiet check under heterogeneous timers and loses
+    /// it, but not its progress check, once its honest engines run different
+    /// lookaheads, under which early proposals can lose their views.
+    #[test]
+    fn a_mixed_lookahead_turns_the_quiet_check_off() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, LOOKAHEAD, Pattern, TIMERS};
+        let quiet = quiet_slow_pair_input();
+        let term_length = quiet.term_length;
+        let with = |axes| FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, axes, Pattern::SplitHalf, 0),
+            ..quiet.clone()
+        };
+        assert!(checked_as_quiet(&quiet, false, term_length));
+        let timers = with(TIMERS);
+        assert!(timers.honest_lookaheads_agree(term_length));
+        assert!(checked_as_quiet(&timers, false, term_length));
+        let mixed = with(LOOKAHEAD | TIMERS);
+        assert!(!mixed.honest_lookaheads_agree(term_length));
+        assert!(!checked_as_quiet(&mixed, false, term_length));
+        assert!(should_bound_standard_liveness(&mixed));
+    }
+
+    /// A live smoke of the quiet check under heterogeneous settings: a
+    /// fault-free N4F0C4 run whose engines differ in their timers keeps the
+    /// quiet check and passes it; one whose honest engines also differ in
+    /// their lookahead passes without it, its progress check kept.
+    #[test]
+    fn quiet_runs_with_heterogeneous_settings_pass() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, LOOKAHEAD, Pattern, TIMERS};
+        let term_length = TermLength::new(NZU32!(3));
+        let quiet = FuzzInput {
+            term_length,
+            optimistic_views: ViewDelta::new(1),
+            ..audit_input()
+        };
+        for (axes, checked) in [(TIMERS, true), (LOOKAHEAD | TIMERS, false)] {
+            let input = FuzzInput {
+                hetero: HeteroPlan::new(HeteroMode::LivenessSafe, axes, Pattern::SplitHalf, 0),
+                ..quiet.clone()
+            };
+            let plan = input.hetero;
+            assert_eq!(
+                checked_as_quiet(&input, false, term_length),
+                checked,
+                "{plan}"
+            );
+            assert!(should_bound_standard_liveness(&input), "{plan}");
+            standard(input);
+        }
+    }
+
+    /// A live smoke of the audited rejection run's observer, the faulty slot's
+    /// normal engine at the run's own settings, when every honest engine runs
+    /// a smaller lookahead: the run passes every check, the observer's vote
+    /// check at the observer's own lookahead included.
+    #[test]
+    fn a_rejection_observer_above_every_honest_lookahead_passes_the_audit() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, LOOKAHEAD, Pattern};
+        let term_length = TermLength::new(NZU32!(3));
+        let view = <simplex::SimplexCertificateMock as simplex::Simplex>::audit_rejection_view(
+            N4F1C3,
+            term_length,
+        )
+        .expect("N4F1C3 samples a rejection view");
+        let mut input = audit_input();
+        input.configuration = N4F1C3;
+        input.term_length = term_length;
+        input.optimistic_views = ViewDelta::new(term_length.get() + 2);
+        input.required_containers = view.get() + 1;
+        input.certify = CertifyChoice::RejectView { view };
+        input.hetero =
+            HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::AllDistinct, 0);
+        assert!(input.max_honest_optimistic_views(term_length) < input.optimistic_views);
+        let run =
+            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
+        assert!(run.valid, "audit run was not checked");
     }
 
     /// The runs of the two attributable audit targets end in the same auditor
