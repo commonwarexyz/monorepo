@@ -30,6 +30,8 @@ pub enum SafetyOnlyReason {
     PersistentCongestion,
     /// A channel cut outlasts GST.
     PersistentChannelCut,
+    /// A fault profile keeps some fault family past GST.
+    PersistentFaultProfile,
     /// Marshal prunes completed epochs, which a lagging node without state
     /// sync cannot fetch again.
     CompletedEpochPruning,
@@ -103,6 +105,8 @@ pub struct ModeLivenessInput {
     pub congestion_liveness_safe: bool,
     /// Whether no channel cut outlasts GST.
     pub channel_cut_liveness_safe: bool,
+    /// Whether the fault profile lifts every fault family before GST.
+    pub fault_profile_liveness_safe: bool,
     /// Whether Marshal prunes completed epochs.
     pub prune_completed_epochs: bool,
 }
@@ -117,8 +121,9 @@ pub struct ModeLivenessInput {
 /// 6. an aggressive heterogeneous plan;
 /// 7. congestion that outlasts GST;
 /// 8. a channel cut that outlasts GST;
-/// 9. pruned completed epochs;
-/// 10. a `Vote` handoff, run-wide or on some honest engine, under a
+/// 9. a fault profile that outlasts GST;
+/// 10. pruned completed epochs;
+/// 11. a `Vote` handoff, run-wide or on some honest engine, under a
 ///     scheduled non-cyclic elector with at least one fault.
 ///
 /// Every other run is checked. A dynamic elector never pipelines handoffs.
@@ -143,6 +148,8 @@ pub const fn evaluate(input: ModeLivenessInput) -> LivenessDecision {
         SafetyOnlyReason::PersistentCongestion
     } else if !input.channel_cut_liveness_safe {
         SafetyOnlyReason::PersistentChannelCut
+    } else if !input.fault_profile_liveness_safe {
+        SafetyOnlyReason::PersistentFaultProfile
     } else if input.prune_completed_epochs {
         SafetyOnlyReason::CompletedEpochPruning
     } else if (matches!(input.handoff, Handoff::Vote(())) || input.any_honest_votes_early)
@@ -186,13 +193,14 @@ mod tests {
             hetero_liveness_safe: true,
             congestion_liveness_safe: true,
             channel_cut_liveness_safe: true,
+            fault_profile_liveness_safe: true,
             prune_completed_epochs: false,
         }
     }
 
-    /// Each rule of rules 1 to 9 with the change to a checked run that
+    /// Each rule of rules 1 to 10 with the change to a checked run that
     /// triggers it, in precedence order.
-    const RULES: [(SafetyOnlyReason, fn(&mut ModeLivenessInput)); 9] = [
+    const RULES: [(SafetyOnlyReason, fn(&mut ModeLivenessInput)); 10] = [
         (SafetyOnlyReason::InvalidConfiguration, |m| {
             m.configuration_valid = false
         }),
@@ -215,12 +223,15 @@ mod tests {
         (SafetyOnlyReason::PersistentChannelCut, |m| {
             m.channel_cut_liveness_safe = false
         }),
+        (SafetyOnlyReason::PersistentFaultProfile, |m| {
+            m.fault_profile_liveness_safe = false
+        }),
         (SafetyOnlyReason::CompletedEpochPruning, |m| {
             m.prune_completed_epochs = true
         }),
     ];
 
-    /// Rule 10's trigger on a checked run: a `Vote` handoff under a
+    /// Rule 11's trigger on a checked run: a `Vote` handoff under a
     /// scheduled non-cyclic elector with one fault.
     fn early_vote_unsafe(m: &mut ModeLivenessInput) {
         m.handoff = Handoff::Vote(());
@@ -274,7 +285,7 @@ mod tests {
         }
     }
 
-    /// Rule 10 needs an early vote, a scheduled non-cyclic elector and a
+    /// Rule 11 needs an early vote, a scheduled non-cyclic elector and a
     /// fault: a `Vote` handoff run-wide or on one honest engine counts, and
     /// dropping any one of the three leaves the run checked. A cyclic or a
     /// dynamic elector keeps every early-vote run checked.

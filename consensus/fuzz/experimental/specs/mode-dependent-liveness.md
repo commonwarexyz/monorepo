@@ -47,7 +47,7 @@ This design specifies:
 
 ### Non-goals
 - No changes to production crates (`consensus/src/`).
-- **Do NOT** check liveness for `Handoff::Vote` under a scheduled non-cyclic elector with a fault (Section 10.1, rule 10): `Handoff::Vote` trusts the outgoing leader not to equivocate and can legally time out an incoming term if the outgoing leader stalls or if a needed voter's admission window does not reach the early vote (`consensus/src/lib.rs`, `Handoff::Vote`), and such an elector does not bound how many terms that costs.
+- **Do NOT** check liveness for `Handoff::Vote` under a scheduled non-cyclic elector with a fault (Section 10.1, rule 11): `Handoff::Vote` trusts the outgoing leader not to equivocate and can legally time out an incoming term if the outgoing leader stalls or if a needed voter's admission window does not reach the early vote (`consensus/src/lib.rs`, `Handoff::Vote`), and such an elector does not bound how many terms that costs.
 - **Do NOT** enable liveness for `ApplicationChoice::Faulty` on the disrupter targets, non-zero `HeightOffset` (block-dissemination forged-height runs), or forged Ring operations (`workload.safety_only()` / `workload.excused()`).
 - **Do NOT** alter `MAX_REQUIRED = 19` (`BLOCKS_PER_EPOCH = 20`), the `post_gst_measurement` epoch-ceiling exclusion, the headroom early heal, or the `rollback.rs` / `gray.rs` pinned input layouts.
 - **Do NOT** enable blanket `TwinsRole::Mutator` liveness without passing the Part 2 zero-false-alarm study.
@@ -60,7 +60,7 @@ This design specifies:
 
 | File | Symbol | Change |
 |---|---|---|
-| `consensus/fuzz/experimental/core/src/mode_liveness.rs`, `consensus/fuzz/experimental/core/src/lib.rs` | `SafetyOnlyReason`, `LivenessDecision`, `ElectorKind`, `ModeLivenessInput`, `evaluate`, the `mod` line | The shared table (Section 10.1) and its unit tests: every reason, the precedence of every pair of rules, the three conditions of rule 10, and term length and lookahead deciding nothing. |
+| `consensus/fuzz/experimental/core/src/mode_liveness.rs`, `consensus/fuzz/experimental/core/src/lib.rs` | `SafetyOnlyReason`, `LivenessDecision`, `ElectorKind`, `ModeLivenessInput`, `evaluate`, the `mod` line | The shared table (Section 10.1) and its unit tests: every reason, the precedence of every pair of rules, the three conditions of rule 11, and term length and lookahead deciding nothing. |
 | `consensus/fuzz/experimental/simplex/src/lib.rs` | `elector_kind`, `standard_liveness`, `should_bound_standard_liveness_for`, `should_bound_standard_liveness`, `standard_faults`; tests `elector_kinds_follow_the_elector_mode`, `standard_liveness_follows_the_shared_table` | The Simplex Standard decision goes through the table with the scheme's elector kind (`Dynamic` when `elector::Mode::early` is `None`, else `Cyclic`); `standard_faults` uses the scheme's kind, the round-robin-only callers the cyclic one. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/invariants.rs` | `Liveness`, `Liveness::mode`, `Liveness::decide`, `Liveness::sampled` | `Liveness` is the shared table's decision without its reason (`From<LivenessDecision>`). `Liveness::mode` gives a marshal run's modes (`N4F1C3`, `ElectorKind::Cyclic`, every other axis liveness-safe), `Liveness::decide` takes `mode_liveness::evaluate`'s decision, and `Liveness::sampled` returns `Liveness::Checked` for every handoff, `optimistic_views` and `term_length`. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/invariants.rs` | tests `liveness_sampled_matches_protocol_contract`, `liveness_keeps_the_table_decision` | Pure unit tests: every handoff x term length `1..=4` x lookahead `0..=term_length + 2` is checked; a rejecting application, a forged workload, a persistent channel cut, an aggressive plan or pruning makes a `Vote` run safety-only. |
@@ -340,8 +340,9 @@ Simplex Standard (`simplex/src/lib.rs`, `should_bound_standard_liveness_for`, `s
 | 6 | an aggressive heterogeneous plan (`HeteroPlan`) | `AggressiveHetero` |
 | 7 | congestion past GST (Simplex `CongestionPlan`) | `PersistentCongestion` |
 | 8 | a channel cut past GST (`ChannelCutPlan`, Marshal `channel_cut::is_persistent`) | `PersistentChannelCut` |
-| 9 | Marshal prunes completed epochs | `CompletedEpochPruning` |
-| 10 | a `Vote` handoff, run-wide or on an honest engine, under `ElectorKind::ScheduledNonCyclic` with at least one fault | `EarlyVoteUnsafeElector` |
+| 9 | a fault profile that keeps some fault family past GST (Simplex `FaultProfilePlan`) | `PersistentFaultProfile` |
+| 10 | Marshal prunes completed epochs | `CompletedEpochPruning` |
+| 11 | a `Vote` handoff, run-wide or on an honest engine, under `ElectorKind::ScheduledNonCyclic` with at least one fault | `EarlyVoteUnsafeElector` |
 
 Every other run is checked. The term length and the lookahead are inputs of the table and decide nothing.
 
@@ -349,7 +350,7 @@ Every other run is checked. The term length and the lookahead are inputs of the 
 
 - `Cyclic`: a scheduled round robin, shuffled or not; the Byzantine-first-leader elector is round robin after its first term. Every Marshal run and every Simplex scheme but the threshold VRF.
 - `Dynamic`: the elector derives each leader from the certificate that unlocks its view (`elector::Mode::early` is `None`, the threshold VRF's `elector::Random`). Consensus never pipelines its handoffs (`consensus/src/simplex/elector.rs`, `Dynamic`), so no honest node casts an early vote, whatever the handoff. Simplex derives the kind from the scheme's elector mode (`simplex/src/lib.rs`, `elector_kind`).
-- `ScheduledNonCyclic`: a scheduled elector that pipelines handoffs without rotating cyclically. No harness runs one; rule 10 keeps such a run safety-only under `Vote`.
+- `ScheduledNonCyclic`: a scheduled elector that pipelines handoffs without rotating cyclically. No harness runs one; rule 11 keeps such a run safety-only under `Vote`.
 
 A Twins Ring run whose forged operation shows only during the run is decided as checked and excused at its wait (`workload.excused()`). The Twins faulty application acts only inside the scripted prefix (Section 6.2), so a Twins run keeps `accepting_application`.
 

@@ -39,8 +39,9 @@ use commonware_consensus::simplex::mocks::{relay, reporter};
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, Mode, NAMESPACE, NetworkChannels, PublicKeyOf,
     build_validator_with_reporter, channel_cut::ChannelCutPlan, congestion::CongestionPlan,
-    hetero::HeteroPlan, hosts::Cluster, knobs::KnobPlan, print_fuzz_input, simplex::Simplex,
-    single_node_tear::TEAR_TAG, torn_crash::TornCrash, yielding_sync,
+    fault_profile::FaultProfilePlan, hetero::HeteroPlan, hosts::Cluster, knobs::KnobPlan,
+    print_fuzz_input, simplex::Simplex, single_node_tear::TEAR_TAG, torn_crash::TornCrash,
+    yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::Oracle;
@@ -283,21 +284,29 @@ pub(crate) fn run<P: Simplex>(input: FuzzInput) {
     run_with::<P>(input, steps, None);
 }
 
-/// [`run`] with an explicit hard step cap and, when `plans` is set, that plan
-/// armed in place of every drawn one. Returns the auditor state at the end of
-/// the episode. Syncs are suspended as in Chaos, so a crash can land between a
-/// write and its sync and every restart runs the durability check; the scope
-/// is taken here, so the fuzz entry and the controls cannot differ in it.
-/// Every engine runs the chaos settings, so the input's knobs, congestion,
-/// heterogeneous settings and channel cut are cleared and the checks expect
-/// none of them.
-fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
-    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+/// `input` pinned as Chaos pins it ([`runner::pin_input`]), with its knobs,
+/// congestion, heterogeneous settings, channel cut and fault profile cleared:
+/// every engine runs the chaos settings and the hosts apply none of these, so
+/// the checks expect none of them.
+fn hosts_input(mut input: FuzzInput) -> FuzzInput {
     runner::pin_input(&mut input);
     input.knobs = KnobPlan::DEFAULT;
     input.congestion = CongestionPlan::OFF;
     input.hetero = HeteroPlan::DEFAULT;
     input.channel_cut = ChannelCutPlan::OFF;
+    input.fault_profile = FaultProfilePlan::OFF;
+    input
+}
+
+/// [`run`] with an explicit hard step cap and, when `plans` is set, that plan
+/// armed in place of every drawn one. Returns the auditor state at the end of
+/// the episode. Syncs are suspended as in Chaos, so a crash can land between a
+/// write and its sync and every restart runs the durability check; the scope
+/// is taken here, so the fuzz entry and the controls cannot differ in it.
+/// The episode runs `input` as [`hosts_input`] pins it.
+fn run_with<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let input = hosts_input(input);
 
     log::clear();
 
@@ -592,6 +601,22 @@ mod tests {
         let _episode = crate::chaos::episode_held();
         let _ = log::take();
         let _ = run_with::<P>(input, PLANTED_STEPS, Some(CLEAN));
+    }
+
+    /// The control of the cleared fault profile: an input with a persistent
+    /// profile turns the terminal liveness gate off, and the hosts, which apply
+    /// no profile, clear it, so their episode keeps the gate.
+    #[test]
+    fn a_fault_profile_does_not_reach_the_hosts() {
+        use commonware_consensus_fuzz_core::fault_profile::Profile;
+        let mut input = input(7);
+        input.fault_profile = FaultProfilePlan {
+            profile: Profile::PersistentGrayAndClog,
+            seed_salt: 1,
+        };
+        assert!(!runner::checks_liveness(&input));
+        let pinned = hosts_input(input);
+        assert!(pinned.fault_profile.is_mild() && runner::checks_liveness(&pinned));
     }
 
     /// The fuzz entry runs the empty input and a few short random inputs

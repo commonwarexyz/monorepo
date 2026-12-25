@@ -54,7 +54,12 @@
 //!
 //! A pair hold ([`attach_pairs`]) uses the same receivers without a plan or a
 //! clogger: its owner holds and releases single directed pairs, an origin at
-//! one receiver, for as long as it wants ([`crate::gray_failure`]).
+//! one receiver, for as long as it wants ([`crate::gray_failure`],
+//! [`crate::rollback`]). A run has one hold: a pair hold attached after
+//! [`attach`] or [`prepare`] joins the clog's hold, and every pair hold of the
+//! run shares it. The hold counts the pair holds that hold each pair and
+//! delivers a pair's messages only once none of them holds it.
+//! [`release_all`] lifts the clogs and every pair.
 //!
 //! A run inside [`gated`] holds nothing before its first progress: its clogger
 //! waits until the runner calls [`progressed`], or until the fallback of
@@ -474,6 +479,18 @@ struct Active {
     clogger: Option<Clogger>,
     /// An `Arc<Hold<P>>` for the key type `P` of the run's network.
     hold: Arc<dyn Any + Send + Sync>,
+    /// Lifts everything `hold` holds ([`lift_any`]).
+    lift: Lift,
+}
+
+/// Lifts everything a type-erased `Arc<Hold<P>>` holds ([`lift_any`]).
+type Lift = fn(&(dyn Any + Send + Sync));
+
+/// Lifts everything `hold`, a `Hold<P>`, holds ([`Hold::lift`]).
+fn lift_any<P: Array>(hold: &(dyn Any + Send + Sync)) {
+    if let Some(hold) = hold.downcast_ref::<Hold<P>>() {
+        hold.lift();
+    }
 }
 
 /// The clogger task of the current run.
@@ -493,8 +510,12 @@ struct HoldState<P> {
     send: BTreeSet<P>,
     /// The nodes whose receives are held.
     receive: BTreeSet<P>,
-    /// For each receiver, the origins whose messages to it are held.
-    pairs: BTreeMap<P, BTreeSet<P>>,
+    /// For each held pair, a receiver and an origin, how many pair holds
+    /// hold it; a pair no pair hold holds has no entry.
+    pairs: BTreeMap<(P, P), usize>,
+    /// For each pair hold of the run ([`attach_pairs`]), the pairs it holds,
+    /// each a receiver and an origin.
+    owned: Vec<BTreeSet<(P, P)>>,
     /// One wake channel per wrapped receiver.
     wakers: Vec<mpsc::UnboundedSender<()>>,
     /// For each node, the messages its wrapped receivers have queued and not
@@ -509,6 +530,7 @@ impl<P: Array> Hold<P> {
                 send: BTreeSet::new(),
                 receive: BTreeSet::new(),
                 pairs: BTreeMap::new(),
+                owned: Vec::new(),
                 wakers: Vec::new(),
                 queued: BTreeMap::new(),
             }),
@@ -537,10 +559,27 @@ impl<P: Array> Hold<P> {
     fn holds(state: &HoldState<P>, origin: &P, me: &P) -> bool {
         state.receive.contains(me)
             || state.send.contains(origin)
-            || state
-                .pairs
-                .get(me)
-                .is_some_and(|origins| origins.contains(origin))
+            || (!state.pairs.is_empty() && state.pairs.contains_key(&(me.clone(), origin.clone())))
+    }
+
+    /// Lifts every node's held directions and every pair, also for each pair
+    /// hold, and wakes every wrapped receiver when that changed the hold.
+    fn lift(&self) {
+        let changed = {
+            let state = &mut *self.state.lock();
+            let changed =
+                !(state.send.is_empty() && state.receive.is_empty() && state.pairs.is_empty());
+            state.send.clear();
+            state.receive.clear();
+            state.pairs.clear();
+            for owned in &mut state.owned {
+                owned.clear();
+            }
+            changed
+        };
+        if changed {
+            self.wake_all();
+        }
     }
 
     /// Adds `delta` to the messages queued at `node`, or subtracts it.
@@ -854,8 +893,9 @@ thread_local! {
     /// for [`drain`]. Cleared when an armed plan starts or ends, and by
     /// [`attach`], [`prepare`] and [`settle`], so no later run sees it.
     static RELEASED: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
-    /// The pair hold of the current run, an `Arc<Hold<P>>`.
-    static PAIRS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
+    /// The pair hold of the current run, an `Arc<Hold<P>>`, and its [`Lift`].
+    /// Cleared by [`attach`] and [`prepare`], so no later run sees it.
+    static PAIRS: RefCell<Option<(Arc<dyn Any + Send + Sync>, Lift)>> = const { RefCell::new(None) };
     /// The receivers [`wrap`] returned on this thread, an `Arc<Taps<P>>`.
     static TAPS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
     /// The [`drain`] calls waiting on this thread.
@@ -917,27 +957,39 @@ pub fn capacity<R>(capacity: NonZeroUsize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Arms a plan for the life of the guard.
-struct Armed;
+/// Arms a plan for the life of the guard. The guard restores the state of an
+/// enclosing guard when it drops, and a clogged inner run leaves the enclosing
+/// run clogged ([`clogged_run`]), so a plan armed inside another run's (a fault
+/// profile's inside a fault envelope's) does not disarm the outer one.
+struct Armed {
+    armed: Option<ClogPlan>,
+    active: Option<Active>,
+    released: Option<Arc<dyn Any + Send + Sync>>,
+    gate_open: Option<oneshot::Sender<()>>,
+    clogged: bool,
+}
 
 impl Armed {
     fn new(plan: ClogPlan) -> Self {
-        ARMED.set(Some(plan));
-        ACTIVE.set(None);
-        RELEASED.set(None);
-        GATE_OPEN.set(None);
-        CLOGGED.set(false);
-        Self
+        Self {
+            armed: ARMED.replace(Some(plan)),
+            active: ACTIVE.take(),
+            released: RELEASED.take(),
+            gate_open: GATE_OPEN.take(),
+            clogged: CLOGGED.replace(false),
+        }
     }
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        ARMED.set(None);
-        ACTIVE.set(None);
-        RELEASED.set(None);
-        GATE_OPEN.set(None);
-        CLOGGED.set(false);
+        let enclosed = self.armed.is_some();
+        let clogged = CLOGGED.get();
+        ARMED.set(self.armed.take());
+        ACTIVE.set(self.active.take());
+        RELEASED.set(self.released.take());
+        GATE_OPEN.set(self.gate_open.take());
+        CLOGGED.set(self.clogged || (enclosed && clogged));
     }
 }
 
@@ -956,6 +1008,7 @@ impl Drop for Armed {
 /// and [`wrap`] reach. Inside [`gated`], the task first waits for the gate.
 pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
     RELEASED.set(None);
+    PAIRS.set(None);
     let Some(plan) = ARMED.with_borrow(|armed| armed.clone()) else {
         return;
     };
@@ -983,6 +1036,7 @@ pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
     ACTIVE.set(Some(Active {
         clogger: Some(clogger),
         hold,
+        lift: lift_any::<P>,
     }));
 }
 
@@ -997,6 +1051,7 @@ pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
 /// same as without the call.
 pub fn prepare<P: Array>(participants: &[P]) {
     RELEASED.set(None);
+    PAIRS.set(None);
     if !armed() || participants.is_empty() {
         return;
     }
@@ -1004,6 +1059,7 @@ pub fn prepare<P: Array>(participants: &[P]) {
     ACTIVE.set(Some(Active {
         clogger: None,
         hold: Arc::new(Hold::<P>::new()),
+        lift: lift_any::<P>,
     }));
 }
 
@@ -1125,22 +1181,41 @@ pub fn gate_waits() -> bool {
         && GATE_OPEN.with_borrow(|gate| gate.as_ref().is_some_and(|gate| !gate.is_closed()))
 }
 
-/// Stops the clogs of this run at once and releases everything held; a clog
-/// that has not started never starts. Use it at a heal point, after the heal
-/// call. Later registrations get plain receivers. What the released receivers
-/// still queue then leaves paced, as their consumers read it; [`drain`] waits
-/// for it.
+/// Stops the clogs of this run at once and releases everything held, the
+/// pairs of every pair hold ([`attach_pairs`]) included; a clog that has not
+/// started never starts. Use it at a heal point, after the heal call. Later
+/// registrations get plain receivers, or join the pair hold while one is
+/// attached. What the released receivers still queue then leaves paced, as
+/// their consumers read it; [`drain`] waits for it.
 ///
 /// With no clogger it returns at once, with no await point.
 pub async fn release_all() {
-    let Some(Active { clogger, hold }) = ACTIVE.take() else {
-        RELEASED.set(None);
+    let pairs = PAIRS.with_borrow(Clone::clone);
+    let Some(Active {
+        clogger,
+        hold,
+        lift,
+    }) = ACTIVE.take()
+    else {
+        match pairs {
+            Some((hold, lift)) => {
+                lift(&*hold);
+                RELEASED.set(Some(hold));
+            }
+            None => RELEASED.set(None),
+        }
         return;
     };
-    RELEASED.set(Some(hold));
+    RELEASED.set(Some(hold.clone()));
     if let Some(Clogger { stop, handle }) = clogger {
         stop.send_lossy(());
         let _ = handle.await;
+    }
+    lift(&*hold);
+    if let Some((pairs, lift)) = pairs
+        && Arc::as_ptr(&pairs).cast::<u8>() != Arc::as_ptr(&hold).cast::<u8>()
+    {
+        lift(&*pairs);
     }
     GATE_OPEN.set(None);
 }
@@ -1281,79 +1356,98 @@ pub fn pair_hold_attached() -> bool {
     PAIRS.with_borrow(Option::is_some)
 }
 
-/// The pair hold of a run (see [`attach_pairs`]): which origins' messages to
-/// which receivers are held now.
+/// One pair hold of a run (see [`attach_pairs`]): which origins' messages to
+/// which receivers it holds now. Its clones are the same pair hold.
 pub struct PairHold<P: Array> {
     hold: Arc<Hold<P>>,
+    /// Its index in [`HoldState::owned`].
+    owner: usize,
 }
 
 impl<P: Array> Clone for PairHold<P> {
     fn clone(&self) -> Self {
         Self {
             hold: self.hold.clone(),
+            owner: self.owner,
         }
     }
 }
 
 impl<P: Array> PairHold<P> {
     /// Holds exactly the directed pairs of `pairs`, each an origin and a
-    /// receiver, from now on, and wakes every wrapped receiver. A pair that was
-    /// held and is not in `pairs` is released: its receiver delivers what it
-    /// queued from that origin, in arrival order.
+    /// receiver, from now on, and wakes every wrapped receiver. A pair this
+    /// pair hold held and is not in `pairs` is released by it: once no other
+    /// pair hold of the run holds it, its receiver delivers what it queued from
+    /// that origin, in arrival order.
     pub fn hold_only(&self, pairs: impl IntoIterator<Item = (P, P)>) {
+        let wanted: BTreeSet<(P, P)> = pairs
+            .into_iter()
+            .map(|(origin, receiver)| (receiver, origin))
+            .collect();
         {
             let state = &mut *self.hold.state.lock();
-            state.pairs.clear();
-            for (origin, receiver) in pairs {
-                state.pairs.entry(receiver).or_default().insert(origin);
+            let held = std::mem::take(&mut state.owned[self.owner]);
+            for pair in held.difference(&wanted) {
+                if let Some(count) = state.pairs.get_mut(pair) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.pairs.remove(pair);
+                    }
+                }
             }
+            for pair in wanted.difference(&held) {
+                *state.pairs.entry(pair.clone()).or_default() += 1;
+            }
+            state.owned[self.owner] = wanted;
         }
         self.hold.wake_all();
     }
 
-    /// Releases every pair: [`hold_only`](Self::hold_only) with none.
+    /// Releases every pair this pair hold holds: [`hold_only`](Self::hold_only)
+    /// with none.
     pub fn release(&self) {
         self.hold_only(std::iter::empty());
     }
 
-    /// The pairs held now, each an origin and a receiver.
+    /// The pairs that any pair hold of the run holds now, each an origin and a
+    /// receiver.
     pub fn held(&self) -> Vec<(P, P)> {
         let state = self.hold.state.lock();
         state
             .pairs
-            .iter()
-            .flat_map(|(receiver, origins)| {
-                origins
-                    .iter()
-                    .map(move |origin| (origin.clone(), receiver.clone()))
-            })
+            .keys()
+            .map(|(receiver, origin)| (origin.clone(), receiver.clone()))
             .collect()
     }
 }
 
-/// Starts the pair hold of this run, which every later [`wrap`] on this thread
-/// joins, with nothing held, and clears [`held_messages`]. Call it before the
-/// network builder registers the receivers it must reach. It creates no task
-/// and no context, and draws nothing from the runtime.
+/// Starts a pair hold of this run, holding nothing, and clears
+/// [`held_messages`]. Every later [`wrap`] on this thread joins the run's hold.
+/// Call it after the network builder's [`attach`] or [`prepare`] and before it
+/// registers the receivers it must reach. It creates no task and no context,
+/// and draws nothing from the runtime.
 ///
-/// A pair hold does not combine with a clog: a run that attached a clog plan
-/// wraps its receivers in the clog's hold only.
-///
-/// # Panics
-///
-/// Panics if this run attached a clog plan.
+/// A run has one hold: the pair hold joins the hold of the clogs while
+/// [`attach`] or [`prepare`] has one, else the hold an earlier pair hold of
+/// the run started, else a new one. Each pair hold keeps its own pairs, so one
+/// releasing a pair does not release it for another.
 pub fn attach_pairs<P: Array>() -> PairHold<P> {
-    assert!(
-        !clogged_run(),
-        "a pair hold does not combine with a clog plan"
-    );
-    let hold = Arc::new(Hold::<P>::new());
-    PAIRS.set(Some(hold.clone()));
+    let shared = ACTIVE
+        .with_borrow(|active| active.as_ref().map(|active| active.hold.clone()))
+        .or_else(|| PAIRS.with_borrow(|pairs| pairs.as_ref().map(|(hold, _)| hold.clone())))
+        .and_then(|hold| hold.downcast::<Hold<P>>().ok());
+    let hold = shared.unwrap_or_else(|| Arc::new(Hold::<P>::new()));
+    PAIRS.set(Some((hold.clone(), lift_any::<P>)));
     HELD.set(0);
-    PairHold { hold }
+    let owner = {
+        let state = &mut *hold.state.lock();
+        state.owned.push(BTreeSet::new());
+        state.owned.len() - 1
+    };
+    PairHold { hold, owner }
 }
 
-/// Ends the pair hold of this run: later registrations get plain receivers.
+/// Ends the pair holds of this run: later registrations get plain receivers.
 /// Receivers wrapped before keep its hold.
 pub fn detach_pairs() {
     PAIRS.set(None);
@@ -1509,7 +1603,7 @@ fn wrap_any<P: Array, R: commonware_p2p::Receiver<Name = P>>(
 ) -> Receiver<P, R> {
     let hold = ACTIVE
         .with_borrow(|active| active.as_ref().map(|active| active.hold.clone()))
-        .or_else(|| PAIRS.with_borrow(Clone::clone));
+        .or_else(|| PAIRS.with_borrow(|pairs| pairs.as_ref().map(|(hold, _)| hold.clone())));
     let now = now_of(context);
     match hold.and_then(|hold| hold.downcast::<Hold<P>>().ok()) {
         Some(hold) => {
@@ -2320,6 +2414,95 @@ pub(crate) mod tests {
         armed_on(plan, LINK, f);
     }
 
+    /// The clogs and the pair holds of a gray failure and of a rollback share
+    /// one hold: a pair both pair holds hold stays held until both release it,
+    /// one releasing its pairs keeps the other's and the clogs, and
+    /// [`release_all`] lifts the clogs and every pair. A pair hold that holds a
+    /// pair again after the release holds it.
+    #[test]
+    fn clogs_and_pair_holds_share_one_hold() {
+        use crate::{
+            gray_failure::{self, Direction, GrayFailurePlan, GrayKind, Pattern, StartTrigger},
+            rollback::{self, RollbackPlan},
+        };
+        let gray = GrayFailurePlan {
+            nodes: PEERS,
+            victim: 2,
+            kind: GrayKind::Hold,
+            direction: Direction::Inbound,
+            peer_mask: 1,
+            start: StartTrigger::Genesis,
+            pattern: Pattern::Continuous,
+        };
+        let rollback = RollbackPlan {
+            nodes: PEERS,
+            term_offset: 1,
+            peer: 0,
+            cut: false,
+            isolate_peer: false,
+            crash: true,
+            stage_delay: Duration::ZERO,
+            down: Duration::ZERO,
+        };
+        let plan = ClogPlan::new(vec![clog(3, Dir::Receive, 0, 2)]);
+        gray_failure::run(gray, || {
+            rollback::run(rollback, || {
+                Clogged { inner: (), plan }.run(|()| {
+                    deterministic::Runner::seeded(1).start(|context| async move {
+                        let mut world = World::with(context, LINK, |context, peers| {
+                            attach(context, peers);
+                            gray_failure::attach::<Key>();
+                            rollback::attach::<Key>();
+                        })
+                        .await;
+                        let gray = gray_failure::pair_hold::<Key>().expect("a gray pair hold");
+                        let rollback = rollback::pair_hold::<Key>().expect("a rollback pair hold");
+                        let peers = world.peers.clone();
+                        let pair = |origin: usize, receiver: usize| {
+                            (peers[origin].clone(), peers[receiver].clone())
+                        };
+                        gray.hold_only([pair(0, 1), pair(0, 2)]);
+                        rollback.hold_only([pair(0, 2), pair(1, 2)]);
+                        world.sleep_to(SECOND / 4).await;
+                        world.send(0, 1, b"a");
+                        world.send(0, 2, b"b");
+                        world.send(1, 2, b"c");
+                        world.send(0, 3, b"d");
+                        for to in 1..PEERS {
+                            assert_eq!(world.recv_until(to, SECOND / 2).await, None);
+                        }
+
+                        // The gray failure releases its pairs: 0 -> 1 opens,
+                        // and the rollback still holds 0 -> 2.
+                        gray.release();
+                        assert_eq!(world.recv(1).await, Some((0, b"a".to_vec())));
+                        // The rollback keeps 0 -> 2 and releases 1 -> 2.
+                        rollback.hold_only([pair(0, 2)]);
+                        assert_eq!(world.recv(2).await, Some((1, b"c".to_vec())));
+                        let quiet = world.now() + SECOND / 4;
+                        assert_eq!(world.recv_until(2, quiet).await, None);
+                        assert_eq!(world.recv_until(3, quiet).await, None);
+                        assert_eq!(gray.held(), vec![pair(0, 2)]);
+
+                        // The release lifts the clog on 3 and the last pair.
+                        release_all().await;
+                        assert_eq!(world.recv(2).await, Some((0, b"b".to_vec())));
+                        assert_eq!(world.recv(3).await, Some((0, b"d".to_vec())));
+                        assert!(gray.held().is_empty());
+
+                        // A pair hold holds again after the release.
+                        gray.hold_only([pair(0, 1)]);
+                        world.send(0, 1, b"e");
+                        let quiet = world.now() + SECOND / 2;
+                        assert_eq!(world.recv_until(1, quiet).await, None);
+                        gray.release();
+                        assert_eq!(world.recv(1).await, Some((0, b"e".to_vec())));
+                    });
+                })
+            })
+        });
+    }
+
     /// `draw_some` gives every non-empty input a plan, both kinds among them,
     /// and the empty input none; `draw` still gives half the inputs none.
     #[test]
@@ -2597,7 +2780,7 @@ pub(crate) mod tests {
                 let hold: Arc<dyn Any + Send + Sync> = Arc::new(Hold::<Key>::new());
                 if held {
                     RELEASED.set(Some(hold.clone()));
-                    PAIRS.set(Some(hold));
+                    PAIRS.set(Some((hold, lift_any::<Key>)));
                 }
                 let (feed, rx) = mpsc::unbounded_channel();
                 let mut receiver = wrap_any(&context, &node, Feed(rx, NZUsize!(1)));
@@ -2623,6 +2806,28 @@ pub(crate) mod tests {
                 RELEASED.set(None);
             });
         }
+    }
+
+    /// A plan armed inside an empty one's run, as a fault profile's inside a
+    /// fault envelope's: the inner run counts as clogged, the outer run stays
+    /// clogged after it, with its own empty plan armed again, and nothing is
+    /// left after the outer run.
+    #[test]
+    fn a_nested_run_leaves_the_outer_run_clogged() {
+        let peers = keys(PEERS);
+        let plan = ClogPlan::new(vec![clog(0, Dir::Receive, 0, 2)]);
+        Clogged::new((), ClogPlan::new(Vec::new())).run(|()| {
+            assert!(!super::armed() && !clogged_run());
+            Clogged::new((), plan).run(|()| {
+                assert!(super::armed());
+                prepare(&peers);
+                assert!(clogged_run());
+            });
+            assert!(!super::armed() && clogged_run());
+            assert!(ARMED.with_borrow(Option::is_some));
+            assert!(ACTIVE.with_borrow(Option::is_none));
+        });
+        assert!(!clogged_run() && ARMED.with_borrow(Option::is_none));
     }
 
     /// A released hold lasts until a new hold starts, [`settle`] runs or the

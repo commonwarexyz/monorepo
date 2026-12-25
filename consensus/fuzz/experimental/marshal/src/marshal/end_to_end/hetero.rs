@@ -474,6 +474,10 @@ mod tests {
         use commonware_consensus_fuzz_core::{
             block_relay, clog, disrupter,
             fault_envelope::{AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
+            fault_profile::{
+                FAULT_PROFILE_TAG, FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG,
+                FP_SLOW_TAG,
+            },
             gray_failure, rollback, simplex, single_node_tear, sizes, slow,
         };
         // The tags of the marshal crash plan and of the stale multi-epoch
@@ -481,9 +485,14 @@ mod tests {
         const CRASH_PLAN_TAG: u8 = 0xc5;
         const STALE_TAG: u8 = 0x3d;
         use super::super::coding_disrupter::EXTENDED_POISON_MASK;
-        let mut others: BTreeSet<u8> = (0x10..=0x22).collect();
+        let mut others: BTreeSet<u8> = (0x10..=FAULT_PROFILE_TAG).collect();
         others.extend([
             0x00,
+            FP_CLOG_TAG,
+            FP_SLOW_TAG,
+            FP_GRAY_TAG,
+            FP_ROLLBACK_TAG,
+            FP_CUT_TAG,
             AXES_TAG,
             CLOG_TAG,
             SLOW_TAG,

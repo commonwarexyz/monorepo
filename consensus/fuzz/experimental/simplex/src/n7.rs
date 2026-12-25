@@ -22,7 +22,7 @@ use std::num::NonZeroUsize;
 pub const N7_MAX_REQUIRED_CONTAINERS: u64 = 16;
 
 /// A seven-node audited Simplex input: the config extensions of
-/// [`catalog::N7Audit`] (21 bytes), then the runtime tape.
+/// [`catalog::N7Audit`] (23 bytes), then the runtime tape.
 ///
 /// Its profile ([`commonware_consensus_fuzz_core::extensions::StandardN7`])
 /// draws at most [`N7_MAX_REQUIRED_CONTAINERS`] containers, `N7F2C5` (two
@@ -128,6 +128,7 @@ mod tests {
         BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE,
         MIN_REQUIRED_CONTAINERS, N4F0C4, N4F1C3, N5F1C4, N6F1C5, N7F0C7, N7F1C6, N7F2C5, N7F5C2,
         ReporterWiring,
+        fault_profile::{FaultProfilePlan, Profile},
         utils::{Partition, SetPartition},
     };
 
@@ -163,6 +164,8 @@ mod tests {
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         }
     }
 
@@ -331,6 +334,21 @@ mod tests {
         audit(quiet);
         // Rejected certification of the Byzantine-led view 3.
         fuzz_audit_with::<P>(input(N7F2C5, Partition::Connected, 4), true);
+    }
+
+    /// Audit runs of seven, five and six nodes under the three-family profile
+    /// of clogs, slow links and a gray failure pass every check.
+    #[test]
+    fn a_gray_clog_slow_profile_runs_without_a_violation() {
+        for configuration in [N7F2C5, N5F1C4, N6F1C5] {
+            audit(FuzzInput {
+                fault_profile: FaultProfilePlan {
+                    profile: Profile::GrayClogSlow,
+                    seed_salt: 1,
+                },
+                ..input(configuration, Partition::Connected, 3)
+            });
+        }
     }
 
     #[test]

@@ -55,6 +55,9 @@ pub enum Fault {
     /// A cut drops messages of single role channels of the validator
     /// ([`crate::channel_cut`]).
     ChannelCut,
+    /// Some of the validator's links are held, slowed or lossy
+    /// ([`crate::gray_failure`]).
+    Gray,
 }
 
 impl fmt::Display for Fault {
@@ -67,6 +70,7 @@ impl fmt::Display for Fault {
             Self::Partitioned => "partitioned",
             Self::Congested => "congested",
             Self::ChannelCut => "channel_cut",
+            Self::Gray => "gray",
         })
     }
 }

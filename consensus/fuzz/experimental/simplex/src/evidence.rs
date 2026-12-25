@@ -1595,6 +1595,7 @@ fn base(input: &FuzzInput) -> BaseInput {
         hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
         channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
         storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+        fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(),
     }
 }
 

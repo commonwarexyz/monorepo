@@ -119,8 +119,8 @@ impl Liveness {
     /// robin (the block-dissemination elector is one after its first term),
     /// every honest engine at the run's handoff, an always-accepting
     /// application, no forged workload, no withheld block, default knobs,
-    /// homogeneous settings, no congestion or channel cut past GST and no
-    /// pruning. A runner changes the axes it samples.
+    /// homogeneous settings, no congestion, channel cut or fault profile past
+    /// GST and no pruning. A runner changes the axes it samples.
     pub(crate) fn mode(
         handoff: Handoff<()>,
         optimistic_views: ViewDelta,
@@ -141,6 +141,7 @@ impl Liveness {
             hetero_liveness_safe: true,
             congestion_liveness_safe: true,
             channel_cut_liveness_safe: true,
+            fault_profile_liveness_safe: true,
             prune_completed_epochs: false,
         }
     }
