@@ -149,7 +149,8 @@ pub mod labels {
         pub const CERTIFY_CANCEL: &str = "mode_certify_cancel";
         /// A block is withheld from one recipient.
         pub const WITHHOLD_ACTIVE: &str = "mode_withhold_active";
-        /// The run draws fuzzed store and buffer sizes.
+        /// A size plan with a fuzzed store or buffer size is armed for the
+        /// run ([`crate::sizes::arm`]).
         pub const SIZES_ARMED: &str = "mode_sizes_armed";
         pub const REPORTING_NON_SOLO: &str = "mode_reporting_non_solo";
         /// Every correct validator rejects certification of one view.
@@ -309,8 +310,9 @@ pub mod labels {
 /// Records the modes and the fault plans that `input` carries, for a run under
 /// the effective term length `term_length`, once per run: after the runner
 /// armed its per-request handoff answers ([`block_relay::per_request_armed`])
-/// and fixed every field it pins. `reject_cert` says whether every correct
-/// validator rejects certification of one view.
+/// and its size plan ([`crate::sizes::current`]) and fixed every field it
+/// pins. `reject_cert` says whether every correct validator rejects
+/// certification of one view.
 ///
 /// The fault plans of the wrappers around the input (clogs, slow links,
 /// crashes) are not in it; their runners record them.
@@ -344,7 +346,7 @@ pub fn record_fuzz_input_modes(input: &FuzzInput, term_length: TermLength, rejec
     if matches!(input.block_filter, BlockFilterChoice::DropRecipient { .. }) {
         record(mode::WITHHOLD_ACTIVE);
     }
-    if input.sizes_enable && !input.runtime_tape().is_empty() {
+    if crate::sizes::current() != crate::sizes::Sizes::default() {
         record(mode::SIZES_ARMED);
     }
     if input.reporting != ReporterWiring::Solo {
@@ -757,13 +759,14 @@ pub mod audit {
     use std::{
         collections::BTreeMap,
         fs,
-        io::{self, Write},
+        io::{self, Read, Write},
         panic,
         path::{Path, PathBuf},
         process::ExitCode,
     };
 
-    /// The largest corpus file an audit reads; it skips a larger one.
+    /// The largest corpus file an audit reads. A corpus with a larger file
+    /// is refused before any input is read, so no report leaves a file out.
     pub const MAX_FILE_BYTES: u64 = 1 << 20;
 
     /// The command line.
@@ -774,7 +777,8 @@ pub mod audit {
     pub const EXIT_OK: i32 = 0;
     /// The exit code of `--check-gate` when a required label was not reached.
     pub const EXIT_GATE: i32 = 1;
-    /// The exit code of a bad command line or an unreadable corpus.
+    /// The exit code of a bad command line, or of a corpus the audit cannot
+    /// read in full.
     pub const EXIT_USAGE: i32 = 2;
 
     /// How an audit reads each input.
@@ -848,6 +852,15 @@ pub mod audit {
             files.truncate(limit);
         }
         Ok(files.into_iter().map(|name| dir.join(name)).collect())
+    }
+
+    /// The bytes of `file`, `None` when it holds more than [`MAX_FILE_BYTES`].
+    fn read_bounded(file: &Path) -> io::Result<Option<Vec<u8>>> {
+        let mut data = Vec::new();
+        fs::File::open(file)?
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut data)?;
+        Ok((data.len() as u64 <= MAX_FILE_BYTES).then_some(data))
     }
 
     /// A parsed command line.
@@ -962,23 +975,26 @@ pub mod audit {
             Ok(files) => files,
             Err(error) => return usage(err, &format!("{}: {error}", corpus.display())),
         };
-        let mut report = CampaignReport::new(target.profile.target);
-        for file in files {
-            match fs::metadata(&file) {
-                Ok(metadata) if metadata.len() > MAX_FILE_BYTES => {
-                    let _ = writeln!(
-                        err,
-                        "reach_audit: skipped {}: {} bytes, above {MAX_FILE_BYTES}",
-                        file.display(),
-                        metadata.len()
-                    );
-                    continue;
-                }
+        let too_large = |err: &mut dyn Write, file: &Path| {
+            let _ = writeln!(
+                err,
+                "reach_audit: {} is above the {MAX_FILE_BYTES}-byte limit; the audit reads every file or none",
+                file.display()
+            );
+            EXIT_USAGE
+        };
+        for file in &files {
+            match fs::metadata(file) {
+                Ok(metadata) if metadata.len() > MAX_FILE_BYTES => return too_large(err, file),
                 Ok(_) => {}
                 Err(error) => return usage(err, &format!("{}: {error}", file.display())),
             }
-            let data = match fs::read(&file) {
-                Ok(data) => data,
+        }
+        let mut report = CampaignReport::new(target.profile.target);
+        for file in files {
+            let data = match read_bounded(&file) {
+                Ok(Some(data)) => data,
+                Ok(None) => return too_large(err, &file),
                 Err(error) => return usage(err, &format!("{}: {error}", file.display())),
             };
             let counts =
@@ -1198,15 +1214,6 @@ mod tests {
                 vec![],
                 vec![mode::WITHHOLD_ACTIVE],
             ),
-            (|i| i.sizes_enable = true, vec![], vec![]),
-            (
-                |i| {
-                    i.sizes_enable = true;
-                    i.tape = vec![1; 8];
-                },
-                vec![],
-                vec![mode::SIZES_ARMED],
-            ),
             (
                 |i| i.reporting = ReporterWiring::SecondSlot,
                 vec![],
@@ -1322,6 +1329,26 @@ mod tests {
             expected.extend(added);
             assert_eq!(modes(&input, false), expected, "case {index}");
         }
+    }
+
+    /// The size label follows the plan armed on the thread, not the input's
+    /// `sizes_enable`: a run that arms no plan, or one whose sizes all keep
+    /// their defaults, records none.
+    #[test]
+    fn the_size_label_follows_the_armed_plan() {
+        let mut input = base();
+        input.sizes_enable = true;
+        input.tape = vec![1; 8];
+        assert_eq!(modes(&input, false), BASE.into_iter().collect());
+        let unarmed = crate::sizes::arm(&[]);
+        assert_eq!(modes(&input, false), BASE.into_iter().collect());
+        drop(unarmed);
+        let forced = crate::sizes::force(crate::sizes::Sizes::SMALLEST);
+        let mut expected: BTreeSet<&str> = BASE.into_iter().collect();
+        expected.insert(labels::mode::SIZES_ARMED);
+        assert_eq!(modes(&input, false), expected);
+        drop(forced);
+        assert_eq!(modes(&input, false), BASE.into_iter().collect());
     }
 
     /// The labels that need state outside the input: the rejected view and
@@ -1459,7 +1486,9 @@ mod tests {
         input.storage_io = StorageIoExt { raw: [6, 0] }.resolve();
         input.channel_cut = cut(4, true);
         input.partition = Partition::Static(SetPartition::n4(1));
+        let sizes = crate::sizes::force(crate::sizes::Sizes::SMALLEST);
         reached.extend(modes(&input, true));
+        drop(sizes);
         let guard = block_relay::arm_per_request_forced(&[1; 8]);
         input.handoff = Handoff::Vote(());
         input.forwarding = ForwardPolicy::SilentLeader;
@@ -1872,6 +1901,26 @@ mod tests {
             }));
             assert!(result.is_err());
             assert!(String::from_utf8(err).unwrap().contains("boom panicked"));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A corpus with a file above the limit gives no report: the audit
+        /// reads every file or none, so a gate never passes without one.
+        #[test]
+        fn a_file_above_the_limit_refuses_the_corpus() {
+            let limit = usize::try_from(audit::MAX_FILE_BYTES).unwrap();
+            let large = vec![1u8; limit + 1];
+            let at_limit = vec![1u8; limit];
+            let dir = corpus("large", &[("a", &[1]), ("b", &large)]);
+            let path = dir.to_str().unwrap();
+            let (code, out, err) = run(&["--target", "fake", "--corpus", path, "--check-gate"]);
+            assert_eq!(code, audit::EXIT_USAGE);
+            assert_eq!(out, "");
+            assert!(err.contains("above the 1048576-byte limit"), "{err}");
+            fs::write(dir.join("b"), &at_limit).unwrap();
+            let (code, out, _) = run(&["--target", "fake", "--corpus", path, "--check-gate"]);
+            assert_eq!(code, audit::EXIT_OK, "{out}");
+            assert!(out.contains("runs: 2\n"), "{out}");
             fs::remove_dir_all(&dir).unwrap();
         }
 

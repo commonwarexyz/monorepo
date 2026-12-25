@@ -1,15 +1,16 @@
-//! The targets of the Simplex `reach_audit` tool (`examples/simplex_reach_audit.rs`,
-//! [`reach::audit`]): the required labels of each target, the decoder that
-//! records the labels its runner records before the run, and the entry that
-//! runs it.
+//! The targets of the Simplex `reach_audit` tool
+//! (`examples/simplex_reach_audit.rs`,
+//! [`commonware_consensus_fuzz_core::reach::audit`]): the required labels of
+//! each target, the decoder that records the labels its runner records before
+//! the run, and the entry that runs it.
 //!
 //! A decoded input goes through what its entry and runner do before they
 //! record its modes: the fault wrapper of its plan slot ([`clogged`],
-//! [`slowed`], [`compound::run`] over [`enveloped`]), the rejected
-//! certification of the audit ([`crate::arm_reject_cert`]), the pinned fields
-//! of a chaos episode ([`chaos::runner::pin_input`]) and the per-request
-//! handoff answers ([`crate::arm_per_request`]). Then it records them with the
-//! runner's own recorder ([`crate::record_run_modes`]).
+//! [`slowed`], or the compound preparation `compound::run` over
+//! [`enveloped`]), the rejected certification of the audit
+//! (`arm_reject_cert`), the pinned fields of a chaos episode (`pin_input`), the
+//! per-request handoff answers (`arm_per_request`) and the size plan. Then it
+//! records them with the runner's own recorder (`record_run_modes`).
 
 use crate::{
     Chaos, CodeCoverage, FuzzInput, N7AuditInput, SimplexCertificateMock,
@@ -27,6 +28,7 @@ use commonware_consensus_fuzz_core::{
         labels::{fault, mode, oracle},
     },
     simplex::Simplex,
+    sizes,
 };
 
 /// The decode-time labels of the seven-node audit target.
@@ -135,12 +137,21 @@ const COMPOUND_DECODE: &[&str] = &[
     fault::SLOW_ACTIVE,
 ];
 
-/// The runtime labels of the standard, clog, slow-link and compound targets.
+/// The runtime labels of the standard and compound targets.
 const STANDARD_EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
     oracle::LIVENESS_CHECKED,
     oracle::LIVENESS_SAFETY_ONLY,
     PROGRESS_GAPS_JUDGED,
+];
+
+/// The runtime labels of the clog and slow-link targets: those of
+/// [`STANDARD_EXECUTE`] but the progress-gap check, which a clogged or slowed
+/// run skips.
+const FAULT_WRAPPED_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    oracle::LIVENESS_SAFETY_ONLY,
 ];
 
 /// The decode-time labels of the chaos target.
@@ -162,7 +173,13 @@ const CHAOS_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECK
 /// its per-request handoff answers armed as its runner arms them.
 fn record_standard<P: Simplex>(input: &FuzzInput) {
     let _per_request = crate::arm_per_request(input);
+    let _sizes = arm_sizes(input);
     crate::record_run_modes(input, P::effective_term_length(input.term_length));
+}
+
+/// The size plan a runner without a continuation arms for `input`.
+fn arm_sizes(input: &FuzzInput) -> Option<sizes::SizesGuard> {
+    input.sizes_enable.then(|| sizes::arm(input.runtime_tape()))
 }
 
 /// The decode-time labels of a standard input. Both certificate mocks the
@@ -208,6 +225,7 @@ fn decode_chaos(data: &[u8]) {
     if let Some(input) = decode_input::<ChaosInput>(data) {
         let mut input = input.into_fuzz_input();
         chaos::runner::pin_input(&mut input);
+        let _sizes = arm_sizes(&input);
         crate::record_run_modes(
             &input,
             SimplexCertificateMock::effective_term_length(input.term_length),
@@ -250,7 +268,7 @@ pub const TARGETS: [Target; 6] = [
             target: "exp_simplex_cert_mock_clog",
             prefix_len: Some(ClogInput::PREFIX_LEN),
             decode_required: CLOG_DECODE,
-            execute_required: STANDARD_EXECUTE,
+            execute_required: FAULT_WRAPPED_EXECUTE,
         },
         decode: decode_clog,
         execute: |data| {
@@ -264,7 +282,7 @@ pub const TARGETS: [Target; 6] = [
             target: "exp_simplex_cert_mock_slow",
             prefix_len: Some(SlowInput::PREFIX_LEN),
             decode_required: SLOW_DECODE,
-            execute_required: STANDARD_EXECUTE,
+            execute_required: FAULT_WRAPPED_EXECUTE,
         },
         decode: decode_slow,
         execute: |data| {
@@ -689,6 +707,49 @@ mod tests {
         assert_eq!(code, audit::EXIT_GATE);
         assert!(out.contains("\"missing\":[\"mode_n5\","), "{out}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A chaos episode cuts only the three P2P channels, so no chaos input
+    /// records a cut of the block relay, also where its extension selects one.
+    #[test]
+    fn the_chaos_decoder_records_no_block_relay_cut() {
+        let name = "exp_simplex_cert_mock_chaos";
+        let inputs = batch(name);
+        assert!(
+            inputs.iter().any(|data| {
+                decode_input::<ChaosInput>(data)
+                    .expect("decodes")
+                    .into_fuzz_input()
+                    .channel_cut
+                    .cuts_block_relay()
+            }),
+            "the batch selects a block-relay cut"
+        );
+        let report = decode_report(target(name), &inputs);
+        assert!(report.runs_reached.contains_key(fault::CHANNEL_CUT_TEMP));
+        assert!(
+            !report
+                .runs_reached
+                .contains_key(fault::CHANNEL_CUT_BLOCK_RELAY)
+        );
+    }
+
+    /// Every profiled entry restarts the counts of its run, so a run's labels
+    /// never carry over to the next input on the thread.
+    #[test]
+    fn every_entry_starts_its_own_counts() {
+        const STALE: &str = "stale_label_of_an_earlier_run";
+        for target in &TARGETS {
+            commonware_consensus_fuzz_core::reach::reset();
+            commonware_consensus_fuzz_core::reach::record(STALE);
+            (target.execute)(&[]);
+            assert_eq!(
+                commonware_consensus_fuzz_core::reach::count(STALE),
+                0,
+                "{}",
+                target.profile.target
+            );
+        }
     }
 
     /// The labels a runner records before its run are those decode mode

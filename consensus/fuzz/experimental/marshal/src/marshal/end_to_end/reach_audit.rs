@@ -1,14 +1,14 @@
-//! The targets of the marshal `reach_audit` tool (`examples/marshal_reach_audit.rs`,
-//! [`reach::audit`]): the required labels of each target, the decoder that
-//! records the labels its runner records before the run, and the entry that
-//! runs it.
+//! The targets of the marshal `reach_audit` tool
+//! (`examples/marshal_reach_audit.rs`,
+//! [`commonware_consensus_fuzz_core::reach::audit`]): the required labels of
+//! each target, the decoder that records the labels its runner records before
+//! the run, and the entry that runs it.
 //!
 //! These targets decode with `Unstructured`, so they have no fixed prefix
-//! (`prefix_len: None`). A decoded input records its modes
-//! ([`modes::record_marshal_disrupter_modes`],
-//! [`modes::record_marshal_twins_modes`]) and the fault plans its compound
-//! preparation arms ([`compound::run`], [`compound::run_with`]), with the
-//! recorder in place of the run.
+//! (`prefix_len: None`). A decoded input records its modes and the fault plans
+//! its compound preparation arms, with the runners' own recorders
+//! (`record_marshal_disrupter_modes`, `record_marshal_twins_modes`,
+//! `record_armed_faults`) in place of the run.
 
 use super::{
     compound,
@@ -446,6 +446,24 @@ mod tests {
         assert_eq!(code, audit::EXIT_GATE);
         assert!(out.contains("short inputs: n/a\n"), "{out}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every profiled entry restarts the counts of its run, so a run's labels
+    /// never carry over to the next input on the thread.
+    #[test]
+    fn every_entry_starts_its_own_counts() {
+        const STALE: &str = "stale_label_of_an_earlier_run";
+        for target in &TARGETS {
+            commonware_consensus_fuzz_core::reach::reset();
+            commonware_consensus_fuzz_core::reach::record(STALE);
+            (target.execute)(&[0]);
+            assert_eq!(
+                commonware_consensus_fuzz_core::reach::count(STALE),
+                0,
+                "{}",
+                target.profile.target
+            );
+        }
     }
 
     /// The labels a runner records before its run are those decode mode

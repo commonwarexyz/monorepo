@@ -14,4 +14,8 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(not(feature = "mocks"))]
-fn main() {}
+fn main() -> std::process::ExitCode {
+    use commonware_consensus_fuzz_core::reach::audit::EXIT_USAGE;
+    eprintln!("reach_audit: the targets need the `mocks` feature");
+    std::process::ExitCode::from(u8::try_from(EXIT_USAGE).unwrap_or(u8::MAX))
+}

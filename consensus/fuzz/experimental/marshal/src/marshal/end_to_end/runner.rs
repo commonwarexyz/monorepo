@@ -2361,6 +2361,8 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = reach::RunLog::start();
     coding_disrupter::reset_records();
     coding_disrupter::reset_burst_stats();
     coding_stack::reset_encode_ledger();

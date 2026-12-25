@@ -2228,7 +2228,6 @@ fn run_standard_once<P: simplex::Simplex>(
 ) -> Option<RunAudit> {
     let schedule = fault_schedule(&input, hook.is_some());
     let _per_request = arm_per_request(&input);
-    record_run_modes(&input, P::effective_term_length(input.term_length));
     // The engines take a stall timeout drawn per input, and every run without
     // a continuation whose input enables the fuzzed sizes a size plan.
     let _stall = hook.is_none().then(|| {
@@ -2238,6 +2237,7 @@ fn run_standard_once<P: simplex::Simplex>(
         )
     });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
+    record_run_modes(&input, P::effective_term_length(input.term_length));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -2865,7 +2865,6 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
 ) -> AuditRun {
     let schedule = fault_schedule(&input, hook.is_some());
     let _per_request = arm_per_request(&input);
-    record_run_modes(&input, P::effective_term_length(input.term_length));
     // The engines take a stall timeout drawn per input, and a size plan when
     // the input enables the fuzzed sizes.
     let _stall = hook.is_none().then(|| {
@@ -2875,6 +2874,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         )
     });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
+    record_run_modes(&input, P::effective_term_length(input.term_length));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(

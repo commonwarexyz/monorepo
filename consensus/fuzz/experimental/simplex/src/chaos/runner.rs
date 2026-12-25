@@ -1099,14 +1099,16 @@ pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) 
 
 /// Pins what every Chaos episode runs, in one runtime or on hosts, whatever the
 /// input decoded: four honest validators, fully connected at setup, every node
-/// certifying. The schedule owns every fault, and certify slack is mandatory
-/// because a sampled non-certifier plus one killed node would be a guaranteed
-/// stall.
+/// certifying, and the channel cut on the three P2P channels
+/// ([`ChannelCutPlan::for_p2p_only`]). The schedule owns every fault, and
+/// certify slack is mandatory because a sampled non-certifier plus one killed
+/// node would be a guaranteed stall.
 pub(crate) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
     input.configuration = N4F0C4;
     input.partition = Partition::Connected;
     input.degraded_network = false;
     input.certify = CertifyChoice::Always;
+    input.channel_cut = input.channel_cut.for_p2p_only();
 }
 
 /// [`run`] with an explicit hard step cap, returning the runtime's auditor
@@ -1119,7 +1121,6 @@ fn run_with<P: Simplex>(
     steps: usize,
 ) -> String {
     pin_input(&mut input);
-    crate::record_run_modes(&input, P::effective_term_length(input.term_length));
 
     log::clear();
 
@@ -1136,6 +1137,7 @@ fn run_with<P: Simplex>(
     let _sizes = input
         .sizes_enable
         .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
+    crate::record_run_modes(&input, P::effective_term_length(input.term_length));
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::new(&input);
 

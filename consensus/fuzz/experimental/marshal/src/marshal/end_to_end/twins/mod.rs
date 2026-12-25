@@ -1222,6 +1222,8 @@ where
         eprintln!("[marshal-twins] selected stack: {stack_label}");
     }
     let probe_input: Arc<str> = format!("{:?}", MarshalTwinsInputDebug(&input)).into();
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = reach::RunLog::start();
     modes::record_marshal_twins_modes(&input);
     modes::record_armed_faults();
     let rng = FuzzRng::new(entropy.clone());
