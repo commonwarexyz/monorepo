@@ -109,8 +109,10 @@ mod tests {
         let record = || record_marshal_disrupter_modes(&input);
         let disrupter = labels_of(record);
         assert!(disrupter.contains(labels::mode::F1), "{disrupter:?}");
+        // The short input fills its strategy selector from a `FuzzRng` over
+        // the byte XOR the disrupter extension's tag: the header scope.
         assert!(
-            disrupter.contains(labels::mode::STRATEGY_ANY),
+            disrupter.contains(labels::mode::STRATEGY_HEADER),
             "{disrupter:?}"
         );
         let gray = GrayFailurePlan::draw(&mut FuzzRng::new(vec![0; 8]), 4);
