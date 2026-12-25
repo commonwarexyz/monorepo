@@ -40,7 +40,8 @@ use super::{
     MAX_TERM_LENGTH, NUM_IDENTITIES, PublicKey, Scheme,
     app::Block,
     backend::Any,
-    input::{MAX_RAW_BYTES, PruneControls, tape},
+    framing::{ConfigExtension, FramedInner, FramedInput, framed_arbitrary},
+    input::{PruneControls, PruneExt},
     invariants::EngineObservations,
     liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, WaitResult},
     marshal::{Marshal, Standard},
@@ -49,7 +50,6 @@ use super::{
     stack::{PipelineConfig, SimplexConfig, round_robin, start_simplex},
     trace_oracle, yielding_sync,
 };
-use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{DecodeExt as _, Encode as _};
@@ -149,9 +149,72 @@ pub struct StatefulMultiEpochFuzzInput {
     /// without them checks I16 when it does not prune.
     pub network_faults: bool,
     /// Byte tape seeding the deterministic runtime, the restart schedule and
-    /// the pipeline configuration: the whole input.
+    /// the pipeline configuration.
     pub raw_bytes: Vec<u8>,
 }
+
+/// The run shape of a multi-epoch input (2 bytes).
+///
+/// Byte 0: `restarts` (bits 0..=1), `term_length - 1` (bits 2..=3),
+/// `network_faults` (bit 4) and `post_boundary_blocks - 1`, bits 5..=7 modulo
+/// `epoch_length`. Byte 1, modulo 9: `epoch_length - MIN_EPOCH_LENGTH` is its
+/// remainder by 3 and `boundaries - 1` its quotient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MultiEpochExt {
+    pub(crate) epoch_length: u8,
+    pub(crate) boundaries: u8,
+    pub(crate) post_boundary_blocks: u8,
+    pub(crate) term_length: TermLength,
+    pub(crate) restarts: u8,
+    pub(crate) network_faults: bool,
+}
+
+/// The epoch lengths a run may draw.
+const EPOCH_LENGTHS: u8 = MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH + 1;
+
+// The bit widths of `MultiEpochExt` hold exactly these ranges.
+const _: () = {
+    assert!(MAX_RESTARTS == 3);
+    assert!(MAX_TERM_LENGTH == 4);
+    assert!(MAX_EPOCH_LENGTH <= 8);
+    assert!(EPOCH_LENGTHS * MAX_BOUNDARIES == 9);
+};
+
+impl ConfigExtension for MultiEpochExt {
+    const LEN: usize = 2;
+    const FALLBACK_TAG: u8 = 0x37;
+
+    fn mild_default() -> Self {
+        Self::decode(&[0; Self::LEN])
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let (b0, b1) = (bytes[0], bytes[1]);
+        let shape = b1 % (EPOCH_LENGTHS * MAX_BOUNDARIES);
+        let epoch_length = MIN_EPOCH_LENGTH + shape % EPOCH_LENGTHS;
+        Self {
+            epoch_length,
+            boundaries: 1 + shape / EPOCH_LENGTHS,
+            post_boundary_blocks: 1 + (b0 >> 5) % epoch_length,
+            term_length: TermLength::new(NZU32!(u32::from((b0 >> 2) & 0x03) + 1)),
+            restarts: b0 & 0x03,
+            network_faults: b0 & 0x10 != 0,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        let term = (self.term_length.get().saturating_sub(1) as u8) & 0x03;
+        out[0] = (self.restarts & 0x03)
+            | (term << 2)
+            | (u8::from(self.network_faults) << 4)
+            | ((self.post_boundary_blocks.saturating_sub(1) & 0x07) << 5);
+        out[1] = self.epoch_length.saturating_sub(MIN_EPOCH_LENGTH)
+            + EPOCH_LENGTHS * self.boundaries.saturating_sub(1);
+    }
+}
+
+/// The extensions of the multi-epoch input (4 bytes).
+pub(crate) type MultiEpochLayout = (MultiEpochExt, PruneExt<true>);
 
 impl StatefulMultiEpochFuzzInput {
     /// The height every node must apply.
@@ -220,56 +283,60 @@ impl fmt::Debug for StatefulMultiEpochFuzzInput {
     }
 }
 
-impl Arbitrary<'_> for StatefulMultiEpochFuzzInput {
-    /// The knobs come first, packed into two bytes so that every one-byte
-    /// input already varies the faults: the first byte picks `epoch_length`,
-    /// `boundaries`, `restarts`, whether to prune and `network_faults`; the
-    /// second picks `post_boundary_blocks` and `term_length`. Each knob is at
-    /// its smallest on exhausted bytes, so the empty input runs two heights per
-    /// epoch across one boundary to height 2, single-view terms, no restart, no
-    /// pruning and no network fault. The prune controls follow when pruning is
-    /// on. The tape is the whole input, so short inputs still seed different
-    /// schedules.
-    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let whole = u
-            .peek_bytes(u.len().min(MAX_RAW_BYTES))
-            .unwrap_or_default()
-            .to_vec();
-        let mut shape = u32::from(u.arbitrary::<u8>()?);
-        let mut pace = u32::from(u.arbitrary::<u8>()?);
-        let digit = |byte: &mut u32, radix: u32| {
-            let value = *byte % radix;
-            *byte /= radix;
-            value
-        };
-        let lengths = u32::from(MAX_EPOCH_LENGTH - MIN_EPOCH_LENGTH) + 1;
-        let epoch_length = MIN_EPOCH_LENGTH + narrow(digit(&mut shape, lengths));
-        let boundaries = 1 + narrow(digit(&mut shape, u32::from(MAX_BOUNDARIES)));
-        let restarts = narrow(digit(&mut shape, u32::from(MAX_RESTARTS) + 1));
-        let pruned = digit(&mut shape, 2) == 1;
-        let network_faults = digit(&mut shape, 2) == 1;
-        let post_boundary_blocks = 1 + narrow(digit(&mut pace, u32::from(epoch_length)));
-        let term = 1 + digit(&mut pace, MAX_TERM_LENGTH);
-        let term_length = TermLength::new(NZU32!(term));
-        let prune = if pruned { Some(u.arbitrary()?) } else { None };
-        let rest = tape(u)?;
-        Ok(Self {
-            epoch_length,
-            boundaries,
-            post_boundary_blocks,
-            term_length,
-            restarts,
-            prune,
-            network_faults,
-            raw_bytes: if whole.is_empty() { rest } else { whole },
-        })
+impl StatefulMultiEpochFuzzInput {
+    /// Decodes `raw` (`MultiEpochLayout`). The target decodes its input
+    /// through [`NetFaults::decode`], whose plan slot follows these
+    /// extensions.
+    pub fn decode(raw: &[u8]) -> Self {
+        Self::from_framed(FramedInput::decode(raw))
+    }
+
+    /// The bytes that decode to this input when its tape has
+    /// `MIN_TAPE_LEN` to `MAX_RAW_BYTES` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        self.clone().into_framed().encode()
     }
 }
 
-/// A packed knob digit, which is below 256.
-fn narrow(digit: u32) -> u8 {
-    u8::try_from(digit).expect("a knob digit fits in a byte")
+impl FramedInner for StatefulMultiEpochFuzzInput {
+    type Config = MultiEpochLayout;
+
+    fn from_framed(framed: FramedInput<Self::Config>) -> Self {
+        let FramedInput {
+            extensions: (shape, prune),
+            tape,
+        } = framed;
+        Self {
+            epoch_length: shape.epoch_length,
+            boundaries: shape.boundaries,
+            post_boundary_blocks: shape.post_boundary_blocks,
+            term_length: shape.term_length,
+            restarts: shape.restarts,
+            prune: prune.prune,
+            network_faults: shape.network_faults,
+            raw_bytes: tape,
+        }
+    }
+
+    fn into_framed(self) -> FramedInput<Self::Config> {
+        FramedInput {
+            extensions: (
+                MultiEpochExt {
+                    epoch_length: self.epoch_length,
+                    boundaries: self.boundaries,
+                    post_boundary_blocks: self.post_boundary_blocks,
+                    term_length: self.term_length,
+                    restarts: self.restarts,
+                    network_faults: self.network_faults,
+                },
+                PruneExt { prune: self.prune },
+            ),
+            tape: self.raw_bytes,
+        }
+    }
 }
+
+framed_arbitrary!(StatefulMultiEpochFuzzInput);
 
 /// The input of `stateful_cert_mock_multi_epoch`: the multi-epoch input with
 /// the clogs and slow links of its run.
@@ -1093,7 +1160,14 @@ pub(super) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::backend::plant::{self, Reported};
+    use crate::stateful::{
+        backend::plant::{self, Reported},
+        framing::{
+            MIN_TAPE_LEN,
+            tests::{Framed, boundary_reach_and_locality, extension_round_trips, framed_contract},
+        },
+        net_faults::tests::plan_slot_contract,
+    };
     use commonware_consensus::{
         simplex::{
             elector::{Config as ElectorConfig, Elector},
@@ -1136,8 +1210,7 @@ mod tests {
     }
 
     fn decode(data: &[u8]) -> StatefulMultiEpochClogFuzzInput {
-        StatefulMultiEpochClogFuzzInput::arbitrary_take_rest(Unstructured::new(data))
-            .expect("every input decodes")
+        StatefulMultiEpochClogFuzzInput::decode(data)
     }
 
     /// `inner` with neither clogs nor slow links.
@@ -1192,14 +1265,59 @@ mod tests {
         );
         assert!(input.clogs.clogs().is_empty());
         assert_eq!(input.slow, SlowPlan::default());
+        assert!(inner.raw_bytes.is_empty());
     }
 
-    /// Two inputs too short to leave a byte past the knobs seed different
-    /// runtime tapes.
+    /// Two inputs too short to reach the tape seed different runtime tapes of
+    /// the shortest length.
     #[test]
     fn short_inputs_seed_different_runtime_tapes() {
-        assert_ne!(decode(&[1]).inner.raw_bytes, decode(&[2]).inner.raw_bytes);
-        assert_eq!(decode(&[]).inner.raw_bytes, vec![0]);
+        let (one, two) = (decode(&[1]).inner.raw_bytes, decode(&[2]).inner.raw_bytes);
+        assert_ne!(one, two);
+        assert_eq!((one.len(), two.len()), (MIN_TAPE_LEN, MIN_TAPE_LEN));
+    }
+
+    /// The bytes of the multi-epoch input's extensions.
+    const CONFIG: usize = 4;
+
+    impl Framed for StatefulMultiEpochFuzzInput {
+        const PREFIX: usize = CONFIG;
+
+        fn decode(raw: &[u8]) -> Self {
+            Self::decode(raw)
+        }
+
+        fn encode_from(&self, _: &[u8]) -> Vec<u8> {
+            self.encode()
+        }
+
+        fn tape(&self) -> Vec<u8> {
+            self.raw_bytes.clone()
+        }
+    }
+
+    #[test]
+    fn the_clogged_input_keeps_the_format_contract() {
+        assert_eq!(FramedInput::<MultiEpochLayout>::PREFIX_LEN, CONFIG);
+        extension_round_trips::<MultiEpochExt>();
+        framed_contract::<StatefulMultiEpochFuzzInput>();
+        framed_contract::<StatefulMultiEpochClogFuzzInput>();
+        boundary_reach_and_locality::<StatefulMultiEpochClogFuzzInput>(&[0..2, 2..4]);
+        plan_slot_contract::<StatefulMultiEpochFuzzInput>();
+    }
+
+    /// Exactly half of the values of the first prune byte (byte 2) give no
+    /// pruning.
+    #[test]
+    fn prune_none_share_is_one_half() {
+        let none = (0..=u8::MAX)
+            .filter(|selector| {
+                let mut raw = [0u8; CONFIG + 16 + MIN_TAPE_LEN];
+                raw[2] = *selector;
+                decode(&raw).inner.prune.is_none()
+            })
+            .count();
+        assert_eq!(none, 128);
     }
 
     /// One-byte inputs reach every restart count, both pruning choices and
@@ -1251,11 +1369,12 @@ mod tests {
         let off = with_network_faults(off);
         assert!(off.clogs.clogs().is_empty());
         assert_eq!(off.slow, SlowPlan::default());
-        // The network-fault digit of the first byte has weight 3 * 3 * 4 * 2.
-        data[0] = 72;
+        // Bit 4 of the first byte is the network-fault knob.
+        data[0] = 0x10;
         let on = decode(&data);
         assert!(on.inner.network_faults);
         let drawn = (on.clogs.clone(), on.slow.clone());
+        assert!(!drawn.0.is_empty() || !drawn.1.is_empty());
         let kept = with_network_faults(on);
         assert_eq!((kept.clogs, kept.slow), drawn);
     }

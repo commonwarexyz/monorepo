@@ -135,10 +135,15 @@ produces, and on whether a block verifies.
   library entry point. Target files MUST contain no harness logic or fuzzing primitives; all such
   code belongs in `glue/fuzz/src/stateful`.
 - **R3 — Architectural conformance.** Every target MUST follow the established fuzz-crate
-  architecture: a thin `#![no_main]` target over library logic, a hand-written `Arbitrary` input
-  with explicit bounded controls followed by a remaining byte tape, deterministic execution driven
-  only by that tape, target-specific safety predicates implemented in the library, and a panicking
-  oracle that identifies the reproducing input.
+  architecture: a thin `#![no_main]` target over library logic, an input in the composable
+  static-extension format (`framing.rs`), deterministic execution driven only by the input's
+  controls and byte tape, target-specific safety predicates implemented in the library, and a
+  panicking oracle that identifies the reproducing input. The format places bounded typed config
+  extensions at fixed offsets from byte 0, with no tag or length on the wire, followed by a byte
+  tape of at most 32 KiB. A short non-empty input completes each region it does not cover from a
+  `FuzzRng` over the input XOR the region's tag, keeping its literal bytes in place, and gets a
+  tape of 8 bytes; the empty input gives every extension its mild default and an empty tape. The
+  probe target places its variable event program between its fixed 3-byte header and its tape.
 - **R4 — Twins topology.** The cluster MUST consist of five engines over four identities: three
   correct, and one virtual faulty identity composed of two engines instantiated from the real
   consensus codebase, sharing one signing key. Twins method is implemented via networking and the stateful application.
@@ -330,11 +335,10 @@ produces, and on whether a block verifies.
   windows beyond the acknowledgement window, or no pruning at all. QMDB retention MUST NOT exceed
   marshal retention, which the actor asserts. The Twins targets do not prune.
 
-  Note on short inputs: in `RestartControls` and `StatefulDbRestartsFuzzInput`, the prune selector
-  sits at the fourth and fifth decoded bytes respectively and decodes an exhausted byte as `0`
-  (pruned), keeping libFuzzer's empty input on aggressive pruning while unpruned I16 runs enter
-  once inputs reach those bytes (`rollback_db` checks I16 on every run and `state_sync` defaults
-  to `prune == None` on short inputs).
+  Pruning is a fixed 2-byte extension whose all-zero value is no pruning. Its first byte gives
+  `prune == None` for 1/4 of its values on the restart, database-adapter, clogged and rollback
+  targets, and for 1/2 on the state-sync and multi-epoch targets. The empty input does not
+  prune.
 - **R25 — Late-joiner state sync.** The state-sync target MUST run three correct identities from
   genesis and start the fourth once they have applied a fuzz-selected number of heights or the
   lead-in cap (`LEAD_IN_TIMEOUT`, 10 s) expires, requesting peer state sync. The joiner MUST
@@ -380,7 +384,7 @@ produces, and on whether a block verifies.
   rollback did not stage is vacuous and is not a failure on its own.
 - **R28 — Clogs and slow links.** The clogged database-adapter target MUST run the
   database-adapter target's run (§7.2) with two time-based environment faults at the channel
-  layer, drawn from its input (§7.7):
+  layer, drawn from the input's 16-byte plan slot (§7.7):
   - clogs, which hold what one node sends or receives for a while and then deliver it in arrival
     order;
   - slow links, which give every directed pair a speed class for the whole run, with short spells
@@ -410,10 +414,9 @@ produces, and on whether a block verifies.
 - **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4, §7.6,
   §7.7, §7.8) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
   seeded by the run's decoded structured knobs followed by its byte tape (each byte XORed with a
-  fixed tag distinct from the rollback plan's tag), keeping every existing structured input layout
-  unchanged while ensuring short inputs whose tape falls back to `[0]` still vary across handoff
-  decisions and optimistic lookahead values. The multi-epoch target's tape is its whole input
-  (§7.8), so its short inputs also seed different runtimes.
+  fixed tag distinct from the rollback plan's tag), so inputs with the same tape still vary across
+  handoff decisions and optimistic lookahead values. Every non-empty input has a tape of at least
+  8 bytes (R3), so short inputs also seed different runtimes.
   - The configuration chooses one handoff decision uniformly from `Handoff::Wait`,
     `Handoff::Stage`, and `Handoff::Vote`, and one optimistic intra-term lookahead
     (`optimistic_views`): zero when `term_length == 1`, and sampled over `0..=term_length + 2`
@@ -479,7 +482,9 @@ The decomposition below is indicative: it records the structure the feature is e
 and is not itself a requirement. The target names in §5.2 are normative (R1, R2).
 
 - `mod.rs` — module wiring; re-exports the input type and the entry function.
-- `input.rs` — the fuzz input type and its hand-written `Arbitrary`.
+- `framing.rs` — the composable static-extension codec of R3: the config and plan extension
+  traits, fixed-offset decoding, the index-aligned short-input fallback, and the `encode` helpers.
+- `input.rs` — the fuzz input types, their config extensions, and their decoders and encoders.
 - `network.rs` — the per-channel split forwarders and routers that realise the twins partition.
 - `stack.rs` — construction of one engine: channels, dissemination, archives, marshal, Stateful,
   QMDB, and the Simplex engine, plus the restart path.
@@ -635,6 +640,10 @@ proposals within the target term are confined to `P` alike.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
 
+Input: `RunBaseExt` and `TwinsExt`, a 5-byte prefix with the tape from byte 5; the
+database-adapter Twins targets put `DatabaseExt` first, a 6-byte prefix with the tape from
+byte 6.
+
 ### 7.2 Restart and database-adapter targets
 
 1. **Setup.** Four correct identities are constructed. The restart target uses its existing
@@ -673,6 +682,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
 
+Input: the restart target reads `RunBaseExt`, `RestartsExt` and `PruneExt`, a 4-byte prefix with
+the tape from byte 4; the database-adapter target puts `DatabaseExt` first, a 5-byte prefix with
+the tape from byte 5.
+
 ### 7.3 Probe target
 
 1. **Setup.** The deterministic network is populated with real source Probe actors attached to real
@@ -684,6 +697,9 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 4. **Measurement.** If a floor is emitted, I7 and I8 are checked against the recorded source state
    and resolving sample. No floor is required when a sufficient valid sample was not collected. I4
    applies throughout.
+
+Input: the 3-byte `ProbeHeaderExt`, an event count at byte 3 (at most 24 events), the events,
+and the tape after them, completed to 8 bytes when fewer remain.
 
 ### 7.4 State-sync target
 
@@ -716,6 +732,8 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    anchor, reads every key the sync brought in.
 5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
    engine, and I13 is checked.
+
+Input: `RunBaseExt`, `StateSyncExt` and `PruneExt`, a 6-byte prefix with the tape from byte 6.
 
 ### 7.5 Database-set target
 
@@ -758,11 +776,14 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    with the crash height's keys absent; it then re-executes the rest of the history and goes on
    with the rewind of step 4.
 
+Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
+
 ### 7.6 Rollback target
 
 1. **Setup.** As in §7.2, with four correct identities over the selected adapter and pruning per
-   the input. The structured controls are drawn as in the database-adapter target, without a
-   restart count. The plan is drawn from the tape with each byte XORed with a fixed tag, so the
+   the input. The structured controls are `DatabaseExt`, `RunBaseExt` and `PruneExt`, a 4-byte
+   prefix with the tape from byte 4: the database-adapter target's, without a restart count. The
+   plan is drawn from the tape with each byte XORed with a fixed tag, so the
    plan and the runtime's seed do not read the bytes alike. The target view `v` is the first
    view of the target term. `L` is the leader the round-robin elector of the run gives `v`.
    `P` is one of the three other identities, and `O1` and `O2` are the other two.
@@ -817,14 +838,16 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
 ### 7.7 Clogged database-adapter target
 
-1. **Setup.** As in §7.2. The input decodes from all of its bytes exactly as the database-adapter
-   target's does, and two plans are drawn beside it from its tail, from disjoint bytes:
-   - the slow plan, from the last 16 bytes;
-   - the clog plan, from the 16 bytes before them.
+1. **Setup.** As in §7.2. The input is the database-adapter target's 5-byte config prefix, then a
+   16-byte plan slot, with the tape from byte 21. The two plans come from disjoint halves of the
+   slot:
+   - the clog plan, from its first 8 bytes;
+   - the slow plan, from its last 8 bytes.
 
-   An input no longer than the database-adapter input's minimum size has neither plan, and one at
-   most 16 bytes longer has no clog plan. So the empty input runs the database-adapter target's
-   baseline, without faults.
+   A mutation of one half moves neither the other plan, the config nor the tape. A short
+   non-empty input completes the slot as every region (R3), so it already draws both plans. The
+   empty input has neither plan and runs the database-adapter target's baseline, without
+   faults.
 2. **Faults.**
    - The clog plan is empty for half of the inputs and otherwise holds one to three clogs. Each
      holds what one node sends, receives, or both, from a start to an end within 10 s of the
@@ -856,16 +879,13 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
 ### 7.8 Multi-epoch target
 
-1. **Setup.** As in §7.2, over the `any` backend, with short epochs. The input decodes its knobs
-   first, packed into two bytes as mixed-radix digits so that every one-byte input already varies
-   the faults, each at its smallest on exhausted bytes. The first byte gives `epoch_length` in
-   `2..=4`, `boundaries` in `1..=3`, `restarts` in `0..=3`, whether to prune, and
-   `network_faults`; the second gives `post_boundary_blocks` in `1..=epoch_length` and
-   `term_length` in `1..=4`. The prune controls follow when pruning is on. The tape is the whole
-   input, capped as every tape is, so short inputs still seed different runtimes; the empty
-   input's tape is `[0]`. The clog and slow plans are drawn beside
-   it from its tail as in §7.7, and a run whose `network_faults` is off runs without them, so
-   unpruned runs with restarts check I16 at a useful rate. The target height is the
+1. **Setup.** As in §7.2, over the `any` backend, with short epochs. The input is the 2-byte
+   `MultiEpochExt`, the 2-byte `PruneExt`, then the 16-byte plan slot of §7.7, with the tape from
+   byte 20. The first byte gives `restarts` in `0..=3`, `term_length` in `1..=4`,
+   `network_faults` (bit 4) and `post_boundary_blocks` in `1..=epoch_length`; the second gives
+   `epoch_length` in `2..=4` and `boundaries` in `1..=3`. Every one-byte input already varies the
+   restarts, the pruning and the network faults. A run whose `network_faults` is off runs without
+   the plans, so unpruned runs with restarts check I16 at a useful rate. The target height is the
    `post_boundary_blocks`-th height of epoch `boundaries` (epoch `e` spans heights
    `e * epoch_length` to `(e + 1) * epoch_length - 1`), so `2..=15`. The empty input runs two
    heights per epoch across one boundary to height 2, with no restart, pruning, clog or slow
