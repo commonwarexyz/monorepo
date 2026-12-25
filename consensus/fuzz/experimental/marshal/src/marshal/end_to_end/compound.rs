@@ -159,7 +159,7 @@ pub(crate) fn run_with<I>(
 }
 
 /// The run of [`run`] or [`run_with`] after its preparation.
-fn run_prepared<I>(
+pub(crate) fn run_prepared<I>(
     envelope: FaultEnvelope<I>,
     crash: Option<Crash>,
     budget: FaultBudget,

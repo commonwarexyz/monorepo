@@ -19,7 +19,7 @@ use commonware_utils::{NZU32, NZU64, NZUsize};
 use std::{fmt, num::NonZeroU64};
 
 /// Largest tape a run consumes.
-const MAX_RAW_BYTES: usize = 32_768;
+pub(crate) const MAX_RAW_BYTES: usize = 32_768;
 
 /// Largest restart schedule a run may draw.
 pub(super) const MAX_RESTARTS: u8 = 3;
