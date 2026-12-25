@@ -59,21 +59,21 @@ pub trait PlanExtension: Sized {
 }
 ```
 
-- **Tuple arity `1..=10`.** A macro implements `FramedInput<(C1, ..., Ck)>` (config extensions only) and `SlottedFramedInput<(C1, ..., Ck), P>` (config extensions followed by one trailing `PlanExtension`) for `k = 1..=10`.
+- **Tuple arity `1..=12`.** A macro implements `FramedInput<(C1, ..., Ck)>` (config extensions only) and `SlottedFramedInput<(C1, ..., Ck), P>` (config extensions followed by one trailing `PlanExtension`) for `k = 1..=12`.
 - **Bit and byte order.** Bit `0` is the LSB (`1 << 0`), bit `7` the MSB (`1 << 7`). Multi-byte integers are little-endian.
-- **Shared `impl Arbitrary for FuzzInput`.** `FuzzInput::arbitrary(u)` delegates to the standard N=4 tuple `FramedInput<(BaseExt<StandardN4>, TermExt, NetworkExt<StandardN4>, StrategyExt, WithholdExt, KnobsExt, CongestionExt)>` (`P = 16 B`). This gives the `&[]` baseline decode that `gray::decode`, `rollback::decode` and the core and Simplex unit tests that call `FuzzInput::arbitrary_take_rest(Unstructured::new(&[]))` rely on.
+- **Shared `impl Arbitrary for FuzzInput`.** `FuzzInput::arbitrary(u)` delegates to the standard N=4 tuple `FramedInput<(BaseExt<StandardN4>, TermExt, NetworkExt<StandardN4>, StrategyExt, WithholdExt, KnobsExt, CongestionExt, FaultProfileExt)>` (`P = 18 B`). This gives the `&[]` baseline decode that `gray::decode`, `rollback::decode` and the core and Simplex unit tests that call `FuzzInput::arbitrary_take_rest(Unstructured::new(&[]))` rely on.
 - **Shared encoder.** `FramedInput::encode(&self) -> Vec<u8>` and `SlottedFramedInput::encode(&self) -> Vec<u8>` serialize every extension in order, followed by the runtime tape. Seed generation and unit tests use them directly, so the encoder and the decoder cannot drift.
 
 ### 2.2 Assembly Order of `.into_fuzz_input()`
 
 Each `ConfigExtension` decodes raw bit-level indices and selectors from its own fixed byte slice, with no cross-extension coupling during wire decoding. Then `.into_fuzz_input()` resolves the derived fields that depend on more than one extension, in this order:
 
-1. **Base and committee.** Resolve `required_containers`, `forwarding`, `sizes_enable`, `mailbox_size` and `reporting` (from `BaseExt`); `term_length`, the raw `optimistic_views` selector and `handoff` (from `TermExt` or `NotarizeOmissionExt`, if present); `configuration`, `partition`, `static_part_seed`, `degraded_draw`, `slow_certifiers`, `certify_mode` and `certify_target` (from `NetworkExt` or `GhostNetExt`, if present; otherwise target defaults); `knobs` (from `KnobsExt`, if present; otherwise `KnobPlan::DEFAULT`); `congestion` (from `CongestionExt`, if present; otherwise `CongestionPlan::OFF`); and `storage_io` (from `StorageIoExt`, if present; otherwise `StorageIoPlan::OFF`). None depends on another extension.
+1. **Base and committee.** Resolve `required_containers`, `forwarding`, `sizes_enable`, `mailbox_size` and `reporting` (from `BaseExt`); `term_length`, the raw `optimistic_views` selector and `handoff` (from `TermExt` or `NotarizeOmissionExt`, if present); `configuration`, `partition`, `static_part_seed`, `degraded_draw`, `slow_certifiers`, `certify_mode` and `certify_target` (from `NetworkExt` or `GhostNetExt`, if present; otherwise target defaults); `knobs` (from `KnobsExt`, if present; otherwise `KnobPlan::DEFAULT`); `congestion` (from `CongestionExt`, if present; otherwise `CongestionPlan::OFF`); `storage_io` (from `StorageIoExt`, if present; otherwise `StorageIoPlan::OFF`); and `fault_profile` (from `FaultProfileExt`, if present; otherwise `FaultProfilePlan::OFF`). None depends on another extension.
 2. **Honest `degraded_victim`.** Resolve `degraded_victim = faults + (raw_victim % correct)` with `configuration` from step 1.
 3. **Strategy (`StrategyExt`, if present).** Resolve `fault_bound = ((required_containers * num) / den).clamp(1, required_containers)` and `fault_rounds` in `[min_f ..= max_f]` (`min_f = MIN_NUMBER_OF_FAULTS.min(fault_bound)`, `MIN_NUMBER_OF_FAULTS = 2`, `max_f = (fault_bound / FAULT_INJECTION_RATIO).max(min_f)`) with `required_containers` from step 1.
 4. **Withholding (`WithholdExt`, if present).** Resolve `withhold_view` (clamped to at least 1, over `fault_bound` from step 3) and `withhold_target = faults + (raw_target % correct)` (with `configuration` from step 1).
 5. **Non-quiet `term == 1` normalization.** If `term_length == 1`, set `optimistic_views = ViewDelta::zero()`: lookahead is unused at term 1.
-6. **Quiet-pair post-coercion, last.** If `NetworkExt` selected the quiet pair, apply the quiet-pair overrides (`core/src/framing.rs`, `FramedInput::into_fuzz_input`): `Connected`, `CertifyChoice::Always`, `BlockFilterChoice::None`, `slow_certifiers = true`, `optimistic_views >= 1`, `required_containers >= 16`, and `Handoff::Vote` at term 1. It leaves `knobs` and `congestion` as drawn.
+6. **Quiet-pair post-coercion, last.** If `NetworkExt` selected the quiet pair, apply the quiet-pair overrides (`core/src/framing.rs`, `FramedInput::into_fuzz_input`): `Connected`, `CertifyChoice::Always`, `BlockFilterChoice::None`, `slow_certifiers = true`, `optimistic_views >= 1`, `required_containers >= 16`, and `Handoff::Vote` at term 1. It leaves `knobs`, `congestion` and `fault_profile` as drawn.
 
 ### 2.3 Passing Target-Specific Values to Runners
 
@@ -111,16 +111,16 @@ Each `ConfigExtension` decodes raw bit-level indices and selectors from its own 
          | Base (2B) | Term (2 B)  | GhostNet (3B) | Ghost (1 B) |TAPE |
          +-----------+-------------+---------------+-------------+-----+
 
-5) exp_simplex_cert_mock_attributable_n7_audit  (P = 17 B; RejectCertExt at byte 10, KnobsExt at 11, CongestionExt at 15)
-   bytes:  0..2       2..4      4..8        8..9      9..10     10..11     11..15    15..17    17..N
-         +----------+---------+-----------+---------+---------+----------+---------+---------+------+
-         | Base<N7> | Term 2B | Net<N7>4B | Strat1B | Wthld1B | RejCrt1B | Knobs4B | Cong 2B | TAPE |
-         +----------+---------+-----------+---------+---------+----------+---------+---------+------+
+5) exp_simplex_cert_mock_attributable_n7_audit  (P = 19 B; RejectCertExt at byte 10, KnobsExt at 11, CongestionExt at 15, FaultProfileExt at 17)
+   bytes:  0..2       2..4      4..8        8..9      9..10     10..11     11..15    15..17    17..19    19..N
+         +----------+---------+-----------+---------+---------+----------+---------+---------+---------+------+
+         | Base<N7> | Term 2B | Net<N7>4B | Strat1B | Wthld1B | RejCrt1B | Knobs4B | Cong 2B | FProf2B | TAPE |
+         +----------+---------+-----------+---------+---------+----------+---------+---------+---------+------+
 
-6) exp_simplex_cert_mock_compound  (P = 32 B; 4 disjoint fault sub-slots)
-   bytes:  0..16 (Base+Term+Net+Strat+Wthld+Knobs+Cong)  16..32 (CompoundExt: 1+5+5+5)  32..N
+6) exp_simplex_cert_mock_compound  (P = 34 B; 4 disjoint fault sub-slots)
+   bytes:  0..18 (Base+Term+Net+Strat+Wthld+Knobs+Cong+FProf)  18..34 (CompoundExt: 1+5+5+5)  34..N
          +----------------------------------------------+----------------------------+------+
-         | Config Extensions (16 B)                     | AX| CLOG | SLOW | THIRD    | TAPE |
+         | Config Extensions (18 B)                     | AX| CLOG | SLOW | THIRD    | TAPE |
          |                                              | 1B|  5B  |  5B  |  5B      |      |
          +----------------------------------------------+----------------------------+------+
 
@@ -135,7 +135,7 @@ Each `ConfigExtension` decodes raw bit-level indices and selectors from its own 
 
 ## 3. Bit-by-Bit Specification of Every Extension
 
-Every `ConfigExtension` maps `0` to its mild or inactive default. Known slack, documented here and not a defect: small modulo biases; unused high bits in `StandardN7` and `LowCapVrfN4` `required_containers`; `certify` bits inactive on `F1`/`F2` runs; the `slow_certifiers` bit unused on the four `fuzz_audit` targets; the high 6 bits of `RejectCertExt`; `reporting` forced to `Solo` on `audit_notarize_omission`; `partition` and `static_part_seed` overridden on `faulty_net`; the `term_length` and `optimistic_views` bits of `TermExt` unused on the three VRF targets; the `sizes_enable` bit unused on `_chaos_hosts` and `_byzzfuzz`, whose runners arm no size plan; bits 6..7 of `KnobsExt` byte 0, and its slot bytes beyond its count or in a `Mild` plan; the bits of `CongestionExt` beyond its mode in an `Off` or `BurstOnly` plan; the bits of `StorageIoExt` beyond its mode in an `Off` plan, its op class in a restart or bit flip plan, its rate in a bit flip plan and its bit select in an I/O error or restart plan.
+Every `ConfigExtension` maps `0` to its mild or inactive default. Known slack, documented here and not a defect: small modulo biases; unused high bits in `StandardN7` and `LowCapVrfN4` `required_containers`; `certify` bits inactive on `F1`/`F2` runs; the `slow_certifiers` bit unused on the four `fuzz_audit` targets; the high 6 bits of `RejectCertExt`; `reporting` forced to `Solo` on `audit_notarize_omission`; `partition` and `static_part_seed` overridden on `faulty_net`; the `term_length` and `optimistic_views` bits of `TermExt` unused on the three VRF targets; the `sizes_enable` bit unused on `_chaos_hosts` and `_byzzfuzz`, whose runners arm no size plan; bits 6..7 of `KnobsExt` byte 0, and its slot bytes beyond its count or in a `Mild` plan; the bits of `CongestionExt` beyond its mode in an `Off` or `BurstOnly` plan; the bits of `StorageIoExt` beyond its mode in an `Off` plan, its op class in a restart or bit flip plan, its rate in a bit flip plan and its bit select in an I/O error or restart plan; the bits of `FaultProfileExt` beyond its mode in a no-profile plan, which of `4..=7` its mode is, and the upper two bits of its profile id in a `PersistentGrayAndClog` plan.
 
 ### 3.1 Config Extension `BaseExt<P: CoreProfile>` (`LEN = 2 B`, `FALLBACK_TAG = 0x10`): in every framed target
 
@@ -169,7 +169,7 @@ The VRF scheme rotates its leader every view (effective term length 1, no lookah
 | `optimistic_views` | Byte 0, `4..=7` (4b) | **Non-quiet runs:** at `term_length == 1` always `0` (step 5 of Section 2.2). Otherwise bit 7 `== 0` (50%) -> `0`; bit 7 `== 1` (50%) -> `1 + (bits_4_6 % (term_length + 2))`. This keeps the whole `[0 ..= term_length + 2]` range of `sample_optimistic_views`, including `3`, `4` and `6` at `term = 5` and all `term +/- 1` values.<br>**Quiet pair:** the quiet-pair coercion runs last (step 6), so `optimistic_views >= 1` and `Handoff::Vote` at term 1 still hold. |
 | `handoff` | Byte 1, `0..=7` (8b) | `0..=85 -> Wait` (33.6%), `86..=170 -> Stage` (33.2%), `171..=255 -> Vote` (33.2%) (`0 -> Wait`). |
 
-### 3.3 Config Extension `NetworkExt<P: CoreProfile>` (`LEN = 4 B`, `FALLBACK_TAG = 0x12`): Standard, VRF audit, N7, audit and the three 32-byte fault targets
+### 3.3 Config Extension `NetworkExt<P: CoreProfile>` (`LEN = 4 B`, `FALLBACK_TAG = 0x12`): Standard, VRF audit, N7, audit and the three 34-byte fault targets
 
 ```text
   Byte 0:     [ partition (2b: 0..1) | degraded_draw (3b: 2..4) | degraded_victim (3b: 5..7) ]
@@ -242,7 +242,7 @@ The VRF scheme rotates its leader every view (effective term length 1, no lookah
   - `&slot[11..16]` (5 B), the third sub-slot: the cut or crash stream when the `THIRD` bit is set.
 
   Mutating bytes inside a sub-slot never changes `axes_mask` or another fault axis. The runner takes `CompoundExt::plans_for(n)` for its committee of `n`: those plans for four validators and for the empty baseline, `Plans::from_slot_for(n, slot)` otherwise, which reads the same sub-slots and draws the slow plan with `SlowPlan::draw_for(n, ..)` (`simplex/src/inputs.rs`, `enveloped`).
-- `RUNTIME_TAPE` starts at `PREFIX_LEN` (byte 20 for `twins_campaign_clog`, byte 32 for `clog`, `slow` and `compound`) and never overlaps the 16-byte plan extension.
+- `RUNTIME_TAPE` starts at `PREFIX_LEN` (byte 20 for `twins_campaign_clog`, byte 34 for `clog`, `slow` and `compound`) and never overlaps the 16-byte plan extension.
 
 ### 3.12 Config Extension `KnobsExt` (`LEN = 4 B`, `FALLBACK_TAG = 0x1e`): the Standard targets, `clog`, `slow`, `compound`, `attributable_n7_audit` and `chaos`
 
@@ -310,8 +310,54 @@ The certification timeout is the leader timeout plus the certification gap, and 
 - **Trigger step.** `0..=7`: the first episode step the plan acts at. Steps count from 1, so `0` and `1` both act from the first step, before the engines' first poll.
 - **Bit select**, of a `Bitflip` plan: the bit toggled in the flipped byte (`1 << select`). The blob, the non-final page and the byte are drawn from the same stream as the rate.
 - **Lossless.** `StorageIoExt` keeps the two raw bytes, so `encode` reproduces them.
-- **Runner.** Only the chaos runner applies a plan (`simplex/src/chaos/storage.rs`, `StorageFaults`). Every engine's storage is `engine_storage`, with `StorageFaultContext` outermost: it fails an armed operation on the victim's partition with `Error::Io` before the operation reaches the suspended syncs or the tear shadow, so a failed write writes nothing and a failed sync fails before its suspension. A write with `WriteOptions::SYNC` is also a sync. A started read draws its failure when its handle is awaited, after the wrapped storage's read completed: an error of that read keeps its cause and injects nothing, and an empty read draws nothing. An `IoError` plan arms from its trigger step on, once: the first failure it draws disarms it (`StorageFaultController::arm_once`), as does the restart plan's, so a victim that swallows or retries that failure meets no second one that would stop it and excuse the first. A failure injected into the running victim must stop its engine: at each step boundary the episode waits up to 1 s (`STOP_WINDOW`) for the engine to return, and fails if it does not. The return spends and disarms the plan, the victim's tasks are aborted, and unless the schedule has it killed it restarts on its durable storage with the durability checks of every restart. An `IoErrorOnRestart` plan turns the victim's first restart from its trigger step on into a faulty one; if a failure was injected, the engine must return within the same window, and the victim then restarts without faults. A `Bitflip` plan flips one bit of a non-final page of one of the victim's closed journal blobs (a blob of at least two pages of `PAGE_SIZE` plus the runtime's `CHECKSUM_SIZE`) at its first crash from its trigger step on; a read of the journal must then fail or replay only records it held before the flip, and the victim stays down, so the terminal liveness gate judges the other validators. Storage recovery truncates a page whose checksum fails, so the flip need not make the replay fail. A plan other than `Off` runs the runtime with caught panics. The victim's crash at a Kill or Reload and its restart each begin a new incarnation of the fault controller. Before the crash the plan stops injecting, and a failure already injected into the running engine must stop it within the stop window first; an `IoError` plan is armed again for the restart. A panic hook lets a panic unwind into the runtime only from the poll of a victim task that received an injected failure, and only the victim's engine return after such a panic in the current incarnation is excused; the victim's crashes and every step boundary fail the episode on any other engine return or panic, and the end of the run (after the terminal liveness gate, the settle window and the honest-block check, and before a liveness failure is reported) fails it on any other panic. The finishing phase injects nothing, and the runtime deadline grows by one stop window and one restart downtime. A plan never makes an episode safety-only: the full safety suite runs for every mode, and the terminal liveness gate runs whenever every other extension of the input is liveness-safe. An aggressive `KnobsExt` plan or persistent `CongestionExt` limits keep the episode safety-only, with or without a storage plan.
+- **Runner.** Only the chaos runner applies a plan (`simplex/src/chaos/storage.rs`, `StorageFaults`). Every engine's storage is `engine_storage`, with `StorageFaultContext` outermost: it fails an armed operation on the victim's partition with `Error::Io` before the operation reaches the suspended syncs or the tear shadow, so a failed write writes nothing and a failed sync fails before its suspension. A write with `WriteOptions::SYNC` is also a sync. A started read draws its failure when its handle is awaited, after the wrapped storage's read completed: an error of that read keeps its cause and injects nothing, and an empty read draws nothing. An `IoError` plan arms from its trigger step on, once: the first failure it draws disarms it (`StorageFaultController::arm_once`), as does the restart plan's, so a victim that swallows or retries that failure meets no second one that would stop it and excuse the first. A failure injected into the running victim must stop its engine: at each step boundary the episode waits up to 1 s (`STOP_WINDOW`) for the engine to return, and fails if it does not. The return spends and disarms the plan, the victim's tasks are aborted, and unless the schedule has it killed it restarts on its durable storage with the durability checks of every restart. An `IoErrorOnRestart` plan turns the victim's first restart from its trigger step on into a faulty one; if a failure was injected, the engine must return within the same window, and the victim then restarts without faults. A `Bitflip` plan flips one bit of a non-final page of one of the victim's closed journal blobs (a blob of at least two pages of `PAGE_SIZE` plus the runtime's `CHECKSUM_SIZE`) at its first crash from its trigger step on; a read of the journal must then fail or replay only records it held before the flip, and the victim stays down, so the terminal liveness gate judges the other validators. Storage recovery truncates a page whose checksum fails, so the flip need not make the replay fail. A plan other than `Off` runs the runtime with caught panics. The victim's crash at a Kill or Reload and its restart each begin a new incarnation of the fault controller. Before the crash the plan stops injecting, and a failure already injected into the running engine must stop it within the stop window first; an `IoError` plan is armed again for the restart. A panic hook lets a panic unwind into the runtime only from the poll of a victim task that received an injected failure, and only the victim's engine return after such a panic in the current incarnation is excused; the victim's crashes and every step boundary fail the episode on any other engine return or panic, and the end of the run (after the terminal liveness gate, the settle window and the honest-block check, and before a liveness failure is reported) fails it on any other panic. The finishing phase injects nothing, and the runtime deadline grows by one stop window and one restart downtime. A plan never makes an episode safety-only: the full safety suite runs for every mode, and the terminal liveness gate runs whenever every other extension of the input is liveness-safe. An aggressive `KnobsExt` plan, persistent `CongestionExt` limits or a persistent `FaultProfileExt` profile keep the episode safety-only, with or without a storage plan.
 - **Reporting.** `StorageIoPlan`'s `Display`, `storage_io=default`, `storage_io=io[ops=read+sync,rate=20%,victim=2,step=3]`, `storage_io=bitflip[victim=1,step=2,bit=3]` or `storage_io=restart_io[rate=50%,victim=0,step=1]`, is printed in the input of the fuzz configuration (`CONSENSUS_FUZZ_LOG`) and with `Panicked with raw_bytes` on a failure; the victim number is the victim select. The chaos decision log records each arm, stop, faulty restart and flip.
+
+### 3.15 Config Extension `FaultProfileExt` (`LEN = 2 B`, `FALLBACK_TAG = 0x23`): the Standard targets, `clog`, `slow`, `compound`, `attributable_n7_audit` and `chaos`
+
+`FaultProfileExt` draws a `FaultProfilePlan` (`core/src/fault_profile.rs`): a compound fault profile, two or three fault families from a fixed table, and a salt for the plans of its families. It is last in every tuple that has it.
+
+```text
+  Byte 0: [ mode (3b: 0..2) | profile id (4b: 3..6) | persistent (1b: 7) ]
+  Byte 1: [ seed salt (8b) ]
+```
+
+- **Mode.** `0..=3` -> no profile (50%; every other bit slack). `4..=7` -> a profile: `PersistentGrayAndClog` when the persistent bit is set and `profile_id & 3 == 3` (6.25% of all inputs), otherwise profile `1 + profile_id % 10` (43.75%). Zero, and the empty input, are no profile.
+- **Families.** Each family states an oracle contract (`OracleContract`): the faults it records in the fault budget (`core/src/fault_budget.rs`), whether the runner lifts it before GST, the runners that apply it and whether it ends a quiet run. Every family lifts its faults before GST and ends a quiet run.
+
+| Family | Budget faults | Runners |
+|---|---|---|
+| `Clog` | `Clogged` | Standard, N7Audit, Chaos |
+| `Slow` | `Slowed` | Standard, N7Audit, Chaos |
+| `GrayFailure` | `Gray` | Standard, N7Audit, Chaos |
+| `Cut` | `Partitioned` | Standard, N7Audit, Chaos |
+| `TornCrash` | `Crashed` | Chaos |
+| `Rollback` | `Partitioned`, `Crashed` | Chaos |
+
+- **Profiles.** A runner applies the profile its table gives for the drawn one (`FaultProfilePlan::on`): the profile itself where the runner is native to it, otherwise the substitute below. Every profile but `PersistentGrayAndClog` lifts every family before GST; that one keeps its gray failure past GST, so its run checks safety only.
+
+| ID | Profile (`Display` name) | Families | Native runners | Substitute elsewhere |
+|---|---|---|---|---|
+| 1 | `gray+clog` | `GrayFailure`, `Clog` | all | - |
+| 2 | `gray+slow` | `GrayFailure`, `Slow` | all | - |
+| 3 | `clog+slow` | `Clog`, `Slow` | all | - |
+| 4 | `gray+clog+slow` | `GrayFailure`, `Clog`, `Slow` | all | - |
+| 5 | `gray+cut` | `GrayFailure`, `Cut` | all | - |
+| 6 | `torn_crash+gray` | `TornCrash`, `GrayFailure` | Chaos | `gray+clog` |
+| 7 | `torn_crash+gray+clog` | `TornCrash`, `GrayFailure`, `Clog` | Chaos | `gray+clog+slow` |
+| 8 | `rollback+slow` | `Rollback`, `Slow` | Chaos | `clog+slow` |
+| 9 | `rollback+clog` | `Rollback`, `Clog` | Chaos | `gray+clog` |
+| 10 | `rollback+gray` | `Rollback`, `GrayFailure` | Chaos | `gray+cut` |
+| 11 | `persistent_gray+clog` | `GrayFailure` (persistent), `Clog` | all | - |
+
+- **Streams.** Each family draws its plan from the runtime tape with byte `i` plus `(i + 1)` times the salt (wrapping) and XOR its tag (`FP_CLOG_TAG = 0x51`, `FP_SLOW_TAG = 0x52`, `FP_GRAY_TAG = 0x53`, `FP_ROLLBACK_TAG = 0x54`, `FP_CUT_TAG = 0x55`), followed by the salt XOR its tag (`FaultProfilePlan::stream`), so every draw depends on the salt from its first byte, a zero salt leaves the tape XOR the tag, and no salt makes one family's stream the tape XOR another constant: the clogs with `ClogPlan::draw_some`, the slow links with `SlowPlan::draw_for(n, ..)`, the gray failure with `GrayFailurePlan::draw_for(.., n, required_containers)` and its victim moved to the honest validator `faults + (victim % correct)`, the cut with `SetPartition::sample_nontrivial(n, ..)`, unconstrained also beside a gray failure (an all-singleton or no-quorum cut can leave the gray failure no linked pair), and the rollback with `RollbackPlan::draw_for(.., n)`.
+- **Admission.** `fault_profile::admit` asks the run's fault budget for the faults each family puts on its validators: temporary until the run's GST, and persistent for the gray failure of `PersistentGrayAndClog`. A family is armed only when every request it makes is granted. It is left out when an outer wrapper of the run applies it (the plan of `clog`, `slow` or `compound`) or when the run cannot take it: slow links, a gray failure or a cut outside 2 to 8 validators, a cut on a network that is not connected, a gray failure with no honest validator, and a rollback outside 4 to 8 validators. `fault_profile::prepare_budget` makes the budget: `f = bounds::max_faults(n)`, the barrier deadline at GST, `SafetyOnly` unless the run checks liveness, and every Byzantine validator persistently faulty. On `compound` the requests go to the budget its fault envelope armed. `fault_profile::run` arms the admitted plans on the thread for the network builders and the runner.
+- **Standard and seven-node runners** (`simplex/src/lib.rs`, `admit_profile`, `run_standard_once`, `run_audited_standard_once_with`). GST is the run's fault duration (`gst_after`). An active profile is a network fault (`has_network_fault`) and ends a quiet run (`checked_as_quiet`); a persistent profile makes the run safety-only (`should_bound_standard_liveness`). An admitted cut is the run's static partition from its fault onset. `start_fault_phase` arms the gray failure after the clogs, the slow links and the congestion (`GrayController::arm_with_degraded`, with the degraded victim and `degraded_link` when degraded links are active, then `gray::start_after_progress` for a plan that waits for progress, which starts it at half the fault phase at the latest), on the victim's pairs the cut leaves linked, and the heal's wait for messages in flight covers the gray failure's slowest link. `end_fault_phase` heals the gray failure and records it in the budget before `progress::heal`, whose heal barrier fails the run, naming the validator and the fault, when a temporary fault of any family was not healed. A persistent gray failure is degraded again after the heal. A run with a gray failure skips the progress-gap check and the honest-term wait, as a clogged or slowed run does (`backlog_free`).
+- **Chaos** (`simplex/src/chaos/runner.rs`, `admit_profile`, `episode`, `rollback_stage`). Every temporary fault heals by the runtime deadline. The network builder applies the clogs, the slow links and the cut, and the slow spells start once it has (`slow::spells`); the gray failure starts with the episode, or, for a plan that waits for progress, once a node reaches it or `GRAY_PROGRESS_DEADLINE` (10 s) has passed. A rollback runs once, before the first step: it stages when a node reaches the trigger view within `STAGE_DEADLINE` (10 s) and is skipped otherwise; once `L` has voted or `STAGE_DEADLINE` has passed, and after the plan's stage delay, `L` crashes through the episode's crash backend (a torn crash) or is kept apart; once every other node has finalized past the target view or `STAGE_DEADLINE` has passed, and after the plan's downtime, `L` restarts if it crashed and rejoins. The runtime deadline grows by those waits, the stage delay, the downtime, a tear's wait and a restart downtime. The torn crashes are the episode's own Kill and Reload. The finishing phase heals the gray failure, records every crash healed and heals the network to the full mesh (`progress::heal`), which opens the budget's measured window when the episode checks liveness; a persistent gray failure is degraded again after that heal. The terminal liveness gate runs when the knobs, the congestion and the profile are all liveness-safe (`checks_liveness`). Chaos on hosts and the omission target apply no profile and clear it (`hosts::hosts_input`, `force_notarize_omission`).
+- **Shared hold.** The clogs and the held pairs of a gray failure or a rollback share one hold of the clog layer (`core/src/clog.rs`), which counts the pair holds per pair, so releasing one leaves another's pairs held; `clog::release_all` lifts every clog and every held pair.
+- **Layered links.** A gray failure's slow or lossy link goes on top of the pair's slow class and spell and, on a Standard run, of the degraded link of the degraded victim's edges until the heal (`GrayController::arm_with_degraded`); a lossy pair delivers only what both links deliver. Opening or healing the pair installs that link back (`gray_failure::link`). A slow spell, a change of an adaptive cut, a rollback's rejoin and a Chaos reconnect on a pair the gray failure degrades keep the degradation (`gray_failure::over`, also in `slow::install`), and the rejoin and the reconnect give a re-added pair its slow link (`slow::link`). A Chaos reconnect re-adds only pairs the static cut links, so the cut lasts until the finishing heal.
+- **Lossless.** `FaultProfileExt` keeps the two raw bytes, so `encode` reproduces them.
+- **Reporting.** `FaultProfilePlan`'s `Display`, `profile=default` or `profile=gray+clog[salt=42]`, is printed in the input of the fuzz configuration (`CONSENSUS_FUZZ_LOG`) and with `Panicked with raw_bytes` on a failure of the Standard, seven-node and chaos targets.
 
 ---
 
@@ -319,7 +365,7 @@ The certification timeout is the leader timeout plus the certification gap, and 
 
 Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and `MIN_TAPE_LEN = 8`.
 
-**Domain-separation tags.** The format's tags are `0x10..=0x1f` and `0x22`, disjoint from every other `u8` tag in `consensus/fuzz/experimental/` (`0x2b..=0xe1`). A unit test checks this against the tag constants of `core`. The tags give domain separation, not independent entropy.
+**Domain-separation tags.** The format's tags are `0x10..=0x1f`, `0x22` and `0x23`, disjoint from every other `u8` tag in `consensus/fuzz/experimental/` (`0x2b..=0xe1`). A unit test checks this against the tag constants of `core`. The tags give domain separation, not independent entropy.
 
 - `0x10..=0x1b`: extension fallback tags (`Base` `0x10`, `Term` `0x11`, `Network` `0x12`, `Strategy` `0x13`, `Withhold` `0x14`, `RejectCert` `0x15`, `NotarizeOmission` `0x16`, `StorageCopy` `0x17`, `FaultPlan` `0x18`, `TwinConfig` `0x19`, `GhostNet` `0x1a`, `Ghost` `0x1b`)
 - `TAPE_PAD_TAG: u8 = 0x1c`
@@ -327,6 +373,7 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 - `KNOBS_TAG: u8 = 0x1e` (the fallback tag of `KnobsExt`)
 - `CONGESTION_TAG: u8 = 0x1f` (the fallback tag of `CongestionExt`)
 - `STORAGE_IO_TAG: u8 = 0x22` (the fallback tag of `StorageIoExt`)
+- `FAULT_PROFILE_TAG: u8 = 0x23` (the fallback tag of `FaultProfileExt`)
 
 ### 4.1 Zero-Baseline Contract
 
@@ -343,9 +390,9 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 
 - For each extension `Ei` at compile-time offset `off..off + Ei::LEN`: pre-fill `[u8; Ei::LEN]` from `FuzzRng(raw ^ Ei::FALLBACK_TAG)`, then overwrite in place every literal byte of `raw` that overlaps `off..off + Ei::LEN`.
 - For `RUNTIME_TAPE`: if `raw.len() < P + 8`, pre-fill `[u8; 8]` from `FuzzRng(raw ^ TAPE_PAD_TAG)` and overwrite `0..raw.len().saturating_sub(P)` in place with the literal bytes `raw[P..]`.
-- **Boundaries.** A unit test (`core/src/framing.rs`, `inputs_at_the_boundaries_reach_every_mode`) checks that inputs of `P - 1`, `P`, `P + 1`, `P + 7` and `P + 8` bytes reach every mode on a representative unwrapped tuple (`n7_audit`, `P = 17`) and a wrapped one (`compound`, `P = 32`).
+- **Boundaries.** A unit test (`core/src/framing.rs`, `inputs_at_the_boundaries_reach_every_mode`) checks that inputs of `P - 1`, `P`, `P + 1`, `P + 7` and `P + 8` bytes reach every mode on a representative unwrapped tuple (`n7_audit`, `P = 19`) and a wrapped one (`compound`, `P = 34`).
 - **Normal inputs (`len >= P + 8`, the steady state with 64-256 B seeds).** No fallback fires; every extension and `RUNTIME_TAPE` are disjoint.
-- **Default FuzzCorp flags.** The framed targets run with the default FuzzCorp and libFuzzer flags (no custom `-len_control`, `-reduce_inputs`, `-max_len` or `prune_perc`). The compact 3-17 B prefixes, 64-256 B starter seeds and the index-aligned fallback handle normal and reduced inputs.
+- **Default FuzzCorp flags.** The framed targets run with the default FuzzCorp and libFuzzer flags (no custom `-len_control`, `-reduce_inputs`, `-max_len` or `prune_perc`). The compact 3-19 B prefixes, 64-256 B starter seeds and the index-aligned fallback handle normal and reduced inputs.
 
 ### 4.3 Mallory Layout and Runner Plumbing (43 B Minimum)
 
@@ -372,7 +419,7 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 46 
 | **Framed** | `exp_simplex_bls12381_vrf_twins_mutator` (1) | `(Base<LowCapVrfN4>, Term, Strategy)` (**5 B**; VRF reads only `handoff` from Term) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_audit_notarize_omission` (1) | `(Base<StandardN4>, NotarizeOmission)` (**3 B**; `victim` 2b -> `fuzz_audit_notarize_omission_with`, `handoff` 6b -> `base.handoff`) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_fast` (1) | `(Base<FastN4>, Term)` (**4 B**) | Unused (Connected) | Byte 0 bit 7 (~25%) | Unwrapped |
-| **Framed** | `exp_simplex_cert_mock_chaos` (`ChaosInput`, 1) | `(Base<StandardN4>, Term, Knobs, Congestion, StorageIo)` (**12 B**; the runner pins configuration, partition and degraded links) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_cert_mock_chaos` (`ChaosInput`, 1) | `(Base<StandardN4>, Term, Knobs, Congestion, StorageIo, FaultProfile)` (**14 B**; the runner pins configuration, partition and degraded links) | Unused | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_chaos_hosts`, `_chaos_twins`, `_byzzfuzz` (3) | `(Base<StandardN4>, Term)` (**4 B**; the runners pin configuration, partition and degraded links) | Unused | Byte 0 bit 7 (~25%) on `_chaos_twins`; unarmed on `_chaos_hosts` and `_byzzfuzz` | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twins_campaign`, `_twins_campaign_hb`, `_twins_campaign_state_cov`, `_twins_campaign_audit`, `_attributable_twins_campaign_audit` (5) | `(Base<StandardN4>, Term)` (**4 B**; TwinsCampaign overrides the network and runs no Disrupter) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twins_mutator`, `_twins_mutator_hb`, `_twins_mutator_state_cov`, `_twins_mutator_audit`, `_shuffled_twins_mutator` (5) | `(Base<StandardN4>, Term, Strategy)` (**5 B**) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
@@ -380,11 +427,11 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 46 
 | **Framed** | `exp_simplex_bls12381_vrf_audit` (1) | `(Base<LowCapVrfN4>, Term, Network<LowCapVrfN4>, Strategy, Withhold)` (**10 B**; VRF reads only `handoff` from Term; no quiet pair, no RejectCert) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_ghost_cluster` (`GhostInput`, 1) | `(Base<StandardN4>, Term, GhostNet[3B], Ghost[1B])` (**8 B**; no Strategy) | `faults + (bits % correct)` | Byte 0 bit 7 (`ghost::run_inner`) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twin_config`, `exp_simplex_cert_mock_twin_terms` (`TwinConfigInput`, 2) | `(Base<StandardN4>, Term, TwinConfig[6B])` (**10 B**; XOR `0xA8`, so zero is the primary) | Unused (Twins) | Byte 0 bit 7 (~25%) | Unwrapped |
-| **Framed** | `exp_simplex_cert_mock`, `_byzantine_first_leader`, `_faulty_net` (note 1), `_hb`, `_state_cov`, `_hb_state_cov` (6) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, Knobs, Congestion)` (**16 B**) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_cert_mock`, `_byzantine_first_leader`, `_faulty_net` (note 1), `_hb`, `_state_cov`, `_hb_state_cov` (6) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, Knobs, Congestion, FaultProfile)` (**18 B**) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_audit`, `_attributable_audit` (2) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, RejectCert)` (**11 B**) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
-| **Framed** | `exp_simplex_cert_mock_attributable_n7_audit` (1) | `(Base<StandardN7>, Term, Network<StandardN7>, Strategy, Withhold, RejectCert, Knobs, Congestion)` (**17 B**) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
+| **Framed** | `exp_simplex_cert_mock_attributable_n7_audit` (1) | `(Base<StandardN7>, Term, Network<StandardN7>, Strategy, Withhold, RejectCert, Knobs, Congestion, FaultProfile)` (**19 B**) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | Unwrapped |
 | **Framed** | `exp_simplex_cert_mock_twins_campaign_clog` (1) | `(Base<StandardN4>, Term, ClogExt[16B])` (**20 B**, tape at byte 20) | Unused (Twins) | Byte 0 bit 7 (~25%) | `ClogExt` -> `Clogged::new` |
-| **Framed** | `exp_simplex_cert_mock_clog`, `_slow`, `_compound` (3) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, Knobs, Congestion, Clog/Slow/CompoundExt[16B])` (**32 B**, tape at byte 32) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | `ClogExt` / `SlowExt` / `CompoundExt` |
+| **Framed** | `exp_simplex_cert_mock_clog`, `_slow`, `_compound` (3) | `(Base<StandardN4>, Term, Network<StandardN4>, Strategy, Withhold, Knobs, Congestion, FaultProfile, Clog/Slow/CompoundExt[16B])` (**34 B**, tape at byte 34) | `faults + (bits % correct)` | Byte 0 bit 7 (~25%) | `ClogExt` / `SlowExt` / `CompoundExt` |
 | **Framed** | `exp_simplex_cert_mock_mallory` (`MalloryFuzzInput`, 1) | `(Base<StandardN4>, Term)` (**4 B**) + unpadded `schedule` (31 B) + padded `entropy` (at least 8 B; min **43 B**) | Unused (pins Connected) | Byte 0 bit 7 (`mallory::runner::run_inner`) | Unwrapped |
 | **Own** | `exp_simplex_cert_mock_floor_audit` (`FloorFuzzInput`, 1) | Own decoder (builds `FuzzInput` directly) | Default `n - 1` | **`sizes_enable = true` set explicitly** in the floor decoder | Unwrapped |
 | **Own** | `exp_simplex_cert_mock_rollback` (`RollbackInput`), `exp_simplex_cert_mock_gray_failure` (`GrayFailureInput`) (2) | Own decoders (they build `FuzzInput` from `&[]`) | Default `n - 1` | **`sizes_enable = true` set explicitly** in `rollback::decode` and `gray::decode` | Own plans |
@@ -392,7 +439,7 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 46 
 | **Own** | **Marshal** (`MarshalDisrupterInput`, Ring, scenarios) and **Glue** (`Stateful`) | Own decoders | N/A | Own | Generic `Clogged` / `Slowed` / `FaultEnvelope` (`PLAN_TAIL_BYTES`) |
 | **Own** | Non-experimental `consensus/fuzz` | Own decoders | N/A | Own | Own |
 
-Note 1, `exp_simplex_cert_mock_faulty_net`: `FaultyNet` forces `Partition::Adaptive` (`simplex/src/lib.rs`, `fuzz`), so `partition`, `static_part_seed` and the degraded fields are unused. The target reads the standard 16 B tuple, not a network extension of its own.
+Note 1, `exp_simplex_cert_mock_faulty_net`: `FaultyNet` forces `Partition::Adaptive` (`simplex/src/lib.rs`, `fuzz`), so `partition`, `static_part_seed` and the degraded fields are unused. The target reads the standard 18 B tuple, not a network extension of its own.
 
 ---
 
@@ -422,5 +469,5 @@ Note 1, `exp_simplex_cert_mock_faulty_net`: `FaultyNet` forces `Partition::Adapt
 - The extension-layout tests of Section 4.1.
 - Zero-baseline fixtures (`&[]`, `&[0; P]`, `&[0; P + 8]`) for unwrapped targets, `TwinConfigInput` (checking `ConfigPlan::PRIMARY_BYTES`), `GhostInput` and all four fault-wrapped targets.
 - Round-trip `encode -> decode` tests for every `ConfigExtension` (including the lossless 6-byte `TwinConfigExt`) and `encode_slot` tests for every `PlanExtension`.
-- A domain-tag test: `0x10..=0x1f` and `0x22` are unique and disjoint from the tag constants of `core`.
+- A domain-tag test: `0x10..=0x1f`, `0x22` and `0x23` are unique and disjoint from the tag constants of `core`.
 - Boundary-reach tests (`P - 1 / P`, `P / P + 1`, `P + 7 / P + 8`) and a test that the 5-byte sub-slots of `Plans::from_slot` reach every fault-plan family.
