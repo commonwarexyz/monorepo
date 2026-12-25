@@ -123,6 +123,13 @@ jobs:
           - fuzz_dir: consensus/fuzz
             partition: "4/4"
           - fuzz_dir: consensus/fuzz/experimental/marshal
+            partition: "1/4"
+          - fuzz_dir: consensus/fuzz/experimental/marshal
+            partition: "2/4"
+          - fuzz_dir: consensus/fuzz/experimental/marshal
+            partition: "3/4"
+          - fuzz_dir: consensus/fuzz/experimental/marshal
+            partition: "4/4"
           - fuzz_dir: consensus/fuzz/experimental/simplex
             features: twins
           - fuzz_dir: consensus/fuzz/experimental/simplex
