@@ -52,6 +52,7 @@ mod golden;
 pub mod gray;
 mod input;
 pub(crate) mod invariants;
+pub mod multi_epoch;
 pub mod poison_tape;
 mod ring;
 pub mod rollback;
@@ -76,6 +77,10 @@ pub use invariants::{
     CORRUPTED_PARENT_VOTE, PREPARE_REUSE, PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT,
     REJECTED_PARENT_VOTE, REJECTED_VIEW_OFFER, SINGLE_CERTIFIER_QUORUM,
     SINGLE_CERTIFIER_TERM_START,
+};
+pub use multi_epoch::{
+    MarshalMultiEpochInput, MultiEpochSimplex, Report as MultiEpochReport,
+    fuzz_marshal_standard_multi_epoch,
 };
 pub use ring::{
     RingDisrupterInput, RingTwinsInput, fuzz_marshal_coding_twins_ring,

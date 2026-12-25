@@ -7,11 +7,15 @@
 //!   label, not on the items;
 //! - a summary taken with a non-empty message pending is the summary after that message is
 //!   committed;
-//! - summaries decode from their encoding, order as their bytes, and format as their hex.
+//! - summaries decode from their encoding, order as their bytes, and format as their hex;
+//! - a transcript over the SIMD BLAKE3 hasher of `commonware-cryptography-blake3`, taking the same
+//!   operations, has the same summaries, forks and noise as the default one over the `blake3`
+//!   crate.
 
 use arbitrary::Arbitrary;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::transcript::{Summary, Transcript, Version};
+use commonware_cryptography_blake3::Blake3 as SimdBlake3;
 use commonware_utils::NZU64;
 use core::num::NonZeroU64;
 use libfuzzer_sys::fuzz_target;
@@ -94,6 +98,34 @@ fn check_noise(transcript: &Transcript, label: &'static [u8], output_size: u8) {
     );
 }
 
+/// Both BLAKE3 hashers key a derived state with the parent summary and absorb the operation tag
+/// first, so the noise of the SIMD transcript must be the reference transcript's, byte for byte
+/// and in integer draws.
+fn check_simd_noise(
+    transcript: &Transcript,
+    simd: &Transcript<SimdBlake3>,
+    label: &'static [u8],
+    output_size: u8,
+) {
+    let mut expected = transcript.noise(label);
+    let mut noise = simd.noise(label);
+    let mut want = vec![0u8; output_size as usize];
+    let mut got = vec![0u8; want.len()];
+    expected.fill(&mut want[..]);
+    noise.fill(&mut got[..]);
+    assert_eq!(got, want, "the SIMD transcript's noise bytes");
+    assert_eq!(
+        noise.next_u32(),
+        expected.next_u32(),
+        "the SIMD transcript's noise word"
+    );
+    assert_eq!(
+        noise.next_u64(),
+        expected.next_u64(),
+        "the SIMD transcript's noise word"
+    );
+}
+
 fn check_summary(summary: &Summary, previous: Option<&Summary>) {
     let encoded = summary.encode();
     assert_eq!(
@@ -118,20 +150,29 @@ fn check_summary(summary: &Summary, previous: Option<&Summary>) {
 fn fuzz(input: FuzzInput) {
     let version = Version::from(input.version);
     let mut transcript = Transcript::new(input.namespace.as_slice(), version);
+    let mut simd = Transcript::<SimdBlake3>::new(input.namespace.as_slice(), version);
+    assert_eq!(
+        simd.summarize(),
+        transcript.summarize(),
+        "the SIMD transcript's namespace"
+    );
     let mut previous: Option<Summary> = None;
 
     for operation in input.operations.into_iter().take(MAX_OPERATIONS) {
         match operation {
             TranscriptOperation::Commit { data } => {
                 let _ = transcript.commit(data.as_slice());
+                simd.commit(data.as_slice());
             }
 
             TranscriptOperation::Append { data } => {
                 transcript.append(data.as_slice());
+                simd.append(data.as_slice());
                 // A summary counts a pending message as committed. An empty append leaves no
                 // message pending, and committing then adds an empty message.
                 let pending = (!data.is_empty()).then(|| transcript.summarize());
                 let _ = transcript.commit(&[] as &[u8]);
+                simd.commit(&[] as &[u8]);
                 if let Some(pending) = pending {
                     assert_eq!(pending, transcript.summarize());
                 }
@@ -140,7 +181,12 @@ fn fuzz(input: FuzzInput) {
             TranscriptOperation::Fork { label_index, data } => {
                 let label = LABELS[label_index as usize % LABELS.len()];
                 let _ = transcript.commit(data.as_slice());
-                let _ = transcript.fork(label);
+                simd.commit(data.as_slice());
+                assert_eq!(
+                    simd.fork(label).summarize(),
+                    transcript.fork(label).summarize(),
+                    "the SIMD transcript's fork"
+                );
             }
 
             TranscriptOperation::Noise {
@@ -148,23 +194,33 @@ fn fuzz(input: FuzzInput) {
                 output_size,
             } => {
                 let _ = transcript.commit(&[] as &[u8]);
+                simd.commit(&[] as &[u8]);
                 let label = LABELS[label_index as usize % LABELS.len()];
                 check_noise(&transcript, label, output_size);
+                check_simd_noise(&transcript, &simd, label, output_size);
             }
 
             TranscriptOperation::Resume => {
                 let _ = transcript.commit(&[] as &[u8]);
+                simd.commit(&[] as &[u8]);
                 let summary = transcript.summarize();
                 transcript = Transcript::resume(summary, version);
+                simd = Transcript::resume(simd.summarize(), version);
             }
 
             TranscriptOperation::Summarize => {
                 let _ = transcript.commit(&[] as &[u8]);
+                simd.commit(&[] as &[u8]);
                 let summary = transcript.summarize();
                 check_summary(&summary, previous.as_ref());
                 previous = Some(summary);
             }
         }
+        assert_eq!(
+            simd.summarize(),
+            transcript.summarize(),
+            "the SIMD transcript's summary"
+        );
     }
 }
 
