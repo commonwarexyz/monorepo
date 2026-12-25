@@ -229,6 +229,16 @@ pub const N4F1C3: Configuration = Configuration::new(4, 1, 3);
 pub const N4F3C1: Configuration = Configuration::new(4, 3, 1);
 /// 4 nodes, 0 faulty, 4 correct (all nodes are correct)
 pub const N4F0C4: Configuration = Configuration::new(4, 0, 4);
+/// 5 nodes, 1 faulty, 4 correct (the most faults 5 nodes tolerate; quorum 4,
+/// above 2f + 1 = 3)
+pub const N5F1C4: Configuration = Configuration::new(5, 1, 4);
+/// 5 nodes, 0 faulty, 5 correct (all nodes are correct)
+pub const N5F0C5: Configuration = Configuration::new(5, 0, 5);
+/// 6 nodes, 1 faulty, 5 correct (the most faults 6 nodes tolerate; quorum 5,
+/// above 2f + 1 = 3)
+pub const N6F1C5: Configuration = Configuration::new(6, 1, 5);
+/// 6 nodes, 0 faulty, 6 correct (all nodes are correct)
+pub const N6F0C6: Configuration = Configuration::new(6, 0, 6);
 /// 7 nodes, 2 faulty, 5 correct (the most faults 7 nodes tolerate; quorum 5)
 pub const N7F2C5: Configuration = Configuration::new(7, 2, 5);
 /// 7 nodes, 1 faulty, 6 correct
