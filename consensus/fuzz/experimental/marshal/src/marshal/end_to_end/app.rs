@@ -17,6 +17,7 @@
 //! standard uses `Context<Digest, K>`, coding uses `Context<Commitment, K>`.
 
 use super::{
+    hetero::PhaseVerifyDelay,
     input::MAX_TWINS_ROUNDS,
     invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
 };
@@ -434,6 +435,8 @@ where
     handoff: Handoff<()>,
     block_contexts: Option<BlockContextRegistry<C>>,
     reporter: Option<DeliveryReporter<B>>,
+    /// The slow verification of this node before GST.
+    phase_delay: Option<PhaseVerifyDelay>,
     _marker: PhantomData<fn() -> S>,
 }
 
@@ -450,6 +453,7 @@ where
             handoff: self.handoff,
             block_contexts: self.block_contexts.clone(),
             reporter: self.reporter.clone(),
+            phase_delay: self.phase_delay.clone(),
             _marker: PhantomData,
         }
     }
@@ -475,6 +479,7 @@ where
             handoff,
             block_contexts: None,
             reporter: None,
+            phase_delay: None,
             _marker: PhantomData,
         }
     }
@@ -492,6 +497,12 @@ where
 
     pub fn with_reporter(mut self, reporter: DeliveryReporter<B>) -> Self {
         self.reporter = Some(reporter);
+        self
+    }
+
+    /// Sleep `phase_delay` before verifying, while it is not lifted.
+    pub(crate) fn with_phase_delay(mut self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        self.phase_delay = phase_delay;
         self
     }
 }
@@ -592,6 +603,9 @@ where
             && consensus.view() == view
         {
             runtime.sleep(delay).await;
+        }
+        if let Some(phase_delay) = &self.phase_delay {
+            phase_delay.wait(&runtime).await;
         }
         // The stream head is the block under verification, followed by the
         // parent the wrapper fetched.
@@ -858,6 +872,11 @@ where
         self.inner = self.inner.with_reporter(reporter);
         self
     }
+
+    pub(crate) fn with_phase_delay(mut self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        self.inner = self.inner.with_phase_delay(phase_delay);
+        self
+    }
 }
 
 impl<C, S, B> Clone for FaultyBlockBuilderApp<C, S, B>
@@ -999,6 +1018,13 @@ where
         match self {
             Self::AlwaysAccept(inner) => Self::AlwaysAccept(inner.with_reporter(reporter)),
             Self::Faulty(inner) => Self::Faulty(inner.with_reporter(reporter)),
+        }
+    }
+
+    pub(crate) fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        match self {
+            Self::AlwaysAccept(inner) => Self::AlwaysAccept(inner.with_phase_delay(phase_delay)),
+            Self::Faulty(inner) => Self::Faulty(inner.with_phase_delay(phase_delay)),
         }
     }
 

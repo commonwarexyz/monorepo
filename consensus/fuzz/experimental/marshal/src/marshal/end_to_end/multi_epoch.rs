@@ -66,6 +66,7 @@ use super::{
     },
     compound, crash,
     finalized_log::FinalizedLog,
+    hetero,
     input::MAX_TWINS_ROUNDS,
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
     runner::{
@@ -75,9 +76,8 @@ use super::{
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
         stack::{
-            DEQUE_SIZE, FETCH_RETRY_DELAY, FETCH_TIMEOUT, TwinsBlockBuilder, genesis_block,
-            register_engine_networks, setup_network, setup_network_links, spawn_acknowledger,
-            stall_state,
+            DEQUE_SIZE, TwinsBlockBuilder, genesis_block, register_engine_networks, setup_network,
+            setup_network_links, spawn_acknowledger, stall_state,
         },
     },
 };
@@ -88,7 +88,7 @@ use commonware_codec::Read;
 use commonware_consensus::{
     Epochable as _, Heightable as _, Reporter, Reporters,
     simplex::{
-        Engine, Floor, SkipBudget, SkipPolicy, config,
+        Engine, Floor, config,
         marshal::{
             Config, Start, Update,
             core::{Actor, Mailbox},
@@ -102,15 +102,17 @@ use commonware_consensus::{
         },
         types::Finalization,
     },
-    types::{Delta, Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
+    types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, SimplexCertificateMock, VIEWS_PER_SECTION, clog, disrupter,
+    BYZANTINE_IDX, EngineSettings, FAULT_PHASE, SimplexCertificateMock, clog, disrupter,
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault, Phase as BudgetPhase},
     fault_envelope::FaultEnvelope,
+    hetero::WindowScale,
     ingress::{self, Sample},
     journaled_votes,
+    knobs::KnobPlan,
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     simplex::Simplex,
@@ -183,8 +185,6 @@ const ARCHIVE_ITEMS_PER_SECTION: NonZeroU64 = NZU64!(2);
 /// How long marshal may take to complete a prune of both finalized stores
 /// after a node asked it to.
 const PRUNE_WINDOW: Duration = Duration::from_secs(10);
-const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
-const CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Reach events: the lowest epoch every honest node entered, by its number.
 const LOWEST_EPOCH: [&str; MAX_EPOCHS as usize + 1] = [
@@ -410,13 +410,13 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
     envelope: FaultEnvelope<MarshalMultiEpochInput>,
 ) -> Report {
     ingress::checked(|| {
-        let (envelope, crash, mut budget) =
+        let (envelope, crash, mut budget, settings) =
             compound::prepare_with(envelope, false, |input| &mut input.base);
         if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
             budget.enter(BudgetPhase::SafetyOnly);
         }
         let mut outcome = None;
-        let compound = compound::run_prepared(envelope, crash, budget, |input| {
+        let compound = compound::run_prepared(envelope, crash, budget, settings, |input| {
             outcome = Some(run_multi_epoch::<P>(input));
         });
         let outcome = outcome.expect("the run returns its outcome");
@@ -431,16 +431,18 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
     })
 }
 
-/// The liveness contract of a run: as the basic disrupter target decides it,
-/// and safety-only when the run prunes completed epochs. Raw marshal has no
-/// state sync, so a node that lags behind a slow link, a cut or ordinary jitter
-/// cannot fetch a height every other node has pruned.
+/// The liveness contract of a run: as the basic disrupter target decides it
+/// under the armed settings, and safety-only when the run prunes completed
+/// epochs. Raw marshal has no state sync, so a node that lags behind a slow
+/// link, a cut or ordinary jitter cannot fetch a height every other node has
+/// pruned.
 fn liveness(input: &MarshalMultiEpochInput) -> Liveness {
     let base = &input.base;
     if base.application == ApplicationChoice::Faulty || input.prune_completed_epochs {
         return Liveness::SafetyOnly;
     }
-    Liveness::sampled(base.handoff, base.optimistic_views, base.term_length)
+    let liveness = Liveness::sampled(base.handoff, base.optimistic_views, base.term_length);
+    hetero::armed().liveness(liveness, base.term_length, hetero::base(base))
 }
 
 /// The boundary deliveries of one marshal: each delivery of the last height of
@@ -1107,14 +1109,23 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             .processed()
             .map_or(Height::zero(), |processed| processed.height().next());
 
+        let config = hetero::armed().node(
+            idx,
+            self.input.base.term_length,
+            hetero::base(&self.input.base),
+        );
         let application = <App<P> as TwinsBlockBuilder<P>>::create(
             self.input.base.application,
             self.faulty_config,
             None,
             self.block_contexts.clone(),
             DeliveryReporter::new(idx, node.application.clone(), None, self.stack.clone()),
-            self.input.base.handoff,
-        );
+            config.handoff,
+        )
+        .with_phase_delay(hetero::verify_delay(
+            idx,
+            config.knobs.certification_timeout(),
+        ));
         let (sender, boundaries) = mpsc::unbounded_channel();
         let boundary = Boundary {
             epocher: self.epocher.clone(),
@@ -1177,8 +1188,9 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             prune: self.input.prune_completed_epochs,
             stack: self.stack.clone(),
             term_length: self.input.base.term_length,
-            optimistic_views: self.input.base.optimistic_views,
-            forwarding: self.input.base.forwarding,
+            optimistic_views: config.optimistic_views,
+            forwarding: config.forwarding,
+            knobs: config.knobs,
             cluster_epoch: self.cluster_epoch.clone(),
         };
         context
@@ -1236,6 +1248,8 @@ struct Orchestrator<P: Simplex> {
     term_length: commonware_consensus::types::TermLength,
     optimistic_views: ViewDelta,
     forwarding: commonware_consensus::simplex::ForwardPolicy,
+    /// The engine timers, view retention, skip policy and vote tracking.
+    knobs: KnobPlan,
     cluster_epoch: Arc<AtomicU64>,
 }
 
@@ -1312,6 +1326,7 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
             ),
             self.finalized.clone(),
         );
+        let settings = EngineSettings::from_knobs(&self.knobs);
         let engine = Engine::new(
             YieldingSyncContext::new(
                 context.child("engine").with_attribute("epoch", epoch),
@@ -1328,23 +1343,20 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                 mailbox_size: sizes::mailbox(NZUsize!(1024)),
                 epoch,
                 floor: Floor::Genesis(floor),
-                leader_timeout: NonZeroDuration::new_panic(LEADER_TIMEOUT),
-                certification_timeout: CERTIFICATION_TIMEOUT,
-                timeout_retry: NZDuration!(Duration::from_secs(10)),
-                fetch_timeout: NZDuration!(FETCH_TIMEOUT),
-                fetch_retry_delay: FETCH_RETRY_DELAY,
-                view_retention: Delta::new(10),
-                skip: SkipPolicy::Enabled {
-                    timeout: Duration::from_secs(11),
-                    budget: SkipBudget::Participants,
-                },
-                views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
-                replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
-                write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+                leader_timeout: NonZeroDuration::new_panic(self.knobs.leader_timeout()),
+                certification_timeout: self.knobs.certification_timeout(),
+                timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
+                fetch_timeout: settings.fetch_timeout,
+                fetch_retry_delay: settings.fetch_retry_delay,
+                view_retention: settings.view_retention,
+                skip: settings.skip,
+                views_per_section: settings.views_per_section,
+                replay_buffer: settings.replay_buffer,
+                write_buffer: settings.write_buffer,
                 page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
                 strategy: Sequential,
                 forward: self.forwarding,
-                track_historical_votes: false,
+                track_historical_votes: settings.track_historical_votes,
             },
         );
         self.node.entered.lock().insert(epoch);
@@ -1641,10 +1653,11 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
     let target = input.target_height();
     let epocher = input.epocher();
     let rng = FuzzRng::new(base.raw_bytes.clone());
+    let scale = hetero::armed().window_scale(base.term_length, hetero::base(&base));
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(Some(
-            FAULT_PHASE + MAX_POST_GST_WINDOW + progress::DEADLINE_MARGIN,
+            FAULT_PHASE + scale.scale_window(MAX_POST_GST_WINDOW) + progress::DEADLINE_MARGIN,
         ));
     let _sizes = sizes::arm(&base.raw_bytes);
     let _disrupter = disrupter::arm(&base.raw_bytes, base.term_length);
@@ -1857,6 +1870,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             hold_to_gst.then_some(gst),
             &epocher,
             input.boundaries,
+            scale,
             &stack,
             #[cfg(test)]
             isolate,
@@ -1951,8 +1965,9 @@ async fn degrade<P: Simplex>(
 }
 
 /// Phase 1 until every honest node reaches `target`, or until `gst` when the
-/// run holds its faults to GST; then the heal and, unless every honest node is
-/// at the target, the post-GST wait for every honest node below it.
+/// run holds its faults to GST; then the lift of the slow verification, the
+/// heal and, unless every honest node is at the target, the post-GST wait for
+/// every honest node below it, its window stretched by `scale`.
 #[allow(clippy::too_many_arguments)]
 async fn liveness_phases<P: Simplex>(
     context: &deterministic::Context,
@@ -1967,6 +1982,7 @@ async fn liveness_phases<P: Simplex>(
     gst: Option<std::time::SystemTime>,
     epocher: &FixedEpocher,
     boundaries: u8,
+    scale: WindowScale,
     stack: &str,
     #[cfg(test)] isolate: Option<usize>,
 ) {
@@ -1978,6 +1994,7 @@ async fn liveness_phases<P: Simplex>(
             false
         }
     };
+    hetero::lift();
     if early {
         clog::release_all().await;
         return;
@@ -2006,7 +2023,7 @@ async fn liveness_phases<P: Simplex>(
     }
     let watches = progress::watch(&nodes, &baselines, TargetPolicy::Fixed(target));
     let lowest = baselines.iter().copied().min().unwrap_or(0);
-    let window = post_gst_window(epocher, boundaries, lowest);
+    let window = scale.scale_window(post_gst_window(epocher, boundaries, lowest));
     let phase = Phase {
         failure: NO_POST_GST_PROGRESS,
         name: "post-gst",
@@ -2178,8 +2195,12 @@ mod tests {
         types::{Round, TermLength, View},
     };
     use commonware_consensus_fuzz_core::{
-        fault_envelope::Plans, strategy::StrategyChoice, utils::Partition,
+        fault_envelope::Plans,
+        hetero::{HANDOFF, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS},
+        strategy::StrategyChoice,
+        utils::Partition,
     };
+    use commonware_utils::NZU32;
     use std::panic;
 
     type Mock = SimplexCertificateMock;
@@ -2644,6 +2665,92 @@ mod tests {
             isolate: Duration::from_millis(500),
             down: Duration::from_secs(1),
             ack_delay: Duration::from_millis(300),
+        }
+    }
+
+    /// Liveness-safe timers and lookahead over distinct nodes, with nodes 1
+    /// and 2 verifying slowly before GST.
+    fn slow_distinct_timers() -> hetero::Settings {
+        hetero::Settings {
+            hetero: HeteroPlan::new(
+                HeteroMode::LivenessSafe,
+                TIMERS | LOOKAHEAD,
+                Pattern::AllDistinct,
+                1,
+            ),
+            verify_delay: hetero::VerifyDelayPlan::slow(&[1, 2], 150, 3),
+        }
+    }
+
+    /// `input` over two-view terms, where the lookahead axis applies.
+    fn two_view(mut input: MarshalMultiEpochInput) -> MarshalMultiEpochInput {
+        input.base.term_length = TermLength::new(NZU32!(2));
+        input
+    }
+
+    /// Heterogeneous timers and lookahead and a slow pair run across the
+    /// epoch boundaries, with and without a boundary crash, without a panic.
+    #[test]
+    fn heterogeneous_settings_cross_epoch_boundaries() {
+        let settings = slow_distinct_timers();
+        let long = two_view(input(2, 3, 2, false, vec![9; 16]));
+        let views: BTreeSet<u64> = (1..NUM_VALIDATORS as usize)
+            .map(|node| {
+                settings
+                    .node(node, long.base.term_length, hetero::base(&long.base))
+                    .optimistic_views
+                    .get()
+            })
+            .collect();
+        assert!(views.len() > 1, "{views:?}");
+        settings.run(|| run_multi_epoch::<Mock>(long));
+        settings.run(|| {
+            crash::Crashed {
+                inner: two_view(input(2, 2, 1, false, vec![9; 16])),
+                crash: Some(boundary_crash()),
+            }
+            .run(run_multi_epoch::<Mock>)
+        });
+    }
+
+    /// Control of the stretched post-GST window: under heterogeneous timers
+    /// that stretch it, an honest node cut off from the time it enters epoch 1
+    /// still fails the run by name.
+    #[test]
+    fn a_node_cut_off_under_stretched_timers_fails_liveness() {
+        let settings = slow_distinct_timers();
+        let cut = two_view(input(2, 3, 2, false, vec![5; 16]));
+        let own = hetero::base(&cut.base);
+        assert!(settings.window_scale(cut.base.term_length, own).pct() > 100);
+        let _planted = seams::isolate(1);
+        let message = failure(|| {
+            settings.run(|| run_multi_epoch::<Mock>(cut));
+        });
+        assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+    }
+
+    /// Control of the safety-only switches: the node cut off from the time it
+    /// enters epoch 1 gets no liveness verdict under an aggressive plan, or
+    /// under a plan that gives an honest node `Vote` over the input's `Wait`.
+    #[test]
+    fn a_node_cut_off_under_safety_only_settings_passes() {
+        let checked = input(2, 3, 2, false, vec![5; 16]);
+        let own = hetero::base(&checked.base);
+        for plan in [
+            HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::AllDistinct, 0),
+            HeteroPlan::new(HeteroMode::LivenessSafe, HANDOFF, Pattern::AllDistinct, 0),
+        ] {
+            let settings = hetero::Settings {
+                hetero: plan,
+                verify_delay: hetero::VerifyDelayPlan::OFF,
+            };
+            assert_eq!(
+                settings.liveness(Liveness::Checked, TermLength::ONE, own),
+                Liveness::SafetyOnly,
+                "{settings}"
+            );
+            let _planted = seams::isolate(1);
+            settings.run(|| run_multi_epoch::<Mock>(checked.clone()));
         }
     }
 }

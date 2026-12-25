@@ -10,6 +10,7 @@ use super::{
         },
         cache_pressure::{Pressure, PressureBuffer},
         finalized_log::{FinalizedLog, LoggedBlocks, LoggedCertificates},
+        hetero::PhaseVerifyDelay,
         invariants::Liveness,
         runner::report_unmeasured,
     },
@@ -20,7 +21,7 @@ use commonware_broadcast::buffered;
 use commonware_consensus::{
     Automaton, Block, CertifiableAutomaton, CertifiableBlock, Handoff, Relay, Reporter,
     simplex::{
-        Engine, Floor, Plan, SkipBudget, SkipPolicy, config,
+        Engine, Floor, Plan, config,
         elector::Config as ElectorConfig,
         marshal::{
             Config, Start, Update,
@@ -34,12 +35,13 @@ use commonware_consensus::{
         },
         types::{Activity, Context as SimplexContext, Finalization},
     },
-    types::{Delta, Epoch, FixedEpocher, Height, Round, View, ViewDelta},
+    types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    NetworkChannels, VIEWS_PER_SECTION, clog,
+    EngineSettings, NetworkChannels, clog,
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     gray_failure,
+    knobs::KnobPlan,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     progress::{self, HealMode, Phase, Watch},
     rollback,
@@ -93,6 +95,15 @@ const CERTIFICATION_TIMEOUT: Duration = Duration::from_millis(CERTIFICATION_TIME
 pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a simplex engine of this stack waits before it retries a fetch.
 pub(crate) const FETCH_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+// An engine under the default knobs runs at the timers of this stack.
+const _: () = {
+    let knobs = KnobPlan::DEFAULT;
+    assert!(knobs.leader_timeout().as_millis() == LEADER_TIMEOUT.as_millis());
+    assert!(knobs.certification_timeout().as_millis() == CERTIFICATION_TIMEOUT.as_millis());
+    assert!(knobs.fetch_timeout().as_millis() == FETCH_TIMEOUT.as_millis());
+    assert!(knobs.fetch_retry_delay().as_millis() == FETCH_RETRY_DELAY.as_millis());
+};
 // The slow validator must time out in the precursor view, then finish early
 // enough to vote for the good header in the attack view.
 pub(crate) const ATTACK_SLOW_VERIFY_DELAY: Duration =
@@ -125,6 +136,9 @@ pub trait TwinsBlockBuilder<P: Simplex>:
     /// Walk `depth` ancestors past the parent on every propose and verify.
     fn with_ancestry_depth(self, depth: u8) -> Self;
 
+    /// Sleep `phase_delay` before verifying, while it is not lifted.
+    fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self;
+
     fn rejects(choice: ApplicationChoice, config: FaultyConfig, context: &Ctx<P>) -> bool;
 }
 
@@ -144,6 +158,10 @@ impl<P: Simplex> TwinsBlockBuilder<P> for AlwaysAcceptBlockBuilderApp<Ctx<P>, Sc
 
     fn with_ancestry_depth(self, depth: u8) -> Self {
         Self::with_ancestry_depth(self, depth)
+    }
+
+    fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        Self::with_phase_delay(self, phase_delay)
     }
 
     fn rejects(_choice: ApplicationChoice, _config: FaultyConfig, _context: &Ctx<P>) -> bool {
@@ -173,6 +191,10 @@ impl<P: Simplex> TwinsBlockBuilder<P> for SelectedBlockBuilderApp<Ctx<P>, Scheme
 
     fn with_ancestry_depth(self, depth: u8) -> Self {
         Self::with_ancestry_depth(self, depth)
+    }
+
+    fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self {
+        Self::with_phase_delay(self, phase_delay)
     }
 
     fn rejects(choice: ApplicationChoice, config: FaultyConfig, context: &Ctx<P>) -> bool {
@@ -875,14 +897,16 @@ pub(crate) fn start_engine_with_floor<P: Simplex, EC, A, R>(
         floor,
         partition,
         forwarding,
+        &KnobPlan::DEFAULT,
         vote,
         certificate,
         resolver,
     ));
 }
 
-/// Like [`start_engine_with_floor`], with the engine's `blocker`; returns the engine's
-/// task.
+/// Like [`start_engine_with_floor`], with the engine's `blocker`, and its
+/// timers, view retention, skip policy and vote tracking from `knobs`;
+/// returns the engine's task.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_engine_with<P: Simplex, EC, A, R, X>(
     context: deterministic::Context,
@@ -895,6 +919,7 @@ pub(crate) fn start_engine_with<P: Simplex, EC, A, R, X>(
     floor: Floor<SchemeOf<P>, Sha256Digest>,
     partition: String,
     forwarding: commonware_consensus::simplex::ForwardPolicy,
+    knobs: &KnobPlan,
     vote: (
         impl Sender<Name = PublicKeyOf<P>>,
         impl Receiver<Name = PublicKeyOf<P>>,
@@ -914,6 +939,7 @@ where
     R: Relay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
     X: Blocker<Name = PublicKeyOf<P>>,
 {
+    let settings = EngineSettings::from_knobs(knobs);
     let engine = Engine::new(
         YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
         config::Config {
@@ -927,23 +953,20 @@ where
             mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
             floor,
-            leader_timeout: NonZeroDuration::new_panic(LEADER_TIMEOUT),
-            certification_timeout: CERTIFICATION_TIMEOUT,
-            timeout_retry: NZDuration!(Duration::from_secs(10)),
-            fetch_timeout: NZDuration!(FETCH_TIMEOUT),
-            fetch_retry_delay: FETCH_RETRY_DELAY,
-            view_retention: Delta::new(10),
-            skip: SkipPolicy::Enabled {
-                timeout: Duration::from_secs(11),
-                budget: SkipBudget::Participants,
-            },
-            views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
-            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
-            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+            leader_timeout: NonZeroDuration::new_panic(knobs.leader_timeout()),
+            certification_timeout: knobs.certification_timeout(),
+            timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
+            fetch_timeout: settings.fetch_timeout,
+            fetch_retry_delay: settings.fetch_retry_delay,
+            view_retention: settings.view_retention,
+            skip: settings.skip,
+            views_per_section: settings.views_per_section,
+            replay_buffer: settings.replay_buffer,
+            write_buffer: settings.write_buffer,
             page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
             strategy: Sequential,
             forward: forwarding,
-            track_historical_votes: false,
+            track_historical_votes: settings.track_historical_votes,
         },
     );
     engine.start(vote, certificate, resolver)

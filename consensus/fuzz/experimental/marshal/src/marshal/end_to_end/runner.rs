@@ -83,7 +83,7 @@ use super::{
     },
     crash,
     finalized_log::FinalizedLog,
-    gray,
+    gray, hetero,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
     invariants::{
         self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, RecoveryBracket,
@@ -445,6 +445,7 @@ async fn run_liveness_phases<BL, KEY>(
     required: u64,
     liveness: Liveness,
     fault_phase: FaultPhase,
+    window: Duration,
     on_stall: Option<StallReport<'_>>,
     stack: &str,
 ) where
@@ -486,6 +487,9 @@ async fn run_liveness_phases<BL, KEY>(
             false
         }
     };
+    // Phase 1 ends: the slow verification stops before the heal and before
+    // the clogs release what they hold.
+    hetero::lift();
     if phase1_early_complete {
         clog::release_all().await;
     }
@@ -540,25 +544,19 @@ async fn run_liveness_phases<BL, KEY>(
         seams::raise_phase2_targets(&mut watches);
 
         // Phase 2: each measured honest marshal must reach its target within
-        // the post-GST window.
+        // the post-GST `window`.
         let phase = Phase {
             failure: NO_POST_GST_PROGRESS,
             name: "post-gst",
             since: context.current(),
-            window: MARSHAL_LIVENESS_WINDOW,
+            window,
             mode,
         };
         let phase2_targets: Vec<(usize, u64)> = watches
             .iter()
             .map(|watch| (watch.node, watch.target))
             .collect();
-        let phase2_complete = wait_for_targets(
-            context,
-            honest_apps,
-            &phase2_targets,
-            MARSHAL_LIVENESS_WINDOW,
-        )
-        .await;
+        let phase2_complete = wait_for_targets(context, honest_apps, &phase2_targets, window).await;
         progress::conclude(
             &phase,
             &watches,
@@ -1052,6 +1050,14 @@ where
     } else {
         liveness
     };
+    // A compound run's settings give each honest engine its own settings, can
+    // make the run safety-only and stretch its post-GST window.
+    let settings = hetero::armed();
+    let base = hetero::base(&input);
+    let liveness = settings.liveness(liveness, term_length, base);
+    let window = settings
+        .window_scale(term_length, base)
+        .scale_window(MARSHAL_LIVENESS_WINDOW);
     // In a crash or rollback run the syncs of every node suspend, so a crash can
     // land while one is in flight; other runs keep their schedule.
     let _suspend = (crash::armed().is_some() || rollback::armed().is_some())
@@ -1280,6 +1286,7 @@ where
                 *pressure_slot.lock() = Some(node.pressure.clone());
             }
 
+            let config = settings.node(idx, term_length, base);
             let application = workload.application(
                 idx,
                 genesis_commitment,
@@ -1290,8 +1297,12 @@ where
                     None,
                     block_contexts.clone(),
                     DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
-                    input.handoff,
-                ),
+                    config.handoff,
+                )
+                .with_phase_delay(hetero::verify_delay(
+                    idx,
+                    config.knobs.certification_timeout(),
+                )),
             );
             let builder = <M as TwinsMarshal<P, _>>::create(
                 marshal,
@@ -1327,13 +1338,14 @@ where
                 validator_ctx,
                 tap_blocker(tap, oracle.control(validator.clone())),
                 scheme,
-                tap_elector(tap, P::elector(term_length, input.optimistic_views)),
+                tap_elector(tap, P::elector(term_length, config.optimistic_views)),
                 automaton,
                 builder.clone(),
                 reporter,
                 Floor::Genesis(genesis_commitment),
                 format!("marshal-liveness-{idx}"),
-                input.forwarding,
+                config.forwarding,
+                &config.knobs,
                 (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
                 (
                     certificate_sender,
@@ -1645,6 +1657,7 @@ where
                 required,
                 liveness,
                 fault_phase,
+                window,
                 Some(&on_stall),
                 &stack_label,
             )
@@ -2390,7 +2403,18 @@ where
         let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
-        let liveness = Liveness::sampled(input.handoff, input.optimistic_views, input.term_length);
+        // A compound run's settings give each honest engine its own settings, can
+        // make the run safety-only and stretch its post-GST window.
+        let settings = hetero::armed();
+        let base = hetero::base(&input);
+        let liveness = settings.liveness(
+            Liveness::sampled(input.handoff, input.optimistic_views, input.term_length),
+            input.term_length,
+            base,
+        );
+        let window = settings
+            .window_scale(input.term_length, base)
+            .scale_window(MARSHAL_LIVENESS_WINDOW);
         // The armed crash, as this run's plan. It runs only on the plain
         // disrupter: no continuation and no poison.
         let crash = crash::armed().map(|crash| {
@@ -2537,14 +2561,19 @@ where
                     node.mailbox.clone(),
                 );
 
+                let config = settings.node(idx, input.term_length, base);
                 let application = DigestLookups::<P, _>::new(
                     AlwaysAcceptBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::new(
                         NodeRole::Honest,
-                        input.handoff,
+                        config.handoff,
                         None,
                     )
                     .with_ancestry_depth(ancestry_depth)
-                    .with_block_contexts(block_contexts.clone()),
+                    .with_block_contexts(block_contexts.clone())
+                    .with_phase_delay(hetero::verify_delay(
+                        idx,
+                        config.knobs.certification_timeout(),
+                    )),
                     digest_lookups.then(|| node.mailbox.clone()),
                 );
                 let marshaled = coding_marshaled::<P, _>(
@@ -2573,7 +2602,7 @@ where
                     tap_blocker(tap, oracle.control(validator.clone())),
                     validator.clone(),
                     scheme,
-                    tap_elector(tap, P::elector(input.term_length, input.optimistic_views)),
+                    tap_elector(tap, P::elector(input.term_length, config.optimistic_views)),
                     observed,
                     marshaled.clone(),
                     invariants::FinalizationTap::new(
@@ -2581,7 +2610,8 @@ where
                         finalized.clone(),
                     ),
                     genesis_commitment,
-                    input.forwarding,
+                    config.forwarding,
+                    &config.knobs,
                     (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
                     (
                         certificate_sender,
@@ -2932,6 +2962,7 @@ where
                 required,
                 liveness,
                 fault_phase,
+                window,
                 None,
                 &stack_label,
             )
