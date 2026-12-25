@@ -184,7 +184,7 @@ macro_rules! variant {
 }
 
 #[cfg(all(
-    any(feature = "std", test),
+    feature = "std",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 variant!(
@@ -196,7 +196,7 @@ variant!(
 );
 
 #[cfg(all(
-    any(feature = "std", test),
+    feature = "std",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 variant!(
@@ -208,7 +208,7 @@ variant!(
 );
 
 #[cfg(all(
-    any(feature = "std", test),
+    feature = "std",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 variant!(
@@ -611,7 +611,7 @@ mod tests {
         };
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     variant_tests!(aws_lc, MlKem512, MlKem768, MlKem1024);
     commonware_macros::stability_scope!(ALPHA {
         variant_tests!(
@@ -628,7 +628,7 @@ mod tests {
     /// aws-lc keeps a decapsulation key as the FIPS 203 `dk` and checks the hash each time it
     /// decapsulates. The implementation of this crate keeps the key decoded, and only tests
     /// decode a `dk`, without the check.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[rstest]
     #[case::ml_kem_512(MlKem512)]
     #[case::ml_kem_768(MlKem768)]

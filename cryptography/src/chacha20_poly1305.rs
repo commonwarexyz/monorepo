@@ -22,7 +22,7 @@ const NONCE_SIZE_BYTES: usize = 12;
 const KEY_SIZE_BYTES: usize = 32;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] {
+    if #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))] {
         use aws_lc_rs::aead::{self, CHACHA20_POLY1305, LessSafeKey, UnboundKey};
 
         struct Key(LessSafeKey);

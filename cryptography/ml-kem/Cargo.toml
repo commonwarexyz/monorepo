@@ -30,7 +30,7 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # aws-lc-sys's pregenerated `all-bindings` expose EVP_PKEY_keygen_deterministic and
 # EVP_PKEY_encapsulate_deterministic directly with no custom #[link_name] declarations.
-aws-lc-sys = { workspace = true, features = ["all-bindings"] }
+aws-lc-sys = { workspace = true, features = ["all-bindings"], optional = true }
 
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
@@ -70,6 +70,7 @@ std = [
 	"commonware-macros/std",
 	"commonware-simd/std",
 	"commonware-utils/std",
+	"dep:aws-lc-sys",
 	"subtle/std",
 	"zeroize/std",
 ]

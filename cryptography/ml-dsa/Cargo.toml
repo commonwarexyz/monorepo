@@ -32,8 +32,8 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # The six signing and raw verification symbols in `aws_lc.rs` include the aws-lc-sys version in
 # their names. Update the pin and the link names together.
-aws-lc-rs.workspace = true
-aws-lc-sys = { version = "=0.47.0", default-features = false }
+aws-lc-rs = { workspace = true, optional = true }
+aws-lc-sys = { version = "=0.47.0", default-features = false, optional = true }
 
 [target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
 # RustCrypto supplies all three parameter sets on other targets. Its alloc feature keeps large
@@ -90,5 +90,7 @@ std = [
 	"commonware-math/std",
 	"commonware-simd/std",
 	"commonware-utils/std",
+	"dep:aws-lc-rs",
+	"dep:aws-lc-sys",
 	"zeroize/std",
 ]
