@@ -1224,14 +1224,14 @@ where
     let probe_input: Arc<str> = format!("{:?}", MarshalTwinsInputDebug(&input)).into();
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
-    modes::record_marshal_twins_modes(&input);
-    modes::record_armed_faults();
     let rng = FuzzRng::new(entropy.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     // Every run without a continuation takes a size plan.
     let _sizes = hook
         .is_none()
         .then(|| commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes));
+    modes::record_marshal_twins_modes(&input);
+    modes::record_armed_faults();
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {

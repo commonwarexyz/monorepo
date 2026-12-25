@@ -5209,6 +5209,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
 /// crash, and Start and Reload restart the host on that storage. The schedule
 /// and every check are those of [`Chaos`]. See `chaos::hosts`.
 pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
+    let _reach = reach::RunLog::start();
     install_chaos_panic_hook();
     let raw_bytes = input.raw_bytes.clone();
     // Test binaries run chaos episodes on parallel threads, and each writes

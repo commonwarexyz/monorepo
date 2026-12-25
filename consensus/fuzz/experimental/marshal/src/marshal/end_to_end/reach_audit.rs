@@ -5,8 +5,9 @@
 //! the run, and the entry that runs it.
 //!
 //! These targets decode with `Unstructured`, so they have no fixed prefix
-//! (`prefix_len: None`). A decoded input records its modes and the fault plans
-//! its compound preparation arms, with the runners' own recorders
+//! (`prefix_len: None`). A decoded input records its modes, the size plan a
+//! run without a continuation arms and the fault plans its compound
+//! preparation arms, with the runners' own recorders
 //! (`record_marshal_disrupter_modes`, `record_marshal_twins_modes`,
 //! `record_armed_faults`) in place of the run.
 
@@ -28,6 +29,7 @@ use commonware_consensus_fuzz_core::{
         decode_input,
         labels::{fault, mode, oracle},
     },
+    sizes,
 };
 
 /// The decode-time labels of every profiled target.
@@ -108,19 +110,23 @@ const fn profile(
 /// Records the decode-time labels of a disrupter input.
 fn decode_disrupter(data: &[u8]) {
     if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
-        modes::record_marshal_disrupter_modes(&input);
-        modes::record_armed_faults();
+        record_disrupter(&input);
     }
+}
+
+/// Records the decode-time labels of a disrupter run of `input`, with the
+/// size plan a run without a continuation arms over its runtime tape.
+fn record_disrupter(input: &MarshalDisrupterInput) {
+    let _sizes = sizes::arm(&input.raw_bytes);
+    modes::record_marshal_disrupter_modes(input);
+    modes::record_armed_faults();
 }
 
 /// Records the decode-time labels of a compound input on the coding stack or
 /// the standard one.
 fn decode_compound(data: &[u8], coding: bool) {
     if let Some(envelope) = decode_input::<FaultEnvelope<MarshalDisrupterInput>>(data) {
-        let _ = compound::run(envelope, coding, |input| {
-            modes::record_marshal_disrupter_modes(&input);
-            modes::record_armed_faults();
-        });
+        let _ = compound::run(envelope, coding, |input| record_disrupter(&input));
     }
 }
 
@@ -133,10 +139,7 @@ fn decode_multi_epoch(data: &[u8]) {
             envelope,
             false,
             |input| &mut input.base,
-            |input| {
-                modes::record_marshal_disrupter_modes(&input.base);
-                modes::record_armed_faults();
-            },
+            |input| record_disrupter(&input.base),
         );
     }
 }
@@ -144,6 +147,7 @@ fn decode_multi_epoch(data: &[u8]) {
 /// Records the decode-time labels of a Twins input.
 fn decode_twins(data: &[u8]) {
     if let Some(input) = decode_input::<MarshalTwinsInput>(data) {
+        let _sizes = sizes::arm(&input.raw_bytes);
         modes::record_marshal_twins_modes(&input);
         modes::record_armed_faults();
     }

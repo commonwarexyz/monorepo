@@ -1027,14 +1027,14 @@ where
 {
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
-    modes::record_marshal_disrupter_modes(&input);
-    modes::record_armed_faults();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
+    modes::record_marshal_disrupter_modes(&input);
+    modes::record_armed_faults();
     let _disrupter = hook
         .is_none()
         .then(|| disrupter::arm(&input.raw_bytes, input.term_length));
@@ -2366,8 +2366,6 @@ where
     coding_disrupter::reset_records();
     coding_disrupter::reset_burst_stats();
     coding_stack::reset_encode_ledger();
-    modes::record_marshal_disrupter_modes(&input);
-    modes::record_armed_faults();
     let mut extended = if poison && hook.is_none() {
         ExtendedPoison::select(&input.raw_bytes)
     } else {
@@ -2381,6 +2379,8 @@ where
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
+    modes::record_marshal_disrupter_modes(&input);
+    modes::record_armed_faults();
     let executor = deterministic::Runner::new(cfg);
     // In a crash or rollback run the syncs of every node suspend, as in the
     // standard stack.

@@ -608,6 +608,7 @@ impl<K> Tears<K> {
         let (Some((shadow, rng)), Some(plan)) = (self.armed.as_mut(), plan) else {
             return;
         };
+        record_tear(plan.torn);
         let outcome =
             single_node_tear::tear_partition(context, partition, shadow, &plan, rng).await;
         let line = format!(
@@ -618,6 +619,14 @@ impl<K> Tears<K> {
             eprintln!("chaos: {line}");
         }
         log::push(line);
+    }
+}
+
+/// Records a crash that applies a plan whose unsynced work may survive in
+/// part (`torn`).
+pub(super) fn record_tear(torn: bool) {
+    if torn {
+        reach::record(reach::labels::fault::TORN_CRASH_ACTIVE);
     }
 }
 
@@ -1534,6 +1543,45 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// A tear that applies a torn plan records the torn-crash label; a clean
+    /// plan, or a crash outside a tear scope, records none.
+    #[test]
+    fn a_torn_tear_records_its_label() {
+        use commonware_consensus_fuzz_core::single_node_tear::TearPlan;
+        use commonware_runtime::deterministic::PartialWriteMode;
+        let plan = |torn: bool| TearPlan {
+            torn,
+            mode: PartialWriteMode::Prefix,
+            retention: if torn { 50 } else { 0 },
+            resize_retention: if torn { 50 } else { 0 },
+            target_unsynced: false,
+        };
+        let input = commonware_consensus_fuzz_core::reach::decode_input::<
+            commonware_consensus_fuzz_core::FuzzInput,
+        >(&[1; 16])
+        .expect("decodes");
+        let counts = deterministic::Runner::default().start(|context| async move {
+            let mut outside = Tears::<PublicKeyOf<SimplexCertificateMock>>::new(&input);
+            let _scope = single_node_tear::scope();
+            let mut tears = Tears::<PublicKeyOf<SimplexCertificateMock>>::new(&input);
+            let mut counts = Vec::new();
+            for torn in [false, true] {
+                reach::reset();
+                tears
+                    .tear(&context, 0, "reach_tear", Some(plan(torn)))
+                    .await;
+                counts.push(reach::count(reach::labels::fault::TORN_CRASH_ACTIVE));
+            }
+            reach::reset();
+            outside
+                .tear(&context, 0, "reach_tear", Some(plan(true)))
+                .await;
+            counts.push(reach::count(reach::labels::fault::TORN_CRASH_ACTIVE));
+            counts
+        });
+        assert_eq!(counts, vec![0, 1, 0]);
+    }
     use commonware_consensus::{Handoff, simplex::ForwardPolicy};
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice, ReporterWiring,

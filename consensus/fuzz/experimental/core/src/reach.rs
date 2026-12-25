@@ -81,7 +81,7 @@ impl Drop for RunLog {
 /// other, so a report lists it next to the domain-specific events of a run.
 pub mod labels {
     /// The length class of an input, for a target whose framed input has the
-    /// extensions of length `P` ([`class`]).
+    /// extensions of length `P` ([`input::class`]).
     pub mod input {
         /// The empty input.
         pub const EMPTY: &str = "input_empty";
@@ -753,7 +753,8 @@ pub fn decode_input<'a, T: Arbitrary<'a>>(data: &'a [u8]) -> Option<T> {
 
 /// Offline corpus audits: the command line of the `reach_audit` tools of the
 /// Simplex and marshal packages, which read a corpus directory through a
-/// target's decoder ([`Mode::Decode`]) or its runner ([`Mode::Execute`]).
+/// target's decoder ([`audit::Mode::Decode`]) or its runner
+/// ([`audit::Mode::Execute`]).
 pub mod audit {
     use super::{CampaignReport, RequiredProfile};
     use std::{

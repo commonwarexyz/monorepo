@@ -1665,8 +1665,6 @@ async fn check_epoch_certificates<P: Simplex>(
 /// Runs one multi-epoch case (see the module documentation).
 fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outcome {
     let _reach = reach::RunLog::start();
-    modes::record_marshal_disrupter_modes(&input.base);
-    modes::record_armed_faults();
     let base = input.base.clone();
     let target = input.target_height();
     let epocher = input.epocher();
@@ -1678,6 +1676,8 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             FAULT_PHASE + scale.scale_window(MAX_POST_GST_WINDOW) + progress::DEADLINE_MARGIN,
         ));
     let _sizes = sizes::arm(&base.raw_bytes);
+    modes::record_marshal_disrupter_modes(&input.base);
+    modes::record_armed_faults();
     let _disrupter = disrupter::arm(&base.raw_bytes, base.term_length);
     let crash = crash::armed().map(|crash| {
         let mut plan = crash.plan(&base.partition);
