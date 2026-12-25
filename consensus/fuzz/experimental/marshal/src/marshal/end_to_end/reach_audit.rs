@@ -13,16 +13,15 @@
 
 use super::{
     compound,
+    framing::{FramedCompoundDisrupter, FramedMultiEpoch},
     input::{MarshalDisrupterInput, MarshalTwinsInput},
     invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
-    modes,
-    multi_epoch::{self, MarshalMultiEpochInput},
+    modes, multi_epoch,
     runner::{POST_GST_MEASURED, fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter},
     twins::fuzz_marshal_standard_twins,
 };
 use commonware_consensus_fuzz_core::{
     SimplexCertificateMock,
-    fault_envelope::FaultEnvelope,
     reach::{
         RequiredProfile,
         audit::Target,
@@ -123,20 +122,24 @@ fn record_disrupter(input: &MarshalDisrupterInput) {
 }
 
 /// Records the decode-time labels of a compound input on the coding stack or
-/// the standard one.
+/// the standard one, decoded as its target decodes it
+/// ([`FramedCompoundDisrupter`]).
 fn decode_compound(data: &[u8], coding: bool) {
-    if let Some(envelope) = decode_input::<FaultEnvelope<MarshalDisrupterInput>>(data) {
-        let _ = compound::run(envelope, coding, |input| record_disrupter(&input));
+    if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
+        let _ = compound::run(framed.into_inner(), coding, |input| {
+            record_disrupter(&input)
+        });
     }
 }
 
-/// Records the decode-time labels of a multi-epoch input. Its entry also
-/// moves a pruning run's budget to safety only after the preparation, which
-/// arms no other plan.
+/// Records the decode-time labels of a multi-epoch input, decoded as its
+/// target decodes it ([`FramedMultiEpoch`]). Its entry also moves a pruning
+/// run's budget to safety only after the preparation, which arms no other
+/// plan.
 fn decode_multi_epoch(data: &[u8]) {
-    if let Some(envelope) = decode_input::<FaultEnvelope<MarshalMultiEpochInput>>(data) {
+    if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
         let _ = compound::run_with(
-            envelope,
+            framed.into_inner(),
             false,
             |input| &mut input.base,
             |input| record_disrupter(&input.base),
@@ -176,9 +179,10 @@ pub const TARGETS: [Target; 6] = [
         ),
         decode: |data| decode_compound(data, false),
         execute: |data| {
-            if let Some(envelope) = decode_input(data) {
-                let _ =
-                    compound::fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope);
+            if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
+                let _ = compound::fuzz_marshal_standard_compound::<SimplexCertificateMock>(
+                    framed.into_inner(),
+                );
             }
         },
     },
@@ -190,9 +194,9 @@ pub const TARGETS: [Target; 6] = [
         ),
         decode: decode_multi_epoch,
         execute: |data| {
-            if let Some(envelope) = decode_input(data) {
+            if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
                 let _ = multi_epoch::fuzz_marshal_standard_multi_epoch::<SimplexCertificateMock>(
-                    envelope,
+                    framed.into_inner(),
                 );
             }
         },
@@ -218,8 +222,10 @@ pub const TARGETS: [Target; 6] = [
         ),
         decode: |data| decode_compound(data, true),
         execute: |data| {
-            if let Some(envelope) = decode_input(data) {
-                let _ = compound::fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope);
+            if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
+                let _ = compound::fuzz_marshal_coding_compound::<SimplexCertificateMock>(
+                    framed.into_inner(),
+                );
             }
         },
     },
@@ -241,7 +247,11 @@ pub const TARGETS: [Target; 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus_fuzz_core::reach::{CampaignReport, audit};
+    use crate::marshal::end_to_end::{hetero, multi_epoch::MarshalMultiEpochInput};
+    use commonware_consensus_fuzz_core::{
+        fault_envelope::FaultEnvelope,
+        reach::{CampaignReport, audit},
+    };
     use commonware_utils::TestRng;
     use rand::Rng as _;
     use std::{collections::BTreeSet, fs, path::PathBuf};
@@ -361,33 +371,110 @@ mod tests {
         }
     }
 
+    /// The compound and multi-epoch audits decode the framed input their
+    /// fuzz target decodes: on every input of a batch, the audit records
+    /// exactly the fault labels of the plans that input's framed slot arms.
+    /// The generic envelope, which reads its plans from the input's tail,
+    /// arms other plans on some of these inputs.
+    #[test]
+    fn the_compound_audits_decode_the_framed_inputs_of_their_targets() {
+        let faults = &COMPOUND_DECODE[DECODE.len()..];
+        let inputs = batch();
+        for target in &TARGETS {
+            let name = target.profile.target;
+            if target.profile.decode_required != COMPOUND_DECODE {
+                continue;
+            }
+            let mut tail_differs = false;
+            for data in &inputs {
+                let report = decode_report(target, std::slice::from_ref(data));
+                let missing = report.check_gate(faults).err().unwrap_or_default();
+                let recorded: BTreeSet<&str> = faults
+                    .iter()
+                    .copied()
+                    .filter(|label| !missing.contains(label))
+                    .collect();
+                let framed = armed_faults(name, data);
+                assert_eq!(recorded, framed, "{name}: {data:?}");
+                let tail = if name.ends_with("multi_epoch") {
+                    multi_epoch_faults(decode_input(data).expect("decodes"))
+                } else {
+                    compound_faults(
+                        decode_input(data).expect("decodes"),
+                        name.contains("coding"),
+                    )
+                };
+                tail_differs |= tail != framed;
+            }
+            assert!(tail_differs, "{name}");
+        }
+    }
+
     /// The fault labels the compound preparation of `data` arms for target
-    /// `name`, read from the plans it returns.
+    /// `name`, decoded as the target decodes it, read from the plans it
+    /// returns.
     fn armed_faults(name: &str, data: &[u8]) -> BTreeSet<&'static str> {
-        let (clogs, slow, crash, cut, settings) = if name.ends_with("multi_epoch") {
-            let envelope =
-                decode_input::<FaultEnvelope<MarshalMultiEpochInput>>(data).expect("decodes");
-            let (envelope, crash, _, settings, cut) =
-                compound::prepare_with(envelope, false, |input| &mut input.base);
-            (envelope.clogs, envelope.slow, crash, cut, settings)
+        if name.ends_with("multi_epoch") {
+            multi_epoch_faults(FramedMultiEpoch::decode(data).into_inner())
         } else {
-            let envelope =
-                decode_input::<FaultEnvelope<MarshalDisrupterInput>>(data).expect("decodes");
-            let coding = name.contains("coding");
-            let (envelope, crash, _, settings, cut) = compound::prepare(envelope, coding);
-            (envelope.clogs, envelope.slow, crash, cut, settings)
-        };
+            compound_faults(
+                FramedCompoundDisrupter::decode(data).into_inner(),
+                name.contains("coding"),
+            )
+        }
+    }
+
+    /// The fault labels the multi-epoch preparation of `envelope` arms.
+    fn multi_epoch_faults(
+        envelope: FaultEnvelope<MarshalMultiEpochInput>,
+    ) -> BTreeSet<&'static str> {
+        let (envelope, crash, _, settings, cut) =
+            compound::prepare_with(envelope, false, |input| &mut input.base);
+        fault_labels(
+            !envelope.clogs.is_empty(),
+            !envelope.slow.is_empty(),
+            crash.is_some(),
+            cut.is_temporary(),
+            &settings,
+        )
+    }
+
+    /// The fault labels the compound preparation of `envelope` arms on the
+    /// coding stack or the standard one.
+    fn compound_faults(
+        envelope: FaultEnvelope<MarshalDisrupterInput>,
+        coding: bool,
+    ) -> BTreeSet<&'static str> {
+        let (envelope, crash, _, settings, cut) = compound::prepare(envelope, coding);
+        fault_labels(
+            !envelope.clogs.is_empty(),
+            !envelope.slow.is_empty(),
+            crash.is_some(),
+            cut.is_temporary(),
+            &settings,
+        )
+    }
+
+    /// The fault labels of armed clogs, slow links, a crash, a temporary
+    /// channel cut and `settings`.
+    fn fault_labels(
+        clogs: bool,
+        slow: bool,
+        crash: bool,
+        cut: bool,
+        settings: &hetero::Settings,
+    ) -> BTreeSet<&'static str> {
         let mut armed = BTreeSet::new();
-        if !clogs.is_empty() {
+        if clogs {
             armed.insert(fault::CLOG_ACTIVE);
         }
-        if !slow.is_empty() {
+        if slow {
             armed.insert(fault::SLOW_ACTIVE);
         }
-        if crash.is_some() {
+        if crash {
             armed.insert(fault::CRASH_ACTIVE);
         }
-        if cut.is_temporary() {
+        if cut {
             armed.insert(fault::CHANNEL_CUT_TEMP);
         }
         if !settings.hetero.is_homogeneous() {
