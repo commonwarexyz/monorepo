@@ -32,6 +32,7 @@ use super::{
         self, CHAOS_CERTIFICATION_TIMEOUT, CHAOS_EPISODE_STEPS, CHAOS_LEADER_TIMEOUT,
         CHAOS_RESTART_DOWNTIME, ChaosReporter, ChaosValidator, Crashes,
     },
+    storage::StorageFaults,
 };
 use crate::mallory::lifecycle;
 use commonware_consensus::simplex::mocks::{relay, reporter};
@@ -209,7 +210,15 @@ impl<P: Simplex> Crashes<P> for Hosts<P> {
         Box::pin(self.restart(mv, participants, relay, input)).await;
     }
 
-    async fn reload(
+    async fn reload_crash(
+        &mut self,
+        mv: &mut ChaosValidator<P>,
+        _context: &deterministic::Context,
+    ) {
+        Box::pin(self.crash(mv)).await;
+    }
+
+    async fn reload_restart(
         &mut self,
         mv: &mut ChaosValidator<P>,
         context: &deterministic::Context,
@@ -218,7 +227,6 @@ impl<P: Simplex> Crashes<P> for Hosts<P> {
         relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
         input: &FuzzInput,
     ) {
-        Box::pin(self.crash(mv)).await;
         context.sleep(CHAOS_RESTART_DOWNTIME).await;
         Box::pin(self.restart(mv, participants, relay, input)).await;
     }
@@ -285,7 +293,11 @@ fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCr
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
-    let executor = deterministic::Runner::new(deterministic::Config::new().with_rng(rng));
+    let executor = deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_rng(rng)
+            .with_timeout(Some(runner::runtime_deadline(steps, &input.knobs))),
+    );
     let crash_plans = FuzzRng::new(
         input
             .runtime_tape()
@@ -353,6 +365,7 @@ fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCr
             &input,
             steps,
             &mut hosts,
+            &mut StorageFaults::none(),
         )
         .await
     })
@@ -451,7 +464,7 @@ mod tests {
     /// survives, so no crash changes a durable image.
     const CLEAN: TornCrash = TornCrash {
         torn: false,
-        mode: deterministic::PartialWriteMode::Prefix,
+        mode: deterministic::PartialWriteMode::Subset,
         retention: 0,
         wait: std::time::Duration::ZERO,
     };

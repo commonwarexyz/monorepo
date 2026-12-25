@@ -174,16 +174,29 @@ impl Plans {
         }
     }
 
-    /// The plans of a plan slot. Pure: the same slot gives the same plans.
+    /// The plans of a plan slot for a run of [`slow::NODES`] validators
+    /// ([`Self::from_slot_for`]).
+    pub fn from_slot(slot: [u8; PLAN_SLOT_BYTES]) -> Self {
+        Self::from_slot_for(slow::NODES, slot)
+    }
+
+    /// The plans of a plan slot for a run of `n` validators. Pure: the same
+    /// slot gives the same plans.
     ///
     /// Byte 0 gives the axes, `1 + slot[0] % 7`: one of the seven non-empty
     /// sets, so every slot, the all-zero one included, arms at least one axis.
     /// Each axis draws only from its own sub-slot: a set clog bit with
     /// [`ClogPlan::draw_some`] over [`CLOG_SUBSLOT`], a set slow bit with
-    /// [`SlowPlan::draw`] over [`SLOW_SUBSLOT`], and a set third bit keeps
-    /// [`THIRD_SUBSLOT`] for [`FaultEnvelope::third`]. A change to the bytes of
-    /// one sub-slot changes no other axis and not the mask.
-    pub fn from_slot(slot: [u8; PLAN_SLOT_BYTES]) -> Self {
+    /// [`SlowPlan::draw_for`] of `n` nodes over [`SLOW_SUBSLOT`], and a set
+    /// third bit keeps [`THIRD_SUBSLOT`] for [`FaultEnvelope::third`]. A
+    /// change to the bytes of one sub-slot changes no other axis and not the
+    /// mask.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slow bit is set and `n` is not a size
+    /// [`SlowPlan::draw_for`] takes.
+    pub fn from_slot_for(n: usize, slot: [u8; PLAN_SLOT_BYTES]) -> Self {
         let axes = Axes::new(1 + slot[0] % 7);
         Self {
             axes,
@@ -193,7 +206,7 @@ impl Plans {
                 ClogPlan::default()
             },
             slow: if axes.slow() {
-                SlowPlan::draw(&slot[SLOW_SUBSLOT])
+                SlowPlan::draw_for(n, &slot[SLOW_SUBSLOT])
             } else {
                 SlowPlan::default()
             },
@@ -280,9 +293,11 @@ impl<I> FaultEnvelope<I> {
     /// Asks `budget` for the clogs and slow links of the run, among `n`
     /// validators, and keeps only what it grants. A clog on node `c.node % n`
     /// is [`Fault::Clogged`] until its end, or until `heal.clogs_by` when that
-    /// comes first. A node that sends on a pair with a non-zero class or a
-    /// spell is [`Fault::Slowed`] until `heal.slow_by`; when that is refused,
-    /// its pairs keep their underlying links and lose their spells.
+    /// comes first. A node among the first `n` of the slow plan's participants
+    /// that sends to one of them on a pair with a non-zero class or a spell is
+    /// [`Fault::Slowed`] until `heal.slow_by`; when that is refused, its pairs
+    /// keep their underlying links and lose their spells. The slow plan keeps
+    /// its number of participants.
     pub fn admit(&mut self, budget: &mut FaultBudget, n: usize, heal: Heal) {
         self.clogs.retain(|clog| {
             let end = clog.start + clog.length;
@@ -294,8 +309,9 @@ impl<I> FaultEnvelope<I> {
             ) == Decision::Granted
         });
 
-        let nodes = n.min(slow::NODES);
-        let mut classes = [[0u8; slow::NODES]; slow::NODES];
+        let size = self.slow.nodes();
+        let nodes = n.min(size);
+        let mut classes = vec![vec![0u8; size]; size];
         let mut kept = Vec::new();
         for (sender, row) in classes.iter_mut().enumerate().take(nodes) {
             let spells: Vec<_> = self
@@ -319,7 +335,7 @@ impl<I> FaultEnvelope<I> {
                 kept.extend(spells);
             }
         }
-        self.slow = SlowPlan::new(classes).with_spells(kept);
+        self.slow = SlowPlan::new_for(size, classes).with_spells(kept);
     }
 
     /// Runs `f` on the inner input with `budget` armed ([`fault_budget::arm`])
@@ -682,6 +698,66 @@ mod tests {
         );
         assert!(run.clogs.is_empty() && run.slow.is_empty());
         assert_eq!(budget.refused(), 3);
+    }
+
+    /// A plan slot for four nodes gives the plans of [`Plans::from_slot`], and
+    /// for seven a slow plan of seven drawn from the same slow sub-slot; the
+    /// other axes do not depend on the size.
+    #[test]
+    fn a_plan_slot_sizes_its_slow_plan_to_the_committee() {
+        let mut rng = commonware_utils::test_rng();
+        let mut slowed = 0;
+        for _ in 0..256 {
+            let mut slot = [0u8; PLAN_SLOT_BYTES];
+            rng.fill_bytes(&mut slot);
+            assert_eq!(
+                Plans::from_slot_for(slow::NODES, slot),
+                Plans::from_slot(slot)
+            );
+            let four = Plans::from_slot(slot);
+            let seven = Plans::from_slot_for(7, slot);
+            assert_eq!((seven.axes, &seven.clogs), (four.axes, &four.clogs));
+            if seven.axes.slow() {
+                slowed += 1;
+                assert_eq!(seven.slow, SlowPlan::draw_for(7, &slot[SLOW_SUBSLOT]));
+                assert_eq!(seven.slow.nodes(), 7);
+            } else {
+                assert_eq!(seven.slow, SlowPlan::default());
+            }
+        }
+        assert!(slowed > 0);
+    }
+
+    /// A slow plan of seven participants keeps every slowed sender the budget
+    /// grants, and the spells of those senders, past the first four included.
+    #[test]
+    fn admit_takes_every_participant_of_a_larger_plan() {
+        let mut classes = vec![vec![0u8; 7]; 7];
+        for (sender, row) in classes.iter_mut().enumerate() {
+            row[(sender + 1) % 7] = 2;
+        }
+        let spell = slow::Spell {
+            sender: 5,
+            receiver: 6,
+            start: Duration::ZERO,
+            length: Duration::from_millis(5),
+            extra: Duration::from_millis(1),
+        };
+        let slow = SlowPlan::new_for(7, classes).with_spells(vec![spell]);
+        let mut budget = FaultBudget::new(7, 2).with_barrier(secs(20));
+        let mut run = envelope(Vec::new(), slow.clone());
+        run.admit(
+            &mut budget,
+            7,
+            Heal {
+                clogs_by: None,
+                slow_by: secs(5),
+            },
+        );
+        assert_eq!(run.slow, slow);
+        assert_eq!(run.slow.spells(), &[spell]);
+        assert_eq!(budget.faulty(), 7);
+        assert_eq!(budget.faults(6), vec![Fault::Slowed]);
     }
 
     /// Fitted clogs keep their nodes, directions and order, scale with the

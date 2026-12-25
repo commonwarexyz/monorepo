@@ -18,8 +18,8 @@ with every component that holds its sender or receiver, runs on a host of its
 own. A validator crash is `Host::crash` behind
 the crash barrier; a restart is `Host::restart` with fresh channels. The
 runtime tears the crashed host's unsynced writes itself, under a plan drawn
-with the single-node crash classes. `TornCrash::draw` keeps its own odds, so the
-drivers that crash a whole runtime keep their seed schedules. No existing
+with the single-node crash classes. `TornCrash::draw` keeps its own odds for the
+drivers that crash a whole runtime. No existing
 target changes behaviour or input decoding.
 
 ## Why hosts
@@ -55,8 +55,13 @@ through `clog::wrap` as in `setup_network`), and links every pair with
 `default_link`. It attaches no clog, slow, gray-failure or rollback plan. A
 clog hold must exist before a receiver is wrapped, and `start` wraps every
 first receiver before it returns, so a hold attached after `start` reaches only
-the receivers that restarts register later. The first target that needs clogs
-adds a step between the network start and the first registration.
+the receivers that restarts register later. `Cluster::start_with_hook` takes a
+hook that runs on the simulator host's root context, with the validators' keys,
+after the network starts and before the first registration and link: a clog
+plan, slow links or a pair hold attached there reaches every receiver the
+cluster wraps and every link it installs, at the start and after each restart
+and `relink` (`a_hook_reaches_the_first_and_the_restarted_channels`). `start`
+is `start_with_hook` with a hook that does nothing.
 
 A reporter that a validator's restart keeps must live on the simulator host:
 the mock reporter samples the context it was created with, and a crashed host's
@@ -207,16 +212,17 @@ what `torn_crash::run` does when it resets the config after a runtime crash.
 | Whole | 1 in `WHOLE_CRASH_ODDS` (4) | retention 100: every unsynced byte is kept |
 | Torn | the rest (1 in 2) | retention 0 to 100 |
 
-Every plan draws its mode (`Prefix` or `Subset`, 1 in 2 each) and a wait of 0
-to `yielding_sync::turns()` ms before the crash, which at one millisecond per
-executor turn lands the crash at a drawn point of the syncs in flight (the
-suspended syncs of `yielding_sync`).
+Every plan keeps a scattered subset of each unsynced write
+(`PartialWriteMode::Subset`) and draws a wait of 0 to `yielding_sync::turns()`
+ms before the crash, which at one millisecond per executor turn lands the crash
+at a drawn point of the syncs in flight (the suspended syncs of
+`yielding_sync`).
 
 These are the class odds of the single-node tear, so a driver that moves from
 the single-node tear to hosts keeps its odds of clean, whole and torn crashes;
 the torn images themselves differ, as below.
-`TornCrash::draw` keeps its own two-way draw (clean 1 in 4, torn otherwise),
-so the drivers that crash a whole runtime keep their seed schedules.
+`TornCrash::draw` keeps its own two-way draw (clean 1 in 4, torn otherwise)
+for the drivers that crash a whole runtime, also in `Subset`.
 
 The runtime's tear differs from the single-node tear in two ways:
 
@@ -224,15 +230,14 @@ The runtime's tear differs from the single-node tear in two ways:
    through a resize fault config, which also makes resizes fail; the plan arms
    none, so every unsynced resize is lost. The single-node tear can keep one
    (`TearPlan::resize_retention`).
-2. **A prefix is a run of kept bytes.** The runtime's `Prefix` keeps bytes
-   until the first failed draw at the plan's retention `r`, a run of
-   `r / (100 - r)` bytes on average (1 at 50, 99 at 99), so only retention 100
-   keeps a long prefix; the single-node tear cuts at a uniform point in
-   `0..=len`. Storage behind the paged writer, which rewrites a page from its
-   start and resubmits the page's durable prefix byte for byte, therefore
-   almost never sees a `Prefix` plan below retention 100 change a durable
-   byte: there the torn class is `Subset` in effect
-   (`simplex-chaos-on-hosts.md`, calibration).
+2. **No prefix plan.** The runtime's `Prefix` keeps bytes until the first
+   failed draw at the plan's retention `r`, a run of `r / (100 - r)` bytes on
+   average (1 at 50, 99 at 99), so only retention 100 keeps a long prefix; the
+   single-node tear cuts at a uniform point in `0..=len` instead. Storage
+   behind the paged writer, which rewrites a page from its start and resubmits
+   the page's durable prefix byte for byte, almost never sees such a run change
+   a durable byte (`simplex-chaos-on-hosts.md`, calibration), so the layer
+   draws only `Subset` plans.
 
 Neither the plan nor the layer waits for an unsynced write before a crash
 (the single-node tear's `target_unsynced`): the crash tears whatever is
@@ -297,7 +302,8 @@ the auditor state.
 | `validator_hosts_have_distinct_addresses_apart_from_the_simulator`, `crash_classes_have_their_documented_odds`, `drawn_plans_stay_within_their_bounds`, `joined_metrics_keep_each_hosts_samples` | Pure |
 | `a_crash_keeps_what_the_hosts_plan_allows_and_nothing_else` | Pure, a scripted storage program with no timing: under clean, whole, prefix and subset plans the synced block survives, the tail holds only the unsynced write's bytes or zeros, a prefix tail is unbroken, the crash image equals what the restarted host reads, and the other host's storage is unchanged; each holds for every draw of the runtime |
 | `a_restart_arms_the_next_plan` | Pure, a scripted program with no timing: the armed write policy matches the drawn plan at start and after a restart |
-| `a_barrier_run_replays_exactly`, `a_validator_restart_replays_exactly` | Repeatability |
+| `a_hook_reaches_the_first_and_the_restarted_channels` | Hook control, a probe run with no engines, driven by events rather than times: a slow plan attached in the hook gives the initial links their classes, and a clog plan attached there holds a probe to the held validator before its crash and another after its restart, until the release hands the second probe to the restarted incarnation |
+| `a_barrier_run_replays_exactly`, `a_validator_restart_replays_exactly`, `a_hooked_run_replays_exactly` | Repeatability |
 | `validators_crash_and_restart_on_their_hosts` | No-panic smoke: four Simplex engines, suspended syncs, two crash and restart cycles of one validator under drawn plans, journal judged on the restarted host each time, engine rebuilt, joined metrics read for every validator |
 
 ## Cost

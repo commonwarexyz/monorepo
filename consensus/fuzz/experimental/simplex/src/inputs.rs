@@ -39,8 +39,8 @@ pub type FastInput = FramedInput<catalog::Fast>;
 /// targets, whose runners pin the network and run no Disrupter.
 pub type CampaignInput = FramedInput<catalog::Campaign>;
 
-/// The input of the chaos target: the campaign input, the engine knobs and
-/// the congestion.
+/// The input of the chaos target: the campaign input, the engine knobs, the
+/// congestion and the storage faults.
 pub type ChaosInput = FramedInput<catalog::Chaos>;
 
 /// The input of the Twins mutator targets.
@@ -89,16 +89,20 @@ pub fn clogged<T: ConfigTuple>(input: SlottedFramedInput<T, ClogExt>) -> Clogged
     Clogged::new(inner, ext.plan)
 }
 
-/// The shared input of a slow-link input under the slow links of its plan slot.
+/// The shared input of a slow-link input under the slow links of its plan slot,
+/// sized to the run's committee ([`SlowExt::plan_for`]).
 pub fn slowed(input: SlowInput) -> Slowed<FuzzInput> {
     let (inner, ext) = input.into_fuzz_input();
-    Slowed::new(inner, ext.plan)
+    let plan = ext.plan_for(inner.configuration.n as usize);
+    Slowed::new(inner, plan)
 }
 
-/// The shared input of a compound input under the fault plans of its plan slot.
+/// The shared input of a compound input under the fault plans of its plan slot,
+/// sized to the run's committee ([`CompoundExt::plans_for`]).
 pub fn enveloped(input: CompoundInput) -> FaultEnvelope<FuzzInput> {
     let (inner, ext) = input.into_fuzz_input();
-    FaultEnvelope::new(inner, ext.plans)
+    let plans = ext.plans_for(inner.configuration.n as usize);
+    FaultEnvelope::new(inner, plans)
 }
 
 /// [`fuzz_audit_with`] on a four-node audit input, with the rejected

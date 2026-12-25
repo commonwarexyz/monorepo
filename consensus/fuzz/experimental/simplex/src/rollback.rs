@@ -1,9 +1,10 @@
-//! Rollback runs of four honest Simplex validators
+//! Rollback runs of four to seven honest Simplex validators
 //! (`exp_simplex_cert_mock_rollback`).
 //!
-//! Four honest validators ([`N4F0C4`]) run on a connected, loss-free network.
-//! The armed [`RollbackPlan`] names the leader `L` of a target view `v`, a peer
-//! `P` and two others ([`rollback`]), and the run goes:
+//! Four to seven honest validators run on a connected, loss-free network. The
+//! armed [`RollbackPlan`] names the leader `L` of a target view `v`, a peer `P`
+//! and the others, every validator but `L` and `P` ([`rollback`]), and the run
+//! goes:
 //!
 //! 1. When a node reaches `v - 2` (a certificate for it or a later view, or a
 //!    nullification that covers it: [`rollback::reached`]), `L`'s messages to
@@ -16,13 +17,13 @@
 //!    `v` within the post-GST window (`post_gst_window`).
 //! 4. After the plan's downtime, a crashed `L` restarts on its storage, its
 //!    journal judged as in every durable restart, and every pair opens
-//!    ([`Controller::rejoin`]): `O1` and `O2` receive what `L` sent them.
-//! 5. Phase `rollback-rejoin`: all four must finalize one above the highest view
-//!    any of them had finalized ([`TargetPolicy::AdvanceGlobalMax`]) within the
-//!    same window.
+//!    ([`Controller::rejoin`]): the others receive what `L` sent them.
+//! 5. Phase `rollback-rejoin`: all validators must finalize one above the
+//!    highest view any of them had finalized ([`TargetPolicy::AdvanceGlobalMax`])
+//!    within the same window.
 //!
 //! A phase that misses its window panics with each watched node's state and the
-//! plan. The run then checks the Chaos safety suite over the four engines and
+//! plan. The run then checks the Chaos safety suite over all engines and
 //! that no validator blocked another, and records in [`rollback::report`] what
 //! the nodes saw of `L`'s proposal before the rejoin.
 
@@ -45,7 +46,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode,
-    N4F0C4, PublicKeyOf, ReporterWiring, build_validator_with_reporter, default_link,
+    PublicKeyOf, ReporterWiring, build_validator_with_reporter, default_link,
     draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size, print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy},
     rollback::{self, Controller, Roles, RollbackInput, RollbackPlan, Sighting},
@@ -77,16 +78,17 @@ const POLL: Duration = Duration::from_millis(1);
 /// The Chaos runner's input ([`FuzzInput`]) and the plan of a rollback input.
 ///
 /// The base stream gives the term length, the forwarding policy, the mailbox
-/// size, the reporter wiring, the seed of the runtime's tape and last the
-/// lookahead and handoff ([`draw_lookahead_and_handoff`]). The rest is fixed:
-/// four honest validators ([`N4F0C4`]) on a connected network without degraded
-/// links, every validator certifies and no block is withheld. The rollback
-/// stream gives the plan.
+/// size, the reporter wiring, the seed of the runtime's tape, the lookahead
+/// and handoff ([`draw_lookahead_and_handoff`]) and last the committee
+/// (`draw_committee`): four honest validators
+/// ([`N4F0C4`](commonware_consensus_fuzz_core::N4F0C4)) for the
+/// empty input, otherwise four to seven. The rest is fixed: a connected network
+/// without degraded links, every validator certifies and no block is withheld.
+/// The rollback stream gives the plan, of the committee's size.
 pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
     let mut base = input.base();
     let mut run =
         FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).expect("the empty input decodes");
-    run.configuration = N4F0C4;
     run.partition = Partition::Connected;
     run.degraded_network = false;
     run.certify = CertifyChoice::Always;
@@ -106,12 +108,14 @@ pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
     run.reporting = ReporterWiring::arbitrary(&mut Unstructured::new(&knobs[4..]))
         .expect("a short input decodes");
     run.raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
+    run.configuration = crate::draw_committee(input.bytes(), &mut base);
+    let nodes = run.configuration.n as usize;
     // This decoder draws neither the size gate nor a degraded victim: every
     // run may arm the fuzzed sizes, and the victim is the last node.
     run.sizes_enable = true;
-    run.degraded_victim = N4F0C4.n as usize - 1;
-    (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
-    let plan = RollbackPlan::draw(&mut input.rollback());
+    run.degraded_victim = nodes - 1;
+    let plan = RollbackPlan::draw_for(&mut input.rollback(), nodes);
     (run, plan)
 }
 
@@ -184,13 +188,13 @@ fn sighting<P: Simplex>(
         proposed: voted::<P>(&reporters[roles.leader], view, leader),
         peer_saw: voted::<P>(&reporters[roles.peer], view, leader),
         others_saw: roles
-            .others
+            .others()
             .iter()
             .any(|other| voted::<P>(&reporters[*other], view, leader)),
         notarized: reporters
             .iter()
             .any(|reporter| reporter.inner().notarizations.lock().contains_key(&view)),
-        nullified: roles.others.iter().any(|other| {
+        nullified: roles.others().iter().any(|other| {
             reporters[*other]
                 .inner()
                 .nullifications
@@ -368,7 +372,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
         }
         controller.rejoin(&context).await;
 
-        // Phase B: all four finalize one above the highest view.
+        // Phase B: all validators finalize one above the highest view.
         // The latest finalization a reporter got can be older than one it got
         // before (a journal replay, a held message), so the baseline is the
         // highest.
@@ -380,7 +384,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
             .targets(&baselines)
             .first()
             .copied()
-            .expect("four reporters");
+            .expect("the run has reporters");
         let (finalizers, watches) = spawn_finalizers(
             &context,
             &participants,
@@ -410,6 +414,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
 
         context.sleep(CHAOS_FINISH_SETTLE).await;
         check_safety::<P>(
+            input.configuration,
             &mut Checker::new(),
             &reporters,
             term_length,
@@ -443,9 +448,10 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SimplexCertificateMock;
+    use crate::{DRAWN_COMMITTEES, SimplexCertificateMock};
     use commonware_consensus::{Handoff, types::ViewDelta};
     use commonware_consensus_fuzz_core::{
+        Configuration, N4F0C4, N7F0C7,
         rollback::{DOWN_STEP, Event, MAX_DOWN_STEPS, STAGE_DELAYS_MS},
         simplex_audit::{self, AutomatonEvent},
     };
@@ -585,9 +591,19 @@ mod tests {
         }
     }
 
-    /// The run of `input`'s decoding, with `plan` armed in place of its own.
+    /// Sets the committee of `run` to `nodes` honest validators, the victim the
+    /// last, as the decoder does.
+    fn set_committee(run: &mut FuzzInput, nodes: usize) {
+        let n = u32::try_from(nodes).expect("a small committee");
+        run.configuration = Configuration::new(n, 0, n);
+        run.degraded_victim = nodes - 1;
+    }
+
+    /// The run of `input`'s decoding on the committee of `plan`, with `plan`
+    /// armed in place of its own.
     fn rollback_run(input: &RollbackInput, plan: RollbackPlan) -> String {
-        let (run, _) = decode(input);
+        let (mut run, _) = decode(input);
+        set_committee(&mut run, plan.nodes);
         rollback::run(plan, || run_once::<P>(run))
     }
 
@@ -620,11 +636,11 @@ mod tests {
         assert_eq!(report.phases.len(), 2, "{report:?}");
         let (name, supersede, _) = &report.phases[0];
         assert_eq!(*name, "rollback-supersede");
-        assert_eq!(supersede.len(), 3, "{report:?}");
+        assert_eq!(supersede.len(), plan.nodes - 1, "{report:?}");
         assert!(supersede.iter().all(|watch| watch.node != roles.leader));
         assert!(supersede.iter().all(|watch| watch.target == view.get() + 1));
         assert_eq!(report.phases[1].0, "rollback-rejoin");
-        assert_eq!(report.phases[1].1.len(), 4);
+        assert_eq!(report.phases[1].1.len(), plan.nodes);
         assert!(report.superseded(), "{report:?}");
         if !plan.cut {
             assert!(report.held > 0, "{report:?}");
@@ -634,15 +650,26 @@ mod tests {
 
     #[test]
     fn decoding_keeps_the_run_honest_and_connected() {
+        assert_eq!(
+            decode(&RollbackInput::new(Vec::new())).0.configuration,
+            N4F0C4
+        );
+        let mut sizes = BTreeSet::new();
         for seed in 0u16..200 {
-            let (run, _) = decode(&RollbackInput::new(seed.to_le_bytes().to_vec()));
-            assert_eq!(run.configuration, N4F0C4);
+            let (run, plan) = decode(&RollbackInput::new(seed.to_le_bytes().to_vec()));
+            assert!(DRAWN_COMMITTEES.contains(&run.configuration));
+            assert_eq!(run.configuration.faults, 0);
+            assert_eq!(plan.nodes, run.configuration.n as usize);
+            assert!(usize::from(plan.peer) < plan.nodes - 1);
+            assert_eq!(run.degraded_victim, plan.nodes - 1);
+            sizes.insert(plan.nodes);
             assert!(run.partition.is_connected());
             assert!(!run.degraded_network);
             assert!(run.optimistic_views.get() <= run.term_length.get() + 2);
             assert!((1..=u64::from(MAX_TERM_LENGTH)).contains(&run.term_length.get()));
             assert_eq!(run.raw_bytes.len(), 8);
         }
+        assert_eq!(sizes, BTreeSet::from([4, 5, 6, 7]));
     }
 
     #[test]
@@ -659,6 +686,7 @@ mod tests {
     fn every_plan_dimension_stages_and_supersedes() {
         let plans = [
             RollbackPlan {
+                nodes: rollback::NODES,
                 term_offset: 1,
                 peer: 0,
                 cut: true,
@@ -668,6 +696,7 @@ mod tests {
                 down: Duration::ZERO,
             },
             RollbackPlan {
+                nodes: rollback::NODES,
                 term_offset: 2,
                 peer: 1,
                 cut: false,
@@ -677,6 +706,7 @@ mod tests {
                 down: DOWN_STEP,
             },
             RollbackPlan {
+                nodes: rollback::NODES,
                 term_offset: 3,
                 peer: 2,
                 cut: true,
@@ -698,12 +728,14 @@ mod tests {
     #[test]
     fn a_skipped_trigger_still_stages() {
         let (mut run, _) = decode(&RollbackInput::new(vec![0; 8]));
+        set_committee(&mut run, rollback::NODES);
         run.term_length = TermLength::new(NonZeroU32::new(3).unwrap());
         run.optimistic_views = ViewDelta::zero();
         run.handoff = Handoff::Wait;
         // Terms of three views without lookahead: the target is 7, the trigger
         // 5, and the leader of view 4 is cut until a node reaches 5.
         let plan = RollbackPlan {
+            nodes: rollback::NODES,
             term_offset: 2,
             peer: 0,
             cut: false,
@@ -731,6 +763,64 @@ mod tests {
         assert_eq!(report.phases.len(), 2, "{report:?}");
     }
 
+    /// Seven validators run a held crash and a cut with `P` kept apart without
+    /// a failed check.
+    #[test]
+    fn seven_validators_run_both_fault_modes() {
+        let held = RollbackPlan {
+            nodes: N7F0C7.n as usize,
+            peer: 4,
+            cut: false,
+            ..CRASHING
+        };
+        let apart = RollbackPlan {
+            nodes: N7F0C7.n as usize,
+            term_offset: 2,
+            peer: 1,
+            cut: true,
+            isolate_peer: true,
+            crash: false,
+            stage_delay: Duration::from_millis(STAGE_DELAYS_MS[3]),
+            down: DOWN_STEP,
+        };
+        for (seed, plan) in [(0u8, held), (1, apart)] {
+            rollback_run(&RollbackInput::new(vec![seed; 8]), plan);
+        }
+    }
+
+    /// Seven validators of an attributable scheme run a held crash without a
+    /// failed check: the safety checks read signer sets of the run's committee.
+    #[test]
+    fn seven_attributable_validators_run_a_rollback() {
+        let plan = RollbackPlan {
+            nodes: N7F0C7.n as usize,
+            peer: 3,
+            cut: false,
+            ..CRASHING
+        };
+        let (mut run, _) = decode(&RollbackInput::new(vec![3; 8]));
+        set_committee(&mut run, plan.nodes);
+        rollback::run(plan, || {
+            run_once::<crate::SimplexCertificateMockAttributable>(run)
+        });
+    }
+
+    #[test]
+    fn replaying_a_seven_validator_run_gives_the_same_run() {
+        let plan = RollbackPlan {
+            nodes: N7F0C7.n as usize,
+            peer: 5,
+            cut: false,
+            ..CRASHING
+        };
+        let input = RollbackInput::new(vec![2; 8]);
+        let first = rollback_run(&input, plan);
+        let report = rollback::report();
+        let second = rollback_run(&input, plan);
+        assert_eq!(first, second);
+        assert_eq!(report, rollback::report());
+    }
+
     #[test]
     fn replaying_an_input_gives_the_same_run() {
         let input = RollbackInput::new((0u8..64).collect());
@@ -745,6 +835,7 @@ mod tests {
     /// The first plan of [`every_plan_dimension_stages_and_supersedes`]: it
     /// crashes and restarts `L`, and passes on an input of zeros.
     const CRASHING: RollbackPlan = RollbackPlan {
+        nodes: rollback::NODES,
         term_offset: 1,
         peer: 0,
         cut: true,

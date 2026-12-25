@@ -1,11 +1,11 @@
 //! Gray failures: one honest validator, the victim, is slow, lossy or held on
 //! some of its links while every other link stays loss-free.
 //!
-//! A [`GrayFailurePlan`] names the victim, what happens to its links
-//! ([`GrayKind`]), in which [`Direction`], with which of the other three
-//! participants (`peer_mask`), from when ([`StartTrigger`]) and how
-//! ([`Pattern`]). [`GrayFailurePlan::draw`] decodes a plan from any byte
-//! stream, the empty one included, and every plan degrades at least one
+//! A [`GrayFailurePlan`] names the run's number of participants, the victim,
+//! what happens to its links ([`GrayKind`]), in which [`Direction`], with which
+//! of the other participants (`peer_mask`), from when ([`StartTrigger`]) and
+//! how ([`Pattern`]). [`GrayFailurePlan::draw_for`] decodes a plan from any
+//! byte stream, the empty one included, and every plan degrades at least one
 //! directed pair.
 //!
 //! A gray-failure target takes a [`GrayFailureInput`], which gives two streams
@@ -29,7 +29,11 @@
 //! [`report`] keeps what the controller did in the last run on this thread, for
 //! tests.
 
-use crate::{clog, fault_log, progress::Watch, utils::set_link};
+use crate::{
+    clog, fault_log,
+    progress::Watch,
+    utils::{MAX_PARTITION_NODES, set_link},
+};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor as _, deterministic};
@@ -44,7 +48,9 @@ use std::{
 /// stream over the same bytes.
 pub const GRAY_TAG: u8 = 0x9d;
 
-/// The participants of a gray-failure run: four honest validators.
+/// The participants of a plan from [`GrayFailurePlan::draw`]: four honest
+/// validators. [`GrayFailurePlan::draw_for`] takes 2 to
+/// [`MAX_PARTITION_NODES`].
 pub const NODES: usize = 4;
 
 /// Added latency of a [`GrayKind::Slow`] pair, in milliseconds.
@@ -150,17 +156,19 @@ pub enum Pattern {
     Flap { degraded_ms: u16, open_ms: u16 },
 }
 
-/// One gray failure of a run of [`NODES`] participants.
+/// One gray failure of a run of `nodes` participants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrayFailurePlan {
-    /// The degraded participant, below [`NODES`].
+    /// The number of participants, 2 to [`MAX_PARTITION_NODES`].
+    pub nodes: usize,
+    /// The degraded participant, below `nodes`.
     pub victim: usize,
     /// What happens to its degraded pairs.
     pub kind: GrayKind,
     /// Which way they point.
     pub direction: Direction,
     /// Which of the other participants the victim has degraded pairs with: bit
-    /// `i` is the `i`-th of them in index order. 1 to 7.
+    /// `i` is the `i`-th of them in index order. 1 to `2^(nodes - 1) - 1`.
     pub peer_mask: u8,
     /// When the pairs are first degraded.
     pub start: StartTrigger,
@@ -169,13 +177,26 @@ pub struct GrayFailurePlan {
 }
 
 impl GrayFailurePlan {
-    /// Decodes a plan from `stream` for a run whose first phase requires the
-    /// progress `target`. Every field is in its documented range. An
-    /// [`StartTrigger::AfterProgress`] waits for 1 to `min(4, target - 1)`, so
-    /// the first phase cannot end before it degrades the pairs; a `target`
-    /// below 2 gives [`StartTrigger::Genesis`].
+    /// Decodes a plan of [`NODES`] participants ([`Self::draw_for`]).
     pub fn draw(stream: &mut FuzzRng, target: u64) -> Self {
-        let victim = stream.random_range(0..NODES);
+        Self::draw_for(stream, NODES, target)
+    }
+
+    /// Decodes a plan of `nodes` participants from `stream` for a run whose
+    /// first phase requires the progress `target`. Every field is in its
+    /// documented range. An [`StartTrigger::AfterProgress`] waits for 1 to
+    /// `min(4, target - 1)`, so the first phase cannot end before it degrades
+    /// the pairs; a `target` below 2 gives [`StartTrigger::Genesis`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nodes` is not from 2 to [`MAX_PARTITION_NODES`].
+    pub fn draw_for(stream: &mut FuzzRng, nodes: usize, target: u64) -> Self {
+        assert!(
+            (2..=MAX_PARTITION_NODES).contains(&nodes),
+            "a gray failure has 2 to {MAX_PARTITION_NODES} nodes, not {nodes}"
+        );
+        let victim = stream.random_range(0..nodes);
         let kind = match stream.random_range(0..3u8) {
             0 => GrayKind::Hold,
             1 => GrayKind::Slow {
@@ -192,7 +213,7 @@ impl GrayFailurePlan {
             1 => Direction::Outbound,
             _ => Direction::Both,
         };
-        let peer_mask = stream.random_range(1..=7u8);
+        let peer_mask = stream.random_range(1..=(1u8 << (nodes - 1)) - 1);
         let latest = MAX_START_PROGRESS.min(target.saturating_sub(1));
         let after = stream.random_range(0..2u8) == 1;
         let start = if after && latest >= 1 {
@@ -209,6 +230,7 @@ impl GrayFailurePlan {
             Pattern::Continuous
         };
         Self {
+            nodes,
             victim,
             kind,
             direction,
@@ -220,7 +242,9 @@ impl GrayFailurePlan {
 
     /// The participants other than the victim, in index order.
     pub fn healthy(&self) -> Vec<usize> {
-        (0..NODES).filter(|node| *node != self.victim).collect()
+        (0..self.nodes)
+            .filter(|node| *node != self.victim)
+            .collect()
     }
 
     /// The participants the victim has degraded pairs with, in index order.
@@ -530,7 +554,7 @@ impl<P: Array> GrayController<P> {
     ///
     /// # Panics
     ///
-    /// Panics unless there are [`NODES`] participants, or if a
+    /// Panics unless there are as many participants as the plan has, or if a
     /// [`GrayKind::Hold`] plan has no pair hold ([`attach`]).
     pub async fn arm(
         context: &deterministic::Context,
@@ -539,7 +563,11 @@ impl<P: Array> GrayController<P> {
         base: &Link,
     ) -> Option<Self> {
         let plan = armed()?;
-        assert_eq!(participants.len(), NODES, "a gray failure has four nodes");
+        assert_eq!(
+            participants.len(),
+            plan.nodes,
+            "a gray failure has the plan's nodes"
+        );
         let hold = (plan.kind == GrayKind::Hold).then(|| {
             HOLD.with_borrow(|hold| {
                 hold.as_ref()
@@ -693,6 +721,67 @@ mod tests {
         }
     }
 
+    /// A plan of four participants decodes as [`GrayFailurePlan::draw`] does.
+    #[test]
+    fn a_four_node_draw_is_the_default_draw() {
+        for seed in 0u16..512 {
+            let stream = || FuzzRng::new(seed.to_le_bytes().to_vec());
+            assert_eq!(
+                GrayFailurePlan::draw_for(&mut stream(), NODES, 12),
+                GrayFailurePlan::draw(&mut stream(), 12)
+            );
+        }
+        assert_eq!(
+            GrayFailurePlan::draw_for(&mut FuzzRng::new(Vec::new()), NODES, 12),
+            GrayFailurePlan::draw(&mut FuzzRng::new(Vec::new()), 12)
+        );
+    }
+
+    /// A plan of each size picks any participant as the victim and any
+    /// non-empty set of the others as its peers.
+    #[test]
+    fn draws_cover_the_victims_and_peers_of_every_size() {
+        for nodes in 2..=MAX_PARTITION_NODES {
+            let plans: Vec<_> = (0u16..4000)
+                .map(|seed| {
+                    GrayFailurePlan::draw_for(
+                        &mut FuzzRng::new(seed.to_le_bytes().to_vec()),
+                        nodes,
+                        12,
+                    )
+                })
+                .collect();
+            let victims: BTreeSet<usize> = plans.iter().map(|plan| plan.victim).collect();
+            assert_eq!(victims, (0..nodes).collect(), "{nodes} nodes");
+            let masks: BTreeSet<u8> = plans.iter().map(|plan| plan.peer_mask).collect();
+            assert_eq!(
+                masks,
+                (1..=(1u8 << (nodes - 1)) - 1).collect(),
+                "{nodes} nodes"
+            );
+            for plan in &plans {
+                assert_eq!(plan.nodes, nodes);
+                assert_eq!(plan.healthy().len(), nodes - 1);
+                assert!(
+                    plan.pairs().iter().all(|(sender, receiver)| *sender < nodes
+                        && *receiver < nodes
+                        && (*sender == plan.victim) != (*receiver == plan.victim)),
+                    "{plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draws_refuse_a_size_out_of_range() {
+        for nodes in [1, MAX_PARTITION_NODES + 1] {
+            let drawn = std::panic::catch_unwind(|| {
+                GrayFailurePlan::draw_for(&mut FuzzRng::new(vec![1]), nodes, 12)
+            });
+            assert!(drawn.is_err(), "{nodes} nodes");
+        }
+    }
+
     #[test]
     fn draws_reach_every_value_of_every_dimension() {
         let plans = plans(12);
@@ -763,6 +852,7 @@ mod tests {
     #[test]
     fn pairs_follow_the_direction_and_the_mask() {
         let plan = GrayFailurePlan {
+            nodes: NODES,
             victim: 1,
             kind: GrayKind::Hold,
             direction: Direction::Inbound,
@@ -791,6 +881,7 @@ mod tests {
         let base = default_link();
         let ms = Duration::from_millis;
         let mut plan = GrayFailurePlan {
+            nodes: NODES,
             victim: 0,
             kind: GrayKind::Slow {
                 latency_ms: 300,
@@ -822,6 +913,7 @@ mod tests {
     #[test]
     fn plans_print_every_field() {
         let plan = GrayFailurePlan {
+            nodes: NODES,
             victim: 2,
             kind: GrayKind::Lossy {
                 drop_pct: 40,
@@ -901,6 +993,7 @@ mod tests {
     #[test]
     fn a_held_pair_queues_in_order_until_the_heal() {
         let plan = GrayFailurePlan {
+            nodes: NODES,
             victim: 1,
             kind: GrayKind::Hold,
             direction: Direction::Inbound,
@@ -941,6 +1034,7 @@ mod tests {
     #[test]
     fn a_flapping_hold_delivers_while_open() {
         let plan = GrayFailurePlan {
+            nodes: NODES,
             victim: 1,
             kind: GrayKind::Hold,
             direction: Direction::Inbound,
@@ -970,6 +1064,7 @@ mod tests {
     #[test]
     fn a_slow_pair_delays_only_its_messages() {
         let plan = GrayFailurePlan {
+            nodes: NODES,
             victim: 1,
             kind: GrayKind::Slow {
                 latency_ms: 2000,

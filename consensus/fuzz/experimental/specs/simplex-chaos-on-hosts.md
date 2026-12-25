@@ -31,7 +31,8 @@ behaviour.
 | What a crash can tear | the voter journal partition | everything the host wrote since its last sync |
 | Before the crash | waits for an unsynced write when the plan targets one (`wait_for_unsynced`) | waits the plan's drawn 0 to `yielding_sync::turns()` ms, then crashes on whatever is pending |
 | Unsynced resize | can be kept (`TearPlan::resize_retention`) | always lost (the plan arms no resize fault) |
-| `Prefix` mode | cut at a uniform point of the write | a run of kept bytes, ended by the first failed per-byte draw; below retention 100 it almost never changes the journal (below) |
+| `Prefix` mode | cut at a uniform point of the write | not drawn: the runtime's prefix is a run of kept bytes, ended by the first failed per-byte draw, which below retention 100 almost never changes the journal (below) |
+| Runtime deadline | `runner::runtime_deadline(steps, knobs)` | the same deadline: a host crash waits at most `SYNC_SUSPEND_TURNS` ms, less than the tear wait (`single_node_tear::UNSYNCED_WAIT`) the deadline allows for each crash |
 
 Both draw clean, whole and torn crashes with the same odds (clean 1 in 4,
 whole 1 in 4, torn 1 in 2); see "The torn plan per host" in
@@ -42,8 +43,9 @@ byte (`runtime/src/utils/buffer/paged/mod.rs`, module docs), so a write
 changes durable bytes only past that prefix. A `Prefix` plan below retention
 100 keeps a short run from the start of the write (on average
 `r / (100 - r)` bytes), which almost never gets past the durable prefix: such
-a crash leaves the journal as a clean crash does. On hosts the crashes that
-change the journal therefore come from `Subset` plans and from whole plans. A
+a crash leaves the journal as a clean crash does, so the host layer draws only
+`Subset` plans, and the crashes that change the journal come from them and from
+whole plans. A
 whole plan keeps every pending write in full, so it cuts no record. A record
 cut at one point comes from a `Subset` plan that keeps the new bytes of one
 page write and loses part of a later one, which needs a high retention; the
@@ -61,9 +63,14 @@ enacts `Kill`, `Start` and `Reload` through a `Crashes` backend and every other
 action and check itself.
 
 - `Tears` is the backend of `exp_simplex_cert_mock_chaos`. Its `kill`,
-  `start` and `reload` make the calls the three arms of `enact` made before
-  the split, in the same order (`Tears::plan`, `crash_stop` or `abort_tasks`,
-  `Tears::tear`, `restart_durable`).
+  `start`, `reload_crash` and `reload_restart` make the calls the three arms
+  of `enact` made before the split, in the same order (`Tears::plan`,
+  `crash_stop` or `abort_tasks`, `Tears::tear`, `restart_durable`); a
+  `Reload` is `reload_crash` then `reload_restart`, so the storage fault plan
+  can end the victim's incarnation between the two. `start` first forgets the
+  partition's tear shadows (`ShadowStorage::forget`): after a kill the tear
+  already took them, and after a storage fault stop, which tears nothing,
+  the restart check's raw opens settle their unsynced writes.
 - `Hosts` is the backend of the new target.
 - `pin_input` pins the four input fields every Chaos episode, in one runtime
   or on hosts, overrides
@@ -132,7 +139,9 @@ and the cluster's futures they pass the compiler's layout depth.
   and arms the next (`draw_plan`, with `yielding_sync::turns()` as the bound of
   the wait), because `Host::restart` keeps the fault config. Plans are drawn in
   the order of the restarts, so a saved input replays the same plans.
-  `TornCrash::draw` is unchanged.
+  `draw_plan` draws in `PartialWriteMode::Subset`, as `TornCrash::draw` does,
+  and `TornCrash::draw` keeps its own odds for the drivers that crash a whole
+  runtime.
 - Each crash pushes one line to the decision log, written at the restart that
   judges it: `crash node=<i> plan=<plan> blobs=<n> changed=<n>`, where `blobs`
   counts the journal's blobs after the restart and `changed` those whose
