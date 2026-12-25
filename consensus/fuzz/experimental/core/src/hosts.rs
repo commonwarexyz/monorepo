@@ -207,6 +207,27 @@ impl<P: Simplex> Cluster<P> {
         n: u32,
         plans: FuzzRng,
     ) -> (Self, Vec<P::Scheme>, Vec<NetworkChannels<PublicKeyOf<P>>>) {
+        Self::start_with_hook(world, n, plans, |_, _| {}).await
+    }
+
+    /// [`Self::start`] with `before_register` called on the simulator host's root context and the
+    /// validators' public keys once the simulated network runs, before any channel is registered
+    /// and any pair is linked. A network fault attached there (a clog plan through
+    /// [`crate::clog::attach`], slow links through [`crate::slow::attach`], the pair hold of a
+    /// gray failure or a rollback) reaches every receiver the cluster wraps and every link it
+    /// installs, at the start and at each [`Self::restart`] and [`Self::relink`], since those
+    /// register through [`crate::clog::wrap`] and link through [`crate::slow::link`]. A task the
+    /// hook spawns on the context runs on the simulator host and outlives every crash.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`Self::start`] does.
+    pub async fn start_with_hook(
+        world: World,
+        n: u32,
+        plans: FuzzRng,
+        before_register: impl FnOnce(&deterministic::Context, &[PublicKeyOf<P>]),
+    ) -> (Self, Vec<P::Scheme>, Vec<NetworkChannels<PublicKeyOf<P>>>) {
         assert!(
             single_node_tear::current().is_none(),
             "hosts: a cluster cannot run inside a single-node tear scope"
@@ -240,6 +261,7 @@ impl<P: Simplex> Cluster<P> {
             machines,
             plans,
         };
+        before_register(&cluster.harness, &cluster.participants);
         let mut channels = Vec::with_capacity(cluster.participants.len());
         for index in 0..cluster.participants.len() {
             cluster.arm_next(index);
@@ -484,6 +506,7 @@ mod tests {
         CertifyChoice, DEFAULT_MAILBOX_SIZE, ReporterWiring, build_validator_with_reporter, clog,
         durability::{ReportedArtifacts, check_reported_durable},
         simplex::SimplexCertificateMock,
+        slow,
         state_bounds::{self, CURRENT_VIEW, Node},
         yielding_sync::SYNC_SUSPEND_TURNS,
     };
@@ -1359,6 +1382,176 @@ mod tests {
             barrier_run(Crash::Barrier, SHORT_LINK, 2),
             barrier_run(Crash::Barrier, SHORT_LINK, 2)
         );
+    }
+
+    /// The validator the hooked run holds, crashes and restarts.
+    const HOOK_HELD: usize = 1;
+    /// The validator that sends the hooked run's probes.
+    const HOOK_PROBER: usize = 0;
+    /// The pair the hooked run slows, and its class.
+    const HOOK_SLOWED: (usize, usize) = (2, 3);
+    const HOOK_CLASS: u8 = 3;
+    /// How often the hooked run looks for the event it waits for.
+    const HOOK_POLL: Duration = Duration::from_millis(1);
+
+    /// What the hooked run observed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Hooked {
+        /// The links the slow plan gave.
+        links: Vec<slow::LinkCall>,
+        /// Each probe [`HOOK_HELD`] read: its incarnation and the probe's number.
+        read: Vec<(u32, u8)>,
+        /// The hold changes the clogger applied.
+        holds: Vec<clog::HoldCall>,
+        /// The auditor state.
+        state: String,
+    }
+
+    type ProbesRead = Arc<Mutex<Vec<(u32, u8)>>>;
+
+    /// Reads the probes `receiver` gets and logs each with `incarnation`.
+    fn read_probes(
+        context: deterministic::Context,
+        mut receiver: clog::Receiver<Key>,
+        incarnation: u32,
+        read: ProbesRead,
+    ) {
+        context.spawn(move |_| async move {
+            while let Ok((_, message)) = receiver.recv().await {
+                read.lock().push((incarnation, message.as_ref()[0]));
+            }
+        });
+    }
+
+    /// Sleeps in steps of [`HOOK_POLL`] until `done` holds; the runner's timeout bounds it.
+    async fn wait_for(clock: &impl commonware_runtime::Clock, done: impl Fn() -> bool) {
+        while !done() {
+            clock.sleep(HOOK_POLL).await;
+        }
+    }
+
+    /// A cluster whose hook attaches a slow plan ([`HOOK_SLOWED`]) and a clog plan that holds
+    /// what [`HOOK_HELD`] receives until it is released, then a program driven by events, not
+    /// by times: once the hold is on, probe 1 goes to [`HOOK_HELD`]'s first channel and must be
+    /// held there, unread; [`HOOK_HELD`] crashes behind the barrier and restarts; probe 2 goes
+    /// to the restarted channel and must be held too; the release then hands probe 2 to the
+    /// restarted incarnation.
+    fn hooked_run(seed: u64) -> Hooked {
+        let clogs = clog::ClogPlan::new(vec![clog::Clog {
+            node: HOOK_HELD as u8,
+            dir: clog::Dir::Receive,
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
+        }]);
+        let mut classes = [[0u8; slow::NODES]; slow::NODES];
+        classes[HOOK_SLOWED.0][HOOK_SLOWED.1] = HOOK_CLASS;
+        let slowed = slow::SlowPlan::new(classes);
+        clog::Clogged::new((), clogs).run(|()| {
+            slow::Slowed::new((), slowed).run(|()| {
+                let (read, state) = runner(seed).orchestrate(move |world| async move {
+                    let (mut cluster, _, channels) = Cluster::<P>::start_with_hook(
+                        world.clone(),
+                        VALIDATORS,
+                        plans(seed),
+                        |context, participants| {
+                            clog::attach(context, participants);
+                            slow::attach(&slow::SIMPLEX_CLASSES);
+                        },
+                    )
+                    .await;
+                    let held = cluster.participants()[HOOK_HELD].clone();
+                    let read = ProbesRead::default();
+                    let mut channels: Vec<_> = channels
+                        .into_iter()
+                        .map(|(pair, _, _)| Some(pair))
+                        .collect();
+                    let (mut sender, _) = channels[HOOK_PROBER].take().expect("the prober");
+                    let (_, receiver) = channels[HOOK_HELD].take().expect("the held validator");
+                    read_probes(
+                        cluster.node(HOOK_HELD).child("reader"),
+                        receiver,
+                        0,
+                        read.clone(),
+                    );
+                    wait_for(&world, || {
+                        clog::log()
+                            .iter()
+                            .any(|(_, node, _, receive)| *node == HOOK_HELD && *receive)
+                    })
+                    .await;
+
+                    for (probe, incarnation) in [(1u8, 0u32), (2, 1)] {
+                        if incarnation == 1 {
+                            assert!(cluster.crash_now(HOOK_HELD));
+                            let ((_, receiver), _, _) = cluster.restart(HOOK_HELD).await;
+                            read_probes(
+                                cluster.node(HOOK_HELD).child("reader"),
+                                receiver,
+                                1,
+                                read.clone(),
+                            );
+                        }
+                        sender.send(Recipients::One(held.clone()), vec![probe], false);
+                        let queued = usize::from(probe);
+                        wait_for(&world, || {
+                            clog::held_messages() >= queued || !read.lock().is_empty()
+                        })
+                        .await;
+                        assert!(
+                            read.lock().is_empty(),
+                            "probe {probe} to incarnation {incarnation} passed the hold: {:?}",
+                            read.lock()
+                        );
+                    }
+
+                    clog::release_all().await;
+                    wait_for(&world, || !read.lock().is_empty()).await;
+                    let read = read.lock().clone();
+                    (read, world.auditor().state())
+                });
+                Hooked {
+                    links: slow::log(),
+                    read,
+                    holds: clog::log(),
+                    state,
+                }
+            })
+        })
+    }
+
+    /// Plans attached in the hook reach the cluster: the initial links pass through the slow
+    /// plan, which slows its pair alone, and the clog holds what [`HOOK_HELD`] receives on the
+    /// channels of its first incarnation and on those its restart registers, until the release.
+    #[test]
+    fn a_hook_reaches_the_first_and_the_restarted_channels() {
+        let hooked = hooked_run(3);
+        let slowed = slow::SIMPLEX_CLASSES[usize::from(HOOK_CLASS)].apply(&default_link());
+        for call in &hooked.links {
+            let expected = if (call.sender, call.receiver) == HOOK_SLOWED {
+                &slowed
+            } else {
+                &default_link()
+            };
+            assert_eq!(
+                (call.latency, call.jitter),
+                (expected.latency, expected.jitter),
+                "{call:?}"
+            );
+        }
+        assert!(
+            hooked
+                .links
+                .iter()
+                .any(|call| (call.sender, call.receiver) == HOOK_SLOWED),
+            "the slowed pair was linked through the slow plan: {:?}",
+            hooked.links
+        );
+        assert_eq!(hooked.read, [(1, 2)]);
+    }
+
+    #[test]
+    fn a_hooked_run_replays_exactly() {
+        assert_eq!(hooked_run(5), hooked_run(5));
     }
 
     const PARTITION: &str = "hosts";
