@@ -522,6 +522,16 @@ pub fn attach<P: Array>() {
     }
 }
 
+/// The pair hold [`attach`] started in this run, if any.
+#[cfg(test)]
+pub(crate) fn pair_hold<P: Array>() -> Option<clog::PairHold<P>> {
+    HOLD.with_borrow(|hold| {
+        hold.as_ref()
+            .and_then(|hold| hold.downcast_ref::<clog::PairHold<P>>())
+            .cloned()
+    })
+}
+
 /// Applies the armed plan's network steps to a run (see the module docs).
 pub struct Controller<P: Array> {
     roles: Roles,

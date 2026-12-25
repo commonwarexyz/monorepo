@@ -1554,6 +1554,161 @@ mod tests {
         assert_eq!(hooked_run(5), hooked_run(5));
     }
 
+    /// The validator whose receive side the gray-failure run clogs.
+    const GRAY_CLOGGED: usize = 3;
+
+    /// What the gray-failure run observed: each probe a validator read, as the validator, its
+    /// incarnation and the probe's number; the hold changes the clogger applied; and the
+    /// auditor state.
+    type GrayHooked = (Vec<(usize, u32, u8)>, Vec<clog::HoldCall>, String);
+
+    /// A cluster whose hook attaches a clog plan that holds what [`GRAY_CLOGGED`] receives and a
+    /// held gray failure of [`HOOK_HELD`] ([`gray_failure::attach`]), whose pair hold joins the
+    /// clog's, then a program driven by events: the gray failure holds the pair from
+    /// [`HOOK_PROBER`] to [`HOOK_HELD`]; probe 1 goes to [`HOOK_HELD`] and must be held;
+    /// [`HOOK_HELD`] crashes behind the barrier and restarts; probe 2 goes to the restarted
+    /// channel and must be held too; the gray failure heals, which hands probe 2 to the
+    /// restarted incarnation while the clog still holds probe 3, sent to [`GRAY_CLOGGED`]; the
+    /// release of every hold then hands probe 3 over.
+    fn gray_hooked_run(seed: u64) -> GrayHooked {
+        use crate::gray_failure::{
+            self, Direction, GrayFailurePlan, GrayKind, Pattern, StartTrigger,
+        };
+        let clogs = clog::ClogPlan::new(vec![clog::Clog {
+            node: GRAY_CLOGGED as u8,
+            dir: clog::Dir::Receive,
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
+        }]);
+        let gray = GrayFailurePlan {
+            nodes: VALIDATORS as usize,
+            victim: HOOK_HELD,
+            kind: GrayKind::Hold,
+            direction: Direction::Inbound,
+            peer_mask: 1,
+            start: StartTrigger::Genesis,
+            pattern: Pattern::Continuous,
+        };
+        type Read = Arc<Mutex<Vec<(usize, u32, u8)>>>;
+        fn read_from(
+            context: deterministic::Context,
+            mut receiver: clog::Receiver<Key>,
+            node: usize,
+            incarnation: u32,
+            read: Read,
+        ) {
+            context.spawn(move |_| async move {
+                while let Ok((_, message)) = receiver.recv().await {
+                    read.lock().push((node, incarnation, message.as_ref()[0]));
+                }
+            });
+        }
+        clog::Clogged::new((), clogs).run(|()| {
+            gray_failure::run(gray, || {
+                let (read, state) = runner(seed).orchestrate(move |world| async move {
+                    let (mut cluster, _, channels) = Cluster::<P>::start_with_hook(
+                        world.clone(),
+                        VALIDATORS,
+                        plans(seed),
+                        |context, participants| {
+                            clog::attach(context, participants);
+                            gray_failure::attach::<Key>();
+                        },
+                    )
+                    .await;
+                    let participants = cluster.participants().to_vec();
+                    let hold = gray_failure::pair_hold::<Key>().expect("a gray pair hold");
+                    hold.hold_only([(
+                        participants[HOOK_PROBER].clone(),
+                        participants[HOOK_HELD].clone(),
+                    )]);
+                    let read = Read::default();
+                    let mut channels: Vec<_> = channels
+                        .into_iter()
+                        .map(|(pair, _, _)| Some(pair))
+                        .collect();
+                    let (mut sender, _) = channels[HOOK_PROBER].take().expect("the prober");
+                    for node in [HOOK_HELD, GRAY_CLOGGED] {
+                        let (_, receiver) = channels[node].take().expect("a probed validator");
+                        read_from(
+                            cluster.node(node).child("reader"),
+                            receiver,
+                            node,
+                            0,
+                            read.clone(),
+                        );
+                    }
+                    wait_for(&world, || {
+                        clog::log()
+                            .iter()
+                            .any(|(_, node, _, receive)| *node == GRAY_CLOGGED && *receive)
+                    })
+                    .await;
+
+                    for (probe, incarnation) in [(1u8, 0u32), (2, 1)] {
+                        if incarnation == 1 {
+                            assert!(cluster.crash_now(HOOK_HELD));
+                            let ((_, receiver), _, _) = cluster.restart(HOOK_HELD).await;
+                            read_from(
+                                cluster.node(HOOK_HELD).child("reader"),
+                                receiver,
+                                HOOK_HELD,
+                                1,
+                                read.clone(),
+                            );
+                        }
+                        let target = participants[HOOK_HELD].clone();
+                        sender.send(Recipients::One(target), vec![probe], false);
+                        let queued = usize::from(probe);
+                        wait_for(&world, || {
+                            clog::held_messages() >= queued || !read.lock().is_empty()
+                        })
+                        .await;
+                        assert!(
+                            read.lock().is_empty(),
+                            "probe {probe} to incarnation {incarnation} passed the gray hold: {:?}",
+                            read.lock()
+                        );
+                    }
+
+                    let clogged = participants[GRAY_CLOGGED].clone();
+                    sender.send(Recipients::One(clogged), vec![3], false);
+                    wait_for(&world, || clog::held_messages() >= 3).await;
+                    hold.release();
+                    wait_for(&world, || !read.lock().is_empty()).await;
+                    assert_eq!(*read.lock(), [(HOOK_HELD, 1, 2)], "the heal kept the clog");
+
+                    clog::release_all().await;
+                    wait_for(&world, || read.lock().len() == 2).await;
+                    let read = read.lock().clone();
+                    (read, world.auditor().state())
+                });
+                (read, clog::log(), state)
+            })
+        })
+    }
+
+    /// A gray failure's pair hold and a clog attached in the hook share the cluster's one hold:
+    /// the pair hold holds what [`HOOK_HELD`] receives from [`HOOK_PROBER`] on the first and on
+    /// the restarted channels, its heal delivers to the restarted incarnation alone and leaves
+    /// the clog in force, and the release of every hold ends the clog.
+    #[test]
+    fn a_gray_failure_and_a_clog_share_the_hold_across_a_restart() {
+        let (read, holds, _) = gray_hooked_run(3);
+        assert_eq!(read, [(HOOK_HELD, 1, 2), (GRAY_CLOGGED, 0, 3)]);
+        assert!(
+            holds
+                .iter()
+                .any(|(_, node, _, receive)| *node == GRAY_CLOGGED && *receive),
+            "the clog held its node: {holds:?}"
+        );
+    }
+
+    #[test]
+    fn a_gray_hooked_run_replays_exactly() {
+        assert_eq!(gray_hooked_run(5), gray_hooked_run(5));
+    }
+
     const PARTITION: &str = "hosts";
     const BLOB: &[u8] = b"blob";
     const SYNCED: usize = 64;

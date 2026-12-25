@@ -441,6 +441,16 @@ pub fn attach<P: Array>() {
     }
 }
 
+/// The pair hold [`attach`] started in this run, if any.
+#[cfg(test)]
+pub(crate) fn pair_hold<P: Array>() -> Option<clog::PairHold<P>> {
+    HOLD.with_borrow(|hold| {
+        hold.as_ref()
+            .and_then(|hold| hold.downcast_ref::<clog::PairHold<P>>())
+            .cloned()
+    })
+}
+
 /// The links and the hold the controller changes.
 struct Links<P: Array> {
     plan: GrayFailurePlan,
