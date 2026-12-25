@@ -129,6 +129,7 @@ impl<P: Simplex> Hosts<P> {
             self.cluster.crash_now(index),
             "chaos harness: validator {index} crashed while down"
         );
+        runner::record_tear(plan.torn);
         lifecycle::abort_tasks(mv).await;
         self.crashes[index] = Some(Crash { plan, before });
     }

@@ -1,0 +1,142 @@
+//! The activation labels of a marshal run ([`reach::labels`]): its modes,
+//! recorded from its input, and the fault plans and the size plan armed around
+//! it on this thread. A runner records both once per run, after it armed its
+//! size plan and before its runtime starts, and an offline audit records them
+//! from the same input and the same armed plans without running the cluster.
+
+use super::{
+    channel_cut, crash, hetero,
+    input::{MarshalDisrupterInput, MarshalTwinsInput},
+};
+use commonware_consensus_fuzz_core::{
+    clog, gray_failure,
+    reach::{self, labels},
+    rollback, sizes, slow,
+};
+
+/// Records the modes of a disrupter run of `input`: four validators, the first
+/// of them a Byzantine one that runs the input's strategy, except in a
+/// gray-failure or rollback run, whose four validators are honest. The
+/// degraded links are those of the last validator.
+pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
+    let all_honest = gray_failure::armed().is_some() || rollback::armed().is_some();
+    reach::record(labels::mode::N4);
+    reach::record(if all_honest {
+        labels::mode::F0
+    } else {
+        labels::mode::F1
+    });
+    reach::record_handoff(input.handoff);
+    reach::record_term_and_lookahead(input.term_length, input.optimistic_views);
+    reach::record_partition(&input.partition);
+    if input.degraded_network {
+        reach::record(labels::mode::DEGRADED_ACTIVE);
+        reach::record(labels::mode::DEGRADED_VICTIM_3);
+    }
+    reach::record_forwarding(input.forwarding);
+    if !all_honest {
+        reach::record_strategy(&input.strategy);
+    }
+}
+
+/// Records the modes of a Twins run of `input`: four validators, one of them a
+/// compromised twin pair.
+pub(crate) fn record_marshal_twins_modes(input: &MarshalTwinsInput) {
+    reach::record(labels::mode::N4);
+    reach::record(labels::mode::F1);
+    reach::record_handoff(input.handoff);
+    reach::record_term_and_lookahead(input.term_length, input.optimistic_views);
+    reach::record_forwarding(input.forwarding);
+    reach::record_strategy(&input.strategy);
+}
+
+/// Records the plans armed on this thread: a size plan with a fuzzed size,
+/// clogs, slow links, a crash, a channel cut, heterogeneous settings, slow
+/// verification, a gray failure and a rollback.
+pub(crate) fn record_armed_faults() {
+    use labels::fault;
+    if sizes::current() != sizes::Sizes::default() {
+        reach::record(labels::mode::SIZES_ARMED);
+    }
+    if clog::armed() {
+        reach::record(fault::CLOG_ACTIVE);
+    }
+    if slow::armed() {
+        reach::record(fault::SLOW_ACTIVE);
+    }
+    if crash::armed().is_some() {
+        reach::record(fault::CRASH_ACTIVE);
+    }
+    reach::record_channel_cut(&channel_cut::armed());
+    let settings = hetero::armed();
+    reach::record_hetero(&settings.hetero);
+    if !settings.verify_delay.is_off() {
+        reach::record(fault::VERIFY_DELAY_ACTIVE);
+    }
+    if gray_failure::armed().is_some() {
+        reach::record(fault::GRAY_FAILURE_ACTIVE);
+    }
+    if rollback::armed().is_some() {
+        reach::record(fault::ROLLBACK_ACTIVE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus_fuzz_core::{gray_failure::GrayFailurePlan, rollback::RollbackPlan};
+    use commonware_utils::FuzzRng;
+    use std::collections::BTreeSet;
+
+    /// The labels `f` records on a fresh count.
+    fn labels_of(f: impl FnOnce()) -> BTreeSet<&'static str> {
+        reach::reset();
+        f();
+        let labels = reach::snapshot().into_keys().collect();
+        reach::reset();
+        labels
+    }
+
+    fn input() -> MarshalDisrupterInput {
+        commonware_consensus_fuzz_core::reach::decode_input(&[0]).expect("decodes")
+    }
+
+    /// A disrupter run has one Byzantine validator and its strategy; a
+    /// gray-failure or rollback run has four honest validators and none.
+    #[test]
+    fn all_honest_runs_record_no_fault_and_no_strategy() {
+        let input = input();
+        let record = || record_marshal_disrupter_modes(&input);
+        let disrupter = labels_of(record);
+        assert!(disrupter.contains(labels::mode::F1), "{disrupter:?}");
+        assert!(
+            disrupter.contains(labels::mode::STRATEGY_ANY),
+            "{disrupter:?}"
+        );
+        let gray = GrayFailurePlan::draw(&mut FuzzRng::new(vec![0; 8]), 4);
+        let rollback = RollbackPlan::draw(&mut FuzzRng::new(vec![0; 8]));
+        for recorded in [
+            labels_of(|| gray_failure::run(gray, record)),
+            labels_of(|| rollback::run(rollback, record)),
+        ] {
+            assert!(recorded.contains(labels::mode::F0), "{recorded:?}");
+            assert!(!recorded.contains(labels::mode::F1), "{recorded:?}");
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|label| label.starts_with("mode_strategy_")),
+                "{recorded:?}"
+            );
+        }
+    }
+
+    /// The size label follows the plan armed on the thread.
+    #[test]
+    fn the_size_label_follows_the_armed_plan() {
+        assert!(!labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
+        let forced = sizes::force(sizes::Sizes::SMALLEST);
+        assert!(labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
+        drop(forced);
+        assert!(!labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
+    }
+}

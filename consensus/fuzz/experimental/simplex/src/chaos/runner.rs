@@ -117,6 +117,7 @@ use commonware_consensus_fuzz_core::{
     hetero::WindowScale,
     journaled_votes,
     progress::{self, HealMode},
+    reach,
     rollback::{self, Controller, RollbackPlan},
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
@@ -652,6 +653,7 @@ impl<K> Tears<K> {
         let (Some((shadow, rng)), Some(plan)) = (self.armed.as_mut(), plan) else {
             return;
         };
+        record_tear(plan.torn);
         let outcome =
             single_node_tear::tear_partition(context, partition, shadow, &plan, rng).await;
         let line = format!(
@@ -662,6 +664,14 @@ impl<K> Tears<K> {
             eprintln!("chaos: {line}");
         }
         log::push(line);
+    }
+}
+
+/// Records a crash that applies a plan whose unsynced work may survive in
+/// part (`torn`).
+pub(super) fn record_tear(torn: bool) {
+    if torn {
+        reach::record(reach::labels::fault::TORN_CRASH_ACTIVE);
     }
 }
 
@@ -1137,21 +1147,29 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
 pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _tear = single_node_tear::scope();
-    let steps = CHAOS_EPISODE_STEPS.max(input.required_containers as usize);
+    let steps = episode_steps(&input);
     run_with::<P>(input, steps);
+}
+
+/// The hard step cap of an episode of `input`: [`CHAOS_EPISODE_STEPS`], or its
+/// required containers when more.
+pub(crate) fn episode_steps(input: &FuzzInput) -> usize {
+    CHAOS_EPISODE_STEPS.max(input.required_containers as usize)
 }
 
 /// Pins what every Chaos episode runs, in one runtime or on hosts, whatever the
 /// input decoded: four honest validators, fully connected at setup unless a
 /// fault profile's cut is admitted next ([`admit_profile`]), every node
-/// certifying. The schedule owns every fault, and certify slack is mandatory
-/// because a sampled non-certifier plus one killed node would be a guaranteed
-/// stall.
-pub(super) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
+/// certifying, and the channel cut on the three P2P channels
+/// ([`ChannelCutPlan::for_p2p_only`]). The schedule owns every fault, and
+/// certify slack is mandatory because a sampled non-certifier plus one killed
+/// node would be a guaranteed stall.
+pub(crate) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
     input.configuration = N4F0C4;
     input.partition = Partition::Connected;
     input.degraded_network = false;
     input.certify = CertifyChoice::Always;
+    input.channel_cut = input.channel_cut.for_p2p_only();
 }
 
 /// [`run`] with an explicit hard step cap, returning the runtime's auditor
@@ -1186,7 +1204,7 @@ pub(super) fn checks_liveness(input: &FuzzInput) -> bool {
 /// the episode checks liveness ([`checks_liveness`]). An admitted cut becomes
 /// the episode's static partition, which the network builder applies. Without
 /// an active profile it arms nothing.
-fn admit_profile(
+pub(crate) fn admit_profile(
     input: &mut commonware_consensus_fuzz_core::FuzzInput,
     steps: usize,
 ) -> (Admitted, Option<FaultBudget>) {
@@ -1247,6 +1265,7 @@ fn run_armed<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput, steps
     let _sizes = input
         .sizes_enable
         .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
+    crate::record_run_modes(&input, P::effective_term_length(input.term_length));
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::new(&input);
 
@@ -1562,7 +1581,11 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     // profile checks safety only: it goes on to the settle window and the
     // safety suite.
     let scale = input.window_scale();
-    if checks_liveness(input) {
+    let checked = checks_liveness(input);
+    if !checked {
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
+    if checked {
         // Terminal liveness is sound only after every scheduled heal has
         // restored the all-honest, fully connected committee. Demand one fresh
         // finalization above the highest post-heal frontier from every node, so
@@ -1673,6 +1696,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
                 );
             }
         }
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
     }
 
     // All reporters crossed the terminal frontier. Keep a short fixed
@@ -1689,6 +1713,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         );
     }
     clock.drain();
+    reach::record(reach::labels::oracle::SAFETY_MEASURED);
     check_safety_at::<P>(
         input.configuration,
         &mut Checker::new(),
@@ -1804,6 +1829,45 @@ async fn rollback_stage<P: Simplex, C: Crashes<P>>(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// A tear that applies a torn plan records the torn-crash label; a clean
+    /// plan, or a crash outside a tear scope, records none.
+    #[test]
+    fn a_torn_tear_records_its_label() {
+        use commonware_consensus_fuzz_core::single_node_tear::TearPlan;
+        use commonware_runtime::deterministic::PartialWriteMode;
+        let plan = |torn: bool| TearPlan {
+            torn,
+            mode: PartialWriteMode::Prefix,
+            retention: if torn { 50 } else { 0 },
+            resize_retention: if torn { 50 } else { 0 },
+            target_unsynced: false,
+        };
+        let input = commonware_consensus_fuzz_core::reach::decode_input::<
+            commonware_consensus_fuzz_core::FuzzInput,
+        >(&[1; 16])
+        .expect("decodes");
+        let counts = deterministic::Runner::default().start(|context| async move {
+            let mut outside = Tears::<PublicKeyOf<SimplexCertificateMock>>::new(&input);
+            let _scope = single_node_tear::scope();
+            let mut tears = Tears::<PublicKeyOf<SimplexCertificateMock>>::new(&input);
+            let mut counts = Vec::new();
+            for torn in [false, true] {
+                reach::reset();
+                tears
+                    .tear(&context, 0, "reach_tear", Some(plan(torn)))
+                    .await;
+                counts.push(reach::count(reach::labels::fault::TORN_CRASH_ACTIVE));
+            }
+            reach::reset();
+            outside
+                .tear(&context, 0, "reach_tear", Some(plan(true)))
+                .await;
+            counts.push(reach::count(reach::labels::fault::TORN_CRASH_ACTIVE));
+            counts
+        });
+        assert_eq!(counts, vec![0, 1, 0]);
+    }
     use commonware_consensus::{Handoff, simplex::ForwardPolicy};
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice, ReporterWiring,
