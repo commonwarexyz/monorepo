@@ -25,10 +25,13 @@
 //! A plan has one of three modes:
 //!
 //! - [`ChannelCutMode::Off`]: no cut; the run keeps every check.
-//! - [`ChannelCutMode::Temporary`]: the cut holds from the fault onset until
-//!   GST on the runtime's clock ([`ChannelCutGate::activate_until`]), so what a
-//!   clog releases at GST passes it whichever task runs first then; the gate
-//!   heals before the network does; every check stays.
+//! - [`ChannelCutMode::Temporary`]: a runner with a fault phase holds the cut
+//!   from the onset until GST on the runtime's clock
+//!   ([`ChannelCutGate::activate_until`]), so what a clog releases at GST
+//!   passes it whichever task runs first then, and heals it before the
+//!   network; its run keeps every check but the quiet-run check. The chaos
+//!   runner heals it with its finishing heals and keeps its liveness gate. A
+//!   trusted continuation has no GST, never heals it, and checks safety only.
 //! - [`ChannelCutMode::Persistent`]: the cut holds for the whole run, so
 //!   progress is not promised and the run checks safety only.
 //!
