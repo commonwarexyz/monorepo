@@ -32,6 +32,7 @@ behaviour.
 | Before the crash | waits for an unsynced write when the plan targets one (`wait_for_unsynced`) | waits the plan's drawn 0 to `yielding_sync::turns()` ms, then crashes on whatever is pending |
 | Unsynced resize | can be kept (`TearPlan::resize_retention`) | always lost (the plan arms no resize fault) |
 | `Prefix` mode | cut at a uniform point of the write | not drawn: the runtime's prefix is a run of kept bytes, ended by the first failed per-byte draw, which below retention 100 almost never changes the journal (below) |
+| Runtime deadline | `runner::runtime_deadline(steps, knobs)` | the same deadline: a host crash waits at most `SYNC_SUSPEND_TURNS` ms, less than the tear wait (`single_node_tear::UNSYNCED_WAIT`) the deadline allows for each crash |
 
 Both draw clean, whole and torn crashes with the same odds (clean 1 in 4,
 whole 1 in 4, torn 1 in 2); see "The torn plan per host" in
