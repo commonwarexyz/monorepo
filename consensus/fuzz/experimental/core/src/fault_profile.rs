@@ -1053,6 +1053,9 @@ mod tests {
         assert!(distinct(&rollback, FP_ROLLBACK_TAG) > 1);
     }
 
+    /// Each profile arms the families of its row, with plans of the run's
+    /// size (four to seven validators), the same for the same input; a gray
+    /// failure's victim is honest.
     /// A gray and cut profile arms the sampled cut unchanged
     /// ([`SetPartition::sample_nontrivial`] over the cut stream), on 2 to 8
     /// validators, all-singleton cuts included.
@@ -1078,13 +1081,11 @@ mod tests {
         assert!(isolated > 0, "the draws include all-singleton cuts");
     }
 
-    /// Each profile arms the families of its row, with plans of the run's
-    /// size, the same for the same input; a gray failure's victim is honest.
     #[test]
     fn admission_arms_each_family_of_the_profile() {
         for seed in 0u8..32 {
             let tape: Vec<u8> = (0..16u8).map(|i| i.wrapping_mul(37) ^ seed).collect();
-            for (n, faults) in [(4, 0), (4, 1), (7, 2)] {
+            for (n, faults) in [(4, 0), (4, 1), (5, 0), (5, 1), (6, 0), (6, 1), (7, 2)] {
                 for profile in Profile::ALL {
                     let plan = plan(profile, seed);
                     let run = admission(&tape, n, faults);

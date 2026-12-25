@@ -7946,6 +7946,55 @@ mod tests {
         }
     }
 
+    /// Profiles compose with the committee sizes and the other axes of the
+    /// Standard tuple: Standard runs of five and six nodes under a two- and a
+    /// three-family profile, a profile with a temporary channel cut and one
+    /// with liveness-safe heterogeneous settings pass every check, progress
+    /// included; a persistent channel cut makes a profile run safety-only.
+    #[test]
+    fn profiles_compose_with_committee_sizes_channel_cuts_and_hetero_settings() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, Pattern, TIMERS};
+        use fault_profile::Profile;
+        for configuration in [N5F1C4, N6F1C5] {
+            for profile in [Profile::GrayAndClog, Profile::GrayClogSlow] {
+                let input = FuzzInput {
+                    configuration,
+                    ..profiled_input(profile, 3)
+                };
+                assert!(should_bound_standard_liveness(&input), "{profile:?}");
+                standard(input);
+            }
+        }
+        let temporary = channel_cut_of(
+            ChannelCutMode::Temporary,
+            ChannelMask::PENDING,
+            Direction::Outbound,
+            Scope::SingleHonest,
+        );
+        let cut = FuzzInput {
+            channel_cut: temporary,
+            ..profiled_input(Profile::GrayAndClog, 3)
+        };
+        assert!(should_bound_standard_liveness(&cut));
+        standard(cut);
+        let hetero = FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::SplitHalf, 0),
+            ..profiled_input(Profile::GrayClogSlow, 3)
+        };
+        assert!(should_bound_standard_liveness(&hetero));
+        standard(hetero);
+        let persistent = FuzzInput {
+            channel_cut: ChannelCutPlan {
+                mode: ChannelCutMode::Persistent,
+                ..temporary
+            },
+            ..profiled_input(Profile::GrayAndClog, 3)
+        };
+        assert!(!should_bound_standard_liveness(&persistent));
+        standard(persistent);
+    }
+
     /// The omission target takes no fault profile: its forced input clears an
     /// active one, and the target runs that input without a panic.
     #[test]

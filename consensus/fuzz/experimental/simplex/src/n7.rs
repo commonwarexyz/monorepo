@@ -336,17 +336,19 @@ mod tests {
         fuzz_audit_with::<P>(input(N7F2C5, Partition::Connected, 4), true);
     }
 
-    /// A seven-node audit run under the three-family profile of clogs, slow
-    /// links and a gray failure passes every check.
+    /// Audit runs of seven, five and six nodes under the three-family profile
+    /// of clogs, slow links and a gray failure pass every check.
     #[test]
     fn a_gray_clog_slow_profile_runs_without_a_violation() {
-        audit(FuzzInput {
-            fault_profile: FaultProfilePlan {
-                profile: Profile::GrayClogSlow,
-                seed_salt: 1,
-            },
-            ..input(N7F2C5, Partition::Connected, 3)
-        });
+        for configuration in [N7F2C5, N5F1C4, N6F1C5] {
+            audit(FuzzInput {
+                fault_profile: FaultProfilePlan {
+                    profile: Profile::GrayClogSlow,
+                    seed_salt: 1,
+                },
+                ..input(configuration, Partition::Connected, 3)
+            });
+        }
     }
 
     #[test]

@@ -2495,6 +2495,61 @@ pub(super) mod tests {
         )));
     }
 
+    /// Episodes under a torn crash profile with a gray failure and under a
+    /// rollback with a gray failure compose with a temporary channel cut and
+    /// with liveness-safe heterogeneous settings: they pass every check, the
+    /// terminal liveness gate included, and replay exactly.
+    #[test]
+    fn profile_episodes_compose_with_channel_cuts_and_hetero_settings() {
+        use commonware_consensus_fuzz_core::{
+            channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope},
+            hetero::{HeteroMode, Pattern, TIMERS},
+        };
+        use fault_profile::Profile;
+        let _episode = crate::chaos::episode_held();
+        let cut = ChannelCutPlan {
+            mode: ChannelCutMode::Temporary,
+            channels: ChannelMask::RESOLVER,
+            direction: Direction::Bidirectional,
+            scope: Scope::All,
+            peer_select: 0,
+        };
+        let hetero = HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::SplitHalf, 0);
+        for profile in [Profile::TornCrashAndGray, Profile::RollbackAndGray] {
+            let mut with_cut = profile_input(profile, 1);
+            with_cut.channel_cut = cut;
+            assert!(checks_liveness(&with_cut), "{profile:?}");
+            passes_and_replays(&with_cut);
+            let mut with_hetero = profile_input(profile, 1);
+            with_hetero.hetero = hetero;
+            assert!(checks_liveness(&with_hetero), "{profile:?}");
+            passes_and_replays(&with_hetero);
+        }
+    }
+
+    /// A rollback episode whose heterogeneous settings give some honest engine
+    /// a lookahead above the run's own, at term length three, passes every
+    /// check and replays exactly: the rollback stage and the checks after it
+    /// allow the largest honest lookahead.
+    #[test]
+    fn a_rollback_profile_allows_the_largest_honest_lookahead() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, LOOKAHEAD, Pattern};
+        use fault_profile::Profile;
+        let _episode = crate::chaos::episode_held();
+        let term_length = TermLength::new(commonware_utils::NZU32!(3));
+        for profile in [Profile::RollbackAndGray, Profile::RollbackAndSlow] {
+            let mut input = profile_input(profile, 1);
+            input.term_length = term_length;
+            input.hetero =
+                HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::SplitHalf, 0);
+            assert!(
+                input.max_honest_optimistic_views(term_length) > input.optimistic_views,
+                "{profile:?}"
+            );
+            passes_and_replays(&input);
+        }
+    }
+
     /// A rollback with slow links composes with a storage flip armed on
     /// validator 1 from the first step, which flips at that validator's first
     /// crash if the schedule crashes it: the episode passes every check and
