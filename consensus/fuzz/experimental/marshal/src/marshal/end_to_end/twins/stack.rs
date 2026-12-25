@@ -1047,9 +1047,10 @@ pub(crate) fn post_prefix(
 /// Waits for every honest node to deliver `required` blocks past the prefix,
 /// within [`MARSHAL_TWINS_LIVENESS_WINDOW`]; a window that closes short is a
 /// failure only under `Liveness::Checked`, and not when `excused` is set by
-/// then. A checked wait counts a node at the epoch ceiling as done, and reports
-/// one that ends with every node there and no block past the prefix as
-/// unmeasured (see [`post_prefix`]). The failure ([`progress::conclude`])
+/// then: an excused stall records the run as safety-only, not as checked. A
+/// checked wait counts a node at the epoch ceiling as done, and reports one
+/// that ends with every node there and no block past the prefix as unmeasured
+/// (see [`post_prefix`]). The failure ([`progress::conclude`])
 /// gives each honest node's blocks past the prefix at the start of the wait,
 /// the target and now, then the heights each has not acknowledged, its voter's
 /// current view and the stack.
@@ -1123,7 +1124,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
         report_unmeasured(&saturated);
     }
     let reached = outcome != PostPrefix::Waiting;
-    progress::conclude(&phase, &watches, reached, past, |_| {
+    let passed = progress::conclude(&phase, &watches, reached, past, |_| {
         if excused.is_some_and(|excused| excused.load(Ordering::Relaxed)) {
             return None;
         }
@@ -1135,7 +1136,11 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
         ))
     });
     if liveness == Liveness::Checked && outcome != PostPrefix::Unmeasured {
-        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        reach::record(if passed {
+            reach::labels::oracle::LIVENESS_CHECKED
+        } else {
+            reach::labels::oracle::LIVENESS_SAFETY_ONLY
+        });
     }
 }
 

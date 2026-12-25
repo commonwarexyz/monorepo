@@ -1285,6 +1285,30 @@ mod tests {
         }
     }
 
+    /// A checked post-prefix wait whose stall the workload excuses records
+    /// the run as safety-only and not as checked.
+    #[test]
+    fn an_excused_stall_records_no_checked_liveness() {
+        deterministic::Runner::default().start(|context| async move {
+            let honest = vec![(1, Application::<B<SimplexCertificateMock>>::manual_ack())];
+            let excused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            reach::reset();
+            wait_for_liveness(
+                &context,
+                &honest,
+                View::zero(),
+                1,
+                Arc::from("test"),
+                Liveness::Checked,
+                Some(excused),
+            )
+            .await;
+            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
+            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
+            reach::reset();
+        });
+    }
+
     #[test]
     fn general_stack_samples_tight_and_deep_ack_windows() {
         let deferred = MarshalChoice::Deferred;
