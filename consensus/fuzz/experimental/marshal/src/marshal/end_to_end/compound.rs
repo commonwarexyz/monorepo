@@ -974,6 +974,21 @@ mod tests {
         assert!(message.starts_with(&prefix), "coding={coding}: {message}");
     }
 
+    /// The checked-liveness label follows the post-GST verdict: a run whose
+    /// victim misses its target records none, on both stacks.
+    #[test]
+    fn a_failed_post_gst_check_records_no_checked_liveness() {
+        use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        for coding in [false, true] {
+            let message = stall(Settings::OFF, coding).expect("the victim cannot reach its target");
+            assert!(
+                message.starts_with(NO_POST_GST_PROGRESS),
+                "coding={coding}: {message}"
+            );
+            assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0, "coding={coding}");
+        }
+    }
+
     /// Control of the stretched post-GST window: with liveness-safe timers
     /// that stretch it, a node that cannot reach its target after GST still
     /// fails the run by name, after the stretched window.

@@ -69,6 +69,7 @@ use super::{
     hetero,
     input::MAX_TWINS_ROUNDS,
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
+    modes,
     runner::{
         MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress, delivered,
         highest_delivered, node_task, signer_of, wait_for_targets,
@@ -198,9 +199,9 @@ const LOWEST_EPOCH: [&str; MAX_EPOCHS as usize + 1] = [
     "marshal_multi_epoch_lowest_epoch_4",
 ];
 /// Reach event: a backup message hinted marshal at a boundary.
-const HINTED: &str = "marshal_multi_epoch_hinted";
+pub(crate) const HINTED: &str = "marshal_multi_epoch_hinted";
 /// Reach event: a node pruned a completed epoch.
-const PRUNED: &str = "marshal_multi_epoch_pruned";
+pub(crate) const PRUNED: &str = "marshal_multi_epoch_pruned";
 /// Reach event: a started engine took its floor from a recorded boundary
 /// digest, as marshal no longer served the boundary block.
 const ANCHOR_FALLBACK: &str = "marshal_multi_epoch_anchor_fallback";
@@ -1675,6 +1676,8 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             FAULT_PHASE + scale.scale_window(MAX_POST_GST_WINDOW) + progress::DEADLINE_MARGIN,
         ));
     let _sizes = sizes::arm(&base.raw_bytes);
+    modes::record_marshal_disrupter_modes(&input.base);
+    modes::record_armed_faults();
     let _disrupter = disrupter::arm(&base.raw_bytes, base.term_length);
     let crash = crash::armed().map(|crash| {
         let mut plan = crash.plan(&base.partition);
@@ -1893,6 +1896,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         )
         .await;
 
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         invariants::check_all_blocks(
             &apps,
             genesis.digest(),
@@ -2002,6 +2006,9 @@ async fn liveness_phases<P: Simplex>(
     stack: &str,
     #[cfg(test)] isolate: Option<usize>,
 ) {
+    if liveness == Liveness::SafetyOnly {
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
     let targets: Vec<(usize, u64)> = apps.iter().map(|(idx, _)| (*idx, target)).collect();
     let early = match gst {
         None => wait_for_targets(context, apps, &targets, FAULT_PHASE).await,
@@ -2014,6 +2021,9 @@ async fn liveness_phases<P: Simplex>(
     // A temporary channel cut heals before anything held is released.
     channel_cut::heal_temporary::<PublicKeyOf<P>>();
     if early {
+        if liveness == Liveness::Checked {
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        }
         clog::release_all().await;
         return;
     }
@@ -2036,6 +2046,7 @@ async fn liveness_phases<P: Simplex>(
     if nodes.is_empty() {
         if mode == HealMode::Progress {
             reach::record(UNMEASURED);
+            reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
         }
         return;
     }
@@ -2068,6 +2079,9 @@ async fn liveness_phases<P: Simplex>(
             ))
         },
     );
+    if liveness == Liveness::Checked {
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+    }
 }
 
 /// Test seams of the multi-epoch runner.

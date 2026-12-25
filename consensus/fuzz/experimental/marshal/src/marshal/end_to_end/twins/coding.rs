@@ -717,6 +717,8 @@ where
         MarshalTwinsInputDebug(&input)
     )
     .into();
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let rng = FuzzRng::new(entropy.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     // Every run without a continuation takes a size plan.

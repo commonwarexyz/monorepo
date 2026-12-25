@@ -74,7 +74,7 @@ This design specifies:
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/twins/stack.rs` | `post_prefix_progress`, `PostPrefix`, `post_prefix`, `wait_for_liveness` | The epoch ceiling rule of `post_gst_measurement` for the Twins wait (Section 6.7). `runner.rs` `report_unmeasured` becomes visible to the module. Test `post_prefix_counts_the_epoch_ceiling_as_done` in `twins/mod.rs`. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/mod.rs` | module docs | The liveness paragraph follows the new contract. |
 | `consensus/fuzz/experimental/marshal/tests/workloads_acceptance.rs` | `r14_workload_checks_safety_only_not_progress` | Its safety-only run uses `ApplicationChoice::Faulty`. |
-| `consensus/fuzz/experimental/COMPONENTS.md` | B24, B30, D2, D5, D9 and D11 notes | Document the shared table (B30) and the `Liveness::sampled` contract (every handoff, any `term_length`, any `optimistic_views` -> `Checked`). |
+| `consensus/fuzz/experimental/COMPONENTS.md` | B24, B31, D2, D5, D9 and D11 notes | Document the shared table (B31) and the `Liveness::sampled` contract (every handoff, any `term_length`, any `optimistic_views` -> `Checked`). |
 
 ### Part 2: Probe-Gated Simplex `TwinsRole::Mutator` Post-Prefix Liveness (future work)
 

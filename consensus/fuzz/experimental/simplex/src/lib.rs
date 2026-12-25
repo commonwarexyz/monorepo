@@ -19,6 +19,8 @@ pub(crate) mod mallory;
 pub mod n7;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
+#[cfg(any(feature = "mocks", test))]
+pub mod reach_audit;
 pub mod rollback;
 pub mod state_cov;
 pub mod storage_copy;
@@ -56,7 +58,7 @@ use commonware_consensus_fuzz_core::{
     },
     network_faults_for, print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy, Watch},
-    run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
+    reach, run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
     setup_degraded_network, setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
     sizes, slow, spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler,
@@ -2213,6 +2215,29 @@ fn node_state_settings(
     }
 }
 
+/// Records the modes of a run of `input` under the effective term length
+/// `term_length` ([`reach::record_fuzz_input_modes`]) and the fault plans armed
+/// around it on this thread: clogs, slow links, a gray failure and a rollback.
+/// A run of [`CertifyChoice::RejectView`] rejects certification of its view.
+pub(crate) fn record_run_modes(input: &FuzzInput, term_length: TermLength) {
+    use commonware_consensus_fuzz_core::rollback;
+    use reach::labels::fault;
+    let reject_cert = matches!(input.certify, CertifyChoice::RejectView { .. });
+    reach::record_fuzz_input_modes(input, term_length, reject_cert);
+    if clog::armed() {
+        reach::record(fault::CLOG_ACTIVE);
+    }
+    if slow::armed() {
+        reach::record(fault::SLOW_ACTIVE);
+    }
+    if gray_failure::armed().is_some() {
+        reach::record(fault::GRAY_FAILURE_ACTIVE);
+    }
+    if rollback::armed().is_some() {
+        reach::record(fault::ROLLBACK_ACTIVE);
+    }
+}
+
 /// Arms per-request handoff answers for a run of `input`: one run in four
 /// answers each handoff request on its own ([`block_relay::arm_per_request`]),
 /// and every run whose heterogeneous settings force it
@@ -2266,6 +2291,7 @@ fn run_standard_once<P: simplex::Simplex>(
         )
     });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
+    record_run_modes(&input, P::effective_term_length(input.term_length));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -2567,6 +2593,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 target,
             )
             .await;
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
         } else if let Some(target) = target {
             #[cfg(test)]
             let target = tests::unreachable_or(target);
@@ -2610,6 +2637,7 @@ fn run_standard_once<P: simplex::Simplex>(
             )
             .await;
             check_gaps(gaps, &phase, config.faults);
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
             // Simplex promises honest terms only with every participant honest
             // (see `invariants::check_honest_terms_finalize`) and one lookahead
             // for every engine (see `FuzzInput::honest_lookaheads_agree`).
@@ -2632,6 +2660,7 @@ fn run_standard_once<P: simplex::Simplex>(
                 .await;
             }
         } else {
+            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
             wait_safety_only(
                 &context,
                 runner.is_some(),
@@ -2676,6 +2705,7 @@ fn run_standard_once<P: simplex::Simplex>(
             let reporter_only = summaries(&recordings);
             invariants::check_no_invalid_certificates(&recordings);
             if quiet {
+                reach::record(reach::labels::oracle::QUIET_CHECKED);
                 // A term start lost to a handoff vote on the nullified startup view is the
                 // documented cost of that vote, so it is not judged at a reporter that holds
                 // the startup nullification.
@@ -2750,6 +2780,7 @@ fn run_standard_once<P: simplex::Simplex>(
             tests::plant_unentered_vote::<P>(&schemes, &recordings);
             invariants::check_history(term_length, &recordings);
             let states = invariants::extract(reporter_only, config.n as usize);
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check::<P>(config, term_length, max_lookahead, states);
             if let Some((after, leaders, exempt, finalized, nullified)) = terms {
                 invariants::check_honest_terms_finalize(
@@ -2895,6 +2926,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         )
     });
     let _sizes = (hook.is_none() && input.sizes_enable).then(|| sizes::arm(input.runtime_tape()));
+    record_run_modes(&input, P::effective_term_length(input.term_length));
     // And what its Disrupter adds to its strategy.
     let _disrupter = hook.is_none().then(|| {
         disrupter::arm(
@@ -3186,6 +3218,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             )
             .await;
             check_gaps(gaps, &phase, config.faults);
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
             if notarize_omission.is_none()
                 && config.faults == 0
                 && !clog::clogged_run()
@@ -3205,6 +3238,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 .await;
             }
         } else {
+            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
             let omitted_validator = notarize_omission
                 .as_ref()
                 .map(|omission| &participants[omission.victim]);
@@ -3335,6 +3369,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             &reporter_only,
             &observers,
         );
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         invariants::check::<P>(config, term_length, max_lookahead, reporter_only.as_slice());
         #[cfg(test)]
         tests::AUDITED_LEADERS.set(invariants::term_leaders(
@@ -5223,6 +5258,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
 /// crash, and Start and Reload restart the host on that storage. The schedule
 /// and every check are those of [`Chaos`]. See `chaos::hosts`.
 pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
+    let _reach = reach::RunLog::start();
     install_chaos_panic_hook();
     let raw_bytes = input.raw_bytes.clone();
     // Test binaries run chaos episodes on parallel threads, and each writes
@@ -5266,16 +5302,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     // this override, so they cannot accidentally reject a correct proposer's
     // certifiable-by-construction payload. Under stable terms the view lies
     // inside the Byzantine leader's term, after its first view.
-    if input.certify == CertifyChoice::Always
-        && reject_cert
-        && let Some(view) = P::audit_rejection_view(
-            input.configuration,
-            P::effective_term_length(input.term_length),
-        )
-        && input.required_containers >= view.get()
-    {
-        input.certify = CertifyChoice::RejectView { view };
-    }
+    arm_reject_cert::<P>(&mut input, reject_cert);
     print_fuzz_input::<P>(Mode::Standard, &input);
 
     let raw_bytes = input.raw_bytes.clone();
@@ -5297,6 +5324,24 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
             "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
         );
         panic::resume_unwind(payload);
+    }
+}
+
+/// The rejected certification of [`fuzz_audit_with`]: when `reject_cert` is
+/// set, `input` certifies with [`CertifyChoice::Always`], and the instantiation
+/// names a Byzantine-led view the run reaches
+/// ([`simplex::Simplex::audit_rejection_view`]), every correct validator
+/// rejects certification of that view.
+pub(crate) fn arm_reject_cert<P: simplex::Simplex>(input: &mut FuzzInput, reject_cert: bool) {
+    if input.certify == CertifyChoice::Always
+        && reject_cert
+        && let Some(view) = P::audit_rejection_view(
+            input.configuration,
+            P::effective_term_length(input.term_length),
+        )
+        && input.required_containers >= view.get()
+    {
+        input.certify = CertifyChoice::RejectView { view };
     }
 }
 
@@ -7275,6 +7320,24 @@ mod tests {
                 "{configuration:?}: {message}"
             );
         }
+    }
+
+    /// The checked-liveness label follows the progress verdict: a degraded
+    /// run records it once its progress check passes, and a run whose check
+    /// fails after its GST records none.
+    #[test]
+    fn the_checked_liveness_label_follows_the_verdict() {
+        let input = FuzzInput {
+            degraded_network: true,
+            ..test_input(SEED, 4, TermLength::ONE)
+        };
+        reach::reset();
+        standard(input.clone());
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 1);
+        reach::reset();
+        let message = panic_without_progress_after_gst(|| standard(input));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
     }
 
     /// A connected degraded run that checks progress and makes none after its
