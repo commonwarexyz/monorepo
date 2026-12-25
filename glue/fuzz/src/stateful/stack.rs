@@ -16,6 +16,10 @@
 //! persisted floor, and a node whose sync completed ignores the request and
 //! recovers through marshal instead. Every engine serves floors to probing
 //! peers once its marshal is attached.
+//!
+//! An engine runs one Simplex engine in epoch zero, or, in the multi-epoch
+//! target, an epoch orchestrator that runs one Simplex engine per epoch over a
+//! marshal that holds a scheme for each epoch.
 
 use super::{
     Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_SIZE, PublicKey, Scheme,
@@ -26,7 +30,7 @@ use super::{
     sizes,
     yielding_sync::{self, YieldingSyncContext},
 };
-use commonware_codec::FixedSize as _;
+use commonware_codec::{FixedSize as _, Read};
 use commonware_consensus::{
     Handoff,
     simplex::{
@@ -43,7 +47,10 @@ use commonware_consensus::{
     },
     types::{Epoch, FixedEpocher, TermLength, ViewDelta},
 };
-use commonware_cryptography::{Sha256, certificate::ConstantProvider};
+use commonware_cryptography::{
+    Sha256,
+    certificate::{ConstantProvider, Provider, Scoped, Verifier},
+};
 use commonware_glue::stateful::{
     Application, Config as StatefulConfig, PruneConfig, Stateful as StatefulActor, SyncPlan,
     db::{Publisher, SyncEngineConfig, p2p as qmdb_resolver},
@@ -60,7 +67,7 @@ use commonware_runtime::{
 use commonware_storage::{archive::prunable, mmr, translator::TwoCap};
 use commonware_utils::{FuzzRng, NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
 use rand::RngExt as _;
-use std::{fmt, num::NonZeroU64, time::Duration};
+use std::{fmt, num::NonZeroU64, sync::Arc, time::Duration};
 
 /// Per-peer rate whose burst also sizes every simulated channel's receiver capacity.
 pub(crate) const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1_024));
@@ -279,6 +286,40 @@ pub(super) struct EngineConfig<M: Marshal, A, EC> {
     pub(super) sync: SyncEngineConfig,
     /// Request peer state sync at startup. Requires a probe channel.
     pub(super) state_sync: bool,
+    /// The epochs of a multi-epoch run, or none for one epoch spanning the run.
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    pub(super) epochs: Option<super::multi_epoch::Epochs>,
+}
+
+/// The schemes an engine's marshal verifies certificates under: one scheme for
+/// every epoch, or one scheme per epoch.
+#[derive(Clone)]
+pub(super) enum MarshalProvider {
+    /// One scheme for every epoch.
+    Constant(ConstantProvider<Scheme, Epoch>),
+    /// The scheme of epoch `e` at index `e`; no scheme past the last.
+    PerEpoch(Arc<[Arc<Scheme>]>),
+}
+
+impl Provider for MarshalProvider {
+    type Scope = Epoch;
+    type Verifier = Scheme;
+
+    fn scoped(&self, epoch: Epoch) -> Option<Scoped<Scheme>> {
+        match self {
+            Self::Constant(provider) => provider.scoped(epoch),
+            Self::PerEpoch(schemes) => schemes
+                .get(usize::try_from(epoch.get()).ok()?)
+                .cloned()
+                .map(Scoped::full),
+        }
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Scheme as Verifier>::Certificate as Read>::Cfg {
+        Scheme::certificate_codec_config_unbounded()
+    }
 }
 
 /// Spawn one engine as a supervised task.
@@ -352,10 +393,32 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         prune,
         sync,
         state_sync,
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        epochs,
     } = config;
     let page_cache = CacheRef::new(PAGE_SIZE, sizes::page_cache());
     let db_config = B::config(&partition_prefix, page_cache.clone());
     let provider = ConstantProvider::new(scheme.clone());
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    let (marshal_provider, epocher) = epochs.as_ref().map_or_else(
+        || {
+            (
+                MarshalProvider::Constant(provider.clone()),
+                FixedEpocher::new(EPOCH_LENGTH),
+            )
+        },
+        |epochs| {
+            (
+                MarshalProvider::PerEpoch(epochs.schemes()),
+                epochs.epocher(),
+            )
+        },
+    );
+    #[cfg(not(feature = "stateful-cert-mock-multi-epoch"))]
+    let (marshal_provider, epocher) = (
+        MarshalProvider::Constant(provider.clone()),
+        FixedEpocher::new(EPOCH_LENGTH),
+    );
 
     // Marshal's backfill resolver.
     let resolver = marshal_resolver::init(
@@ -438,8 +501,8 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
-                provider: provider.clone(),
-                epocher: FixedEpocher::new(EPOCH_LENGTH),
+                provider: marshal_provider,
+                epocher: epocher.clone(),
                 start: plan.marshal_start(M::stored_genesis(&genesis)),
                 partition_prefix: partition_prefix.clone(),
                 mailbox_size: sizes::mailbox(),
@@ -534,13 +597,22 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         marshal_mailbox.clone(),
         buffer.clone(),
         provider,
+        epocher,
     );
 
-    marshal_actor.start(
-        ObservingReporter::new(observations, ErasedReporter::<M>::new(stateful_mailbox)),
-        buffer,
-        resolver,
-    );
+    let reporter = ObservingReporter::new(observations, ErasedReporter::<M>::new(stateful_mailbox));
+    // A multi-epoch node holds each boundary until its orchestrator entered
+    // the next epoch.
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    let (boundary, boundaries) = epochs
+        .as_ref()
+        .map(super::multi_epoch::Boundary::<M>::channel)
+        .unzip();
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    let reporter = commonware_consensus::Reporters::<_, super::multi_epoch::Boundary<M>>::from((
+        reporter, boundary,
+    ));
+    marshal_actor.start(reporter, buffer, resolver);
     // A syncing node consumed its floor above; every node serves floors from
     // here on.
     if let Some(probe) = probe {
@@ -548,8 +620,102 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     }
     stateful_actor.start();
 
-    let engine = simplex::Engine::new(
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    if let Some(epochs) = epochs {
+        // The orchestrator runs until the node is crashed.
+        return super::multi_epoch::orchestrate::<M, EC, _, _, _>(
+            context,
+            oracle,
+            identity,
+            epochs,
+            super::multi_epoch::Consensus {
+                elector,
+                automaton,
+                marshal: marshal_mailbox,
+                boundaries: boundaries.expect("a multi-epoch node has a boundary reporter"),
+                genesis: M::genesis_payload(&genesis),
+                partition_prefix,
+                page_cache,
+            },
+            (
+                channels.vote,
+                channels.certificate,
+                channels.simplex_resolver,
+            ),
+        )
+        .await;
+    }
+
+    start_simplex::<M, EC>(
         storage("engine"),
+        &oracle,
+        identity,
+        SimplexConfig {
+            scheme,
+            elector,
+            automaton,
+            partition: format!("{partition_prefix}-simplex"),
+            epoch: Epoch::zero(),
+            floor: M::genesis_payload(&genesis),
+            page_cache,
+        },
+        channels.vote,
+        channels.certificate,
+        channels.simplex_resolver,
+    );
+
+    // Park so the supervised subtree stays alive until the node is crashed.
+    std::future::pending::<()>().await
+}
+
+/// What differs between the Simplex engines of one node: the epoch's scheme,
+/// the elector, the automaton, the journal partition, the epoch and the floor.
+pub(super) struct SimplexConfig<M: Marshal, EC> {
+    pub(super) scheme: Scheme,
+    pub(super) elector: EC,
+    pub(super) automaton: M::Automaton,
+    pub(super) partition: String,
+    pub(super) epoch: Epoch,
+    /// The payload of the block the engine starts from.
+    pub(super) floor: M::Payload,
+    pub(super) page_cache: CacheRef,
+}
+
+/// Start one Simplex engine of `identity` on the given channels, with the
+/// timeouts every glue engine runs with.
+pub(super) fn start_simplex<M, EC>(
+    context: Runtime,
+    oracle: &Oracle<PublicKey, deterministic::Context>,
+    identity: PublicKey,
+    config: SimplexConfig<M, EC>,
+    vote: (
+        impl SenderTrait<Name = PublicKey>,
+        impl ReceiverTrait<Name = PublicKey>,
+    ),
+    certificate: (
+        impl SenderTrait<Name = PublicKey>,
+        impl ReceiverTrait<Name = PublicKey>,
+    ),
+    resolver: (
+        impl SenderTrait<Name = PublicKey>,
+        impl ReceiverTrait<Name = PublicKey>,
+    ),
+) -> Handle<()>
+where
+    M: Marshal,
+    EC: ElectorConfig,
+{
+    let SimplexConfig {
+        scheme,
+        elector,
+        automaton,
+        partition,
+        epoch,
+        floor,
+        page_cache,
+    } = config;
+    let engine = simplex::Engine::new(
+        context,
         simplex::Config {
             scheme,
             elector,
@@ -558,10 +724,10 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             relay: automaton.clone(),
             reporter: automaton,
             strategy: Sequential,
-            partition: format!("{partition_prefix}-simplex"),
+            partition,
             mailbox_size: sizes::mailbox(),
-            epoch: Epoch::zero(),
-            floor: simplex::config::Floor::Genesis(M::genesis_payload(&genesis)),
+            epoch,
+            floor: simplex::config::Floor::Genesis(floor),
             views_per_section: sizes::views_per_section(),
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
@@ -580,14 +746,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             track_historical_votes: false,
         },
     );
-    engine.start(
-        channels.vote,
-        channels.certificate,
-        channels.simplex_resolver,
-    );
-
-    // Park so the supervised subtree stays alive until the node is crashed.
-    std::future::pending::<()>().await
+    engine.start(vote, certificate, resolver)
 }
 
 /// Register one identity's seven channels; with the clog feature, each
