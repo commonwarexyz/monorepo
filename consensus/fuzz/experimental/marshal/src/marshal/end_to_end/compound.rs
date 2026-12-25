@@ -20,7 +20,8 @@
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
 //! - a run that checks only safety (a faulty application on the standard
-//!   stack, or a `Vote` handoff) enters [`Phase::SafetyOnly`] first;
+//!   stack, a `Vote` handoff, or [`Settings`] that make it safety-only, below)
+//!   enters [`Phase::SafetyOnly`] first;
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
@@ -38,12 +39,19 @@
 //! panics if a temporary fault is still recorded. A run that reaches its
 //! targets before GST without a crash or slow links ends without a heal and
 //! leaves the window closed.
+//!
+//! A run with an axis also draws its [`Settings`] (see [`super::hetero`]):
+//! per-node engine settings of the honest validators and a slow verification
+//! before GST, armed around the run. An aggressive plan or a `Vote` handoff on
+//! any honest node makes the run safety-only; the runner lifts the slow
+//! verification when phase 1 ends, before the heal.
 
 use super::{
     Crash, Crashed, MarshalDisrupterInput,
     app::ApplicationChoice,
     channel_cut,
     coding_stack::CommitmentOf,
+    hetero::{self, Settings, VerifyDelayPlan},
     invariants::Liveness,
     runner::{run_coding_disrupter, run_standard_disrupter},
     twins::SchemeOf,
@@ -58,6 +66,7 @@ use commonware_consensus_fuzz_core::{
     clog,
     fault_budget::{self, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::{Axes, CRASH_TAG, FaultEnvelope, Heal, grant},
+    hetero::HeteroPlan,
     ingress,
     simplex::Simplex,
     slow,
@@ -88,20 +97,26 @@ pub struct Report {
     pub channel_cut: ChannelCutPlan,
     /// The budget at the end of the run.
     pub budget: FaultBudget,
+    /// The per-node settings of the honest engines.
+    pub hetero: HeteroPlan,
+    /// The slow verification before GST.
+    pub verify_delay: VerifyDelayPlan,
 }
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "axes={} crash={} held={} slowed={} faulty_before_gst={} {} {}",
+            "axes={} crash={} held={} slowed={} faulty_before_gst={} {} {} {} {}",
             self.axes,
             self.crash.is_some(),
             self.held,
             self.slowed,
             self.faulty_before_gst,
             self.channel_cut,
-            self.budget
+            self.budget,
+            self.hetero,
+            self.verify_delay
         )
     }
 }
@@ -158,8 +173,8 @@ pub(crate) fn run(
     coding: bool,
     f: impl FnOnce(MarshalDisrupterInput),
 ) -> Report {
-    let (envelope, crash, budget, cut) = prepare(envelope, coding);
-    run_prepared(envelope, crash, budget, cut, f)
+    let (envelope, crash, budget, settings, cut) = prepare(envelope, coding);
+    run_prepared(envelope, crash, budget, settings, cut, f)
 }
 
 /// [`run`] for an input `I` that holds a disrupter input, which `base` gives:
@@ -171,36 +186,40 @@ pub(crate) fn run_with<I>(
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
     f: impl FnOnce(I),
 ) -> Report {
-    let (envelope, crash, budget, cut) = prepare_with(envelope, coding, base);
-    run_prepared(envelope, crash, budget, cut, f)
+    let (envelope, crash, budget, settings, cut) = prepare_with(envelope, coding, base);
+    run_prepared(envelope, crash, budget, settings, cut, f)
 }
 
-/// The run of [`run`] or [`run_with`] after its preparation, with `cut`
-/// armed ([`channel_cut::arm`]).
+/// The run of [`run`] or [`run_with`] after its preparation, with `settings`
+/// and `cut` armed ([`channel_cut::arm`]).
 pub(crate) fn run_prepared<I>(
     envelope: FaultEnvelope<I>,
     crash: Option<Crash>,
     budget: FaultBudget,
+    settings: Settings,
     cut: ChannelCutPlan,
     f: impl FnOnce(I),
 ) -> Report {
     let axes = envelope.axes;
     let faulty_before_gst = budget.faulty();
-    let (held, slowed, budget, crashed_with_state) = envelope.run_gated(budget, |inner| {
-        let _cut = channel_cut::arm(cut);
-        Crashed { inner, crash }.run(f);
-        let crashed_with_state = super::crashed_with_state();
-        let slowed = slow::log()
-            .iter()
-            .filter(|call| {
-                call.spell.is_some()
-                    || (!call.after_gst
-                        && (call.latency, call.jitter) != (LINK.latency, LINK.jitter))
-            })
-            .count();
-        let budget = fault_budget::peek().expect("the budget is armed");
-        (clog::held_this_run(), slowed, budget, crashed_with_state)
-    });
+    let run = || {
+        envelope.run_gated(budget, |inner| {
+            let _cut = channel_cut::arm(cut);
+            Crashed { inner, crash }.run(f);
+            let crashed_with_state = super::crashed_with_state();
+            let slowed = slow::log()
+                .iter()
+                .filter(|call| {
+                    call.spell.is_some()
+                        || (!call.after_gst
+                            && (call.latency, call.jitter) != (LINK.latency, LINK.jitter))
+                })
+                .count();
+            let budget = fault_budget::peek().expect("the budget is armed");
+            (clog::held_this_run(), slowed, budget, crashed_with_state)
+        })
+    };
+    let (held, slowed, budget, crashed_with_state) = settings.run(run);
     Report {
         axes,
         crash,
@@ -210,20 +229,25 @@ pub(crate) fn run_prepared<I>(
         crashed_with_state,
         channel_cut: cut,
         budget,
+        hetero: settings.hetero,
+        verify_delay: settings.verify_delay,
     }
 }
 
-/// Whether the disrupter run of `input` checks progress: as the runners
-/// decide it for the plain disrupter.
-fn liveness(input: &MarshalDisrupterInput, coding: bool) -> Liveness {
-    if !coding && input.application == ApplicationChoice::Faulty {
-        return Liveness::SafetyOnly;
-    }
-    Liveness::sampled(input.handoff, input.optimistic_views, input.term_length)
+/// Whether the disrupter run of `input` under `settings` checks progress: as
+/// the runners decide it for the plain disrupter.
+fn liveness(input: &MarshalDisrupterInput, coding: bool, settings: &Settings) -> Liveness {
+    let liveness = if !coding && input.application == ApplicationChoice::Faulty {
+        Liveness::SafetyOnly
+    } else {
+        Liveness::sampled(input.handoff, input.optimistic_views, input.term_length)
+    };
+    settings.liveness(liveness, input.term_length, hetero::base(input))
 }
 
-/// The run's crash, budget and channel cut, with every planned fault asked
-/// for; the envelope keeps the clogs and slow links the budget grants.
+/// The run's crash, budget, settings and channel cut, with every planned
+/// fault asked for; the envelope keeps the clogs and slow links the budget
+/// grants.
 pub(crate) fn prepare(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
     coding: bool,
@@ -231,6 +255,7 @@ pub(crate) fn prepare(
     FaultEnvelope<MarshalDisrupterInput>,
     Option<Crash>,
     FaultBudget,
+    Settings,
     ChannelCutPlan,
 ) {
     prepare_with(envelope, coding, |input| input)
@@ -238,12 +263,19 @@ pub(crate) fn prepare(
 
 /// [`prepare`] for an input `I` that holds the disrupter input `base` gives:
 /// that input alone decides the baseline links, the liveness contract, the
-/// crash's cut, the channel cut and the faults of its cut and links.
+/// crash's cut, the channel cut, the faults of its cut and links and the
+/// settings, which its runtime tape draws ([`Settings::draw`]).
 pub(crate) fn prepare_with<I>(
     mut envelope: FaultEnvelope<I>,
     coding: bool,
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
-) -> (FaultEnvelope<I>, Option<Crash>, FaultBudget, ChannelCutPlan) {
+) -> (
+    FaultEnvelope<I>,
+    Option<Crash>,
+    FaultBudget,
+    Settings,
+    ChannelCutPlan,
+) {
     let n = NUM_VALIDATORS as usize;
     let until_gst = Lifetime::Temporary {
         heal_by: FAULT_PHASE,
@@ -256,6 +288,7 @@ pub(crate) fn prepare_with<I>(
         input.degraded_network = false;
     }
     let input = &*input;
+    let settings = Settings::draw(envelope.axes, &input.raw_bytes);
     let mut budget = FaultBudget::new(
         n,
         N3f1::max_faults(commonware_utils::NZU32!(
@@ -263,7 +296,7 @@ pub(crate) fn prepare_with<I>(
         )) as usize,
     )
     .with_barrier(FAULT_PHASE);
-    if liveness(input, coding) == Liveness::SafetyOnly {
+    if liveness(input, coding, &settings) == Liveness::SafetyOnly {
         budget.enter(Phase::SafetyOnly);
     }
     grant(
@@ -300,13 +333,16 @@ pub(crate) fn prepare_with<I>(
     );
     let cut = channel_cut::plan_of(envelope.axes, &base(&mut envelope.inner).raw_bytes);
     let cut = channel_cut::admit(cut, &mut budget, n);
-    (envelope, crash, budget, cut)
+    (envelope, crash, budget, settings, cut)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marshal::end_to_end::{HeightOffset, runner::seams};
+    use crate::marshal::end_to_end::{
+        HeightOffset,
+        runner::{MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, seams},
+    };
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus::{
         Handoff,
@@ -317,12 +353,17 @@ mod tests {
         SimplexCertificateMock,
         channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope},
         fault_envelope::Plans,
-        strategy::StrategyChoice,
+        hetero::{FORWARDING, HANDOFF, HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS},
+        strategy::{HeaderMutation, StrategyChoice},
         utils::Partition,
     };
-    use commonware_utils::TestRng;
+    use commonware_utils::{NZU32, TestRng};
     use rand::Rng as _;
-    use std::{collections::BTreeMap, panic, time::Duration};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        panic,
+        time::Duration,
+    };
 
     fn decode(data: &[u8]) -> FaultEnvelope<MarshalDisrupterInput> {
         FaultEnvelope::arbitrary_take_rest(Unstructured::new(data)).expect("decodes")
@@ -389,7 +430,7 @@ mod tests {
         };
         let phase = |input: &MarshalDisrupterInput, coding: bool| {
             let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
-            let (_, _, budget, _) = prepare(envelope, coding);
+            let (_, _, budget, _, _) = prepare(envelope, coding);
             budget.phase()
         };
         for coding in [false, true] {
@@ -398,6 +439,73 @@ mod tests {
         }
         assert_eq!(phase(&faulty, false), Phase::SafetyOnly);
         assert_eq!(phase(&faulty, true), Phase::PreGst);
+    }
+
+    /// The budget follows the settings and the channel cut a run with an axis
+    /// draws from its tape: it checks safety only exactly when the plan is
+    /// aggressive, gives an honest node a `Vote` handoff or the cut is
+    /// persistent. The tapes reach both settings sides, a liveness-safe plan
+    /// that gives an honest node `Stage`, a slow verification under a measured
+    /// window, a persistent cut under settings that check progress and a
+    /// temporary cut under settings that check safety only.
+    #[test]
+    fn prepare_follows_the_drawn_settings() {
+        let mut seen = BTreeSet::new();
+        for seed in 0..256 {
+            let data = bytes(seed, 64);
+            let input = checked(data.clone(), 3);
+            for coding in [false, true] {
+                let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+                let axes = envelope.axes;
+                assert_ne!(axes.bits(), 0);
+                let (_, _, budget, settings, cut) = prepare(envelope, coding);
+                assert_eq!(settings, Settings::draw(axes, &data));
+                assert!(
+                    cut == channel_cut::plan_of(axes, &data) || cut == ChannelCutPlan::OFF,
+                    "seed {seed} coding={coding}: {cut}"
+                );
+                let handoffs = handoffs(settings, &input);
+                let aggressive = matches!(settings.hetero.mode(), HeteroMode::Aggressive);
+                let vote = handoffs.contains(&Handoff::Vote(()));
+                let phase = if aggressive || vote || cut.is_persistent() {
+                    Phase::SafetyOnly
+                } else {
+                    Phase::PreGst
+                };
+                assert_eq!(
+                    budget.phase(),
+                    phase,
+                    "seed {seed} coding={coding}: {settings} {cut}"
+                );
+                if aggressive || vote {
+                    seen.insert(if aggressive { "aggressive" } else { "vote" });
+                    if cut.is_temporary() {
+                        seen.insert("temporary_cut_safety_only");
+                    }
+                } else if cut.is_persistent() {
+                    seen.insert("persistent_cut_checked");
+                } else {
+                    if handoffs.contains(&Handoff::Stage(())) {
+                        seen.insert("stage");
+                    }
+                    if !settings.verify_delay.is_off() {
+                        seen.insert("slow");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            BTreeSet::from([
+                "aggressive",
+                "persistent_cut_checked",
+                "slow",
+                "stage",
+                "temporary_cut_safety_only",
+                "vote"
+            ]),
+            "{seen:?}"
+        );
     }
 
     /// The disrupter run of the stack, without the entry's prints.
@@ -427,13 +535,15 @@ mod tests {
 
     /// The empty input runs the fault-free baseline: no axis, reliable links
     /// (the envelope clears the inner decoder's degraded links), no crash,
-    /// nothing held or slowed, no restart, and only the Byzantine node in the
-    /// budget. It reaches its targets before GST, so the window never opens.
+    /// every node at the run's settings, no slow verification, nothing held
+    /// or slowed, no restart, and only the Byzantine node in the budget. It
+    /// reaches its targets before GST, so the window never opens.
     #[test]
     fn the_empty_input_runs_the_fault_free_baseline() {
         for coding in [false, true] {
-            let (envelope, crash, budget, cut) = prepare(decode(&[]), coding);
+            let (envelope, crash, budget, settings, cut) = prepare(decode(&[]), coding);
             assert!(!envelope.inner.degraded_network && crash.is_none());
+            assert_eq!(settings, Settings::OFF);
             assert_eq!(cut, ChannelCutPlan::OFF);
             assert_eq!(budget.faulty(), 1);
             assert_eq!(budget.faults(BYZANTINE_IDX), vec![Fault::Byzantine]);
@@ -446,6 +556,10 @@ mod tests {
                 "coding={coding}"
             );
             assert_eq!(report.faulty_before_gst, 1, "{report}");
+            assert_eq!(
+                (report.hetero, report.verify_delay),
+                (HeteroPlan::DEFAULT, VerifyDelayPlan::OFF)
+            );
             assert_eq!(report.channel_cut, ChannelCutPlan::OFF);
         }
     }
@@ -518,7 +632,7 @@ mod tests {
         for coding in [false, true] {
             let data = bytes(PINNED[0], 64);
             let input = checked(data.clone(), 3);
-            let (envelope, crash, mut budget, cut) =
+            let (envelope, crash, mut budget, settings, cut) =
                 prepare(FaultEnvelope::new(input, Plans::of(&data, 0)), coding);
             let victim = crash
                 .expect("a crash")
@@ -534,7 +648,9 @@ mod tests {
                 },
             );
             let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                run_prepared(envelope, crash, budget, cut, |input| stack(input, coding))
+                run_prepared(envelope, crash, budget, settings, cut, |input| {
+                    stack(input, coding)
+                })
             }))
             .expect_err("the barrier panics");
             let message = payload
@@ -556,7 +672,7 @@ mod tests {
     fn a_compound_stall_after_gst_names_its_failure() {
         for coding in [false, true] {
             let data = bytes(PINNED[0], 64);
-            let (_, crash, _, _) = prepare(
+            let (_, crash, _, _, _) = prepare(
                 FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0)),
                 coding,
             );
@@ -580,6 +696,303 @@ mod tests {
                 message.starts_with("marshal: no post-GST progress within"),
                 "coding={coding}: {message}"
             );
+        }
+    }
+
+    /// A liveness-safe plan with `axes` over `pattern`.
+    fn liveness_safe(axes: u8, pattern: Pattern, salt: u8) -> HeteroPlan {
+        HeteroPlan::new(HeteroMode::LivenessSafe, axes, pattern, salt)
+    }
+
+    /// Nodes 1 and 2 verify at 150% of their certification timeout three
+    /// times before GST; node 3 verifies at once.
+    fn slow_pair() -> VerifyDelayPlan {
+        VerifyDelayPlan::slow(&[1, 2], 150, 3)
+    }
+
+    /// `input` over two-view terms, where the lookahead axis applies.
+    fn two_view(input: MarshalDisrupterInput) -> MarshalDisrupterInput {
+        MarshalDisrupterInput {
+            term_length: TermLength::new(NZU32!(2)),
+            ..input
+        }
+    }
+
+    /// The handoffs `settings` give the honest nodes of a run of `input`.
+    fn handoffs(settings: Settings, input: &MarshalDisrupterInput) -> Vec<Handoff<()>> {
+        (BYZANTINE_IDX + 1..NUM_VALIDATORS as usize)
+            .map(|node| {
+                settings
+                    .node(node, input.term_length, hetero::base(input))
+                    .handoff
+            })
+            .collect()
+    }
+
+    /// Liveness-safe handoffs over distinct nodes: from `Wait` the three
+    /// shifts give one honest node `Stage` and another `Vote`.
+    fn vote_handoffs() -> Settings {
+        Settings {
+            hetero: liveness_safe(HANDOFF, Pattern::AllDistinct, 0),
+            verify_delay: VerifyDelayPlan::OFF,
+        }
+    }
+
+    /// Liveness-safe handoffs over half the nodes: from `Wait` two honest
+    /// nodes `Stage`, from `Stage` two honest nodes `Wait`; no `Vote`.
+    fn stage_handoffs() -> Settings {
+        Settings {
+            hetero: liveness_safe(HANDOFF, Pattern::SplitHalf, 0),
+            verify_delay: VerifyDelayPlan::OFF,
+        }
+    }
+
+    /// `input` whose disrupter equivocates headers onto the previous parent.
+    fn header_scoped(input: MarshalDisrupterInput) -> MarshalDisrupterInput {
+        MarshalDisrupterInput {
+            strategy: StrategyChoice::HeaderScope {
+                fault_rounds: 2,
+                fault_rounds_bound: input.required_containers,
+                mutation: HeaderMutation::PreviousParent,
+            },
+            ..input
+        }
+    }
+
+    /// The auditor state and end time of the disrupter run of `input` on the
+    /// stack, with `settings` armed.
+    fn settled(
+        settings: Settings,
+        input: MarshalDisrupterInput,
+        coding: bool,
+    ) -> (String, Duration) {
+        settings.run(|| {
+            if coding {
+                run_coding_disrupter::<SimplexCertificateMock>(input, false, None)
+            } else {
+                let (state, end, _) =
+                    run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+                (state, end)
+            }
+        })
+    }
+
+    /// `input` with a crash of the first honest node the first isolating cut
+    /// leaves without a quorum, after a short lead-in: a run that holds its
+    /// faults to GST, then heals.
+    fn crashed(input: MarshalDisrupterInput) -> Crashed<MarshalDisrupterInput> {
+        Crashed {
+            inner: input,
+            crash: Some(Crash {
+                node: 0,
+                cut: 0,
+                start: clog::CLOG_STEP * 5,
+                isolate: Duration::from_millis(500),
+                down: Duration::from_secs(1),
+                ack_delay: Duration::ZERO,
+            }),
+        }
+    }
+
+    /// Heterogeneous settings run on both stacks without a panic, each with
+    /// the liveness verdict it states: every liveness-safe axis but the
+    /// handoff over distinct nodes, `Wait` and `Stage` handoffs over half the
+    /// nodes from `Wait` and from `Stage`, `Stage` and `Vote` handoffs from
+    /// `Wait`, an aggressive plan, and a slow pair under header-scoped
+    /// equivocation.
+    #[test]
+    fn heterogeneous_settings_run_on_both_stacks() {
+        let input = two_view(checked(bytes(5, 64), 3));
+        let from_stage = MarshalDisrupterInput {
+            handoff: Handoff::Stage(()),
+            ..input.clone()
+        };
+        let plan = |hetero, verify_delay| Settings {
+            hetero,
+            verify_delay,
+        };
+        let off = VerifyDelayPlan::OFF;
+        let runs = [
+            (
+                plan(
+                    liveness_safe(
+                        LOOKAHEAD | TIMERS | RETENTION | FORWARDING,
+                        Pattern::AllDistinct,
+                        1,
+                    ),
+                    off,
+                ),
+                input.clone(),
+                Liveness::Checked,
+            ),
+            (stage_handoffs(), input.clone(), Liveness::Checked),
+            (stage_handoffs(), from_stage, Liveness::Checked),
+            (vote_handoffs(), input.clone(), Liveness::SafetyOnly),
+            (
+                plan(
+                    HeteroPlan::new(
+                        HeteroMode::Aggressive,
+                        TIMERS | RETENTION,
+                        Pattern::Outlier,
+                        3,
+                    ),
+                    off,
+                ),
+                input.clone(),
+                Liveness::SafetyOnly,
+            ),
+            (
+                plan(HeteroPlan::DEFAULT, slow_pair()),
+                header_scoped(input.clone()),
+                Liveness::Checked,
+            ),
+        ];
+        for coding in [false, true] {
+            for (settings, input, verdict) in runs.clone() {
+                assert_eq!(
+                    liveness(&input, coding, &settings),
+                    verdict,
+                    "coding={coding}: {settings}"
+                );
+                let _ = settled(settings, input, coding);
+            }
+        }
+    }
+
+    /// A slow pair under header-scoped equivocation, with liveness-safe
+    /// timers, runs through a crash, GST and the heal without a panic.
+    #[test]
+    fn a_slow_pair_runs_through_gst() {
+        let settings = Settings {
+            hetero: liveness_safe(LOOKAHEAD | TIMERS, Pattern::Outlier, 4),
+            verify_delay: slow_pair(),
+        };
+        for coding in [false, true] {
+            let input = header_scoped(two_view(checked(bytes(6, 64), 3)));
+            crashed(input).run(|input| settled(settings, input, coding));
+        }
+    }
+
+    /// A run with heterogeneous settings and a slow pair through a crash ends
+    /// in the same auditor state at the same time when it runs again.
+    #[test]
+    fn a_heterogeneous_run_is_reproducible() {
+        let settings = Settings {
+            hetero: liveness_safe(
+                LOOKAHEAD | TIMERS | RETENTION | FORWARDING | HANDOFF,
+                Pattern::LeaderSkew,
+                7,
+            ),
+            verify_delay: slow_pair(),
+        };
+        for coding in [false, true] {
+            let run = || {
+                let input = header_scoped(two_view(checked(bytes(7, 64), 3)));
+                crashed(input).run(|input| settled(settings, input, coding))
+            };
+            assert_eq!(run(), run(), "coding={coding}");
+        }
+    }
+
+    /// The node the crash of [`crashed`] restarts.
+    fn crash_victim() -> usize {
+        crashed(checked(Vec::new(), 3))
+            .crash
+            .expect("a crash")
+            .plan(&Partition::Connected)
+            .victim
+    }
+
+    /// The input of the stall controls.
+    fn stalled() -> MarshalDisrupterInput {
+        checked(bytes(8, 64), 3)
+    }
+
+    /// The post-GST window of a run of [`stalled`] under `settings`.
+    fn window(settings: Settings) -> Duration {
+        settings
+            .window_scale(TermLength::ONE, hetero::base(&stalled()))
+            .scale_window(MARSHAL_LIVENESS_WINDOW)
+    }
+
+    /// Runs [`stalled`] through the crash of [`crashed`] under `settings`,
+    /// with the crash victim unable to reach its target after GST: the panic
+    /// message of the run, or `None` when it passes.
+    fn stall(settings: Settings, coding: bool) -> Option<String> {
+        seams::reset();
+        seams::force_phase2_miss(vec![crash_victim()]);
+        let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            crashed(stalled()).run(|input| settled(settings, input, coding))
+        }));
+        seams::reset();
+        outcome.err().map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
+    /// The panic of a stall that fails the run by name within the window of
+    /// `settings`.
+    fn assert_names_its_failure(settings: Settings, coding: bool) {
+        let prefix = format!("{NO_POST_GST_PROGRESS} within {:?}:", window(settings));
+        let message = stall(settings, coding).expect("the victim cannot reach its target");
+        assert!(message.starts_with(&prefix), "coding={coding}: {message}");
+    }
+
+    /// Control of the stretched post-GST window: with liveness-safe timers
+    /// that stretch it, a node that cannot reach its target after GST still
+    /// fails the run by name, after the stretched window.
+    #[test]
+    fn a_stall_under_stretched_timers_names_its_failure() {
+        let settings = Settings {
+            hetero: liveness_safe(TIMERS, Pattern::AllDistinct, 0),
+            verify_delay: slow_pair(),
+        };
+        assert!(window(settings) > MARSHAL_LIVENESS_WINDOW);
+        for coding in [false, true] {
+            assert_names_its_failure(settings, coding);
+        }
+    }
+
+    /// Control of the per-node handoff switch, checked side: a plan that
+    /// gives honest nodes `Stage` over the input's `Wait`, and no `Vote`,
+    /// keeps the liveness verdict.
+    #[test]
+    fn a_stall_under_stage_handoffs_names_its_failure() {
+        let settings = stage_handoffs();
+        let handoffs = handoffs(settings, &stalled());
+        assert!(handoffs.contains(&Handoff::Stage(())), "{handoffs:?}");
+        assert!(!handoffs.contains(&Handoff::Vote(())), "{handoffs:?}");
+        for coding in [false, true] {
+            assert_names_its_failure(settings, coding);
+        }
+    }
+
+    /// Control of the per-node handoff switch, safety-only side: the same
+    /// unreachable target gets no liveness verdict when the plan gives an
+    /// honest node `Vote` over the input's `Wait`.
+    #[test]
+    fn a_stall_under_a_vote_handoff_passes() {
+        let settings = vote_handoffs();
+        let handoffs = handoffs(settings, &stalled());
+        assert!(handoffs.contains(&Handoff::Vote(())), "{handoffs:?}");
+        for coding in [false, true] {
+            assert_eq!(stall(settings, coding), None, "coding={coding}");
+        }
+    }
+
+    /// Control of the safety-only switch: the same unreachable target under
+    /// an aggressive plan gets no liveness verdict.
+    #[test]
+    fn a_stall_under_an_aggressive_plan_passes() {
+        let settings = Settings {
+            hetero: HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::AllDistinct, 0),
+            verify_delay: VerifyDelayPlan::OFF,
+        };
+        for coding in [false, true] {
+            assert_eq!(stall(settings, coding), None, "coding={coding}");
         }
     }
 
@@ -638,7 +1051,7 @@ mod tests {
     /// them.
     fn crash_run(coding: bool, missed: Vec<usize>) -> (Report, usize) {
         let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
-        let (envelope, _, mut budget, cut) = prepare(envelope, coding);
+        let (envelope, _, mut budget, settings, cut) = prepare(envelope, coding);
         let plan = CRASH.plan(&envelope.inner.partition);
         grant(
             &mut budget,
@@ -660,7 +1073,7 @@ mod tests {
         }
         seams::reset();
         seams::force_phase2_miss(missed);
-        let report = run_prepared(envelope, Some(CRASH), budget, cut, |input| {
+        let report = run_prepared(envelope, Some(CRASH), budget, settings, cut, |input| {
             stack(input, coding)
         });
         let restarts = seams::take_trace()
@@ -688,7 +1101,7 @@ mod tests {
                 let plan = cut(mode, RELAY | BACKFILL, Direction::Inbound);
                 let _forced = channel_cut::seams::force(plan);
                 let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
-                let (_, _, budget, admitted) = prepare(envelope, coding);
+                let (_, _, budget, _, admitted) = prepare(envelope, coding);
                 assert_eq!(admitted, plan);
                 assert_eq!(budget.phase(), phase);
                 assert_eq!(budget.faults(1).contains(&Fault::ChannelCut), cut_node);
@@ -922,6 +1335,118 @@ mod tests {
                 "coding={coding}: {message}"
             );
             assert!(!fault_budget::armed());
+        }
+    }
+
+    /// Heterogeneous settings and a channel cut compose on both stacks, RD-2
+    /// checked as in the targets: each run carries both plans and checks
+    /// safety only when either does. Liveness-safe settings with a slow pair
+    /// under a temporary cut of node 1's broadcast and backfill, `Stage`
+    /// handoffs under a persistent cut of the same channels, and a `Vote`
+    /// handoff under a temporary cut of the broadcast of every node.
+    #[test]
+    fn heterogeneous_settings_and_a_channel_cut_run_on_both_stacks() {
+        let slow = Settings {
+            hetero: liveness_safe(
+                LOOKAHEAD | TIMERS | RETENTION | FORWARDING,
+                Pattern::AllDistinct,
+                1,
+            ),
+            verify_delay: slow_pair(),
+        };
+        let runs = [
+            (
+                slow,
+                cut(
+                    ChannelCutMode::Temporary,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+                false,
+            ),
+            (
+                stage_handoffs(),
+                cut(
+                    ChannelCutMode::Persistent,
+                    RELAY | BACKFILL,
+                    Direction::Inbound,
+                ),
+                true,
+            ),
+            (
+                vote_handoffs(),
+                cut_of(
+                    ChannelCutMode::Temporary,
+                    RELAY,
+                    Direction::Inbound,
+                    Scope::All,
+                ),
+                true,
+            ),
+        ];
+        for coding in [false, true] {
+            for (settings, plan, safety_only) in runs {
+                let _settings = hetero::seams::force(settings);
+                let input = two_view(checked(bytes(1, 64), 3));
+                let report = ingress::checked(|| cut_run_of(input, plan, coding));
+                assert_eq!(report.channel_cut, plan, "coding={coding}: {report}");
+                assert_eq!(
+                    (report.hetero, report.verify_delay),
+                    (settings.hetero, settings.verify_delay),
+                    "coding={coding}: {report}"
+                );
+                assert_eq!(
+                    report.budget.phase() == Phase::SafetyOnly,
+                    safety_only,
+                    "coding={coding}: {report}"
+                );
+            }
+        }
+    }
+
+    /// Control of the composed liveness switch: with node 1's post-GST target
+    /// out of reach, a crash run fails by name when both the settings and the
+    /// cut check progress (`Stage` handoffs under a temporary cut), and ends
+    /// without a panic when either checks safety only (`Stage` handoffs under
+    /// a persistent cut, a `Vote` handoff under a temporary cut), on both
+    /// stacks.
+    #[test]
+    fn a_stall_under_settings_and_a_cut_fails_only_when_both_check_progress() {
+        let temporary = cut(
+            ChannelCutMode::Temporary,
+            RELAY | BACKFILL,
+            Direction::Inbound,
+        );
+        let persistent = cut(
+            ChannelCutMode::Persistent,
+            RELAY | BACKFILL,
+            Direction::Inbound,
+        );
+        for coding in [false, true] {
+            for (settings, plan, fails) in [
+                (stage_handoffs(), temporary, true),
+                (stage_handoffs(), persistent, false),
+                (vote_handoffs(), temporary, false),
+            ] {
+                let _settings = hetero::seams::force(settings);
+                let _forced = channel_cut::seams::force(plan);
+                let outcome =
+                    panic::catch_unwind(panic::AssertUnwindSafe(|| crash_run(coding, vec![1])));
+                seams::reset();
+                let message = outcome.err().map(|payload| {
+                    payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_default()
+                });
+                match message {
+                    Some(message) => assert!(
+                        fails && message.starts_with(NO_POST_GST_PROGRESS),
+                        "coding={coding}: {settings} {plan}: {message}"
+                    ),
+                    None => assert!(!fails, "coding={coding}: {settings} {plan} passed"),
+                }
+            }
         }
     }
 

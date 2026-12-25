@@ -27,7 +27,8 @@ use commonware_consensus_fuzz_core::{
     strategy::{HeaderMutation, StrategyChoice},
     utils::{Partition, SetPartition},
 };
-use commonware_utils::NZU32;
+use commonware_utils::{FuzzRng, NZU32};
+use rand::RngExt as _;
 use std::fmt;
 
 const MIN_REQUIRED: u64 = 1;
@@ -50,6 +51,22 @@ fn sample_fault_rounds(
         .max(min_fault_rounds);
     let fault_rounds = u.int_in_range(min_fault_rounds..=max_fault_rounds)?;
     Ok((fault_rounds, fault_rounds_bound))
+}
+
+/// Mixed into every byte of the runtime tape for the header mutation of a
+/// header-scoped disrupter input.
+pub(crate) const HEADER_MUTATION_TAG: u8 = 0x44;
+
+/// The parent a header-scoped fault gives an equivocating header for a draw
+/// in `0..=9`: the previous parent in eight draws of ten, so the known
+/// previous-parent attack stays heavily weighted, else one of the other
+/// payload-preserving parents.
+const fn header_mutation(draw: u8) -> HeaderMutation {
+    match draw {
+        0 => HeaderMutation::LastFinalizedParent,
+        1 => HeaderMutation::BeforeLastNotarizedParent,
+        _ => HeaderMutation::PreviousParent,
+    }
 }
 
 /// Largest term length the marshal targets explore. Bounds how many consecutive
@@ -109,7 +126,7 @@ impl Arbitrary<'_> for MarshalDisrupterInput {
         let required_containers = u.int_in_range(MIN_REQUIRED..=MAX_REQUIRED)?;
         let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
 
-        let strategy = match u.int_in_range(0..=9)? {
+        let mut strategy = match u.int_in_range(0..=9)? {
             0 => StrategyChoice::AnyScope,
             1 => {
                 let (fault_rounds, fault_rounds_bound) =
@@ -117,6 +134,17 @@ impl Arbitrary<'_> for MarshalDisrupterInput {
                 StrategyChoice::FutureScope {
                     fault_rounds,
                     fault_rounds_bound,
+                }
+            }
+            // The mutation comes from the runtime tape below, so a header
+            // scope moves no later byte of the input.
+            2..=3 => {
+                let (fault_rounds, fault_rounds_bound) =
+                    sample_fault_rounds(u, required_containers)?;
+                StrategyChoice::HeaderScope {
+                    fault_rounds,
+                    fault_rounds_bound,
+                    mutation: HeaderMutation::PreviousParent,
                 }
             }
             _ => {
@@ -145,6 +173,10 @@ impl Arbitrary<'_> for MarshalDisrupterInput {
             let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
             u.bytes(remaining)?.to_vec()
         };
+        if let StrategyChoice::HeaderScope { mutation, .. } = &mut strategy {
+            let tape: Vec<u8> = raw_bytes.iter().map(|b| b ^ HEADER_MUTATION_TAG).collect();
+            *mutation = header_mutation(FuzzRng::new(tape).random_range(0..=9));
+        }
         let (required_containers, height_offset, degraded_network) = if forged_run {
             (MAX_REQUIRED, HeightOffset::Two, false)
         } else {
@@ -392,16 +424,10 @@ impl Arbitrary<'_> for MarshalTwinsInput {
                     fault_rounds_bound,
                 }
             }
-            // Header-scoped equivocation is this target's primary quarry. Keep
-            // the known previous-parent attack heavily weighted while allowing
-            // the campaign to explore other payload-preserving parent choices.
+            // Header-scoped equivocation is this target's primary quarry.
             _ => {
                 let (fault_rounds, fault_rounds_bound) = sample_fault_rounds(u, rounds.into())?;
-                let mutation = match u.int_in_range(0..=9)? {
-                    0 => HeaderMutation::LastFinalizedParent,
-                    1 => HeaderMutation::BeforeLastNotarizedParent,
-                    _ => HeaderMutation::PreviousParent,
-                };
+                let mutation = header_mutation(u.int_in_range(0..=9)?);
                 StrategyChoice::HeaderScope {
                     fault_rounds,
                     fault_rounds_bound,
@@ -551,5 +577,75 @@ mod tests {
                 "byte {byte}"
             );
         }
+    }
+
+    /// A header scope reads the bytes of a small scope: two inputs that differ
+    /// only in the strategy draw (2 against 4) decode to the same fields and
+    /// tape. The empty input keeps the any scope.
+    #[test]
+    fn a_header_scope_moves_no_later_byte() {
+        assert!(matches!(
+            decode_disrupter(&[]).strategy,
+            StrategyChoice::AnyScope
+        ));
+        let mut rest = [0u8; 48];
+        rand::Rng::fill_bytes(&mut commonware_utils::TestRng::new(0), &mut rest);
+        // A connected partition, reliable links, the containers, the term
+        // length, then the strategy draw.
+        let input = |strategy: u8| decode_disrupter(&[&[0, 1, 0, 0, strategy][..], &rest].concat());
+        let mut header = input(2);
+        let small = input(4);
+        let StrategyChoice::HeaderScope {
+            fault_rounds,
+            fault_rounds_bound,
+            ..
+        } = header.strategy
+        else {
+            panic!("strategy {:?}", header.strategy);
+        };
+        assert!(
+            matches!(small.strategy, StrategyChoice::SmallScope { .. }),
+            "{:?}",
+            small.strategy
+        );
+        header.strategy = StrategyChoice::SmallScope {
+            fault_rounds,
+            fault_rounds_bound,
+        };
+        assert_eq!(format!("{header:?}"), format!("{small:?}"));
+    }
+
+    /// The disrupter input draws every strategy, the header-scoped one with
+    /// every header mutation, the previous parent among them.
+    #[test]
+    fn disrupter_inputs_reach_every_header_mutation() {
+        let mut strategies = std::collections::BTreeSet::new();
+        let mut mutations = std::collections::BTreeSet::new();
+        for seed in 0..512 {
+            let mut bytes = [0u8; 64];
+            rand::Rng::fill_bytes(&mut commonware_utils::TestRng::new(seed), &mut bytes);
+            let strategy = decode_disrupter(&bytes).strategy;
+            if let StrategyChoice::HeaderScope { mutation, .. } = strategy {
+                mutations.insert(format!("{mutation:?}"));
+            }
+            let name = format!("{strategy:?}");
+            strategies.insert(name.split([' ', '{']).next().unwrap_or_default().to_owned());
+        }
+        assert_eq!(
+            strategies,
+            ["AnyScope", "FutureScope", "HeaderScope", "SmallScope"]
+                .map(str::to_owned)
+                .into(),
+        );
+        assert_eq!(
+            mutations,
+            [
+                "BeforeLastNotarizedParent",
+                "LastFinalizedParent",
+                "PreviousParent"
+            ]
+            .map(str::to_owned)
+            .into(),
+        );
     }
 }
