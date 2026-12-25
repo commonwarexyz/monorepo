@@ -1099,7 +1099,8 @@ mod tests {
         let split = NotarizationBlockSplitScenarioInput::decode(&[0; 12]);
         let long = RingDisrupterInput::decode(&[0; MAX_RAW_BYTES]);
         let multi = MarshalMultiEpochInput::decode(&[0; 16]);
-        let cases: [(&str, Box<dyn FnOnce() -> Vec<u8>>); 14] = [
+        type Case = (&'static str, Box<dyn FnOnce() -> Vec<u8>>);
+        let cases: [Case; 14] = [
             ("degraded links on", {
                 let input = MarshalDisrupterInput {
                     partition: Partition::Static(SetPartition::n4(1)),
