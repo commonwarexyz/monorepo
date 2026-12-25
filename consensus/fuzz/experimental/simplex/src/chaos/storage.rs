@@ -39,8 +39,9 @@
 //! [`STOP_WINDOW`] first; an I/O error plan is armed again for the restart.
 //! The finishing phase
 //! injects nothing. An off plan changes nothing in the episode. A plan never
-//! makes an episode safety-only: its knobs, congestion and fault profile alone
-//! decide whether the terminal liveness gate runs.
+//! makes an episode safety-only: its knobs, congestion, heterogeneous settings,
+//! channel cut and fault profile alone decide whether the terminal liveness
+//! gate runs.
 
 #[cfg(test)]
 use super::runner::seams;

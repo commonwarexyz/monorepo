@@ -1,6 +1,6 @@
 //! Compound fault profiles for the composable input format: two or three fault families in one
 //! run, admitted by the run's fault budget ([`crate::fault_budget`]). [`FaultProfileExt`] draws
-//! a run's [`FaultProfilePlan`] (`specs/composable-fuzz-input-format.md`, Section 3.15) from two
+//! a run's [`FaultProfilePlan`] (`specs/composable-fuzz-input-format.md`, Section 3.17) from two
 //! bytes: a profile from a fixed table and a salt for the plans of its families.
 //!
 //! Each family ([`FaultFamily`]) states its oracle contract ([`OracleContract`]): the faults it

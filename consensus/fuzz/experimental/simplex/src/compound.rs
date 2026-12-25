@@ -2,18 +2,19 @@
 //! and a cut stacked on one run, coordinated by the fault budget.
 //!
 //! The input is a [`FaultEnvelope`] around the Standard [`FuzzInput`]. Its
-//! third axis is a cut: a connected input gets a static cut drawn from the
-//! envelope's cut stream, among the 14 non-trivial cuts of four nodes, so the
-//! run gets a GST; an input with its own cut keeps it. Degraded links come
-//! from the inner input, as in a Standard run, which degrades only a connected
-//! run: a connected input that the third axis cuts runs without its degraded
-//! links, and its budget does not count them.
+//! third axis is a cut: a connected input gets a static cut of its nodes drawn
+//! from the envelope's cut stream ([`SetPartition::sample_nontrivial`]: for
+//! four nodes one of their 14 non-trivial cuts), so the run gets a GST; an
+//! input with its own cut keeps it. Degraded links come from the inner input,
+//! as in a Standard run, which degrades only a connected run: a connected
+//! input that the third axis cuts runs without its degraded links, and its
+//! budget does not count them.
 //!
 //! The Standard runner runs every network fault in one fault phase, from its
 //! onset after a lead-in to GST, the fault phase's length after the onset (see
 //! `FaultSchedule`). Before the run `prepare` builds the run's [`FaultBudget`] of
-//! four validators and one tolerated fault, with its times counted from the
-//! onset:
+//! its validators and the most faults they tolerate (one for four, five or six
+//! validators), with its times counted from the onset:
 //! - a run that checks only safety (see `should_bound_standard_liveness`)
 //!   enters [`Phase::SafetyOnly`] first, so nothing is refused;
 //! - otherwise the barrier is GST;
@@ -22,17 +23,19 @@
 //!   before most of them start;
 //! - the Byzantine nodes are persistent faults; a cut makes every node
 //!   [`Fault::Partitioned`], degraded links make the victim
-//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`] and temporary
-//!   congestion makes each of its targets [`Fault::Congested`] until GST; the
-//!   clogs and slow links go through [`FaultEnvelope::admit`], the clogs until
-//!   their end or GST, the slow links until GST.
+//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`], temporary
+//!   congestion makes each of its targets [`Fault::Congested`] and a
+//!   temporary channel cut makes each of its targets [`Fault::ChannelCut`]
+//!   until GST; the clogs and slow links go through [`FaultEnvelope::admit`],
+//!   the clogs until their end or GST, the slow links until GST.
 //!
 //! The Standard runner then heals at GST and opens the budget's measured
 //! window ([`open_window`]), which panics if a temporary fault is still
 //! recorded. Progress is measured from that heal: each reporter must finalize
 //! a view above the highest any had finalized by then, and at least the
 //! required one. A run left with no network fault (every clog and slow link
-//! refused, no cut and no degraded links) has no fault phase and no heal.
+//! refused, no cut, no channel cut and no degraded links) has no fault phase
+//! and no heal.
 //!
 //! [`open_window`]: commonware_consensus_fuzz_core::progress::open_window
 
@@ -48,7 +51,6 @@ use commonware_consensus_fuzz_core::{
     utils::{Partition, SetPartition},
 };
 use commonware_utils::{Faults as _, FuzzRng, N3f1};
-use rand::RngExt as _;
 use std::fmt;
 
 /// What one compound run did, read at its end.
@@ -146,8 +148,11 @@ pub(crate) fn prepare(
     if let Some(stream) = envelope.third(CUT_TAG)
         && envelope.inner.partition.is_connected()
     {
-        let cut = FuzzRng::new(stream).random_range(1..SetPartition::N4.len());
-        envelope.inner.partition = Partition::Static(SetPartition::n4(cut));
+        let n = envelope.inner.configuration.n as usize;
+        envelope.inner.partition = Partition::Static(SetPartition::sample_nontrivial(
+            n,
+            &mut FuzzRng::new(stream),
+        ));
     }
     let input = &envelope.inner;
     let n = input.configuration.n as usize;
@@ -188,6 +193,12 @@ pub(crate) fn prepare(
             grant(&mut budget, node, Fault::Congested, temporary(gst));
         }
     }
+    if input.channel_cut.is_temporary() {
+        let faults = input.configuration.faults as usize;
+        for node in input.channel_cut.targets(n, faults) {
+            grant(&mut budget, node, Fault::ChannelCut, temporary(gst));
+        }
+    }
     envelope.fit_clogs(gst);
     envelope.admit(
         &mut budget,
@@ -209,10 +220,12 @@ mod tests {
     };
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus_fuzz_core::{
-        BlockFilterChoice,
+        BlockFilterChoice, CertifyChoice, N5F0C5, N5F1C4, N6F0C6, N6F1C5,
+        channel_cut::{self, ChannelCutMode, ChannelCutPlan, ChannelMask},
         congestion::{CongestionMode, CongestionPlan, Direction, Scope},
         fault_envelope::{PLAN_SLOT_BYTES, Plans},
         fault_profile::FaultProfilePlan,
+        hetero::HeteroPlan,
         knobs::KnobPlan,
     };
     use commonware_utils::TestRng;
@@ -247,8 +260,9 @@ mod tests {
     }
 
     /// Three inputs that stack all three axes and check progress at the
-    /// default knobs, with no fault profile: two with an adaptive cut of their
-    /// own, and a connected one the cut axis cuts.
+    /// default knobs and homogeneous settings, with no channel cut and no fault
+    /// profile: two with an adaptive cut of their own, and a connected one the
+    /// cut axis cuts.
     fn pinned() -> [FaultEnvelope<FuzzInput>; 3] {
         let adaptive = Partition::Adaptive(Vec::new());
         [
@@ -263,6 +277,8 @@ mod tests {
             envelope.inner.block_filter = BlockFilterChoice::None;
             envelope.inner.knobs = KnobPlan::DEFAULT;
             envelope.inner.congestion = CongestionPlan::OFF;
+            envelope.inner.hetero = HeteroPlan::DEFAULT;
+            envelope.inner.channel_cut = ChannelCutPlan::OFF;
             envelope.inner.fault_profile = FaultProfilePlan::OFF;
             envelope
         })
@@ -322,6 +338,28 @@ mod tests {
         }
         for cut in &SetPartition::N4[1..] {
             assert!(cuts.contains(cut), "{cut:?} never drawn");
+        }
+    }
+
+    /// Smoke: the connected pinned input on five and six nodes, with one and
+    /// with no Byzantine participant: the cut axis cuts it into a partition of
+    /// its nodes, and the run, with clogs and slow links too, passes every
+    /// check.
+    #[test]
+    fn compound_runs_of_five_and_six_nodes_pass() {
+        for configuration in [N5F1C4, N5F0C5, N6F1C5, N6F0C6] {
+            let [.., mut envelope] = pinned();
+            envelope.inner.configuration = configuration;
+            envelope.inner.certify = CertifyChoice::Always;
+            envelope.inner.degraded_victim = configuration.n as usize - 1;
+            let (cut, _) = prepare(envelope.clone());
+            assert!(
+                matches!(&cut.inner.partition, Partition::Static(partition)
+                    if partition.nodes() == configuration.n as usize),
+                "{configuration:?}: {:?}",
+                cut.inner.partition
+            );
+            run(envelope, standard_run);
         }
     }
 
@@ -447,6 +485,59 @@ mod tests {
         run(envelope, bursting_run);
     }
 
+    /// A temporary cut of the resolver and the block relay on every node,
+    /// stacked on the clogs and the cut of a pinned input: the budget grants
+    /// each node its channel cut until GST, and the run passes the heal
+    /// barrier, which a channel cut left in place fails, and the measured
+    /// progress check.
+    #[test]
+    fn a_temporary_channel_cut_heals_before_the_measured_progress() {
+        let [mut envelope, ..] = pinned();
+        envelope.inner.channel_cut = ChannelCutPlan {
+            mode: ChannelCutMode::Temporary,
+            channels: ChannelMask::from_bits(
+                ChannelMask::RESOLVER.bits() | ChannelMask::BLOCK_RELAY.bits(),
+            ),
+            direction: channel_cut::Direction::Bidirectional,
+            scope: channel_cut::Scope::All,
+            peer_select: 0,
+        };
+        let (_, budget) = prepare(envelope.clone());
+        for node in 0..4 {
+            assert!(budget.faults(node).contains(&Fault::ChannelCut), "{budget}");
+        }
+        run(envelope, standard_run);
+    }
+
+    /// A channel cut fault the run never heals stops it at the heal barrier
+    /// with the budget's named panic.
+    #[test]
+    fn an_unhealed_channel_cut_stops_the_run_at_the_barrier() {
+        let [envelope, ..] = pinned();
+        let (envelope, mut budget) = prepare(envelope);
+        let heal_by = gst_after(envelope.inner.runtime_tape());
+        grant(
+            &mut budget,
+            2,
+            Fault::ChannelCut,
+            Lifetime::Temporary { heal_by },
+        );
+        let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            run_prepared(envelope, budget, standard_run)
+        }))
+        .expect_err("the barrier panics");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("fault budget:")
+                && message.contains("still channel_cut at the heal barrier"),
+            "{message}"
+        );
+        assert!(!fault_budget::armed());
+    }
+
     /// Unclog bursts alone on a connected input with clogs: the run passes
     /// the heal barrier and the measured progress check.
     #[test]
@@ -458,6 +549,8 @@ mod tests {
         envelope.inner.degraded_network = false;
         envelope.inner.knobs = KnobPlan::DEFAULT;
         envelope.inner.congestion = CongestionPlan::BURST_ONLY;
+        envelope.inner.hetero = HeteroPlan::DEFAULT;
+        envelope.inner.channel_cut = ChannelCutPlan::OFF;
         envelope.inner.fault_profile = FaultProfilePlan::OFF;
         run(envelope, bursting_run);
     }
@@ -484,6 +577,8 @@ mod tests {
         envelope.inner.partition = Partition::Connected;
         envelope.inner.block_filter = BlockFilterChoice::None;
         envelope.inner.degraded_network = false;
+        envelope.inner.hetero = HeteroPlan::DEFAULT;
+        envelope.inner.channel_cut = ChannelCutPlan::OFF;
         envelope.inner.fault_profile = FaultProfilePlan::OFF;
         let required = envelope.inner.required_containers;
         crate::tests::HEALS.with_borrow_mut(Vec::clear);

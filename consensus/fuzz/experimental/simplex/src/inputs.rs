@@ -4,8 +4,9 @@
 //! Each input is a framed input of one catalog tuple ([`catalog`]) with only the
 //! extensions its runner reads. A target takes the values that only its runner
 //! reads from the extensions, then converts the rest to the shared [`FuzzInput`]
-//! with `into_fuzz_input`. The standard four-node targets decode [`FuzzInput`]
-//! itself, whose decoder is the standard framed input; the storage copy, twin
+//! with `into_fuzz_input`. The standard targets decode [`FuzzInput`] itself,
+//! whose decoder is the standard framed input (four nodes, or five or six for
+//! one configuration selector each); the storage copy, twin
 //! config, ghost, seven-node and Mallory targets have inputs of their own
 //! ([`crate::storage_copy::FuzzInput`], [`crate::twin_config::TwinConfigInput`],
 //! [`crate::ghost::GhostInput`], [`crate::N7AuditInput`] and
@@ -40,7 +41,8 @@ pub type FastInput = FramedInput<catalog::Fast>;
 pub type CampaignInput = FramedInput<catalog::Campaign>;
 
 /// The input of the chaos target: the campaign input, the engine knobs, the
-/// congestion, the storage faults and the fault profile.
+/// congestion, the heterogeneous settings, the channel cut, the storage faults
+/// and the fault profile.
 pub type ChaosInput = FramedInput<catalog::Chaos>;
 
 /// The input of the Twins mutator targets.
@@ -49,7 +51,8 @@ pub type TwinsMutatorInput = FramedInput<catalog::TwinsMutator>;
 /// The input of the notarize-omission audit target.
 pub type NotarizeOmissionInput = FramedInput<catalog::NotarizeOmission>;
 
-/// The input of the four-node audit targets.
+/// The input of the audit targets on the standard profile: four nodes, or
+/// five or six for one configuration selector each.
 pub type AuditInput = FramedInput<catalog::Audit>;
 
 /// The input of the clogged Twins campaign target.
@@ -105,7 +108,7 @@ pub fn enveloped(input: CompoundInput) -> FaultEnvelope<FuzzInput> {
     FaultEnvelope::new(inner, plans)
 }
 
-/// [`fuzz_audit_with`] on a four-node audit input, with the rejected
+/// [`fuzz_audit_with`] on an audit input, with the rejected
 /// certification its `RejectCertExt` asks for.
 pub fn fuzz_audit_input<P: simplex::Simplex>(input: AuditInput) {
     let reject_cert = input.extensions.5.reject_cert;
@@ -183,7 +186,8 @@ mod tests {
     /// victims from the same four forced nodes: a run of the target omits at
     /// the node its extension byte's low two bits name (whatever the handoff
     /// bits above them hold), and every first raw byte of the `FuzzInput`
-    /// entry, on a four- or a seven-node input, names one of nodes 0 to 3.
+    /// entry, whatever the decoded committee size (four and seven nodes here),
+    /// names one of nodes 0 to 3.
     #[test]
     fn both_notarize_omission_entries_pick_from_the_four_forced_nodes() {
         let mut switched = std::collections::BTreeSet::new();

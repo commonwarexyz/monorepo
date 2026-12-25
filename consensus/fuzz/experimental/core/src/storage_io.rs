@@ -1,6 +1,6 @@
 //! Storage faults for the composable input format: storage I/O errors and a bit flip in a closed
 //! blob, on the voter journal of one victim validator. [`StorageIoExt`] draws a run's
-//! [`StorageIoPlan`] (`specs/composable-fuzz-input-format.md`, Section 3.14); a
+//! [`StorageIoPlan`] (`specs/composable-fuzz-input-format.md`, Section 3.16); a
 //! [`StorageFaultController`] carries the plan's fault state through the run, and a
 //! [`StorageFaultContext`] fails the victim engine's storage operations while the controller is
 //! armed.

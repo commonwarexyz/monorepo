@@ -13,13 +13,14 @@
 //! finalized at the release.
 
 use crate::{
-    Coverage, FuzzMode, NotarizeOmission, TwinsRole, configure_block_filter,
+    Coverage, FuzzMode, NotarizeOmission, TwinsRole, block_relay_gate, configure_block_filter,
     force_notarize_omission, notarize_omission_victim, run, run_audited_standard_once_with,
     run_twins,
 };
 use commonware_consensus::types::{Epoch, View};
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, EPOCH, FuzzInput, Mode, PublicKeyOf, block_relay,
+    channel_cut::ChannelCutGate,
     continuation::{self, Hook, Observer, Prefix, Role, Runner, Topology},
     default_link, print_fuzz_input, scheduled_partition, simplex,
     utils::{Partition, SetPartition, apply_partition},
@@ -204,8 +205,10 @@ pub(crate) fn start_standard<P: simplex::Simplex>(
 
 /// The release of a Standard driver: runs the prefix and the release, re-bases the
 /// base's view-indexed faults on the highest view finalized by then, applies the
-/// network faults the base applies at its start, and starts B's Disrupter. Returns
-/// the re-base and the partition the fault scheduler starts from.
+/// network faults the base applies at its start, activates the channel cut
+/// `channel_cut` when the input has one, and starts B's Disrupter. Returns the
+/// re-base and the partition the fault scheduler starts from.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_standard<P: simplex::Simplex>(
     runner: &mut Runner<P>,
     context: &deterministic::Context,
@@ -214,6 +217,7 @@ pub(crate) async fn release_standard<P: simplex::Simplex>(
     schemes: &[P::Scheme],
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    channel_cut: &Arc<ChannelCutGate<PublicKeyOf<P>>>,
 ) -> (u64, Option<SetPartition>) {
     let (channels, release) = runner.run().await;
     let base = release.base;
@@ -225,14 +229,18 @@ pub(crate) async fn release_standard<P: simplex::Simplex>(
     if initial.is_some() {
         apply_partition(oracle, participants, initial.as_ref(), &default_link()).await;
     }
-    // A continuation has no GST, so its filter never heals.
+    // A continuation has no GST, so its filter and its channel cut never heal.
     configure_block_filter::<P>(
         relay,
         participants,
         &input.partition,
         input.block_filter,
         Arc::default(),
+        block_relay_gate(&input.channel_cut, channel_cut),
     );
+    if input.channel_cut.is_active() {
+        channel_cut.activate();
+    }
     if let (Some(channels), Some(index)) = (channels, runner.byzantine()) {
         let ctx = context
             .child("validator")
@@ -372,6 +380,8 @@ mod tests {
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+            hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+            channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
             fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
             ),
@@ -460,6 +470,56 @@ mod tests {
                 assert!(!cx.inbox().is_empty(), "B received nothing");
                 // The capabilities end at the handoff: a leaked clone could do nothing.
             })
+        }
+    }
+
+    /// A prefix that pins a four-node configuration and waits.
+    struct PinFour(Configuration);
+
+    impl<P: simplex::Simplex> Prefix<P> for PinFour {
+        fn plan(&mut self, pins: &mut Pins<'_>) -> Budget {
+            assert!(pins.configuration(self.0));
+            Budget {
+                prefix: Duration::from_secs(2),
+                release: Duration::from_secs(1),
+            }
+        }
+
+        fn run(self: Box<Self>, cx: PrefixContext<P>) -> PrefixFuture {
+            Box::pin(async move { cx.sleep(Duration::from_secs(2)).await })
+        }
+    }
+
+    /// Smoke: a base the standard decoder reads for five or six nodes, with
+    /// degraded links on node 4 and a block withheld from it, continues under
+    /// a pinned four-node configuration, in the Standard and audited runners.
+    #[test]
+    fn a_five_or_six_node_base_continues_on_four_nodes() {
+        use commonware_consensus_fuzz_core::framing::{FramedInput, catalog};
+
+        for selector in [12, 13] {
+            for pinned in [N4F1C3, N4F0C4] {
+                let mut framed = FramedInput::<catalog::Standard>::decode(&[]);
+                framed.extensions.0.containers = 2;
+                framed.extensions.2.configuration = selector;
+                framed.extensions.2.degraded = 7;
+                framed.extensions.2.victim = 3;
+                framed.extensions.4.draw = 7;
+                framed.extensions.4.target = 3;
+                framed.tape = 9u64.to_be_bytes().to_vec();
+                let input = framed.into_fuzz_input();
+                assert_eq!(input.degraded_victim, 4);
+                fuzz_with_prefix::<SimplexCertificateMock, Standard, CodeCoverage, _, _>(
+                    input.clone(),
+                    PinFour(pinned),
+                    Watch::default(),
+                );
+                fuzz_audit_with_prefix::<SimplexCertificateMock, _, _>(
+                    input,
+                    PinFour(pinned),
+                    Watch::default(),
+                );
+            }
         }
     }
 

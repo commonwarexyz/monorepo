@@ -52,6 +52,9 @@ pub enum Fault {
     Partitioned,
     /// A bandwidth limit caps the validator's links ([`crate::congestion`]).
     Congested,
+    /// A cut drops messages of single role channels of the validator
+    /// ([`crate::channel_cut`]).
+    ChannelCut,
     /// Some of the validator's links are held, slowed or lossy
     /// ([`crate::gray_failure`]).
     Gray,
@@ -66,6 +69,7 @@ impl fmt::Display for Fault {
             Self::Slowed => "slowed",
             Self::Partitioned => "partitioned",
             Self::Congested => "congested",
+            Self::ChannelCut => "channel_cut",
             Self::Gray => "gray",
         })
     }

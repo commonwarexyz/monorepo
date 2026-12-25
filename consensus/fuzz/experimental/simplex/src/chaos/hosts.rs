@@ -38,7 +38,8 @@ use crate::mallory::lifecycle;
 use commonware_consensus::simplex::mocks::{relay, reporter};
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, Mode, NAMESPACE, NetworkChannels, PublicKeyOf,
-    build_validator_with_reporter, fault_profile::FaultProfilePlan, hosts::Cluster,
+    build_validator_with_reporter, channel_cut::ChannelCutPlan, congestion::CongestionPlan,
+    fault_profile::FaultProfilePlan, hetero::HeteroPlan, hosts::Cluster, knobs::KnobPlan,
     print_fuzz_input, simplex::Simplex, single_node_tear::TEAR_TAG, torn_crash::TornCrash,
     yielding_sync,
 };
@@ -282,10 +283,16 @@ pub(crate) fn run<P: Simplex>(input: FuzzInput) {
     run_with::<P>(input, steps, None);
 }
 
-/// `input` pinned as Chaos pins it ([`runner::pin_input`]), with its fault
-/// profile cleared: the hosts apply no profile, so the checks expect none.
+/// `input` pinned as Chaos pins it ([`runner::pin_input`]), with its knobs,
+/// congestion, heterogeneous settings, channel cut and fault profile cleared:
+/// every engine runs the chaos settings and the hosts apply none of these, so
+/// the checks expect none of them.
 fn hosts_input(mut input: FuzzInput) -> FuzzInput {
     runner::pin_input(&mut input);
+    input.knobs = KnobPlan::DEFAULT;
+    input.congestion = CongestionPlan::OFF;
+    input.hetero = HeteroPlan::DEFAULT;
+    input.channel_cut = ChannelCutPlan::OFF;
     input.fault_profile = FaultProfilePlan::OFF;
     input
 }
@@ -306,7 +313,7 @@ fn run_with<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash>
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
             .with_rng(rng)
-            .with_timeout(Some(runner::runtime_deadline(steps, &input.knobs))),
+            .with_timeout(Some(runner::runtime_deadline(steps, input.window_scale()))),
     );
     let crash_plans = FuzzRng::new(
         input
@@ -375,6 +382,7 @@ fn run_with<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash>
             &input,
             steps,
             &mut hosts,
+            None,
             &mut StorageFaults::none(),
         )
         .await
@@ -571,6 +579,27 @@ mod tests {
     #[test]
     fn an_episode_on_hosts_replays_exactly() {
         assert_eq!(episode(7, None), episode(7, None));
+    }
+
+    /// The hosts run every engine at the chaos settings, also for an input
+    /// whose heterogeneous settings raise an honest engine's lookahead: its
+    /// checks expect the run's own lookahead, which the engines hold.
+    #[test]
+    fn heterogeneous_settings_do_not_reach_the_hosts() {
+        use commonware_consensus::types::{TermLength, ViewDelta};
+        use commonware_consensus_fuzz_core::{
+            N4F0C4,
+            hetero::{HeteroMode, LOOKAHEAD, Pattern},
+        };
+        let mut input = input(7);
+        input.configuration = N4F0C4;
+        input.term_length = TermLength::new(commonware_utils::NZU32!(3));
+        input.optimistic_views = ViewDelta::zero();
+        input.hetero = HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::Outlier, 0);
+        assert!(input.max_honest_optimistic_views(input.term_length) > input.optimistic_views);
+        let _episode = crate::chaos::episode_held();
+        let _ = log::take();
+        let _ = run_with::<P>(input, PLANTED_STEPS, Some(CLEAN));
     }
 
     /// The control of the cleared fault profile: an input with a persistent
