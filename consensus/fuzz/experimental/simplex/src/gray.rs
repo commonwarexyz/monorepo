@@ -30,7 +30,9 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode,
     ReporterWiring, draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size,
-    gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
+    gray_failure::{
+        self, GrayController, GrayFailureInput, GrayFailurePlan, Reached, StartTrigger,
+    },
     print_fuzz_input,
     progress::{HealMode, Phase, TargetPolicy},
     simplex,
@@ -41,7 +43,7 @@ use commonware_runtime::{Clock as _, deterministic};
 use commonware_utils::Array;
 use futures::future::select_all;
 use rand::RngExt as _;
-use std::{num::NonZeroU32, ops::RangeInclusive};
+use std::{num::NonZeroU32, ops::RangeInclusive, time::SystemTime};
 
 /// The progress target of a gray-failure run: low enough that a marshal run
 /// keeps headroom below its epoch boundary for the second phase.
@@ -111,6 +113,46 @@ pub fn fuzz<P: simplex::Simplex>(input: GrayFailureInput) {
     });
 }
 
+/// Starts the task of a [`StartTrigger::AfterProgress`] plan
+/// ([`GrayController::after_progress`]) with a future that ends when the first
+/// reporter of `reporters` has finalized the plan's view, or at `deadline`
+/// when one is given ([`GrayController::after_progress_by`]). Does nothing
+/// for a [`StartTrigger::Genesis`] plan.
+pub(crate) async fn start_after_progress<K, R>(
+    context: &deterministic::Context,
+    controller: &mut GrayController<K>,
+    reporters: &mut [(K, R)],
+    deadline: Option<SystemTime>,
+) where
+    K: Array,
+    R: Monitor<Index = View>,
+{
+    let StartTrigger::AfterProgress(progress) = controller.plan().start else {
+        return;
+    };
+    let mut subscriptions = Vec::with_capacity(reporters.len());
+    for (_, reporter) in reporters.iter_mut() {
+        subscriptions.push(reporter.subscribe().await);
+    }
+    let reached: Reached = Box::pin(async move {
+        let reached = subscriptions.into_iter().map(|(mut latest, mut monitor)| {
+            Box::pin(async move {
+                while latest.get() < progress {
+                    match monitor.recv().await {
+                        Some(view) => latest = view,
+                        None => std::future::pending::<()>().await,
+                    }
+                }
+            })
+        });
+        select_all(reached).await;
+    });
+    match deadline {
+        Some(deadline) => controller.after_progress_by(context, reached, deadline),
+        None => controller.after_progress(context, reached),
+    }
+}
+
 /// The two phases of a gray-failure run whose engines run (see the module
 /// docs). `reporters` holds the honest engines' reporters in participant
 /// order; `target` is the run's target.
@@ -131,28 +173,7 @@ pub(crate) async fn phases<K, R>(
 {
     let plan = *controller.plan();
     let window = post_gst_window(target);
-    if let StartTrigger::AfterProgress(progress) = plan.start {
-        let mut subscriptions = Vec::with_capacity(reporters.len());
-        for (_, reporter) in reporters.iter_mut() {
-            subscriptions.push(reporter.subscribe().await);
-        }
-        controller.after_progress(
-            context,
-            Box::pin(async move {
-                let reached = subscriptions.into_iter().map(|(mut latest, mut monitor)| {
-                    Box::pin(async move {
-                        while latest.get() < progress {
-                            match monitor.recv().await {
-                                Some(view) => latest = view,
-                                None => std::future::pending::<()>().await,
-                            }
-                        }
-                    })
-                });
-                select_all(reached).await;
-            }),
-        );
-    }
+    start_after_progress(context, controller, reporters, None).await;
     #[cfg(test)]
     tests::plant_phase1(oracle, participants).await;
 

@@ -20,28 +20,42 @@
 //! [`attach`] and [`GrayController::arm`] return at once, with no await point,
 //! task, context or draw from the runtime, so every other run is unchanged.
 //!
-//! The controller changes only directed pairs with the victim at one end.
+//! The controller changes only directed pairs with the victim at one end, and
+//! only pairs that have a link: a pair that a cut left unlinked stays so.
 //! `Slow` and `Lossy` install a slower or lossy link on the pair in the
-//! simulated network. `Hold` keeps the link and queues the pair's messages at
-//! the receiver ([`clog::attach_pairs`]), with no time limit, and delivers them
-//! in arrival order when the pair opens. The victim's engine always runs.
+//! simulated network, on top of the pair's slow class and spell when slow
+//! links run too ([`link`]) and of a degraded network's link before the heal
+//! ([`GrayController::arm_with_degraded`]); a lossy pair delivers only what
+//! both links deliver. Opening or healing the pair installs that link back,
+//! and a slow spell, a cut's repair or a re-added cut pair on a degraded pair
+//! keeps the degradation ([`over`]). `Hold` keeps the link and queues the pair's
+//! messages at the receiver ([`clog::attach_pairs`]), with no time limit, and
+//! delivers them in arrival order when the pair opens. The victim's engine
+//! always runs.
 //!
 //! [`report`] keeps what the controller did in the last run on this thread, for
 //! tests.
 
-use crate::{
-    clog, fault_log,
-    progress::Watch,
-    utils::{MAX_PARTITION_NODES, set_link},
-};
+use crate::{clog, fault_log, progress::Watch, slow, utils::MAX_PARTITION_NODES};
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_p2p::simulated::{Link, Oracle};
+use commonware_macros::select;
+use commonware_p2p::simulated::{Error, Link, Oracle};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{Array, FuzzRng, Probability};
 use rand::RngExt as _;
 use std::{
-    any::Any, cell::RefCell, collections::BTreeSet, fmt, future::Future, ops::RangeInclusive,
-    pin::Pin, time::Duration,
+    any::Any,
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    fmt,
+    future::Future,
+    ops::RangeInclusive,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
 };
 
 /// Mixed into every byte of the gray stream, so that it differs from the base
@@ -151,8 +165,8 @@ pub enum StartTrigger {
 pub enum Pattern {
     /// Degraded throughout.
     Continuous,
-    /// Degraded for `degraded_ms`, then open (the loss-free link, nothing
-    /// held) for `open_ms`, over and over.
+    /// Degraded for `degraded_ms`, then open (the pair's link without the
+    /// degradation, nothing held) for `open_ms`, over and over.
     Flap { degraded_ms: u16, open_ms: u16 },
 }
 
@@ -272,8 +286,9 @@ impl GrayFailurePlan {
         pairs
     }
 
-    /// The link of a degraded pair whose loss-free link is `base`; `None` for
-    /// [`GrayKind::Hold`], which keeps the link.
+    /// The link of a degraded pair whose link without the gray failure is
+    /// `base`; `None` for [`GrayKind::Hold`], which keeps the link. A lossy
+    /// pair delivers what `base` delivers and the gray failure does not drop.
     pub fn link(&self, base: &Link) -> Option<Link> {
         let ms = |ms: u16| Duration::from_millis(u64::from(ms));
         match self.kind {
@@ -289,12 +304,21 @@ impl GrayFailurePlan {
             GrayKind::Lossy {
                 drop_pct,
                 latency_ms,
-            } => Some(Link {
-                latency: base.latency + ms(latency_ms),
-                jitter: base.jitter,
-                success_rate: Probability::new(u64::from(100 - drop_pct.min(100)), 100)
-                    .expect("a percentage is a probability"),
-            }),
+            } => {
+                let kept = u64::from(100 - drop_pct.min(100));
+                let success_rate = if base.success_rate.is_one() {
+                    Probability::new(kept, 100)
+                } else {
+                    const PARTS: u64 = 1_000_000_000;
+                    let rate = base.success_rate.as_f64() * kept as f64 / 100.0;
+                    Probability::new(((rate * PARTS as f64).round() as u64).min(PARTS), PARTS)
+                };
+                Some(Link {
+                    latency: base.latency + ms(latency_ms),
+                    jitter: base.jitter,
+                    success_rate: success_rate.expect("a rate in [0, 1] is a probability"),
+                })
+            }
         }
     }
 }
@@ -368,6 +392,8 @@ thread_local! {
     /// The pair hold of the run, a `clog::PairHold<P>`.
     static HOLD: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
     static REPORT: RefCell<Report> = RefCell::new(Report::default());
+    /// Whether the controller degrades the plan's pairs now ([`over`]).
+    static DEGRADING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Arms a plan for the life of the guard.
@@ -377,6 +403,7 @@ impl Armed {
     fn new(plan: GrayFailurePlan) -> Self {
         ARMED.set(Some(plan));
         HOLD.set(None);
+        DEGRADING.set(false);
         REPORT.set(Report {
             plan: Some(plan),
             ..Report::default()
@@ -389,6 +416,7 @@ impl Drop for Armed {
     fn drop(&mut self) {
         ARMED.set(None);
         HOLD.set(None);
+        DEGRADING.set(false);
         clog::detach_pairs();
     }
 }
@@ -398,6 +426,28 @@ impl Drop for Armed {
 pub fn run<R>(plan: GrayFailurePlan, f: impl FnOnce() -> R) -> R {
     let _armed = Armed::new(plan);
     f()
+}
+
+/// `link` with the armed plan's degradation on top, for the pair from
+/// `sender` to `receiver` while the controller degrades it, so a link another
+/// fault installs on a degraded pair (a slow spell, a re-added cut pair) keeps
+/// the gray failure. `link` itself for any other pair, while the pairs are
+/// open, for a plan that holds messages and without an armed plan.
+pub fn over(sender: usize, receiver: usize, link: &Link) -> Link {
+    match armed() {
+        Some(plan) if DEGRADING.get() && plan.pairs().contains(&(sender, receiver)) => {
+            plan.link(link).unwrap_or_else(|| link.clone())
+        }
+        _ => link.clone(),
+    }
+}
+
+/// The link the controller installs from `sender` to `receiver` on a network
+/// whose loss-free link is `base`: the slow links' current link
+/// ([`slow::current`]) with the degradation on top while the controller
+/// degrades the pair ([`over`]).
+pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
+    over(sender, receiver, &slow::current(sender, receiver, base))
 }
 
 /// The plan armed on this thread, if any.
@@ -457,6 +507,13 @@ struct Links<P: Array> {
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,
     base: Link,
+    /// A participant whose every edge has a link of its own before the heal,
+    /// and that link (a degraded network's victim).
+    degraded: Option<(usize, Link)>,
+    /// Whether the network healed under a gray failure that outlasts the heal
+    /// ([`GrayController::degrade`]): from then on every pair starts from
+    /// `base`.
+    healed: Arc<AtomicBool>,
     hold: Option<clog::PairHold<P>>,
 }
 
@@ -467,27 +524,47 @@ impl<P: Array> Clone for Links<P> {
             oracle: self.oracle.clone(),
             participants: self.participants.clone(),
             base: self.base.clone(),
+            degraded: self.degraded.clone(),
+            healed: self.healed.clone(),
             hold: self.hold.clone(),
         }
     }
 }
 
 impl<P: Array> Links<P> {
-    async fn set(&self, pairs: &[(usize, usize)], link: &Link) {
+    /// The link of the pair from `sender` to `receiver` without slow links or
+    /// the gray failure.
+    fn base(&self, sender: usize, receiver: usize) -> &Link {
+        match &self.degraded {
+            Some((node, link))
+                if !self.healed.load(Ordering::Relaxed)
+                    && (sender == *node || receiver == *node) =>
+            {
+                link
+            }
+            _ => &self.base,
+        }
+    }
+
+    /// Installs each pair's [`link`] on each pair of `pairs` that has a link.
+    async fn set(&self, pairs: &[(usize, usize)]) {
         for &(sender, receiver) in pairs {
+            let installed = link(sender, receiver, self.base(sender, receiver));
             let (sender, receiver) = (
                 self.participants[sender].clone(),
                 self.participants[receiver].clone(),
             );
-            set_link(&self.oracle, sender, receiver, link.clone())
-                .await
-                .expect("the link is set");
+            match self.oracle.update_link(sender, receiver, installed).await {
+                Ok(()) | Err(Error::LinkMissing) => {}
+                Err(error) => panic!("the link is set: {error}"),
+            }
         }
     }
 
-    /// Degrades the plan's pairs.
+    /// Degrades the plan's pairs, over the slow links' current link of each.
     async fn degrade(&self, context: &deterministic::Context) {
         let pairs = self.plan.pairs();
+        DEGRADING.set(true);
         match (&self.hold, self.plan.link(&self.base)) {
             (Some(hold), _) => hold.hold_only(pairs.iter().map(|&(sender, receiver)| {
                 (
@@ -495,7 +572,7 @@ impl<P: Array> Links<P> {
                     self.participants[receiver].clone(),
                 )
             })),
-            (None, Some(link)) => self.set(&pairs, &link).await,
+            (None, Some(_)) => self.set(&pairs).await,
             (None, None) => unreachable!("a held plan has a pair hold"),
         }
         record(
@@ -506,12 +583,13 @@ impl<P: Array> Links<P> {
         );
     }
 
-    /// Opens the plan's pairs.
+    /// Opens the plan's pairs, back to the slow links' current link of each.
     async fn open(&self, context: &deterministic::Context) {
         let pairs = self.plan.pairs();
+        DEGRADING.set(false);
         match &self.hold {
             Some(hold) => hold.release(),
-            None => self.set(&pairs, &self.base).await,
+            None => self.set(&pairs).await,
         }
         record(
             Event::Open {
@@ -521,9 +599,10 @@ impl<P: Array> Links<P> {
         );
     }
 
-    /// Installs the loss-free link on every directed pair of the victim and
-    /// releases every held pair.
+    /// Installs the slow links' current link on every linked directed pair of
+    /// the victim and releases every held pair.
     async fn restore(&self, context: &deterministic::Context) {
+        DEGRADING.set(false);
         let victim = self.plan.victim;
         let pairs: Vec<_> = self
             .plan
@@ -534,7 +613,7 @@ impl<P: Array> Links<P> {
         if let Some(hold) = &self.hold {
             hold.release();
         }
-        self.set(&pairs, &self.base).await;
+        self.set(&pairs).await;
         record(
             Event::Heal {
                 at: fault_log::now(context),
@@ -572,6 +651,25 @@ impl<P: Array> GrayController<P> {
         participants: &[P],
         base: &Link,
     ) -> Option<Self> {
+        Self::arm_with_degraded(context, oracle, participants, base, None).await
+    }
+
+    /// [`Self::arm`] on a network where every edge of the participant
+    /// `degraded.0` has the link `degraded.1` until the heal (a degraded
+    /// network's victim, [`crate::degraded_link`]), so the degradation of a
+    /// pair with that participant at one end goes on top of that link. After
+    /// the heal ([`Self::degrade`]) every pair starts from `base`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::arm`].
+    pub async fn arm_with_degraded(
+        context: &deterministic::Context,
+        oracle: &Oracle<P, deterministic::Context>,
+        participants: &[P],
+        base: &Link,
+        degraded: Option<(usize, Link)>,
+    ) -> Option<Self> {
         let plan = armed()?;
         assert_eq!(
             participants.len(),
@@ -592,6 +690,8 @@ impl<P: Array> GrayController<P> {
                 oracle: oracle.clone(),
                 participants: participants.to_vec(),
                 base: base.clone(),
+                degraded,
+                healed: Arc::new(AtomicBool::new(false)),
                 hold,
             },
             task: None,
@@ -618,6 +718,28 @@ impl<P: Array> GrayController<P> {
         if matches!(self.links.plan.start, StartTrigger::AfterProgress(_)) {
             self.spawn(context, Some(reached));
         }
+    }
+
+    /// [`Self::after_progress`] with a deadline: the task degrades the plan's
+    /// pairs when `reached` ends or at `deadline`, whichever comes first, so a
+    /// run whose progress stops before the plan's (a cut that leaves no block
+    /// a quorum) still meets the gray failure before its heal.
+    pub fn after_progress_by(
+        &mut self,
+        context: &deterministic::Context,
+        reached: Reached,
+        deadline: SystemTime,
+    ) {
+        let timer = context.child("gray_failure_deadline");
+        self.after_progress(
+            context,
+            Box::pin(async move {
+                select! {
+                    _ = reached => {},
+                    _ = timer.sleep_until(deadline) => {},
+                }
+            }),
+        );
     }
 
     fn spawn(&mut self, context: &deterministic::Context, reached: Option<Reached>) {
@@ -651,10 +773,22 @@ impl<P: Array> GrayController<P> {
         );
     }
 
+    /// Degrades the plan's pairs again, for a gray failure that outlasts a
+    /// network heal: the heal installs every edge's healthy link and releases
+    /// every held pair ([`clog::release_all`]), and this puts the victim's
+    /// degradation back. From here every pair starts from `base` through the
+    /// slow links ([`slow::current`]), the link the heal gave it. A flapping
+    /// plan's task keeps running.
+    pub async fn degrade(&self, context: &deterministic::Context) {
+        self.links.healed.store(true, Ordering::Relaxed);
+        self.links.degrade(context).await;
+    }
+
     /// Ends the gray failure: stops the controller's task and waits for it,
-    /// installs the loss-free link on every directed pair of the victim, and
-    /// releases every held pair, whose receivers then deliver what they queued
-    /// in arrival order.
+    /// installs the slow links' current link ([`slow::current`], the loss-free
+    /// link without slow links) on every linked directed pair of the victim,
+    /// and releases every held pair, whose receivers then deliver what they
+    /// queued in arrival order.
     pub async fn heal(&mut self, context: &deterministic::Context) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -668,8 +802,9 @@ impl<P: Array> GrayController<P> {
 mod tests {
     use super::*;
     use crate::{
-        FuzzInput, N4F0C4, default_link, setup_network, simplex::SimplexCertificateMock,
-        utils::Partition,
+        FuzzInput, N4F0C4, default_link, setup_network,
+        simplex::SimplexCertificateMock,
+        utils::{BaselineTopology, Partition, SetPartition, apply_partition_over_topology},
     };
     use commonware_p2p::{Receiver as _, Recipients, Sender as _};
     use commonware_runtime::Runner as _;
@@ -682,6 +817,227 @@ mod tests {
                 GrayFailurePlan::draw(&mut FuzzRng::new(seed.to_le_bytes().to_vec()), target)
             })
             .collect()
+    }
+
+    /// A gray failure layers over the slow links: on a pair that is both
+    /// slowed and degraded, the link it installs is the slow class link with
+    /// the gray degradation on top while it degrades the pair, and the slow
+    /// class link while the pair is open; a pair it does not degrade keeps the
+    /// slow layer's link, and a link another fault installs on a degraded pair
+    /// keeps the degradation.
+    #[test]
+    fn a_gray_failure_layers_over_the_slow_links() {
+        let parts = |link: Link| (link.latency, link.jitter, link.success_rate);
+        let base = default_link();
+        let classes = [[0, 1, 1, 1], [1, 0, 1, 1], [1, 1, 0, 1], [1, 1, 1, 0]];
+        let slow_plan = slow::SlowPlan::new(classes);
+        let plan = GrayFailurePlan {
+            nodes: 4,
+            victim: 1,
+            kind: GrayKind::Slow {
+                latency_ms: 300,
+                jitter_ms: 20,
+            },
+            direction: Direction::Outbound,
+            peer_mask: 0b001,
+            start: StartTrigger::Genesis,
+            pattern: Pattern::Continuous,
+        };
+        assert_eq!(plan.pairs(), vec![(1, 0)]);
+        slow::Slowed::new((), slow_plan).run(|()| {
+            slow::attach(&slow::SIMPLEX_CLASSES);
+            let slowed = parts(slow::current(1, 0, &base));
+            assert!(slowed != parts(base.clone()));
+            run(plan, || {
+                assert!(parts(link(1, 0, &base)) == slowed);
+                DEGRADING.set(true);
+                let degraded = parts(plan.link(&slow::current(1, 0, &base)).unwrap());
+                assert!(parts(link(1, 0, &base)) == degraded && degraded != slowed);
+                assert!(parts(link(0, 1, &base)) == parts(slow::current(0, 1, &base)));
+                assert!(parts(over(1, 0, &base)) == parts(plan.link(&base).unwrap()));
+                DEGRADING.set(false);
+                assert!(parts(link(1, 0, &base)) == slowed);
+            });
+        });
+    }
+
+    /// A gray failure on an edge of a degraded network's victim goes on top
+    /// of the degraded link until the heal: a lossy pair delivers only what
+    /// both links deliver while degraded, gets the degraded link back while it
+    /// is open, and starts from the loss-free link after the heal's
+    /// re-degradation. A pair away from that victim starts from the loss-free
+    /// link throughout.
+    #[test]
+    fn a_gray_failure_layers_over_a_degraded_network() {
+        let plan = GrayFailurePlan {
+            nodes: NODES,
+            victim: 1,
+            kind: GrayKind::Lossy {
+                drop_pct: 50,
+                latency_ms: 0,
+            },
+            direction: Direction::Outbound,
+            peer_mask: 0b011,
+            start: StartTrigger::Genesis,
+            pattern: Pattern::Continuous,
+        };
+        assert_eq!(plan.pairs(), vec![(1, 0), (1, 2)]);
+        let degraded = crate::degraded_link();
+        let half = Probability::new(1, 2).unwrap();
+        let both = Probability::new(3, 10).unwrap();
+        assert_eq!(plan.link(&default_link()).unwrap().success_rate, half);
+        assert_eq!(plan.link(&degraded).unwrap().success_rate, both);
+        run(plan, || {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                input.configuration = N4F0C4;
+                input.partition = Partition::Connected;
+                input.degraded_network = false;
+                let (oracle, participants, _, _registrations) =
+                    setup_network::<SimplexCertificateMock>(&mut context, &input).await;
+                let controller = GrayController::arm_with_degraded(
+                    &context,
+                    &oracle,
+                    &participants,
+                    &default_link(),
+                    Some((0, degraded.clone())),
+                )
+                .await
+                .expect("armed");
+                let links = &controller.links;
+                let rate = |sender, receiver| {
+                    link(sender, receiver, links.base(sender, receiver)).success_rate
+                };
+                assert_eq!((rate(1, 0), rate(1, 2)), (both, half));
+                links.open(&context).await;
+                assert_eq!(
+                    (rate(1, 0), rate(1, 2)),
+                    (degraded.success_rate, probability!(1.0))
+                );
+                controller.degrade(&context).await;
+                assert_eq!((rate(1, 0), rate(1, 2)), (half, half));
+            });
+        });
+    }
+
+    /// A plan that waits for progress that never comes starts at its
+    /// deadline ([`GrayController::after_progress_by`]): the controller
+    /// degrades the pair then, and a message sent after it carries the gray
+    /// latency. Without a deadline the pair stays open.
+    #[test]
+    fn a_progress_trigger_starts_by_its_deadline() {
+        let plan = GrayFailurePlan {
+            nodes: NODES,
+            victim: 1,
+            kind: GrayKind::Slow {
+                latency_ms: 2000,
+                jitter_ms: 0,
+            },
+            direction: Direction::Inbound,
+            peer_mask: 0b001,
+            start: StartTrigger::AfterProgress(5),
+            pattern: Pattern::Continuous,
+        };
+        let deadline = Duration::from_secs(1);
+        let arrival = |by: Option<Duration>| {
+            let at = run(plan, || {
+                deterministic::Runner::seeded(1).start(|mut context| async move {
+                    let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                    input.configuration = N4F0C4;
+                    input.partition = Partition::Connected;
+                    input.degraded_network = false;
+                    let (oracle, participants, _, mut registrations) =
+                        setup_network::<SimplexCertificateMock>(&mut context, &input).await;
+                    let mut controller =
+                        GrayController::arm(&context, &oracle, &participants, &default_link())
+                            .await
+                            .expect("armed");
+                    let origin = context.current();
+                    let never: Reached = Box::pin(std::future::pending());
+                    match by {
+                        Some(by) => controller.after_progress_by(&context, never, origin + by),
+                        None => controller.after_progress(&context, never),
+                    }
+                    let ((mut sender, _), _, _) = registrations.remove(&participants[0]).unwrap();
+                    let ((_, mut inbox), _, _) = registrations.remove(&participants[1]).unwrap();
+                    context.sleep(2 * deadline).await;
+                    sender.send(Recipients::One(participants[1].clone()), vec![0], false);
+                    inbox.recv().await.unwrap();
+                    context.current().duration_since(origin).unwrap()
+                })
+            });
+            (at, report().events)
+        };
+        let (at, events) = arrival(Some(deadline));
+        assert!(at >= 2 * deadline + Duration::from_secs(2), "{at:?}");
+        assert!(
+            matches!(events.as_slice(), [Event::Degrade { .. }]),
+            "{events:?}"
+        );
+        let (at, events) = arrival(None);
+        assert!(at < 2 * deadline + Duration::from_secs(1), "{at:?}");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// A change of the cut, which installs its links through the slow layer
+    /// ([`slow::install`]), keeps the gray failure: a degraded pair the new
+    /// cut keeps linked and one it links again still carry the gray latency,
+    /// and a pair the plan does not degrade does not.
+    #[test]
+    fn a_changed_cut_keeps_the_degradation() {
+        let plan = GrayFailurePlan {
+            nodes: NODES,
+            victim: 1,
+            kind: GrayKind::Slow {
+                latency_ms: 2000,
+                jitter_ms: 0,
+            },
+            direction: Direction::Inbound,
+            peer_mask: 0b011,
+            start: StartTrigger::Genesis,
+            pattern: Pattern::Continuous,
+        };
+        assert_eq!(plan.pairs(), vec![(0, 1), (2, 1)]);
+        let arrivals = run(plan, || {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                input.configuration = N4F0C4;
+                input.partition = Partition::Connected;
+                input.degraded_network = false;
+                let (oracle, participants, _, mut registrations) =
+                    setup_network::<SimplexCertificateMock>(&mut context, &input).await;
+                let _controller =
+                    GrayController::arm(&context, &oracle, &participants, &default_link())
+                        .await
+                        .expect("armed");
+                let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+                let cut = SetPartition::from_blocks(&[0, 0, 1, 1]);
+                apply_partition_over_topology(&oracle, &participants, &baseline, Some(&cut)).await;
+                apply_partition_over_topology(&oracle, &participants, &baseline, None).await;
+                let to = participants[1].clone();
+                let origin = context.current();
+                let mut senders = Vec::new();
+                for from in [0u8, 2, 3] {
+                    let ((mut sender, _), _, _) = registrations
+                        .remove(&participants[usize::from(from)])
+                        .unwrap();
+                    sender.send(Recipients::One(to.clone()), vec![from], false);
+                    senders.push(sender);
+                }
+                let ((_, mut inbox), _, _) = registrations.remove(&to).unwrap();
+                let mut arrivals = BTreeMap::new();
+                for _ in 0..3 {
+                    let (_, payload) = inbox.recv().await.unwrap();
+                    let at = context.current().duration_since(origin).unwrap();
+                    arrivals.insert(payload.as_ref()[0], at);
+                }
+                arrivals
+            })
+        });
+        let slow = Duration::from_secs(2);
+        assert!(arrivals[&0] >= slow, "{arrivals:?}");
+        assert!(arrivals[&2] >= slow, "{arrivals:?}");
+        assert!(arrivals[&3] < Duration::from_secs(1), "{arrivals:?}");
     }
 
     #[test]

@@ -23,7 +23,9 @@
 //! gets an extra latency of up to 5 s. [`spells`] starts a task that updates
 //! the pair's link to the slower one and back in place with the simulator's
 //! `update_link`. While the spells run, a pair's link is its class link plus
-//! the extra latency of its active spell, whoever installs it: a spell only
+//! the extra latency of its active spell, with a gray failure's degradation on
+//! top while it degrades the pair ([`crate::gray_failure::over`]), whoever
+//! installs it: a spell only
 //! updates a link that exists, and a cut or crash that removes and re-adds the
 //! link keeps the spell's state, so spells, cuts and crashes commute.
 //! Messages already sent keep their arrival times, no in-flight
@@ -569,23 +571,31 @@ thread_local! {
     static SPELLS_ORIGIN: Cell<Option<SystemTime>> = const { Cell::new(None) };
 }
 
-/// Arms a plan for the life of the guard.
-struct Armed;
+/// Arms a plan for the life of the guard. A guard made inside another run on
+/// the thread saves that run's plan, attached plan and spell task and puts
+/// them back when it drops, so a nested run leaves the enclosing one as it
+/// found it.
+struct Armed {
+    armed: Option<SlowPlan>,
+    active: Option<Active>,
+    spells: Option<Spells>,
+}
 
 impl Armed {
     fn new(plan: SlowPlan) -> Self {
-        ARMED.set(Some(plan));
-        ACTIVE.set(None);
-        SPELLS.set(None);
-        Self
+        Self {
+            armed: ARMED.replace(Some(plan)),
+            active: ACTIVE.take(),
+            spells: SPELLS.take(),
+        }
     }
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        ARMED.set(None);
-        ACTIVE.set(None);
-        SPELLS.set(None);
+        ARMED.set(self.armed.take());
+        ACTIVE.set(self.active.take());
+        SPELLS.set(self.spells.take());
     }
 }
 
@@ -601,6 +611,40 @@ impl Active {
     fn underlying(&self, sender: usize, receiver: usize) -> Option<&Link> {
         self.slot(sender, receiver)
             .and_then(|slot| self.underlying[slot].as_ref())
+    }
+
+    /// The link [`link`] returns for the pair from `sender` to `receiver` in
+    /// place of `base`, and whether `base` becomes the pair's underlying link.
+    fn resolve(&self, sender: usize, receiver: usize, base: &Link) -> (Link, bool) {
+        let Some(slot) = self.slot(sender, receiver) else {
+            return (base.clone(), false);
+        };
+        match self.phase {
+            Some(SlowPhase::PostGst) => (base.clone(), false),
+            Some(SlowPhase::LeadIn) => (base.clone(), true),
+            None if self.after_gst && self.heal_own => (base.clone(), false),
+            None if self.after_gst => (
+                self.underlying[slot]
+                    .clone()
+                    .unwrap_or_else(|| base.clone()),
+                false,
+            ),
+            Some(SlowPhase::FaultPhase) | None => {
+                let class = self.table[usize::from(self.plan.class(sender, receiver))].apply(base);
+                let extra = self
+                    .active_extra
+                    .get(&(sender, receiver))
+                    .copied()
+                    .unwrap_or_default();
+                (
+                    Link {
+                        latency: class.latency + extra,
+                        ..class
+                    },
+                    true,
+                )
+            }
+        }
     }
 }
 
@@ -775,51 +819,44 @@ pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
     link
 }
 
+/// The link [`link`] returns for the pair from `sender` to `receiver` in place
+/// of `base`, without recording it in [`log`] and without making `base` the
+/// pair's underlying link: the link a fault that changes the pair's link on
+/// top of the slow links (a gray failure) starts from.
+pub fn current(sender: usize, receiver: usize, base: &Link) -> Link {
+    ACTIVE.with_borrow(|active| {
+        active.as_ref().map_or_else(
+            || base.clone(),
+            |active| active.resolve(sender, receiver, base).0,
+        )
+    })
+}
+
 /// The link [`link`] returns, and whether it is after [`gst`], without
-/// recording it in [`log`]. `None` without an attached plan.
+/// recording it in [`log`]; before [`gst`], `base` becomes the pair's
+/// underlying link. `None` without an attached plan.
 fn resolve(sender: usize, receiver: usize, base: &Link) -> Option<(Link, bool)> {
     ACTIVE.with_borrow_mut(|active| {
         let active = active.as_mut()?;
-        let underlying = active
-            .slot(sender, receiver)
-            .map(|slot| &mut active.underlying[slot]);
-        let link = match (underlying, active.phase) {
-            (Some(_), Some(SlowPhase::PostGst)) => base.clone(),
-            (Some(underlying), Some(SlowPhase::LeadIn)) => {
-                *underlying = Some(base.clone());
-                base.clone()
-            }
-            (Some(_), None) if active.after_gst && active.heal_own => base.clone(),
-            (Some(underlying), None) if active.after_gst => {
-                underlying.clone().unwrap_or_else(|| base.clone())
-            }
-            (Some(underlying), Some(SlowPhase::FaultPhase) | None) => {
-                *underlying = Some(base.clone());
-                let class =
-                    active.table[usize::from(active.plan.class(sender, receiver))].apply(base);
-                let extra = active
-                    .active_extra
-                    .get(&(sender, receiver))
-                    .copied()
-                    .unwrap_or_default();
-                Link {
-                    latency: class.latency + extra,
-                    ..class
-                }
-            }
-            (None, _) => base.clone(),
-        };
+        let (link, underlying) = active.resolve(sender, receiver, base);
+        if underlying && let Some(slot) = active.slot(sender, receiver) {
+            active.underlying[slot] = Some(base.clone());
+        }
         Some((link, active.after_gst))
     })
 }
 
 /// Installs on the pair from `sender` to `receiver` of `participants` the
-/// link [`link`] returns for `base`: updates the pair's link in place, so
-/// in-flight traffic is preserved, or adds it when the pair has none.
+/// link [`link`] returns for `base`, with a gray failure's degradation on top
+/// while it degrades the pair ([`crate::gray_failure::over`]): updates the
+/// pair's link in place, so in-flight traffic is preserved, or adds it when
+/// the pair has none. [`log`] records the slow link without the degradation.
 ///
-/// A spell that starts or ends after the failed update and before the add
-/// finds no link to update, so the pair's link is then updated once more to
-/// the current one when that differs from the link added. A spell's start or
+/// A spell that starts or ends, or a gray failure that degrades or opens the
+/// pair, after the failed update and before the add finds no link to update,
+/// so the pair's link is then updated once more to the current one when that
+/// differs from the link added; [`log`] gets the slow link again only when it
+/// changed. A spell's start or
 /// end records its extra latency and sends its update in one step, as this
 /// function computes each link and sends it, so the simulator applies them in
 /// that order and the pair ends on its current link: spells and the repairs
@@ -832,7 +869,8 @@ pub async fn install<P: Array, E: Clock>(
     base: &Link,
 ) -> Result<(), Error> {
     let (from, to) = (participants[sender].clone(), participants[receiver].clone());
-    let installed = link(sender, receiver, base);
+    let slow_link = link(sender, receiver, base);
+    let installed = crate::gray_failure::over(sender, receiver, &slow_link);
     match oracle
         .update_link(from.clone(), to.clone(), installed.clone())
         .await
@@ -843,15 +881,19 @@ pub async fn install<P: Array, E: Clock>(
     oracle
         .add_link(from.clone(), to.clone(), installed.clone())
         .await?;
-    let Some((current, after_gst)) = resolve(sender, receiver, base) else {
-        return Ok(());
-    };
+    let now = resolve(sender, receiver, base);
+    let current = now.as_ref().map_or(base, |(link, _)| link);
+    let degraded = crate::gray_failure::over(sender, receiver, current);
     let speed = |link: &Link| (link.latency, link.jitter, link.success_rate);
-    if speed(&current) == speed(&installed) {
+    if speed(&degraded) == speed(&installed) {
         return Ok(());
     }
-    record(sender, receiver, &current, after_gst, None);
-    oracle.update_link(from, to, current).await
+    if let Some((current, after_gst)) = &now
+        && speed(current) != speed(&slow_link)
+    {
+        record(sender, receiver, current, *after_gst, None);
+    }
+    oracle.update_link(from, to, degraded).await
 }
 
 /// Appends one link to [`log`].
@@ -993,8 +1035,9 @@ async fn run_spells<P: Array>(
             latency: class.latency + if start { extra } else { Duration::ZERO },
             ..class
         };
+        let installed = crate::gray_failure::over(spell.sender, spell.receiver, &link);
         if oracle
-            .update_link(sender.clone(), receiver.clone(), link.clone())
+            .update_link(sender.clone(), receiver.clone(), installed)
             .await
             .is_ok()
         {
@@ -1137,6 +1180,47 @@ mod tests {
 
     /// The leader timeout of every target that uses slow links.
     const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// A run nested in another on the thread leaves the enclosing run's plan
+    /// and attached plan as it found them, and the outermost run ends with
+    /// nothing armed.
+    #[test]
+    fn a_nested_run_leaves_the_outer_run_slowed() {
+        let classes = [[0, 1, 1, 1], [1, 0, 1, 1], [1, 1, 0, 1], [1, 1, 1, 0]];
+        Slowed::new((), SlowPlan::new(classes)).run(|()| {
+            attach(&SIMPLEX_CLASSES);
+            assert!(armed() && slowed_run());
+            Slowed::new((), SlowPlan::default()).run(|()| {
+                attach(&SIMPLEX_CLASSES);
+                assert!(!armed() && !slowed_run());
+            });
+            assert!(armed() && slowed_run());
+        });
+        assert!(!armed() && !slowed_run());
+    }
+
+    /// [`current`] neither records a link nor changes the pair's underlying
+    /// link: after a degraded link went through [`link`], the current link of
+    /// the loss-free link leaves the degraded one underneath, so a slow spell
+    /// still starts from it.
+    #[test]
+    fn the_current_link_leaves_the_underlying_link() {
+        let classes = [[0, 1, 1, 1], [1, 0, 1, 1], [1, 1, 0, 1], [1, 1, 1, 0]];
+        Slowed::new((), SlowPlan::new(classes)).run(|()| {
+            attach(&SIMPLEX_CLASSES);
+            let degraded = degraded_link();
+            let installed = link(1, 0, &degraded);
+            let logged = log().len();
+            let _ = current(1, 0, &default_link());
+            assert_eq!(log().len(), logged);
+            let class = class_link(1, 0).expect("the pair has an underlying link");
+            assert_eq!(class.success_rate, degraded.success_rate);
+            assert_eq!(
+                (class.latency, class.jitter),
+                (installed.latency, installed.jitter)
+            );
+        });
+    }
 
     /// The marshal targets' underlying link (`commonware_consensus` marshal
     /// harness `LINK`).

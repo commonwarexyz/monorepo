@@ -124,6 +124,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE,
         MIN_REQUIRED_CONTAINERS, N4F0C4, N4F1C3, N7F0C7, N7F1C6, N7F2C5, N7F5C2, ReporterWiring,
+        fault_profile::{FaultProfilePlan, Profile},
         utils::{Partition, SetPartition},
     };
 
@@ -290,6 +291,19 @@ mod tests {
         audit(quiet);
         // Rejected certification of the Byzantine-led view 3.
         fuzz_audit_with::<P>(input(N7F2C5, Partition::Connected, 4), true);
+    }
+
+    /// A seven-node audit run under the three-family profile of clogs, slow
+    /// links and a gray failure passes every check.
+    #[test]
+    fn a_gray_clog_slow_profile_runs_without_a_violation() {
+        audit(FuzzInput {
+            fault_profile: FaultProfilePlan {
+                profile: Profile::GrayClogSlow,
+                seed_salt: 1,
+            },
+            ..input(N7F2C5, Partition::Connected, 3)
+        });
     }
 
     #[test]

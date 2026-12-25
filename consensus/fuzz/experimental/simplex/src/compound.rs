@@ -212,6 +212,7 @@ mod tests {
         BlockFilterChoice,
         congestion::{CongestionMode, CongestionPlan, Direction, Scope},
         fault_envelope::{PLAN_SLOT_BYTES, Plans},
+        fault_profile::FaultProfilePlan,
         knobs::KnobPlan,
     };
     use commonware_utils::TestRng;
@@ -246,8 +247,8 @@ mod tests {
     }
 
     /// Three inputs that stack all three axes and check progress at the
-    /// default knobs: two with an adaptive cut of their own, and a connected
-    /// one the cut axis cuts.
+    /// default knobs, with no fault profile: two with an adaptive cut of their
+    /// own, and a connected one the cut axis cuts.
     fn pinned() -> [FaultEnvelope<FuzzInput>; 3] {
         let adaptive = Partition::Adaptive(Vec::new());
         [
@@ -262,6 +263,7 @@ mod tests {
             envelope.inner.block_filter = BlockFilterChoice::None;
             envelope.inner.knobs = KnobPlan::DEFAULT;
             envelope.inner.congestion = CongestionPlan::OFF;
+            envelope.inner.fault_profile = FaultProfilePlan::OFF;
             envelope
         })
     }
@@ -327,6 +329,30 @@ mod tests {
     #[test]
     fn a_compound_run_is_reproducible() {
         for envelope in std::iter::once(decode(&[])).chain(pinned()) {
+            assert_eq!(
+                run(envelope.clone(), standard_run),
+                run(envelope, standard_run)
+            );
+        }
+    }
+
+    /// A fault profile composes with the envelope, its requests going to the
+    /// envelope's budget: on an envelope with no axis the profile arms its own
+    /// clogs and gray failure, and on one that stacks all three axes it leaves
+    /// the clogs to the envelope. Each run passes every check and replays
+    /// exactly.
+    #[test]
+    fn fault_profiles_compose_with_the_envelope() {
+        use commonware_consensus_fuzz_core::fault_profile::Profile;
+        let profile = FaultProfilePlan {
+            profile: Profile::GrayAndClog,
+            seed_salt: 3,
+        };
+        let mut bare = decode(&[]);
+        bare.inner.fault_profile = profile;
+        let [_, _, mut stacked] = pinned();
+        stacked.inner.fault_profile = profile;
+        for envelope in [bare, stacked] {
             assert_eq!(
                 run(envelope.clone(), standard_run),
                 run(envelope, standard_run)
@@ -432,6 +458,7 @@ mod tests {
         envelope.inner.degraded_network = false;
         envelope.inner.knobs = KnobPlan::DEFAULT;
         envelope.inner.congestion = CongestionPlan::BURST_ONLY;
+        envelope.inner.fault_profile = FaultProfilePlan::OFF;
         run(envelope, bursting_run);
     }
 
@@ -457,6 +484,7 @@ mod tests {
         envelope.inner.partition = Partition::Connected;
         envelope.inner.block_filter = BlockFilterChoice::None;
         envelope.inner.degraded_network = false;
+        envelope.inner.fault_profile = FaultProfilePlan::OFF;
         let required = envelope.inner.required_containers;
         crate::tests::HEALS.with_borrow_mut(Vec::clear);
         let report = run(envelope.clone(), standard_run);
