@@ -250,7 +250,7 @@ The VRF scheme rotates its leader every view (effective term length 1, no lookah
 
 | ID | Knob | Default | Liveness-safe | Aggressive |
 |---|---|---|---|---|
-| 0 | `leader_timeout` | 1 s | 250 ms, 500 ms, 2 s | 20 ms, 5 s |
+| 0 | `leader_timeout` | 1 s | 500 ms, 2 s | 20 ms, 5 s |
 | 1 | `certification_gap` | 1 s | 250 ms, 500 ms, 2 s | 1 ms, 5 s |
 | 2 | `timeout_retry` | 10 s | 2 s, 5 s, 15 s | 10 ms, 30 s |
 | 3 | `skip_margin` | 1 s | 250 ms, 500 ms, 2 s | 1 ms, 10 s |
@@ -260,6 +260,8 @@ The VRF scheme rotates its leader every view (effective term length 1, no lookah
 | 7 | `skip_policy` | Enabled | Disabled | - |
 | 8 | `skip_budget` | Participants | 1, 2 | - |
 | 9 | `track_historical_votes` | false | true | - |
+
+The liveness-safe values are safe on the harness network (10 ms links) with 10 ms proposal latency and the 80 ms slow certifier pair of a quiet run. So the liveness-safe leader timeouts stay above the time the slow pair needs to certify a whole term, about 400 ms at term length 5: a waiting or staged handoff holds the term-start vote of a slow incoming leader until then, and a shorter leader timeout can nullify that view, which the quiet-run check rejects.
 
 The certification timeout is the leader timeout plus the certification gap, and the skip timeout is the larger of the certification timeout and the timeout retry plus the skip margin, so every plan meets the engine's timeout rules. The stall timeout a Standard run draws stays above the certification timeout (`arm_stall_timeout`).
 

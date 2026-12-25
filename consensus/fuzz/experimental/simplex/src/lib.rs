@@ -7383,7 +7383,7 @@ mod tests {
                 false,
             ),
             (
-                vec![safe(Knob::LeaderTimeout, 2), safe(Knob::SkipPolicy, 0)],
+                vec![safe(Knob::LeaderTimeout, 1), safe(Knob::SkipPolicy, 0)],
                 true,
             ),
             (
@@ -7468,6 +7468,69 @@ mod tests {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(knob_input(plan))));
         UNREACHABLE.set(false);
         assert!(result.is_ok(), "an aggressive run checks safety only");
+    }
+
+    /// Every leader timeout of a liveness-safe plan, the default and the
+    /// liveness-safe values, outlasts the time the slow pair of a quiet run
+    /// needs to certify a whole term at the longest term length, each
+    /// certification within three deviations of its mean: a waiting or staged
+    /// handoff holds the term-start vote of a slow incoming leader until then,
+    /// and a shorter leader timeout can nullify that view.
+    #[test]
+    fn every_liveness_safe_leader_timeout_outlasts_a_slow_pair_term() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let (mean, deviation) = SLOW_CERTIFY_LATENCY;
+        let term =
+            Duration::from_secs_f64((mean + 3.0 * deviation) * f64::from(MAX_TERM_LENGTH) / 1e3);
+        let (safe, _) = Knob::LeaderTimeout.counts();
+        for pick in std::iter::once(Pick::Default).chain((0..safe).map(Pick::Safe)) {
+            let plan = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, pick);
+            assert!(plan.leader_timeout() > term, "{plan}: {term:?}");
+        }
+    }
+
+    /// Quiet runs with the slow certifiers at the shortest liveness-safe
+    /// leader timeout: a staged handoff at term length 4 under the
+    /// Byzantine-first-leader target, and a waiting handoff at term length 5
+    /// under the Standard target (no-panic smoke).
+    #[test]
+    fn quiet_slow_pair_runs_at_the_shortest_safe_leader_timeout_smoke() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let (safe, _) = Knob::LeaderTimeout.counts();
+        let shortest = (0..safe)
+            .map(|index| KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Safe(index)))
+            .min_by_key(KnobPlan::leader_timeout)
+            .expect("a liveness-safe leader timeout");
+        let staged = FuzzInput {
+            tape: vec![0x89, 0x94, 0x60, 0x22, 0x2c, 0x54, 0xb8, 0x96],
+            required_containers: 26,
+            term_length: TermLength::new(NZU32!(4)),
+            optimistic_views: ViewDelta::new(6),
+            handoff: Handoff::Stage(()),
+            mailbox_size: NZUsize!(512),
+            forwarding: ForwardPolicy::SilentVoters,
+            reporting: ReporterWiring::SecondSlot,
+            sizes_enable: false,
+            knobs: shortest
+                .with(Knob::CertificationGap, Pick::Safe(1))
+                .with(Knob::FetchRetryDelay, Pick::Safe(0)),
+            ..quiet_slow_pair_input()
+        };
+        let waiting = FuzzInput {
+            tape: vec![0x86, 0xa5, 0x00, 0x0c, 0xf9, 0x0f, 0xe3, 0x8f],
+            required_containers: 28,
+            optimistic_views: ViewDelta::new(7),
+            handoff: Handoff::Wait,
+            mailbox_size: NZUsize!(1024),
+            sizes_enable: false,
+            knobs: shortest,
+            ..quiet_slow_pair_input()
+        };
+        for input in [&staged, &waiting] {
+            assert!(checked_as_quiet(input, false, input.term_length) && slow_pair(input, false));
+        }
+        fuzz::<SimplexCertificateMockByzantineFirstLeader, Standard, CodeCoverage>(staged);
+        fuzz_cert_mock::<Standard, CodeCoverage>(waiting);
     }
 
     /// The input of a heterogeneous-settings test: four required containers,
