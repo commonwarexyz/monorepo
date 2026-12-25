@@ -470,6 +470,56 @@ mod tests {
         }
     }
 
+    /// A prefix that pins a four-node configuration and waits.
+    struct PinFour(Configuration);
+
+    impl<P: simplex::Simplex> Prefix<P> for PinFour {
+        fn plan(&mut self, pins: &mut Pins<'_>) -> Budget {
+            assert!(pins.configuration(self.0));
+            Budget {
+                prefix: Duration::from_secs(2),
+                release: Duration::from_secs(1),
+            }
+        }
+
+        fn run(self: Box<Self>, cx: PrefixContext<P>) -> PrefixFuture {
+            Box::pin(async move { cx.sleep(Duration::from_secs(2)).await })
+        }
+    }
+
+    /// Smoke: a base the standard decoder reads for five or six nodes, with
+    /// degraded links on node 4 and a block withheld from it, continues under
+    /// a pinned four-node configuration, in the Standard and audited runners.
+    #[test]
+    fn a_five_or_six_node_base_continues_on_four_nodes() {
+        use commonware_consensus_fuzz_core::framing::{FramedInput, catalog};
+
+        for selector in [12, 13] {
+            for pinned in [N4F1C3, N4F0C4] {
+                let mut framed = FramedInput::<catalog::Standard>::decode(&[]);
+                framed.extensions.0.containers = 2;
+                framed.extensions.2.configuration = selector;
+                framed.extensions.2.degraded = 7;
+                framed.extensions.2.victim = 3;
+                framed.extensions.4.draw = 7;
+                framed.extensions.4.target = 3;
+                framed.tape = 9u64.to_be_bytes().to_vec();
+                let input = framed.into_fuzz_input();
+                assert_eq!(input.degraded_victim, 4);
+                fuzz_with_prefix::<SimplexCertificateMock, Standard, CodeCoverage, _, _>(
+                    input.clone(),
+                    PinFour(pinned),
+                    Watch::default(),
+                );
+                fuzz_audit_with_prefix::<SimplexCertificateMock, _, _>(
+                    input,
+                    PinFour(pinned),
+                    Watch::default(),
+                );
+            }
+        }
+    }
+
     /// A prefix that holds every block to one honest replica and then crashes it: the
     /// release restarts it before it delivers what it held.
     struct HoldThenCrash;

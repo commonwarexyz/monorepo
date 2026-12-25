@@ -183,10 +183,12 @@ it exposes mutation-based adversarial behaviors that can be used to test the pro
 The test execution continues until the correct nodes successfully produce the target number of blocks,
 if possible in the current configuration, demonstrating the protocol's resilience.
 
-Most targets run four nodes from the epoch genesis. `exp_simplex_cert_mock_attributable_n7_audit`
-runs the audited harness on seven nodes with up to two Byzantine participants, and
-`exp_simplex_cert_mock_floor_audit` starts honest engines from a finalized floor, as a late joiner
-or as a whole cluster; see [the design note](./specs/simplex-n7-and-floor-profiles.md).
+Most targets run four nodes from the epoch genesis. The Standard, audit, clog, slow and compound
+targets also run five and six nodes, whose quorums (4 and 5) are above `2f + 1`.
+`exp_simplex_cert_mock_attributable_n7_audit` runs the audited harness on seven nodes with up to two
+Byzantine participants (and on five and six nodes), and `exp_simplex_cert_mock_floor_audit` starts
+honest engines from a finalized floor, as a late joiner or as a whole cluster; see
+[the design note](./specs/simplex-n7-and-floor-profiles.md).
 
 ### Invariant Checking
 

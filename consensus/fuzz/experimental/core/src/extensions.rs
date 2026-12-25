@@ -11,7 +11,8 @@
 
 use crate::{
     BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE, FAULT_INJECTION_RATIO,
-    MIN_NUMBER_OF_FAULTS, N4F0C4, N4F1C3, N7F0C7, N7F1C6, N7F2C5, N7F5C2, ReporterWiring,
+    MIN_NUMBER_OF_FAULTS, N4F0C4, N4F1C3, N5F1C4, N6F1C5, N7F0C7, N7F1C6, N7F2C5, N7F5C2,
+    ReporterWiring,
     clog::ClogPlan,
     fault_envelope::{PLAN_SLOT_BYTES, Plans},
     framing::{ConfigExtension, Draft, PlanExtension},
@@ -75,8 +76,21 @@ pub trait CoreProfile {
     /// The configuration of a 4-bit selector, and whether it is the quiet pair.
     fn configuration(selector: u8) -> (Configuration, bool);
 
-    /// The static partition of a 14-bit seed.
-    fn static_partition(seed: u16) -> SetPartition;
+    /// The static partition of `n` nodes for a 14-bit seed, with at least two
+    /// blocks.
+    fn static_partition(n: usize, seed: u16) -> SetPartition {
+        // Four nodes read one of their 14 non-trivial set partitions; other
+        // counts feed the seed's two little-endian bytes, then six zero bytes,
+        // to `SetPartition::sample_nontrivial`.
+        if n == 4 {
+            n4_partition(seed)
+        } else {
+            SetPartition::sample_nontrivial(
+                n,
+                &mut FuzzRng::new(u64::from(seed).to_le_bytes().to_vec()),
+            )
+        }
+    }
 }
 
 /// The static partition of four nodes for `seed`: one of the 14 non-trivial
@@ -85,7 +99,8 @@ fn n4_partition(seed: u16) -> SetPartition {
     SetPartition::n4(1 + usize::from(seed) % 14)
 }
 
-/// Standard four-node runs: up to 30 containers, with a quiet-pair arm.
+/// Standard runs: four nodes, or five or six for one configuration selector
+/// each; up to 30 containers, with a quiet-pair arm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StandardN4;
 
@@ -100,18 +115,17 @@ impl CoreProfile for StandardN4 {
 
     fn configuration(selector: u8) -> (Configuration, bool) {
         match selector & 0x0f {
-            0..=13 => (N4F1C3, false),
+            0..=11 => (N4F1C3, false),
+            12 => (N5F1C4, false),
+            13 => (N6F1C5, false),
             14 => (N4F0C4, true),
             _ => (N4F0C4, false),
         }
     }
-
-    fn static_partition(seed: u16) -> SetPartition {
-        n4_partition(seed)
-    }
 }
 
-/// Seven-node runs: up to 16 containers, with a quiet-pair arm.
+/// Seven-node runs, or five or six nodes for one configuration selector each:
+/// up to 16 containers, with a quiet-pair arm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StandardN7;
 
@@ -122,19 +136,14 @@ impl CoreProfile for StandardN7 {
 
     fn configuration(selector: u8) -> (Configuration, bool) {
         match selector & 0x0f {
-            0..=11 => (N7F2C5, false),
+            0..=9 => (N7F2C5, false),
+            10 => (N5F1C4, false),
+            11 => (N6F1C5, false),
             12 => (N7F1C6, false),
             13 => (N7F0C7, true),
             14 => (N7F0C7, false),
             _ => (N7F5C2, false),
         }
-    }
-
-    fn static_partition(seed: u16) -> SetPartition {
-        SetPartition::sample_nontrivial(
-            7,
-            &mut FuzzRng::new(u64::from(seed).to_le_bytes().to_vec()),
-        )
     }
 }
 
@@ -154,10 +163,6 @@ impl CoreProfile for FastN4 {
     fn configuration(selector: u8) -> (Configuration, bool) {
         StandardN4::configuration(selector)
     }
-
-    fn static_partition(seed: u16) -> SetPartition {
-        n4_partition(seed)
-    }
 }
 
 /// Four-node runs of the costly VRF scheme: up to 8 containers and no quiet
@@ -175,10 +180,6 @@ impl CoreProfile for LowCapVrfN4 {
             0..=13 => (N4F1C3, false),
             _ => (N4F0C4, false),
         }
-    }
-
-    fn static_partition(seed: u16) -> SetPartition {
-        n4_partition(seed)
     }
 }
 
@@ -453,11 +454,15 @@ impl<P: CoreProfile> NetworkExt<P> {
         P::configuration(self.configuration)
     }
 
-    /// The partition, before the quiet-pair coercion.
+    /// The partition, before the quiet-pair coercion. A static partition
+    /// covers the nodes of the configuration.
     pub fn partition(&self) -> Partition {
         match self.partition & 0x03 {
             0 => Partition::Connected,
-            1 => Partition::Static(P::static_partition(self.static_part_seed & 0x3fff)),
+            1 => Partition::Static(P::static_partition(
+                self.configuration().0.n as usize,
+                self.static_part_seed & 0x3fff,
+            )),
             _ => Partition::Adaptive(Vec::new()),
         }
     }
@@ -1084,53 +1089,98 @@ mod tests {
         assert_eq!(quiet(StandardN7::configuration), [13]);
         assert_eq!(StandardN7::configuration(13).0, N7F0C7);
         assert!(quiet(LowCapVrfN4::configuration).is_empty());
-        let n7: BTreeSet<_> = (0..16)
-            .map(|selector| {
-                let configuration = StandardN7::configuration(selector).0;
-                (configuration.n, configuration.faults)
-            })
-            .collect();
-        assert_eq!(n7, BTreeSet::from([(7, 0), (7, 1), (7, 2), (7, 5)]));
+        let sizes = |profile: fn(u8) -> (Configuration, bool)| -> BTreeSet<(u32, u32)> {
+            (0..16)
+                .map(|selector| {
+                    let configuration = profile(selector).0;
+                    (configuration.n, configuration.faults)
+                })
+                .collect()
+        };
+        assert_eq!(
+            sizes(StandardN4::configuration),
+            BTreeSet::from([(4, 0), (4, 1), (5, 1), (6, 1)])
+        );
+        assert_eq!(
+            sizes(StandardN7::configuration),
+            BTreeSet::from([(5, 1), (6, 1), (7, 0), (7, 1), (7, 2), (7, 5)])
+        );
+        assert_eq!(
+            sizes(LowCapVrfN4::configuration),
+            BTreeSet::from([(4, 0), (4, 1)])
+        );
+        // Five and six nodes take one selector value each on both standard
+        // profiles, and the zero selector keeps its mild configuration.
+        for profile in [StandardN4::configuration, StandardN7::configuration] {
+            for configuration in [N5F1C4, N6F1C5] {
+                let selectors = (0..16).filter(|selector| profile(*selector).0 == configuration);
+                assert_eq!(selectors.count(), 1, "{configuration:?}");
+            }
+        }
+        assert_eq!(StandardN4::configuration(0), (N4F1C3, false));
+        assert_eq!(StandardN7::configuration(0), (N7F2C5, false));
 
         // A four-node seed names `SetPartition::N4[1 + seed % 14]`: every seed
         // a non-trivial partition, and the seeds all 14 of them.
         let mut n4 = BTreeSet::new();
         for seed in 0..=0x3fffu16 {
-            let partition = StandardN4::static_partition(seed);
+            let partition = StandardN4::static_partition(4, seed);
             assert_eq!(partition, SetPartition::N4[1 + usize::from(seed % 14)]);
             assert!(partition.block_count() >= 2, "seed {seed}");
             n4.insert(partition.blocks().to_vec());
         }
         assert_eq!(n4.len(), 14);
-        assert_eq!(
-            LowCapVrfN4::static_partition(5),
-            StandardN4::static_partition(5)
-        );
 
-        // A seven-node seed's two little-endian bytes, then six zero bytes (the
-        // seed widened to the `u64` the seven-node decoder draws), feed the
-        // sampler. Every seed gives a non-trivial partition of seven nodes, and
-        // the seeds reach more partitions than one seed byte could.
-        let mut n7 = BTreeSet::new();
-        for seed in 0..=0x3fffu16 {
-            let [low, high] = seed.to_le_bytes();
-            let stream = vec![low, high, 0, 0, 0, 0, 0, 0];
-            let expected = SetPartition::sample_nontrivial(7, &mut FuzzRng::new(stream));
-            let partition = StandardN7::static_partition(seed);
-            assert_eq!(partition, expected, "seed {seed}");
-            assert_eq!(partition.nodes(), 7);
-            assert!(partition.block_count() >= 2, "seed {seed}");
-            n7.insert(partition.blocks().to_vec());
+        // A seed of five, six or seven nodes: its two little-endian bytes,
+        // then six zero bytes (the seed widened to the `u64` the seven-node
+        // decoder draws), feed the sampler. Every seed gives a non-trivial
+        // partition of the nodes. The seeds reach every partition of the
+        // sampler's five-node shapes (41) and six-node shapes (107), and more
+        // seven-node partitions than one seed byte could (of 344).
+        for (n, reached) in [(5, 41..=41), (6, 107..=107), (7, 257..=344)] {
+            let mut partitions = BTreeSet::new();
+            for seed in 0..=0x3fffu16 {
+                let [low, high] = seed.to_le_bytes();
+                let stream = vec![low, high, 0, 0, 0, 0, 0, 0];
+                let expected = SetPartition::sample_nontrivial(n, &mut FuzzRng::new(stream));
+                let partition = StandardN7::static_partition(n, seed);
+                assert_eq!(partition, expected, "n = {n}, seed {seed}");
+                assert_eq!(partition, StandardN4::static_partition(n, seed));
+                assert_eq!(partition.nodes(), n);
+                assert!(partition.block_count() >= 2, "n = {n}, seed {seed}");
+                partitions.insert(partition.blocks().to_vec());
+            }
+            assert!(
+                reached.contains(&partitions.len()),
+                "n = {n}: {} partitions",
+                partitions.len()
+            );
         }
-        assert!(n7.len() > 256, "{} partitions", n7.len());
 
         // The network extension reads the static seed from its 14 bits.
         let network = NetworkExt::<StandardN7>::decode(&[1, 0, 0x34, 0xd2]);
         assert_eq!(network.static_part_seed, 0x1234);
         assert_eq!(
             network.partition(),
-            Partition::Static(StandardN7::static_partition(0x1234))
+            Partition::Static(StandardN7::static_partition(7, 0x1234))
         );
+
+        // A static partition covers the nodes of the configuration the
+        // selector picks, on both standard profiles.
+        for (four, seven, configuration) in [(12, 10, N5F1C4), (13, 11, N6F1C5)] {
+            let n = configuration.n as usize;
+            let expected = Partition::Static(StandardN4::static_partition(n, 0x1234));
+            let network = NetworkExt::<StandardN4>::decode(&[1, four, 0x34, 0x12]);
+            assert_eq!(network.configuration().0, configuration);
+            assert_eq!(network.partition(), expected);
+            let network = NetworkExt::<StandardN7>::decode(&[1, seven, 0x34, 0x12]);
+            assert_eq!(network.configuration().0, configuration);
+            assert_eq!(network.partition(), expected);
+            assert!(
+                matches!(&expected, Partition::Static(partition) if partition.nodes() == n),
+                "{expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -1270,7 +1320,9 @@ mod tests {
     #[test]
     fn a_withheld_block_goes_to_an_honest_node_within_the_fault_bound() {
         let mut fired = 0;
-        for configuration in [N4F1C3, N4F0C4, N4F3C1, N7F2C5, N7F0C7, N7F5C2] {
+        for configuration in [
+            N4F1C3, N4F0C4, N4F3C1, N5F1C4, N6F1C5, N7F2C5, N7F0C7, N7F5C2,
+        ] {
             for bound in 1..=30 {
                 for byte in 0..=u8::MAX {
                     match WithholdExt::decode(&[byte]).resolve(bound, configuration) {
@@ -1285,7 +1337,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(fired, 6 * 30 * 32);
+        assert_eq!(fired, 8 * 30 * 32);
     }
 
     #[test]

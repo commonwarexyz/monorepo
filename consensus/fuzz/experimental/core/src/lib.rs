@@ -229,6 +229,16 @@ pub const N4F1C3: Configuration = Configuration::new(4, 1, 3);
 pub const N4F3C1: Configuration = Configuration::new(4, 3, 1);
 /// 4 nodes, 0 faulty, 4 correct (all nodes are correct)
 pub const N4F0C4: Configuration = Configuration::new(4, 0, 4);
+/// 5 nodes, 1 faulty, 4 correct (the most faults 5 nodes tolerate; quorum 4,
+/// above 2f + 1 = 3)
+pub const N5F1C4: Configuration = Configuration::new(5, 1, 4);
+/// 5 nodes, 0 faulty, 5 correct (all nodes are correct)
+pub const N5F0C5: Configuration = Configuration::new(5, 0, 5);
+/// 6 nodes, 1 faulty, 5 correct (the most faults 6 nodes tolerate; quorum 5,
+/// above 2f + 1 = 3)
+pub const N6F1C5: Configuration = Configuration::new(6, 1, 5);
+/// 6 nodes, 0 faulty, 6 correct (all nodes are correct)
+pub const N6F0C6: Configuration = Configuration::new(6, 0, 6);
 /// 7 nodes, 2 faulty, 5 correct (the most faults 7 nodes tolerate; quorum 5)
 pub const N7F2C5: Configuration = Configuration::new(7, 2, 5);
 /// 7 nodes, 1 faulty, 6 correct
@@ -534,7 +544,7 @@ pub struct FuzzInput {
     pub raw_bytes: Vec<u8>,
 }
 
-/// Decodes the standard four-node input of the composable format
+/// Decodes the standard input of the composable format
 /// ([`framing::catalog::Standard`], 20 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
@@ -556,6 +566,61 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 }
 
 impl FuzzInput {
+    /// Sets the configuration and fits the fields decoded for another
+    /// configuration to it:
+    /// - a degraded victim outside its honest participants moves into them
+    ///   (without honest participants the run has no degraded links);
+    /// - a withheld block's recipient outside them is dropped;
+    /// - a single-target certifier is dropped outside the committee and under
+    ///   faults, where it is never drawn;
+    /// - a rejected view is dropped when the configuration changes or has no
+    ///   faults, since its Byzantine leader was chosen for the old committee;
+    /// - a static partition of another node count keeps its first `n` nodes,
+    ///   and becomes connected when they fall in one block or are fewer than
+    ///   `n`.
+    pub fn set_configuration(&mut self, configuration: Configuration) {
+        let changed = self.configuration != configuration;
+        self.configuration = configuration;
+        let n = configuration.n as usize;
+        let honest = configuration.faults as usize..n;
+        if honest.is_empty() {
+            self.degraded_network = false;
+            self.degraded_victim = 0;
+        } else if !honest.contains(&self.degraded_victim) {
+            self.degraded_victim = honest.start + self.degraded_victim % honest.len();
+        }
+        if let BlockFilterChoice::DropRecipient { target_idx, .. } = self.block_filter
+            && !honest.contains(&usize::from(target_idx))
+        {
+            self.block_filter = BlockFilterChoice::None;
+        }
+        self.certify = match self.certify {
+            CertifyChoice::SingleCancel { target_idx }
+            | CertifyChoice::SinglePending { target_idx }
+                if configuration.faults != 0 || usize::from(target_idx) >= n =>
+            {
+                CertifyChoice::Always
+            }
+            CertifyChoice::RejectView { .. } if changed || configuration.faults == 0 => {
+                CertifyChoice::Always
+            }
+            certify => certify,
+        };
+        if let Partition::Static(partition) = &self.partition
+            && partition.nodes() != n
+        {
+            let first = partition
+                .blocks()
+                .get(..n)
+                .filter(|_| n >= 2)
+                .map(SetPartition::from_blocks);
+            self.partition = match first {
+                Some(first) if first.block_count() >= 2 => Partition::Static(first),
+                _ => Partition::Connected,
+            };
+        }
+    }
+
     /// Whether the run has degraded links ([`degraded_link`] on every edge of
     /// [`Self::degraded_victim`]): `degraded_network` on a connected network. The
     /// one predicate for network setup, GST and fault-budget admission.
@@ -3617,6 +3682,101 @@ mod tests {
             assert!(!returned(&mut aborted));
             assert!(!returned(&mut None));
         });
+    }
+
+    /// Setting a four-node configuration on an input decoded for five or six
+    /// nodes moves the degraded victim into the honest participants, drops a
+    /// withheld block beyond them, a single-target certifier beyond the
+    /// committee or under faults and a rejected view chosen for another
+    /// configuration, and keeps the first four nodes of a static partition,
+    /// connected when they fall in one block or are fewer. Fields that already
+    /// fit stay. A configuration without honest participants leaves no
+    /// degraded links, and one without nodes no static partition.
+    #[test]
+    fn setting_a_configuration_fits_the_participant_fields() {
+        use arbitrary::Unstructured;
+
+        let mut input = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        input.configuration = N6F0C6;
+        input.degraded_victim = 5;
+        input.block_filter = BlockFilterChoice::DropRecipient {
+            view: View::new(1),
+            target_idx: 4,
+        };
+        input.certify = CertifyChoice::SinglePending { target_idx: 5 };
+        input.set_configuration(N4F1C3);
+        assert_eq!(input.configuration, N4F1C3);
+        assert_eq!(input.degraded_victim, 1 + 5 % 3);
+        assert_eq!(input.block_filter, BlockFilterChoice::None);
+        assert_eq!(input.certify, CertifyChoice::Always);
+
+        let fitting = BlockFilterChoice::DropRecipient {
+            view: View::new(1),
+            target_idx: 2,
+        };
+        input.degraded_victim = 3;
+        input.block_filter = fitting;
+        input.certify = CertifyChoice::SingleCancel { target_idx: 3 };
+        input.set_configuration(N4F0C4);
+        assert_eq!(input.degraded_victim, 3);
+        assert_eq!(input.block_filter, fitting);
+        assert_eq!(input.certify, CertifyChoice::SingleCancel { target_idx: 3 });
+        // A Byzantine victim or recipient under the new configuration.
+        input.degraded_victim = 0;
+        input.block_filter = BlockFilterChoice::DropRecipient {
+            view: View::new(1),
+            target_idx: 0,
+        };
+        input.set_configuration(N4F1C3);
+        assert_eq!(input.degraded_victim, 1);
+        assert_eq!(input.block_filter, BlockFilterChoice::None);
+        // Single-target certifiers are drawn only without faults.
+        assert_eq!(input.certify, CertifyChoice::Always);
+
+        // A rejected view stays for the configuration it was chosen for.
+        let rejected = CertifyChoice::RejectView { view: View::new(3) };
+        input.certify = rejected;
+        input.set_configuration(N4F1C3);
+        assert_eq!(input.certify, rejected);
+        input.configuration = N5F1C4;
+        input.set_configuration(N4F1C3);
+        assert_eq!(input.certify, CertifyChoice::Always);
+        input.certify = rejected;
+        input.configuration = N4F0C4;
+        input.set_configuration(N4F0C4);
+        assert_eq!(input.certify, CertifyChoice::Always);
+
+        for (blocks, fitted) in [
+            (&[0, 0, 0, 1, 1][..], Some(&[0, 0, 0, 1][..])),
+            (&[0, 0, 0, 0, 1], None),
+            (&[0, 0, 0, 0, 1, 1], None),
+            (&[0, 1, 0, 1, 0, 1], Some(&[0, 1, 0, 1])),
+            (&[2, 1, 0, 0], Some(&[2, 1, 0, 0])),
+            (&[0, 1, 0], None),
+        ] {
+            input.partition = Partition::Static(SetPartition::from_blocks(blocks));
+            input.set_configuration(N4F1C3);
+            let expected = fitted.map_or(Partition::Connected, |fitted| {
+                Partition::Static(SetPartition::from_blocks(fitted))
+            });
+            assert_eq!(input.partition, expected, "{blocks:?}");
+        }
+
+        for (configuration, partition) in [
+            (
+                Configuration::new(4, 4, 0),
+                Partition::Static(SetPartition::from_blocks(&[0, 0, 1, 1])),
+            ),
+            (Configuration::new(0, 0, 0), Partition::Connected),
+        ] {
+            input.degraded_network = true;
+            input.degraded_victim = 2;
+            input.partition = Partition::Static(SetPartition::from_blocks(&[0, 0, 1, 1, 1]));
+            input.set_configuration(configuration);
+            assert!(!input.degraded_network, "{configuration:?}");
+            assert_eq!(input.degraded_victim, 0);
+            assert_eq!(input.partition, partition, "{configuration:?}");
+        }
     }
 
     /// The empty input decodes to the mild defaults of the standard
