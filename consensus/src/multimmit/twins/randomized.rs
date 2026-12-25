@@ -13,10 +13,11 @@ use crate::{
 use crate::{
     Viewable as _,
     multimmit::{
+        actors::resolver::ResolverKey,
         fuzz::ByteSchedule,
         types::{
             Activity, Anchor, BlockRef, CertificateId, DigestedLeader, FinalityFact, FinalityId,
-            LeaderBlock, Lqc, TransactionBlockHeader, VoteBody, Vqc,
+            LeaderBlock, Lqc, TransactionBlockHeader, ViewProof, VoteBody, Vqc,
         },
     },
     types::{Attributable as _, Height},
@@ -25,6 +26,7 @@ use commonware_actor::Feedback;
 use commonware_codec::Encode as _;
 use commonware_cryptography::Hasher as _;
 use commonware_p2p::Sender as _;
+use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_utils::{NZU32, TestRng, test_rng};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -520,6 +522,22 @@ impl AccountabilityOracle {
                     return;
                 };
                 self.record_artifact(observer, &message.into_payload().into_artifact());
+            }
+            // Plane 3 is the resolver channel. Of its frames, only responses that hold a view
+            // proof carry claims: requests, errors and DA certificates do not.
+            3 => {
+                let Ok(ResolverMessage {
+                    payload: ResolverPayload::Response(value),
+                    ..
+                }) = ResolverMessage::<ResolverKey>::decode_cfg(Copying(bytes), &())
+                else {
+                    return;
+                };
+                let Ok(proof) = ViewProof::<FnDsa, Sha256Digest>::decode_cfg(value, &self.codec)
+                else {
+                    return;
+                };
+                self.record_artifact(observer, &proof.into_artifact());
             }
             _ => {}
         }
@@ -1653,12 +1671,86 @@ fn accountability_oracle_expands_authenticated_certificate_transcripts() {
 }
 
 #[test]
+fn accountability_oracle_records_resolved_view_proofs() {
+    let fixture = Committee::<FnDsa>::builder(17, PARTICIPANTS).build();
+    let mut oracle = oracle(&fixture);
+    let target = Participant::new(0);
+    let resolve = |payload| {
+        ResolverMessage::<ResolverKey> { id: 1, payload }
+            .encode()
+            .to_vec()
+    };
+
+    // Participant 0 votes for two leader blocks of view 2, and each L-QC carries one of the votes.
+    let lqc = fixture.lqc(View::new(2));
+    let rival = fixture.leader_block_with_parent(View::new(2), &fixture.vqc(View::new(1)));
+    let votes = (0..fixture.codec().view_quorum())
+        .map(|signer| fixture.vote(Participant::from_usize(signer), &rival))
+        .collect::<Vec<_>>();
+    let rival = fixture
+        .verifier
+        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), rival.block().clone(), &votes, &Sequential)
+        .unwrap();
+
+    deliver_certificate(
+        &mut oracle,
+        &fixture,
+        0,
+        CertificateMessage::Lqc(lqc.clone()),
+    );
+    let copy = ViewProof::Lqc(Box::new(lqc)).encode();
+    oracle.record_wire(0, 3, &resolve(ResolverPayload::Response(copy)));
+    assert!(
+        !oracle.proves(0, target),
+        "a resolved copy of a delivered claim must not prove equivocation"
+    );
+
+    let proof = ViewProof::Lqc(Box::new(rival)).encode();
+    let response = resolve(ResolverPayload::Response(proof.clone()));
+    let mut trailing = response.clone();
+    trailing.push(0);
+    let mut padded = proof.to_vec();
+    padded.push(0);
+    let foreign = Committee::<FnDsa>::builder(18, PARTICIPANTS).build();
+    let foreign = ViewProof::Lqc(Box::new(foreign.lqc(View::new(2)))).encode();
+    let rejected = [
+        resolve(ResolverPayload::Request(ResolverKey::View(View::new(2)))),
+        resolve(ResolverPayload::Error),
+        response[..response.len() - 1].to_vec(),
+        trailing,
+        resolve(ResolverPayload::Response(padded.into())),
+        resolve(ResolverPayload::Response(foreign)),
+    ];
+    for (case, frame) in rejected.iter().enumerate() {
+        oracle.record_wire(0, 3, frame);
+        assert!(
+            !oracle.proves(0, target),
+            "rejected resolver frame {case} must not prove equivocation"
+        );
+    }
+    oracle.record_wire(1, 3, &response);
+    assert!(
+        !oracle.proves(0, target),
+        "claims resolved elsewhere must not count as observer evidence"
+    );
+
+    oracle.record_wire(0, 3, &response);
+    assert!(oracle.proves(0, target));
+}
+
+#[test]
 fn randomized_twins_smoke() {
     exercise(&0u64.to_le_bytes());
     exercise(&[10, 10, 1]);
 
     // Large committee, two twin identities, crafted fork, small journal and restart.
     exercise(&[255, 1, 4, 5, 2, 3]);
+}
+
+#[test]
+fn randomized_twins_accepts_blocks_on_resolved_evidence() {
+    // Observer 1 learns participant 0's second view 2 vote only from a resolver response.
+    exercise(&[0x01, 0x3e]);
 }
 
 #[test]
