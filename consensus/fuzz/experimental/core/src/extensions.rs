@@ -11,7 +11,8 @@
 
 use crate::{
     BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE, FAULT_INJECTION_RATIO,
-    MIN_NUMBER_OF_FAULTS, N4F0C4, N4F1C3, N7F0C7, N7F1C6, N7F2C5, N7F5C2, ReporterWiring,
+    MIN_NUMBER_OF_FAULTS, N4F0C4, N4F1C3, N5F1C4, N6F1C5, N7F0C7, N7F1C6, N7F2C5, N7F5C2,
+    ReporterWiring,
     clog::ClogPlan,
     fault_envelope::{PLAN_SLOT_BYTES, Plans},
     framing::{ConfigExtension, Draft, PlanExtension},
@@ -98,7 +99,8 @@ fn n4_partition(seed: u16) -> SetPartition {
     SetPartition::n4(1 + usize::from(seed) % 14)
 }
 
-/// Standard four-node runs: up to 30 containers, with a quiet-pair arm.
+/// Standard runs: four nodes, or five or six for one configuration selector
+/// each; up to 30 containers, with a quiet-pair arm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StandardN4;
 
@@ -113,14 +115,17 @@ impl CoreProfile for StandardN4 {
 
     fn configuration(selector: u8) -> (Configuration, bool) {
         match selector & 0x0f {
-            0..=13 => (N4F1C3, false),
+            0..=11 => (N4F1C3, false),
+            12 => (N5F1C4, false),
+            13 => (N6F1C5, false),
             14 => (N4F0C4, true),
             _ => (N4F0C4, false),
         }
     }
 }
 
-/// Seven-node runs: up to 16 containers, with a quiet-pair arm.
+/// Seven-node runs, or five or six nodes for one configuration selector each:
+/// up to 16 containers, with a quiet-pair arm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StandardN7;
 
@@ -131,7 +136,9 @@ impl CoreProfile for StandardN7 {
 
     fn configuration(selector: u8) -> (Configuration, bool) {
         match selector & 0x0f {
-            0..=11 => (N7F2C5, false),
+            0..=9 => (N7F2C5, false),
+            10 => (N5F1C4, false),
+            11 => (N6F1C5, false),
             12 => (N7F1C6, false),
             13 => (N7F0C7, true),
             14 => (N7F0C7, false),
@@ -1082,13 +1089,36 @@ mod tests {
         assert_eq!(quiet(StandardN7::configuration), [13]);
         assert_eq!(StandardN7::configuration(13).0, N7F0C7);
         assert!(quiet(LowCapVrfN4::configuration).is_empty());
-        let n7: BTreeSet<_> = (0..16)
-            .map(|selector| {
-                let configuration = StandardN7::configuration(selector).0;
-                (configuration.n, configuration.faults)
-            })
-            .collect();
-        assert_eq!(n7, BTreeSet::from([(7, 0), (7, 1), (7, 2), (7, 5)]));
+        let sizes = |profile: fn(u8) -> (Configuration, bool)| -> BTreeSet<(u32, u32)> {
+            (0..16)
+                .map(|selector| {
+                    let configuration = profile(selector).0;
+                    (configuration.n, configuration.faults)
+                })
+                .collect()
+        };
+        assert_eq!(
+            sizes(StandardN4::configuration),
+            BTreeSet::from([(4, 0), (4, 1), (5, 1), (6, 1)])
+        );
+        assert_eq!(
+            sizes(StandardN7::configuration),
+            BTreeSet::from([(5, 1), (6, 1), (7, 0), (7, 1), (7, 2), (7, 5)])
+        );
+        assert_eq!(
+            sizes(LowCapVrfN4::configuration),
+            BTreeSet::from([(4, 0), (4, 1)])
+        );
+        // Five and six nodes take one selector value each on both standard
+        // profiles, and the zero selector keeps its mild configuration.
+        for profile in [StandardN4::configuration, StandardN7::configuration] {
+            for configuration in [N5F1C4, N6F1C5] {
+                let selectors = (0..16).filter(|selector| profile(*selector).0 == configuration);
+                assert_eq!(selectors.count(), 1, "{configuration:?}");
+            }
+        }
+        assert_eq!(StandardN4::configuration(0), (N4F1C3, false));
+        assert_eq!(StandardN7::configuration(0), (N7F2C5, false));
 
         // A four-node seed names `SetPartition::N4[1 + seed % 14]`: every seed
         // a non-trivial partition, and the seeds all 14 of them.
@@ -1134,6 +1164,23 @@ mod tests {
             network.partition(),
             Partition::Static(StandardN7::static_partition(7, 0x1234))
         );
+
+        // A static partition covers the nodes of the configuration the
+        // selector picks, on both standard profiles.
+        for (four, seven, configuration) in [(12, 10, N5F1C4), (13, 11, N6F1C5)] {
+            let n = configuration.n as usize;
+            let expected = Partition::Static(StandardN4::static_partition(n, 0x1234));
+            let network = NetworkExt::<StandardN4>::decode(&[1, four, 0x34, 0x12]);
+            assert_eq!(network.configuration().0, configuration);
+            assert_eq!(network.partition(), expected);
+            let network = NetworkExt::<StandardN7>::decode(&[1, seven, 0x34, 0x12]);
+            assert_eq!(network.configuration().0, configuration);
+            assert_eq!(network.partition(), expected);
+            assert!(
+                matches!(&expected, Partition::Static(partition) if partition.nodes() == n),
+                "{expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -1273,7 +1320,9 @@ mod tests {
     #[test]
     fn a_withheld_block_goes_to_an_honest_node_within_the_fault_bound() {
         let mut fired = 0;
-        for configuration in [N4F1C3, N4F0C4, N4F3C1, N7F2C5, N7F0C7, N7F5C2] {
+        for configuration in [
+            N4F1C3, N4F0C4, N4F3C1, N5F1C4, N6F1C5, N7F2C5, N7F0C7, N7F5C2,
+        ] {
             for bound in 1..=30 {
                 for byte in 0..=u8::MAX {
                     match WithholdExt::decode(&[byte]).resolve(bound, configuration) {
@@ -1288,7 +1337,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(fired, 6 * 30 * 32);
+        assert_eq!(fired, 8 * 30 * 32);
     }
 
     #[test]

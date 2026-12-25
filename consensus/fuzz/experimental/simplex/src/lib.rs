@@ -4583,7 +4583,9 @@ fn run_twins_full<P: simplex::Simplex>(
         state_cov::reset();
     }
     input.partition = Partition::Connected;
-    input.configuration = N4F1C3;
+    // A standard input may be decoded for five or six nodes: its withheld
+    // block and degraded victim are fitted to the four-node Twins run.
+    input.set_configuration(N4F1C3);
     // Twins reuse the standard input; a certify variant sampled for an
     // all-honest configuration would stall this quorum-tight one.
     input.certify = CertifyChoice::Always;
@@ -5291,8 +5293,8 @@ mod tests {
     use arbitrary::Unstructured;
     use commonware_consensus_fuzz_core::{
         DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS,
-        MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, NAMESPACE,
-        QUIET_PAIR_MIN_CONTAINERS,
+        MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, N5F0C5, N5F1C4, N6F0C6,
+        N6F1C5, NAMESPACE, QUIET_PAIR_MIN_CONTAINERS,
         congestion::{CongestionMode, Direction, Scope},
         fuzz_runtime_timeout,
         hetero::HeteroPlan,
@@ -5750,9 +5752,10 @@ mod tests {
     }
 
     /// The configuration selector of the standard input picks `N4F1C3` for
-    /// 14 of its 16 values, the quiet pair for one and plain `N4F0C4` for the
-    /// last, whatever the other extensions hold. The quiet pair is a quiet run
-    /// with a slow pair; plain `N4F0C4` keeps its slow-certifier bit.
+    /// 12 of its 16 values, `N5F1C4` and `N6F1C5` for one each, the quiet pair
+    /// for one and plain `N4F0C4` for the last, whatever the other extensions
+    /// hold. The quiet pair is a quiet run with a slow pair; plain `N4F0C4`
+    /// keeps its slow-certifier bit.
     #[test]
     fn configuration_draw_selects_the_quiet_pair_band() {
         use commonware_consensus_fuzz_core::framing::{FramedInput, catalog::Standard};
@@ -5795,6 +5798,8 @@ mod tests {
                             "{framed:?}"
                         );
                     }
+                    12 => assert_eq!(input.configuration, N5F1C4, "{framed:?}"),
+                    13 => assert_eq!(input.configuration, N6F1C5, "{framed:?}"),
                     _ => assert_eq!(input.configuration, N4F1C3, "{framed:?}"),
                 }
             }
@@ -6893,6 +6898,79 @@ mod tests {
             assert!(message.contains(" tracked_views="), "{message}");
             assert!(!message.contains("=?"), "{message}");
             assert!(message.ends_with(" held=0"), "{message}");
+        }
+    }
+
+    /// Hand-built inputs of five and six nodes with one and with no Byzantine
+    /// participant, each connected, under the cut that leaves no side a quorum
+    /// (3+2 of five nodes, 4+2 of six) and under an adaptive cut.
+    fn n5_and_n6_inputs() -> Vec<FuzzInput> {
+        let mut inputs = Vec::new();
+        for configuration in [N5F1C4, N5F0C5, N6F1C5, N6F0C6] {
+            let cut = if configuration.n == 5 {
+                SetPartition::from_blocks(&[0, 0, 0, 1, 1])
+            } else {
+                SetPartition::from_blocks(&[0, 0, 0, 0, 1, 1])
+            };
+            for partition in [
+                Partition::Connected,
+                Partition::Static(cut),
+                Partition::Adaptive(Vec::new()),
+            ] {
+                inputs.push(FuzzInput {
+                    configuration,
+                    partition,
+                    degraded_victim: configuration.n as usize - 1,
+                    ..test_input(SEED, 3, TermLength::ONE)
+                });
+            }
+        }
+        inputs
+    }
+
+    /// Smoke: Standard runs of five and six nodes, connected, cut and
+    /// adaptive, run without a violation.
+    #[test]
+    fn n5_and_n6_standard_runs_pass() {
+        for input in n5_and_n6_inputs() {
+            with_lead_in(0, || {
+                fuzz::<simplex::SimplexCertificateMock, Standard, CodeCoverage>(input)
+            });
+        }
+    }
+
+    /// Smoke: audited Standard runs of five and six nodes, connected, cut and
+    /// adaptive, with rejected certification of the Byzantine-led view when
+    /// the configuration has a faulty participant, run without a violation.
+    #[test]
+    fn n5_and_n6_audited_runs_pass() {
+        for input in n5_and_n6_inputs() {
+            with_lead_in(0, || {
+                fuzz_audit_with::<simplex::SimplexCertificateMockAttributable>(input, true)
+            });
+        }
+    }
+
+    /// Planted fault: an unreachable progress target fails a Standard run of
+    /// five or six nodes, under the cut that leaves no side a quorum, with the
+    /// named post-GST failure. The healthy side is the same input in
+    /// [`n5_and_n6_standard_runs_pass`].
+    #[test]
+    fn an_unreachable_target_fails_a_cut_n5_or_n6_run() {
+        let cut = n5_and_n6_inputs().into_iter().filter(|input| {
+            input.configuration.faults == 1 && matches!(input.partition, Partition::Static(_))
+        });
+        for input in cut {
+            let configuration = input.configuration;
+            let message = with_lead_in(0, || {
+                panic_without_progress_after_gst(|| {
+                    fuzz::<simplex::SimplexCertificateMock, Standard, CodeCoverage>(input)
+                })
+            });
+            assert!(
+                message.starts_with(NO_PROGRESS_AFTER_GST),
+                "{configuration:?}: {message}"
+            );
         }
     }
 

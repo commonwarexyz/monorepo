@@ -565,8 +565,8 @@ pub mod catalog {
     pub type Ghost = (BaseExt<StandardN4>, TermExt, GhostNetExt, GhostExt);
     /// The twin config targets (10 bytes).
     pub type TwinConfig = (BaseExt<StandardN4>, TermExt, TwinConfigExt);
-    /// The standard four-node targets and [`crate::FuzzInput`]'s own decoder
-    /// (20 bytes).
+    /// The standard targets and [`crate::FuzzInput`]'s own decoder (20 bytes):
+    /// four nodes, or five or six for one configuration selector each.
     pub type Standard = (
         BaseExt<StandardN4>,
         TermExt,
@@ -578,7 +578,8 @@ pub mod catalog {
         HeteroExt,
         ChannelCutExt,
     );
-    /// The four-node audit targets (11 bytes).
+    /// The audit targets on the standard profile (11 bytes): four nodes, or
+    /// five or six for one configuration selector each.
     pub type Audit = (
         BaseExt<StandardN4>,
         TermExt,
@@ -587,7 +588,8 @@ pub mod catalog {
         WithholdExt,
         RejectCertExt,
     );
-    /// The seven-node audit target (21 bytes).
+    /// The seven-node audit target (21 bytes): seven nodes, or five or six
+    /// for one configuration selector each.
     pub type N7Audit = (
         BaseExt<StandardN7>,
         TermExt,

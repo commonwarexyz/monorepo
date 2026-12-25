@@ -66,9 +66,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// A plan has a class for each directed pair among this many participants, the
-/// committee size of every target that uses it. A pair with a participant past
-/// them keeps its underlying link.
+/// A plan has a class for each directed pair among the first this many
+/// participants. A pair with a participant past them, such as node 4 or 5 of a
+/// five- or six-node run, keeps its underlying link.
 pub const NODES: usize = 4;
 
 /// The number of speed classes.
