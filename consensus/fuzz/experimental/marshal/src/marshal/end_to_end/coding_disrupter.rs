@@ -249,8 +249,9 @@ pub(crate) fn check_no_dropped_shards(metrics: &str) {
 
 /// RD-1 at a time when no shard may have been decoded yet: as
 /// [`check_no_dropped_shards`] when `metrics` holds a sample of the decode
-/// metric. Without one no shard was decoded, so none was dropped; the check at
-/// the end of the run keeps the blind guard.
+/// metric. Without one no shard was decoded, so none was dropped. The check at
+/// the end of the run keeps the blind guard unless a fault may keep every
+/// shard from every honest engine for the whole run.
 pub(crate) fn check_no_dropped_shards_so_far(metrics: &str) {
     if metrics.lines().any(|line| is_decode_sample(line.trim())) {
         check_no_dropped_shards(metrics);

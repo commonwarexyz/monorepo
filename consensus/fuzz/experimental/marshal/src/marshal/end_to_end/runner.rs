@@ -75,6 +75,7 @@ use super::{
     },
     block_disrupter::{self, HeightOffset, MarshalBroadcastFault},
     cache_pressure::empty_slot,
+    channel_cut,
     coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords, ShardBurst},
     coding_stack::{
         self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, ShardsMailbox,
@@ -486,6 +487,8 @@ async fn run_liveness_phases<BL, KEY>(
             false
         }
     };
+    // A temporary channel cut heals before anything held is released.
+    channel_cut::heal_temporary::<KEY>();
     if phase1_early_complete {
         clog::release_all().await;
     }
@@ -1047,7 +1050,9 @@ where
             Liveness::sampled(input.handoff, input.optimistic_views, term_length)
         }
     };
-    let liveness = if workload.safety_only() {
+    // A persistent channel cut holds after GST, so the run checks safety
+    // only.
+    let liveness = if workload.safety_only() || channel_cut::is_persistent() {
         Liveness::SafetyOnly
     } else {
         liveness
@@ -1223,7 +1228,7 @@ where
                                   durability: Durability<Sha256Digest>| {
             let validator = &participants[idx];
             let scheme = schemes[idx].clone();
-            let (vote, certificate, resolver) = channels;
+            let (vote, certificate, resolver) = channel_cut::wrap_engine(validator, channels);
             let (resolver_sender, resolver_receiver) = resolver;
             let resolver = (
                 resolver_sender,
@@ -1677,7 +1682,7 @@ where
             &context,
             "public_key",
             &honest_keys::<P>(&participants, &honest_apps),
-            Sample::Required,
+            channel_cut::end_sample(),
         );
         (state, context.current().epoch(), honest_apps)
     })
@@ -2390,7 +2395,11 @@ where
         let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
-        let liveness = Liveness::sampled(input.handoff, input.optimistic_views, input.term_length);
+        let liveness = if channel_cut::is_persistent() {
+            Liveness::SafetyOnly
+        } else {
+            Liveness::sampled(input.handoff, input.optimistic_views, input.term_length)
+        };
         // The armed crash, as this run's plan. It runs only on the plain
         // disrupter: no continuation and no poison.
         let crash = crash::armed().map(|crash| {
@@ -2564,7 +2573,7 @@ where
                     verified: None,
                     refused_blocks: None,
                 };
-                let (vote, certificate, resolver) = channels;
+                let (vote, certificate, resolver) = channel_cut::wrap_engine(validator, channels);
                 let (vote_sender, vote_receiver) = vote;
                 let (certificate_sender, certificate_receiver) = certificate;
                 let (resolver_sender, resolver_receiver) = resolver;
@@ -2970,7 +2979,15 @@ where
             eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
         }
         let end = context.current().epoch();
-        check_shard_engines(&context, honest, coding_disrupter::check_no_dropped_shards);
+        // A persistent channel cut of the shards or of the votes can keep
+        // every shard from every honest engine, so RD-1 then needs no sample
+        // at the end.
+        let no_dropped_shards: fn(&str) = if channel_cut::may_starve_ingress() {
+            coding_disrupter::check_no_dropped_shards_so_far
+        } else {
+            coding_disrupter::check_no_dropped_shards
+        };
+        check_shard_engines(&context, honest, no_dropped_shards);
 
         let log = leader_log.lock().clone();
         let installed = held.lock().installed();

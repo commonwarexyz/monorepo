@@ -54,7 +54,9 @@ pub enum Sample {
     /// At the end of a run: some judged node decoded a message, so the check
     /// saw the counter it reads.
     Required,
-    /// At a snapshot during a run, which may come before the first message.
+    /// At a snapshot during a run, which may come before the first message, or
+    /// at the end of a run whose faults may keep every message from every
+    /// judged node.
     Optional,
 }
 
