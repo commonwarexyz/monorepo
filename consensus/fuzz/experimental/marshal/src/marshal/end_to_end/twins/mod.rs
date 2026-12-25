@@ -30,6 +30,7 @@ use super::{
     finalized_log::FinalizedLog,
     input::{FloorStart, MarshalMode, MarshalTwinsInput},
     invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
+    modes,
     ring::{NoWorkload, StandardTwinsWorkload},
     trusted::StandardReads,
 };
@@ -59,7 +60,7 @@ use commonware_consensus_fuzz_core::{
     },
     ingress::Sample,
     knobs::KnobPlan,
-    run_twins_with_backend_and_hook,
+    reach, run_twins_with_backend_and_hook,
     simplex::Simplex,
     strategy::StrategyChoice,
     workloads::FloorCopy,
@@ -933,6 +934,7 @@ where
         state: &mut Self::State,
         _topology: &TwinsTopology<P, Self::Case>,
     ) {
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         self.workload.check_end();
         // The compromised primary's engines carry its index too, so RD-2 judges
         // only the honest indices, once the run's auditor state is read.
@@ -1220,6 +1222,8 @@ where
         eprintln!("[marshal-twins] selected stack: {stack_label}");
     }
     let probe_input: Arc<str> = format!("{:?}", MarshalTwinsInputDebug(&input)).into();
+    modes::record_marshal_twins_modes(&input);
+    modes::record_armed_faults();
     let rng = FuzzRng::new(entropy.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     // Every run without a continuation takes a size plan.

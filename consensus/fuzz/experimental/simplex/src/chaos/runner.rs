@@ -95,7 +95,7 @@ use commonware_consensus_fuzz_core::{
     channel_cut::{self, ChannelCutGate, ChannelCutPlan},
     clog, congestion,
     hetero::WindowScale,
-    journaled_votes, progress,
+    journaled_votes, progress, reach,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
@@ -1102,7 +1102,7 @@ pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) 
 /// certifying. The schedule owns every fault, and certify slack is mandatory
 /// because a sampled non-certifier plus one killed node would be a guaranteed
 /// stall.
-pub(super) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
+pub(crate) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
     input.configuration = N4F0C4;
     input.partition = Partition::Connected;
     input.degraded_network = false;
@@ -1119,6 +1119,7 @@ fn run_with<P: Simplex>(
     steps: usize,
 ) -> String {
     pin_input(&mut input);
+    crate::record_run_modes(&input, P::effective_term_length(input.term_length));
 
     log::clear();
 
@@ -1372,10 +1373,15 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     // persistent congestion or a persistent channel cut checks safety only: it
     // goes on to the settle window and the safety suite.
     let scale = input.window_scale();
-    if scale.is_liveness_safe()
+    let checked = scale.is_liveness_safe()
         && input.congestion.is_liveness_safe()
-        && input.channel_cut.is_liveness_safe()
-    {
+        && input.channel_cut.is_liveness_safe();
+    reach::record(if checked {
+        reach::labels::oracle::LIVENESS_CHECKED
+    } else {
+        reach::labels::oracle::LIVENESS_SAFETY_ONLY
+    });
+    if checked {
         // Terminal liveness is sound only after every scheduled heal has
         // restored the all-honest, fully connected committee. Demand one fresh
         // finalization above the highest post-heal frontier from every node, so
@@ -1496,6 +1502,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         );
     }
     clock.drain();
+    reach::record(reach::labels::oracle::SAFETY_MEASURED);
     check_safety_at::<P>(
         input.configuration,
         &mut Checker::new(),

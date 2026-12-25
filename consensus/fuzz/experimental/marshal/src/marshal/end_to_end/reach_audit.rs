@@ -1,0 +1,466 @@
+//! The targets of the marshal `reach_audit` tool (`examples/marshal_reach_audit.rs`,
+//! [`reach::audit`]): the required labels of each target, the decoder that
+//! records the labels its runner records before the run, and the entry that
+//! runs it.
+//!
+//! These targets decode with `Unstructured`, so they have no fixed prefix
+//! (`prefix_len: None`). A decoded input records its modes
+//! ([`modes::record_marshal_disrupter_modes`],
+//! [`modes::record_marshal_twins_modes`]) and the fault plans its compound
+//! preparation arms ([`compound::run`], [`compound::run_with`]), with the
+//! recorder in place of the run.
+
+use super::{
+    compound,
+    input::{MarshalDisrupterInput, MarshalTwinsInput},
+    invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
+    modes,
+    multi_epoch::{self, MarshalMultiEpochInput},
+    runner::{POST_GST_MEASURED, fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter},
+    twins::fuzz_marshal_standard_twins,
+};
+use commonware_consensus_fuzz_core::{
+    SimplexCertificateMock,
+    fault_envelope::FaultEnvelope,
+    reach::{
+        RequiredProfile,
+        audit::Target,
+        decode_input,
+        labels::{fault, mode, oracle},
+    },
+};
+
+/// The decode-time labels of every profiled target.
+const DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_SMALL,
+];
+
+/// [`DECODE`] and the fault plans of the compound and multi-epoch targets.
+const COMPOUND_DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_SMALL,
+    fault::CLOG_ACTIVE,
+    fault::SLOW_ACTIVE,
+    fault::CRASH_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::VERIFY_DELAY_ACTIVE,
+];
+
+/// The runtime labels of every profiled target.
+const EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+];
+
+/// [`EXECUTE`] and a measured post-GST phase, which the disrupter liveness
+/// phases record and the Twins post-prefix wait and the multi-epoch phases do
+/// not.
+const DISRUPTER_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+    POST_GST_MEASURED,
+];
+
+/// [`EXECUTE`] and the epoch events of the multi-epoch target.
+const MULTI_EPOCH_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+    multi_epoch::PRUNED,
+    multi_epoch::HINTED,
+];
+
+const fn profile(
+    target: &'static str,
+    decode_required: &'static [&'static str],
+    execute_required: &'static [&'static str],
+) -> RequiredProfile {
+    RequiredProfile {
+        target,
+        prefix_len: None,
+        decode_required,
+        execute_required,
+    }
+}
+
+/// Records the decode-time labels of a disrupter input.
+fn decode_disrupter(data: &[u8]) {
+    if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
+        modes::record_marshal_disrupter_modes(&input);
+        modes::record_armed_faults();
+    }
+}
+
+/// Records the decode-time labels of a compound input on the coding stack or
+/// the standard one.
+fn decode_compound(data: &[u8], coding: bool) {
+    if let Some(envelope) = decode_input::<FaultEnvelope<MarshalDisrupterInput>>(data) {
+        let _ = compound::run(envelope, coding, |input| {
+            modes::record_marshal_disrupter_modes(&input);
+            modes::record_armed_faults();
+        });
+    }
+}
+
+/// Records the decode-time labels of a multi-epoch input. Its entry also
+/// moves a pruning run's budget to safety only after the preparation, which
+/// arms no other plan.
+fn decode_multi_epoch(data: &[u8]) {
+    if let Some(envelope) = decode_input::<FaultEnvelope<MarshalMultiEpochInput>>(data) {
+        let _ = compound::run_with(
+            envelope,
+            false,
+            |input| &mut input.base,
+            |input| {
+                modes::record_marshal_disrupter_modes(&input.base);
+                modes::record_armed_faults();
+            },
+        );
+    }
+}
+
+/// Records the decode-time labels of a Twins input.
+fn decode_twins(data: &[u8]) {
+    if let Some(input) = decode_input::<MarshalTwinsInput>(data) {
+        modes::record_marshal_twins_modes(&input);
+        modes::record_armed_faults();
+    }
+}
+
+/// Every target the marshal `reach_audit` tool knows.
+pub const TARGETS: [Target; 6] = [
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+            DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: decode_disrupter,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_compound",
+            COMPOUND_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_compound(data, false),
+        execute: |data| {
+            if let Some(envelope) = decode_input(data) {
+                let _ =
+                    compound::fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
+            COMPOUND_DECODE,
+            MULTI_EPOCH_EXECUTE,
+        ),
+        decode: decode_multi_epoch,
+        execute: |data| {
+            if let Some(envelope) = decode_input(data) {
+                let _ = multi_epoch::fuzz_marshal_standard_multi_epoch::<SimplexCertificateMock>(
+                    envelope,
+                );
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_coding_cert_mock_disrupter",
+            DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: decode_disrupter,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_coding_cert_mock_compound",
+            COMPOUND_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_compound(data, true),
+        execute: |data| {
+            if let Some(envelope) = decode_input(data) {
+                let _ = compound::fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_app_cert_mock_twins",
+            DECODE,
+            EXECUTE,
+        ),
+        decode: decode_twins,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_standard_twins(input);
+            }
+        },
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus_fuzz_core::reach::{CampaignReport, audit};
+    use commonware_utils::TestRng;
+    use rand::Rng as _;
+    use std::{collections::BTreeSet, fs, path::PathBuf};
+
+    /// Inputs in a batch.
+    const BATCH: usize = 64;
+
+    /// Bytes of a batch input: enough for every field of every decoder.
+    const INPUT_LEN: usize = 96;
+
+    fn target(name: &str) -> &'static Target {
+        TARGETS
+            .iter()
+            .find(|target| target.profile.target == name)
+            .expect("a profiled target")
+    }
+
+    /// A batch of [`BATCH`] inputs of [`INPUT_LEN`] bytes from the test RNG.
+    /// Every required label is common on these decoders (each in at least
+    /// one input in ten), so the batch reaches all of them.
+    fn batch() -> Vec<Vec<u8>> {
+        (0..BATCH as u64)
+            .map(|seed| {
+                let mut bytes = vec![0u8; INPUT_LEN];
+                TestRng::new(seed).fill_bytes(&mut bytes);
+                bytes
+            })
+            .collect()
+    }
+
+    fn decode_report(target: &Target, inputs: &[Vec<u8>]) -> CampaignReport {
+        audit::audit_inputs(
+            target,
+            audit::Mode::Decode,
+            inputs.iter().map(Vec::as_slice),
+        )
+    }
+
+    #[test]
+    fn every_profile_names_a_target_and_distinct_labels() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let mut names = BTreeSet::new();
+        for target in &TARGETS {
+            let profile = &target.profile;
+            assert!(names.insert(profile.target), "{} twice", profile.target);
+            assert_eq!(profile.prefix_len, None, "{}", profile.target);
+            let file = PathBuf::from(manifest)
+                .join("fuzz_targets")
+                .join(format!("{}.rs", profile.target));
+            assert!(file.is_file(), "{} is not a fuzz target", profile.target);
+            let required = profile.required(audit::Mode::Execute);
+            let distinct: BTreeSet<_> = required.iter().collect();
+            assert_eq!(distinct.len(), required.len(), "{}", profile.target);
+        }
+    }
+
+    #[test]
+    fn every_decode_profile_passes_on_a_batch() {
+        let inputs = batch();
+        for target in &TARGETS {
+            let name = target.profile.target;
+            let report = decode_report(target, &inputs);
+            assert_eq!(report.runs, BATCH as u64);
+            assert_eq!(report.prefixed_runs, 0, "{name}");
+            assert_eq!(
+                report.check_gate(target.profile.decode_required),
+                Ok(()),
+                "{name}: {}",
+                report.format_text(target.profile.decode_required)
+            );
+        }
+    }
+
+    /// A 1-byte input leaves every later field of the `Unstructured` decoders
+    /// at its lower bound: single-view terms that wait for certification, no
+    /// forwarding and the any-scope strategy. A compound or multi-epoch input
+    /// arms the fault plans its preparation draws from that byte, and misses
+    /// the others.
+    #[test]
+    fn a_one_byte_input_misses_every_mode_beyond_the_lower_bounds() {
+        let modes: Vec<&str> = DECODE[1..].to_vec();
+        assert_eq!(DECODE[0], mode::HANDOFF_WAIT);
+        let data = [0u8];
+        for target in &TARGETS {
+            let name = target.profile.target;
+            let report = decode_report(target, &[data.to_vec()]);
+            assert_eq!(report.empty_inputs, 0);
+            let mut missing = modes.clone();
+            if target.profile.decode_required == COMPOUND_DECODE {
+                let armed = armed_faults(name, &data);
+                missing.extend(
+                    COMPOUND_DECODE[DECODE.len()..]
+                        .iter()
+                        .copied()
+                        .filter(|label| !armed.contains(label)),
+                );
+            }
+            assert_eq!(
+                report.check_gate(target.profile.decode_required),
+                Err(missing),
+                "{name}"
+            );
+        }
+    }
+
+    /// The fault labels the compound preparation of `data` arms for target
+    /// `name`, read from the plans it returns.
+    fn armed_faults(name: &str, data: &[u8]) -> BTreeSet<&'static str> {
+        let (clogs, slow, crash, cut, settings) = if name.ends_with("multi_epoch") {
+            let envelope =
+                decode_input::<FaultEnvelope<MarshalMultiEpochInput>>(data).expect("decodes");
+            let (envelope, crash, _, settings, cut) =
+                compound::prepare_with(envelope, false, |input| &mut input.base);
+            (envelope.clogs, envelope.slow, crash, cut, settings)
+        } else {
+            let envelope =
+                decode_input::<FaultEnvelope<MarshalDisrupterInput>>(data).expect("decodes");
+            let coding = name.contains("coding");
+            let (envelope, crash, _, settings, cut) = compound::prepare(envelope, coding);
+            (envelope.clogs, envelope.slow, crash, cut, settings)
+        };
+        let mut armed = BTreeSet::new();
+        if !clogs.is_empty() {
+            armed.insert(fault::CLOG_ACTIVE);
+        }
+        if !slow.is_empty() {
+            armed.insert(fault::SLOW_ACTIVE);
+        }
+        if crash.is_some() {
+            armed.insert(fault::CRASH_ACTIVE);
+        }
+        if cut.is_temporary() {
+            armed.insert(fault::CHANNEL_CUT_TEMP);
+        }
+        if !settings.hetero.is_homogeneous() {
+            armed.insert(fault::HETERO_ACTIVE);
+        }
+        if !settings.verify_delay.is_off() {
+            armed.insert(fault::VERIFY_DELAY_ACTIVE);
+        }
+        armed
+    }
+
+    /// Writes `inputs` into a fresh directory named for `name`.
+    fn corpus(name: &str, inputs: &[Vec<u8>]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("reach-audit-marshal-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (index, input) in inputs.iter().enumerate() {
+            fs::write(dir.join(format!("seed-{index:02}")), input).unwrap();
+        }
+        dir
+    }
+
+    fn run(args: &[&str]) -> (i32, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let mut out = Vec::new();
+        let code = audit::run(&args, &TARGETS, &mut out, &mut Vec::new());
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    /// The command line of the tool: the target list, and a JSON decode
+    /// audit of a corpus directory whose gate passes on the batch and fails on
+    /// a 1-byte input, with no short share for a target without a prefix.
+    #[test]
+    fn the_command_line_lists_targets_and_audits_a_corpus() {
+        let (code, out) = run(&["--list-targets"]);
+        assert_eq!(code, audit::EXIT_OK);
+        for target in &TARGETS {
+            assert!(
+                out.contains(&format!("{} prefix_len=none\n", target.profile.target)),
+                "{out}"
+            );
+        }
+        let name = "exp_marshal_e2e_standard_app_cert_mock_twins";
+        let dir = corpus("batch", &batch());
+        let path = dir.to_str().unwrap();
+        let (code, out) = run(&[
+            "--target",
+            name,
+            "--corpus",
+            path,
+            "--mode",
+            "decode",
+            "--json",
+            "--check-gate",
+        ]);
+        assert_eq!(code, audit::EXIT_OK, "{out}");
+        assert!(
+            out.starts_with(&format!("{{\"target\":\"{name}\",\"runs\":{BATCH},")),
+            "{out}"
+        );
+        assert!(out.contains(",\"short_pct\":null,"), "{out}");
+        assert!(out.ends_with(",\"missing\":[]}\n"), "{out}");
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = corpus("byte", &[vec![0]]);
+        let (code, out) = run(&[
+            "--target",
+            name,
+            "--corpus",
+            dir.to_str().unwrap(),
+            "--check-gate",
+        ]);
+        assert_eq!(code, audit::EXIT_GATE);
+        assert!(out.contains("short inputs: n/a\n"), "{out}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The labels a runner records before its run are those decode mode
+    /// records, on a 1-byte input of the standard disrupter target.
+    #[test]
+    fn execute_mode_records_the_decode_labels() {
+        let target = target("exp_marshal_e2e_standard_deferred_cert_mock_disrupter");
+        let (decoded, _) = audit::run_one(target, audit::Mode::Decode, &[0]);
+        let (executed, _) = audit::run_one(target, audit::Mode::Execute, &[0]);
+        for label in decoded.keys() {
+            assert!(executed.contains_key(label), "{label}: {executed:?}");
+        }
+        assert!(
+            executed.contains_key(oracle::SAFETY_MEASURED),
+            "{executed:?}"
+        );
+    }
+}

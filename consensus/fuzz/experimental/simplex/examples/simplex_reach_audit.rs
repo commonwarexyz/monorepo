@@ -1,0 +1,17 @@
+//! Audits a Simplex fuzz corpus offline: decodes each input, or runs it with
+//! `--mode execute`, and checks the activation labels the corpus reached
+//! against its target's required labels (`--list-targets`).
+//!
+//! ```text
+//! cargo run --release -p commonware-consensus-fuzz-simplex --example simplex_reach_audit -- \
+//!     --target <name> --corpus <dir> [--mode decode|execute] [--limit <N>] [--check-gate] [--json]
+//! ```
+
+#[cfg(feature = "mocks")]
+fn main() -> std::process::ExitCode {
+    use commonware_consensus_fuzz_simplex::reach_audit::TARGETS;
+    commonware_consensus_fuzz_core::reach::audit::main(&TARGETS)
+}
+
+#[cfg(not(feature = "mocks"))]
+fn main() {}
