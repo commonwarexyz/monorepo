@@ -41,8 +41,8 @@ pub type FastInput = FramedInput<catalog::Fast>;
 pub type CampaignInput = FramedInput<catalog::Campaign>;
 
 /// The input of the chaos target: the campaign input, the engine knobs, the
-/// congestion, the heterogeneous settings, the channel cut and the storage
-/// faults.
+/// congestion, the heterogeneous settings, the channel cut, the storage faults
+/// and the fault profile.
 pub type ChaosInput = FramedInput<catalog::Chaos>;
 
 /// The input of the Twins mutator targets.

@@ -12,6 +12,7 @@ pub mod extensions;
 pub mod fault_budget;
 pub mod fault_envelope;
 pub mod fault_log;
+pub mod fault_profile;
 pub mod framing;
 pub mod gray_failure;
 pub mod hetero;
@@ -455,6 +456,7 @@ impl fmt::Debug for FuzzInputDebug<'_> {
             .field("hetero", &format_args!("{}", input.hetero))
             .field("channel_cut", &format_args!("{}", input.channel_cut))
             .field("storage_io", &format_args!("{}", input.storage_io))
+            .field("fault_profile", &format_args!("{}", input.fault_profile))
             .finish()
     }
 }
@@ -465,7 +467,8 @@ impl fmt::Debug for FuzzInputDebug<'_> {
 /// heterogeneous settings are [`hetero::HeteroPlan`]'s `Display`, whose
 /// channel cut is [`channel_cut::ChannelCutPlan`]'s `Display` and whose
 /// storage faults are its storage fault vector
-/// ([`storage_io::StorageIoPlan`]'s `Display`).
+/// ([`storage_io::StorageIoPlan`]'s `Display`) and whose fault profile is
+/// [`fault_profile::FaultProfilePlan`]'s `Display`.
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
@@ -543,6 +546,10 @@ pub struct FuzzInput {
     /// applies them ([`storage_io::StorageIoExt`]); no fault on every input
     /// that does not draw it.
     pub storage_io: storage_io::StorageIoPlan,
+    /// The compound fault profile of a run whose runner applies it
+    /// ([`fault_profile::FaultProfileExt`]); no profile on every input that
+    /// does not draw it.
+    pub fault_profile: fault_profile::FaultProfilePlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -551,7 +558,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard input of the composable format
-/// ([`framing::catalog::Standard`], 20 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 22 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -3893,7 +3900,7 @@ mod tests {
         }
     }
 
-    /// The runtime tape is what follows the 20 extension bytes: empty for the
+    /// The runtime tape is what follows the 22 extension bytes: empty for the
     /// empty input, completed to eight bytes for a short input, the literal
     /// rest capped at [`MAX_RAW_BYTES`] for a long one. A hand-built input with
     /// an empty tape falls back to its raw bytes.
@@ -3904,7 +3911,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 20);
+        assert_eq!(prefix, 22);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes

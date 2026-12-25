@@ -49,8 +49,12 @@ use commonware_consensus_fuzz_core::{
     channel_cut::{self, Channel, ChannelCutGate, ChannelCutPlan},
     clog,
     congestion::{self, CongestionPlan},
-    continuation, default_link, degraded_link, disrupter, fault_log, fuzz_runtime_timeout,
-    gray_failure,
+    continuation, default_link, degraded_link, disrupter,
+    fault_budget::{self, Fault, FaultBudget},
+    fault_log,
+    fault_profile::{self, Admission, Admitted, Outer, ProfileRunner},
+    fuzz_runtime_timeout,
+    gray_failure::{self, GrayController},
     hetero::WindowScale,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
@@ -253,8 +257,8 @@ pub(crate) fn quiet_run(input: &FuzzInput, trusted: bool) -> bool {
 /// aggressive knob or heterogeneous settings ([`FuzzInput::window_scale`]), one
 /// lookahead for every honest engine under the effective term length
 /// `term_length` ([`FuzzInput::honest_lookaheads_agree`]), no congestion
-/// ([`CongestionPlan::is_mild`]) and no channel cut
-/// ([`ChannelCutPlan::is_mild`]).
+/// ([`CongestionPlan::is_mild`]), no channel cut ([`ChannelCutPlan::is_mild`])
+/// and no fault profile ([`fault_profile::FaultProfilePlan::is_mild`]).
 fn checked_as_quiet(input: &FuzzInput, trusted: bool, term_length: TermLength) -> bool {
     quiet_run(input, trusted)
         && !clog::clogged_run()
@@ -265,6 +269,7 @@ fn checked_as_quiet(input: &FuzzInput, trusted: bool, term_length: TermLength) -
         && input.honest_lookaheads_agree(term_length)
         && input.congestion.is_mild()
         && input.channel_cut.is_mild()
+        && input.fault_profile.is_mild()
 }
 
 /// Whether the two highest-index validators certify slowly: a quiet run
@@ -276,11 +281,13 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 /// Whether a run must make progress: a valid configuration, no withheld
 /// block, no aggressive knob or heterogeneous settings
 /// ([`FuzzInput::window_scale`]), no congestion that outlasts GST
-/// ([`CongestionPlan::is_liveness_safe`]) and no channel cut that outlasts
-/// GST ([`ChannelCutPlan::is_liveness_safe`]). A run without a network fault must
-/// finalize `required_containers`; a run with one must make progress after its
-/// GST (see [`fault_schedule`] and [`end_fault_phase`]; Ghost: [`gst_of`] and
-/// [`reach_gst`]). The progress windows stretch with the slowest engine ([`FuzzInput::window_scale`]).
+/// ([`CongestionPlan::is_liveness_safe`]), no channel cut that outlasts GST
+/// ([`ChannelCutPlan::is_liveness_safe`]) and no fault profile that does
+/// ([`fault_profile::FaultProfilePlan::is_liveness_safe`]). A run without a
+/// network fault must finalize `required_containers`; a run with one must make
+/// progress after its GST (see [`fault_schedule`] and [`end_fault_phase`];
+/// Ghost: [`gst_of`] and [`reach_gst`]). The progress windows stretch with the
+/// slowest engine ([`FuzzInput::window_scale`]).
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
     input.configuration.is_valid()
         && matches!(input.block_filter, BlockFilterChoice::None)
@@ -288,6 +295,7 @@ fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
         && input.hetero.is_liveness_safe()
         && input.congestion.is_liveness_safe()
         && input.channel_cut.is_liveness_safe()
+        && input.fault_profile.is_liveness_safe()
 }
 
 /// Mixed into every byte of the GST stream, so that it differs from the
@@ -406,8 +414,10 @@ impl FaultSchedule {
 /// Whether a run has a network fault: a cut (a static or adaptive partition),
 /// degraded links ([`FuzzInput::degraded_links_active`]), an armed clog plan
 /// ([`clog::armed`]), an armed slow plan ([`slow::armed`]), bandwidth limits
-/// ([`CongestionPlan::has_bandwidth_fault`]) or a channel cut
-/// ([`ChannelCutPlan::is_active`]). Unclog bursts alone are none.
+/// ([`CongestionPlan::has_bandwidth_fault`]), a channel cut
+/// ([`ChannelCutPlan::is_active`]) or a fault profile
+/// ([`fault_profile::FaultProfilePlan::is_active`]). Unclog bursts alone are
+/// none.
 fn has_network_fault(input: &FuzzInput) -> bool {
     !input.partition.is_connected()
         || input.degraded_links_active()
@@ -415,6 +425,7 @@ fn has_network_fault(input: &FuzzInput) -> bool {
         || slow::armed()
         || input.congestion.has_bandwidth_fault()
         || input.channel_cut.is_active()
+        || input.fault_profile.is_active()
 }
 
 /// How many views the lead-in of a run on the tape `tape` waits to see
@@ -489,8 +500,8 @@ fn progress_gap_bound(faults: u32, stall: Duration) -> Duration {
 /// leaders cycle through the participants ([`simplex::Simplex::CYCLIC_LEADERS`]), so a
 /// Byzantine participant leads one term per cycle, and the timing is the one it
 /// assumes: `default_timing` (no continuation, the default engines), every
-/// honest application certifying, and no clog or slow link leaving a backlog past
-/// the heal.
+/// honest application certifying, and no backlog past the heal
+/// ([`backlog_free`]).
 fn gaps_checked<P: simplex::Simplex>(
     default_timing: bool,
     certify: CertifyChoice,
@@ -498,9 +509,15 @@ fn gaps_checked<P: simplex::Simplex>(
     (P::CYCLIC_LEADERS
         && default_timing
         && matches!(certify, CertifyChoice::Always)
-        && !clog::clogged_run()
-        && !slow::slowed_run())
+        && backlog_free())
     .then(Advances::default)
+}
+
+/// Whether the run has no clog, slow link or gray failure, each of which leaves
+/// a backlog past its heal: held messages drained one per poll, and a pair's
+/// link queue behind its last slow or gray arrival.
+fn backlog_free() -> bool {
+    !clog::clogged_run() && !slow::slowed_run() && gray_failure::armed().is_none()
 }
 
 /// Judges the advances of `gaps` ([`gaps_checked`]) inside the window of
@@ -677,7 +694,7 @@ where
 
 /// The network faults of a run with a [`FaultSchedule`] from their onset to GST
 /// ([`start_fault_phase`], [`end_fault_phase`]).
-pub(crate) struct FaultPhase<K> {
+pub(crate) struct FaultPhase<K: Array> {
     /// The run's GST.
     gst: SystemTime,
     /// The scheduler of an adaptive cut, if it runs.
@@ -694,6 +711,8 @@ pub(crate) struct FaultPhase<K> {
     /// The gate of the run's channel cut when the cut is temporary: the heal
     /// heals it ([`ChannelCutGate::heal`]).
     channel_cut: Option<Arc<ChannelCutGate<K>>>,
+    /// The gray failure of the run's fault profile, if it has one.
+    gray: Option<GrayController<K>>,
 }
 
 /// The longest a message sent before the heal can take to cross its link: the
@@ -763,11 +782,17 @@ async fn wait_lead_in<K, R>(
 /// 6. the channel cut: `channel_cut`, the run's gate, is activated
 ///    ([`ChannelCutGate::activate`]), a temporary one until GST
 ///    ([`ChannelCutGate::activate_until`]);
-/// 7. the scheduler of an adaptive cut, over `baseline`, last: until then
-///    nothing but this function changes a link, so the links that steps 2
-///    and 3 install are the ones the cut of step 1 leaves.
+/// 7. the gray failure of the run's fault profile ([`fault_profile::armed`]),
+///    on the victim's pairs the cut leaves linked, over their slow and
+///    degraded links ([`GrayController::arm_with_degraded`]), now or once a
+///    reporter reaches its progress, by half the fault phase at the latest
+///    ([`gray::start_after_progress`]);
+/// 8. the scheduler of an adaptive cut, over `baseline`, last: until then
+///    nothing but this function changes a link, so the links that steps 2, 3
+///    and 7 install are the ones the cut of step 1 leaves. A cut it changes
+///    keeps the gray failure on the pairs it links ([`slow::install`]).
 ///
-/// GST is `fault_duration` after the onset. Steps 1 to 3 and 5 await the
+/// GST is `fault_duration` after the onset. Steps 1 to 3, 5 and 7 await the
 /// network, so they take time; the spells and the clogs still count their
 /// times from the onset, so each ends by GST.
 #[allow(clippy::too_many_arguments)]
@@ -854,6 +879,33 @@ where
     } else if input.channel_cut.is_active() {
         channel_cut.activate();
     }
+    let mut gray = None;
+    let degraded = input
+        .degraded_links_active()
+        .then(|| (input.degraded_victim, degraded_link()));
+    if fault_profile::armed().is_some_and(|armed| armed.gray.is_some()) {
+        gray = GrayController::arm_with_degraded(
+            context,
+            oracle,
+            participants,
+            &default_link(),
+            degraded.clone(),
+        )
+        .await;
+    }
+    if let Some(controller) = gray.as_mut() {
+        // A plan that waits for progress starts by half the fault phase, so a
+        // cut that stops progress still meets the gray failure before GST.
+        let deadline = onset + schedule.fault_duration / 2;
+        gray::start_after_progress(context, controller, reporters, Some(deadline)).await;
+    }
+    let in_flight = gray.as_ref().map_or(in_flight, |controller| {
+        std::iter::once(default_link())
+            .chain(degraded.map(|(_, link)| link))
+            .filter_map(|base| controller.plan().link(&base))
+            .map(|link| longest_latency(&slow::slowest(&link)))
+            .fold(in_flight, Duration::max)
+    });
     let scheduler = spawn_network_fault_scheduler_over::<P, _>(
         context,
         oracle,
@@ -872,7 +924,8 @@ where
             && !clog::armed()
             && !slow::armed()
             && !input.congestion.has_bandwidth_fault()
-            && !input.channel_cut.is_active(),
+            && !input.channel_cut.is_active()
+            && gray.is_none(),
         scheduler,
         in_flight,
         congestion: input.congestion,
@@ -880,6 +933,7 @@ where
             .channel_cut
             .is_temporary()
             .then(|| channel_cut.clone()),
+        gray,
     }
 }
 
@@ -906,6 +960,12 @@ where
 /// The heal installs each baseline edge's healthy link, a degraded or slow edge
 /// included, whatever `liveness` says; `liveness` decides only whether the heal
 /// opens the measured window of an armed fault budget ([`HealMode`]).
+///
+/// The gray failure of a fault profile that lifts its faults before GST
+/// ([`fault_profile::FaultProfilePlan::heals_before_gst`]) heals first
+/// ([`GrayController::heal`]), and the budget records it, so the budget's heal
+/// barrier finds every family healed. That of a persistent profile outlasts the
+/// heal: its pairs are degraded again after it ([`GrayController::degrade`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn end_fault_phase<K, R>(
     context: &deterministic::Context,
@@ -929,6 +989,7 @@ where
         in_flight,
         congestion,
         channel_cut,
+        mut gray,
     } = phase;
     let at = match scheduler {
         Some(mut scheduler) if early_heal => {
@@ -966,12 +1027,26 @@ where
     } else {
         HealMode::SafetyOnly
     };
+    let persistent = fault_profile::armed().is_some_and(|armed| !armed.plan.heals_before_gst());
+    if let Some(controller) = gray.as_mut().filter(|_| !persistent) {
+        controller.heal(context).await;
+        #[cfg(test)]
+        let recorded = !tests::UNHEALED_GRAY.get();
+        #[cfg(not(test))]
+        let recorded = true;
+        if recorded {
+            fault_budget::healed(controller.plan().victim, Fault::Gray);
+        }
+    }
     // Lifted first, so what the limits held arrives within its link's latency
     // and the heal's barrier finds the congestion healed.
     if congestion.is_temporary() {
         congestion::clear(oracle, participants).await;
     }
     progress::heal(oracle, participants, baseline, mode).await;
+    if let Some(controller) = gray.as_ref().filter(|_| persistent) {
+        controller.degrade(context).await;
+    }
     if liveness {
         let honest: Vec<K> = reporters.iter().map(|(key, _)| key.clone()).collect();
         await_pre_heal_messages(context, &honest, in_flight).await;
@@ -2218,7 +2293,78 @@ pub(crate) fn arm_per_node_handoff<K: AsRef<[u8]>>(
     )
 }
 
+/// The families that the fault profile of a Standard run of `input` arms on
+/// `runner`'s table ([`fault_profile::admit`]), and the fault budget that
+/// admits them, which [`fault_profile::run`] arms. Every family lifts its
+/// temporary faults by the run's GST ([`gst_after`], counted from the onset of
+/// its fault phase), and the budget checks safety only unless the run must make
+/// progress ([`should_bound_standard_liveness`]). When an outer wrapper armed a
+/// budget (the compound target's), the profile's requests go to it and no
+/// budget is returned. An admitted cut becomes the run's static partition. A
+/// trusted continuation (`trusted`) and a run without an active profile arm
+/// nothing.
+fn admit_profile(
+    input: &mut FuzzInput,
+    trusted: bool,
+    runner: ProfileRunner,
+) -> (Admitted, Option<FaultBudget>) {
+    if trusted || !input.fault_profile.is_active() {
+        return (Admitted::default(), None);
+    }
+    let plan = input.fault_profile.on(runner);
+    let n = input.configuration.n as usize;
+    let faults = input.configuration.faults as usize;
+    let gst = gst_after(input.runtime_tape());
+    let liveness = should_bound_standard_liveness(input);
+    let admission = Admission {
+        tape: input.runtime_tape(),
+        n,
+        faults,
+        target: input.required_containers,
+        gst,
+        connected: input.partition.is_connected(),
+        outer: Outer::armed(),
+    };
+    let (admitted, budget) = if fault_budget::armed() {
+        let admitted = fault_profile::admit(plan, &admission, fault_budget::request);
+        (admitted, None)
+    } else {
+        let mut budget = fault_profile::prepare_budget(n, faults, gst, liveness);
+        let admitted = fault_profile::admit(plan, &admission, |node, fault, lifetime| {
+            budget.request(node, fault, lifetime)
+        });
+        (admitted, Some(budget))
+    };
+    if let Some(cut) = admitted.cut {
+        input.partition = Partition::Static(cut);
+    }
+    (admitted, budget)
+}
+
+/// Runs [`run_standard_once_armed`] under the fault profile of `input`
+/// ([`admit_profile`] on [`ProfileRunner::Standard`]).
 fn run_standard_once<P: simplex::Simplex>(
+    mut input: FuzzInput,
+    state_coverage: bool,
+    collect_audit: bool,
+    happens_before: bool,
+    warn_dispatch: Option<Dispatch>,
+    hook: Option<continuation::Hook<P>>,
+) -> Option<RunAudit> {
+    let (admitted, budget) = admit_profile(&mut input, hook.is_some(), ProfileRunner::Standard);
+    fault_profile::run(admitted, budget, move || {
+        run_standard_once_armed::<P>(
+            input,
+            state_coverage,
+            collect_audit,
+            happens_before,
+            warn_dispatch,
+            hook,
+        )
+    })
+}
+
+fn run_standard_once_armed<P: simplex::Simplex>(
     mut input: FuzzInput,
     state_coverage: bool,
     collect_audit: bool,
@@ -2298,8 +2444,10 @@ fn run_standard_once<P: simplex::Simplex>(
         }
 
         // A gray-failure plan degrades its victim from here, before the engines
-        // start, unless it waits for progress (see [`gray`]).
-        let mut gray = if runner.is_none() {
+        // start, unless it waits for progress (see [`gray`]). That of a fault
+        // profile starts with the fault phase instead ([`start_fault_phase`]).
+        let profile_gray = fault_profile::armed().is_some_and(|armed| armed.gray.is_some());
+        let mut gray = if runner.is_none() && !profile_gray {
             gray_failure::GrayController::arm(&context, &oracle, &participants, &default_link())
                 .await
         } else {
@@ -2524,10 +2672,9 @@ fn run_standard_once<P: simplex::Simplex>(
         )
         .await;
         // The sync point of a run whose honest applications always certify. A
-        // quiet run has none: its own check judges
-        // every term. Clogs and slow links leave backlogs past their heal (held
-        // messages drained one per poll, a pair's link queue behind its last slow
-        // arrival), so those runs have none either.
+        // quiet run has none: its own check judges every term. Clogs, slow links
+        // and gray failures leave backlogs past their heal ([`backlog_free`]), so
+        // those runs have none either.
         let mut honest_terms_after = None;
         if let (Some(controller), Some(target)) = (gray.as_mut(), target) {
             gray::phases(
@@ -2589,8 +2736,7 @@ fn run_standard_once<P: simplex::Simplex>(
             // for every engine (see `FuzzInput::honest_lookaheads_agree`).
             if !quiet
                 && config.faults == 0
-                && !clog::clogged_run()
-                && !slow::slowed_run()
+                && backlog_free()
                 && matches!(input.certify, CertifyChoice::Always)
                 && input.honest_lookaheads_agree(term_length)
             {
@@ -2799,7 +2945,8 @@ impl NotarizeOmission {
 
 /// Forces the fields [`fuzz_audit_notarize_omission`] runs with: four correct
 /// nodes on a connected network, single-view terms, at least four containers,
-/// and certification and reporting as the omission model expects.
+/// certification and reporting as the omission model expects, and no fault
+/// profile, which the omission target does not take.
 fn force_notarize_omission(input: &mut FuzzInput) {
     input.configuration = N4F0C4;
     input.partition = Partition::Connected;
@@ -2809,6 +2956,7 @@ fn force_notarize_omission(input: &mut FuzzInput) {
     input.term_length = TermLength::ONE;
     input.certify = CertifyChoice::Always;
     input.reporting = ReporterWiring::Solo;
+    input.fault_profile = fault_profile::FaultProfilePlan::OFF;
 }
 
 /// The node that omits: the first raw byte modulo the node count, node 0 without one.
@@ -2856,7 +3004,21 @@ fn run_audited_standard_once<P: simplex::Simplex>(input: FuzzInput) -> (bool, bo
 /// This path exists only for the dedicated Standard audit fuzz targets. The
 /// shared [`run_standard_once`] path continues to use the consensus mock
 /// reporter and application automaton directly.
+///
+/// The run takes the fault profile of `input` ([`admit_profile`] on
+/// [`ProfileRunner::N7Audit`], whose table is the Standard runner's).
 fn run_audited_standard_once_with<P: simplex::Simplex>(
+    mut input: FuzzInput,
+    notarize_omission: Option<NotarizeOmission>,
+    hook: Option<continuation::Hook<P>>,
+) -> AuditRun {
+    let (admitted, budget) = admit_profile(&mut input, hook.is_some(), ProfileRunner::N7Audit);
+    fault_profile::run(admitted, budget, move || {
+        run_audited_standard_once_armed::<P>(input, notarize_omission, hook)
+    })
+}
+
+fn run_audited_standard_once_armed<P: simplex::Simplex>(
     mut input: FuzzInput,
     notarize_omission: Option<NotarizeOmission>,
     hook: Option<continuation::Hook<P>>,
@@ -3125,8 +3287,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         )
         .await;
         // The sync point of a run whose honest applications always certify and
-        // whose honest nodes receive every message, with no clog or slow link
-        // backlog past the heal.
+        // whose honest nodes receive every message, with no backlog past the
+        // heal ([`backlog_free`]).
         let mut honest_terms_after = None;
         if let Some(target) = target {
             #[cfg(test)]
@@ -3167,8 +3329,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             reach::record(reach::labels::oracle::LIVENESS_CHECKED);
             if notarize_omission.is_none()
                 && config.faults == 0
-                && !clog::clogged_run()
-                && !slow::slowed_run()
+                && backlog_free()
                 && matches!(input.certify, CertifyChoice::Always)
                 && input.honest_lookaheads_agree(term_length)
             {
@@ -5135,6 +5296,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let hetero = input.hetero;
     let channel_cut = input.channel_cut;
     let storage_io = input.storage_io;
+    let fault_profile = input.fault_profile;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -5186,7 +5348,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
         }
         Err(payload) => {
             println!(
-                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {storage_io}"
+                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {storage_io} {fault_profile}"
             );
             // The ByzzFuzz decision log is dumped by the panic hook
             // installed in `install_byzzfuzz_panic_hook` (fires during the
@@ -5256,6 +5418,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     let congestion = input.congestion;
     let hetero = input.hetero;
     let channel_cut = input.channel_cut;
+    let fault_profile = input.fault_profile;
     let run_result = clog::with_burst_release(congestion.unclog_burst(), || {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let (_, rejected) = with_fault_summary(|| run_audited_standard_once::<P>(input));
@@ -5267,7 +5430,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     });
     if let Err(payload) = run_result {
         println!(
-            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
+            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {fault_profile}"
         );
         panic::resume_unwind(payload);
     }
@@ -5394,6 +5557,11 @@ mod tests {
         /// connected run's wait, on this thread unreachable, as a run that
         /// cannot progress.
         pub(super) static UNREACHABLE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Keeps the fault budget of each later run on this thread from
+        /// hearing that the gray failure of its fault profile healed, as a run
+        /// that leaves the gray failure past its heal barrier.
+        pub(super) static UNHEALED_GRAY: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
         /// Sets the views the lead-in of each later run on this thread waits
         /// for, in place of its draw.
@@ -5754,6 +5922,8 @@ mod tests {
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         }
     }
 
@@ -6071,8 +6241,9 @@ mod tests {
     /// plan's tag), and no tag (the inner decoder and the runtime tape).
     #[test]
     fn stream_tags_are_pairwise_distinct() {
-        use commonware_consensus_fuzz_core::fault_envelope::{
-            AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG,
+        use commonware_consensus_fuzz_core::{
+            fault_envelope::{AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
+            fault_profile::{FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG, FP_SLOW_TAG},
         };
         // The tag of the marshal crash plan, which this crate cannot name.
         const CRASH_PLAN_TAG: u8 = 0xc5;
@@ -6100,6 +6271,13 @@ mod tests {
             simplex::STALL_TAG,
             sizes::SIZES_TAG,
             disrupter::PLAN_TAG,
+            FP_CLOG_TAG,
+            FP_SLOW_TAG,
+            FP_GRAY_TAG,
+            FP_ROLLBACK_TAG,
+            FP_CUT_TAG,
+            FP_CLOG_TAG ^ clog::PLAN_TAG,
+            FP_SLOW_TAG ^ slow::PLAN_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
@@ -6707,6 +6885,7 @@ mod tests {
                     in_flight,
                     congestion,
                     channel_cut: None,
+                    gray: None,
                 };
                 deafen.store(true, Ordering::Relaxed);
                 let healed = AtomicBool::new(false);
@@ -7864,6 +8043,19 @@ mod tests {
         }
     }
 
+    /// The input of a fault profile test: four required containers, one
+    /// Byzantine participant, a connected network and `profile` with salt
+    /// `salt`.
+    fn profiled_input(profile: fault_profile::Profile, salt: u8) -> FuzzInput {
+        FuzzInput {
+            fault_profile: fault_profile::FaultProfilePlan {
+                profile,
+                seed_salt: salt,
+            },
+            ..test_input(SEED, 4, TermLength::ONE)
+        }
+    }
+
     /// A temporary cut gives a connected run a fault phase, keeps its progress
     /// check and turns its quiet check off.
     fn assert_temporary_cut_checks(input: &FuzzInput) {
@@ -8032,6 +8224,202 @@ mod tests {
         assert_temporary_cut_checks(&input);
         let (valid, _) = run_audited_standard_once::<simplex::SimplexCertificateMock>(input);
         assert!(valid);
+    }
+
+    /// A profile's families reach a Standard run: the gray failure lands on an
+    /// honest validator, an admitted cut becomes the run's static partition,
+    /// the run gets a fault phase and keeps its liveness check, and it is not
+    /// checked as quiet; a trusted continuation and a mild profile arm nothing.
+    #[test]
+    fn a_profile_arms_its_families_on_a_standard_run() {
+        use fault_profile::{FaultFamily, Profile};
+        for (profile, families) in [
+            (
+                Profile::GrayAndClog,
+                &[FaultFamily::Clog, FaultFamily::GrayFailure][..],
+            ),
+            (
+                Profile::GrayClogSlow,
+                &[
+                    FaultFamily::Clog,
+                    FaultFamily::Slow,
+                    FaultFamily::GrayFailure,
+                ][..],
+            ),
+            (
+                Profile::GrayAndCut,
+                &[FaultFamily::GrayFailure, FaultFamily::Cut][..],
+            ),
+            (
+                Profile::TornCrashAndGray,
+                &[FaultFamily::Clog, FaultFamily::GrayFailure][..],
+            ),
+        ] {
+            let mut input = profiled_input(profile, 7);
+            let (admitted, budget) = admit_profile(&mut input, false, ProfileRunner::Standard);
+            assert_eq!(admitted.families(), families, "{profile:?}");
+            assert!(budget.is_some());
+            let victim = admitted.gray.expect("a gray failure").victim;
+            assert!((1..4).contains(&victim), "{profile:?}: victim {victim}");
+            assert_eq!(
+                input.partition,
+                admitted.cut.map_or(Partition::Connected, Partition::Static)
+            );
+            assert!(has_network_fault(&input) && should_bound_standard_liveness(&input));
+            assert!(!checked_as_quiet(&input, false, input.term_length));
+        }
+        let mut input = profiled_input(Profile::GrayAndClog, 7);
+        assert!(
+            admit_profile(&mut input, true, ProfileRunner::Standard)
+                .0
+                .is_empty()
+        );
+        let mut input = profiled_input(Profile::None, 7);
+        assert!(
+            admit_profile(&mut input, false, ProfileRunner::Standard)
+                .0
+                .is_empty()
+        );
+    }
+
+    /// Standard runs under a two- and a three-family profile pass every check.
+    #[test]
+    fn gray_and_clog_profiles_pass_every_check() {
+        for profile in [
+            fault_profile::Profile::GrayAndClog,
+            fault_profile::Profile::GrayClogSlow,
+        ] {
+            standard(profiled_input(profile, 3));
+        }
+    }
+
+    /// Profiles compose with the committee sizes and the other axes of the
+    /// Standard tuple: Standard runs of five and six nodes under a two- and a
+    /// three-family profile, a profile with a temporary channel cut and one
+    /// with liveness-safe heterogeneous settings pass every check, progress
+    /// included; a persistent channel cut makes a profile run safety-only.
+    #[test]
+    fn profiles_compose_with_committee_sizes_channel_cuts_and_hetero_settings() {
+        use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, Pattern, TIMERS};
+        use fault_profile::Profile;
+        for configuration in [N5F1C4, N6F1C5] {
+            for profile in [Profile::GrayAndClog, Profile::GrayClogSlow] {
+                let input = FuzzInput {
+                    configuration,
+                    ..profiled_input(profile, 3)
+                };
+                assert!(should_bound_standard_liveness(&input), "{profile:?}");
+                standard(input);
+            }
+        }
+        let temporary = channel_cut_of(
+            ChannelCutMode::Temporary,
+            ChannelMask::PENDING,
+            Direction::Outbound,
+            Scope::SingleHonest,
+        );
+        let cut = FuzzInput {
+            channel_cut: temporary,
+            ..profiled_input(Profile::GrayAndClog, 3)
+        };
+        assert!(should_bound_standard_liveness(&cut));
+        standard(cut);
+        let hetero = FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::SplitHalf, 0),
+            ..profiled_input(Profile::GrayClogSlow, 3)
+        };
+        assert!(should_bound_standard_liveness(&hetero));
+        standard(hetero);
+        let persistent = FuzzInput {
+            channel_cut: ChannelCutPlan {
+                mode: ChannelCutMode::Persistent,
+                ..temporary
+            },
+            ..profiled_input(Profile::GrayAndClog, 3)
+        };
+        assert!(!should_bound_standard_liveness(&persistent));
+        standard(persistent);
+    }
+
+    /// The omission target takes no fault profile: its forced input clears an
+    /// active one, and the target runs that input without a panic.
+    #[test]
+    fn the_notarize_omission_target_clears_a_fault_profile() {
+        let mut input = profiled_input(fault_profile::Profile::GrayAndClog, 3);
+        assert!(input.fault_profile.is_active());
+        force_notarize_omission(&mut input);
+        assert!(input.fault_profile.is_mild());
+        fuzz_audit_notarize_omission::<simplex::SimplexCertificateMock>(profiled_input(
+            fault_profile::Profile::PersistentGrayAndClog,
+            3,
+        ));
+    }
+
+    /// A Standard run under a gray failure with a cut, which becomes the run's
+    /// static partition, passes every check and replays exactly.
+    #[test]
+    fn a_gray_and_cut_profile_passes_every_check() {
+        let input = profiled_input(fault_profile::Profile::GrayAndCut, 3);
+        let first = fault_summary_of(|| standard(input.clone()));
+        assert_eq!(first, fault_summary_of(|| standard(input)));
+    }
+
+    /// The control of the backlog gate: a run under a profile's gray failure
+    /// checks neither progress gaps nor honest terms ([`backlog_free`]), and
+    /// the same run without it checks progress gaps.
+    #[test]
+    fn a_gray_failure_turns_off_the_backlog_checks() {
+        let mut input = profiled_input(fault_profile::Profile::GrayAndClog, 7);
+        let (admitted, _) = admit_profile(&mut input, false, ProfileRunner::Standard);
+        let gray = admitted.gray.expect("a gray failure");
+        let checked = || gaps_checked::<SimplexCertificateMock>(true, CertifyChoice::Always);
+        assert!(backlog_free() && checked().is_some());
+        gray_failure::run(gray, || {
+            assert!(!backlog_free() && checked().is_none());
+        });
+    }
+
+    /// The persistent profile outlasts GST, so its run checks safety only: it
+    /// finishes, also without progress.
+    #[test]
+    fn a_persistent_gray_failure_checks_safety_only() {
+        let input = profiled_input(fault_profile::Profile::PersistentGrayAndClog, 3);
+        assert!(has_network_fault(&input) && !should_bound_standard_liveness(&input));
+        standard(input.clone());
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(input)));
+        UNREACHABLE.set(false);
+        assert!(result.is_ok(), "a persistent profile checks safety only");
+    }
+
+    /// The post-GST progress check covers a profile run: a run under a gray
+    /// failure and clogs that cannot progress fails with the named failure.
+    #[test]
+    fn a_profile_run_without_progress_after_gst_names_its_failure() {
+        let input = profiled_input(fault_profile::Profile::GrayAndClog, 3);
+        let message = panic_without_progress_after_gst(|| standard(input));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+    }
+
+    /// The heal barrier covers a profile's gray failure: a run whose budget
+    /// does not hear that the gray failure healed fails at the barrier.
+    #[test]
+    fn an_unhealed_gray_failure_fails_at_the_heal_barrier() {
+        let input = profiled_input(fault_profile::Profile::GrayAndClog, 3);
+        UNHEALED_GRAY.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| standard(input)));
+        UNHEALED_GRAY.set(false);
+        let payload = result.expect_err("an unhealed gray failure must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("fault budget: validator")
+                && message.ends_with("still gray at the heal barrier"),
+            "{message}"
+        );
     }
 
     /// A live control of the honest-block check of the standard driver, end to
@@ -9314,6 +9702,8 @@ mod tests {
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
     }
@@ -9708,6 +10098,8 @@ mod tests {
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         }
     }
 

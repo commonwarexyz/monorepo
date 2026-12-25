@@ -31,6 +31,22 @@
 //! heterogeneous settings ([`FuzzInput::hetero`]) give the engines different
 //! static decisions, which the checks read per engine.
 //!
+//! The input's fault profile ([`fault_profile`]) arms, under a fault budget
+//! of its own, the clogs, slow links, gray failure, static cut and rollback it
+//! admits on the Chaos table ([`ProfileRunner::Chaos`]); its torn crashes are
+//! the episode's own. The network builder applies the clogs, the slow links and
+//! the cut, and the slow spells start once it has ([`slow::spells`]); the gray
+//! failure starts with the episode ([`GrayController`]); a rollback runs once,
+//! before the first step and so before any drawn crash or storage fault
+//! ([`rollback_stage`]). The finishing phase heals the gray failure and records
+//! every crash healed, then heals the network to the full mesh
+//! ([`progress::heal`]), which opens the budget's measured window when the
+//! episode checks liveness. A persistent gray failure is degraded again after
+//! that heal, and its episode checks safety only. A disconnect's reconnect
+//! re-adds only the pairs the static cut links, each with its slow and gray
+//! links ([`slow::link`], [`gray_failure::over`]), so the cut lasts until the
+//! heal.
+//!
 //! The input's congestion ([`congestion`]) puts its bandwidth and backlog
 //! limits on the network once it is set up. Temporary limits are lifted with
 //! the finishing phase's last heals, before the terminal gate; an episode with
@@ -80,6 +96,7 @@ use crate::{
         lifecycle,
         runner::{FinalizationClock, StepBoundary, liveness_target, wait_for_step_boundary},
     },
+    rollback::{STAGE_DEADLINE, finalized, poll_until, reached, sighting, voted},
 };
 use commonware_consensus::{
     Handoff, IndexSubscription as ViewReceiver, Monitor as _,
@@ -90,16 +107,23 @@ use commonware_consensus::{
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    CertifyChoice, Configuration, EngineSettings, FUZZ_LOG_ENV, FuzzInput, ManagedValidator,
+    CertifyChoice, Configuration, EPOCH, EngineSettings, FUZZ_LOG_ENV, FuzzInput, ManagedValidator,
     N4F0C4, PublicKeyOf, bounds, build_validator_with_settings,
     channel_cut::{self, ChannelCutGate, ChannelCutPlan},
-    clog, congestion,
+    clog, congestion, default_link,
+    fault_budget::{self, Fault, FaultBudget},
+    fault_profile::{self, Admission, Admitted, Outer, ProfileRunner},
+    gray_failure::{self, GrayController},
     hetero::WindowScale,
-    journaled_votes, progress, reach,
+    journaled_votes,
+    progress::{self, HealMode},
+    reach,
+    rollback::{self, Controller, RollbackPlan},
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
-    utils::{BaselineTopology, Partition},
+    slow,
+    utils::{BaselineTopology, Partition, SetPartition, longest_latency},
     yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
@@ -161,6 +185,11 @@ fn liveness_window(scale: WindowScale) -> Duration {
     scale.scale_window(CHAOS_LIVENESS_WINDOW)
 }
 
+/// The latest a fault profile's gray failure that waits for progress starts
+/// after the episode begins, so a static cut that stops progress still meets
+/// it before the finishing heal.
+const GRAY_PROGRESS_DEADLINE: Duration = Duration::from_secs(10);
+
 /// When the runtime of an episode of at most `steps` drawn steps under
 /// `scale` times out: [`progress::DEADLINE_MARGIN`] after the longest a
 /// passing episode takes. Every drawn step and every heal the finishing phase
@@ -207,16 +236,25 @@ struct Connectivity<P: Array> {
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,
     link: Link,
+    /// The episode's static cut, which the network builder applied and the
+    /// finishing heal ends: a reconnect re-adds no pair it separates.
+    cut: Option<SetPartition>,
     disconnected: Vec<bool>,
 }
 
 impl<P: Array> Connectivity<P> {
-    fn new(oracle: Oracle<P, deterministic::Context>, participants: Vec<P>, link: Link) -> Self {
+    fn new(
+        oracle: Oracle<P, deterministic::Context>,
+        participants: Vec<P>,
+        link: Link,
+        cut: Option<SetPartition>,
+    ) -> Self {
         let disconnected = vec![false; participants.len()];
         Self {
             oracle,
             participants,
             link,
+            cut,
             disconnected,
         }
     }
@@ -241,14 +279,17 @@ impl<P: Array> Connectivity<P> {
     }
 
     /// Restore both directed edges between `node` and each currently-connected
-    /// peer, then mark it connected. The state is updated only after every add
-    /// lands.
+    /// peer that the static cut leaves linked to it, then mark it connected.
+    /// The state is updated only after every add lands.
     async fn reconnect(&mut self, node: usize) {
         if !self.disconnected[node] {
             return;
         }
         for peer in 0..self.participants.len() {
-            if peer == node || self.disconnected[peer] {
+            if peer == node
+                || self.disconnected[peer]
+                || self.cut.is_some_and(|cut| !cut.connected(node, peer))
+            {
                 continue;
             }
             self.add_edge(node, peer).await;
@@ -277,15 +318,19 @@ impl<P: Array> Connectivity<P> {
         }
     }
 
-    /// Add one directed edge. An absent edge adds cleanly; `LinkExists`
-    /// (already present) is the only tolerated error. Anything else panics.
+    /// Add one directed edge, with the link the run's other faults give it
+    /// now: its slow class and spell ([`slow::link`] of the default link) and a
+    /// gray failure's degradation ([`gray_failure::over`]). An absent edge adds
+    /// cleanly; `LinkExists` (already present) is the only tolerated error.
+    /// Anything else panics.
     async fn add_edge(&self, from: usize, to: usize) {
+        let link = slow::link(from, to, &self.link);
         match self
             .oracle
             .add_link(
                 self.participants[from].clone(),
                 self.participants[to].clone(),
-                self.link.clone(),
+                gray_failure::over(from, to, &link),
             )
             .await
         {
@@ -1102,12 +1147,19 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
 pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _tear = single_node_tear::scope();
-    let steps = CHAOS_EPISODE_STEPS.max(input.required_containers as usize);
+    let steps = episode_steps(&input);
     run_with::<P>(input, steps);
 }
 
+/// The hard step cap of an episode of `input`: [`CHAOS_EPISODE_STEPS`], or its
+/// required containers when more.
+pub(crate) fn episode_steps(input: &FuzzInput) -> usize {
+    CHAOS_EPISODE_STEPS.max(input.required_containers as usize)
+}
+
 /// Pins what every Chaos episode runs, in one runtime or on hosts, whatever the
-/// input decoded: four honest validators, fully connected at setup, every node
+/// input decoded: four honest validators, fully connected at setup unless a
+/// fault profile's cut is admitted next ([`admit_profile`]), every node
 /// certifying, and the channel cut on the three P2P channels
 /// ([`ChannelCutPlan::for_p2p_only`]). The schedule owns every fault, and
 /// certify slack is mandatory because a sampled non-certifier plus one killed
@@ -1130,7 +1182,71 @@ fn run_with<P: Simplex>(
     steps: usize,
 ) -> String {
     pin_input(&mut input);
+    let (admitted, budget) = admit_profile(&mut input, steps);
+    fault_profile::run(admitted, budget, move || run_armed::<P>(input, steps))
+}
 
+/// Whether an episode of `input` checks liveness: its knobs and heterogeneous
+/// settings are liveness-safe ([`FuzzInput::window_scale`]), and its
+/// congestion, channel cut and fault profile all heal before its terminal
+/// gate.
+pub(super) fn checks_liveness(input: &FuzzInput) -> bool {
+    input.window_scale().is_liveness_safe()
+        && input.congestion.is_liveness_safe()
+        && input.channel_cut.is_liveness_safe()
+        && input.fault_profile.is_liveness_safe()
+}
+
+/// The families that the fault profile of a pinned episode of `input` of at
+/// most `steps` steps arms on the Chaos table ([`fault_profile::admit`]), and
+/// the budget that admits them: every temporary fault heals by the runtime
+/// deadline ([`runtime_deadline`]), and the budget checks safety only unless
+/// the episode checks liveness ([`checks_liveness`]). An admitted cut becomes
+/// the episode's static partition, which the network builder applies. Without
+/// an active profile it arms nothing.
+pub(crate) fn admit_profile(
+    input: &mut commonware_consensus_fuzz_core::FuzzInput,
+    steps: usize,
+) -> (Admitted, Option<FaultBudget>) {
+    if !input.fault_profile.is_active() {
+        return (Admitted::default(), None);
+    }
+    let plan = input.fault_profile.on(ProfileRunner::Chaos);
+    let n = input.configuration.n as usize;
+    let gst = runtime_deadline(steps, input.window_scale());
+    let mut budget = fault_profile::prepare_budget(n, 0, gst, checks_liveness(input));
+    let admission = Admission {
+        tape: input.runtime_tape(),
+        n,
+        faults: 0,
+        target: input.required_containers,
+        gst,
+        connected: input.partition.is_connected(),
+        outer: Outer::armed(),
+    };
+    let admitted = fault_profile::admit(plan, &admission, |node, fault, lifetime| {
+        budget.request(node, fault, lifetime)
+    });
+    if let Some(cut) = admitted.cut {
+        input.partition = Partition::Static(cut);
+    }
+    (admitted, Some(budget))
+}
+
+/// The longest the rollback of `plan` adds to an episode ([`rollback_stage`]):
+/// the trigger wait, the wait for `L`'s vote and the wait for the others'
+/// progress, each at most [`STAGE_DEADLINE`], the plan's stage delay and
+/// downtime, and a crash and a restart.
+fn rollback_extra(plan: &RollbackPlan) -> Duration {
+    STAGE_DEADLINE * 3
+        + plan.stage_delay
+        + plan.down
+        + single_node_tear::UNSYNCED_WAIT
+        + CHAOS_RESTART_DOWNTIME
+}
+
+/// [`run_with`] once the fault profile is armed.
+fn run_armed<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput, steps: usize) -> String {
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
@@ -1138,6 +1254,9 @@ fn run_with<P: Simplex>(
     let mut deadline = runtime_deadline(steps, input.window_scale());
     if faulted {
         deadline += STORAGE_IO_EXTRA;
+    }
+    if let Some(plan) = rollback::armed() {
+        deadline += rollback_extra(&plan);
     }
     let cfg = deterministic::Config::new()
         .with_rng(rng)
@@ -1155,6 +1274,9 @@ fn run_with<P: Simplex>(
         // rebuild through them; the connectivity controller gets its own clone.
         let (mut oracle, participants, schemes, mut registrations) =
             commonware_consensus_fuzz_core::setup_network::<P>(&mut context, &input).await;
+        // The spells of the fault profile's slow links, on the links the
+        // network builder installed (its static cut included).
+        slow::spells(&context, &oracle, &participants);
         congestion::apply(
             &oracle,
             &participants,
@@ -1234,13 +1356,15 @@ fn run_with<P: Simplex>(
 }
 
 /// One chaos episode over the validators `managed`, built and running on a
-/// fully connected network, from the first step to the final checks: the fault
-/// loop, the finishing phase that drains every pending heal, lifts temporary
-/// congestion and heals a temporary channel cut (`channel_cut`, the gate of
-/// the episode's cut, when there is one), the terminal liveness gate (unless a
-/// knob or the heterogeneous settings of `input` are aggressive or its
-/// congestion or channel cut persists), the settle window and the full safety
-/// suite. Kill, Start and
+/// fully connected network (or under the static cut of the fault profile),
+/// from the first step to the final checks: the gray failure and the rollback
+/// of the fault profile, the fault loop, the finishing phase that drains every
+/// pending heal, lifts temporary congestion, heals a temporary channel cut
+/// (`channel_cut`, the gate of the episode's cut, when there is one) and heals
+/// the profile's faults, the terminal liveness gate (unless a knob or the
+/// heterogeneous settings of `input` are aggressive or its congestion, channel
+/// cut or fault profile persists: [`checks_liveness`]), the settle window and
+/// the full safety suite. Kill, Start and
 /// Reload go through `crashes`; everything else, including every check, is
 /// the same for every [`Crashes`] backend. Returns the auditor state.
 #[allow(clippy::too_many_arguments)]
@@ -1266,8 +1390,25 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         oracle.clone(),
         participants.to_vec(),
         commonware_consensus_fuzz_core::default_link(),
+        input.partition.set_partition().copied(),
     );
     let reporters: Vec<ChaosReporter<P>> = managed.iter().map(|m| m.reporter()).collect();
+
+    // The gray failure of the fault profile starts now, or once a node reaches
+    // its progress.
+    let mut gray = None;
+    if fault_profile::armed().is_some_and(|armed| armed.gray.is_some()) {
+        gray = GrayController::arm(context, oracle, participants, &default_link()).await;
+    }
+    if let Some(controller) = gray.as_mut() {
+        let mut watched: Vec<_> = participants
+            .iter()
+            .cloned()
+            .zip(reporters.iter().cloned())
+            .collect();
+        let deadline = context.current() + GRAY_PROGRESS_DEADLINE;
+        crate::gray::start_after_progress(context, controller, &mut watched, Some(deadline)).await;
+    }
 
     // Persistent finalization clock: subscribe ONCE per reporter and keep
     // the monitors so each step drains them synchronously. A durable
@@ -1285,6 +1426,32 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
 
     let mut schedule = Schedule::new(n, quorum);
     let mut stops: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    // The rollback of the fault profile runs before any drawn fault, so no
+    // drawn crash takes `L` first and no storage flip takes a second node
+    // down with it.
+    if let Some(plan) = rollback::armed() {
+        rollback_stage::<P, C>(
+            context,
+            oracle,
+            participants,
+            managed,
+            &reporters,
+            relay,
+            input,
+            crashes,
+            plan,
+        )
+        .await;
+        check_overwritable_state::<P>(
+            input.configuration,
+            &reporters,
+            term_length,
+            max_lookahead,
+            input.handoff,
+        );
+        record_stop::<P>(&mut stops, &reporters);
+    }
 
     let finalization_budget = required_containers as usize;
     let mut observed_finalizations: HashSet<u64> = HashSet::new();
@@ -1370,7 +1537,36 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     if input.congestion.is_temporary() {
         congestion::clear(oracle, participants).await;
     }
-    clog::release_all().await;
+    match fault_profile::armed().filter(|armed| !armed.is_empty()) {
+        Some(armed) => {
+            // The profile's faults heal, and the budget records it, before
+            // the heal opens its measured window: the gray failure, every
+            // crash (the finishing phase restarted each node but a storage
+            // flip's victim, which stays down and which the terminal gate
+            // does not judge), then the network to the full mesh with the
+            // slow links, the cut and the clogs. A persistent gray failure
+            // outlasts the heal.
+            let persistent = !armed.plan.heals_before_gst();
+            if let Some(controller) = gray.as_mut().filter(|_| !persistent) {
+                controller.heal(context).await;
+                fault_budget::healed(controller.plan().victim, Fault::Gray);
+            }
+            for node in 0..n {
+                fault_budget::healed(node, Fault::Crashed);
+            }
+            let mode = if checks_liveness(input) {
+                HealMode::Progress
+            } else {
+                HealMode::SafetyOnly
+            };
+            let mesh = BaselineTopology::full_mesh(n, &default_link());
+            progress::heal(oracle, participants, &mesh, mode).await;
+            if let Some(controller) = gray.as_ref().filter(|_| persistent) {
+                controller.degrade(context).await;
+            }
+        }
+        None => clog::release_all().await,
+    }
 
     let conditions = schedule.conditions();
     assert!(
@@ -1381,12 +1577,11 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     );
 
     // An episode with an aggressive knob, aggressive heterogeneous settings,
-    // persistent congestion or a persistent channel cut checks safety only: it
-    // goes on to the settle window and the safety suite.
+    // persistent congestion, a persistent channel cut or a persistent fault
+    // profile checks safety only: it goes on to the settle window and the
+    // safety suite.
     let scale = input.window_scale();
-    let checked = scale.is_liveness_safe()
-        && input.congestion.is_liveness_safe()
-        && input.channel_cut.is_liveness_safe();
+    let checked = checks_liveness(input);
     if !checked {
         reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
     }
@@ -1401,6 +1596,12 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         let baseline =
             BaselineTopology::full_mesh(n, &commonware_consensus_fuzz_core::default_link());
         let in_flight = longest_in_flight(&baseline, input.degraded_links_active());
+        let in_flight = gray
+            .as_ref()
+            .and_then(|controller| controller.plan().link(&default_link()))
+            .map_or(in_flight, |link| {
+                in_flight.max(longest_latency(&slow::slowest(&link)))
+            });
         #[cfg(test)]
         let _unread = match seams::take(|plant| plant == seams::Plant::UnreadAtFinish) {
             Some(_) => Some(seams::plant_unread(context, oracle, participants).await),
@@ -1539,6 +1740,92 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
     state
 }
 
+/// The rollback of `plan`, once, before the first step of an episode, as the
+/// standalone rollback run stages it ([`crate::rollback`]), with no phase of
+/// its own: the episode's terminal gate judges liveness.
+///
+/// The target and trigger views follow the largest honest lookahead
+/// ([`FuzzInput::max_honest_optimistic_views`]), so no honest leader can
+/// propose the target before the stage begins. When a node reaches the trigger
+/// view ([`rollback::trigger`]) within [`STAGE_DEADLINE`], `L`'s messages to
+/// the others are held or cut ([`Controller::stage`]). Once `L` has voted for its proposal, or
+/// [`STAGE_DEADLINE`] passes, and after the plan's stage delay, `L` crashes
+/// through `crashes` or is kept apart, and `P` meets the others
+/// ([`Controller::supersede`]). Once every node but `L` has finalized past the
+/// target view, or [`STAGE_DEADLINE`] passes, and after the plan's downtime, a
+/// crashed `L` restarts on its storage and every pair opens
+/// ([`Controller::rejoin`]). What the nodes saw goes to
+/// [`rollback::record_sighting`]. An episode whose nodes do not reach the
+/// trigger in time skips the rollback.
+#[allow(clippy::too_many_arguments)]
+async fn rollback_stage<P: Simplex, C: Crashes<P>>(
+    context: &mut deterministic::Context,
+    oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    managed: &mut [ChaosValidator<P>],
+    reporters: &[ChaosReporter<P>],
+    relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+    input: &commonware_consensus_fuzz_core::FuzzInput,
+    crashes: &mut C,
+    plan: RollbackPlan,
+) {
+    let term_length = P::effective_term_length(input.term_length);
+    let lookahead = input.max_honest_optimistic_views(term_length);
+    let leaders = rollback::leaders::<P>(participants, term_length, lookahead, Epoch::new(EPOCH));
+    let (view, roles) = rollback::target(&plan, term_length, lookahead, &leaders);
+    let mut controller = Controller::new(view, roles, oracle, participants, &default_link());
+    let trigger = rollback::trigger(view, lookahead);
+    let deadline = context.current() + STAGE_DEADLINE;
+    if !poll_until(context, deadline, || {
+        reporters
+            .iter()
+            .any(|reporter| reached::<P>(reporter, trigger, term_length))
+    })
+    .await
+    {
+        log::push(format!("rollback skipped: trigger={trigger} not reached"));
+        return;
+    }
+    log::push(format!(
+        "rollback stage: view={view} leader={} peer={}",
+        roles.leader, roles.peer
+    ));
+    controller.stage(context, plan.isolate_peer).await;
+    let leader = participants[roles.leader].clone();
+    let deadline = context.current() + STAGE_DEADLINE;
+    poll_until(context, deadline, || {
+        voted::<P>(&reporters[roles.leader], view, &leader)
+    })
+    .await;
+    context.sleep(plan.stage_delay).await;
+    if plan.crash {
+        crashes.kill(&mut managed[roles.leader], context).await;
+    }
+    controller.supersede(context, !plan.crash).await;
+    let deadline = context.current() + STAGE_DEADLINE;
+    poll_until(context, deadline, || {
+        (0..reporters.len())
+            .filter(|node| *node != roles.leader)
+            .all(|node| finalized::<P>(&reporters[node]) > view.get())
+    })
+    .await;
+    context.sleep(plan.down).await;
+    rollback::record_sighting(sighting::<P>(reporters, participants, view, &roles));
+    if plan.crash {
+        crashes
+            .start(
+                &mut managed[roles.leader],
+                context,
+                oracle,
+                participants,
+                relay,
+                input,
+            )
+            .await;
+    }
+    controller.rejoin(context).await;
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1592,6 +1879,56 @@ pub(super) mod tests {
     };
     use std::num::NonZeroUsize;
 
+    /// A disconnect's reconnect under the episode's static cut re-adds only
+    /// the pairs the cut links: a pair the cut separates stays unlinked, a pair
+    /// it links comes back, and without a cut every pair comes back.
+    #[test]
+    fn a_reconnect_keeps_the_static_cut() {
+        let linked_after = |cut: Option<SetPartition>| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let mut input = <FuzzInput as arbitrary::Arbitrary>::arbitrary_take_rest(
+                    arbitrary::Unstructured::new(&[]),
+                )
+                .unwrap();
+                input.configuration = N4F0C4;
+                input.partition = cut.map_or(Partition::Connected, Partition::Static);
+                let (oracle, participants, _, _channels) =
+                    commonware_consensus_fuzz_core::setup_network::<SimplexCertificateMock>(
+                        &mut context,
+                        &input,
+                    )
+                    .await;
+                let mut net =
+                    Connectivity::new(oracle.clone(), participants.clone(), default_link(), cut);
+                net.disconnect(0).await;
+                net.reconnect(0).await;
+                let mut linked = Vec::new();
+                for peer in 1..participants.len() {
+                    for (from, to) in [(0, peer), (peer, 0)] {
+                        // Adding a link that is there fails with `LinkExists`.
+                        let added = oracle
+                            .add_link(
+                                participants[from].clone(),
+                                participants[to].clone(),
+                                default_link(),
+                            )
+                            .await;
+                        if matches!(added, Err(SimError::LinkExists)) {
+                            linked.push((from, to));
+                        }
+                    }
+                }
+                linked
+            })
+        };
+        let cut = SetPartition::from_blocks(&[0, 0, 1, 1]);
+        assert_eq!(linked_after(Some(cut)), vec![(0, 1), (1, 0)]);
+        assert_eq!(
+            linked_after(None),
+            vec![(0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0)]
+        );
+    }
+
     /// Episode length the ignored integration tests run: short (versus the
     /// production cap) so a full deterministic episode, runtime, schedule, and
     /// safety checks, finishes in seconds.
@@ -1624,6 +1961,8 @@ pub(super) mod tests {
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
             channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
+            ),
         }
     }
 
@@ -2159,6 +2498,132 @@ pub(super) mod tests {
             "{plan}: a replay must take the same decisions"
         );
         first_log
+    }
+
+    /// The input of the fault profile episodes: [`storage_input`] under
+    /// `profile` with salt `salt`.
+    fn profile_input(profile: fault_profile::Profile, salt: u8) -> FuzzInput {
+        let mut input = storage_input();
+        input.fault_profile = fault_profile::FaultProfilePlan {
+            profile,
+            seed_salt: salt,
+        };
+        input
+    }
+
+    /// Episodes under a torn crash profile with a gray failure, with and
+    /// without clogs, and under a rollback with a gray failure, pass every
+    /// check, the terminal liveness gate included, and replay exactly.
+    #[test]
+    fn profile_episodes_complete_and_replay_exactly() {
+        use fault_profile::Profile;
+        let _episode = crate::chaos::episode_held();
+        for profile in [
+            Profile::TornCrashAndGray,
+            Profile::TornCrashGrayClog,
+            Profile::RollbackAndGray,
+        ] {
+            passes_and_replays(&profile_input(profile, 1));
+        }
+    }
+
+    /// Episodes under the persistent profile, which checks safety only, and
+    /// under a gray failure with a cut, which the episode's static partition
+    /// applies, pass every check and replay exactly.
+    #[test]
+    fn persistent_and_cut_profile_episodes_complete_and_replay_exactly() {
+        use fault_profile::Profile;
+        let _episode = crate::chaos::episode_held();
+        let persistent = profile_input(Profile::PersistentGrayAndClog, 1);
+        assert!(!checks_liveness(&persistent));
+        passes_and_replays(&persistent);
+        passes_and_replays(&profile_input(Profile::GrayAndCut, 1));
+    }
+
+    /// The control of the terminal liveness gate of a profile episode: the
+    /// temporary profiles keep it, the persistent one turns it off.
+    #[test]
+    fn only_temporary_profiles_keep_the_terminal_liveness_gate() {
+        use fault_profile::Profile;
+        assert!(checks_liveness(&storage_input()));
+        for profile in [
+            Profile::GrayAndClog,
+            Profile::TornCrashAndGray,
+            Profile::RollbackAndGray,
+        ] {
+            assert!(checks_liveness(&profile_input(profile, 1)), "{profile:?}");
+        }
+        assert!(!checks_liveness(&profile_input(
+            Profile::PersistentGrayAndClog,
+            1
+        )));
+    }
+
+    /// Episodes under a torn crash profile with a gray failure and under a
+    /// rollback with a gray failure compose with a temporary channel cut and
+    /// with liveness-safe heterogeneous settings: they pass every check, the
+    /// terminal liveness gate included, and replay exactly.
+    #[test]
+    fn profile_episodes_compose_with_channel_cuts_and_hetero_settings() {
+        use commonware_consensus_fuzz_core::{
+            channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope},
+            hetero::{HeteroMode, Pattern, TIMERS},
+        };
+        use fault_profile::Profile;
+        let _episode = crate::chaos::episode_held();
+        let cut = ChannelCutPlan {
+            mode: ChannelCutMode::Temporary,
+            channels: ChannelMask::RESOLVER,
+            direction: Direction::Bidirectional,
+            scope: Scope::All,
+            peer_select: 0,
+        };
+        let hetero = HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::SplitHalf, 0);
+        for profile in [Profile::TornCrashAndGray, Profile::RollbackAndGray] {
+            let mut with_cut = profile_input(profile, 1);
+            with_cut.channel_cut = cut;
+            assert!(checks_liveness(&with_cut), "{profile:?}");
+            passes_and_replays(&with_cut);
+            let mut with_hetero = profile_input(profile, 1);
+            with_hetero.hetero = hetero;
+            assert!(checks_liveness(&with_hetero), "{profile:?}");
+            passes_and_replays(&with_hetero);
+        }
+    }
+
+    /// A rollback episode whose heterogeneous settings give some honest engine
+    /// a lookahead above the run's own, at term length three, passes every
+    /// check and replays exactly: the rollback stage and the checks after it
+    /// allow the largest honest lookahead.
+    #[test]
+    fn a_rollback_profile_allows_the_largest_honest_lookahead() {
+        use commonware_consensus_fuzz_core::hetero::{HeteroMode, LOOKAHEAD, Pattern};
+        use fault_profile::Profile;
+        let _episode = crate::chaos::episode_held();
+        let term_length = TermLength::new(commonware_utils::NZU32!(3));
+        for profile in [Profile::RollbackAndGray, Profile::RollbackAndSlow] {
+            let mut input = profile_input(profile, 1);
+            input.term_length = term_length;
+            input.hetero =
+                HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::SplitHalf, 0);
+            assert!(
+                input.max_honest_optimistic_views(term_length) > input.optimistic_views,
+                "{profile:?}"
+            );
+            passes_and_replays(&input);
+        }
+    }
+
+    /// A rollback with slow links composes with a storage flip armed on
+    /// validator 1 from the first step, which flips at that validator's first
+    /// crash if the schedule crashes it: the episode passes every check and
+    /// replays exactly.
+    #[test]
+    fn a_rollback_profile_composes_with_a_storage_flip() {
+        let _episode = crate::chaos::episode_held();
+        let mut input = profile_input(fault_profile::Profile::RollbackAndSlow, 1);
+        input.storage_io = storage_plan(StorageIoMode::Bitflip, Ops::NONE, 1, 1);
+        passes_and_replays(&input);
     }
 
     /// An I/O error of each operation the live voter journal performs stops

@@ -9,8 +9,10 @@
 //! [`slowed`], or the compound preparation `compound::run` over
 //! [`enveloped`]), the rejected certification of the audit
 //! (`arm_reject_cert`), the pinned fields of a chaos episode (`pin_input`), the
-//! per-request handoff answers (`arm_per_request`) and the size plan. Then it
-//! records them with the runner's own recorder (`record_run_modes`).
+//! admission of its fault profile on the runner's table (`admit_profile`,
+//! armed by [`fault_profile::run`]), the per-request handoff answers
+//! (`arm_per_request`) and the size plan. Then it records them with the
+//! runner's own recorder (`record_run_modes`).
 
 use crate::{
     Chaos, CodeCoverage, FuzzInput, N7AuditInput, SimplexCertificateMock,
@@ -20,6 +22,7 @@ use crate::{
 };
 use commonware_consensus_fuzz_core::{
     block_relay::{HANDOFF_STAGE, HANDOFF_VOTE},
+    fault_profile::{self, ProfileRunner},
     framing::{FramedInput, catalog},
     reach::{
         RequiredProfile,
@@ -170,11 +173,15 @@ const CHAOS_DECODE: &[&str] = &[
 const CHAOS_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
 
 /// Records the modes of a standard run of `input` under the scheme `P`, with
-/// its per-request handoff answers armed as its runner arms them.
-fn record_standard<P: Simplex>(input: &FuzzInput) {
-    let _per_request = crate::arm_per_request(input);
-    let _sizes = arm_sizes(input);
-    crate::record_run_modes(input, P::effective_term_length(input.term_length));
+/// its fault profile admitted on `runner`'s table and armed, and its
+/// per-request handoff answers armed, as its runner arms them.
+fn record_standard<P: Simplex>(mut input: FuzzInput, runner: ProfileRunner) {
+    let (admitted, budget) = crate::admit_profile(&mut input, false, runner);
+    fault_profile::run(admitted, budget, || {
+        let _per_request = crate::arm_per_request(&input);
+        let _sizes = arm_sizes(&input);
+        crate::record_run_modes(&input, P::effective_term_length(input.term_length));
+    });
 }
 
 /// The size plan a runner without a continuation arms for `input`.
@@ -186,7 +193,7 @@ fn arm_sizes(input: &FuzzInput) -> Option<sizes::SizesGuard> {
 /// target draws between run the same terms.
 fn decode_standard(data: &[u8]) {
     if let Some(input) = decode_input::<FuzzInput>(data) {
-        record_standard::<SimplexCertificateMock>(&input);
+        record_standard::<SimplexCertificateMock>(input, ProfileRunner::Standard);
     }
 }
 
@@ -195,26 +202,28 @@ fn decode_n7(data: &[u8]) {
         let reject_cert = input.extensions.5.reject_cert;
         let mut input = input.into_fuzz_input();
         crate::arm_reject_cert::<SimplexCertificateMockAttributable>(&mut input, reject_cert);
-        record_standard::<SimplexCertificateMockAttributable>(&input);
+        record_standard::<SimplexCertificateMockAttributable>(input, ProfileRunner::N7Audit);
     }
 }
 
 fn decode_clog(data: &[u8]) {
     if let Some(input) = decode_input::<ClogInput>(data) {
-        clogged(input).run(|input| record_standard::<SimplexCertificateMock>(&input));
+        clogged(input)
+            .run(|input| record_standard::<SimplexCertificateMock>(input, ProfileRunner::Standard));
     }
 }
 
 fn decode_slow(data: &[u8]) {
     if let Some(input) = decode_input::<SlowInput>(data) {
-        slowed(input).run(|input| record_standard::<SimplexCertificateMock>(&input));
+        slowed(input)
+            .run(|input| record_standard::<SimplexCertificateMock>(input, ProfileRunner::Standard));
     }
 }
 
 fn decode_compound(data: &[u8]) {
     if let Some(input) = decode_input::<CompoundInput>(data) {
         let _ = compound::run(enveloped(input), |input| {
-            record_standard::<SimplexCertificateMock>(&input)
+            record_standard::<SimplexCertificateMock>(input, ProfileRunner::Standard)
         });
     }
 }
@@ -225,11 +234,15 @@ fn decode_chaos(data: &[u8]) {
     if let Some(input) = decode_input::<ChaosInput>(data) {
         let mut input = input.into_fuzz_input();
         chaos::runner::pin_input(&mut input);
-        let _sizes = arm_sizes(&input);
-        crate::record_run_modes(
-            &input,
-            SimplexCertificateMock::effective_term_length(input.term_length),
-        );
+        let steps = chaos::runner::episode_steps(&input);
+        let (admitted, budget) = chaos::runner::admit_profile(&mut input, steps);
+        fault_profile::run(admitted, budget, || {
+            let _sizes = arm_sizes(&input);
+            crate::record_run_modes(
+                &input,
+                SimplexCertificateMock::effective_term_length(input.term_length),
+            );
+        });
     }
 }
 
@@ -332,7 +345,8 @@ mod tests {
             StandardN4, StandardN7, StrategyExt, TermExt, WithholdExt,
         },
         fault_envelope::PLAN_SLOT_BYTES,
-        framing::{MIN_TAPE_LEN, PlanExtension, SlottedFramedInput},
+        fault_profile::{FaultProfileExt, Profile},
+        framing::{ConfigTuple, MIN_TAPE_LEN, PlanExtension, SlottedFramedInput},
         hetero::HeteroExt,
         knobs::KnobsExt,
         reach::{CampaignReport, audit},
@@ -459,6 +473,16 @@ mod tests {
         }
     }
 
+    /// Profile bytes that step through every mode, half of them with a profile.
+    fn fault_profile(i: usize) -> FaultProfileExt {
+        FaultProfileExt {
+            raw: [
+                u8::try_from((i * 29) % 256).expect("a byte"),
+                u8::try_from((i * 7) % 256).expect("a byte"),
+            ],
+        }
+    }
+
     fn tape(i: usize) -> Vec<u8> {
         vec![u8::try_from(i).expect("a batch index fits"); MIN_TAPE_LEN]
     }
@@ -477,6 +501,7 @@ mod tests {
             congestion(i),
             hetero(i),
             channel_cut(i),
+            fault_profile(i),
         )
     }
 
@@ -507,6 +532,7 @@ mod tests {
                         congestion(i),
                         hetero(i),
                         channel_cut(i),
+                        fault_profile(i),
                     ),
                     tape: tape(i),
                 }
@@ -543,6 +569,7 @@ mod tests {
                         hetero(i),
                         channel_cut(i),
                         storage_io(i),
+                        fault_profile(i),
                     ),
                     tape: tape(i),
                 }
@@ -766,5 +793,53 @@ mod tests {
             executed.contains_key(oracle::SAFETY_MEASURED),
             "{executed:?}"
         );
+    }
+
+    /// The profile bytes that select `profile`.
+    fn profile_ext(profile: Profile) -> FaultProfileExt {
+        (0..=u8::MAX)
+            .map(|byte| FaultProfileExt { raw: [byte, 0] })
+            .find(|ext| ext.profile() == profile)
+            .expect("a byte selects every profile")
+    }
+
+    /// Decode mode records the families a fault profile arms, as its runner
+    /// records them before the run: a gray failure and clogs on a mild
+    /// standard input, which the run then records too, and a rollback and
+    /// clogs on a mild chaos input.
+    #[test]
+    fn decode_mode_records_the_families_of_a_fault_profile() {
+        let mut extensions = <catalog::Standard as ConfigTuple>::mild_default();
+        extensions.9 = profile_ext(Profile::GrayAndClog);
+        let data = FramedInput {
+            extensions,
+            tape: tape(0),
+        }
+        .encode();
+        let standard = target("exp_simplex_cert_mock");
+        let (decoded, _) = audit::run_one(standard, audit::Mode::Decode, &data);
+        for label in [fault::GRAY_FAILURE_ACTIVE, fault::CLOG_ACTIVE] {
+            assert!(decoded.contains_key(label), "{label}: {decoded:?}");
+        }
+        let (executed, _) = audit::run_one(standard, audit::Mode::Execute, &data);
+        for label in decoded.keys() {
+            assert!(executed.contains_key(label), "{label}: {executed:?}");
+        }
+
+        let mut extensions = <catalog::Chaos as ConfigTuple>::mild_default();
+        extensions.7 = profile_ext(Profile::RollbackAndClog);
+        let data = FramedInput {
+            extensions,
+            tape: tape(0),
+        }
+        .encode();
+        let (decoded, _) = audit::run_one(
+            target("exp_simplex_cert_mock_chaos"),
+            audit::Mode::Decode,
+            &data,
+        );
+        for label in [fault::ROLLBACK_ACTIVE, fault::CLOG_ACTIVE] {
+            assert!(decoded.contains_key(label), "{label}: {decoded:?}");
+        }
     }
 }

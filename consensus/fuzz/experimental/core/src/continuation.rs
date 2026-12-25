@@ -3695,6 +3695,7 @@ mod tests {
             hetero: crate::hetero::HeteroPlan::default(),
             channel_cut: crate::channel_cut::ChannelCutPlan::default(),
             storage_io: crate::storage_io::StorageIoPlan::default(),
+            fault_profile: crate::fault_profile::FaultProfilePlan::default(),
         }
     }
 
@@ -3879,6 +3880,7 @@ mod tests {
             hetero: crate::hetero::HeteroPlan::default(),
             channel_cut: crate::channel_cut::ChannelCutPlan::default(),
             storage_io: crate::storage_io::StorageIoPlan::default(),
+            fault_profile: crate::fault_profile::FaultProfilePlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);
