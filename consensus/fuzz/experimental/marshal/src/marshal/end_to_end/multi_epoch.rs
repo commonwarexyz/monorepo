@@ -64,7 +64,7 @@ use super::{
         ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig,
         SelectedBlockBuilderApp,
     },
-    compound, crash,
+    channel_cut, compound, crash,
     finalized_log::FinalizedLog,
     input::MAX_TWINS_ROUNDS,
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
@@ -105,7 +105,9 @@ use commonware_consensus::{
     types::{Delta, Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, SimplexCertificateMock, VIEWS_PER_SECTION, clog, disrupter,
+    BYZANTINE_IDX, FAULT_PHASE, SimplexCertificateMock, VIEWS_PER_SECTION,
+    channel_cut::Channel as CutChannel,
+    clog, disrupter,
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault, Phase as BudgetPhase},
     fault_envelope::FaultEnvelope,
@@ -410,13 +412,13 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
     envelope: FaultEnvelope<MarshalMultiEpochInput>,
 ) -> Report {
     ingress::checked(|| {
-        let (envelope, crash, mut budget) =
+        let (envelope, crash, mut budget, cut) =
             compound::prepare_with(envelope, false, |input| &mut input.base);
         if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
             budget.enter(BudgetPhase::SafetyOnly);
         }
         let mut outcome = None;
-        let compound = compound::run_prepared(envelope, crash, budget, |input| {
+        let compound = compound::run_prepared(envelope, crash, budget, cut, |input| {
             outcome = Some(run_multi_epoch::<P>(input));
         });
         let outcome = outcome.expect("the run returns its outcome");
@@ -432,12 +434,16 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
 }
 
 /// The liveness contract of a run: as the basic disrupter target decides it,
-/// and safety-only when the run prunes completed epochs. Raw marshal has no
-/// state sync, so a node that lags behind a slow link, a cut or ordinary jitter
-/// cannot fetch a height every other node has pruned.
+/// and safety-only when the run prunes completed epochs or has a persistent
+/// channel cut. Raw marshal has no state sync, so a node that lags behind a
+/// slow link, a cut or ordinary jitter cannot fetch a height every other node
+/// has pruned.
 fn liveness(input: &MarshalMultiEpochInput) -> Liveness {
     let base = &input.base;
-    if base.application == ApplicationChoice::Faulty || input.prune_completed_epochs {
+    if base.application == ApplicationChoice::Faulty
+        || input.prune_completed_epochs
+        || channel_cut::is_persistent()
+    {
         return Liveness::SafetyOnly;
     }
     Liveness::sampled(base.handoff, base.optimistic_views, base.term_length)
@@ -1007,8 +1013,10 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         let context = parent
             .child("validator")
             .with_attribute("public_key", &validator);
-        let (vote, certificate, simplex_resolver) =
-            register_engine_networks::<P>(parent, oracle, validator.clone()).await;
+        let (vote, certificate, simplex_resolver) = channel_cut::wrap_engine(
+            &validator,
+            register_engine_networks::<P>(parent, oracle, validator.clone()).await,
+        );
         let provider = MultiEpochProvider::new(
             self.schemes
                 .iter()
@@ -1037,7 +1045,11 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         };
         let control = oracle.control(validator.clone());
         let (backfill_sender, backfill_receiver) = control.register(1, TEST_QUOTA).await.unwrap();
-        let backfill_receiver = clog::wrap(&context, &validator, backfill_receiver);
+        let backfill_receiver = channel_cut::wrap(
+            &validator,
+            CutChannel::MarshalBackfill,
+            clog::wrap(&context, &validator, backfill_receiver),
+        );
         let backfill = resolver::init(
             context.child("resolver"),
             resolver::Config {
@@ -1068,7 +1080,11 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         let (broadcast_sender, broadcast_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
         broadcast_engine.start((
             broadcast_sender,
-            clog::wrap(&context, &validator, broadcast_receiver),
+            channel_cut::wrap(
+                &validator,
+                CutChannel::BlockRelay,
+                clog::wrap(&context, &validator, broadcast_receiver),
+            ),
         ));
 
         let storage =
@@ -1801,6 +1817,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             let before = Observed::read(&context, &mailbox, &node.application, idx, &stack).await;
             drop(mailbox);
             apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
+            channel_cut::activate::<PublicKeyOf<P>>(&context);
             context.sleep(plan.isolate).await;
             check_ingress(
                 &context,
@@ -1891,7 +1908,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             &context,
             "public_key",
             &honest_keys::<P>(&participants, &honest),
-            Sample::Required,
+            channel_cut::end_sample(),
         );
         Outcome {
             target,
@@ -1978,6 +1995,8 @@ async fn liveness_phases<P: Simplex>(
             false
         }
     };
+    // A temporary channel cut heals before anything held is released.
+    channel_cut::heal_temporary::<PublicKeyOf<P>>();
     if early {
         clog::release_all().await;
         return;
@@ -2415,6 +2434,38 @@ mod tests {
         ));
     }
 
+    /// Temporary cuts of the block channels of node 1 and of every node, and
+    /// persistent cuts of the vote channel of node 1 and of the block channels
+    /// of node 1 and of every node, across two epoch boundaries run without a
+    /// panic.
+    #[test]
+    fn channel_cut_runs_cross_epochs() {
+        use commonware_consensus_fuzz_core::channel_cut::{
+            ChannelCutMode, ChannelCutPlan, ChannelMask, Direction, Scope,
+        };
+        let blocks = ChannelMask::select_marshal(31);
+        for (mode, channels, scope) in [
+            (ChannelCutMode::Temporary, blocks, Scope::SingleHonest),
+            (ChannelCutMode::Temporary, blocks, Scope::All),
+            (
+                ChannelCutMode::Persistent,
+                ChannelMask::PENDING,
+                Scope::SingleHonest,
+            ),
+            (ChannelCutMode::Persistent, blocks, Scope::SingleHonest),
+            (ChannelCutMode::Persistent, blocks, Scope::All),
+        ] {
+            let plan =
+                ChannelCutPlan::from_marshal_parts(mode, channels, Direction::Inbound, scope, 0);
+            let _forced = channel_cut::seams::force(plan);
+            let report = fuzz_marshal_standard_multi_epoch::<Mock>(envelope(
+                input(3, 2, 2, false, vec![9; 16]),
+                &[],
+            ));
+            assert_eq!(report.compound.channel_cut, plan);
+        }
+    }
+
     /// A crash at the boundary of epoch 0 with a slow application, the same
     /// crash under pruning and a cut, and a crash of node 2 under two clogs
     /// run without a panic.
@@ -2505,6 +2556,35 @@ mod tests {
             ));
         });
         assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+    }
+
+    /// Control of the channel cut's liveness switch: the same cut-off node
+    /// fails the run by name under a temporary cut of node 1's block channels
+    /// and gets no liveness verdict under a persistent one.
+    #[test]
+    fn only_a_persistent_cut_excuses_a_node_cut_off_in_epoch_one() {
+        use commonware_consensus_fuzz_core::channel_cut::{
+            ChannelCutMode, ChannelCutPlan, ChannelMask, Direction, Scope,
+        };
+        let _planted = seams::isolate(1);
+        let run = |mode| {
+            let _forced = channel_cut::seams::force(ChannelCutPlan::from_marshal_parts(
+                mode,
+                ChannelMask::select_marshal(31),
+                Direction::Inbound,
+                Scope::SingleHonest,
+                0,
+            ));
+            fuzz_marshal_standard_multi_epoch::<Mock>(envelope(
+                input(2, 3, 2, false, vec![5; 16]),
+                &[],
+            ))
+        };
+        let message = failure(|| {
+            run(ChannelCutMode::Temporary);
+        });
+        assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+        run(ChannelCutMode::Persistent);
     }
 
     /// Control of the pruning switch: the same cut-off node in a run that

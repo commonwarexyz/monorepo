@@ -42,7 +42,7 @@ use super::{
     MAX_REQUIRED,
     app::ApplicationChoice,
     block_disrupter::HeightOffset,
-    crash,
+    channel_cut, crash,
     gray::NO_PROGRESS,
     input::MarshalDisrupterInput,
     runner::{
@@ -505,8 +505,9 @@ impl<K: Array, D: Digest> Schedule<K, D> {
         }
     }
 
-    /// From the read to the crash: the crash's cut and isolation, or the
-    /// stage, `L`'s vote and the stage delay.
+    /// From the read to the crash: the crash's cut, with the run's channel cut
+    /// started ([`channel_cut::activate`]), and isolation, or the stage, `L`'s
+    /// vote and the stage delay.
     pub(super) async fn cut(
         &mut self,
         context: &deterministic::Context,
@@ -516,6 +517,7 @@ impl<K: Array, D: Digest> Schedule<K, D> {
         match self {
             Self::Crash(plan) => {
                 apply_partition(oracle, participants, Some(&plan.cut), &LINK).await;
+                channel_cut::activate::<K>(context);
                 context.sleep(plan.isolate).await;
             }
             Self::Rollback(driver) => driver.stage(context).await,

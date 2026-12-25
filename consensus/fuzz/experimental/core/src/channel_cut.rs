@@ -15,11 +15,23 @@
 //! projection of the plan onto the three P2P channels
 //! ([`ChannelCutPlan::for_p2p_only`]).
 //!
+//! A Marshal validator disseminates over five P2P channels: the three engine
+//! channels (P2P channels 3, 4 and 5 there), marshal's broadcast of full
+//! blocks, or of shards on the coding stack ([`Channel::BlockRelay`], P2P
+//! channel 2), and marshal's block backfill ([`Channel::MarshalBackfill`], P2P
+//! channel 1). [`ChannelCutPlan::draw_marshal`] draws a plan that cuts a strict
+//! non-empty subset of these five.
+//!
 //! A plan has one of three modes:
 //!
 //! - [`ChannelCutMode::Off`]: no cut; the run keeps every check.
-//! - [`ChannelCutMode::Temporary`]: the cut holds from the fault onset to GST,
-//!   where the gate heals before the network does; every check stays.
+//! - [`ChannelCutMode::Temporary`]: a runner with a fault phase holds the cut
+//!   from the onset until GST on the runtime's clock
+//!   ([`ChannelCutGate::activate_until`]), so what a clog releases at GST
+//!   passes it whichever task runs first then, and heals it before the
+//!   network; its run keeps every check but the quiet-run check. The chaos
+//!   runner heals it with its finishing heals and keeps its liveness gate. A
+//!   trusted continuation has no GST, never heals it, and checks safety only.
 //! - [`ChannelCutMode::Persistent`]: the cut holds for the whole run, so
 //!   progress is not promised and the run checks safety only.
 //!
@@ -31,21 +43,26 @@ use crate::{
     framing::{ConfigExtension, Draft},
 };
 use commonware_p2p::{Message, Receiver};
-use commonware_utils::Array;
+use commonware_runtime::{Clock as _, Supervisor as _, deterministic};
+use commonware_utils::{Array, FuzzRng};
+use rand::RngExt as _;
 use std::{
     collections::BTreeSet,
     fmt,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::SystemTime,
 };
 
 /// The fallback tag of [`ChannelCutExt`].
 pub const CHANNEL_CUT_TAG: u8 = 0x21;
 
-/// A dissemination route of a Simplex validator.
+/// A dissemination route of a Simplex validator. The P2P channel numbers are
+/// those of the Simplex runners; a Marshal validator has the engine channels
+/// on 3, 4 and 5 (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     /// Votes, the leader's proposal included (P2P channel 0).
@@ -56,17 +73,22 @@ pub enum Channel {
     /// Certificate backfill requests and responses (P2P channel 2).
     Resolver,
     /// Full blocks of the block relay: its prepare, propose and forward
-    /// broadcasts.
+    /// broadcasts. On a Marshal validator: marshal's broadcast channel, which
+    /// carries full blocks, or shards on the coding stack.
     BlockRelay,
+    /// Marshal's block backfill requests and responses; only Marshal
+    /// validators have it.
+    MarshalBackfill,
 }
 
 impl Channel {
     /// Every channel, in mask bit order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Pending,
         Self::Recovered,
         Self::Resolver,
         Self::BlockRelay,
+        Self::MarshalBackfill,
     ];
 
     /// The channel's bit in a [`ChannelMask`].
@@ -76,6 +98,7 @@ impl Channel {
             Self::Recovered => ChannelMask::RECOVERED.0,
             Self::Resolver => ChannelMask::RESOLVER.0,
             Self::BlockRelay => ChannelMask::BLOCK_RELAY.0,
+            Self::MarshalBackfill => ChannelMask::MARSHAL_BACKFILL.0,
         }
     }
 
@@ -85,6 +108,7 @@ impl Channel {
             Self::Recovered => "recovered",
             Self::Resolver => "resolver",
             Self::BlockRelay => "block_relay",
+            Self::MarshalBackfill => "backfill",
         }
     }
 
@@ -94,6 +118,7 @@ impl Channel {
             Self::Recovered => 1,
             Self::Resolver => 2,
             Self::BlockRelay => 3,
+            Self::MarshalBackfill => 4,
         }
     }
 }
@@ -113,12 +138,14 @@ impl ChannelMask {
     pub const RESOLVER: Self = Self(0b0100);
     /// [`Channel::BlockRelay`].
     pub const BLOCK_RELAY: Self = Self(0b1000);
-    /// The three P2P channels.
+    /// [`Channel::MarshalBackfill`].
+    pub const MARSHAL_BACKFILL: Self = Self(0b1_0000);
+    /// The three P2P channels of a Simplex validator.
     pub const P2P: Self = Self(0b0111);
 
-    /// The mask of the low four bits of `bits`.
+    /// The mask of the low five bits of `bits`.
     pub const fn from_bits(bits: u8) -> Self {
-        Self(bits & 0b1111)
+        Self(bits & 0b1_1111)
     }
 
     /// The mask's bits.
@@ -138,6 +165,20 @@ impl ChannelMask {
         match selector & 0b1111 {
             0 | 8 => Self::BLOCK_RELAY,
             15 => Self::RESOLVER,
+            bits => Self(bits),
+        }
+    }
+
+    /// The mask the five-bit channel selector of a Marshal plan picks: `0`
+    /// the block relay (a proposal arrives without its block or shards), `31`
+    /// the block relay and the backfill (votes and certificates arrive without
+    /// any block transport), and every other value itself, so every value
+    /// picks a strict non-empty subset of the five channels and every such
+    /// subset is picked.
+    pub const fn select_marshal(selector: u8) -> Self {
+        match selector & 0b1_1111 {
+            0 => Self::BLOCK_RELAY,
+            0b1_1111 => Self(Self::BLOCK_RELAY.0 | Self::MARSHAL_BACKFILL.0),
             bits => Self(bits),
         }
     }
@@ -265,6 +306,49 @@ impl ChannelCutPlan {
         Self {
             channels: self.channels.for_p2p_only(),
             ..*self
+        }
+    }
+
+    /// The plan of a Marshal run of `mode`, `channels`, `direction`, `scope`
+    /// and `peer_select`; a mode of [`ChannelCutMode::Off`] gives
+    /// [`Self::OFF`].
+    pub const fn from_marshal_parts(
+        mode: ChannelCutMode,
+        channels: ChannelMask,
+        direction: Direction,
+        scope: Scope,
+        peer_select: u8,
+    ) -> Self {
+        if matches!(mode, ChannelCutMode::Off) {
+            return Self::OFF;
+        }
+        Self {
+            mode,
+            channels,
+            direction,
+            scope,
+            peer_select,
+        }
+    }
+
+    /// The plan of a Marshal run: two bytes of `stream` in the layout of
+    /// [`ChannelCutExt`], except that the channel selector takes five bits,
+    /// the slack bit of byte 0 included, and picks the channels with
+    /// [`ChannelMask::select_marshal`]. So a plan is off with odds 1/2,
+    /// temporary with odds 3/8 and persistent with odds 1/8.
+    pub fn draw_marshal(stream: &mut FuzzRng) -> Self {
+        Self::marshal_of([stream.random::<u8>(), stream.random::<u8>()])
+    }
+
+    /// The Marshal plan of the two bytes `raw` ([`Self::draw_marshal`]).
+    const fn marshal_of(raw: [u8; 2]) -> Self {
+        let plan = ChannelCutExt { raw }.resolve();
+        if !plan.is_active() {
+            return plan;
+        }
+        Self {
+            channels: ChannelMask::select_marshal(raw[0] >> 3),
+            ..plan
         }
     }
 
@@ -422,15 +506,16 @@ impl ConfigExtension for ChannelCutExt {
 
 /// The cut of one run, shared by the receivers of its honest engines and its
 /// block relay filter. It drops nothing until [`Self::activate`] and nothing
-/// after [`Self::heal`].
+/// after [`Self::heal`], nor from the GST of [`Self::activate_until`] on.
 #[derive(Debug)]
 pub struct ChannelCutGate<P> {
     active: AtomicBool,
+    gst: OnceLock<Gst>,
     targets: BTreeSet<P>,
     channels: ChannelMask,
     direction: Direction,
     nodes: usize,
-    dropped: [AtomicUsize; 4],
+    dropped: [AtomicUsize; Channel::ALL.len()],
 }
 
 impl<P: Ord + Clone> ChannelCutGate<P> {
@@ -445,6 +530,7 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
             .collect();
         Self {
             active: AtomicBool::new(false),
+            gst: OnceLock::new(),
             targets,
             channels: if plan.is_active() {
                 plan.channels
@@ -462,6 +548,22 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
         self.active.store(true, Ordering::Relaxed);
     }
 
+    /// Starts the cut until `gst` on the clock of `context`: from `gst` on it
+    /// drops nothing, also before [`Self::heal`] runs, so a message read at
+    /// GST passes whichever task the runtime polls first then.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cut already has a GST.
+    pub fn activate_until(&self, context: &deterministic::Context, gst: SystemTime) {
+        let clock = context.child("channel_cut");
+        assert!(
+            self.gst.set(Gst { clock, at: gst }).is_ok(),
+            "a channel cut has one GST"
+        );
+        self.activate();
+    }
+
     /// Ends the cut and records in an armed fault budget that no participant
     /// is [`Fault::ChannelCut`] any longer.
     pub fn heal(&self) {
@@ -471,9 +573,13 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
         }
     }
 
-    /// Whether the cut holds.
+    /// Whether the cut holds: it is active and its GST, if any, has not come.
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+            && self
+                .gst
+                .get()
+                .is_none_or(|gst| gst.clock.current() < gst.at)
     }
 
     /// Whether the cut drops what `origin` sends `me` on `channel`, and counts
@@ -506,6 +612,18 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
     /// How many messages or blocks the cut dropped on `channel`.
     pub fn dropped_on(&self, channel: Channel) -> usize {
         self.dropped[channel.index()].load(Ordering::Relaxed)
+    }
+}
+
+/// The GST of a temporary cut and the clock that reads it.
+struct Gst {
+    clock: deterministic::Context,
+    at: SystemTime,
+}
+
+impl fmt::Debug for Gst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gst").field("at", &self.at).finish()
     }
 }
 
@@ -586,7 +704,7 @@ mod tests {
     use crate::Configuration;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{IoBuf, Runner as _, deterministic};
-    use std::collections::VecDeque;
+    use std::{collections::VecDeque, time::Duration};
 
     fn ext(first: u8, second: u8) -> ChannelCutExt {
         ChannelCutExt::decode(&[first, second])
@@ -843,7 +961,7 @@ mod tests {
                 }
                 gate.activate();
                 assert!(gate.is_active());
-                let mut expected = [0usize; 4];
+                let mut expected = [0usize; Channel::ALL.len()];
                 for me in nodes {
                     for origin in nodes {
                         for channel in Channel::ALL {
@@ -883,6 +1001,221 @@ mod tests {
         off.activate();
         assert!(!off.drops(&nodes[0], Channel::Pending, &nodes[1]));
         assert_eq!(off.dropped(), 0);
+    }
+
+    /// A cut activated until its GST holds until just before it and drops
+    /// nothing from it on, before its heal too.
+    #[test]
+    fn a_cut_activated_until_its_gst_ends_there() {
+        let nodes = [10u8, 11, 12, 13];
+        // Outbound pending cut of node 1 (scope single, select 1).
+        let plan = ext(first(4, 1), second(3, 0, 1)).resolve();
+        deterministic::Runner::default().start(|context| async move {
+            let gate = ChannelCutGate::new(&plan, &nodes, 0);
+            let cut =
+                |gate: &ChannelCutGate<u8>| gate.drops(&nodes[0], Channel::Pending, &nodes[1]);
+            let gst = context.current() + Duration::from_secs(1);
+            gate.activate_until(&context, gst);
+            assert!(gate.is_active() && cut(&gate));
+            context.sleep_until(gst - Duration::from_millis(1)).await;
+            assert!(context.current() < gst);
+            assert!(gate.is_active() && cut(&gate));
+            context.sleep_until(gst).await;
+            assert!(!gate.is_active() && !cut(&gate));
+            gate.heal();
+            assert!(!gate.is_active() && !cut(&gate));
+        });
+    }
+
+    /// The backfill channel has the fifth bit and its own name, and the
+    /// four-bit Simplex selector never picks it.
+    #[test]
+    fn the_backfill_channel_has_the_fifth_bit() {
+        assert_eq!(Channel::MarshalBackfill.bit(), 0b1_0000);
+        assert_eq!(ChannelMask::MARSHAL_BACKFILL.bits(), 0b1_0000);
+        assert!(ChannelMask::MARSHAL_BACKFILL.contains(Channel::MarshalBackfill));
+        assert_eq!(ChannelMask::from_bits(0xff).bits(), 0b1_1111);
+        let bits: u8 = Channel::ALL.iter().map(|channel| channel.bit()).sum();
+        assert_eq!(bits, 0b1_1111);
+        for selector in 0..=u8::MAX {
+            assert!(!ChannelMask::select(selector).contains(Channel::MarshalBackfill));
+        }
+        let plan = ChannelCutPlan::from_marshal_parts(
+            ChannelCutMode::Temporary,
+            ChannelMask::select_marshal(31),
+            Direction::Inbound,
+            Scope::SingleHonest,
+            1,
+        );
+        assert_eq!(
+            plan.to_string(),
+            "channel_cut=temp[ch=block_relay+backfill,dir=in,scope=single(1)]"
+        );
+        let all_but_relay = ChannelCutPlan {
+            channels: ChannelMask::from_bits(0b1_0111),
+            mode: ChannelCutMode::Persistent,
+            ..plan
+        };
+        assert_eq!(
+            all_but_relay.to_string(),
+            "channel_cut=persistent[ch=pending+recovered+resolver+backfill,dir=in,scope=single(1)]"
+        );
+    }
+
+    /// The five-bit Marshal selector picks each of the 30 strict non-empty
+    /// subsets of the five channels: `1..=30` themselves, `0` the block relay
+    /// and `31` the block relay and the backfill; the three high bits change
+    /// nothing.
+    #[test]
+    fn the_marshal_selector_picks_every_strict_subset() {
+        let mut picked = BTreeSet::new();
+        for selector in 0..=u8::MAX {
+            let mask = ChannelMask::select_marshal(selector);
+            assert!((1..=30).contains(&mask.bits()), "{selector}");
+            assert_eq!(mask, ChannelMask::select_marshal(selector & 0b1_1111));
+            let expected = match selector & 0b1_1111 {
+                0 => 0b0_1000,
+                31 => 0b1_1000,
+                bits => bits,
+            };
+            assert_eq!(mask.bits(), expected, "{selector}");
+            picked.insert(mask.bits());
+        }
+        assert_eq!(picked, (1..=30).collect::<BTreeSet<u8>>());
+    }
+
+    /// Every pair of bytes gives the plan of the Simplex layout with the
+    /// channels of the five-bit Marshal selector, the slack bit of byte 0
+    /// included; an off mode gives the default plan.
+    #[test]
+    fn the_marshal_layout_widens_only_the_channel_selector() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let plan = ChannelCutPlan::marshal_of([a, b]);
+                let simplex = ext(a, b).resolve();
+                if simplex.is_active() {
+                    assert_eq!(plan.channels, ChannelMask::select_marshal(a >> 3));
+                    assert_eq!(
+                        plan,
+                        ChannelCutPlan {
+                            channels: plan.channels,
+                            ..simplex
+                        }
+                    );
+                    assert_eq!(
+                        plan,
+                        ChannelCutPlan::from_marshal_parts(
+                            simplex.mode,
+                            plan.channels,
+                            simplex.direction,
+                            simplex.scope,
+                            simplex.peer_select,
+                        )
+                    );
+                } else {
+                    assert_eq!(plan, ChannelCutPlan::OFF);
+                }
+            }
+        }
+        assert_eq!(
+            ChannelCutPlan::from_marshal_parts(
+                ChannelCutMode::Off,
+                ChannelMask::RESOLVER,
+                Direction::Outbound,
+                Scope::All,
+                3,
+            ),
+            ChannelCutPlan::OFF
+        );
+    }
+
+    /// The draws of 256 streams give every mode, direction and scope, and
+    /// cuts that hold the backfill.
+    #[test]
+    fn marshal_draws_reach_every_mode_direction_and_scope() {
+        let mut modes = Vec::new();
+        let mut directions = Vec::new();
+        let mut scopes = Vec::new();
+        let mut backfill = false;
+        for byte in 0..=u8::MAX {
+            let plan = ChannelCutPlan::draw_marshal(&mut FuzzRng::new(vec![byte; 4]));
+            if !modes.contains(&plan.mode) {
+                modes.push(plan.mode);
+            }
+            if !plan.is_active() {
+                assert_eq!(plan, ChannelCutPlan::OFF);
+                continue;
+            }
+            if !directions.contains(&plan.direction) {
+                directions.push(plan.direction);
+            }
+            if !scopes.contains(&plan.scope) {
+                scopes.push(plan.scope);
+            }
+            backfill |= plan.channels.contains(Channel::MarshalBackfill);
+        }
+        assert_eq!((modes.len(), directions.len(), scopes.len()), (3, 3, 4));
+        assert!(backfill);
+    }
+
+    /// The truth table of [`ChannelCutGate::drops`] for the Marshal plans of
+    /// node 1 on every five-bit selector and direction: while the cut holds, a
+    /// message drops exactly when its channel is cut and the direction names
+    /// its receiving or sending target, the backfill included; each drop is
+    /// counted on its channel; after the heal nothing drops.
+    #[test]
+    fn the_gate_drops_marshal_channels() {
+        let nodes = [10u8, 11, 12, 13];
+        let directions = [
+            Direction::Bidirectional,
+            Direction::Inbound,
+            Direction::Outbound,
+        ];
+        for selector in 0..32u8 {
+            for direction in directions {
+                let plan = ChannelCutPlan::from_marshal_parts(
+                    ChannelCutMode::Temporary,
+                    ChannelMask::select_marshal(selector),
+                    direction,
+                    Scope::SingleHonest,
+                    1,
+                );
+                let gate = ChannelCutGate::new(&plan, &nodes, 0);
+                gate.activate();
+                let mut expected = [0usize; Channel::ALL.len()];
+                for me in nodes {
+                    for origin in nodes {
+                        for channel in Channel::ALL {
+                            let (to, from) = (me == 11, origin == 11);
+                            let named = match direction {
+                                Direction::Bidirectional => to || from,
+                                Direction::Inbound => to,
+                                Direction::Outbound => from,
+                            };
+                            let drop = plan.channels.contains(channel) && named;
+                            assert_eq!(
+                                gate.drops(&me, channel, &origin),
+                                drop,
+                                "{plan} {me}<-{origin} {channel:?}"
+                            );
+                            expected[channel.index()] += usize::from(drop);
+                        }
+                    }
+                }
+                for channel in Channel::ALL {
+                    assert_eq!(gate.dropped_on(channel), expected[channel.index()]);
+                }
+                assert_eq!(
+                    gate.dropped_on(Channel::MarshalBackfill) > 0,
+                    plan.channels.contains(Channel::MarshalBackfill),
+                    "{plan}"
+                );
+                gate.heal();
+                for channel in Channel::ALL {
+                    assert!(!gate.drops(&nodes[0], channel, &nodes[1]));
+                }
+            }
+        }
     }
 
     /// The gate of a plan of the all scope targets the Byzantine participants
