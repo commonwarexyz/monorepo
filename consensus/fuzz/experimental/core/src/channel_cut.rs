@@ -18,8 +18,10 @@
 //! A plan has one of three modes:
 //!
 //! - [`ChannelCutMode::Off`]: no cut; the run keeps every check.
-//! - [`ChannelCutMode::Temporary`]: the cut holds from the fault onset to GST,
-//!   where the gate heals before the network does; every check stays.
+//! - [`ChannelCutMode::Temporary`]: the cut holds from the fault onset until
+//!   GST on the runtime's clock ([`ChannelCutGate::activate_until`]), so what a
+//!   clog releases at GST passes it whichever task runs first then; the gate
+//!   heals before the network does; every check stays.
 //! - [`ChannelCutMode::Persistent`]: the cut holds for the whole run, so
 //!   progress is not promised and the run checks safety only.
 //!
@@ -31,15 +33,17 @@ use crate::{
     framing::{ConfigExtension, Draft},
 };
 use commonware_p2p::{Message, Receiver};
+use commonware_runtime::{Clock as _, Supervisor as _, deterministic};
 use commonware_utils::Array;
 use std::{
     collections::BTreeSet,
     fmt,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::SystemTime,
 };
 
 /// The fallback tag of [`ChannelCutExt`].
@@ -422,10 +426,11 @@ impl ConfigExtension for ChannelCutExt {
 
 /// The cut of one run, shared by the receivers of its honest engines and its
 /// block relay filter. It drops nothing until [`Self::activate`] and nothing
-/// after [`Self::heal`].
+/// after [`Self::heal`], nor from the GST of [`Self::activate_until`] on.
 #[derive(Debug)]
 pub struct ChannelCutGate<P> {
     active: AtomicBool,
+    gst: OnceLock<Gst>,
     targets: BTreeSet<P>,
     channels: ChannelMask,
     direction: Direction,
@@ -445,6 +450,7 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
             .collect();
         Self {
             active: AtomicBool::new(false),
+            gst: OnceLock::new(),
             targets,
             channels: if plan.is_active() {
                 plan.channels
@@ -462,6 +468,22 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
         self.active.store(true, Ordering::Relaxed);
     }
 
+    /// Starts the cut until `gst` on the clock of `context`: from `gst` on it
+    /// drops nothing, also before [`Self::heal`] runs, so a message read at
+    /// GST passes whichever task the runtime polls first then.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cut already has a GST.
+    pub fn activate_until(&self, context: &deterministic::Context, gst: SystemTime) {
+        let clock = context.child("channel_cut");
+        assert!(
+            self.gst.set(Gst { clock, at: gst }).is_ok(),
+            "a channel cut has one GST"
+        );
+        self.activate();
+    }
+
     /// Ends the cut and records in an armed fault budget that no participant
     /// is [`Fault::ChannelCut`] any longer.
     pub fn heal(&self) {
@@ -471,9 +493,13 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
         }
     }
 
-    /// Whether the cut holds.
+    /// Whether the cut holds: it is active and its GST, if any, has not come.
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+            && self
+                .gst
+                .get()
+                .is_none_or(|gst| gst.clock.current() < gst.at)
     }
 
     /// Whether the cut drops what `origin` sends `me` on `channel`, and counts
@@ -506,6 +532,18 @@ impl<P: Ord + Clone> ChannelCutGate<P> {
     /// How many messages or blocks the cut dropped on `channel`.
     pub fn dropped_on(&self, channel: Channel) -> usize {
         self.dropped[channel.index()].load(Ordering::Relaxed)
+    }
+}
+
+/// The GST of a temporary cut and the clock that reads it.
+struct Gst {
+    clock: deterministic::Context,
+    at: SystemTime,
+}
+
+impl fmt::Debug for Gst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gst").field("at", &self.at).finish()
     }
 }
 
@@ -586,7 +624,7 @@ mod tests {
     use crate::Configuration;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{IoBuf, Runner as _, deterministic};
-    use std::collections::VecDeque;
+    use std::{collections::VecDeque, time::Duration};
 
     fn ext(first: u8, second: u8) -> ChannelCutExt {
         ChannelCutExt::decode(&[first, second])
@@ -883,6 +921,30 @@ mod tests {
         off.activate();
         assert!(!off.drops(&nodes[0], Channel::Pending, &nodes[1]));
         assert_eq!(off.dropped(), 0);
+    }
+
+    /// A cut activated until its GST holds until just before it and drops
+    /// nothing from it on, before its heal too.
+    #[test]
+    fn a_cut_activated_until_its_gst_ends_there() {
+        let nodes = [10u8, 11, 12, 13];
+        // Outbound pending cut of node 1 (scope single, select 1).
+        let plan = ext(first(4, 1), second(3, 0, 1)).resolve();
+        deterministic::Runner::default().start(|context| async move {
+            let gate = ChannelCutGate::new(&plan, &nodes, 0);
+            let cut =
+                |gate: &ChannelCutGate<u8>| gate.drops(&nodes[0], Channel::Pending, &nodes[1]);
+            let gst = context.current() + Duration::from_secs(1);
+            gate.activate_until(&context, gst);
+            assert!(gate.is_active() && cut(&gate));
+            context.sleep_until(gst - Duration::from_millis(1)).await;
+            assert!(context.current() < gst);
+            assert!(gate.is_active() && cut(&gate));
+            context.sleep_until(gst).await;
+            assert!(!gate.is_active() && !cut(&gate));
+            gate.heal();
+            assert!(!gate.is_active() && !cut(&gate));
+        });
     }
 
     /// The gate of a plan of the all scope targets the Byzantine participants
