@@ -383,6 +383,10 @@ pub(super) struct NodeConfig<EC> {
     /// or none.
     #[cfg(feature = "stateful-cert-mock-rollback-db")]
     pub(super) rollback: Option<super::rollback::Filter>,
+    /// The epochs of a multi-epoch run, kept across restarts, or none for one
+    /// epoch spanning the run.
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    pub(super) epochs: Option<super::multi_epoch::Epochs>,
 }
 
 impl<EC> NodeConfig<EC> {
@@ -399,6 +403,8 @@ impl<EC> NodeConfig<EC> {
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-rollback-db")]
             rollback: None,
+            #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+            epochs: None,
         }
     }
 }
@@ -531,6 +537,8 @@ where
         prune: config.prune,
         sync: config.sync,
         state_sync: config.state_sync,
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        epochs: config.epochs.clone(),
     };
     #[cfg(feature = "stateful-cert-mock-rollback-db")]
     if let Some(filter) = &config.rollback {

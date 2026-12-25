@@ -58,6 +58,9 @@
 //! - `db_restarts` runs the restart driver over every database backend.
 //! - `net_faults` runs the database-adapter restart cluster with clogs and
 //!   slow links (the consensus fuzzers' plans) on its network.
+//! - `multi_epoch` runs the restart cluster over the `any` backend with short
+//!   epochs, crossing one to three epoch boundaries under restarts, clogs,
+//!   slow links and pruning, each node running one Simplex engine per epoch.
 //! - `rollback` runs the restart cluster over every database backend with one
 //!   role-aware fault: the leader of a target term reaches one peer alone,
 //!   the other three supersede the term, and the leader crashes and restarts
@@ -96,6 +99,8 @@ pub(crate) mod input;
 mod invariants;
 mod liveness;
 mod marshal;
+#[cfg(feature = "stateful-cert-mock-multi-epoch")]
+mod multi_epoch;
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 mod net_faults;
 #[cfg(any(
@@ -146,6 +151,11 @@ pub use input::{
 pub use invariants::Counts;
 pub use liveness::{LivenessOutcome, LivenessSkip};
 use marshal::Marshal;
+#[cfg(feature = "stateful-cert-mock-multi-epoch")]
+pub use multi_epoch::{
+    MultiEpochReport, StatefulMultiEpochClogFuzzInput, StatefulMultiEpochFuzzInput,
+    fuzz_stateful_cert_mock_multi_epoch, run_stateful_multi_epoch,
+};
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 pub use net_faults::{
     NetFaults, NetFaultsReport, StatefulDbRestartsClogFuzzInput,
@@ -294,8 +304,8 @@ pub(crate) const QMDB_INIT_CONCURRENCY: NonZeroUsize = NZUsize!(1);
 /// Actor mailbox capacity.
 pub(crate) const MAILBOX_SIZE: NonZeroUsize = NZUsize!(100);
 
-/// Epoch length. One epoch spans the whole run, so no engine crosses an epoch
-/// boundary.
+/// Epoch length of every cluster target but the multi-epoch one: one epoch
+/// spans the whole run, so no engine crosses an epoch boundary.
 pub(crate) const EPOCH_LENGTH: NonZeroU64 = NZU64!(u64::MAX);
 
 /// Simulated downtime between a crash and the matching restart.

@@ -127,8 +127,8 @@ produces, and on whether a block verifies.
 - **R1 — Focused fuzz targets.** The feature MUST expose independently runnable libFuzzer targets
   for Twins safety over the standard marshal, Twins safety over the coding marshal, restart
   recovery, database-adapter coverage under restart recovery, the same under clogs and slow
-  links, rollback over every database adapter, late-joiner state sync, database-set state sync,
-  and the Stateful probe protocol.
+  links, the restart cluster across epoch boundaries, rollback over every database adapter,
+  late-joiner state sync, database-set state sync, and the Stateful probe protocol.
   Targets MAY share library machinery, but each distinct search space MUST retain its own corpus so
   progress in one does not displace inputs for another.
 - **R2 — Thin targets.** Every fuzz-target file MUST only instantiate libFuzzer and invoke a
@@ -177,6 +177,15 @@ produces, and on whether a block verifies.
   - `restarts_db_clog` runs in `HealMode::SafetyOnly(DegradedNetwork)` whenever a non-empty clog
     or slow plan is armed; when both plans are empty and `prune == None`, it preserves R28's
     exact equivalence with `restarts_db` and checks I16.
+
+  `stateful_cert_mock_multi_epoch` (§7.8) is all-correct as well and asserts I16 over all four
+  nodes when `prune == None` and no clog or slow link is armed, with
+  `TargetPolicy::AdvanceGlobalMaxBelow` in place of `TargetPolicy::AdvanceGlobalMax`: every node
+  must apply at least the run's target height in its last epoch, so the check covers each
+  boundary on the way, and one height past the highest any node applied before GST, capped at the
+  last height of epoch 4, above which no node holds a scheme. A node already at that height is
+  not watched. Its pruned runs are safety-only
+  for the reason above, and its degraded runs as `restarts_db_clog`'s.
 
   Every run MUST report whether liveness was checked (including watched count, target height, and
   simulated GST-to-target duration) or skipped with its reason; an empty eligible set is reported
@@ -250,8 +259,9 @@ produces, and on whether a block verifies.
   corresponding code in `consensus/fuzz` is a reference to model on, not a dependency, and this
   duplication is deliberate. There is one exception (R28): the clogged database-adapter target
   uses the consensus fuzzers' clogs and slow links from `commonware-consensus-fuzz-core` as they
-  are, through an optional dependency that only its feature enables. Every other target builds
-  without it.
+  are, through an optional dependency that only its feature enables. The multi-epoch target
+  (§7.8) uses the same clogs and slow links through the same dependency, which its own feature
+  also enables. Every other target builds without it.
 - **R17 — Non-blocking peer policy.** Simulated networks carrying adversarial traffic MUST set
   `disconnect_on_block` to `false` so blocking one peer does not prevent the harness from continuing
   to explore later faulty messages.
@@ -384,7 +394,8 @@ produces, and on whether a block verifies.
   spells on a pair.
 
   These are the only faults that change delivery by time rather than by the view a message names.
-  No other target arms them: the Twins targets and the rollback target keep their view-derived
+  Besides this target, only the multi-epoch target (§7.8) arms them, and only when its
+  `network_faults` knob is on: the Twins targets and the rollback target keep their view-derived
   routing (§11). R8, R12 and R16's exception apply:
   - no progress is asserted whenever a clog or slow plan is armed; when both plans are empty and
     `prune == None`, the run is identical to the database-adapter target and asserts I16
@@ -397,11 +408,12 @@ produces, and on whether a block verifies.
   run whose plans held or slowed nothing is not a failure and is not unmeasured: a clog can start
   after a fast run has ended.
 - **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4, §7.6,
-  §7.7) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
+  §7.7, §7.8) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
   seeded by the run's decoded structured knobs followed by its byte tape (each byte XORed with a
   fixed tag distinct from the rollback plan's tag), keeping every existing structured input layout
   unchanged while ensuring short inputs whose tape falls back to `[0]` still vary across handoff
-  decisions and optimistic lookahead values.
+  decisions and optimistic lookahead values. The multi-epoch target's tape is its whole input
+  (§7.8), so its short inputs also seed different runtimes.
   - The configuration chooses one handoff decision uniformly from `Handoff::Wait`,
     `Handoff::Stage`, and `Handoff::Vote`, and one optimistic intra-term lookahead
     (`optimistic_views`): zero when `term_length == 1`, and sampled over `0..=term_length + 2`
@@ -488,6 +500,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   view-scoped partition, the leader's crash, and the report of whether the rollback staged.
 - `net_faults.rs` — the clogged database-adapter target of §7.7: its input, the two plans drawn
   from it, the hooks through which the network and the channels take them, and its report.
+- `multi_epoch.rs` — the multi-epoch target of §7.8: its input, the per-epoch schemes, the epoch
+  orchestrator each node runs in place of one Simplex engine, I18, I19, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
   database-adapter, and rollback targets.
 - `liveness.rs` — the unified three-phase GST heal barrier, fresh `Application::finalized`
@@ -505,6 +519,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db_clog.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_multi_epoch.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_rollback_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_state_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_db_sync.rs`
@@ -584,14 +599,14 @@ Crash and restart of correct identities is an environment fault, not adversarial
 specified in §7. So is the rollback partition (§7.6): it drops some messages that `L` sends
 and, when the plan confines `P`, some votes that `P` sends. It never alters a message, and never
 sends one to an identity the engine did not address. So are the clogs and slow links of the
-clogged database-adapter target (§7.7). They delay messages; a spell updates a pair's link in
+clogged database-adapter target (§7.7) and of the multi-epoch target (§7.8). They delay messages; a spell updates a pair's link in
 place via `update_link`, and no in-flight message is lost. They never alter a message, and never
 send one to an identity the engine did not address.
 
 ## 7. Run structures
 
 Every target MUST use its bounded, deterministic structure below. Every cluster target (§7.1,
-§7.2, §7.4, §7.6, §7.7) draws its per-run handoff decision and optimistic lookahead per R29 and
+§7.2, §7.4, §7.6, §7.7, §7.8) draws its per-run handoff decision and optimistic lookahead per R29 and
 installs them on every engine. In the Twins targets, the fallback elector inside the scripted
 elector carries the run's optimistic lookahead. In the rollback target, the target-term filter
 covers every view of the target term, so early handoffs at the target view and optimistic
@@ -831,6 +846,64 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 4. **Report.** The run's report, plus the messages the clogs held and the links the slow plan
    changed (class links and spell links).
 
+### 7.8 Multi-epoch target
+
+1. **Setup.** As in §7.2, over the `any` backend, with short epochs. The input decodes its knobs
+   first, packed into two bytes as mixed-radix digits so that every one-byte input already varies
+   the faults, each at its smallest on exhausted bytes. The first byte gives `epoch_length` in
+   `2..=4`, `boundaries` in `1..=3`, `restarts` in `0..=3`, whether to prune, and
+   `network_faults`; the second gives `post_boundary_blocks` in `1..=epoch_length` and
+   `term_length` in `1..=4`. The prune controls follow when pruning is on. The tape is the whole
+   input, capped as every tape is, so short inputs still seed different runtimes; the empty
+   input's tape is `[0]`. The clog and slow plans are drawn beside
+   it from its tail as in §7.7, and a run whose `network_faults` is off runs without them, so
+   unpruned runs with restarts check I16 at a useful rate. The target height is the
+   `post_boundary_blocks`-th height of epoch `boundaries` (epoch `e` spans heights
+   `e * epoch_length` to `(e + 1) * epoch_length - 1`), so `2..=15`. The empty input runs two
+   heights per epoch across one boundary to height 2, with no restart, pruning, clog or slow
+   link.
+2. **Epochs.** Every node holds a scheme for each epoch `0..=4`, all over the four identities and
+   one signing ledger, each under the namespace `_COMMONWARE_GLUE_FUZZ_MULTI_EPOCH_E<epoch>`, so a
+   certificate verifies under the scheme of its epoch only. The round-robin elector shifts the
+   leader order by one participant per epoch. Marshal places heights in epochs by
+   `FixedEpocher::new(epoch_length)` and verifies certificates under the scheme of their epoch.
+   Each node's engine runs an epoch orchestrator in place of one Simplex engine:
+   - a `Muxer` splits the vote, certificate and Simplex resolver channels into one subchannel per
+     epoch; a vote or certificate on the subchannel of a later epoch (up to 4) goes to the backup,
+     which hints marshal at the last height of the current epoch with the sender as target;
+   - on every start the node enters the epoch of the height after marshal's processed one (at
+     most 4). An engine above epoch 0 starts from the block at the last height of the epoch
+     before, read from marshal, or from the boundary payload the node recorded when it crossed,
+     which survives its restarts;
+   - marshal's reporter holds the delivery of the last height of an epoch below 4 unacknowledged
+     while the node checks I19 over the epoch's heights, records the boundary payload, stops the
+     epoch's engine and starts the next epoch's, each engine journaling into its own partition
+     (`<prefix>-simplex-e<epoch>`); then the node acknowledges it. Until then marshal's processed
+     height stays below the boundary, so neither pruning nor a restart passes the boundary before
+     the node entered the next epoch.
+3. **Faults.** Paced restarts as in §7.2, and the clogs and slow links of §7.7. Pruning, when
+   drawn, is the stateful actor's periodic marshal and QMDB pruning, so it removes completed
+   epochs' blocks.
+4. **Measurement.** I1-I4, I9, I13, I14, I15 and I17 as in §7.7, and I19 at every boundary a
+   node crosses. At the heal, `TargetPolicy::AdvanceGlobalMaxBelow` sets the height
+   `h = max(min(global_max + 1, last(4)), target)`, where `global_max` is the highest height any
+   node applied, and watches every node below `last(4)`. Phase 2 then waits at most
+   `multi_epoch_post_gst_window(term_length, h, epoch(h))`: the §7.2 window for `h` plus, per
+   boundary up to `h`, a fetch and resolver round trip after a hint, the next engine's first view
+   (a term stall for multi-view terms, a leader timeout otherwise), its certification, a timeout
+   retry and 1 s of slack.
+   - Under `HealMode::Progress`, when `prune == None` and no clog or slow link is armed, every
+     watched node MUST apply `h` after GST within that window (I16). A wait that did not stall,
+     including one with no watched node, is followed by up to 5 s for the epoch entries of I18
+     before the end-of-run checks, so those checks also cover that tail.
+   - Otherwise Phase 2 is a safety-only tail. It waits within the same window until every watched
+     node applied `target` heights, counting heights applied before GST, so it may end at once or
+     on timeout, and asserts no liveness. It reports its own skip reason (`PruneEnabled` or
+     `DegradedNetwork`), also when no node is watched.
+5. **Report.** The run's report with the clogs' and slow links' counts, the target height, the
+   highest epoch each node entered, the engines started from a recorded boundary payload
+   (`anchor_floors`), and the finalizations checked under I19.
+
 ## 8. Invariants (must hold at the measurement point)
 
 At each target's measurement point, every applicable invariant below MUST hold; a violation is a
@@ -844,12 +917,15 @@ rollback targets. I14 applies to correct nodes in the Twins, restart, database-a
 state-sync, and rollback targets whose adapter is `any`, `current`, immutable standard, or
 keyless standard, and to the members of those adapters in the database-set target. The compact
 adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
-of the clogged database-adapter target. I16 applies to all four correct nodes of the restart,
-database-adapter, and state-sync targets when `prune == None` and no clogs or slow links are
-armed, and to `rollback_db` on every run (all four nodes when `prune == None` or `!plan.crash`;
-the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and `plan.crash`). I17
-applies to every run of the restart, database-adapter, clogged database-adapter, rollback, and
-state-sync targets.
+of the clogged database-adapter and multi-epoch targets. I16 applies to all four correct nodes of
+the restart, database-adapter, state-sync and multi-epoch targets when `prune == None` and no
+clogs or slow links are armed, and to `rollback_db` on every run (all four nodes when `prune ==
+None` or `!plan.crash`; the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and
+`plan.crash`). I17 applies to every run of the restart, database-adapter, clogged
+database-adapter, multi-epoch, rollback, and state-sync targets. I18 applies to the multi-epoch
+target's runs whose post-GST wait under `HealMode::Progress` did not stall, and I19 to every run
+of the multi-epoch target. I1-I3, I13 and I14
+apply to the multi-epoch target's correct nodes as to the restart target's.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -1005,7 +1081,7 @@ state-sync targets.
   harness.
 
 - **I15 — No decoded message dropped at a full ingress mailbox.** In the clogged database-adapter
-  target (§7.7), no correct node MUST drop a decoded message at a full ingress mailbox. Every
+  target (§7.7) and the multi-epoch target (§7.8), no correct node MUST drop a decoded message at a full ingress mailbox. Every
   ingress mailbox of the p2p codec's background receiver holds as many decoded messages as its
   network receiver reports through `capacity`, drops one that arrives when it is full, and counts
   it under a counter whose name ends with `ingress_decode_total`, with the status `Dropped`. The
@@ -1027,8 +1103,9 @@ state-sync targets.
   Decision, 2026-12-13: added I15 for the clogged database-adapter target, with the precondition
   above, after a clogged run dropped decoded messages that a clog released in one poll.
 
-- **I16 — Post-GST liveness.** In the restart, database-adapter, and state-sync targets whenever
-  `prune == None` and no clogs or slow links are armed (all four nodes), and in the rollback target
+- **I16 — Post-GST liveness.** In the restart, database-adapter, state-sync and multi-epoch
+  targets whenever `prune == None` and no clogs or slow links are armed (all four nodes; the
+  multi-epoch target with the capped target and window of §7.8), and in the rollback target
   on every run (all four nodes when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
   `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
   progress after Phase 1 completes (GST) within the target's timer-derived post-GST recovery
@@ -1043,7 +1120,8 @@ state-sync targets.
   - **Fresh target.** Every watched node MUST advance to at least `max(global_max + 1, required)`
     where `global_max` is the highest post-heal baseline across watched nodes, and satisfy the
     target's `required_heights` count past `scripted_through` (or above its sync anchor for a late
-    joiner).
+    joiner). The multi-epoch target caps `global_max + 1` at the last height of epoch 4 and does
+    not watch a node already there (§7.8).
   - **Timer-derived window and runtime margin.** The post-GST window is separate from Phase 1 and
     is computed directly in `liveness.rs` from `stack.rs` timer constants:
     - rotating base (`term_length == 1`): `3 * (LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + SKIP_TIMEOUT + FETCH_TIMEOUT + RESOLVER_TIMEOUT)` = 11.25 s;
@@ -1081,7 +1159,7 @@ state-sync targets.
   runs, and pruned restarts/state-sync safety-only.
 
 - **I17 — No forbidden processor event.** In the restart, database-adapter, clogged
-  database-adapter, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
+  database-adapter, multi-epoch, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
   tracing event at any of the sites below. Every engine of these targets runs the correct application, so
   each site is reachable only through a defect in the stack beneath it. A site is matched exactly
   on level, target (`commonware_glue::stateful::actor::processor`), and message; a prefix,
@@ -1113,6 +1191,19 @@ state-sync targets.
   Decision, 2026-12-19: added I17 over the all-correct cluster targets with four forbidden
   processor sites, each calibrated by at least 60 s of fuzzing per target with no hit; a site
   that fires in a correct run leaves the list rather than being matched more loosely.
+
+- **I18 — Every epoch entered.** In the multi-epoch target, on a run whose post-GST wait under
+  `HealMode::Progress` did not stall, every correct node MUST have started the engine of every
+  epoch `0..=boundaries` within 5 s of the wait's end, since a node can apply heights past a
+  boundary before its orchestrator releases it. A run that fails it panics with `I18 violated: engine <index> never
+  entered epoch <epoch>`.
+
+- **I19 — Finalizations belong to their epoch.** In the multi-epoch target, when a node crosses
+  the boundary of an epoch, every finalization its marshal serves for a height of that epoch MUST
+  be of that epoch, MUST verify under the epoch's scheme, and MUST NOT verify under the scheme of
+  an adjacent epoch. A height whose finalization marshal no longer serves (pruned, or finalized
+  only through a descendant) is skipped. A run that fails it panics with `I19 violated: the
+  marshal of <identity> serves a finalization ...`.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -1210,8 +1301,8 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
    errors for `stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`,
-   `stateful_cert_mock_state_sync`, `stateful_cert_mock_restarts_db_clog`, and `stateful_db_sync`
-   (acceptance criterion 1). The coding
+   `stateful_cert_mock_state_sync`, `stateful_cert_mock_restarts_db_clog`,
+   `stateful_cert_mock_multi_epoch`, and `stateful_db_sync` (acceptance criterion 1). The coding
    target is built with only its own feature enabled, so the standard targets are confirmed not
    to pull in the erasure coding stack.
 
@@ -1336,7 +1427,7 @@ reference implementation and may change without amending this document.
   routing a message never depends on when it is routed. Channels whose traffic carries no
   determinable view MUST follow the single stated rule required by A1.
 - **Clogs and slow links.** They change delivery by time, never by view, and only in the clogged
-  database-adapter target. Their hooks sit in the network and channel construction every target
+  database-adapter target and the multi-epoch target. Their hooks sit in the network and channel construction every target
   shares, and do nothing unless that target armed a plan on the run's thread. In a build without
   its feature, they are not compiled at all. A clog holds messages at the receivers and leaves
   the links as they are. A slow link replaces the link the harness installs. Neither changes a
