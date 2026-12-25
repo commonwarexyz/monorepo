@@ -25,7 +25,7 @@
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
-//!   crash; degraded links make the last node [`Fault::Slowed`] until GST; the
+//!   crash; degraded links make their victim [`Fault::Slowed`] until GST; the
 //!   clogs and slow links go through [`FaultEnvelope::admit`].
 //!
 //! A run with an axis also draws a channel cut over its disrupter input
@@ -282,8 +282,8 @@ pub(crate) fn prepare_with<I>(
     };
     let third = envelope.third(CRASH_TAG);
     let input = base(&mut envelope.inner);
-    // An input with no axis runs the fault-free baseline: the inner decoder
-    // gives the empty input degraded links, which are a fault.
+    // An input with no axis runs the fault-free baseline: degraded links are a
+    // fault.
     if envelope.axes.bits() == 0 {
         input.degraded_network = false;
     }
@@ -321,7 +321,7 @@ pub(crate) fn prepare_with<I>(
         }
     }
     if input.degraded_network {
-        grant(&mut budget, n - 1, Fault::Slowed, until_gst);
+        grant(&mut budget, input.degraded_victim, Fault::Slowed, until_gst);
     }
     envelope.admit(
         &mut budget,
@@ -341,9 +341,9 @@ mod tests {
     use super::*;
     use crate::marshal::end_to_end::{
         HeightOffset,
+        input::LAST_VALIDATOR,
         runner::{MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, seams},
     };
-    use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus::{
         Handoff,
         simplex::ForwardPolicy,
@@ -366,7 +366,7 @@ mod tests {
     };
 
     fn decode(data: &[u8]) -> FaultEnvelope<MarshalDisrupterInput> {
-        FaultEnvelope::arbitrary_take_rest(Unstructured::new(data)).expect("decodes")
+        super::super::framing::FramedCompoundDisrupter::decode(data).into_inner()
     }
 
     fn bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -402,6 +402,7 @@ mod tests {
             height_offset: HeightOffset::Zero,
             application: ApplicationChoice::AlwaysAccept,
             degraded_network: false,
+            degraded_victim: LAST_VALIDATOR,
             partition: Partition::Connected,
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
@@ -535,8 +536,8 @@ mod tests {
     /// the checked input.
     const PINNED: [u64; 3] = [30, 40, 76];
 
-    /// The empty input runs the fault-free baseline: no axis, reliable links
-    /// (the envelope clears the inner decoder's degraded links), no crash,
+    /// The empty input runs the fault-free baseline: no axis, reliable links,
+    /// no crash,
     /// every node at the run's settings, no slow verification, nothing held
     /// or slowed, no restart, and only the Byzantine node in the budget. It
     /// reaches its targets before GST, so the window never opens.

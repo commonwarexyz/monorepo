@@ -54,10 +54,13 @@ pub mod store;
 
 pub use ancestry_stream::{AncestryStreamInput, fuzz_marshal_ancestry_stream};
 pub use end_to_end::{
-    CompoundReport, Crash, Crashed, DropRule, FloorStart, MarshalDisrupterInput, MarshalMode,
-    MarshalMultiEpochInput, MarshalTwinsInput, MultiEpochReport, MultiEpochSimplex,
-    NotarizationBlockSplitScenarioInput, PreGstAction, RingDisrupterInput, RingTwinsInput, Role,
-    ScenarioTemplate, VerifyDelayPlan, crashed_with_state, fuzz_marshal_coding_block_poison,
+    CompoundReport, Crash, Crashed, DropRule, FloorStart, FramedCloggedDisrupter,
+    FramedCloggedTwins, FramedCompoundDisrupter, FramedCrashedDisrupter, FramedMultiEpoch,
+    FramedRingCloggedDisrupter, FramedRingCloggedTwins, FramedRingCompoundDisrupter,
+    FramedSlowedDisrupter, MarshalDisrupterInput, MarshalMode, MarshalMultiEpochInput,
+    MarshalTwinsInput, MultiEpochReport, MultiEpochSimplex, NotarizationBlockSplitScenarioInput,
+    PreGstAction, RingDisrupterInput, RingTwinsInput, Role, ScenarioTemplate, VerifyDelayPlan,
+    crashed_with_state, fuzz_marshal_coding_block_poison,
     fuzz_marshal_coding_block_poison_with_prefix, fuzz_marshal_coding_compound,
     fuzz_marshal_coding_disrupter, fuzz_marshal_coding_disrupter_with_prefix,
     fuzz_marshal_coding_gray_failure, fuzz_marshal_coding_rollback, fuzz_marshal_coding_twins,

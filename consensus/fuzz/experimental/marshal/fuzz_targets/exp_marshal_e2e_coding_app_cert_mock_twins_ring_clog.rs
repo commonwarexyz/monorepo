@@ -2,16 +2,16 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use commonware_consensus_fuzz_core::{SimplexCertificateMock, clog::Clogged};
+    use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_consensus_fuzz_marshal::marshal::{
-        RingTwinsInput, fuzz_marshal_coding_twins_ring_clog,
+        FramedRingCloggedTwins, fuzz_marshal_coding_twins_ring_clog,
     };
     use libfuzzer_sys::fuzz_target;
 
-    type FuzzInput = Clogged<RingTwinsInput>;
+    type FuzzInput = FramedRingCloggedTwins;
 
     fn fuzz(input: FuzzInput) {
-        fuzz_marshal_coding_twins_ring_clog::<SimplexCertificateMock>(input);
+        fuzz_marshal_coding_twins_ring_clog::<SimplexCertificateMock>(input.into_inner());
     }
 
     fuzz_target!(|input: FuzzInput| {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::marshal::end_to_end::{
-    HeightOffset, app::ApplicationChoice, block_disrupter::ANNOUNCE_ACTOR,
+    HeightOffset, app::ApplicationChoice, block_disrupter::ANNOUNCE_ACTOR, input::LAST_VALIDATOR,
 };
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
 use commonware_consensus::{
@@ -115,6 +115,7 @@ fn input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput 
         height_offset: HeightOffset::Zero,
         application: ApplicationChoice::AlwaysAccept,
         degraded_network: false,
+        degraded_victim: LAST_VALIDATOR,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,
         forwarding: ForwardPolicy::Disabled,
@@ -709,11 +710,10 @@ fn ts0002_reaches_its_request_on_the_standard_disrupter() {
 
 #[test]
 fn canonical_inputs_decode_as_documented() {
-    use arbitrary::{Arbitrary as _, Unstructured};
-
-    let input = MarshalDisrupterInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+    let input = MarshalDisrupterInput::decode(&[]);
     assert_eq!(input.partition, Partition::Connected);
-    assert!(input.degraded_network);
+    assert!(!input.degraded_network);
+    assert_eq!(input.degraded_victim, LAST_VALIDATOR);
     assert_eq!(input.required_containers, 1);
     assert_eq!(input.term_length, TermLength::ONE);
     assert!(matches!(input.strategy, StrategyChoice::AnyScope));
@@ -735,15 +735,18 @@ struct Repinned {
     optimistic_views: Option<ViewDelta>,
 }
 
-/// A prefix that splits one knob byte off and pins N4F0C4, a lookahead of one, a `Vote`
-/// handoff and a three-view term.
+/// A prefix that splits one knob byte off, when there is a raw byte, and pins N4F0C4, a
+/// lookahead of one, a `Vote` handoff and a three-view term.
 struct Repin(Arc<Mutex<Repinned>>);
 
 impl<P: Simplex> Prefix<P> for Repin {
     fn plan(&mut self, pins: &mut Pins<'_>) -> Budget {
         let mut seen = self.0.lock();
         seen.planned = Some(pins.input().clone());
-        pins.raw_bytes().remove(0);
+        let raw_bytes = pins.raw_bytes();
+        if !raw_bytes.is_empty() {
+            raw_bytes.remove(0);
+        }
         let configuration = pins.configuration(commonware_consensus_fuzz_core::N4F0C4);
         let lookahead = pins.lookahead(ViewDelta::new(1));
         let handoff = pins.handoff(Handoff::Vote(()));
@@ -1801,10 +1804,8 @@ async fn ts0001<P: Simplex>(cx: &PrefixContext<P>, card: &Card) {
 
 #[test]
 fn card_prefixes_leave_every_standard_base_reliable() {
-    use arbitrary::{Arbitrary as _, Unstructured};
-
     // The canonical input, which a reach check replays, and a connected one.
-    let canonical = MarshalDisrupterInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+    let canonical = MarshalDisrupterInput::decode(&[]);
     for base in BASES {
         for (name, input) in [
             ("canonical", canonical.clone()),

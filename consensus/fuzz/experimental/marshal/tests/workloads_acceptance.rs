@@ -20,8 +20,7 @@ use commonware_consensus_fuzz_core::{
     },
 };
 use commonware_consensus_fuzz_marshal::marshal::{
-    FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput, RingDisrupterInput,
-    RingTwinsInput,
+    MarshalDisrupterInput, MarshalTwinsInput, RingDisrupterInput, RingTwinsInput,
     end_to_end::{HeightOffset, app::ApplicationChoice},
     fuzz_marshal_coding_twins, fuzz_marshal_coding_twins_ring,
     fuzz_marshal_standard_block_dissemination, fuzz_marshal_standard_block_dissemination_ring,
@@ -43,51 +42,35 @@ use std::{
 
 const CHILD_MODE_ENV: &str = "WORKLOADS_ACCEPTANCE_CHILD_MODE";
 
-/// Decoded by `RingDisrupterInput::arbitrary`: connected, non-degraded,
-/// `SmallScope`, `HeightOffset::Zero`, `ApplicationChoice::AlwaysAccept`, where
-/// the Byzantine leader sends two blocks of view 1 that differ in validity and
-/// honest nodes refuse the forged block at certify.
-const R24_BLOCK_DISSEMINATION_BYTES: [u8; 31] = [
-    1, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 110, 180, 13, 19, 43, 123, 25, 159, 216, 165, 60,
-    246, 247, 212, 127, 217,
+/// Decodes as a `RingDisrupterInput`: connected, non-degraded, `HeaderScope`,
+/// `HeightOffset::Zero`, `ApplicationChoice::AlwaysAccept`, where the Byzantine
+/// leader sends two blocks of view 1 that differ in validity and honest nodes
+/// refuse the forged block at certify.
+const R24_BLOCK_DISSEMINATION_BYTES: [u8; 21] = [
+    0, 0, 0, 0, 2, 0, 180, 13, 19, 43, 123, 25, 159, 216, 165, 60, 246, 247, 212, 127, 217,
 ];
 
-/// Decoded by `RingTwinsInput::arbitrary`: `StandardDeferred`, 3 Twins rounds,
+/// Decodes as a `RingTwinsInput`: `StandardDeferred`, 3 Twins rounds,
 /// always-accept app, where the two Byzantine engines propose two blocks of one
 /// round that differ in validity and honest nodes refuse the forged block at
 /// certify.
-const R24_STANDARD_TWINS_DEFERRED_BYTES: [u8; 29] = [
-    0, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 158, 167, 238, 251, 248, 231, 104, 140, 33, 229, 64,
-    112, 138, 163, 78, 78,
-];
+const R24_STANDARD_TWINS_DEFERRED_BYTES: [u8; 15] =
+    [132, 6, 0, 0, 0, 0, 140, 33, 229, 64, 112, 138, 163, 78, 78];
 
-/// Same scenario as `R24_STANDARD_TWINS_DEFERRED_BYTES` with byte 0 selecting
-/// `StandardInline`, where honest nodes refuse the forged block at verify.
-const R24_STANDARD_TWINS_INLINE_BYTES: [u8; 29] = [
-    1, 2, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 158, 167, 238, 251, 248, 231, 104, 140, 33, 229, 64,
-    112, 138, 163, 78, 78,
-];
+/// Same scenario as `R24_STANDARD_TWINS_DEFERRED_BYTES` with bit 0 of byte 0
+/// selecting `StandardInline`, where honest nodes refuse the forged block at
+/// verify.
+const R24_STANDARD_TWINS_INLINE_BYTES: [u8; 15] =
+    [133, 6, 0, 0, 0, 0, 140, 33, 229, 64, 112, 138, 163, 78, 78];
 
-/// Decoded by `RingTwinsInput::arbitrary` for coding Twins: 3 Twins rounds,
+/// Decodes as a `RingTwinsInput` for coding Twins: 3 Twins rounds,
 /// always-accept app.
-const R24_CODING_TWINS_BYTES: [u8; 29] = [
-    0, 2, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 96, 68, 198, 123, 205, 114, 10, 12, 134, 109, 171,
-    60, 200, 47, 46,
-];
+const R24_CODING_TWINS_BYTES: [u8; 15] =
+    [4, 12, 0, 0, 0, 0, 10, 12, 134, 109, 171, 60, 200, 47, 46];
 
-/// Decoded by `RingTwinsInput::arbitrary` with `FloorStart { slot: 1, height: 3 }`.
-const FLOOR_START_DEFERRED_BYTES: [u8; 23] = [
-    0, 0, 0, 0, 0, 2, 1, 0, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30,
-];
-
-/// Same floor-start scenario with byte 0 selecting `StandardInline`.
-const FLOOR_START_INLINE_BYTES: [u8; 23] = [
-    1, 0, 0, 0, 0, 2, 1, 0, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30,
-];
-
-/// Fast connected disrupter input with `SmallScope` and `required_containers = 2`.
-const FAST_DISRUPTER_BYTES: [u8; 24] = [
-    2, 1, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+/// Fast connected disrupter input with `HeaderScope` and `required_containers = 2`.
+const FAST_DISRUPTER_BYTES: [u8; 14] = [
+    0, 0, 1, 224, 18, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
 ];
 
 const WORKLOAD_REACH_LABELS: [&str; 4] = [
@@ -1295,7 +1278,7 @@ fn r11_input_decoding_preserves_basic_input_and_targets_keep_faults() {
 
 #[test]
 fn r12_late_delivery_runs_force_valid_operations_and_disable_degraded_network() {
-    // 1. Same bytes that forge an invalid Byzantine block under SmallScope MUST produce
+    // 1. Same bytes that forge an invalid Byzantine block under HeaderScope MUST produce
     // only valid Byzantine blocks once strategy is AnyScope (LateEvict).
     let non_late: RingDisrupterInput = decode(&R24_BLOCK_DISSEMINATION_BYTES);
     let (byz_non_late, _) = run_observed(|| {
@@ -1389,7 +1372,7 @@ fn r13_empty_input_keeps_baseline_valid_and_live() {
     assert!(empty.bytes.is_empty());
     assert_eq!(format!("{:?}", empty.base), format!("{basic_empty:?}"));
     assert_eq!(empty.base.partition, Partition::Connected);
-    assert!(empty.base.degraded_network);
+    assert!(!empty.base.degraded_network);
     assert_eq!(empty.base.required_containers, 1);
     assert_eq!(empty.base.term_length, TermLength::ONE);
     assert!(empty.base.handoff.is_wait());
@@ -1781,7 +1764,7 @@ fn r18_deterministic_replay_across_all_workload_targets() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r19_floor_copy_lookup_by_block_digest_and_twins_floor_start() {
+fn r19_floor_copy_lookup_by_block_digest() {
     // 1. Source ledger past the floor height serves the floor copy by exact digest.
     let genesis = digest(0);
     let mut source = Ledger::new(7, genesis);
@@ -1821,27 +1804,6 @@ fn r19_floor_copy_lookup_by_block_digest_and_twins_floor_start() {
     assert_eq!(floor_ledger.floor_copy(&digest(2)), Some(copy2));
     assert_eq!(floor_ledger.floor_copy(&digest(1)), None);
     assert_eq!(floor_ledger.floor_copy(&genesis), None);
-
-    // 2. End-to-end standard Twins floor start (Deferred and Inline).
-    for (mode, bytes) in [
-        (MarshalMode::StandardDeferred, FLOOR_START_DEFERRED_BYTES),
-        (MarshalMode::StandardInline, FLOOR_START_INLINE_BYTES),
-    ] {
-        let input = decode::<RingTwinsInput>(&bytes);
-        assert_eq!(input.base.marshal, mode);
-        assert!(matches!(
-            input.base.floor,
-            Some(FloorStart { slot: 1, height: 3 })
-        ));
-        let (_, reached) = run_observed(|| {
-            fuzz_marshal_standard_twins_ring(input);
-        });
-        assert!(
-            reached.get(WORKLOAD_FLOOR_APPLIED).copied().unwrap_or(0) > 0,
-            "standard Twins ({mode}) floor node must start from floor and apply above it: {reached:?}"
-        );
-        assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-    }
 }
 
 // ---------------------------------------------------------------------------

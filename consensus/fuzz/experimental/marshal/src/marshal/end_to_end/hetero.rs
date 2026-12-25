@@ -464,11 +464,11 @@ mod tests {
         TermLength::new(NZU32!(length))
     }
 
-    /// The two tags, the disrupter input's header-mutation tag and the
-    /// channel cut's tag differ from each other and from every other tag
-    /// mixed into a stream of a Marshal or core input: the composable
-    /// format's, the fault envelope's and each of its axes as its plan reads
-    /// it, the plans over the runtime tape, and no tag at all.
+    /// The two tags, the channel cut's tag and the tags of the framed Marshal
+    /// inputs differ from each other and from every other tag mixed into a
+    /// stream of a Marshal or core input: the composable format's, the fault
+    /// envelope's and each of its axes as its plan reads it, the plans over
+    /// the runtime tape, and no tag at all.
     #[test]
     fn the_tags_are_disjoint_from_every_marshal_and_core_tag() {
         use commonware_consensus_fuzz_core::{
@@ -505,11 +505,19 @@ mod tests {
             sizes::SIZES_TAG,
             disrupter::PLAN_TAG,
         ]);
+        use super::super::{framing, input, multi_epoch};
         let ours = [
             MARSHAL_HETERO_TAG,
             MARSHAL_VERIFY_DELAY_TAG,
-            super::super::input::HEADER_MUTATION_TAG,
             super::super::channel_cut::MARSHAL_CHANNEL_CUT_TAG,
+            input::MARSHAL_DISRUPTER_TAG,
+            multi_epoch::MARSHAL_MULTI_EPOCH_TAG,
+            input::MARSHAL_TWINS_TAG,
+            crate::scenarios::input::MARSHAL_SCENARIO_PREFIX_TAG,
+            input::NOTARIZATION_SPLIT_TAG,
+            framing::MARSHAL_PLAN_TAG,
+            framing::MARSHAL_TAPE_PAD_TAG,
+            framing::SPLIT_TAPE_TAG,
         ];
         assert_eq!(BTreeSet::from(ours).len(), ours.len());
         for tag in ours {

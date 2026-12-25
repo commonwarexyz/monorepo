@@ -501,6 +501,7 @@ where
             &[self.engine],
             commonware_consensus_fuzz_core::ingress::Sample::Optional,
         );
+        self.observations.note_stopped();
         self.handle.abort();
         let _ = (&mut self.handle).await;
         commonware_runtime::Clock::sleep(context, downtime).await;

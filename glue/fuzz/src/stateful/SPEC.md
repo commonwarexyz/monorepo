@@ -135,10 +135,15 @@ produces, and on whether a block verifies.
   library entry point. Target files MUST contain no harness logic or fuzzing primitives; all such
   code belongs in `glue/fuzz/src/stateful`.
 - **R3 — Architectural conformance.** Every target MUST follow the established fuzz-crate
-  architecture: a thin `#![no_main]` target over library logic, a hand-written `Arbitrary` input
-  with explicit bounded controls followed by a remaining byte tape, deterministic execution driven
-  only by that tape, target-specific safety predicates implemented in the library, and a panicking
-  oracle that identifies the reproducing input.
+  architecture: a thin `#![no_main]` target over library logic, an input in the composable
+  static-extension format (`framing.rs`), deterministic execution driven only by the input's
+  controls and byte tape, target-specific safety predicates implemented in the library, and a
+  panicking oracle that identifies the reproducing input. The format places bounded typed config
+  extensions at fixed offsets from byte 0, with no tag or length on the wire, followed by a byte
+  tape of at most 32 KiB. A short non-empty input completes each region it does not cover from a
+  `FuzzRng` over the input XOR the region's tag, keeping its literal bytes in place, and gets a
+  tape of 8 bytes; the empty input gives every extension its mild default and an empty tape. The
+  probe target places its variable event program between its fixed 3-byte header and its tape.
 - **R4 — Twins topology.** The cluster MUST consist of five engines over four identities: three
   correct, and one virtual faulty identity composed of two engines instantiated from the real
   consensus codebase, sharing one signing key. Twins method is implemented via networking and the stateful application.
@@ -165,7 +170,8 @@ produces, and on whether a block verifies.
   unified three-phase GST model (Phase 0 lead-in, Phase 1 fault phase, Phase 2 heal barrier with
   in-flight drain and processing allowance, fresh `Application::finalized` baselines,
   `TargetPolicy::AdvanceGlobalMax`, and a separate timer-derived recovery window):
-  - `restarts`, `restarts_db`, and `state_sync` assert I16 over all four nodes whenever
+  - `restarts` and `restarts_db` assert I16 over all four nodes, and `state_sync` over its three
+    serving nodes and over its joiner when the joiner's sync finished before GST (§7.4), whenever
     `prune == None` and no clogs or slow links are armed; pruned runs (`prune == Some(_)`) remain
     safety-only because `PruneControls` retains only `W + 1 + retained_marshal_blocks`, where `W`
     is the run's acknowledgement window (2, or 1 or 4 under a size plan; `sizes.rs`), so 2 to 11
@@ -187,9 +193,10 @@ produces, and on whether a block verifies.
   not watched. Its pruned runs are safety-only
   for the reason above, and its degraded runs as `restarts_db_clog`'s.
 
-  Every run MUST report whether liveness was checked (including watched count, target height, and
-  simulated GST-to-target duration) or skipped with its reason; an empty eligible set is reported
-  as skipped, never passed.
+  Every run MUST report whether liveness was checked (including watched count, target height,
+  simulated GST-to-target duration, and why a node waited for was not watched, if one was not) or
+  skipped with its reason; an empty eligible set, or one with no watched node, is reported as
+  skipped, never passed.
 
   Decision, 2026-12-18: narrowed R8 from universal safety-only to conditional post-GST liveness
   (I16) on the four all-correct recovery targets using the unified three-phase GST lifecycle
@@ -330,11 +337,10 @@ produces, and on whether a block verifies.
   windows beyond the acknowledgement window, or no pruning at all. QMDB retention MUST NOT exceed
   marshal retention, which the actor asserts. The Twins targets do not prune.
 
-  Note on short inputs: in `RestartControls` and `StatefulDbRestartsFuzzInput`, the prune selector
-  sits at the fourth and fifth decoded bytes respectively and decodes an exhausted byte as `0`
-  (pruned), keeping libFuzzer's empty input on aggressive pruning while unpruned I16 runs enter
-  once inputs reach those bytes (`rollback_db` checks I16 on every run and `state_sync` defaults
-  to `prune == None` on short inputs).
+  Pruning is a fixed 2-byte extension whose all-zero value is no pruning. Its first byte gives
+  `prune == None` for 1/4 of its values on the restart, database-adapter, clogged and rollback
+  targets, and for 1/2 on the state-sync and multi-epoch targets. The empty input does not
+  prune.
 - **R25 — Late-joiner state sync.** The state-sync target MUST run three correct identities from
   genesis and start the fourth once they have applied a fuzz-selected number of heights or the
   lead-in cap (`LEAD_IN_TIMEOUT`, 10 s) expires, requesting peer state sync. The joiner MUST
@@ -380,7 +386,7 @@ produces, and on whether a block verifies.
   rollback did not stage is vacuous and is not a failure on its own.
 - **R28 — Clogs and slow links.** The clogged database-adapter target MUST run the
   database-adapter target's run (§7.2) with two time-based environment faults at the channel
-  layer, drawn from its input (§7.7):
+  layer, drawn from the input's 16-byte plan slot (§7.7):
   - clogs, which hold what one node sends or receives for a while and then deliver it in arrival
     order;
   - slow links, which give every directed pair a speed class for the whole run, with short spells
@@ -410,10 +416,9 @@ produces, and on whether a block verifies.
 - **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4, §7.6,
   §7.7, §7.8) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
   seeded by the run's decoded structured knobs followed by its byte tape (each byte XORed with a
-  fixed tag distinct from the rollback plan's tag), keeping every existing structured input layout
-  unchanged while ensuring short inputs whose tape falls back to `[0]` still vary across handoff
-  decisions and optimistic lookahead values. The multi-epoch target's tape is its whole input
-  (§7.8), so its short inputs also seed different runtimes.
+  fixed tag distinct from the rollback plan's tag), so inputs with the same tape still vary across
+  handoff decisions and optimistic lookahead values. Every non-empty input has a tape of at least
+  8 bytes (R3), so short inputs also seed different runtimes.
   - The configuration chooses one handoff decision uniformly from `Handoff::Wait`,
     `Handoff::Stage`, and `Handoff::Vote`, and one optimistic intra-term lookahead
     (`optimistic_views`): zero when `term_length == 1`, and sampled over `0..=term_length + 2`
@@ -479,7 +484,9 @@ The decomposition below is indicative: it records the structure the feature is e
 and is not itself a requirement. The target names in §5.2 are normative (R1, R2).
 
 - `mod.rs` — module wiring; re-exports the input type and the entry function.
-- `input.rs` — the fuzz input type and its hand-written `Arbitrary`.
+- `framing.rs` — the composable static-extension codec of R3: the config and plan extension
+  traits, fixed-offset decoding, the index-aligned short-input fallback, and the `encode` helpers.
+- `input.rs` — the fuzz input types, their config extensions, and their decoders and encoders.
 - `network.rs` — the per-channel split forwarders and routers that realise the twins partition.
 - `stack.rs` — construction of one engine: channels, dissemination, archives, marshal, Stateful,
   QMDB, and the Simplex engine, plus the restart path.
@@ -635,6 +642,10 @@ proposals within the target term are confined to `P` alike.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
 
+Input: `RunBaseExt` and `TwinsExt`, a 5-byte prefix with the tape from byte 5; the
+database-adapter Twins targets put `DatabaseExt` first, a 6-byte prefix with the tape from
+byte 6.
+
 ### 7.2 Restart and database-adapter targets
 
 1. **Setup.** Four correct identities are constructed. The restart target uses its existing
@@ -673,6 +684,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
 
+Input: the restart target reads `RunBaseExt`, `RestartsExt` and `PruneExt`, a 4-byte prefix with
+the tape from byte 4; the database-adapter target puts `DatabaseExt` first, a 5-byte prefix with
+the tape from byte 5.
+
 ### 7.3 Probe target
 
 1. **Setup.** The deterministic network is populated with real source Probe actors attached to real
@@ -684,6 +699,9 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 4. **Measurement.** If a floor is emitted, I7 and I8 are checked against the recorded source state
    and resolving sample. No floor is required when a sufficient valid sample was not collected. I4
    applies throughout.
+
+Input: the 3-byte `ProbeHeaderExt`, an event count at byte 3 (at most 24 events), the events,
+and the tape after them, completed to 8 bytes when fewer remain.
 
 ### 7.4 State-sync target
 
@@ -707,15 +725,31 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    crashes is GST.
 4. **Post-GST recovery and measurement (Phase 2).** When `prune == None`, the driver enters
    `HealMode::Progress`: it waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
-   per-node `max_applied` baselines, and requires every node (the joiner included) to reach
+   per-node `max_applied` baselines, and requires every watched node to reach
    `max(global_max + 1, required_heights)` and apply `required_heights` heights itself within the
-   timer-aware sync recovery window (I16). When `prune == Some(_)`, the driver runs a bounded
-   safety-only tail and reports `LivenessOutcome::Skipped(PruneEnabled)`: a joiner whose sync or
-   backfill stalls because the serving nodes pruned what it needed is a healthy timeout. I1-I4,
-   I9, I10, and I14 are checked. The joiner's first read-back, at the height above its sync
+   timer-aware sync recovery window (I16). The three serving nodes are always watched. The joiner
+   is watched only if its sync finished before GST. At GST, the instant `heal.at` records before
+   the drain, either its current start recorded a plan that did not choose peer state sync, which
+   follows a completed sync, or that start chose it and its stateful actor's `sync_done` gauge
+   reads 1, which a syncing start sets only after persisting its completed sync. A joiner stopped
+   for a restart whose new start has not recorded its plan has not finished. A joiner still
+   syncing at GST is not watched, because the target bounds neither its block rate nor how long a
+   serving node takes to serve a fetch (a fetch for operations past a serving node's latest
+   published snapshot waits for at most one publication while an apply is pending, and otherwise
+   fails and is retried), so no sync settings guarantee that the joiner catches up. Such a joiner
+   is waited for, after the watched nodes reach the target, until `SAFETY_TAIL_WINDOW` (15 s) after
+   GST or the end of the window, whichever comes first; missing it fails no I16 check, every safety
+   invariant still applies to it, and the run records
+   `LivenessOutcome::Checked { excluded: Some(SyncInProgress), .. }` (`excluded=sync-in-progress`
+   in the run record). When `prune == Some(_)`, the driver runs a
+   bounded safety-only tail and reports `LivenessOutcome::Skipped(PruneEnabled)`: a joiner whose
+   sync or backfill stalls because the serving nodes pruned what it needed is a healthy timeout.
+   I1-I4, I9, I10, and I14 are checked. The joiner's first read-back, at the height above its sync
    anchor, reads every key the sync brought in.
 5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
    engine, and I13 is checked.
+
+Input: `RunBaseExt`, `StateSyncExt` and `PruneExt`, a 6-byte prefix with the tape from byte 6.
 
 ### 7.5 Database-set target
 
@@ -758,11 +792,14 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    with the crash height's keys absent; it then re-executes the rest of the history and goes on
    with the rewind of step 4.
 
+Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
+
 ### 7.6 Rollback target
 
 1. **Setup.** As in §7.2, with four correct identities over the selected adapter and pruning per
-   the input. The structured controls are drawn as in the database-adapter target, without a
-   restart count. The plan is drawn from the tape with each byte XORed with a fixed tag, so the
+   the input. The structured controls are `DatabaseExt`, `RunBaseExt` and `PruneExt`, a 4-byte
+   prefix with the tape from byte 4: the database-adapter target's, without a restart count. The
+   plan is drawn from the tape with each byte XORed with a fixed tag, so the
    plan and the runtime's seed do not read the bytes alike. The target view `v` is the first
    view of the target term. `L` is the leader the round-robin elector of the run gives `v`.
    `P` is one of the three other identities, and `O1` and `O2` are the other two.
@@ -817,14 +854,16 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
 ### 7.7 Clogged database-adapter target
 
-1. **Setup.** As in §7.2. The input decodes from all of its bytes exactly as the database-adapter
-   target's does, and two plans are drawn beside it from its tail, from disjoint bytes:
-   - the slow plan, from the last 16 bytes;
-   - the clog plan, from the 16 bytes before them.
+1. **Setup.** As in §7.2. The input is the database-adapter target's 5-byte config prefix, then a
+   16-byte plan slot, with the tape from byte 21. The two plans come from disjoint halves of the
+   slot:
+   - the clog plan, from its first 8 bytes;
+   - the slow plan, from its last 8 bytes.
 
-   An input no longer than the database-adapter input's minimum size has neither plan, and one at
-   most 16 bytes longer has no clog plan. So the empty input runs the database-adapter target's
-   baseline, without faults.
+   A mutation of one half moves neither the other plan, the config nor the tape. A short
+   non-empty input completes the slot as every region (R3), so it already draws both plans. The
+   empty input has neither plan and runs the database-adapter target's baseline, without
+   faults.
 2. **Faults.**
    - The clog plan is empty for half of the inputs and otherwise holds one to three clogs. Each
      holds what one node sends, receives, or both, from a start to an end within 10 s of the
@@ -856,16 +895,13 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
 ### 7.8 Multi-epoch target
 
-1. **Setup.** As in §7.2, over the `any` backend, with short epochs. The input decodes its knobs
-   first, packed into two bytes as mixed-radix digits so that every one-byte input already varies
-   the faults, each at its smallest on exhausted bytes. The first byte gives `epoch_length` in
-   `2..=4`, `boundaries` in `1..=3`, `restarts` in `0..=3`, whether to prune, and
-   `network_faults`; the second gives `post_boundary_blocks` in `1..=epoch_length` and
-   `term_length` in `1..=4`. The prune controls follow when pruning is on. The tape is the whole
-   input, capped as every tape is, so short inputs still seed different runtimes; the empty
-   input's tape is `[0]`. The clog and slow plans are drawn beside
-   it from its tail as in §7.7, and a run whose `network_faults` is off runs without them, so
-   unpruned runs with restarts check I16 at a useful rate. The target height is the
+1. **Setup.** As in §7.2, over the `any` backend, with short epochs. The input is the 2-byte
+   `MultiEpochExt`, the 2-byte `PruneExt`, then the 16-byte plan slot of §7.7, with the tape from
+   byte 20. The first byte gives `restarts` in `0..=3`, `term_length` in `1..=4`,
+   `network_faults` (bit 4) and `post_boundary_blocks` in `1..=epoch_length`; the second gives
+   `epoch_length` in `2..=4` and `boundaries` in `1..=3`. Every one-byte input already varies the
+   restarts, the pruning and the network faults. A run whose `network_faults` is off runs without
+   the plans, so unpruned runs with restarts check I16 at a useful rate. The target height is the
    `post_boundary_blocks`-th height of epoch `boundaries` (epoch `e` spans heights
    `e * epoch_length` to `(e + 1) * epoch_length - 1`), so `2..=15`. The empty input runs two
    heights per epoch across one boundary to height 2, with no restart, pruning, clog or slow
@@ -926,8 +962,10 @@ state-sync, and rollback targets whose adapter is `any`, `current`, immutable st
 keyless standard, and to the members of those adapters in the database-set target. The compact
 adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
 of the clogged database-adapter and multi-epoch targets. I16 applies to all four correct nodes of
-the restart, database-adapter, state-sync and multi-epoch targets when `prune == None` and no
-clogs or slow links are armed, and to `rollback_db` on every run (all four nodes when `prune ==
+the restart, database-adapter and multi-epoch targets, and to the state-sync target's three
+serving nodes and to its joiner when the joiner's sync finished before GST (§7.4), when
+`prune == None` and no clogs or slow links are armed, and to `rollback_db` on every run (all four
+nodes when `prune ==
 None` or `!plan.crash`; the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and
 `plan.crash`). I17 applies to every run of the restart, database-adapter, clogged
 database-adapter, multi-epoch, rollback, and state-sync targets. I18 applies to the multi-epoch
@@ -1112,7 +1150,9 @@ apply to the multi-epoch target's correct nodes as to the restart target's.
   above, after a clogged run dropped decoded messages that a clog released in one poll.
 
 - **I16 — Post-GST liveness.** In the restart, database-adapter, state-sync and multi-epoch
-  targets whenever `prune == None` and no clogs or slow links are armed (all four nodes; the
+  targets whenever `prune == None` and no clogs or slow links are armed (all four nodes, except
+  that the state-sync target watches its joiner only when the joiner's sync finished before GST
+  (§7.4); the
   multi-epoch target with the capped target and window of §7.8), and in the rollback target
   on every run (all four nodes when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
   `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
@@ -1156,10 +1196,11 @@ apply to the multi-epoch target's correct nodes as to the restart target's.
     rollback) configuration. The panic is raised only after end-of-run safety checks (I9, I10,
     I13, I1-I3, I14, I15 where armed, and I17) complete, so any safety violation on a stalled run
     fails with its own invariant ID first. Passing runs record
-    `LivenessOutcome::Checked { watched, target, elapsed }`. Runs excluded by contract
-    (safety-only targets, `prune == Some(_)` on restarts/state-sync, armed clogs or slow links,
-    skipped runs, or an empty watch set) MUST record `LivenessOutcome::Skipped(reason)` on
-    `RunReport` rather than claiming a liveness pass.
+    `LivenessOutcome::Checked { watched, target, elapsed, excluded }`, where `watched` counts the
+    watched nodes and `excluded` names why a node that was waited for was not watched, if one was
+    not. Runs excluded by contract (safety-only targets, `prune == Some(_)` on
+    restarts/state-sync, armed clogs or slow links, skipped runs, or no watched node) MUST record
+    `LivenessOutcome::Skipped(reason)` on `RunReport` rather than claiming a liveness pass.
 
   Decision, 2026-12-18: added I16 under the unified three-phase GST model for all-correct recovery
   runs (all four nodes on unpruned restarts/state-sync and unpruned or non-crashing rollback;
@@ -1225,8 +1266,8 @@ no exclusion may be introduced in code.
   under a Byzantine outgoing leader), clogged/slow runs (`stateful_cert_mock_restarts_db_clog` with
   non-empty plans and no GST heal), pruned restart and state-sync runs (`prune == Some(_)`, where
   `PruneControls` can legally prune blocks or QMDB operations a restarted or late-joining node
-  needs), and the crashed leader `L` in a pruned crashing rollback run remain excluded from I16
-  per R8; stalled runs there are healthy.
+  needs), the crashed leader `L` in a pruned crashing rollback run, and a state-sync joiner still
+  syncing at GST (§7.4) remain excluded from I16 per R8; stalled runs there are healthy.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
 - **Restarting the compromised identity.** Excluded by R12.
@@ -1251,11 +1292,13 @@ no exclusion may be introduced in code.
   database-set target syncs, prunes, and reopens tuple sets with no consensus above them.
 - **Pruning in the Twins targets.** The restart, database-adapter, state-sync, and rollback
   targets prune per R24.
-- **Liveness of a pruned late joiner.** When `prune == Some(_)`, a joiner whose sync or backfill
+- **Liveness of a late joiner.** When `prune == Some(_)`, a joiner whose sync or backfill
   stalls because its serving nodes pruned the operations or marshal blocks it needs is a healthy
-  timeout (`LivenessOutcome::Skipped(PruneEnabled)`). When `prune == None`, the late joiner and
-  serving nodes are held to I16. The database-set target's bounded convergence check (§7.5)
-  continues to assert progress without consensus.
+  timeout (`LivenessOutcome::Skipped(PruneEnabled)`). When `prune == None`, the serving nodes are
+  held to I16, and the late joiner when its sync finished before GST. A joiner still syncing at
+  GST is not: a post-GST stall of its sync is not detected, while its safety invariants are still
+  checked. The database-set target's bounded convergence check (§7.5) continues to assert
+  progress without consensus.
 - **Real cryptography and non-deterministic runtimes.** Excluded by R9 and R14.
 - **Modifying any file outside `glue/fuzz/`.** Excluded by R10.
 
@@ -1394,7 +1437,10 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    - I16: one eligible node is isolated at GST by removing all of its links right at the heal
      barrier; on unpruned restart, state-sync, and rollback runs the driver panics with
      `I16 violated`, and when a workload fault (I14) is planted on the same stalled unpruned
-     restart run, `I14 violated` fires before `I16 violated`. On restart and state-sync runs with
+     restart run, `I14 violated` fires before `I16 violated`. On the state-sync target, the
+     isolated node is a joiner whose sync finished before GST; `JOINER_SYNCING_AT_GST`
+     (`state_sync.rs`), whose joiner is still syncing at GST, runs without panicking and records
+     `excluded=sync-in-progress`. On restart and state-sync runs with
      pruning enabled (and on clogged runs with clogs or slow links armed), the run passes without
      panicking and reports `LivenessOutcome::Skipped`; the database-adapter target shares
      `restarts::execute` and is covered by both the restart control and live equivalence tests. On

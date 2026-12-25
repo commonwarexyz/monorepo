@@ -2,13 +2,15 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use commonware_consensus_fuzz_core::{SimplexCertificateMock, slow::Slowed};
+    use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_consensus_fuzz_marshal::marshal::{
-        MarshalDisrupterInput, fuzz_marshal_standard_disrupter,
+        FramedSlowedDisrupter, fuzz_marshal_standard_disrupter,
     };
     use libfuzzer_sys::fuzz_target;
 
-    fuzz_target!(|input: Slowed<MarshalDisrupterInput>| {
-        input.run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+    fuzz_target!(|input: FramedSlowedDisrupter| {
+        input
+            .into_inner()
+            .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
     });
 }

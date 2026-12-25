@@ -35,6 +35,7 @@ use super::{
     block_disrupter::{BlockStamps, MarshalBroadcastFault, Stamps},
     coding_stack::{CodingB, CodingCtx, CommitmentOf, DigestLookups, FaultyProposer},
     compound,
+    framing::{FramedInput, framed_input},
     hetero::PhaseVerifyDelay,
     invariants::ConsensusParentDigest,
     runner::{HonestApps, dissemination_input, run_standard_disrupter_workload},
@@ -44,7 +45,6 @@ use super::{
         stack::{DEQUE_SIZE, DeferredMarshal, InlineMarshal, MarshalChoice, TwinsBlockBuilder},
     },
 };
-use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::Feedback;
 use commonware_codec::Codec;
 use commonware_consensus::{
@@ -907,7 +907,8 @@ impl Stamps for DisseminationStamps {
 
 /// Input of a workload target whose basic target takes a
 /// [`MarshalDisrupterInput`]: the fuzzer's bytes, and the input of the basic
-/// target decoded from the same bytes as the basic target decodes it.
+/// target decoded from the same bytes as the basic target decodes it. The
+/// ring stream reads the bytes from byte 0.
 #[derive(Debug, Clone)]
 pub struct RingDisrupterInput {
     /// The fuzzer's bytes, up to `MAX_RAW_BYTES`: the ring stream and the
@@ -917,16 +918,26 @@ pub struct RingDisrupterInput {
     pub base: MarshalDisrupterInput,
 }
 
-impl<'a> Arbitrary<'a> for RingDisrupterInput {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let bytes = u
-            .peek_bytes(u.len().min(MAX_RAW_BYTES))
-            .ok_or(arbitrary::Error::NotEnoughData)?
-            .to_vec();
-        let base = MarshalDisrupterInput::arbitrary(u)?;
-        Ok(Self { bytes, base })
+impl FramedInput for RingDisrupterInput {
+    type Config = <MarshalDisrupterInput as FramedInput>::Config;
+
+    fn from_frame(extensions: Self::Config, tape: Vec<u8>, raw: &[u8]) -> Self {
+        Self {
+            bytes: raw[..raw.len().min(MAX_RAW_BYTES)].to_vec(),
+            base: MarshalDisrupterInput::from_frame(extensions, tape, raw),
+        }
+    }
+
+    fn to_frame(&self) -> (Self::Config, Vec<u8>) {
+        self.base.to_frame()
+    }
+
+    fn stream(&self) -> Option<&[u8]> {
+        Some(&self.bytes)
     }
 }
+
+framed_input!(RingDisrupterInput);
 
 /// The number of blocks `fault` builds.
 const fn disseminated(fault: MarshalBroadcastFault) -> usize {
@@ -1639,7 +1650,8 @@ impl<P: Simplex> CodingTwinsWorkload<P> for RingTwinsWorkload {
 
 /// Input of a workload target whose basic target takes a
 /// [`MarshalTwinsInput`]: the fuzzer's bytes, and the input of the basic
-/// target decoded from the same bytes as the basic target decodes it.
+/// target decoded from the same bytes as the basic target decodes it. The
+/// ring stream reads the bytes from byte 0.
 #[derive(Debug, Clone)]
 pub struct RingTwinsInput {
     /// The fuzzer's bytes, up to `MAX_RAW_BYTES`: the ring stream and the
@@ -1649,16 +1661,26 @@ pub struct RingTwinsInput {
     pub base: MarshalTwinsInput,
 }
 
-impl<'a> Arbitrary<'a> for RingTwinsInput {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let bytes = u
-            .peek_bytes(u.len().min(MAX_RAW_BYTES))
-            .ok_or(arbitrary::Error::NotEnoughData)?
-            .to_vec();
-        let base = MarshalTwinsInput::arbitrary(u)?;
-        Ok(Self { bytes, base })
+impl FramedInput for RingTwinsInput {
+    type Config = <MarshalTwinsInput as FramedInput>::Config;
+
+    fn from_frame(extensions: Self::Config, tape: Vec<u8>, raw: &[u8]) -> Self {
+        Self {
+            bytes: raw[..raw.len().min(MAX_RAW_BYTES)].to_vec(),
+            base: MarshalTwinsInput::from_frame(extensions, tape, raw),
+        }
+    }
+
+    fn to_frame(&self) -> (Self::Config, Vec<u8>) {
+        self.base.to_frame()
+    }
+
+    fn stream(&self) -> Option<&[u8]> {
+        Some(&self.bytes)
     }
 }
+
+framed_input!(RingTwinsInput);
 
 /// The ring workload of a Twins run over `bytes`, whose honest nodes give
 /// their ring verdicts as `marshal` does. Prints the start line.
@@ -1754,7 +1776,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::framing::{
+            FramedCompoundDisrupter, FramedRingCloggedDisrupter, FramedRingCloggedTwins,
+            FramedRingCompoundDisrupter, MARSHAL_TAPE_PAD_TAG, tape_from,
+        },
+        *,
+    };
     use commonware_codec::{Copying, DecodeExt};
     use commonware_consensus::{Block as _, CertifiableBlock as _, Heightable as _};
     use commonware_consensus_fuzz_core::{
@@ -1765,7 +1793,7 @@ mod tests {
     use commonware_cryptography::Digestible as _;
 
     fn decode(bytes: &[u8]) -> RingDisrupterInput {
-        RingDisrupterInput::arbitrary(&mut Unstructured::new(bytes)).expect("every input decodes")
+        RingDisrupterInput::decode(bytes)
     }
 
     /// A leading Disrupter publishes blocks in the plain standard disrupter
@@ -1794,7 +1822,7 @@ mod tests {
         let input = decode(&[]);
         let (_, fault) = dissemination_input(input.base.clone());
         assert_eq!(fault, MarshalBroadcastFault::LateEvict);
-        assert!(input.base.degraded_network);
+        assert!(!input.base.degraded_network);
         reach::reset();
         byzantine::reset();
         let (_, _, honest) = run_standard_block_dissemination_ring::<
@@ -1963,7 +1991,7 @@ mod tests {
     }
 
     fn decode_twins(bytes: &[u8]) -> RingTwinsInput {
-        RingTwinsInput::arbitrary(&mut Unstructured::new(bytes)).expect("every input decodes")
+        RingTwinsInput::decode(bytes)
     }
 
     /// Runs `run` twice from fresh counters and requires the same auditor
@@ -2305,38 +2333,32 @@ mod tests {
         run.deliver(1, &stale);
     }
 
-    /// The fault wrappers decode the workload input from all the bytes
-    /// unchanged, and the empty input has no fault plan.
+    /// The fault wrappers decode the workload input's configuration and ring
+    /// bytes as the unwrapped input does, its tape from after the 16-byte
+    /// fault-plan slot, and the empty input has no fault plan.
     #[test]
-    fn fault_wrapped_ring_inputs_decode_the_inner_input_unchanged() {
-        let envelope =
-            FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&[]))
-                .expect("decodes");
+    fn fault_wrapped_ring_inputs_decode_the_inner_input_around_the_slot() {
+        let envelope = FramedRingCompoundDisrupter::decode(&[]).into_inner();
         assert_eq!(envelope.axes, Axes::default());
         assert!(envelope.clogs.is_empty() && envelope.slow.is_empty());
         assert_eq!(envelope.third(fault_envelope::CRASH_TAG), None);
-        let clogged = Clogged::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&[]))
-            .expect("decodes");
+        let clogged = FramedRingCloggedDisrupter::decode(&[]).into_inner();
         assert!(clogged.plan.is_empty());
-        let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&[]))
-            .expect("decodes");
+        let clogged = FramedRingCloggedTwins::decode(&[]).into_inner();
         assert!(clogged.plan.is_empty());
         for bytes in std::iter::once(Vec::new()).chain(fixed_inputs(8)) {
-            let direct = format!("{:?}", decode(&bytes));
-            let envelope =
-                FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
-                    .expect("decodes");
+            let tape = tape_from(&bytes, 6 + 16, MARSHAL_TAPE_PAD_TAG);
+            let mut direct = decode(&bytes);
+            direct.base.raw_bytes = tape.clone();
+            let direct = format!("{direct:?}");
+            let envelope = FramedRingCompoundDisrupter::decode(&bytes).into_inner();
             assert_eq!(format!("{:?}", envelope.inner), direct);
-            let clogged =
-                Clogged::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
-                    .expect("decodes");
+            let clogged = FramedRingCloggedDisrupter::decode(&bytes).into_inner();
             assert_eq!(format!("{:?}", clogged.inner), direct);
-            let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&bytes))
-                .expect("decodes");
-            assert_eq!(
-                format!("{:?}", clogged.inner),
-                format!("{:?}", decode_twins(&bytes))
-            );
+            let clogged = FramedRingCloggedTwins::decode(&bytes).into_inner();
+            let mut twins = decode_twins(&bytes);
+            twins.base.raw_bytes = tape;
+            assert_eq!(format!("{:?}", clogged.inner), format!("{twins:?}"));
         }
     }
 
@@ -2346,13 +2368,8 @@ mod tests {
     #[test]
     fn compound_prepare_with_matches_marshal_prepare() {
         for bytes in std::iter::once(Vec::new()).chain(fixed_inputs(16)) {
-            let ring =
-                FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
-                    .expect("decodes");
-            let plain = FaultEnvelope::<MarshalDisrupterInput>::arbitrary_take_rest(
-                Unstructured::new(&bytes),
-            )
-            .expect("decodes");
+            let ring = FramedRingCompoundDisrupter::decode(&bytes).into_inner();
+            let plain = FramedCompoundDisrupter::decode(&bytes).into_inner();
             let (ring, ring_crash, ring_budget, ring_settings, ring_cut) =
                 compound::prepare_with(ring, false, |input| &mut input.base);
             let (plain, plain_crash, plain_budget, plain_settings, plain_cut) =
@@ -2406,9 +2423,7 @@ mod tests {
         marshal: MarshalChoice,
         bytes: &[u8],
     ) -> (compound::Report, String, Duration) {
-        let envelope =
-            FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(bytes))
-                .expect("decodes");
+        let envelope = FramedRingCompoundDisrupter::decode(bytes).into_inner();
         let mut run = None;
         let report = ingress::checked(|| {
             compound::run_with(
@@ -2437,17 +2452,17 @@ mod tests {
     }
 
     /// The empty input of each fault-composed workload target runs the
-    /// fault-free baseline of its workload target: the clogged targets run
-    /// it unchanged, and the compound targets with the degraded links of the
-    /// empty input cleared.
+    /// fault-free baseline of its workload target unchanged.
     #[test]
     fn empty_inputs_run_the_fault_free_baseline() {
         for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
             let (report, state, end) = disrupter_ring_compound(marshal, &[]);
             assert_eq!(report.axes, Axes::default(), "{marshal}");
-            let mut input = decode(&[]);
-            input.base.degraded_network = false;
-            assert_eq!((state, end), disrupter_ring(marshal, input), "{marshal}");
+            assert_eq!(
+                (state, end),
+                disrupter_ring(marshal, decode(&[])),
+                "{marshal}"
+            );
         }
         let dissemination = |input: RingDisrupterInput| {
             let (state, end, _) = run_standard_block_dissemination_ring::<
@@ -2455,18 +2470,15 @@ mod tests {
             >(input);
             (state, end)
         };
-        let clogged = Clogged::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&[]))
-            .expect("decodes");
+        let clogged = FramedRingCloggedDisrupter::decode(&[]).into_inner();
         assert_eq!(clogged.run(dissemination), dissemination(decode(&[])));
         let standard = |input: RingTwinsInput| {
             let (_, state, end) = run_standard_twins_ring(input);
             (state, end)
         };
-        let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&[]))
-            .expect("decodes");
+        let clogged = FramedRingCloggedTwins::decode(&[]).into_inner();
         assert_eq!(clogged.run(standard), standard(decode_twins(&[])));
-        let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&[]))
-            .expect("decodes");
+        let clogged = FramedRingCloggedTwins::decode(&[]).into_inner();
         assert_eq!(
             clogged.run(run_coding_twins_ring::<Mock>),
             run_coding_twins_ring::<Mock>(decode_twins(&[]))
@@ -2479,20 +2491,17 @@ mod tests {
     fn fault_composed_ring_targets_smoke() {
         let short: Vec<u8> = fixed_inputs(3).last().expect("three inputs");
         for bytes in [Vec::new(), short] {
-            let envelope = || {
-                FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
-                    .expect("decodes")
-            };
+            let envelope = || FramedRingCompoundDisrupter::decode(&bytes).into_inner();
             let _ = fuzz_marshal_standard_disrupter_ring_compound::<Mock>(envelope());
             let _ = fuzz_marshal_standard_inline_disrupter_ring_compound::<Mock>(envelope());
             fuzz_marshal_standard_block_dissemination_ring_clog::<
                 SimplexCertificateMockByzantineFirstLeader,
-            >(Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"));
+            >(FramedRingCloggedDisrupter::decode(&bytes).into_inner());
             fuzz_marshal_standard_twins_ring_clog(
-                Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"),
+                FramedRingCloggedTwins::decode(&bytes).into_inner(),
             );
             fuzz_marshal_coding_twins_ring_clog::<Mock>(
-                Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"),
+                FramedRingCloggedTwins::decode(&bytes).into_inner(),
             );
         }
     }
@@ -2645,9 +2654,7 @@ mod tests {
             let (mut split_runs, mut double_rounds) = (0, 0);
             let mut kinds = BTreeMap::new();
             for bytes in diag_inputs() {
-                let Ok(input) = RingTwinsInput::arbitrary(&mut Unstructured::new(&bytes)) else {
-                    continue;
-                };
+                let input = RingTwinsInput::decode(&bytes);
                 reach::reset();
                 byzantine::reset();
                 let (size, stream) = RingStream::open(input.bytes.clone());

@@ -44,7 +44,7 @@ use super::{
     block_disrupter::HeightOffset,
     channel_cut, crash,
     gray::NO_PROGRESS,
-    input::MarshalDisrupterInput,
+    input::{LAST_VALIDATOR, MarshalDisrupterInput},
     runner::{
         MARSHAL_LIVENESS_WINDOW, POLL, delivered, highest_delivered, run_coding_disrupter,
         run_standard_disrupter, signer_of, wait_for_targets,
@@ -129,6 +129,7 @@ pub fn decode(input: &RollbackInput) -> (MarshalDisrupterInput, RollbackPlan) {
         height_offset: HeightOffset::Zero,
         application: ApplicationChoice::AlwaysAccept,
         degraded_network: false,
+        degraded_victim: LAST_VALIDATOR,
         partition: Partition::Connected,
         strategy: StrategyChoice::AnyScope,
         forwarding,
