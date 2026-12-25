@@ -345,8 +345,8 @@ mod tests {
             StandardN4, StandardN7, StrategyExt, TermExt, WithholdExt,
         },
         fault_envelope::PLAN_SLOT_BYTES,
-        fault_profile::FaultProfileExt,
-        framing::{MIN_TAPE_LEN, PlanExtension, SlottedFramedInput},
+        fault_profile::{FaultProfileExt, Profile},
+        framing::{ConfigTuple, MIN_TAPE_LEN, PlanExtension, SlottedFramedInput},
         hetero::HeteroExt,
         knobs::KnobsExt,
         reach::{CampaignReport, audit},
@@ -793,5 +793,53 @@ mod tests {
             executed.contains_key(oracle::SAFETY_MEASURED),
             "{executed:?}"
         );
+    }
+
+    /// The profile bytes that select `profile`.
+    fn profile_ext(profile: Profile) -> FaultProfileExt {
+        (0..=u8::MAX)
+            .map(|byte| FaultProfileExt { raw: [byte, 0] })
+            .find(|ext| ext.profile() == profile)
+            .expect("a byte selects every profile")
+    }
+
+    /// Decode mode records the families a fault profile arms, as its runner
+    /// records them before the run: a gray failure and clogs on a mild
+    /// standard input, which the run then records too, and a rollback and
+    /// clogs on a mild chaos input.
+    #[test]
+    fn decode_mode_records_the_families_of_a_fault_profile() {
+        let mut extensions = <catalog::Standard as ConfigTuple>::mild_default();
+        extensions.9 = profile_ext(Profile::GrayAndClog);
+        let data = FramedInput {
+            extensions,
+            tape: tape(0),
+        }
+        .encode();
+        let standard = target("exp_simplex_cert_mock");
+        let (decoded, _) = audit::run_one(standard, audit::Mode::Decode, &data);
+        for label in [fault::GRAY_FAILURE_ACTIVE, fault::CLOG_ACTIVE] {
+            assert!(decoded.contains_key(label), "{label}: {decoded:?}");
+        }
+        let (executed, _) = audit::run_one(standard, audit::Mode::Execute, &data);
+        for label in decoded.keys() {
+            assert!(executed.contains_key(label), "{label}: {executed:?}");
+        }
+
+        let mut extensions = <catalog::Chaos as ConfigTuple>::mild_default();
+        extensions.7 = profile_ext(Profile::RollbackAndClog);
+        let data = FramedInput {
+            extensions,
+            tape: tape(0),
+        }
+        .encode();
+        let (decoded, _) = audit::run_one(
+            target("exp_simplex_cert_mock_chaos"),
+            audit::Mode::Decode,
+            &data,
+        );
+        for label in [fault::ROLLBACK_ACTIVE, fault::CLOG_ACTIVE] {
+            assert!(decoded.contains_key(label), "{label}: {decoded:?}");
+        }
     }
 }
