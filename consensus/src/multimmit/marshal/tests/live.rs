@@ -376,3 +376,9 @@ fn quiet_period_proof_is_not_a_fetch_retry() {
         0x0f, 0xa2, 0xff, 0x91, 0xff, 0xb8, 0x3a, 0xeb, 0x13,
     ]);
 }
+
+#[test]
+fn the_largest_seed_builds_a_committee() {
+    // The input maps to seed u64::MAX, from which the mock derives one genesis tip per chain.
+    exercise(&[0xff; 8]);
+}
