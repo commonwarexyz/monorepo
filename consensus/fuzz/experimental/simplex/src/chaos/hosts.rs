@@ -37,9 +37,9 @@ use crate::mallory::lifecycle;
 use commonware_consensus::simplex::mocks::{relay, reporter};
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, Mode, NAMESPACE, NetworkChannels, PublicKeyOf,
-    build_validator_with_reporter, congestion::CongestionPlan, hetero::HeteroPlan, hosts::Cluster,
-    knobs::KnobPlan, print_fuzz_input, simplex::Simplex, single_node_tear::TEAR_TAG,
-    torn_crash::TornCrash, yielding_sync,
+    build_validator_with_reporter, channel_cut::ChannelCutPlan, congestion::CongestionPlan,
+    hetero::HeteroPlan, hosts::Cluster, knobs::KnobPlan, print_fuzz_input, simplex::Simplex,
+    single_node_tear::TEAR_TAG, torn_crash::TornCrash, yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::Oracle;
@@ -279,14 +279,16 @@ pub(crate) fn run<P: Simplex>(input: FuzzInput) {
 /// the episode. Syncs are suspended as in Chaos, so a crash can land between a
 /// write and its sync and every restart runs the durability check; the scope
 /// is taken here, so the fuzz entry and the controls cannot differ in it.
-/// Every engine runs the chaos settings, so the input's knobs, congestion and
-/// heterogeneous settings are cleared and the checks expect none of them.
+/// Every engine runs the chaos settings, so the input's knobs, congestion,
+/// heterogeneous settings and channel cut are cleared and the checks expect
+/// none of them.
 fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     runner::pin_input(&mut input);
     input.knobs = KnobPlan::DEFAULT;
     input.congestion = CongestionPlan::OFF;
     input.hetero = HeteroPlan::DEFAULT;
+    input.channel_cut = ChannelCutPlan::OFF;
 
     log::clear();
 
@@ -359,6 +361,7 @@ fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCr
             &input,
             steps,
             &mut hosts,
+            None,
         )
         .await
     })

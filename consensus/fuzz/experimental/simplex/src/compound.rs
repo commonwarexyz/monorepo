@@ -22,17 +22,19 @@
 //!   before most of them start;
 //! - the Byzantine nodes are persistent faults; a cut makes every node
 //!   [`Fault::Partitioned`], degraded links make the victim
-//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`] and temporary
-//!   congestion makes each of its targets [`Fault::Congested`] until GST; the
-//!   clogs and slow links go through [`FaultEnvelope::admit`], the clogs until
-//!   their end or GST, the slow links until GST.
+//!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`], temporary
+//!   congestion makes each of its targets [`Fault::Congested`] and a
+//!   temporary channel cut makes each of its targets [`Fault::ChannelCut`]
+//!   until GST; the clogs and slow links go through [`FaultEnvelope::admit`],
+//!   the clogs until their end or GST, the slow links until GST.
 //!
 //! The Standard runner then heals at GST and opens the budget's measured
 //! window ([`open_window`]), which panics if a temporary fault is still
 //! recorded. Progress is measured from that heal: each reporter must finalize
 //! a view above the highest any had finalized by then, and at least the
 //! required one. A run left with no network fault (every clog and slow link
-//! refused, no cut and no degraded links) has no fault phase and no heal.
+//! refused, no cut, no channel cut and no degraded links) has no fault phase
+//! and no heal.
 //!
 //! [`open_window`]: commonware_consensus_fuzz_core::progress::open_window
 
@@ -188,6 +190,12 @@ pub(crate) fn prepare(
             grant(&mut budget, node, Fault::Congested, temporary(gst));
         }
     }
+    if input.channel_cut.is_temporary() {
+        let faults = input.configuration.faults as usize;
+        for node in input.channel_cut.targets(n, faults) {
+            grant(&mut budget, node, Fault::ChannelCut, temporary(gst));
+        }
+    }
     envelope.fit_clogs(gst);
     envelope.admit(
         &mut budget,
@@ -210,6 +218,7 @@ mod tests {
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice,
+        channel_cut::{self, ChannelCutMode, ChannelCutPlan, ChannelMask},
         congestion::{CongestionMode, CongestionPlan, Direction, Scope},
         fault_envelope::{PLAN_SLOT_BYTES, Plans},
         hetero::HeteroPlan,
@@ -247,8 +256,8 @@ mod tests {
     }
 
     /// Three inputs that stack all three axes and check progress at the
-    /// default knobs and homogeneous settings: two with an adaptive cut of their own, and a connected
-    /// one the cut axis cuts.
+    /// default knobs and homogeneous settings, with no channel cut: two with an
+    /// adaptive cut of their own, and a connected one the cut axis cuts.
     fn pinned() -> [FaultEnvelope<FuzzInput>; 3] {
         let adaptive = Partition::Adaptive(Vec::new());
         [
@@ -264,6 +273,7 @@ mod tests {
             envelope.inner.knobs = KnobPlan::DEFAULT;
             envelope.inner.congestion = CongestionPlan::OFF;
             envelope.inner.hetero = HeteroPlan::DEFAULT;
+            envelope.inner.channel_cut = ChannelCutPlan::OFF;
             envelope
         })
     }
@@ -423,6 +433,59 @@ mod tests {
         run(envelope, bursting_run);
     }
 
+    /// A temporary cut of the resolver and the block relay on every node,
+    /// stacked on the clogs and the cut of a pinned input: the budget grants
+    /// each node its channel cut until GST, and the run passes the heal
+    /// barrier, which a channel cut left in place fails, and the measured
+    /// progress check.
+    #[test]
+    fn a_temporary_channel_cut_heals_before_the_measured_progress() {
+        let [mut envelope, ..] = pinned();
+        envelope.inner.channel_cut = ChannelCutPlan {
+            mode: ChannelCutMode::Temporary,
+            channels: ChannelMask::from_bits(
+                ChannelMask::RESOLVER.bits() | ChannelMask::BLOCK_RELAY.bits(),
+            ),
+            direction: channel_cut::Direction::Bidirectional,
+            scope: channel_cut::Scope::All,
+            peer_select: 0,
+        };
+        let (_, budget) = prepare(envelope.clone());
+        for node in 0..4 {
+            assert!(budget.faults(node).contains(&Fault::ChannelCut), "{budget}");
+        }
+        run(envelope, standard_run);
+    }
+
+    /// A channel cut fault the run never heals stops it at the heal barrier
+    /// with the budget's named panic.
+    #[test]
+    fn an_unhealed_channel_cut_stops_the_run_at_the_barrier() {
+        let [envelope, ..] = pinned();
+        let (envelope, mut budget) = prepare(envelope);
+        let heal_by = gst_after(envelope.inner.runtime_tape());
+        grant(
+            &mut budget,
+            2,
+            Fault::ChannelCut,
+            Lifetime::Temporary { heal_by },
+        );
+        let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            run_prepared(envelope, budget, standard_run)
+        }))
+        .expect_err("the barrier panics");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("fault budget:")
+                && message.contains("still channel_cut at the heal barrier"),
+            "{message}"
+        );
+        assert!(!fault_budget::armed());
+    }
+
     /// Unclog bursts alone on a connected input with clogs: the run passes
     /// the heal barrier and the measured progress check.
     #[test]
@@ -435,6 +498,7 @@ mod tests {
         envelope.inner.knobs = KnobPlan::DEFAULT;
         envelope.inner.congestion = CongestionPlan::BURST_ONLY;
         envelope.inner.hetero = HeteroPlan::DEFAULT;
+        envelope.inner.channel_cut = ChannelCutPlan::OFF;
         run(envelope, bursting_run);
     }
 
@@ -461,6 +525,7 @@ mod tests {
         envelope.inner.block_filter = BlockFilterChoice::None;
         envelope.inner.degraded_network = false;
         envelope.inner.hetero = HeteroPlan::DEFAULT;
+        envelope.inner.channel_cut = ChannelCutPlan::OFF;
         let required = envelope.inner.required_containers;
         crate::tests::HEALS.with_borrow_mut(Vec::clear);
         let report = run(envelope.clone(), standard_run);

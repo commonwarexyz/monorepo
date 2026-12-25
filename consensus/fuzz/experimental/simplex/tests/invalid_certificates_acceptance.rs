@@ -66,6 +66,7 @@ fn base_input() -> FuzzInput {
         knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
         congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
         hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+        channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
     }
 }
 

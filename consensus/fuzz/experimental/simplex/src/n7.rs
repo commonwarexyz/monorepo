@@ -21,7 +21,7 @@ use std::num::NonZeroUsize;
 pub const N7_MAX_REQUIRED_CONTAINERS: u64 = 16;
 
 /// A seven-node audited Simplex input: the config extensions of
-/// [`catalog::N7Audit`] (19 bytes), then the runtime tape.
+/// [`catalog::N7Audit`] (21 bytes), then the runtime tape.
 ///
 /// Its profile ([`commonware_consensus_fuzz_core::extensions::StandardN7`])
 /// draws at most [`N7_MAX_REQUIRED_CONTAINERS`] containers, `N7F2C5` (two
@@ -157,6 +157,7 @@ mod tests {
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
             hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+            channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
         }
     }
 

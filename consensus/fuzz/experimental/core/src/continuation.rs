@@ -3707,6 +3707,7 @@ mod tests {
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
             hetero: crate::hetero::HeteroPlan::default(),
+            channel_cut: crate::channel_cut::ChannelCutPlan::default(),
         }
     }
 
@@ -3889,6 +3890,7 @@ mod tests {
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
             hetero: crate::hetero::HeteroPlan::default(),
+            channel_cut: crate::channel_cut::ChannelCutPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);

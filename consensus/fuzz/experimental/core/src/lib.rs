@@ -3,6 +3,7 @@ pub mod attributable_mock;
 pub mod block_relay;
 pub mod bounds;
 pub mod byzantine;
+pub mod channel_cut;
 pub mod clog;
 pub mod congestion;
 pub mod disrupter;
@@ -443,14 +444,16 @@ impl fmt::Debug for FuzzInputDebug<'_> {
             .field("reporting", &input.reporting)
             .field("congestion", &format_args!("{}", input.congestion))
             .field("hetero", &format_args!("{}", input.hetero))
+            .field("channel_cut", &format_args!("{}", input.channel_cut))
             .finish()
     }
 }
 
 /// With the fuzz log on, prints the run's mode, effective term length, knob
 /// vector ([`knobs::KnobPlan`]'s `Display`) and input, whose congestion is its
-/// congestion vector ([`congestion::CongestionPlan`]'s `Display`) and whose
-/// heterogeneous settings are [`hetero::HeteroPlan`]'s `Display`.
+/// congestion vector ([`congestion::CongestionPlan`]'s `Display`), whose
+/// heterogeneous settings are [`hetero::HeteroPlan`]'s `Display` and whose
+/// channel cut is [`channel_cut::ChannelCutPlan`]'s `Display`.
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
@@ -520,6 +523,10 @@ pub struct FuzzInput {
     /// applies them ([`hetero::HeteroExt`], [`Self::node_config`]); every node
     /// at the run's settings on every input that does not draw them.
     pub hetero: hetero::HeteroPlan,
+    /// The cut of single role channels of the honest engines of a run whose
+    /// runner applies it ([`channel_cut::ChannelCutExt`]); no cut on every
+    /// input that does not draw it.
+    pub channel_cut: channel_cut::ChannelCutPlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -528,7 +535,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard four-node input of the composable format
-/// ([`framing::catalog::Standard`], 18 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 20 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -3666,7 +3673,7 @@ mod tests {
         }
     }
 
-    /// The runtime tape is what follows the 18 extension bytes: empty for the
+    /// The runtime tape is what follows the 20 extension bytes: empty for the
     /// empty input, completed to eight bytes for a short input, the literal
     /// rest capped at [`MAX_RAW_BYTES`] for a long one. A hand-built input with
     /// an empty tape falls back to its raw bytes.
@@ -3677,7 +3684,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 18);
+        assert_eq!(prefix, 20);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes
