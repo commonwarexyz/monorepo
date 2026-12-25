@@ -28,13 +28,19 @@
 //!
 //! The run requires every node to apply the [`target_height`] of the input,
 //! the `post_boundary_blocks`-th height of epoch `boundaries`. Post-GST
-//! liveness (I16) is checked as on the clogged database-adapter target: when
-//! pruning is off and no clog or slow link is armed. Every node below the last
-//! height of epoch [`MAX_EPOCHS`] must then apply at least that target and one
-//! height past the highest any node applied before GST, capped at that last
-//! height, within the window of [`liveness::multi_epoch_post_gst_window`] for
-//! the height it must reach. Such a run whose post-GST wait completed also
-//! requires every node to have entered every epoch up to `boundaries` (I18).
+//! liveness (I16) is checked as on the restart targets
+//! ([`liveness::classify_prune_mode`]): clogs and slow links that heal at GST
+//! are healed there ([`net_faults::heal_at_gst`]), persistent ones keep the
+//! run safety-only, and under pruning the never-crashed nodes are watched when
+//! at most one identity restarted. Every watched node below the last height of
+//! epoch [`MAX_EPOCHS`] must then apply at least that target and one height
+//! past the highest any node applied before GST, capped at that last height,
+//! within the window of [`liveness::multi_epoch_post_gst_window`] for the
+//! height it must reach. Such a run whose post-GST wait completed also
+//! requires every node but one waited for and not watched to have entered
+//! every epoch up to `boundaries` (I18). A safety-only run waits for every
+//! restarted node below that last height to apply one height past its
+//! baseline at GST, at most [`liveness::SAFETY_TAIL_WINDOW`].
 
 use super::{
     MAX_TERM_LENGTH, NUM_IDENTITIES, PublicKey, Scheme,
@@ -43,10 +49,10 @@ use super::{
     framing::{ConfigExtension, FramedInner, FramedInput, framed_arbitrary},
     input::{PruneControls, PruneExt},
     invariants::EngineObservations,
-    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, WaitResult},
+    liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::{Marshal, Standard},
     net_faults::{self, NetFaults, NetFaultsReport},
-    runner::{self, CorrectEngine, NodeConfig, Reportable, RunReport},
+    runner::{self, CorrectEngine, NodeConfig, Reportable, RestartEvent, RunReport},
     stack::{PipelineConfig, SimplexConfig, round_robin, start_simplex},
     trace_oracle, yielding_sync,
 };
@@ -824,11 +830,12 @@ pub fn fuzz_stateful_cert_mock_multi_epoch(input: StatefulMultiEpochClogFuzzInpu
     let input = with_network_faults(input);
     let raw_bytes = input.inner.raw_bytes.clone();
     let controls = format!(
-        "{:?} {} clogs={:?} slow={:?}",
+        "{:?} {} clogs={:?} slow={:?} heal_at_gst={}",
         input.inner,
         input.inner.pipeline(),
         input.clogs,
         input.slow,
+        input.heal_at_gst,
     );
     runner::report_input(&controls, &raw_bytes, || run_stateful_multi_epoch(input));
 }
@@ -872,13 +879,18 @@ struct Measured {
 /// report and what it measured of the epochs.
 fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
     let pipeline = input.pipeline();
-    let mode = if net_faults::degraded() {
-        HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
-    } else if input.prune.is_some() {
-        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
-    } else {
-        HealMode::Progress
-    };
+    let events = runner::restart_schedule(
+        &mut FuzzRng::new(input.raw_bytes.clone()),
+        input.restarts,
+        NUM_IDENTITIES as usize,
+    );
+    let restarted = liveness::prune_vulnerable(&events);
+    let mode = liveness::classify_prune_mode(
+        net_faults::persistent_degraded(),
+        net_faults::any_armed(),
+        input.prune.is_some(),
+        restarted.len(),
+    );
     // The longest post-GST window any run of this input waits: the one for the
     // last height with a scheme.
     let window = liveness::multi_epoch_post_gst_window(
@@ -886,7 +898,8 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
         u8::try_from(input.ceiling_height()).expect("the ceiling height fits in u8"),
         MAX_EPOCHS as u8,
     );
-    let latest_gst = runner::latest_restart_phase(input.restarts);
+    let latest_gst =
+        runner::latest_restart_phase(input.restarts) + net_faults::drain_bound(&runner::LINK);
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
@@ -895,14 +908,16 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
     let _sizes = super::sizes::arm(&entropy);
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config)
-            .start(|context| run(context, input, entropy, pipeline, mode, trace))
+            .start(|context| run(context, input, events, restarted, pipeline, mode, trace))
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut context: deterministic::Context,
     input: StatefulMultiEpochFuzzInput,
-    entropy: Vec<u8>,
+    events: Vec<RestartEvent>,
+    restarted: BTreeSet<usize>,
     pipeline: PipelineConfig,
     mode: HealMode,
     trace: TraceStorage,
@@ -952,14 +967,22 @@ async fn run(
     net_faults::open_on_progress(&context, &observations);
 
     // Phases 0 and 1: paced restarts, at most one node down at a time.
-    let mut restart_rng = FuzzRng::new(entropy);
-    let events = runner::restart_schedule(&mut restart_rng, input.restarts, correct.len());
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
-    // Phase 2: heal barrier, then every node below the ceiling must apply the
-    // target height and make fresh progress.
+    // Phase 2: heal barrier, then every watched node below the ceiling must
+    // apply the target height and make fresh progress.
+    if net_faults::temporary_degraded() {
+        net_faults::heal_at_gst(
+            &context,
+            &cluster.oracle,
+            &cluster.participants,
+            &runner::LINK,
+            mode,
+        )
+        .await;
+    }
     let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
-    let heal = liveness::end_fault_phase(
+    let mut heal = liveness::end_fault_phase(
         &context,
         HealNetwork {
             oracle: &cluster.oracle,
@@ -975,6 +998,9 @@ async fn run(
         },
     )
     .await;
+    // A node at the ceiling has no watch, so only restarted nodes below it
+    // are marked.
+    heal.mark_restarted(&restarted, mode, input.prune.is_some());
     let boundaries = input
         .epocher()
         .containing(Height::new(heal.target))
@@ -1014,11 +1040,22 @@ async fn run(
     )
     .await;
 
-    // The end-of-run checks also cover the wait for epoch entries.
+    // The end-of-run checks also cover the wait for epoch entries, of every
+    // node but one waited for and not watched.
     let entries = mode == HealMode::Progress && matches!(wait, WaitResult::Completed { .. });
+    let judged: Vec<(usize, &Epochs)> = epochs
+        .iter()
+        .enumerate()
+        .filter(|(engine, _)| {
+            !heal
+                .watches
+                .iter()
+                .any(|watch| watch.node == *engine && watch.unwatched.is_some())
+        })
+        .collect();
     if entries {
         let deadline = context.current() + ENTRY_WINDOW;
-        while !entered_every_epoch(&epochs, input.boundaries) && context.current() < deadline {
+        while !entered_every_epoch(&judged, input.boundaries) && context.current() < deadline {
             context.sleep(ENTRY_POLL).await;
         }
     }
@@ -1027,7 +1064,7 @@ async fn run(
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     if entries {
-        check_epochs_entered(&epochs, input.boundaries);
+        check_epochs_entered(&judged, input.boundaries);
     }
     let report = runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts);
     let highest = epochs
@@ -1055,19 +1092,21 @@ async fn run(
     (report, measured)
 }
 
-/// Whether every node entered every epoch `0..=boundaries`.
-fn entered_every_epoch(epochs: &[Epochs], boundaries: u8) -> bool {
-    epochs.iter().all(|epochs| {
+/// Whether every node of `epochs`, by engine, entered every epoch
+/// `0..=boundaries`.
+fn entered_every_epoch(epochs: &[(usize, &Epochs)], boundaries: u8) -> bool {
+    epochs.iter().all(|(_, epochs)| {
         let entered = epochs.entered();
         (0..=u64::from(boundaries)).all(|epoch| entered.contains(&Epoch::new(epoch)))
     })
 }
 
 /// I18: on a run whose post-GST wait under [`HealMode::Progress`] completed,
-/// every node entered every epoch `0..=boundaries` within [`ENTRY_WINDOW`] of
+/// every node of `epochs`, by engine (every node but one waited for and not
+/// watched), entered every epoch `0..=boundaries` within [`ENTRY_WINDOW`] of
 /// the wait's end.
-fn check_epochs_entered(epochs: &[Epochs], boundaries: u8) {
-    for (engine, epochs) in epochs.iter().enumerate() {
+fn check_epochs_entered(epochs: &[(usize, &Epochs)], boundaries: u8) {
+    for (engine, epochs) in epochs {
         let entered = epochs.entered();
         for epoch in 0..=u64::from(boundaries) {
             assert!(
@@ -1219,6 +1258,7 @@ mod tests {
             inner,
             clogs: ClogPlan::default(),
             slow: SlowPlan::default(),
+            heal_at_gst: true,
         }
     }
 
@@ -1506,8 +1546,8 @@ mod tests {
         });
     }
 
-    /// The empty input and small inputs with restarts, clogs and pruning run
-    /// without a panic.
+    /// The empty input and small inputs with restarts, clogs that heal at GST
+    /// or persist past it, and pruning run without a panic.
     #[test]
     fn small_inputs_run() {
         let clog = |node, start| Clog {
@@ -1518,11 +1558,14 @@ mod tests {
         };
         run_stateful_multi_epoch(decode(&[]));
         run_stateful_multi_epoch(connected(input(2, 3, 2, 3, None, 3)));
-        run_stateful_multi_epoch(NetFaults {
-            inner: input(3, 3, 1, 2, None, 11),
-            clogs: ClogPlan::new(vec![clog(1, 1_000), clog(2, 2_000)]),
-            slow: SlowPlan::default(),
-        });
+        for heal_at_gst in [false, true] {
+            run_stateful_multi_epoch(NetFaults {
+                inner: input(3, 3, 1, 2, None, 11),
+                clogs: ClogPlan::new(vec![clog(1, 1_000), clog(2, 2_000)]),
+                slow: SlowPlan::default(),
+                heal_at_gst,
+            });
+        }
         run_stateful_multi_epoch(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7)));
     }
 
@@ -1611,5 +1654,44 @@ mod tests {
         let message =
             runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 13))));
         assert!(message.starts_with("I19 violated"), "{message}");
+    }
+
+    /// Planted-fault control of I16 and I18 over the never-crashed quorum: a
+    /// pruned run with one restart watches the nodes that never crash. Its
+    /// victim, isolated at GST, fails neither I16 nor I18 and is reported as
+    /// excluded; a never-crashed node isolated at GST fails I16.
+    #[test]
+    fn a_pruned_single_victim_run_checks_the_three_node_quorum() {
+        let inner = input(MAX_EPOCH_LENGTH, 3, 2, 1, Some(AGGRESSIVE_PRUNE), 5);
+        let events = runner::restart_schedule(
+            &mut FuzzRng::new(inner.raw_bytes.clone()),
+            inner.restarts,
+            NUM_IDENTITIES as usize,
+        );
+        let victim = events[0].victim;
+
+        let stranded = {
+            let _planted = plant::report(Reported::StallAfterGst(victim));
+            run_stateful_multi_epoch(connected(inner.clone()))
+        };
+        assert!(
+            matches!(
+                stranded.faults.run.liveness,
+                liveness::LivenessOutcome::Checked {
+                    excluded: Some(liveness::LivenessSkip::PruneEnabled),
+                    ..
+                }
+            ),
+            "{stranded}"
+        );
+
+        let _planted = plant::report(Reported::StallAfterGst(
+            (victim + 1) % NUM_IDENTITIES as usize,
+        ));
+        let message = runner::failure(|| run_stateful_multi_epoch(connected(inner)));
+        assert!(
+            message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
+            "{message}"
+        );
     }
 }
