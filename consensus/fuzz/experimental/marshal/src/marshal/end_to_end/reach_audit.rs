@@ -315,21 +315,35 @@ mod tests {
         }
     }
 
-    /// A 1-byte input leaves every later field of the `Unstructured` decoders
-    /// at its lower bound: single-view terms that wait for certification, no
-    /// forwarding and the any-scope strategy. A compound or multi-epoch input
-    /// arms the fault plans its preparation draws from that byte, and misses
-    /// the others.
+    /// A 1-byte input is short: each extension fills the bytes the input does
+    /// not cover from a `FuzzRng` over the input XOR the extension's tag, so
+    /// the byte draws one handoff, one forwarding policy and one strategy, with
+    /// single-view terms and no lookahead. On the disrupter extension it draws
+    /// `Vote`, silent voters and the header scope; on the Twins extension
+    /// `Stage`, no forwarding and the header scope. A compound or multi-epoch
+    /// input arms the fault plans its preparation draws from that byte, and
+    /// misses the others.
     #[test]
     fn a_one_byte_input_misses_every_mode_beyond_the_lower_bounds() {
-        let modes: Vec<&str> = DECODE[1..].to_vec();
-        assert_eq!(DECODE[0], mode::HANDOFF_WAIT);
         let data = [0u8];
         for target in &TARGETS {
             let name = target.profile.target;
+            let reached: &[&str] = if name.ends_with("_twins") {
+                &[mode::HANDOFF_STAGE, mode::STRATEGY_HEADER]
+            } else {
+                &[
+                    mode::HANDOFF_VOTE,
+                    mode::FORWARDING_SILENT_VOTERS,
+                    mode::STRATEGY_HEADER,
+                ]
+            };
             let report = decode_report(target, &[data.to_vec()]);
             assert_eq!(report.empty_inputs, 0);
-            let mut missing = modes.clone();
+            let mut missing: Vec<&str> = DECODE
+                .iter()
+                .copied()
+                .filter(|label| !reached.contains(label))
+                .collect();
             if target.profile.decode_required == COMPOUND_DECODE {
                 let armed = armed_faults(name, &data);
                 missing.extend(
