@@ -13,6 +13,7 @@ pub mod fault_envelope;
 pub mod fault_log;
 pub mod framing;
 pub mod gray_failure;
+pub mod hetero;
 pub mod hosts;
 pub mod ingress;
 pub mod knobs;
@@ -441,13 +442,15 @@ impl fmt::Debug for FuzzInputDebug<'_> {
             .field("block_filter", &input.block_filter)
             .field("reporting", &input.reporting)
             .field("congestion", &format_args!("{}", input.congestion))
+            .field("hetero", &format_args!("{}", input.hetero))
             .finish()
     }
 }
 
 /// With the fuzz log on, prints the run's mode, effective term length, knob
 /// vector ([`knobs::KnobPlan`]'s `Display`) and input, whose congestion is its
-/// congestion vector ([`congestion::CongestionPlan`]'s `Display`).
+/// congestion vector ([`congestion::CongestionPlan`]'s `Display`) and whose
+/// heterogeneous settings are [`hetero::HeteroPlan`]'s `Display`.
 pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
@@ -513,6 +516,10 @@ pub struct FuzzInput {
     /// runner applies them ([`congestion::CongestionExt`]); no congestion on
     /// every input that does not draw it.
     pub congestion: congestion::CongestionPlan,
+    /// The per-node local settings of the honest engines of a run whose runner
+    /// applies them ([`hetero::HeteroExt`], [`Self::node_config`]); every node
+    /// at the run's settings on every input that does not draw them.
+    pub hetero: hetero::HeteroPlan,
     /// Runtime entropy peeked from the start of the input, capped at
     /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
     /// `raw_bytes` via [`Self::runtime_tape`].
@@ -521,7 +528,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard four-node input of the composable format
-/// ([`framing::catalog::Standard`], 16 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 18 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -557,6 +564,92 @@ impl FuzzInput {
         } else {
             &self.tape
         }
+    }
+
+    /// The run's own settings: its knobs, lookahead, forwarding policy and
+    /// handoff decision.
+    fn base_config(&self) -> hetero::NodeConfig {
+        hetero::NodeConfig {
+            knobs: self.knobs,
+            optimistic_views: self.optimistic_views,
+            forwarding: self.forwarding,
+            handoff: self.handoff,
+        }
+    }
+
+    /// The settings of node `node`'s engine under the effective term length
+    /// `term_length`: the run's own, changed by [`Self::hetero`] for an honest
+    /// node its pattern picks ([`hetero::HeteroPlan::node_config`]). A faulty
+    /// slot keeps the run's settings.
+    pub fn node_config(&self, node: usize, term_length: TermLength) -> hetero::NodeConfig {
+        self.hetero
+            .node_config(node, self.configuration, term_length, self.base_config())
+    }
+
+    /// The settings of the run's own and of every node's engine.
+    fn every_config(&self, term_length: TermLength) -> impl Iterator<Item = hetero::NodeConfig> {
+        let nodes = 0..self.configuration.n as usize;
+        std::iter::once(self.base_config())
+            .chain(nodes.map(move |node| self.node_config(node, term_length)))
+    }
+
+    /// The lookahead of every honest engine under `term_length`.
+    fn honest_lookaheads(&self, term_length: TermLength) -> impl Iterator<Item = ViewDelta> + '_ {
+        let honest = self.configuration.faults as usize..self.configuration.n as usize;
+        honest.map(move |node| self.node_config(node, term_length).optimistic_views)
+    }
+
+    /// The largest lookahead of an honest engine under `term_length` (the
+    /// run's own when there is none): the lookahead the cluster-wide checks of
+    /// honest engines allow.
+    pub fn max_honest_optimistic_views(&self, term_length: TermLength) -> ViewDelta {
+        self.honest_lookaheads(term_length)
+            .max()
+            .unwrap_or(self.optimistic_views)
+    }
+
+    /// Whether every honest engine runs the same lookahead under
+    /// `term_length`. A leader issues views up to its own lookahead ahead,
+    /// while a peer admits same-term views up to about twice its own, so a
+    /// peer with a smaller lookahead drops early proposals and their views
+    /// nullify in a run without faults.
+    pub fn honest_lookaheads_agree(&self, term_length: TermLength) -> bool {
+        let mut lookaheads = self.honest_lookaheads(term_length);
+        lookaheads
+            .next()
+            .is_none_or(|first| lookaheads.all(|lookahead| lookahead == first))
+    }
+
+    /// The largest certification timeout of the run's own and every node's
+    /// engine: the stall timeout must stay above it.
+    pub fn max_honest_certification_timeout(&self) -> Duration {
+        self.every_config(self.term_length)
+            .map(|config| config.knobs.certification_timeout())
+            .max()
+            .expect("the run's own settings")
+    }
+
+    /// The factor, in percent, by which the slowest engine of a liveness-safe
+    /// run stretches its progress windows: the largest
+    /// [`knobs::KnobPlan::liveness_scale_pct`] of the run's own and every
+    /// node's knobs. 100 when the knobs or the heterogeneous settings are not
+    /// liveness-safe.
+    pub fn effective_liveness_scale_pct(&self) -> u32 {
+        self.window_scale().pct()
+    }
+
+    /// How the engine settings of the run stretch its progress windows: it
+    /// keeps its liveness checks when its knobs and its heterogeneous settings
+    /// are liveness-safe, in windows stretched by the slowest engine.
+    pub fn window_scale(&self) -> hetero::WindowScale {
+        let pct = self
+            .every_config(self.term_length)
+            .map(|config| config.knobs.liveness_scale_pct())
+            .fold(100, u32::max);
+        hetero::WindowScale::new(
+            self.knobs.is_liveness_safe() && self.hetero.is_liveness_safe(),
+            pct,
+        )
     }
 }
 
@@ -3573,7 +3666,7 @@ mod tests {
         }
     }
 
-    /// The runtime tape is what follows the 16 extension bytes: empty for the
+    /// The runtime tape is what follows the 18 extension bytes: empty for the
     /// empty input, completed to eight bytes for a short input, the literal
     /// rest capped at [`MAX_RAW_BYTES`] for a long one. A hand-built input with
     /// an empty tape falls back to its raw bytes.
@@ -3584,7 +3677,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 16);
+        assert_eq!(prefix, 18);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes

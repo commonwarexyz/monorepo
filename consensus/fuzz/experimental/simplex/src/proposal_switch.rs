@@ -574,6 +574,7 @@ fn base_input(raw_bytes: Vec<u8>) -> BaseInput {
         sizes_enable: true,
         knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
         congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+        hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
     }
 }
 

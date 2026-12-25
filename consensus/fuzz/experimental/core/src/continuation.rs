@@ -847,7 +847,9 @@ pub struct Hook<P: Simplex> {
 
 impl<P: Simplex> Hook<P> {
     /// Plans `prefix` against `input` and binds it to `observer`. The budget is cut to
-    /// [MAX_PREFIX_BUDGET] and the release delay to [FAULT_PHASE].
+    /// [MAX_PREFIX_BUDGET] and the release delay to [FAULT_PHASE]. Every honest engine
+    /// runs the run's settings, which the pins and the topology describe: planning
+    /// clears the input's heterogeneous settings.
     pub fn plan(
         prefix: Box<dyn Prefix<P>>,
         observer: Arc<dyn Observer>,
@@ -890,6 +892,7 @@ impl<P: Simplex> Hook<P> {
         input: &mut FuzzInput,
         domain: Domain,
     ) -> Self {
+        input.hetero = crate::hetero::HeteroPlan::DEFAULT;
         let asked = prefix.plan(&mut Pins::new(input, domain));
         let budget = Budget {
             prefix: asked.prefix.min(MAX_PREFIX_BUDGET),
@@ -3703,6 +3706,7 @@ mod tests {
             sizes_enable: true,
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
+            hetero: crate::hetero::HeteroPlan::default(),
         }
     }
 
@@ -3801,6 +3805,63 @@ mod tests {
         });
     }
 
+    /// A trusted continuation runs every honest engine at the run's settings,
+    /// which its pins and its topology describe: planning, on every base,
+    /// clears the input's heterogeneous settings.
+    #[test]
+    fn planning_keeps_every_engine_at_the_run_settings() {
+        use crate::hetero::{HANDOFF, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern};
+        type P = crate::SimplexCertificateMock;
+        let plan = HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            LOOKAHEAD | HANDOFF,
+            Pattern::Outlier,
+            2,
+        );
+        let planned: [fn(&mut FuzzInput); 4] = [
+            |input| {
+                drop(Hook::<P>::plan(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                    false,
+                ))
+            },
+            |input| {
+                drop(Hook::<P>::plan(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                    true,
+                ))
+            },
+            |input| {
+                drop(Hook::<P>::plan_marshal(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                    true,
+                ))
+            },
+            |input| {
+                drop(Hook::<P>::plan_omission(
+                    Box::new(NoPrefix),
+                    Arc::new(Unobserved),
+                    input,
+                ))
+            },
+        ];
+        for plan_in in planned {
+            let mut input = FuzzInput {
+                hetero: plan,
+                ..test_input()
+            };
+            assert!(input.hetero.forces_per_request_handoff(), "{plan}");
+            plan_in(&mut input);
+            assert!(input.hetero.is_homogeneous());
+        }
+    }
+
     #[test]
     fn pins_keep_dependent_fields_as_the_decoder_sets_them() {
         let mut input = FuzzInput {
@@ -3827,6 +3888,7 @@ mod tests {
             sizes_enable: true,
             knobs: crate::knobs::KnobPlan::default(),
             congestion: crate::congestion::CongestionPlan::default(),
+            hetero: crate::hetero::HeteroPlan::default(),
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
         pins.term_length(TermLength::ONE);
