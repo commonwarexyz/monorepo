@@ -151,7 +151,7 @@ fn liveness_window(knobs: &KnobPlan) -> Duration {
 /// `2 * steps` actions. The liveness window ([`liveness_window`]) and the final
 /// settle follow. A run still going then is stuck, and a missed window fails
 /// first with its own message.
-fn runtime_deadline(steps: usize, knobs: &KnobPlan) -> Duration {
+pub(super) fn runtime_deadline(steps: usize, knobs: &KnobPlan) -> Duration {
     let step = Duration::from_millis(CHAOS_JITTER_MS)
         + single_node_tear::UNSYNCED_WAIT
         + CHAOS_RESTART_DOWNTIME
