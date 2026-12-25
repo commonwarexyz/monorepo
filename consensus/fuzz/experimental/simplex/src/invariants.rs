@@ -677,7 +677,10 @@ fn timeout_trigger_exempted(
 
 // Lookahead the engines actually run: single-view terms have no optimistic
 // window (`Terms::rotating`), whatever lookahead they were configured with.
-fn effective_lookahead(term_length: TermLength, optimistic_views: ViewDelta) -> ViewDelta {
+pub(crate) fn effective_lookahead(
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+) -> ViewDelta {
     if term_length.get() == 1 {
         ViewDelta::zero()
     } else {
@@ -2205,7 +2208,7 @@ where
 /// Returns `startup_view + term_length` when the elector names the leader of
 /// that view early (before the certificate that unlocks it exists), that leader
 /// may have voted early there ([`block_relay::may_vote_early`] with the run-wide
-/// `handoff`), and [`handoff_vote_proven`] holds over the recorders' histories
+/// `handoff`, or that leader's own decision under per-node decisions), and [`handoff_vote_proven`] holds over the recorders' histories
 /// for that leader. Returns `None` otherwise.
 ///
 /// Other validators verify a term-start proposal only on certified ancestry,
@@ -2223,7 +2226,10 @@ where
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
-    if !matches!(handoff, Handoff::Vote(())) && !block_relay::per_request_armed() {
+    if !matches!(handoff, Handoff::Vote(()))
+        && !block_relay::per_request_armed()
+        && !block_relay::any_node_votes_early()
+    {
         return None;
     }
     let term_start = startup_view + term_length.get();
@@ -3109,7 +3115,11 @@ fn check_vote_invariants_with_byzantine_from<E, S, L>(
     // signers' votes; a Dynamic elector never pipelines.
     let handoff_elector = reporters
         .first()
-        .filter(|_| matches!(handoff, Handoff::Vote(())) || block_relay::per_request_armed())
+        .filter(|_| {
+            matches!(handoff, Handoff::Vote(()))
+                || block_relay::per_request_armed()
+                || block_relay::any_node_votes_early()
+        })
         .map(|first| {
             (
                 elector.clone().build(&first.participants),
@@ -7145,6 +7155,62 @@ mod tests {
     #[should_panic(expected = "voted in view 3 without entry evidence at predecessor view 2")]
     fn per_request_handoff_vote_for_a_replaced_candidate_is_rejected() {
         let _record = leader_voted_for(0xC);
+        let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
+        check_early_vote(
+            TermLength::ONE,
+            ViewDelta::zero(),
+            3,
+            leader,
+            true,
+            false,
+            Handoff::Vote(()),
+        );
+    }
+
+    /// Arms per-node handoff decisions under the run-wide `run_wide`: the
+    /// leader of term start 3 holds `leader_decision`, every other participant
+    /// `run_wide`.
+    fn leader_decides(
+        leader_decision: Handoff<()>,
+        run_wide: Handoff<()>,
+    ) -> block_relay::PerNodeHandoffGuard {
+        let (participants, _) = vote_fixture();
+        let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
+        block_relay::arm_per_node_handoff(
+            run_wide,
+            participants.iter().enumerate().map(|(index, participant)| {
+                let decision = if index == leader {
+                    leader_decision
+                } else {
+                    run_wide
+                };
+                (participant.as_ref().to_vec(), decision)
+            }),
+        )
+        .expect("the leader decides differently")
+    }
+
+    #[test]
+    fn per_node_handoff_vote_of_a_voting_leader_passes() {
+        let _decisions = leader_decides(Handoff::Vote(()), Handoff::Wait);
+        let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
+        check_early_vote(
+            TermLength::ONE,
+            ViewDelta::zero(),
+            3,
+            leader,
+            true,
+            false,
+            Handoff::Wait,
+        );
+    }
+
+    /// A planted control: the run-wide decision is `Vote`, the leader of term
+    /// start 3 holds `Wait` on its own, and it voted early.
+    #[test]
+    #[should_panic(expected = "voted in view 3 without entry evidence at predecessor view 2")]
+    fn per_node_early_vote_of_a_waiting_leader_is_rejected() {
+        let _decisions = leader_decides(Handoff::Wait, Handoff::Vote(()));
         let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
         check_early_vote(
             TermLength::ONE,

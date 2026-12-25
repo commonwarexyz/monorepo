@@ -36,9 +36,8 @@ use commonware_consensus_fuzz_core::{
     HANDOFF_DECISIONS, MAX_RAW_BYTES, MAX_TERM_LENGTH, MIN_TERM_LENGTH, ManagedValidator, Mode,
     N4F0C4, N4F1C3, N7F1C6, N7F2C5, NAMESPACE, PublicKeyOf, ReporterWiring, block_relay,
     bounded_fuzz_runtime_config, build_filtered_validator_with_floor, genesis_floor,
-    journaled_votes,
-    knobs::KnobPlan,
-    print_fuzz_input,
+    hetero::WindowScale,
+    journaled_votes, print_fuzz_input,
     progress::{self, HealMode, Phase},
     sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag, state_bounds,
     utils::{self, Partition, SetPartition},
@@ -224,6 +223,8 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
             sizes_enable: true,
             knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
             congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+            hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+            channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
             storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
             tape,
             raw_bytes,
@@ -378,6 +379,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
             relay,
             cut,
             healed,
+            channel_cut,
         } = standard_network::<P>(&mut context, &mut input, false).await;
         #[cfg(test)]
         tests::plant_isolated_joiner(&mut input);
@@ -530,7 +532,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 .await;
                 join_finalizers(
                     &context,
-                    &standard_phase(started, None, floor_view.get(), &KnobPlan::DEFAULT),
+                    &standard_phase(started, None, floor_view.get(), WindowScale::DEFAULT),
                     finalizers,
                     &watches,
                     &participants,
@@ -589,6 +591,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                         &participants,
                         &baseline,
                         cut.as_ref(),
+                        &channel_cut,
                         &mut reporters,
                     )
                     .await,
@@ -696,7 +699,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         )
         .await;
         let progress = match &heal {
-            Some(_) => standard_phase(started, heal.as_ref(), required, &KnobPlan::DEFAULT),
+            Some(_) => standard_phase(started, heal.as_ref(), required, WindowScale::DEFAULT),
             None => Phase {
                 failure: NO_PROGRESS,
                 name: "connected",
@@ -771,8 +774,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
             &context,
             config,
             term_length,
-            input.optimistic_views,
-            state_bounds::VIEW_RETENTION,
+            |_| (input.optimistic_views, state_bounds::VIEW_RETENTION),
             &whole_run,
         );
         run
@@ -992,6 +994,8 @@ mod tests {
                 sizes_enable: true,
                 knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
                 congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+                hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+                channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
                 storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
             },
         }

@@ -150,14 +150,16 @@ impl Arbitrary<'_> for GhostInput {
 }
 
 /// The run fields of `input`, coerced for two clusters with one ghost:
-/// `configuration` is `N4F1C3`, `certify` is `CertifyChoice::Always`,
-/// `block_filter` is `BlockFilterChoice::None`, an adaptive partition becomes
-/// `Connected` (a static one too in the silent variant), and
-/// `required_containers` is at least [`GHOST_MIN_CONTAINERS`]. Every other
-/// field keeps its decoded value.
+/// `configuration` is `N4F1C3` (set with [`FuzzInput::set_configuration`], so
+/// a base decoded for five or six nodes keeps its degraded victim among the
+/// honest participants and the first four nodes of a static partition),
+/// `certify` is `CertifyChoice::Always`, `block_filter` is
+/// `BlockFilterChoice::None`, an adaptive partition becomes `Connected` (a
+/// static one too in the silent variant), and `required_containers` is at
+/// least [`GHOST_MIN_CONTAINERS`]. Every other field keeps its decoded value.
 pub fn effective(input: &GhostInput) -> FuzzInput {
     let mut base = input.base.clone();
-    base.configuration = N4F1C3;
+    base.set_configuration(N4F1C3);
     base.certify = CertifyChoice::Always;
     base.block_filter = BlockFilterChoice::None;
     base.partition = match base.partition {
@@ -702,7 +704,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                     started,
                     heal.as_ref(),
                     input.required_containers,
-                    &commonware_consensus_fuzz_core::knobs::KnobPlan::DEFAULT,
+                    input.window_scale(),
                 ),
                 finalizers,
                 &watches,
@@ -714,7 +716,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             wait_safety_only(
                 &context,
                 false,
-                &commonware_consensus_fuzz_core::knobs::KnobPlan::DEFAULT,
+                input.window_scale(),
                 heal.as_ref(),
                 input.block_filter,
                 input.required_containers,
@@ -874,8 +876,12 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             &context,
             config,
             term_length,
-            input.optimistic_views,
-            commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
+            |_| {
+                (
+                    input.optimistic_views,
+                    commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
+                )
+            },
             &whole_run_engines(
                 None::<&continuation::Runner<P>>,
                 config.faults as usize,
@@ -1116,7 +1122,7 @@ mod tests {
         for _ in 0..2_000 {
             let mut bytes = vec![0u8; 32];
             rng.fill_bytes(&mut bytes);
-            let decoded = base(&bytes);
+            let decoded = decode(&bytes).base;
             if !matches!(decoded.partition, Partition::Static(_)) {
                 continue;
             }
@@ -1137,6 +1143,35 @@ mod tests {
             }
         }
         assert!(kept > 0 && cleared > 0);
+    }
+
+    /// A base the standard decoder reads for five or six nodes, with degraded
+    /// links on node 4, or with a static partition of the six nodes: the
+    /// coerced run keeps its degraded victim among the honest participants of
+    /// `N4F1C3` and at most the first four nodes of the partition, and runs.
+    #[test]
+    fn a_five_or_six_node_base_runs_on_four_nodes() {
+        for (bytes, plan) in [
+            ([0, 0, 0, 0, 0x7c, 0x0c], 0),
+            ([0, 0, 0, 0, 0x7c, 0x0d], 0),
+            ([0, 0, 0, 0, 0x01, 0x0d], 0),
+            ([0, 0, 0, 0, 0x01, 0x0d], 4),
+        ] {
+            let input = explicit(plan, &bytes);
+            assert!([5, 6].contains(&input.base.configuration.n), "{bytes:?}");
+            let coerced = effective(&input);
+            assert_eq!(coerced.configuration, N4F1C3);
+            assert!((1..4).contains(&coerced.degraded_victim), "{bytes:?}");
+            match &coerced.partition {
+                Partition::Connected => {}
+                Partition::Static(partition) => {
+                    assert!(!input.plan.silent);
+                    assert_eq!(partition.nodes(), 4, "{bytes:?}");
+                }
+                partition => panic!("{bytes:?}: {partition:?}"),
+            }
+            fuzz::<P>(input);
+        }
     }
 
     #[test]

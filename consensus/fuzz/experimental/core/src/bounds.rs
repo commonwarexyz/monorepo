@@ -162,4 +162,28 @@ mod tests {
         assert!(!N7F5C2.is_valid());
         assert!(!N7F5C2.can_finalize());
     }
+
+    /// Five and six nodes are the sizes whose quorum is above `2f + 1`; at
+    /// four and seven it equals it. One faulty node leaves exactly a quorum
+    /// of correct ones.
+    #[test]
+    fn n5_and_n6_configuration_presets_match_bft_bounds() {
+        use crate::{N5F0C5, N5F1C4, N6F0C6, N6F1C5};
+
+        assert_eq!((max_faults(5), quorum(5)), (1, 4));
+        assert_eq!((max_faults(6), quorum(6)), (1, 5));
+        for n in [5, 6] {
+            assert!(quorum(n) > 2 * max_faults(n) + 1, "n = {n}");
+        }
+        for n in [4, 7] {
+            assert_eq!(quorum(n), 2 * max_faults(n) + 1, "n = {n}");
+        }
+        for (configuration, n) in [(N5F1C4, 5), (N5F0C5, 5), (N6F1C5, 6), (N6F0C6, 6)] {
+            assert_eq!(configuration.n, n);
+            assert_eq!(configuration.faults + configuration.correct, n);
+            assert!(configuration.is_valid() && configuration.can_finalize());
+        }
+        assert_eq!(N5F1C4.correct, quorum(5));
+        assert_eq!(N6F1C5.correct, quorum(6));
+    }
 }
