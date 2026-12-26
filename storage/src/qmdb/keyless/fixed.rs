@@ -379,11 +379,11 @@ mod tests {
         TestCompactDb::init(context, cfg, None).await.unwrap()
     }
 
-    /// A batch's proof and pinned nodes return `StaleRead` after a bounded initialization and
-    /// another batch bring the database to the batch's base size with a different root.
-    async fn proof_refused_after_off_chain_reopen<F: Family>(context: deterministic::Context) {
-        let cfg = db_config("off-chain-proof", Sequential);
-        let db = TestDb::<F>::init(context.child("db"), cfg.clone(), None)
+    /// A batch's proof and pinned nodes return `StaleRead` after a sibling of the batch is
+    /// applied, which leaves the database at no state of the batch's chain.
+    async fn proof_refused_after_sibling_apply<F: Family>(context: deterministic::Context) {
+        let cfg = db_config("sibling-proof", Sequential);
+        let db = TestDb::<F>::init(context.child("db"), cfg, None)
             .await
             .unwrap();
         let mut seed = db.new_batch();
@@ -409,18 +409,14 @@ mod tests {
             &original_pins,
             &root
         ));
-        drop(db);
 
-        let db = TestDb::<F>::init(context.child("reopen"), cfg, Some(Location::new(1)))
+        let sibling = db
+            .new_batch()
+            .append(U64::new(200))
+            .merkleize(&db)
             .await
             .unwrap();
-        let mut other = db.new_batch();
-        for value in 11..=16 {
-            other = other.append(U64::new(value));
-        }
-        let other = other.merkleize(&db).await.unwrap();
-        let db = db.apply_batch(other).await.unwrap();
-        assert_eq!(db.bounds().end, start);
+        let db = db.apply_batch(sibling).await.unwrap();
         assert!(matches!(
             batch.new_batch().merkleize(&db).await,
             Err(Error::StaleBatch)
@@ -439,13 +435,13 @@ mod tests {
     }
 
     #[test]
-    fn standard_mmr_proof_refused_after_off_chain_reopen() {
-        deterministic::Runner::default().start(proof_refused_after_off_chain_reopen::<mmr::Family>);
+    fn standard_mmr_proof_refused_after_sibling_apply() {
+        deterministic::Runner::default().start(proof_refused_after_sibling_apply::<mmr::Family>);
     }
 
     #[test]
-    fn standard_mmb_proof_refused_after_off_chain_reopen() {
-        deterministic::Runner::default().start(proof_refused_after_off_chain_reopen::<mmb::Family>);
+    fn standard_mmb_proof_refused_after_sibling_apply() {
+        deterministic::Runner::default().start(proof_refused_after_sibling_apply::<mmb::Family>);
     }
 
     /// A live snapshot keeps the log's blobs open: reopening the partitions fails until the
@@ -675,8 +671,8 @@ mod tests {
                     }
 
                     // Apply the oldest batch and keep only a detached clone. The clone holds its
-                    // journal chunk while the QMDB weak link to the original fails, so the next
-                    // batch records only the reachable ancestors.
+                    // journal chunk, which the next batch's journal batch collects, while the
+                    // next batch records only the unapplied ancestors.
                     let detached = if detach_oldest {
                         let oldest = held.remove(usize::from(view));
                         db = db.apply_batch(Arc::clone(&oldest)).await.unwrap();
@@ -717,7 +713,7 @@ mod tests {
         });
     }
 
-    /// A synchronized suffix reopens from the same history while a chain retains omitted values.
+    /// A synchronized suffix reopens from the same history.
     #[test_traced]
     fn test_keyless_synced_range_reopens() {
         deterministic::Runner::default().start(|context| async move {
@@ -731,12 +727,7 @@ mod tests {
                 batch = batch.append(U64::new(value));
             }
             let batch = batch.merkleize(&source).await.unwrap();
-
-            // The descendant must serve omitted operations after its parent is dropped.
-            let retained = batch.new_batch().merkleize(&source).await.unwrap();
-            let parent = Arc::downgrade(&batch);
             let source = source.apply_batch(batch).await.unwrap();
-            assert!(parent.upgrade().is_none());
             let source = Arc::new(source.sync().await.unwrap());
             let source_root = source.root();
             let source_end = source.bounds().end;
@@ -771,20 +762,6 @@ mod tests {
             assert_eq!(client.bounds(), Location::new(5)..source_end);
             assert_eq!(*client.sync_boundary(), 0);
             assert_eq!(client.root(), source_root);
-
-            // The imported commitment is one of this chain's states, and the batch's retained
-            // chunks cover the gap below the client journal's retained start.
-            assert_eq!(
-                retained.get(Location::new(2), &client).await.unwrap(),
-                Some(U64::new(1))
-            );
-            assert_eq!(
-                retained
-                    .get_many(&[Location::new(2), Location::new(5)], &client)
-                    .await
-                    .unwrap(),
-                vec![Some(U64::new(1)), Some(U64::new(4))]
-            );
 
             // The client and a batch built on it return `ItemPruned` for a location between the
             // floor and the retained start, not `BelowInactivityFloor`.
@@ -1264,7 +1241,6 @@ mod tests {
 
     keyless_tests! {
         test_keyless_fixed_empty => run_empty, reopen_indexed;
-        test_keyless_fixed_merkleize_foreign_db => run_merkleize_foreign_db, pair;
         test_keyless_fixed_merkleize_stale_sibling => run_merkleize_stale_sibling, db;
         test_keyless_fixed_merkleize_ancestor_states => run_merkleize_ancestor_states, db;
         test_keyless_fixed_build_basic => run_build_basic, reopen_indexed;

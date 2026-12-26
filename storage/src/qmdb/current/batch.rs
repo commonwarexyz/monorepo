@@ -52,8 +52,7 @@ pub(crate) struct ChunkOverlay<const N: usize> {
 }
 
 /// Parent-bitmap dimensions captured once per overlay. `chunk_mut` needs them on every newly
-/// materialized chunk, so they are read once instead of per touched chunk. `len` is also the
-/// size of the state the overlay was built on (see `BitmapView::trim_committed`).
+/// materialized chunk, so they are read once instead of per touched chunk.
 #[derive(Clone, Copy, Debug, Default)]
 struct Dimensions {
     len: u64,
@@ -451,9 +450,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     ///
     /// # Panics
     ///
@@ -501,8 +499,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
 
         let (prepared, staged) = inner
             .resolve_updates_prefetched(slots, unstaged, &db.any, &*policy, &bitmap_parent)
@@ -539,9 +536,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     ///
     /// # Panics
     ///
@@ -589,8 +585,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
         let (inner, staged) = inner.resolve_updates(slots, unstaged, db.any.strategy());
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
@@ -614,9 +609,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
@@ -654,8 +648,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
@@ -678,9 +671,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -718,8 +710,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
@@ -1030,25 +1021,16 @@ impl<'a, const N: usize> BitmapView<'a, N> {
     pub(crate) fn gated(
         overlays: Overlays<N>,
         committed: Compatible<'a, bitmap::Prunable<N>>,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::over(overlays, Compatible::into_ref(committed)).trim_committed()
     }
 
-    /// Drop the overlays the DB's state already includes, those no longer than its bitmap. Returns
-    /// `None` when the oldest remaining overlay was not built on that state, because the DB is at
-    /// a state older than one an earlier merkleize trimmed against (for example after a bounded
-    /// reopen at an ancestor). Reads would then mix two states.
-    fn trim_committed(mut self) -> Option<Self> {
+    /// Drop the overlays the DB's state already includes, those no longer than its bitmap. The
+    /// oldest one left was built on that state.
+    fn trim_committed(mut self) -> Self {
         let committed = self.committed.len();
         self.overlays.retain(|overlay| overlay.len > committed);
-        if self
-            .overlays
-            .first()
-            .is_some_and(|overlay| overlay.parent.len != committed)
-        {
-            return None;
-        }
-        Some(self)
+        self
     }
 }
 
@@ -1990,7 +1972,7 @@ mod tests {
     #[test]
     fn trim_committed_no_overlays() {
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[]).trim_committed().unwrap();
+        let result = make_view(&committed, &[]).trim_committed();
         assert!(result.overlays.is_empty());
     }
 
@@ -2002,7 +1984,7 @@ mod tests {
     fn trim_committed_all_committed() {
         // `committed.len() == 64` and the single overlay's `len == 64`, so it is applied.
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[64]).trim_committed().unwrap();
+        let result = make_view(&committed, &[64]).trim_committed();
         assert!(result.overlays.is_empty());
     }
 
@@ -2013,7 +1995,7 @@ mod tests {
     fn trim_committed_none_committed() {
         // `committed.len() == 32` and both overlays have `len > 32`, so neither is applied.
         let committed = make_bitmap(&[true; 32]);
-        let result = make_view(&committed, &[64, 96]).trim_committed().unwrap();
+        let result = make_view(&committed, &[64, 96]).trim_committed();
         assert_eq!(overlay_lens(&result), vec![64, 96]);
     }
 
@@ -2025,7 +2007,7 @@ mod tests {
         // `committed.len() == 64`, so the first overlay (`len == 64`) is applied and the second
         // (`96`) is not.
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[64, 96]).trim_committed().unwrap();
+        let result = make_view(&committed, &[64, 96]).trim_committed();
         assert_eq!(overlay_lens(&result), vec![96]);
     }
 
@@ -2036,25 +2018,8 @@ mod tests {
         // `committed.len() == 64`, so the first overlay (64) is applied and the next two (96, 128)
         // are not.
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[64, 96, 128])
-            .trim_committed()
-            .unwrap();
+        let result = make_view(&committed, &[64, 96, 128]).trim_committed();
         assert_eq!(overlay_lens(&result), vec![96, 128]);
-    }
-
-    /// The oldest kept overlay must have been built on the DB's bitmap. Viewing overlays built on
-    /// a 64-bit bitmap over a 32-bit one is what a bounded reopen at an ancestor state looks like,
-    /// and must be refused.
-    #[test]
-    fn trim_committed_rejects_earlier_committed_prefix() {
-        let committed = make_bitmap(&[true; 64]);
-        let overlays = make_view(&committed, &[96]).overlays;
-        let recovered = make_bitmap(&[true; 32]);
-        assert!(
-            BitmapView::over(overlays, &recovered)
-                .trim_committed()
-                .is_none()
-        );
     }
 
     type TestDb<F, const N: usize, S = Sequential> =

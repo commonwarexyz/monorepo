@@ -743,15 +743,6 @@ where
         self
     }
 
-    /// The database boundary for this batch chain.
-    ///
-    /// A batch created from the database uses its base. A child inherits its parent's `db`.
-    fn db(&self) -> Commitment<F, H::Digest> {
-        self.parent
-            .as_ref()
-            .map_or(self.base, |parent| parent.bounds.db)
-    }
-
     /// Resolve pending mutations into operations, merkleize, and return the batch.
     ///
     /// The commit records the batch's inactivity floor (see [`Self::with_inactivity_floor`]) so
@@ -775,19 +766,15 @@ where
     {
         let metadata = self.metadata.take();
         let inactivity_floor = self.inactivity_floor;
-        let live_ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.parent.as_ref(), |parent| parent.ancestors())
-                .collect();
-        let boundary = chain::effective_boundary(
-            self.db(),
-            live_ancestors.last().map(|oldest| oldest.bounds.base),
-        );
-
-        let ancestors: Vec<_> = live_ancestors
-            .iter()
-            .map(|batch| batch.commitment())
-            .collect();
-        let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
+        let boundary = db.commitment();
+        let (db, unapplied) = chain::merkleizable(
+            db,
+            boundary,
+            self.base,
+            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
+            |parent| parent.ancestors(),
+        )?;
+        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
 
         let mutations = self.mutations.into_iter().map(O::mutation);
         let mut ops = Vec::with_capacity(mutations.len() + 1);
@@ -814,7 +801,7 @@ where
         .await?;
 
         // Hold ancestor batches until their operations and nodes have been captured.
-        drop(live_ancestors);
+        drop(unapplied);
 
         Ok(Arc::new(MerkleizedBatch {
             merkle_batch: merkle,
@@ -3073,37 +3060,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// Merkleizing against a db other than the batch's own is stale, even at the same size.
-    pub(crate) fn test_compact_merkleize_foreign_db<O: TestOperation>() {
-        deterministic::Runner::default().start(|context| async move {
-            let db = open_db::<O>(context.child("db"), "compact-merkleize-foreign-db").await;
-            let foreign = open_db::<O>(
-                context.child("foreign"),
-                "compact-merkleize-foreign-db-foreign",
-            )
-            .await;
-            let (db, _) = apply_seed::<O>(db, 11).await;
-            let (foreign, _) = apply_seed::<O>(foreign, 99).await;
-            assert_eq!(db.size(), foreign.size());
-            assert_ne!(db.root(), foreign.root());
-
-            let batch = db.new_batch().mutate(22);
-            assert!(matches!(
-                batch.merkleize(&foreign).await,
-                Err(Error::StaleBatch)
-            ));
-
-            let parent = db.new_batch().mutate(33).merkleize(&db).await.unwrap();
-            let child = parent.new_batch().mutate(44);
-            assert!(matches!(
-                child.merkleize(&foreign).await,
-                Err(Error::StaleBatch)
-            ));
-            db.destroy().await.unwrap();
-            foreign.destroy().await.unwrap();
-        });
-    }
-
     /// A batch whose db advanced through a sibling is stale at merkleize, directly or through a
     /// parent.
     pub(crate) fn test_compact_merkleize_stale_sibling<O: TestOperation>() {
@@ -3142,8 +3098,11 @@ pub(crate) mod tests {
                 .unwrap();
             let pending = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
 
+            // The next batch records the applied ancestor's commitment as its database boundary,
+            // whether or not the ancestor is still held.
             let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
             let applied = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
+            assert_eq!(applied.bounds().db, db.commitment());
             assert_eq!(pending.root(), applied.root());
 
             drop(grandparent);
@@ -3538,30 +3497,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A batch that fails validation leaves a pending import unjournaled, so the destination's
-    /// previous state still reopens.
-    pub(crate) fn test_compact_import_rejected_batch_keeps_destination<O: TestOperation>() {
-        deterministic::Runner::default().start(|context| async move {
-            let dst = "compact-import-rejected-dst";
-            let import =
-                Import::<O>::build(context.child("src"), "compact-import-rejected-src", 2).await;
-            let previous = commit_seed::<O>(context.child("seed"), dst, 1).await;
-            let imported = import.into_db(context.child("import"), dst);
-
-            // A batch built on another database fails validation.
-            let other = open_db::<O>(context.child("other"), "compact-import-rejected-other").await;
-            let batch = other.new_batch().mutate(9).merkleize(&other).await.unwrap();
-            assert!(matches!(
-                imported.apply_batch(batch).await,
-                Err(Error::StaleBatch)
-            ));
-
-            let db = open_db::<O>(context.child("reopen"), dst).await;
-            assert_eq!(db.target(), previous);
-            db.destroy().await.unwrap();
-        });
-    }
-
     /// A bounded initialization whose selection fails leaves the witness offsets watermark
     /// acknowledging every synced witness.
     pub(crate) fn test_compact_failed_bounded_selection_preserves_acknowledged_offsets<
@@ -3876,44 +3811,6 @@ pub(crate) mod tests {
         });
     }
 
-    pub(crate) fn test_compact_bounded_initialization_preserves_pre_advance_batch<
-        O: TestOperation,
-    >() {
-        deterministic::Runner::default().start(|context| async move {
-            let db =
-                open_db::<O>(context.child("db"), "compact-bounded-preserves-pre-advance").await;
-
-            let batch = db.new_batch().mutate(1).merkleize(&db).await.unwrap();
-            let db = db.apply_batch(batch).await.unwrap();
-            let db = db.sync().await.unwrap();
-            let size_after_first = db.size();
-
-            // Merkleize a batch against the post-commit-A state.
-            let held = db.new_batch().mutate(2).merkleize(&db).await.unwrap();
-
-            // Advance past that state and commit, then reopen at that state.
-            let batch = db.new_batch().mutate(3).merkleize(&db).await.unwrap();
-            let db = db.apply_batch(batch).await.unwrap();
-            let db = db.sync().await.unwrap();
-            let db = {
-                _ = db.sync().await.unwrap();
-                open_bounded::<O>(
-                    context.child("cap"),
-                    witness_config::<O>("compact-bounded-preserves-pre-advance"),
-                    size_after_first,
-                )
-                .await
-            }
-            .unwrap();
-
-            // The recovery restored the state that `held` was merkleized against, so it still
-            // matches the Merkle size and applies cleanly.
-            let db = db.apply_batch(held).await.unwrap();
-
-            db.destroy().await.unwrap();
-        });
-    }
-
     pub(crate) fn test_compact_noop_sync_after_sync<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
             let db = open_db::<O>(context.child("db"), "compact-noop-after-sync").await;
@@ -4020,41 +3917,6 @@ pub(crate) mod tests {
         });
     }
 
-    pub(crate) fn test_compact_bounded_initialization_makes_post_advance_batch_stale<
-        O: TestOperation,
-    >() {
-        deterministic::Runner::default().start(|context| async move {
-            let db = open_db::<O>(context.child("db"), "compact-bounded-makes-stale").await;
-
-            let batch = db.new_batch().mutate(1).merkleize(&db).await.unwrap();
-            let db = db.apply_batch(batch).await.unwrap();
-            let db = db.sync().await.unwrap();
-            let size_after_first = db.size();
-
-            let batch = db.new_batch().mutate(2).merkleize(&db).await.unwrap();
-            let db = db.apply_batch(batch).await.unwrap();
-            let db = db.sync().await.unwrap();
-
-            // Merkleize a batch against the post-commit-B state, which the recovery will discard.
-            let held = db.new_batch().mutate(3).merkleize(&db).await.unwrap();
-
-            let db = {
-                _ = db.sync().await.unwrap();
-                open_bounded::<O>(
-                    context.child("cap"),
-                    witness_config::<O>("compact-bounded-makes-stale"),
-                    size_after_first,
-                )
-                .await
-            }
-            .unwrap();
-
-            // After recovery, mem.size reflects post-commit-A, but the held batch starts after
-            // post-commit-B. Apply must be rejected with StaleBatch.
-            assert!(matches!(db.apply_batch(held).await, Err(Error::StaleBatch)));
-        });
-    }
-
     pub(crate) fn test_compact_floor_beyond_commit<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
             let db = open_db::<O>(context.child("db"), "compact-floor-beyond").await;
@@ -4104,11 +3966,11 @@ pub(crate) mod tests {
         });
     }
 
-    /// A batch's proof and pinned nodes return `StaleRead` after a bounded initialization and
-    /// another batch bring the database to the batch's base size with a different root.
-    pub(crate) fn test_compact_proof_refused_after_off_chain_reopen<O: TestOperation>() {
+    /// A batch's proof and pinned nodes return `StaleRead` after a sibling of the batch is
+    /// applied, which leaves the database at no state of the batch's chain.
+    pub(crate) fn test_compact_proof_refused_after_sibling_apply<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
-            let partition = "compact-off-chain-proof";
+            let partition = "compact-sibling-proof";
             let db = open_db::<O>(context.child("db"), partition).await;
             let mut seed = db.new_batch();
             for value in 1..=6 {
@@ -4128,22 +3990,9 @@ pub(crate) mod tests {
                 &original_pins,
                 &root
             ));
-            drop(db);
 
-            let db = open_bounded::<O>(
-                context.child("reopen"),
-                witness_config::<O>(partition),
-                Location::new(1),
-            )
-            .await
-            .unwrap();
-            let mut other = db.new_batch();
-            for value in 11..=16 {
-                other = other.mutate(value);
-            }
-            let other = other.merkleize(&db).await.unwrap();
-            let db = db.apply_batch(other).await.unwrap();
-            assert_eq!(db.size(), start);
+            let sibling = db.new_batch().mutate(200).merkleize(&db).await.unwrap();
+            let db = db.apply_batch(sibling).await.unwrap();
             assert!(matches!(
                 batch.new_batch().merkleize(&db).await,
                 Err(Error::StaleBatch)
@@ -4395,14 +4244,12 @@ pub(crate) mod tests {
                 test_compact_reopen_rejects_non_commit_tip,
                 test_compact_reopen_rejects_tampered_pinned_nodes,
                 test_compact_bounded_initialization_preserves_current_state,
-                test_compact_merkleize_foreign_db,
                 test_compact_merkleize_stale_sibling,
                 test_compact_merkleize_ancestor_states,
                 test_compact_bounded_initialization_ignores_discarded_witness_sections,
                 test_compact_bounded_initialization_repairs_retained_witness_section,
                 test_compact_bounded_initialization_after_genesis_import,
                 test_compact_bounded_initialization_after_import,
-                test_compact_import_rejected_batch_keeps_destination,
                 test_compact_failed_bounded_selection_preserves_acknowledged_offsets,
                 test_compact_prune_past_tip_keeps_tip,
                 test_compact_initialization_zero_and_above_end,
@@ -4410,14 +4257,12 @@ pub(crate) mod tests {
                 test_compact_reopen_drops_unsynced_witness,
                 test_compact_bounded_initialization_multiple_commits,
                 test_compact_prune_then_bounded_initialization,
-                test_compact_bounded_initialization_preserves_pre_advance_batch,
                 test_compact_noop_sync_after_sync,
                 test_compact_noop_sync_after_reopen,
                 test_compact_noop_sync_after_bounded_initialization,
-                test_compact_bounded_initialization_makes_post_advance_batch_stale,
                 test_compact_floor_beyond_commit,
                 test_compact_chained_floor_beyond_commit,
-                test_compact_proof_refused_after_off_chain_reopen,
+                test_compact_proof_refused_after_sibling_apply,
                 test_compact_operations_and_proof
             );
         };

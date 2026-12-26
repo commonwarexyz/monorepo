@@ -773,48 +773,6 @@ pub(crate) mod test {
         });
     }
 
-    #[test_traced]
-    fn test_stage_and_expand_reject_foreign_db() {
-        deterministic::Runner::default().start(|context| async move {
-            let db_a = open_db(context.child("a")).await;
-            let db_b = AnyTest::init(context.child("b"), create_test_config(1), None)
-                .await
-                .unwrap();
-            let key_a = Sha256::hash(&[b"a"]);
-            let key_b = Sha256::hash(&[b"b"]);
-
-            let seed_a = db_a
-                .new_batch()
-                .write(key_a, Some(vec![1]))
-                .merkleize(&db_a)
-                .await
-                .unwrap();
-            let db_a = db_a.apply_batch(seed_a).await.unwrap();
-            let seed_b = db_b
-                .new_batch()
-                .write(key_b, Some(vec![2]))
-                .merkleize(&db_b)
-                .await
-                .unwrap();
-            let db_b = db_b.apply_batch(seed_b).await.unwrap();
-
-            assert_eq!(db_a.bounds().end, db_b.bounds().end);
-            assert_ne!(db_a.root(), db_b.root());
-
-            let keys = [&key_a];
-            assert!(matches!(
-                db_a.new_batch().stage(&keys, &db_b).await,
-                Err(Error::StaleRead)
-            ));
-
-            let (staged, _) = db_a.new_batch().stage(&keys, &db_a).await.unwrap();
-            assert!(matches!(
-                staged.expand(&keys, &db_b).await,
-                Err(Error::StaleRead)
-            ));
-        });
-    }
-
     /// Sibling batches with different operation counts are still detected
     /// as stale.
     #[test_traced]
@@ -1588,8 +1546,8 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            // With a's Weak reference gone, c's effective boundary moves forward from the chain's
-            // recorded database boundary to b's base, the authenticated state committed by a.
+            // c is merkleized after a is applied, so its recorded database boundary is b's base,
+            // the authenticated state committed by a.
             assert_eq!(c.bounds().db.size, *db.bounds().end);
             assert_eq!(c.bounds().db.root, db.root());
 

@@ -356,12 +356,8 @@ fn merge_by<T>(a: Vec<T>, b: Vec<T>, less: impl Fn(&T, &T) -> bool) -> Vec<T> {
 
 /// Where this batch's inherited state comes from.
 enum Base<F: Family, H: Hasher, U: update::Update, S: Strategy> {
-    /// Created from the DB via `db.new_batch()`.
-    Db {
-        state: Commitment<F, H::Digest>,
-        inactivity_floor_loc: Location<F>,
-        active_keys: usize,
-    },
+    /// Created from the DB via `db.new_batch()`, at this state.
+    Db(Commitment<F, H::Digest>),
     /// Created from a parent batch via `parent.new_batch()`.
     Child(Arc<MerkleizedBatch<F, H, U, S>>),
 }
@@ -370,42 +366,14 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> Base<F, H, U, S> {
     /// The [Commitment] for the state off which this batch was created.
     fn base_state(&self) -> Commitment<F, H::Digest> {
         match self {
-            Self::Db { state, .. } => *state,
+            Self::Db(state) => *state,
             Self::Child(parent) => parent.commitment(),
-        }
-    }
-
-    /// The database boundary for this batch chain.
-    ///
-    /// For `Db`, this is its state. For `Child`, it is inherited from the parent
-    /// (which may be higher than the original DB size if ancestors were dropped before merkleize).
-    fn db(&self) -> Commitment<F, H::Digest> {
-        match self {
-            Self::Db { state, .. } => *state,
-            Self::Child(parent) => parent.bounds.db,
-        }
-    }
-
-    fn inactivity_floor(&self) -> Location<F> {
-        match self {
-            Self::Db {
-                inactivity_floor_loc,
-                ..
-            } => *inactivity_floor_loc,
-            Self::Child(parent) => parent.bounds.inactivity_floor,
-        }
-    }
-
-    fn active_keys(&self) -> usize {
-        match self {
-            Self::Db { active_keys, .. } => *active_keys,
-            Self::Child(parent) => parent.total_active_keys,
         }
     }
 
     const fn parent(&self) -> Option<&Arc<MerkleizedBatch<F, H, U, S>>> {
         match self {
-            Self::Db { .. } => None,
+            Self::Db(_) => None,
             Self::Child(parent) => Some(parent),
         }
     }
@@ -450,9 +418,8 @@ pub(crate) type StagedUpdates<F, U> = Vec<StagedUpdate<F, U>>;
 /// A key resolves the same way in every slot, including the slots later [`expand`](Staged::expand)
 /// calls append. Every slot resolves to the same update at the same location, or no slot holds a
 /// resolution. A read resolves the key's newest write in the batch's chain, and that chain is fixed
-/// while the batch is staged. Applying ancestors or dropping their handles changes only whether a
-/// retained diff or the database answers the read, and both resolve the same update at the same
-/// location.
+/// while the batch is staged. Applying ancestors changes only whether a retained diff or the
+/// database answers the read, and both resolve the same update at the same location.
 type StagedResolution<F, U> = Option<(Location<F>, <U as update::Update>::Cached)>;
 
 /// Staged batch returned by [`UnmerkleizedBatch::stage`].
@@ -477,7 +444,7 @@ where
 struct Round<F: Family, U: update::Update> {
     /// The selected candidates outside the inactive set, in ascending order.
     candidates: Vec<Location<F>>,
-    /// The operations read from the database for the `candidates` below the effective boundary.
+    /// The operations read from the database for the `candidates` below the database's size.
     /// The chunks' concatenation follows candidate order, and the in-memory candidates come after.
     committed: Vec<Vec<Operation<F, U>>>,
 }
@@ -630,9 +597,10 @@ pub struct MerkleizedBatch<F: Family, H: Hasher, U: update::Update, S: Strategy>
     /// Total active keys after this batch.
     pub(crate) total_active_keys: usize,
 
-    /// Arc refs to the diffs of the reachable ancestors, collected during `finish()`. Reads
-    /// consult them (see `read_diffs`), and `apply_batch` applies the unapplied ones. 1:1 with
-    /// `bounds.ancestors` (same length, same ordering).
+    /// Arc refs to the diffs of the ancestors the database had not applied when this batch was
+    /// merkleized, collected during `finish()`. Reads consult them (see `read_diffs`), and
+    /// `apply_batch` applies the ones still unapplied. 1:1 with `bounds.ancestors` (same length,
+    /// same ordering).
     pub(crate) ancestor_diffs: Vec<Arc<DiffVec<U::Key, F>>>,
 
     /// Position and floor bounds for this batch chain.
@@ -660,10 +628,11 @@ type MerkleizeResult<F, H, U, S> = Result<Arc<MerkleizedBatch<F, H, U, S>>, crat
 
 /// Batch-infrastructure state used during merkleization.
 ///
-/// Created by [`UnmerkleizedBatch::into_parts()`], which separates the pending mutations
+/// Created by [`UnmerkleizedBatch::prepare`], which separates the pending mutations
 /// from the resolution/merkleization machinery. Helpers that need access to the parent
 /// chain, DB index, or operation log are methods on this struct, eliminating parameter
 /// threading.
+#[allow(clippy::type_complexity)]
 struct Merkleizer<F: Family, H, U, S: Strategy>
 where
     U: update::Update,
@@ -671,7 +640,12 @@ where
     Operation<F, U>: Codec,
 {
     journal_batch: authenticated::UnmerkleizedBatch<F, H, Operation<F, U>, S>,
+    parent: Option<Weak<MerkleizedBatch<F, H, U, S>>>,
     ancestors: Vec<AncestorBatch<F, H, U, S>>,
+    /// The parent's diff when it is not empty and the database is at the parent's tip. The key
+    /// index then holds exactly these locations for the keys the parent changed. The merkleized
+    /// batch does not retain it.
+    applied_parent: Option<Arc<DiffVec<U::Key, F>>>,
     base_state: Commitment<F, H::Digest>,
     db_state: Commitment<F, H::Digest>,
     base_inactivity_floor_loc: Location<F>,
@@ -898,7 +872,7 @@ fn read_op_from_ancestors<F: Family, H: Hasher, U: update::Update, S: Strategy>(
 ) -> &Operation<F, U> {
     // ancestors is ordered parent-first: [parent, grandparent, ...].
     // Each batch's items span [next_batch.size(), this_batch.size()).
-    // The last ancestor's base is db_size (the effective boundary).
+    // The last ancestor's base is db_size.
     for (i, batch) in ancestors.iter().enumerate() {
         let batch_base = ancestors
             .get(i + 1)
@@ -922,10 +896,10 @@ fn read_op_from_ancestors<F: Family, H: Hasher, U: update::Update, S: Strategy>(
 ///   database                ancestors (in mem)          this batch (in mem)
 /// ```
 ///
-/// `db_size` is the effective boundary between the database and the reachable ancestors. It equals
-/// the chain's recorded database boundary when every ancestor is reachable, or a higher value once
-/// an ancestor is dropped (see `into_parts`). For batches created directly from the DB, the
-/// ancestor region is empty (`db_size == base_size`).
+/// `db_size` is the database's size at merkleize, and the ancestors are the ones the database had
+/// not applied by then (see [`chain::merkleizable`]). For batches created directly from the DB,
+/// and for a child whose ancestors are all applied, the ancestor region is empty
+/// (`db_size == base_size`).
 ///
 /// # Contract for all read methods
 ///
@@ -968,7 +942,7 @@ where
             locations.split_at(locations.partition_point(|loc| *loc < self.db_state.size));
         let mut ops = reader.read_many(committed).await?;
 
-        // The remaining locations lie in reachable ancestors and resolve in memory. Appending their
+        // The remaining locations lie in the ancestors and resolve in memory. Appending their
         // operations keeps the result in input order.
         ops.extend(in_memory.iter().map(|loc| {
             read_op_from_ancestors(&self.ancestors, **loc, *self.db_state.size).clone()
@@ -1071,7 +1045,7 @@ where
         })
     }
 
-    /// The first change to a key after `size` names its location at that boundary,
+    /// The oldest ancestor to change a key names the key's location in the database,
     /// even if a later batch deletes and recreates the key.
     ///
     /// ```text
@@ -1080,11 +1054,10 @@ where
     ///     ^               ^
     ///     skip on disk    replace on apply
     /// ```
-    fn superseded_at(&self, key: &U::Key, size: Location<F>) -> Option<Location<F>> {
+    fn superseded_at(&self, key: &U::Key) -> Option<Location<F>> {
         self.ancestors
             .iter()
             .rev()
-            .filter(|a| a.bounds.tip.size > size)
             .find_map(|a| lookup_sorted(&a.diff, key))
             .and_then(DiffEntry::parent_loc)
     }
@@ -1105,7 +1078,7 @@ where
                 .is_none_or(|loc| loc >= size)
                 .then_some(key)
         });
-        let locations = strategy.map_collect_vec(keys, |key| self.superseded_at(key, size));
+        let locations = strategy.map_collect_vec(keys, |key| self.superseded_at(key));
 
         // Only locations in the unread part of the walk can still cost a read.
         let mut earlier = Vec::with_capacity(locations.len());
@@ -1125,10 +1098,12 @@ where
     ///
     /// For each mutation key, checks the ancestor diffs first (returning the entry's location
     /// for Active entries, skipping Deleted entries). Keys not in the ancestor diffs are looked
-    /// up in the DB index.
+    /// up in the DB index. A parent the database has applied stands in for the ancestors: its
+    /// diff names the locations the index holds for the keys it changed.
     ///
-    /// An ordered delete also needs collision siblings that may link to the deleted key.
-    /// An update already has its successor in the ancestor.
+    /// An ordered delete also needs collision siblings that may link to the deleted key. An ordered
+    /// create of a key the applied parent deleted needs those that may precede it. An update
+    /// already has its successor in the ancestor.
     fn gather_existing_locations<E, C, I, const N: usize>(
         &self,
         mutations: &BTreeMap<U::Key, Option<U::Value>>,
@@ -1143,28 +1118,34 @@ where
         // Extra slack (*3/2) avoids re-allocations when index collisions cause more than one
         // location per key.
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
-        if self.ancestors.is_empty() {
+        if self.ancestors.is_empty() && self.applied_parent.is_none() {
             db.index
                 .get_many(mutations.keys(), |_, loc| locations.push(*loc));
         } else {
             // Keys whose committed locations still matter, each with the one location (if any) to
             // leave out of its own, probed together below.
             let mut probes = Vec::with_capacity(mutations.len());
-            let mut ancestors = DiffCursors::new(self.ancestors.iter().map(|a| a.diff.as_slice()));
+            let mut ancestors = DiffCursors::new(
+                self.ancestors
+                    .iter()
+                    .map(|a| a.diff.as_slice())
+                    .chain(self.applied_parent.as_ref().map(|diff| diff.as_slice())),
+            );
             for (key, value) in mutations {
                 match ancestors.resolve(key) {
                     // A later put recreates the key, even if the index still holds an older write.
-                    Some(DiffEntry::Deleted { .. }) => {}
+                    // Pending ancestors hold the neighbors their deletes rewrote. An applied
+                    // parent's are in the index, where an ordered create finds the collision
+                    // siblings that may precede the key.
+                    Some(DiffEntry::Deleted { .. }) => {
+                        if U::SIBLINGS && value.is_some() && self.applied_parent.is_some() {
+                            probes.push((key, None));
+                        }
+                    }
                     Some(DiffEntry::Active { loc, .. }) => {
                         locations.push(*loc);
                         if U::SIBLINGS && value.is_none() {
-                            let size = db.log.size();
-                            let replaced = if *loc < size {
-                                Some(*loc)
-                            } else {
-                                self.superseded_at(key, size)
-                            };
-                            probes.push((key, replaced));
+                            probes.push((key, self.superseded_at(key)));
                         }
                     }
                     None => probes.push((key, None)),
@@ -1244,16 +1225,19 @@ where
             walked.floor_diff.reserve(moves);
         }
 
-        // Only ancestors beyond the bitmap can shadow its updates. Current
-        // includes the parent tip. Any stops at the applied log.
+        // Only ancestors beyond the bitmap can shadow its updates. Current's
+        // bitmap includes the parent tip. Any's stops at the database.
         let runs = active_keys > 0 && walk.entries > 0;
         let size = if T::INCLUDES_ANCESTORS {
             self.base_state.size
         } else {
             db.log.size()
         };
-        let pending = self.ancestors.partition_point(|a| a.bounds.tip.size > size);
-        let ancestors = &self.ancestors[..pending];
+        let ancestors: &[_] = if T::INCLUDES_ANCESTORS {
+            &[]
+        } else {
+            &self.ancestors
+        };
 
         // Keep every immediate parent location, including in-memory updates.
         // A pending rewrite or delete can hide a second location in the bitmap.
@@ -1469,7 +1453,7 @@ where
         let batch = Arc::new(MerkleizedBatch {
             journal_batch: journal,
             diff: Arc::new(diff),
-            parent: self.ancestors.first().map(Arc::downgrade),
+            parent: self.parent,
             total_active_keys: total_active_keys as usize,
             ancestor_diffs,
             bounds: chain::Bounds {
@@ -1810,7 +1794,7 @@ where
     /// reading database floor candidates under `policy`'s limits, overlapping the two. Returns the
     /// prepared batch, holding the prefetched round, and the staged updates.
     ///
-    /// Preparation validates the chain and retains the reachable ancestors before any
+    /// Preparation validates the chain and retains the unapplied ancestors before any
     /// supplied-database read.
     ///
     /// The prefetch selects candidates with [`Merkleizer::read_round`] from the base floor and the
@@ -1819,8 +1803,8 @@ where
     /// walk then passes. It selects up to those `entries` candidates below the walk's window end.
     /// The walk takes the round whole as its first and resumes where the prefetch stopped.
     ///
-    /// The selection is clamped to the effective boundary: a speculative source (e.g. the current
-    /// variant's parent bitmap) extends past it, but its candidate sequence below the boundary is
+    /// The selection is clamped to the database's size: a speculative source (e.g. the current
+    /// variant's parent bitmap) extends past it, but its candidate sequence below that size is
     /// identical and only database locations need the log read.
     pub(crate) async fn resolve_updates_prefetched<'a, E, C, I, const N: usize>(
         self,
@@ -1886,8 +1870,8 @@ where
             .sum();
         let Limits { entries, skips } = policy.limits(staged + existing);
 
-        // The walk reads nothing at or past the end of its window. Below the effective boundary
-        // the activity bitmap has one set bit per active key plus the last commit, which the walk
+        // The walk reads nothing at or past the end of its window. Below the database's size the
+        // activity bitmap has one set bit per active key plus the last commit, which the walk
         // passes unread.
         let last = Walk::new(floor, db_size, entries, skips).end;
         let need = entries.min(db.active_keys);
@@ -1895,7 +1879,7 @@ where
 
         // Overlap the serial update resolution with the candidate prefetch, which depends only on
         // the base floor, the candidate source, and the limits. Only owned update data moves into
-        // the job, and the prepared batch retains the reachable ancestors.
+        // the job, and the prepared batch retains the unapplied ancestors.
         let resolve_len = slots.len() + unstaged.len();
         let mutations = mem::take(&mut prepared.mutations);
         let resolve = db.strategy().spawn(resolve_len, move |strategy| {
@@ -2013,39 +1997,6 @@ where
         self
     }
 
-    /// Split into pending mutations and the merkleization machinery.
-    #[allow(clippy::type_complexity)]
-    fn into_parts(
-        self,
-    ) -> (
-        BTreeMap<U::Key, Option<U::Value>>,
-        Option<U::Value>,
-        Merkleizer<F, H, U, S>,
-    ) {
-        let base_state = self.base.base_state();
-        let db = self.base.db();
-        let base_inactivity_floor_loc = self.base.inactivity_floor();
-        let base_active_keys = self.base.active_keys();
-        let ancestors: Vec<_> = match self.base {
-            Base::Db { .. } => Vec::new(),
-            Base::Child(parent) => {
-                let rest = parent.ancestors();
-                iter::once(parent).chain(rest).collect()
-            }
-        };
-        let db_state =
-            chain::effective_boundary(db, ancestors.last().map(|oldest| oldest.bounds.base));
-        let m = Merkleizer {
-            journal_batch: self.journal_batch,
-            ancestors,
-            base_state,
-            db_state,
-            base_inactivity_floor_loc,
-            base_active_keys,
-        };
-        (self.mutations, self.metadata, m)
-    }
-
     /// Check that `db` is at a state of this batch's chain and return the [`Compatible`]
     /// witness that database reads require.
     #[allow(clippy::type_complexity)]
@@ -2059,7 +2010,7 @@ where
         I: UnorderedIndex<Value = Location<F>>,
     {
         match &self.base {
-            Base::Db { state, .. } => state.compatible(db, db.commitment()),
+            Base::Db(state) => state.compatible(db, db.commitment()),
             Base::Child(parent) => parent.bounds.compatible(db, db.commitment()),
         }
     }
@@ -2075,20 +2026,43 @@ where
         C: Contiguous<Item = Operation<F, U>>,
         I: UnorderedIndex<Value = Location<F>>,
     {
-        let (mutations, metadata, merkleizer) = self.into_parts();
-        let db = chain::merkleizable(
+        let base_state = self.base.base_state();
+        let db_state = db.commitment();
+        let parent = self.base.parent();
+        let (db, ancestors) = chain::merkleizable(
             db,
-            db.commitment(),
-            merkleizer.db_state,
-            merkleizer
-                .ancestors
-                .iter()
-                .map(|ancestor| ancestor.commitment()),
+            db_state,
+            base_state,
+            parent.map(|parent| (parent, &parent.bounds)),
+            |parent| parent.ancestors(),
         )?;
+
+        // A batch built on the database merkleizes only against the database at that state, so the
+        // database's floor and active keys are the ones the batch builds on.
+        let (base_inactivity_floor_loc, base_active_keys) = parent.map_or_else(
+            || (db.inactivity_floor_loc, db.active_keys),
+            |parent| (parent.bounds.inactivity_floor, parent.total_active_keys),
+        );
+
+        // A parent with no unapplied batch in its chain is the database's own state. An empty diff
+        // resolves no key, so the index answers alone.
+        let applied_parent = parent
+            .filter(|parent| ancestors.is_empty() && !parent.diff.is_empty())
+            .map(|parent| Arc::clone(&parent.diff));
+        let merkleizer = Merkleizer {
+            journal_batch: self.journal_batch,
+            parent: parent.map(Arc::downgrade),
+            ancestors,
+            applied_parent,
+            base_state,
+            db_state,
+            base_inactivity_floor_loc,
+            base_active_keys,
+        };
         Ok(Prepared {
             db,
-            mutations,
-            metadata,
+            mutations: self.mutations,
+            metadata: self.metadata,
             merkleizer,
             prefetched: None,
         })
@@ -2128,7 +2102,7 @@ where
             0
         };
 
-        // All workers must see the same boundary even if an applied ancestor is dropped.
+        // Build the lookups once for every worker.
         let parent = self.base.parent();
         let diffs = parent.map_or_else(Vec::new, |parent| parent.read_lookups(db_size, probes));
         resolve_reads(
@@ -2824,7 +2798,7 @@ where
     /// An evicted key's predecessor in the final key set is the largest remaining key below it,
     /// wrapping to the largest key. It lies among the active updates that may precede the evicted
     /// keys: the database's updates in their translated-key buckets and the buckets before those
-    /// (stale ones excluded, as during write resolution), this batch's writes, the reachable
+    /// (stale ones excluded, as during write resolution), this batch's writes, the unapplied
     /// ancestors' updates, and the updates the walk kept or replaced. Each evicted key's
     /// successor is in its cached link, so the predecessor's new successor is the first remaining
     /// key after it among those.
@@ -3061,20 +3035,16 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     }
 
     /// Yield this batch's diff, then the ancestor diffs a read consults before a compatible
-    /// database at `db_size` operations: each reachable or unapplied ancestor's, newest first.
+    /// database at `db_size` operations: each unapplied ancestor's, newest first.
     ///
-    /// The walk ends at the first ancestor that is both unreachable and applied. The database
-    /// holds that ancestor's writes and every older layer's, and an older retained diff could
-    /// return a value the database has since overwritten.
-    ///
-    /// A reachable applied ancestor can still answer reads from memory.
+    /// The walk ends at the first applied ancestor. The database holds that ancestor's writes and
+    /// every older layer's.
     fn read_diffs(&self, db_size: Location<F>) -> impl Iterator<Item = &DiffSlice<U::Key, F>> {
-        let mut reachable = iter::once_with(|| self.ancestors()).flatten();
         iter::once(self.diff.as_slice()).chain(
             self.ancestor_diffs
                 .iter()
                 .zip(&self.bounds.ancestors)
-                .take_while(move |(_, state)| reachable.next().is_some() || state.size > db_size)
+                .take_while(move |(_, state)| state.size > db_size)
                 .map(|(diff, _)| diff.as_slice()),
         )
     }
@@ -3099,8 +3069,9 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
         )
     }
 
-    /// The retained operation chunks newest first, each with the location of its first
-    /// operation: this batch's own operations, then each retained ancestor's.
+    /// The operation chunks this batch holds, newest first, each with the location of its first
+    /// operation: this batch's own operations, then its ancestors'. The ancestors' chunks can
+    /// include those of applied ancestors beyond the retained ones.
     fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, U>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())
@@ -3327,11 +3298,7 @@ where
             journal_batch: self.log.new_batch(),
             mutations: BTreeMap::new(),
             metadata: None,
-            base: Base::Db {
-                state: self.commitment(),
-                inactivity_floor_loc: self.inactivity_floor_loc,
-                active_keys: self.active_keys,
-            },
+            base: Base::Db(self.commitment()),
         }
     }
 
@@ -3414,7 +3381,7 @@ pub(crate) mod tests {
         mocks::{Explorer, explore},
     };
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{bitmap::Readable as _, sync::Mutex, test_rng};
+    use commonware_utils::{TestRng, bitmap::Readable as _, sync::Mutex, test_rng};
     use rand::RngExt as _;
     use std::{
         cell::Cell,
@@ -4180,8 +4147,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// The applied prefix answers reads from memory while its handle lives.
-    /// The bitmap reflects the same writes on either side of the drop.
+    /// The database answers reads of the applied prefix whether or not its handle lives.
     /// Recreating b also repairs a's link in an ordered batch.
     ///
     /// ```text
@@ -4210,13 +4176,15 @@ pub(crate) mod tests {
                     let recreate = hold_batch(&db, delete.new_batch(), &[(b, Some(a))]).await;
                     let db = db.apply_batch(Arc::clone(&prefix)).await.unwrap();
                     let writes = [(b, Some(b)), (d, Some(c))];
-                    let held = build(&db, recreate.new_batch(), &writes).await;
 
-                    // After the drop, resolving d reads all four siblings. The walk
-                    // skips d and b, rejects a and moves c before the pending writes.
-                    drop(prefix);
+                    // Resolving d reads all four siblings. The walk skips d and b,
+                    // rejects a and moves c before the pending writes.
                     let items =
                         || crate::qmdb::any::test::counter(&ctx, "log_journal_items_read_total");
+                    let before = items();
+                    let held = build(&db, recreate.new_batch(), &writes).await;
+                    assert_eq!(items() - before, 6);
+                    drop(prefix);
                     let before = items();
                     let dropped = build(&db, recreate.new_batch(), &writes).await;
                     assert_eq!(items() - before, 6);
@@ -6277,7 +6245,8 @@ pub(crate) mod tests {
 
     /// After a sibling is applied, staged batches built on the other sibling return `StaleRead` at
     /// expand and `StaleBatch` at merkleize, and reads through the other sibling's child return
-    /// `StaleRead` even with no keys.
+    /// `StaleRead` even with no keys. Batches built directly on the earlier database state return
+    /// `StaleRead` too.
     #[test]
     fn staged_and_empty_reads_refuse_on_stale_fork() {
         let runner = deterministic::Runner::default();
@@ -6321,6 +6290,8 @@ pub(crate) mod tests {
             let (staged_expand, _) = loser.new_batch().stage(&[&hot], &db).await.unwrap();
             let (staged_merkleize, _) = loser.new_batch().stage(&[&hot], &db).await.unwrap();
             let idle = loser.new_batch();
+            let (direct_staged, _) = db.new_batch().stage(&[&hot], &db).await.unwrap();
+            let direct = db.new_batch();
 
             let db = db.apply_batch(winner).await.unwrap();
 
@@ -6344,6 +6315,24 @@ pub(crate) mod tests {
             ));
             assert!(matches!(
                 idle.stage(&no_keys, &db).await,
+                Err(crate::qmdb::Error::StaleRead)
+            ));
+
+            // Batches built directly on the earlier database state are stale as well.
+            assert!(matches!(
+                direct_staged.expand(&[&hot], &db).await,
+                Err(crate::qmdb::Error::StaleRead)
+            ));
+            assert!(matches!(
+                direct.get(&hot, &db).await,
+                Err(crate::qmdb::Error::StaleRead)
+            ));
+            assert!(matches!(
+                direct.get_many(&[&hot], &db).await,
+                Err(crate::qmdb::Error::StaleRead)
+            ));
+            assert!(matches!(
+                direct.stage(&[&hot], &db).await,
                 Err(crate::qmdb::Error::StaleRead)
             ));
 
@@ -6693,10 +6682,9 @@ pub(crate) mod tests {
     enum Oldest {
         /// It stays unapplied and held.
         Pending,
-        /// It is applied and kept only as a detached clone, so the leaf retains its operations
-        /// but not its diff.
+        /// It is applied and kept only as a detached clone.
         Detached,
-        /// It is applied and still held, so reads still consult its diff.
+        /// It is applied and still held.
         Applied,
     }
 
@@ -6803,19 +6791,15 @@ pub(crate) mod tests {
                         }
                         let leaf = held.pop().unwrap();
 
-                        // The batch from `to_batch` has a diff and no operations. The detached
-                        // clone's operations stay retained without its diff.
+                        // The leaf retains the diff of each batch the database had not applied,
+                        // which leaves out the batch from `to_batch`. An applied oldest batch's
+                        // operations stay retained without its diff.
                         let diffs = leaf.ancestor_diffs.len();
                         let chunks = leaf.journal_batch.ancestor_items.len();
                         assert_eq!(diffs, leaf.bounds.ancestors.len());
-                        match (view, oldest) {
-                            (false, Oldest::Pending | Oldest::Applied) => {
-                                assert_eq!(chunks, diffs)
-                            }
-                            (true, Oldest::Pending | Oldest::Applied) => {
-                                assert_eq!(chunks + 1, diffs)
-                            }
-                            (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
+                        match oldest {
+                            Oldest::Pending => assert_eq!(chunks, diffs),
+                            Oldest::Detached | Oldest::Applied => assert_eq!(chunks, diffs + 1),
                         }
 
                         // Reads stay exact with every handle held, after the held handles are
@@ -6832,9 +6816,9 @@ pub(crate) mod tests {
                                 assert_entries_name_their_updates(batch, &states);
                             }
 
-                            // While the handles are held, reads consult every retained diff,
-                            // including an applied oldest batch's.
-                            if phase == 0 {
+                            // Until the database applies the leaf, reads consult every
+                            // retained diff.
+                            if phase < 2 {
                                 assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
                             }
                             let child = leaf.new_batch();
@@ -6879,110 +6863,6 @@ pub(crate) mod tests {
         assert_neighbors,
         assert_links
     );
-
-    /// After an applied ancestor is dropped and the database is reinitialized at the chain's
-    /// recorded database boundary, retained diffs keep reads through the chain exact, while
-    /// merkleizing a child returns `StaleBatch` because the dropped ancestor is unapplied again.
-    #[test]
-    fn dropped_applied_ancestor_reads_after_bounded_reinitialization() {
-        for seed_size in [2u8, 64] {
-            let runner = deterministic::Runner::default();
-            runner.start(|context| async move {
-                type TestDb = UnorderedFixedDb<
-                    mmr::Family,
-                    deterministic::Context,
-                    sha256::Digest,
-                    sha256::Digest,
-                    Sha256,
-                    OneCap,
-                    Sequential,
-                >;
-
-                let config = fixed_db_config::<OneCap>("dropped-applied-reinitialize");
-                let db = TestDb::init(context.child("initial"), config.clone(), None)
-                    .await
-                    .unwrap();
-                let key = |i: u8| Sha256::hash(&[&[i]]);
-                let mut seed = db.new_batch();
-                for i in 0..seed_size {
-                    seed = seed.write(key(i), Some(Sha256::fill(i)));
-                }
-                let seed = seed.merkleize(&db).await.unwrap();
-                let db = db.apply_batch(seed).await.unwrap();
-                let db = db.commit().await.unwrap();
-                let target = db.bounds().end;
-                let a = db
-                    .new_batch()
-                    .write(key(100), Some(Sha256::fill(100)))
-                    .merkleize(&db)
-                    .await
-                    .unwrap();
-                let b = a
-                    .new_batch()
-                    .write(key(101), Some(Sha256::fill(101)))
-                    .merkleize(&db)
-                    .await
-                    .unwrap();
-                let db = db.apply_batch(a).await.unwrap();
-                let db = db.commit().await.unwrap();
-                drop(db);
-                let db = TestDb::init(context, config, Some(target)).await.unwrap();
-                assert_eq!(db.get(&key(100)).await.unwrap(), None);
-
-                // Retained diffs keep reads exact after the database returns to the chain's
-                // recorded boundary.
-                let child = b.new_batch().write(key(102), Some(Sha256::fill(102)));
-                assert_eq!(
-                    child.get(&key(100), &db).await.unwrap(),
-                    Some(Sha256::fill(100))
-                );
-                let keys = [key(100), key(101), key(102)];
-                let refs: Vec<_> = keys.iter().collect();
-                let expected = vec![
-                    Some(Sha256::fill(100)),
-                    Some(Sha256::fill(101)),
-                    Some(Sha256::fill(102)),
-                ];
-                assert_eq!(child.get_many(&refs, &db).await.unwrap(), expected);
-                let (staged, values) = child.stage(&refs, &db).await.unwrap();
-                assert_eq!(values, expected);
-                let slots = vec![Slot::Keep; staged.len()];
-                assert!(matches!(
-                    staged.merkleize(slots, vec![], &db).await,
-                    Err(crate::qmdb::Error::StaleBatch)
-                ));
-                assert!(matches!(
-                    b.new_batch()
-                        .write(key(102), Some(Sha256::fill(102)))
-                        .merkleize(&db)
-                        .await,
-                    Err(crate::qmdb::Error::StaleBatch)
-                ));
-
-                // The same writes rebuilt as held batches merkleize, because no unapplied
-                // ancestor is dropped.
-                let control_a = db
-                    .new_batch()
-                    .write(key(100), Some(Sha256::fill(100)))
-                    .merkleize(&db)
-                    .await
-                    .unwrap();
-                let control_b = control_a
-                    .new_batch()
-                    .write(key(101), Some(Sha256::fill(101)))
-                    .merkleize(&db)
-                    .await
-                    .unwrap();
-                control_b
-                    .new_batch()
-                    .write(key(102), Some(Sha256::fill(102)))
-                    .merkleize(&db)
-                    .await
-                    .unwrap();
-                db.destroy().await.unwrap();
-            });
-        }
-    }
 
     /// Reads through a batch still succeed after the batch itself is applied, because the
     /// database is then at the batch's tip. A child built on it reads and merkleizes too.
@@ -7080,67 +6960,6 @@ pub(crate) mod tests {
             assert_eq!(db.bounds().end, size);
             assert_eq!(db.root(), root);
             assert_eq!(db.get(&hot).await.unwrap(), Some(write));
-
-            db.destroy().await.unwrap();
-        });
-    }
-
-    /// Reinitializing the database at an earlier target makes reads through a batch built on the
-    /// later state return `StaleRead`. A batch built on the target state reads again, because
-    /// states are compared by size and root.
-    #[test]
-    fn bounded_initialization_stales_tip_chains_and_revives_target_chains() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            type TestDb = UnorderedFixedDb<
-                mmr::Family,
-                deterministic::Context,
-                sha256::Digest,
-                sha256::Digest,
-                Sha256,
-                OneCap,
-                Sequential,
-            >;
-
-            let config = fixed_db_config::<OneCap>("bounded-init-stale");
-            let db = TestDb::init(context.child("initial"), config.clone(), None)
-                .await
-                .unwrap();
-
-            let hot = Sha256::hash(&[b"hot"]);
-            let old_write = Sha256::hash(&[b"old"]);
-            let first = db
-                .new_batch()
-                .write(hot, Some(old_write))
-                .merkleize(&db)
-                .await
-                .unwrap();
-            let db = db.apply_batch(first).await.unwrap();
-            let db = db.commit().await.unwrap();
-            let target = db.bounds().end;
-            let old_chain = db.new_batch();
-
-            let second = db
-                .new_batch()
-                .write(hot, Some(Sha256::hash(&[b"new"])))
-                .merkleize(&db)
-                .await
-                .unwrap();
-            let db = db.apply_batch(second).await.unwrap();
-            let db = db.commit().await.unwrap();
-            let tip_chain = db.new_batch();
-            assert!(matches!(
-                old_chain.get(&hot, &db).await,
-                Err(crate::qmdb::Error::StaleRead)
-            ));
-
-            drop(db);
-            let db = TestDb::init(context, config, Some(target)).await.unwrap();
-            assert!(matches!(
-                tip_chain.get(&hot, &db).await,
-                Err(crate::qmdb::Error::StaleRead)
-            ));
-            assert_eq!(old_chain.get(&hot, &db).await.unwrap(), Some(old_write));
 
             db.destroy().await.unwrap();
         });
@@ -7935,7 +7754,7 @@ pub(crate) mod tests {
 
             // A child of the parent reads the parent as an ancestor.
             let child = parent.new_batch();
-            let (_mutations, _metadata, merkleizer) = child.into_parts();
+            let merkleizer = child.prepare(&db).unwrap().merkleizer;
 
             let mut committed = [
                 (committed_loc, key_db, value_db),
@@ -8549,6 +8368,71 @@ pub(crate) mod tests {
             // committed DB.
             let db = db.apply_batch(pending_child).await.unwrap();
             assert_eq!(db.root(), committed_child.root());
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// Re-creating a key its applied parent deleted must find a predecessor that shares the key's
+    /// translated key, whether the child is built on the held parent or on the database.
+    #[test]
+    fn ordered_recreate_key_deleted_by_applied_parent_finds_collision_predecessor() {
+        let runner = deterministic::Runner::default();
+        runner.start(|context| async move {
+            type TestDb = OrderedFixedDb<
+                mmr::Family,
+                deterministic::Context,
+                sha256::Digest,
+                sha256::Digest,
+                Sha256,
+                OneCap,
+                Sequential,
+            >;
+
+            let config = fixed_db_config::<OneCap>("ordered-recreate-applied-parent-collision");
+            let db = TestDb::init(context, config, None).await.unwrap();
+
+            // `prev` and `key` share a translated key. `low` sits in the bucket before theirs.
+            let low = colliding_digest(0x10, 0);
+            let prev = colliding_digest(0xAA, 0);
+            let key = colliding_digest(0xAA, 6);
+
+            let initial = db
+                .new_batch()
+                .write(low, Some(colliding_digest(0xBB, 0)))
+                .write(prev, Some(colliding_digest(0xBB, 1)))
+                .write(key, Some(colliding_digest(0xBB, 2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(initial).await.unwrap();
+            let db = db.commit().await.unwrap();
+
+            // Parent: delete `key`. Apply it and keep holding it.
+            let parent = db
+                .new_batch()
+                .write(key, None)
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(parent.clone()).await.unwrap();
+
+            let held_child = parent
+                .new_batch()
+                .write(key, Some(colliding_digest(0xCC, 2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let database_child = db
+                .new_batch()
+                .write(key, Some(colliding_digest(0xCC, 2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(held_child.root(), database_child.root());
+
+            let db = db.apply_batch(held_child).await.unwrap();
+            assert_eq!(db.root(), database_child.root());
 
             db.destroy().await.unwrap();
         });
@@ -9793,17 +9677,17 @@ pub(crate) mod tests {
         });
     }
 
-    /// A staged read through a reachable, already applied grandparent resolves to the grandparent's
-    /// write, which the child records as the location it replaces. The child applies to the
-    /// database at the grandparent's tip.
-    macro_rules! staged_read_through_reachable_applied_grandparent {
+    /// A staged read through an applied grandparent that is still held resolves in the database.
+    /// The child records the grandparent's tip as its database boundary, replaces the
+    /// grandparent's location, and applies to the database at that tip.
+    macro_rules! staged_read_through_applied_grandparent {
         ($name:ident, $db:ty) => {
             #[test]
             fn $name() {
                 let runner = deterministic::Runner::default();
                 runner.start(|context| async move {
                     type TestDb = $db;
-                    let config = fixed_db_config::<OneCap>("reachable-applied-grandparent");
+                    let config = fixed_db_config::<OneCap>("applied-grandparent");
                     let db = TestDb::init(context.child("initial"), config, None)
                         .await
                         .unwrap();
@@ -9850,42 +9734,45 @@ pub(crate) mod tests {
                     let entry = lookup_sorted(child.diff.as_slice(), &key).unwrap();
                     assert!(write.parent_loc().is_some_and(|loc| loc < boundary));
                     assert_eq!(entry.parent_loc(), Some(grandparent_loc));
+                    assert_eq!(child.bounds.db, db.commitment());
+                    assert_eq!(child.bounds.ancestors, vec![parent.commitment()]);
 
                     // Apply the child to the database at the grandparent's tip. That applies the
                     // parent as well.
                     assert_eq!(child.get(&key, &db).await.unwrap(), Some(v(21)));
-                    let db = db.apply_batch(child).await.unwrap();
+                    let db = db.apply_batch(Arc::clone(&child)).await.unwrap();
                     assert_eq!(db.get(&key).await.unwrap(), Some(v(21)));
                     assert_eq!(db.get(&other).await.unwrap(), Some(v(12)));
-                    drop((grandparent, parent));
+
+                    drop((grandparent, child));
                     db.destroy().await.unwrap();
                 });
             }
         };
     }
 
-    staged_read_through_reachable_applied_grandparent!(
-        staged_read_through_reachable_applied_grandparent_unordered,
+    staged_read_through_applied_grandparent!(
+        staged_read_through_applied_grandparent_unordered,
         AnyUnordered
     );
-    staged_read_through_reachable_applied_grandparent!(
-        staged_read_through_reachable_applied_grandparent_ordered,
+    staged_read_through_applied_grandparent!(
+        staged_read_through_applied_grandparent_ordered,
         AnyOrdered
     );
 
-    /// Staging a key through a reachable, already applied grandparent reads it from the
-    /// grandparent's diff. After the grandparent is dropped, expanding the same key reads it from
-    /// the unchanged database. Both slots must resolve to the grandparent's location, putting the
-    /// key through one slot and deleting it through the other must merkleize to the same root as
-    /// a plain put and delete, and the later write, the delete, must win.
-    macro_rules! staged_expand_after_dropping_applied_grandparent {
+    /// Staging a key through an unapplied grandparent reads it from the grandparent's diff. After
+    /// the database applies the grandparent, which stays held, expanding the same key reads it
+    /// from the database. Both slots must resolve to the grandparent's location, putting the key
+    /// through one slot and deleting it through the other must merkleize to the same root as a
+    /// plain put and delete, and the later write, the delete, must win.
+    macro_rules! staged_expand_after_applying_held_grandparent {
         ($name:ident, $db:ty) => {
             #[test]
             fn $name() {
                 let runner = deterministic::Runner::default();
                 runner.start(|context| async move {
                     type TestDb = $db;
-                    let config = fixed_db_config::<OneCap>("expand-after-dropped-grandparent");
+                    let config = fixed_db_config::<OneCap>("expand-after-held-grandparent");
                     let db = TestDb::init(context.child("db"), config, None)
                         .await
                         .unwrap();
@@ -9916,19 +9803,16 @@ pub(crate) mod tests {
                         .await
                         .unwrap();
                     assert!(lookup_sorted(parent.diff.as_slice(), &key).is_none());
-                    let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
 
-                    // Stage the key through the held grandparent, then drop the grandparent and
-                    // expand the same key from the unchanged database.
+                    // Stage the key through the unapplied grandparent, then apply the grandparent
+                    // and expand the same key from the database.
                     let (staged, _) = parent.new_batch().stage(&[&key], &db).await.unwrap();
-                    let size = db.bounds().end;
                     let grandparent_loc = lookup_sorted(grandparent.diff.as_slice(), &key)
                         .and_then(DiffEntry::loc)
                         .unwrap();
-                    drop(grandparent);
+                    let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
                     let (staged, _, values) = staged.expand(&[&key], &db).await.unwrap();
                     assert_eq!(values, vec![Some(v(11))]);
-                    assert_eq!(db.bounds().end, size);
                     assert_eq!(staged.resolved_locs(), [Some(grandparent_loc); 2]);
                     assert_eq!(
                         staged.resolutions[0].as_ref().map(|(_, cached)| cached),
@@ -9958,19 +9842,128 @@ pub(crate) mod tests {
                     assert_eq!(merkleized.root(), expected.root());
                     let db = db.apply_batch(merkleized).await.unwrap();
                     assert_eq!(db.get(&key).await.unwrap(), None);
-                    drop((expected, parent));
+                    drop((expected, parent, grandparent));
                     db.destroy().await.unwrap();
                 });
             }
         };
     }
 
-    staged_expand_after_dropping_applied_grandparent!(
-        staged_expand_after_dropping_applied_grandparent_unordered,
+    staged_expand_after_applying_held_grandparent!(
+        staged_expand_after_applying_held_grandparent_unordered,
         AnyUnordered
     );
-    staged_expand_after_dropping_applied_grandparent!(
-        staged_expand_after_dropping_applied_grandparent_ordered,
+    staged_expand_after_applying_held_grandparent!(
+        staged_expand_after_applying_held_grandparent_ordered,
+        AnyOrdered
+    );
+
+    /// A staged write resolves its key in the parent's diff, and the database then applies the
+    /// grandparent, which also wrote the key, before the batch is merkleized. Every handle stays
+    /// held. The parent's location still orders the write, so the batch merkleizes to the same
+    /// root as a plain write, and applying it replaces the grandparent's location in the index.
+    macro_rules! staged_write_after_applying_older_writer {
+        ($name:ident, $db:ty) => {
+            #[test]
+            fn $name() {
+                let runner = deterministic::Runner::default();
+                runner.start(|context| async move {
+                    type TestDb = $db;
+                    let config = fixed_db_config::<OneCap>("staged-write-older-writer");
+                    let db = TestDb::init(context.child("db"), config.clone(), None)
+                        .await
+                        .unwrap();
+                    let v = |n: u8| Sha256::fill(n);
+                    let key = colliding_digest(0x10, 0);
+                    let other = colliding_digest(0x20, 0);
+                    let seed = db
+                        .new_batch()
+                        .write(key, Some(v(1)))
+                        .write(other, Some(v(2)))
+                        .merkleize(&db)
+                        .await
+                        .unwrap();
+                    let db = db.apply_batch(seed).await.unwrap();
+
+                    // The grandparent and the parent both write the key. Each holds the floor,
+                    // so only their writes move it.
+                    let grandparent = db
+                        .new_batch()
+                        .write(key, Some(v(11)))
+                        .merkleize_with(&db, &mut Hold)
+                        .await
+                        .unwrap();
+                    let parent = grandparent
+                        .new_batch()
+                        .write(key, Some(v(12)))
+                        .merkleize_with(&db, &mut Hold)
+                        .await
+                        .unwrap();
+                    let loc_in = |batch: &MerkleizedBatch<_, _, _, _>| {
+                        lookup_sorted(batch.diff.as_slice(), &key)
+                            .and_then(DiffEntry::loc)
+                            .unwrap()
+                    };
+                    let grandparent_loc = loc_in(&grandparent);
+                    let parent_loc = loc_in(&parent);
+
+                    // Stage the key with both ancestors unapplied, then apply the grandparent.
+                    let (staged, values) = parent.new_batch().stage(&[&key], &db).await.unwrap();
+                    assert_eq!(values, vec![Some(v(12))]);
+                    assert_eq!(staged.resolved_locs(), [Some(parent_loc)]);
+                    let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
+
+                    // The staged write matches a plain write merkleized at the same state.
+                    let expected = parent
+                        .new_batch()
+                        .write(key, Some(v(21)))
+                        .merkleize_with(&db, &mut Hold)
+                        .await
+                        .unwrap();
+                    let child = staged
+                        .merkleize_with(vec![Slot::Put(v(21))], vec![], &db, &mut Hold)
+                        .await
+                        .unwrap();
+                    assert_eq!(child.root(), expected.root());
+                    assert_eq!(child.bounds.db, db.commitment());
+                    let entry = lookup_sorted(child.diff.as_slice(), &key).unwrap();
+                    assert_eq!(entry.parent_loc(), Some(parent_loc));
+                    let child_loc = loc_in(&child);
+
+                    // Applying the child applies the parent as well. The key ends at the child's
+                    // location alone, and the locations the ancestors wrote are inactive.
+                    let db = db.apply_batch(Arc::clone(&child)).await.unwrap();
+                    assert_eq!(db.get(&key).await.unwrap(), Some(v(21)));
+                    assert_eq!(db.get(&other).await.unwrap(), Some(v(2)));
+                    assert_eq!(
+                        db.index.get(&key).copied().collect::<Vec<_>>(),
+                        vec![child_loc]
+                    );
+                    assert!(!db.bitmap.get_bit(*grandparent_loc));
+                    assert!(!db.bitmap.get_bit(*parent_loc));
+                    assert!(db.bitmap.get_bit(*child_loc));
+                    let root = db.root();
+                    assert_eq!(root, child.root());
+                    let db = db.commit().await.unwrap();
+                    drop(db);
+                    let db = TestDb::init(context.child("reopen"), config, None)
+                        .await
+                        .unwrap();
+                    assert_eq!(db.root(), root);
+                    assert_eq!(db.get(&key).await.unwrap(), Some(v(21)));
+                    drop((grandparent, parent, expected, child));
+                    db.destroy().await.unwrap();
+                });
+            }
+        };
+    }
+
+    staged_write_after_applying_older_writer!(
+        staged_write_after_applying_older_writer_unordered,
+        AnyUnordered
+    );
+    staged_write_after_applying_older_writer!(
+        staged_write_after_applying_older_writer_ordered,
         AnyOrdered
     );
 
@@ -10443,4 +10436,112 @@ pub(crate) mod tests {
 
     apply_after_dropped_prefix!(apply_after_dropped_prefix_unordered, AnyUnordered);
     apply_after_dropped_prefix!(apply_after_dropped_prefix_ordered, AnyOrdered);
+
+    /// Chains of random writes over colliding keys, each batch built on its held parent and applied
+    /// at random depths, reach the roots and values of a database that applies every batch at once
+    /// and builds each one directly.
+    macro_rules! random_chain_matches_direct_batches {
+        ($name:ident, $db:ty, $config:expr) => {
+            #[test]
+            fn $name() {
+                for seed in 0..60 {
+                    deterministic::Runner::seeded(seed).start(|context| async move {
+                        type TestDb = $db;
+                        let mut rng = TestRng::new(seed);
+                        let mut db = TestDb::init(context.child("chain"), $config("chain"), None)
+                            .await
+                            .unwrap();
+                        let mut direct =
+                            TestDb::init(context.child("direct"), $config("direct"), None)
+                                .await
+                                .unwrap();
+
+                        // Five keys share each translated key.
+                        let keys: Vec<_> = [0x10, 0x40, 0x70]
+                            .into_iter()
+                            .flat_map(|prefix| (0..5).map(move |n| colliding_digest(prefix, n)))
+                            .collect();
+                        let mut expected = BTreeMap::new();
+
+                        // The first `applied` handles are applied.
+                        let mut held = vec![db.to_batch()];
+                        let mut applied = 1;
+                        for _ in 0..25 {
+                            let mut writes = BTreeMap::new();
+                            for _ in 0..rng.random_range(0..7) {
+                                let key = keys[rng.random_range(0..keys.len())];
+                                let value =
+                                    rng.random_bool(0.55).then(|| Sha256::fill(rng.random()));
+                                writes.insert(key, value);
+                            }
+                            let mut batch = held.last().unwrap().new_batch();
+                            let mut reference = direct.new_batch();
+                            for (key, value) in writes {
+                                batch = batch.write(key, value);
+                                reference = reference.write(key, value);
+                                match value {
+                                    Some(value) => expected.insert(key, value),
+                                    None => expected.remove(&key),
+                                };
+                            }
+                            let batch = batch.merkleize(&db).await.unwrap();
+                            let reference = reference.merkleize(&direct).await.unwrap();
+                            assert_eq!(batch.root(), reference.root(), "seed {seed}");
+                            for key in &keys {
+                                assert_eq!(
+                                    batch.get(key, &db).await.unwrap(),
+                                    expected.get(key).copied(),
+                                    "seed {seed}"
+                                );
+                            }
+                            direct = direct.apply_batch(reference).await.unwrap();
+                            held.push(batch);
+
+                            // Apply a random pending batch with its unapplied ancestors.
+                            if rng.random_bool(0.6) {
+                                let next = rng.random_range(applied..held.len());
+                                db = db.apply_batch(Arc::clone(&held[next])).await.unwrap();
+                                assert_eq!(db.root(), held[next].root(), "seed {seed}");
+                                applied = next + 1;
+                                if rng.random_bool(0.3) {
+                                    let boundary = db.sync_boundary();
+                                    db = db.prune(boundary).await.unwrap();
+                                }
+                            }
+
+                            // Drop applied handles, except the one the next batch builds on.
+                            if rng.random_bool(0.3) {
+                                let dropped = applied.min(held.len() - 1);
+                                held.drain(..dropped);
+                                applied -= dropped;
+                            }
+                        }
+                        db.destroy().await.unwrap();
+                        direct.destroy().await.unwrap();
+                    });
+                }
+            }
+        };
+    }
+
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_any_unordered,
+        AnyUnordered,
+        fixed_db_config::<OneCap>
+    );
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_any_ordered,
+        AnyOrdered,
+        fixed_db_config::<OneCap>
+    );
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_current_unordered,
+        CurrentUnordered,
+        current::tests::fixed_config::<OneCap>
+    );
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_current_ordered,
+        CurrentOrdered,
+        current::tests::fixed_config::<OneCap>
+    );
 }

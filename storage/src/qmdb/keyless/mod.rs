@@ -196,11 +196,6 @@ pub(crate) mod tests {
             let db = open_db::<$family::Family>($ctx.child("db")).await;
             tests::$scenario(db).await;
         };
-        (@fixture pair, $scenario:ident, $family:ident, $ctx:ident) => {
-            let db = open_db::<$family::Family>($ctx.child("db")).await;
-            let foreign = open_db_with_suffix::<$family::Family>("foreign", $ctx.child("foreign")).await;
-            tests::$scenario(db, foreign).await;
-        };
         (@fixture reopen, $scenario:ident, $family:ident, $ctx:ident) => {
             let db = open_db::<$family::Family>($ctx.child("db")).await;
             tests::$scenario($ctx, db, reopen::<$family::Family>()).await;
@@ -693,54 +688,6 @@ pub(crate) mod tests {
     }
 
     #[boxed]
-    pub(crate) async fn run_merkleize_foreign_db<F: Family, V, C, S: Strategy>(
-        db: TestDb<F, V, C, Sha256, S>,
-        foreign: TestDb<F, V, C, Sha256, S>,
-    ) where
-        V: ValueEncoding<Value: TestValue>,
-        C: Mutable<Item = Operation<F, V>>,
-        Operation<F, V>: EncodeShared,
-    {
-        let batch = db
-            .new_batch()
-            .append(V::Value::make(11))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let db = db.apply_batch(batch).await.unwrap();
-        let batch = foreign
-            .new_batch()
-            .append(V::Value::make(99))
-            .merkleize(&foreign)
-            .await
-            .unwrap();
-        let foreign = foreign.apply_batch(batch).await.unwrap();
-        assert_eq!(db.bounds().end, foreign.bounds().end);
-        assert_ne!(db.root(), foreign.root());
-
-        let batch = db.new_batch().append(V::Value::make(22));
-        assert!(matches!(
-            batch.merkleize(&foreign).await,
-            Err(Error::StaleBatch)
-        ));
-
-        // A child must also reject a database outside its ancestor chain.
-        let parent = db
-            .new_batch()
-            .append(V::Value::make(33))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let child = parent.new_batch().append(V::Value::make(44));
-        assert!(matches!(
-            child.merkleize(&foreign).await,
-            Err(Error::StaleBatch)
-        ));
-        db.destroy().await.unwrap();
-        foreign.destroy().await.unwrap();
-    }
-
-    #[boxed]
     pub(crate) async fn run_merkleize_stale_sibling<F: Family, V, C, S: Strategy>(
         db: TestDb<F, V, C, Sha256, S>,
     ) where
@@ -806,7 +753,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // The database may advance to a held intermediate ancestor.
+        // The database may advance to a held intermediate ancestor, whose commitment the next
+        // batch records as its database boundary.
         let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
         let applied = parent
             .new_batch()
@@ -814,9 +762,10 @@ pub(crate) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
+        assert_eq!(applied.bounds().db, db.commitment());
         assert_eq!(pending.root(), applied.root());
 
-        // Once that ancestor is dropped, its commitment becomes the effective boundary.
+        // Dropping the applied ancestor changes nothing.
         drop(grandparent);
         let retired = parent
             .new_batch()

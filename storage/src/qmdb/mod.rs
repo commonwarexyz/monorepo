@@ -39,20 +39,18 @@
 //!
 //! # Batch validity
 //!
-//! An authenticated batch's chain includes the recorded database boundary, each ancestor's tip,
-//! and the batch's own tip. While the database is at one of them, value reads through the batch are
+//! An authenticated batch's chain includes its recorded database boundary, which is the database's
+//! state when the batch was merkleized, the tip of each ancestor that state had not applied, and
+//! the batch's own tip. While the database is at one of them, value reads through the batch are
 //! exact, because the batch retains the writes of every ancestor the database has not applied. At
 //! any other state, for example after a sibling or a descendant of the batch is applied, reads
 //! return [`Error::StaleRead`], and merkleize and apply return [`Error::StaleBatch`]. Merkleize
 //! also returns [`Error::StaleBatch`] once an unapplied ancestor has been dropped, because it
 //! reads ancestor operations through the weak parent links, so every unapplied ancestor must be
-//! held until its descendant is merkleized.
+//! held until its descendant is merkleized. See [`chain`] for the details.
 //!
-//! A merkleized batch is bound to the database it was merkleized against, and not after a
-//! bounded reopen at an earlier commit (`init` with `Some(max_size)`). Using it with a
-//! database at an earlier state is unsupported: `validate_batch` can still return `Ok` while
-//! `apply_batch` fails, extending the batch can panic, and proof or pinned-node reads are not
-//! valid. See [`chain`] for the details.
+//! A batch must be used only with the database it was created from, and that database must not be
+//! reopened at an earlier commit while the batch is alive. Behavior is unspecified otherwise.
 //!
 //! # Variable-size writes
 //!
@@ -424,8 +422,6 @@ pub enum Error<F: Family> {
     /// - Merkleize only: an unapplied ancestor was dropped, so merkleize cannot read its
     ///   operations. Value reads are unaffected, because merkleized batches retain their
     ///   ancestors' writes.
-    /// - Current merkleize only: the database is at a state older than one an earlier merkleize in
-    ///   the batch's chain ran against, for example after a bounded reopen at an ancestor.
     ///
     /// See [`chain`] for more details on staleness detection, and
     /// [batch validity](self#batch-validity) for the states at which a batch stays usable.
@@ -433,8 +429,8 @@ pub enum Error<F: Family> {
     StaleBatch,
 
     /// A read through a batch found the database at no state of the batch's chain (see [`chain`]),
-    /// for example after a sibling or a descendant of the batch was applied, or after the database
-    /// was reinitialized at another state. Build a new batch from the database to read its state.
+    /// for example after a sibling or a descendant of the batch was applied. Build a new batch
+    /// from the database to read its state.
     #[error("stale read: database is at no state of the batch's chain")]
     StaleRead,
 
