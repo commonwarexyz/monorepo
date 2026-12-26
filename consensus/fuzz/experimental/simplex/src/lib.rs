@@ -70,6 +70,7 @@ use commonware_consensus_fuzz_core::{
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
     sizes, slow, spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler,
     spawn_network_fault_scheduler_over, start_disrupter_with_epoch_and_relay, state_bounds,
+    strategy::StrategyChoice,
     twins_prefix_views, types,
     utils::{
         Action, BaselineTopology, Partition, apply_partition_over_topology, link_peers,
@@ -3945,12 +3946,38 @@ fn run<P: simplex::Simplex>(
 #[derive(Clone, Copy)]
 enum TwinsRole {
     /// Secondary runs `Disrupter` over `input.strategy` (TwinsMutator mode).
-    /// Liveness wait uses absolute view targets.
+    /// A run that [`should_check_twins_mutator_liveness`] admits counts
+    /// finalizations *after* the adversarial prefix, as a campaign does; every
+    /// other run checks safety only.
     Mutator,
     /// Secondary runs a full legitimate engine and contributes a reporter
     /// (TwinsCampaign mode). Liveness wait counts finalizations *after* the
     /// adversarial prefix.
     Campaign,
+}
+
+/// Whether a TwinsMutator run of `input` under scheme `P` checks post-prefix
+/// progress: four nodes with one fault, single-view terms, no optimistic
+/// lookahead, no withheld block, every honest application certifying, liveness-safe
+/// knobs and heterogeneous settings, a handoff other than `Vote`, and a
+/// Disrupter strategy whose faults end after its fault rounds (`SmallScope`
+/// or `FutureScope`). After the prefix both halves address every participant
+/// and the three honest validators form a quorum on loss-free links. A
+/// Disrupter without a fault bound keeps acting for the whole run and can slow
+/// the honest finalizations past the run's window without stopping them.
+fn should_check_twins_mutator_liveness<P: simplex::Simplex>(input: &FuzzInput) -> bool {
+    input.configuration == N4F1C3
+        && matches!(
+            input.strategy,
+            StrategyChoice::SmallScope { .. } | StrategyChoice::FutureScope { .. }
+        )
+        && !matches!(input.handoff, Handoff::Vote(()))
+        && input.optimistic_views.is_zero()
+        && P::effective_term_length(input.term_length) == TermLength::ONE
+        && matches!(input.block_filter, BlockFilterChoice::None)
+        && !matches!(input.certify, CertifyChoice::RejectView { .. })
+        && input.knobs.is_liveness_safe()
+        && input.hetero.is_liveness_safe()
 }
 
 fn run_with_twins_mutator<P: simplex::Simplex>(
@@ -4770,7 +4797,11 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         state: &mut Self::State,
         prefix_end: View,
     ) {
-        if !self.input.configuration.is_valid() || matches!(self.role, TwinsRole::Mutator) {
+        if !self.input.configuration.is_valid()
+            || (matches!(self.role, TwinsRole::Mutator)
+                && !should_check_twins_mutator_liveness::<P>(&self.input))
+        {
+            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
             context.sleep(MAX_SLEEP_DURATION).await;
             return;
         }
@@ -4788,49 +4819,25 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             let required = tests::unreachable_or(required);
             let node = usize::from(reporter.activities().me().expect("an honest engine signs"));
             let progress = Arc::new(AtomicU64::new(0));
-            match self.role {
-                TwinsRole::Mutator => {
-                    let (mut latest, mut monitor): (View, IndexSubscription<View>) =
-                        reporter.subscribe().await;
-                    let baseline = latest.get();
-                    progress.store(baseline, Ordering::Relaxed);
-                    let progress = progress.clone();
-                    finalizers.push(context.child("finalizer").with_attribute("index", i).spawn(
-                        move |_| async move {
-                            while latest.get() < required {
-                                latest = monitor.recv().await.expect("event missing");
-                                progress.store(latest.get(), Ordering::Relaxed);
-                            }
-                        },
-                    ));
-                    watches.push(Watch {
-                        node,
-                        baseline,
-                        target: required,
-                    });
-                }
-                TwinsRole::Campaign => {
-                    let (_latest, mut monitor) = reporter.subscribe().await;
-                    let progress = progress.clone();
-                    finalizers.push(context.child("finalizer").with_attribute("index", i).spawn(
-                        move |_| async move {
-                            let mut count = 0u64;
-                            while count < required {
-                                let view = monitor.recv().await.expect("event missing");
-                                if view > prefix_end {
-                                    count += 1;
-                                    progress.store(count, Ordering::Relaxed);
-                                }
-                            }
-                        },
-                    ));
-                    watches.push(Watch {
-                        node,
-                        baseline: 0,
-                        target: required,
-                    });
-                }
-            }
+            let (_latest, mut monitor) = reporter.subscribe().await;
+            let counted = progress.clone();
+            finalizers.push(context.child("finalizer").with_attribute("index", i).spawn(
+                move |_| async move {
+                    let mut count = 0u64;
+                    while count < required {
+                        let view = monitor.recv().await.expect("event missing");
+                        if view > prefix_end {
+                            count += 1;
+                            counted.store(count, Ordering::Relaxed);
+                        }
+                    }
+                },
+            ));
+            watches.push(Watch {
+                node,
+                baseline: 0,
+                target: required,
+            });
             seen.push(progress);
         }
         let phase = Phase {
@@ -4866,7 +4873,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                     .unwrap_or_default(),
             );
         }
-        progress::conclude(
+        let passed = progress::conclude(
             &phase,
             &watches,
             reached,
@@ -4879,6 +4886,9 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             },
             |_| Some(stall_state(context, &engines)),
         );
+        if passed {
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        }
     }
 
     async fn check_blocks(
@@ -5197,10 +5207,13 @@ fn run_twins_full<P: simplex::Simplex>(
         prefix_views,
     );
     match role {
-        // A campaign checks its progress within `window` (see
-        // `observe_liveness`), so its runtime times out only after the named
-        // failure.
+        // A campaign, and a mutator run that checks its progress, check it
+        // within `window` (see `observe_liveness`), so their runtime times out
+        // only after the named failure.
         TwinsRole::Campaign => {
+            cfg = cfg.with_timeout(Some(window + progress::DEADLINE_MARGIN));
+        }
+        TwinsRole::Mutator if should_check_twins_mutator_liveness::<P>(&input) => {
             cfg = cfg.with_timeout(Some(window + progress::DEADLINE_MARGIN));
         }
         TwinsRole::Mutator if plan.is_some() => cfg = cfg.with_timeout(Some(window)),
@@ -9028,6 +9041,214 @@ mod tests {
         assert!(message.contains(" tracked_views="), "{message}");
         assert!(!message.contains("=?"), "{message}");
         assert!(message.ends_with(" held=0"), "{message}");
+    }
+
+    /// A TwinsMutator input that checks its post-prefix progress: four nodes
+    /// with one fault, single-view terms, no lookahead, a `Wait` handoff and a
+    /// Disrupter whose faults end after two rounds.
+    fn checked_mutator_input() -> FuzzInput {
+        FuzzInput {
+            optimistic_views: ViewDelta::zero(),
+            strategy: StrategyChoice::SmallScope {
+                fault_rounds: 2,
+                fault_rounds_bound: 3,
+            },
+            ..test_input(SEED, 3, TermLength::ONE)
+        }
+    }
+
+    #[test]
+    fn twins_mutator_liveness_follows_its_predicate() {
+        use commonware_consensus_fuzz_core::{
+            N4F3C1,
+            hetero::{HeteroMode, Pattern, TIMERS},
+            knobs::KnobsExt,
+        };
+        let mock = should_check_twins_mutator_liveness::<SimplexCertificateMock>;
+        let vrf = should_check_twins_mutator_liveness::<SimplexBls12381ThresholdVrf>;
+        let base = checked_mutator_input();
+        for handoff in HANDOFF_DECISIONS {
+            let input = FuzzInput {
+                handoff,
+                ..base.clone()
+            };
+            let checked = handoff != Handoff::Vote(());
+            assert_eq!(mock(&input), checked, "{handoff:?}");
+            assert_eq!(vrf(&input), checked, "{handoff:?}");
+        }
+        for configuration in [N4F0C4, N4F3C1, N5F1C4, N6F1C5] {
+            let input = FuzzInput {
+                configuration,
+                ..base.clone()
+            };
+            assert!(!mock(&input), "{configuration:?}");
+        }
+        let future = FuzzInput {
+            strategy: StrategyChoice::FutureScope {
+                fault_rounds: 2,
+                fault_rounds_bound: 3,
+            },
+            ..base.clone()
+        };
+        assert!(mock(&future));
+        for strategy in [
+            StrategyChoice::AnyScope,
+            StrategyChoice::HeaderScope {
+                fault_rounds: 2,
+                fault_rounds_bound: 3,
+                mutation: commonware_consensus_fuzz_core::strategy::HeaderMutation::PreviousParent,
+            },
+            StrategyChoice::SplitHeader {
+                fault_rounds: 2,
+                fault_rounds_bound: 3,
+            },
+        ] {
+            let unbounded = FuzzInput {
+                strategy,
+                ..base.clone()
+            };
+            assert!(!mock(&unbounded), "{strategy:?}");
+            assert!(!vrf(&unbounded), "{strategy:?}");
+        }
+        let lookahead = FuzzInput {
+            optimistic_views: ViewDelta::new(1),
+            ..base.clone()
+        };
+        assert!(!mock(&lookahead));
+        assert!(!vrf(&lookahead));
+        // The VRF scheme runs single-view terms whatever the input's length.
+        let long_terms = FuzzInput {
+            term_length: TermLength::new(NZU32!(3)),
+            ..base.clone()
+        };
+        assert!(!mock(&long_terms));
+        assert!(vrf(&long_terms));
+        let withheld = FuzzInput {
+            block_filter: BlockFilterChoice::DropRecipient {
+                view: View::new(2),
+                target_idx: 1,
+            },
+            ..base.clone()
+        };
+        assert!(!mock(&withheld));
+        let rejected = FuzzInput {
+            certify: CertifyChoice::RejectView { view: View::new(3) },
+            ..base.clone()
+        };
+        assert!(!mock(&rejected));
+        let knobs = KnobsExt {
+            raw: [0x0e, 0, 0, 0],
+        }
+        .resolve();
+        assert!(!knobs.is_liveness_safe());
+        let aggressive_knobs = FuzzInput {
+            knobs,
+            ..base.clone()
+        };
+        assert!(!mock(&aggressive_knobs));
+        let aggressive_hetero = FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::Outlier, 0),
+            ..base.clone()
+        };
+        assert!(!mock(&aggressive_hetero));
+        let safe_hetero = FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::Outlier, 0),
+            ..base
+        };
+        assert!(mock(&safe_hetero));
+    }
+
+    /// A checked TwinsMutator run whose honest nodes cannot reach their
+    /// post-prefix count fails with the named post-prefix failure, under the
+    /// `Wait` and the `Stage` handoff.
+    #[test]
+    fn twins_mutator_without_progress_names_its_failure() {
+        for handoff in [Handoff::Wait, Handoff::Stage(())] {
+            let input = FuzzInput {
+                handoff,
+                ..checked_mutator_input()
+            };
+            let message = panic_without_progress_after_gst(|| {
+                run_twins::<simplex::SimplexCertificateMock>(
+                    input,
+                    TwinsRole::Mutator,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            });
+            assert!(message.starts_with(NO_POST_PREFIX_PROGRESS), "{message}");
+        }
+    }
+
+    /// A TwinsMutator run outside the predicate checks safety only: with no
+    /// reachable post-prefix count, a `Vote` run, a run that withholds a block
+    /// and a run whose Disrupter acts for the whole run pass.
+    #[test]
+    fn unchecked_twins_mutator_runs_check_safety_only() {
+        let vote = FuzzInput {
+            handoff: Handoff::Vote(()),
+            ..checked_mutator_input()
+        };
+        let unbounded = FuzzInput {
+            strategy: StrategyChoice::AnyScope,
+            ..checked_mutator_input()
+        };
+        let withheld = FuzzInput {
+            block_filter: BlockFilterChoice::DropRecipient {
+                view: View::new(2),
+                target_idx: 1,
+            },
+            ..checked_mutator_input()
+        };
+        for input in [vote, withheld, unbounded] {
+            reach::reset();
+            UNREACHABLE.set(true);
+            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                run_twins::<simplex::SimplexCertificateMock>(
+                    input.clone(),
+                    TwinsRole::Mutator,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            }));
+            UNREACHABLE.set(false);
+            assert!(result.is_ok(), "{input:?}");
+            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
+            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
+        }
+    }
+
+    /// A checked TwinsMutator run and a campaign run record their passed
+    /// post-prefix check, and each repeats its end state.
+    #[test]
+    fn checked_twins_runs_pass_and_repeat() {
+        for role in [TwinsRole::Mutator, TwinsRole::Campaign] {
+            let ends = [0, 1].map(|_| {
+                reach::reset();
+                twin_config::observe::start();
+                let _ = run_twins::<simplex::SimplexCertificateMock>(
+                    checked_mutator_input(),
+                    role,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+                assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 1);
+                assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 0);
+                twin_config::observe::take()
+                    .auditor
+                    .expect("a Twins run records its end state")
+            });
+            assert_eq!(ends[0], ends[1]);
+        }
     }
 
     /// Runs `run` with the fault summary armed and returns it.

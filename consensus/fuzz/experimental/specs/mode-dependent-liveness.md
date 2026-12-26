@@ -1,6 +1,6 @@
 # Design: Mode-Dependent Liveness Expansion for Marshal and Narrow Twins Mutator
 
-Status: Part 1 (Marshal) implemented. Part 2 (Simplex `TwinsRole::Mutator`) is future work and is not implemented.
+Status: Part 1 (Marshal) and Part 2 (Simplex `TwinsRole::Mutator`) are implemented.
 Scope: fuzz harnesses only (`consensus/fuzz/experimental/core/`, `consensus/fuzz/experimental/simplex/`, `consensus/fuzz/experimental/marshal/`, `consensus/fuzz/experimental/COMPONENTS.md`). No production crate edits.
 Shared table: `consensus/fuzz/experimental/core/src/mode_liveness.rs` (Section 10).
 Companion specifications:
@@ -25,12 +25,11 @@ Several end-to-end consensus fuzz harnesses dropped liveness checks wholesale wh
    - `compound.rs`, `liveness`, mirrors `Liveness::sampled` to decide whether `FaultBudget` enters `Phase::SafetyOnly`, so keeping both sites synchronized extends checked `FaultBudget` liveness to `Handoff::Stage`, multi-view terms and optimistic lookahead as well.
 
 2. **Simplex `TwinsRole::Mutator` (`consensus/fuzz/experimental/simplex/src/lib.rs`, `observe_liveness`):**
-   - `observe_liveness` returns early after sleeping `MAX_SLEEP_DURATION` whenever `!self.input.configuration.is_valid() || matches!(self.role, TwinsRole::Mutator)`, which leaves its `TwinsRole::Mutator` match arm unreachable.
-   - A blanket liveness check across all `TwinsRole::Mutator` inputs is **not** justified while arbitrary configurations, `Handoff::Vote`, or untested mode combinations run alongside an active `Disrupter`. However, a narrow, well-bounded post-prefix liveness contract (`N4F1C3`, `Handoff::Wait`, `optimistic_views == 0`, `term_length == 1`, post-prefix progress counted strictly after `prefix_end`) can be evaluated via a pre-enablement zero-false-alarm probe and enabled only if validated.
+   - A blanket liveness check across all `TwinsRole::Mutator` inputs is **not** justified while arbitrary configurations, `Handoff::Vote`, or untested mode combinations run alongside an active `Disrupter`. A narrow, well-bounded post-prefix liveness contract (`N4F1C3`, `Handoff::Wait` or `Handoff::Stage`, `optimistic_views == 0`, single-view terms, a Disrupter whose faults end after its fault rounds, post-prefix progress counted strictly after `prefix_end`) holds, and a zero-false-alarm probe validates it (Section 4.5).
 
 This design specifies:
 - **Marshal:** `Liveness::sampled` checks post-GST / post-prefix liveness under every handoff (`Wait`, `Stage` and `Vote`) across all sampled `term_length` and `optimistic_views` values, while `ApplicationChoice::Faulty` on the disrupter targets, non-zero `HeightOffset` on the block-dissemination target, and forged workload operations stay `Liveness::SafetyOnly`, with the epoch ceiling handled on the Twins wait as on the disrupter (Section 6.7). Simplex and Marshal take the decision from one shared table (Section 10).
-- **Simplex:** the Standard liveness decision goes through the shared table (Section 10) and has the same outcome for every scheme. `TwinsRole::Mutator` checks no post-prefix liveness; Section 4.5 gives the narrow contract and the zero-false-alarm probe gate for such a check.
+- **Simplex:** the Standard liveness decision goes through the shared table (Section 10) and has the same outcome for every scheme. `TwinsRole::Mutator` checks post-prefix liveness on the runs `should_check_twins_mutator_liveness` admits and safety only on every other run (Section 4.5).
 
 ---
 
@@ -42,15 +41,15 @@ This design specifies:
 - Keeping the Marshal module and target docs (`end_to_end/mod.rs`, `runner.rs`, `compound.rs`, `twins/mod.rs`, `twins/coding.rs`) and `consensus/fuzz/experimental/COMPONENTS.md` consistent with the new `Liveness::sampled` contract.
 - Keeping the Ring workload acceptance test `r14_workload_checks_safety_only_not_progress` (`consensus/fuzz/experimental/marshal/tests/workloads_acceptance.rs`) on a safety-only run: it makes its run safety-only with `ApplicationChoice::Faulty`.
 
-### Future work (Part 2)
-- Defining the exact pre-enablement gate and post-prefix contract for Simplex `TwinsRole::Mutator` (Section 4.5), kept separable from Part 1.
+### In scope (Part 2)
+- The post-prefix contract of Simplex `TwinsRole::Mutator` and its zero-false-alarm probe (Section 4.5), separable from Part 1.
 
 ### Non-goals
 - No changes to production crates (`consensus/src/`).
 - **Do NOT** check liveness for `Handoff::Vote` under a scheduled non-cyclic elector with a fault (Section 10.1, rule 11): `Handoff::Vote` trusts the outgoing leader not to equivocate and can legally time out an incoming term if the outgoing leader stalls or if a needed voter's admission window does not reach the early vote (`consensus/src/lib.rs`, `Handoff::Vote`), and such an elector does not bound how many terms that costs.
 - **Do NOT** enable liveness for `ApplicationChoice::Faulty` on the disrupter targets, non-zero `HeightOffset` (block-dissemination forged-height runs), or forged Ring operations (`workload.safety_only()` / `workload.excused()`).
 - **Do NOT** alter `MAX_REQUIRED = 19` (`BLOCKS_PER_EPOCH = 20`), the `post_gst_measurement` epoch-ceiling exclusion, the headroom early heal, or the `rollback.rs` / `gray.rs` pinned input layouts.
-- **Do NOT** enable blanket `TwinsRole::Mutator` liveness without passing the Part 2 zero-false-alarm study.
+- **Do NOT** check `TwinsRole::Mutator` liveness outside `should_check_twins_mutator_liveness` (Section 4.5).
 
 ---
 
@@ -76,11 +75,15 @@ This design specifies:
 | `consensus/fuzz/experimental/marshal/tests/workloads_acceptance.rs` | `r14_workload_checks_safety_only_not_progress` | Its safety-only run uses `ApplicationChoice::Faulty`. |
 | `consensus/fuzz/experimental/COMPONENTS.md` | B24, B31, D2, D5, D9 and D11 notes | Document the shared table (B31) and the `Liveness::sampled` contract (every handoff, any `term_length`, any `optimistic_views` -> `Checked`). |
 
-### Part 2: Probe-Gated Simplex `TwinsRole::Mutator` Post-Prefix Liveness (future work)
+### Part 2: Probe-Gated Simplex `TwinsRole::Mutator` Post-Prefix Liveness (implemented)
 
 | File | Symbol | Change |
 |---|---|---|
-| `consensus/fuzz/experimental/simplex/src/lib.rs` | `observe_liveness`, helper `should_check_twins_mutator_liveness(&FuzzInput) -> bool` | Only if the pre-enablement zero-false-alarm probe passes: allow `TwinsRole::Mutator` to enter post-prefix liveness **only** when `input.configuration == N4F1C3 && input.handoff.is_wait() && input.optimistic_views.is_zero() && effective_term_length == TermLength::ONE && matches!(input.block_filter, BlockFilterChoice::None) && !matches!(input.certify, CertifyChoice::RejectView { .. })`, counting finalized views **strictly after `prefix_end`** (matching `TwinsRole::Campaign` semantics, not an absolute view `< required`). |
+| `consensus/fuzz/experimental/simplex/src/lib.rs` | `should_check_twins_mutator_liveness` | The predicate of Section 4.5, including the bounded Disrupter strategies. |
+| `consensus/fuzz/experimental/simplex/src/lib.rs` | `observe_liveness` | `TwinsRole::Mutator` enters post-prefix liveness only when `should_check_twins_mutator_liveness` holds, counting finalized views **strictly after `prefix_end`** as `TwinsRole::Campaign` does. Unchecked runs record `LIVENESS_SAFETY_ONLY`; checked runs that pass record `LIVENESS_CHECKED`. |
+| `consensus/fuzz/experimental/simplex/src/lib.rs` | `run_twins_full` | A checked `TwinsRole::Mutator` run gets the runtime timeout `window + progress::DEADLINE_MARGIN`, as a campaign does, so `NO_POST_PREFIX_PROGRESS` fires before the runtime times out. |
+| `consensus/fuzz/experimental/simplex/src/lib.rs` | tests `twins_mutator_liveness_follows_its_predicate`, `twins_mutator_without_progress_names_its_failure`, `unchecked_twins_mutator_runs_check_safety_only`, `checked_twins_runs_pass_and_repeat` | Section 7, item 5. |
+| `consensus/fuzz/experimental/COMPONENTS.md` | B18 and C1 notes | The Mutator wait goes through the progress gate. |
 
 ---
 
@@ -195,28 +198,42 @@ Every Marshal liveness decision site builds the run's `ModeLivenessInput` from `
 5. **`multi_epoch.rs`, `liveness`:**
    - `ApplicationChoice::Faulty` (`accepting_application`), `prune_completed_epochs` and a persistent channel cut (`channel_cut_liveness_safe`) on `Liveness::mode`, decided through the armed `hetero::Settings::liveness`.
 
-### 4.5 Part 2 (Future Work, Probe-Gated): Simplex `TwinsRole::Mutator` Post-Prefix Liveness
+### 4.5 Part 2 (Probe-Gated): Simplex `TwinsRole::Mutator` Post-Prefix Liveness
 
-Not implemented. If a follow-up change enables it after passing the zero-false-alarm probe:
-
-1. **Exact predicate (`should_check_twins_mutator_liveness`):**
+1. **Predicate (`should_check_twins_mutator_liveness`):**
    ```rust
    fn should_check_twins_mutator_liveness<P: simplex::Simplex>(input: &FuzzInput) -> bool {
        input.configuration == N4F1C3
-           && input.handoff.is_wait()
+           && matches!(
+               input.strategy,
+               StrategyChoice::SmallScope { .. } | StrategyChoice::FutureScope { .. }
+           )
+           && !matches!(input.handoff, Handoff::Vote(()))
            && input.optimistic_views.is_zero()
            && P::effective_term_length(input.term_length) == TermLength::ONE
            && matches!(input.block_filter, BlockFilterChoice::None)
            && !matches!(input.certify, CertifyChoice::RejectView { .. })
+           && input.knobs.is_liveness_safe()
+           && input.hetero.is_liveness_safe()
    }
    ```
-   - Excludes invalid configurations (`!is_valid()`), `N4F1C3` variants with withheld blocks (`DropRecipient`), `CertifyChoice::RejectView`, `Handoff::Stage`/`Vote`, `optimistic_views > 0`, and multi-view terms.
-2. **Post-prefix measurement fix (replacing the unreachable `TwinsRole::Mutator` arm of `observe_liveness` in `simplex/src/lib.rs`):**
-   - That arm waits for an absolute `latest.get() < required`, which can already be satisfied during the adversarial prefix.
-   - Replace it with the post-prefix counting logic used by `TwinsRole::Campaign` (`view > prefix_end`, counting `required` finalized views strictly past `prefix_end`), racing against `twins_window::<P>(...).1` via `progress::race` + `progress::conclude` with prefix `NO_POST_PREFIX_PROGRESS`.
-3. **Mandatory pre-enablement gate:**
-   - Before enabling Part 2, run a deterministic probe over at least 1,000 synthetic random inputs (2 to 64 bytes) matching `should_check_twins_mutator_liveness` against `TwinsRole::Mutator`.
-   - Every failure must be inspected and classified. Part 2 is enabled **only** if zero false alarms occur (0 stalls caused by legal `Disrupter` interference or an undersized `twins_window`). If any legal stall is found, keep `TwinsRole::Mutator` safety-only and document the counterexample.
+   - Excludes other configurations, Disrupter strategies without a fault bound (`AnyScope`, `HeaderScope`, `SplitHeader`: `Strategy::disrupter_faults` returns `None`), withheld blocks (`DropRecipient`), `CertifyChoice::RejectView`, `Handoff::Vote`, `optimistic_views > 0`, multi-view terms, and aggressive knobs or heterogeneous settings.
+   - `SmallScope` and `FutureScope` return their fault views from `Strategy::disrupter_faults`, at most `required_containers` of them, so the Disrupter stops corrupting after them. A Disrupter without a fault bound keeps acting on every view after the prefix and slows the honest finalizations without stopping them (item 3).
+   - `run_twins_full` sets `N4F1C3` and `CertifyChoice::Always` on every Twins run before the run starts, and the Twins backend applies neither block filters, knobs nor heterogeneous settings; the guards keep the predicate correct for any input it is given, and the pure unit test covers each of them.
+   - After the prefix, `scenario.partitions()` returns every participant, so both halves of the compromised identity address everyone, and the three honest validators form a quorum on loss-free links. The primary half runs the correct engine, so a term the compromised identity leads either finalizes or times out; under single-view terms a cyclic elector gives it one term in four, and the VRF elector draws leaders at random, which the probe covers (item 3).
+2. **Post-prefix measurement (`observe_liveness` in `simplex/src/lib.rs`):**
+   - Both roles count finalized views strictly past `prefix_end` (`view > prefix_end`) up to `required`, racing against `twins_window::<P>(...).1` via `progress::race` + `progress::conclude` with prefix `NO_POST_PREFIX_PROGRESS`.
+   - A checked run gets the runtime timeout `window + progress::DEADLINE_MARGIN`, so the named failure comes before the runtime times out.
+3. **Zero-false-alarm probe:**
+   - The probe runs `TwinsRole::Mutator` through the fuzz entry points on inputs of 2 to 64 bytes decoded from a fixed pseudo-random byte stream, keeping those the predicate admits after the overrides of `run_twins_full`, half under `Handoff::Wait` and half under `Handoff::Stage`. A run that ends with `NO_POST_PREFIX_PROGRESS` is a stall; a passed run records how much of its window it used.
+
+     | Target | Admitted runs | Passed | Stalls | Other failures | Largest share of the window |
+     |---|---|---|---|---|---|
+     | `exp_simplex_cert_mock_twins_mutator` (`fuzz_cert_mock`, both mock schemes) | 1,200 | 1,200 | 0 | 0 | 0.47 |
+     | `exp_simplex_cert_mock_shuffled_twins_mutator` | 200 | 200 | 0 | 0 | 0.49 |
+     | `exp_simplex_bls12381_vrf_twins_mutator` | 200 | 200 | 0 | 0 | 0.20 |
+
+   - Counterexample, a Disrupter without a fault bound: with `AnyScope` admitted, the same probe stalls on 4 of 1,600 runs (3 under `Handoff::Wait`, 1 under `Handoff::Stage`), and passing `AnyScope` runs use up to 0.97 of their window. A stall is slow progress, not a halt: each honest node reaches 17 to 28 of 21 to 29 required finalizations while its view advances past 200, and with four times the window each stalled input completes at 370 to 448 s against a window of 360 to 430 s. The same inputs finish in 98 to 185 s as a campaign and in 120 to 163 s with a `SmallScope` Disrupter. Narrowing the handoff to `Handoff::Wait` keeps the stalls, so the predicate admits only `SmallScope` and `FutureScope`.
 
 ---
 
@@ -227,7 +244,7 @@ Not implemented. If a follow-up change enables it after passing the zero-false-a
 | `marshal: no post-GST progress` (`NO_POST_GST_PROGRESS`) | Any measurable honest node (`baseline < MAX_REQUIRED`) misses `max(required, baseline + 1).min(MAX_REQUIRED)` within `MARSHAL_LIVENESS_WINDOW` (360 s) after the GST heal | Marshal standard and coding disrupter / clog / slow / crash / compound / block-dissemination / ring targets when `Liveness::Checked` |
 | `marshal Twins mutator made no post-prefix progress` | Any honest node fails to deliver `trailing_blocks` blocks with `view > prefix_end` within `MARSHAL_TWINS_LIVENESS_WINDOW` (360 s), unless `excused` is set | Marshal standard, split-header and coding Twins (and Twins Ring) when `Liveness::Checked`; under the epoch ceiling rule a node at height `MAX_REQUIRED` is done (Section 6.7) |
 | `marshal_post_gst_unmeasured_saturated` (`POST_GST_UNMEASURED_SATURATED`) | All honest nodes already at `MAX_REQUIRED` at the heal; or, on a Twins wait, every honest node done at `MAX_REQUIRED` with no block past the prefix | Reported as unmeasured, never silently counted as a pass |
-| `NO_POST_PREFIX_PROGRESS` (Part 2, future work) | Honest node fails to finalize `required_containers` views past `prefix_end` within `twins_window` | Simplex `TwinsRole::Mutator` under `should_check_twins_mutator_liveness` only |
+| `NO_POST_PREFIX_PROGRESS` | Honest node fails to finalize `required_containers` views past `prefix_end` within `twins_window` | Simplex `TwinsRole::Campaign`, and `TwinsRole::Mutator` under `should_check_twins_mutator_liveness` |
 
 All existing safety invariants (block agreement, delivery order, certification agreement, header mismatch, RD-1/RD-2, RB-1/RB-2, Ring ledger checks, Simplex safety/audit checks) remain active unchanged on both `Checked` and `SafetyOnly` runs.
 
@@ -236,7 +253,7 @@ All existing safety invariants (block agreement, delivery order, certification a
 ## 6. False-Positive Avoidance and Edge Cases
 
 1. **`Handoff::Vote` is checked under the cyclic round robin:**
-   - At most two consecutive terms fail to finalize (Section 10.2), within the window margin of Section 4.3; the probe of Section 10.3 finds no stall. The narrow Simplex `TwinsMutator` contract of Section 4.5 admits only `Handoff::Wait`.
+   - At most two consecutive terms fail to finalize (Section 10.2), within the window margin of Section 4.3; the probe of Section 10.3 finds no stall. The narrow Simplex `TwinsMutator` contract of Section 4.5 admits `Handoff::Wait` and `Handoff::Stage` and excludes `Handoff::Vote`.
 2. **Marshal Twins `FaultyConfig` + `term_length > 1` + `AttackLayout` (verified):**
    - `FaultyConfig` faults are keyed by **term (round)** (`app.rs`, `FaultyConfig`: the table is "indexed by the leader term (round) of a view rather than call order ... so the faults cover a scripted Twins prefix under any term length") and act only on rounds below `fault_rounds` (`FaultyConfig::behavior_index`); after them, proposals and verifications succeed normally (`app.rs`, `ApplicationChoice::Faulty`).
    - The scripted prefix ends at `prefix_end = rounds * term_length` (`core/src/lib.rs`, the Twins campaign driver), where `rounds` is the framework's round count (`twins::cases` emits scenarios of exactly `framework.rounds` rounds).
@@ -282,9 +299,11 @@ All tests stay within the four allowed fuzz-crate test kinds (pure harness tests
    - Existing Marshal disrupter, coding, compound, and Twins repeatability/smoke tests pass unchanged.
    - `runner.rs`, `stage_disrupter_runs_pass`, and `twins/mod.rs`, `stage_twins_run_passes`: a `Handoff::Stage(())`, `term_length = 3`, `optimistic_views = 2` input on the standard deferred and coding disrupters and the standard Twins target, asserting only that nothing panics.
    - `runner.rs`, `vote_runs_pass_and_repeat`, `compound.rs`, `a_vote_compound_run_passes_and_repeats`, `twins/mod.rs`, `vote_twins_runs_pass_and_repeat`, and `multi_epoch.rs`, `a_vote_run_passes_and_repeats`: a `Handoff::Vote(())`, `term_length = 3`, `optimistic_views = 2` run on the standard deferred, standard inline and coding disrupters, both compound entries (through their `FaultEnvelope`), the standard Twins target and an unpruned multi-epoch run passes and repeats its result.
-5. **(Part 2, future work) Simplex `TwinsRole::Mutator` tests in `consensus/fuzz/experimental/simplex/src/lib.rs`:**
-   - Pure unit test for `should_check_twins_mutator_liveness` covering every included/excluded axis (`N4F1C3` vs invalid/other, `Wait` vs `Stage`/`Vote`, lookahead 0 vs >0, term 1 vs >1, `BlockFilterChoice`, `CertifyChoice`).
-   - Deterministic planted-fault control using the existing `tests::unreachable_or` seam asserting `#[should_panic(expected = "simplex Twins: no post-prefix progress")]` (matching `NO_POST_PREFIX_PROGRESS`) for an eligible `TwinsRole::Mutator` input, and no panic for an ineligible (`Handoff::Vote`) input.
+5. **Simplex `TwinsRole::Mutator` tests in `consensus/fuzz/experimental/simplex/src/lib.rs`:**
+   - `twins_mutator_liveness_follows_its_predicate`: the pure unit test of `should_check_twins_mutator_liveness` over every axis (every handoff, every other configuration, `SmallScope` and `FutureScope` against `AnyScope`, `HeaderScope` and `SplitHeader`, lookahead 0 and 1, term 1 and 3 under a mock and the VRF scheme, `DropRecipient`, `RejectView`, aggressive knobs, aggressive and liveness-safe heterogeneous settings).
+   - `twins_mutator_without_progress_names_its_failure`: the planted-fault control. Through the `tests::unreachable_or` seam (`panic_without_progress_after_gst`), an eligible `TwinsRole::Mutator` input under `Handoff::Wait` and `Handoff::Stage` fails with `NO_POST_PREFIX_PROGRESS` ("simplex Twins: no post-prefix progress").
+   - `unchecked_twins_mutator_runs_check_safety_only`: with the seam set, a `Handoff::Vote` input, a `DropRecipient` input and an `AnyScope` input pass and record `LIVENESS_SAFETY_ONLY`.
+   - `checked_twins_runs_pass_and_repeat`: an eligible input passes under `TwinsRole::Mutator` and `TwinsRole::Campaign`, records `LIVENESS_CHECKED`, and repeats its end state.
 
 ---
 
@@ -304,7 +323,7 @@ Run targeted crate checks locally (whole-workspace `just lint` stays with CI):
    - `exp_marshal_e2e_standard_app_cert_mock_twins`, `_twins_clog`, `_twins_ring`
    - `exp_marshal_e2e_coding_app_cert_mock_twins`, `_twins_ring`
    - `exp_marshal_e2e_coding_cert_mock_disrupter`, `_disrupter_clog`, `_disrupter_crash`, `_compound`
-   - (Part 2, future work) `exp_simplex_cert_mock_twins_mutator`, plus the >= 1,000-input synthetic probe showing 0 false alarms before enabling.
+   - `exp_simplex_cert_mock_twins_mutator`, and the synthetic probe of Section 4.5.
 
 ### Acceptance criteria
 - `Liveness::sampled` checks post-GST/post-prefix liveness for every handoff across all sampled `term_length` and `optimistic_views` values, while `ApplicationChoice::Faulty` on the disrupter targets, non-zero `HeightOffset` on the block-dissemination target, and forged Ring runs remain strictly `SafetyOnly`.
@@ -321,7 +340,7 @@ Run targeted crate checks locally (whole-workspace `just lint` stays with CI):
 | Real liveness bug or marshal edge case exposed under `Handoff::Stage` or `optimistic_views > 0` during fuzzing | Medium | This is the exact bug class the check is meant to catch. Reproduce deterministically with the failing input; distinguish a genuine protocol/marshal bug from a harness-side configuration issue before adjusting any guard. |
 | A long Twins prefix fills the epoch, so no block past the prefix can be delivered | Observed (Section 6.7) | The Twins wait counts a node at the epoch ceiling as done and reports an all-saturated wait as unmeasured, as the disrupter does. |
 | `FaultTable::RejectTermEnds` or `AttackLayout` in Marshal Twins rejecting blocks past `prefix_end` when `term_length > 1` | Low (verified, Section 6.2) | The fault rounds equal the framework's rounds in both case policies, so the faulty application acts only inside the scripted prefix; the split-header targets run the always-accepting application. |
-| `TwinsRole::Mutator` (Part 2) hitting legal stalls under aggressive `Disrupter` strategies | Medium | Future work, strictly gated on a zero-false-alarm probe over >= 1,000 inputs before enabling; Part 1 does not depend on Part 2. |
+| `TwinsRole::Mutator` (Part 2) hitting legal stalls under aggressive `Disrupter` strategies | Medium | The check covers only the runs `should_check_twins_mutator_liveness` admits, and the probe of Section 4.5 finds no stall over its inputs; Part 1 does not depend on Part 2. |
 
 ---
 
