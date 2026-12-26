@@ -6,12 +6,15 @@ use crate::{
     multimmit::{
         marshal::{Error, OutputIndex, epochs::Epochs},
         testing::metric_total,
-        types::{Activity, BlockRef, DigestedLeader, Extension, Position, VoteBody},
+        types::{
+            Activity, BlockRef, ChainId, DigestedLeader, Extension, Position, TransactionBlock,
+            TransactionBlockHeader, VoteBody,
+        },
     },
     types::Height,
 };
 use commonware_codec::Encode;
-use commonware_cryptography::Sha256;
+use commonware_cryptography::{Digestible as _, Sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
 use commonware_utils::{NZU64, test_rng};
@@ -1354,6 +1357,63 @@ fn a_subscription_is_satisfied_by_the_broadcast_buffer() {
             subscriber.get_block(block.reference()).await.unwrap(),
             Some(block)
         );
+    });
+}
+
+#[test]
+fn a_relabelled_copy_in_the_buffer_answers_the_order_and_subscriptions() {
+    runner(1).start(|context| async move {
+        let mut harness = Harness::new(context, 6, 2).await;
+        harness.start(0).await;
+        harness.start(1).await;
+        let native = harness.script.certify([2, 0]).blocks[0].clone();
+        let epoch = native[0].header().epoch();
+        let label = |block: &TestBlock, epoch, chain| {
+            let header = block.header().carry(epoch, ChainId::new(chain)).unwrap();
+            Arc::new(TransactionBlock::new(header, block.body().clone()).unwrap())
+        };
+
+        // An earlier epoch's producer broadcast its own copy of a block this epoch carries.
+        let parent = native[0].header().parent();
+        let body = TestBody(77);
+        let header = TransactionBlockHeader::new(
+            epoch.previous().unwrap(),
+            ChainId::new(1),
+            Height::new(1),
+            parent,
+            body.digest(),
+        );
+        let original = Arc::new(TransactionBlock::new(header.unwrap(), body).unwrap());
+        let carried = label(&original, epoch, 0);
+        let misplaced = label(&original, epoch, 1);
+
+        // The buffer keeps the first copy of a digest, so the honest copies arrive too late.
+        for (copy, honest) in [
+            (label(&native[0], epoch.next(), 0), &native[0]),
+            (label(&native[1], epoch.next(), 1), &native[1]),
+            (original, &carried),
+        ] {
+            assert_eq!(copy.reference().digest(), honest.reference().digest());
+            harness.broadcast(0, &copy);
+            harness.broadcast(0, honest);
+        }
+        harness.settle(Duration::from_millis(50)).await;
+
+        // No peer holds these blocks, so only the buffered copies can answer.
+        // A producer can also name a carried block on a chain that is not its own.
+        let follower = harness.mailbox(1);
+        for copy in [misplaced, Arc::clone(&carried)] {
+            let found = follower.subscribe_block(copy.reference()).await.unwrap();
+            assert_eq!(found, copy);
+            follower.put_block(copy).await.unwrap();
+        }
+        let found = follower.subscribe_block(native[0].reference()).await;
+        assert_eq!(found.unwrap(), native[0]);
+        harness.script.prove(&follower, 0);
+        let delivered = harness.wait_delivered(1, 2).await;
+        for (delivered, block) in delivered.iter().zip(&native) {
+            assert_eq!(delivered.block, *block);
+        }
     });
 }
 
