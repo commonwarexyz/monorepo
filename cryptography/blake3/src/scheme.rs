@@ -157,6 +157,25 @@ impl Hasher for Blake3 {
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
         const MAX_BATCH: usize = 2 * crate::simd::MAX_LANES;
+
+        // Packed parents already have the input layout of the full-block kernel.
+        if len == crate::BLOCK_LEN && stride == len {
+            let (pairs, tail) = buffer.as_chunks::<{ crate::BLOCK_LEN }>();
+            assert!(
+                tail.is_empty() && pairs.len() == out.len(),
+                "each digest requires one complete block"
+            );
+            let mut hashes = [[0; crate::OUT_LEN]; MAX_BATCH];
+            for (group, dst) in pairs.chunks(MAX_BATCH).zip(out.chunks_mut(MAX_BATCH)) {
+                crate::hash_pairs(group, &mut hashes[..group.len()]);
+                for (digest, &bytes) in dst.iter_mut().zip(&hashes) {
+                    *digest = Digest(bytes);
+                }
+            }
+            return;
+        }
+
+        // Other slots may include scratch bytes after the message.
         strided::hash_bytes::<Self, MAX_BATCH, 32>(buffer, stride, len, out, |messages, hashes| {
             crate::hash_many_equal(messages, len, hashes);
         });
@@ -239,6 +258,12 @@ mod tests {
             dispatch(Layout(CHUNK_LEN))
         );
         assert!(Blake3::strided_layout(CHUNK_LEN + 1).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "each digest requires one complete block")]
+    fn packed_slots_reject_trailing_bytes() {
+        Blake3::hash_strided(&mut [0; 65], 64, 64, &mut [Digest([0; 32])]);
     }
 
     #[test]
