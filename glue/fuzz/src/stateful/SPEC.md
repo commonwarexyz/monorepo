@@ -128,7 +128,8 @@ produces, and on whether a block verifies.
   for Twins safety over the standard marshal, Twins safety over the coding marshal, restart
   recovery, database-adapter coverage under restart recovery, the same under clogs and slow
   links, the restart cluster across epoch boundaries, rollback over every database adapter,
-  late-joiner state sync, database-set state sync, and the Stateful probe protocol.
+  whole-cluster torn crashes over every database adapter, late-joiner state sync, database-set
+  state sync, and the Stateful probe protocol.
   Targets MAY share library machinery, but each distinct search space MUST retain its own corpus so
   progress in one does not displace inputs for another.
 - **R2 — Thin targets.** Every fuzz-target file MUST only instantiate libFuzzer and invoke a
@@ -212,6 +213,12 @@ produces, and on whether a block verifies.
   highest any node applied before GST, capped at the last height of epoch 4, above which no node
   holds a scheme. A node already at that height is not watched.
 
+  `stateful_cert_mock_torn_crash_db` (§7.9) is all-correct as well and crashes all four
+  identities with the runtime, so every identity is prune-vulnerable. With `prune == None` it
+  runs in `HealMode::Progress` and asserts I16 over all four nodes; with `prune == Some(_)` it
+  runs in `HealMode::SafetyOnly(PruneEnabled)` and waits for all four nodes as a restarted node is
+  waited for above. It reads the database-adapter input, so `prune == None` in 1/4 of its inputs.
+
   Every run MUST report whether liveness was checked (including watched count, target height,
   simulated GST-to-target duration, and why a node waited for was not watched, if one was not) or
   skipped with its reason; an empty eligible set, or one with no watched node, is reported as
@@ -246,6 +253,9 @@ produces, and on whether a block verifies.
   storage, so lazy recovery is exercised. All four identities MUST be correct in any run that
   exercises restarts, and at most one identity may be down at a time. The Twins target MUST NOT
   restart either half of the compromised identity.
+  The whole-cluster torn-crash target crashes the whole runtime instead (§7.9): every identity
+  goes down and restarts at once on what its storage kept, since a restart inside one runtime
+  never tears a write.
 - **R13 — Bounded runs.** Every target MUST bound its node count, input consumption, event count,
   simulated duration, and allocated storage so execution remains suitable for continuous fuzzing
   and meets any applicable throughput floor in §10. Within a target, each bound MUST be fixed
@@ -274,6 +284,10 @@ produces, and on whether a block verifies.
   - `state_sync`: post-GST window at most 50.25 s (15 s in `SafetyOnly`); runtime deadline at
     most 161.25 s (worst-case 3 restarts + joiner crash, each charged the longest downtime of
     §7.2: 51.0 s Phase 1 + 50.25 s window + 60 s `DEADLINE_MARGIN`).
+  - `torn_crash_db`: post-GST window at most 35.25 s (15 s in `SafetyOnly`), a function of the
+    mode, `term_length` and `required_heights`; runtime deadline at most 105.30 s (worst-case 3
+    crashes, each charged a 3 s progress wait and a 16 ms plan wait, + 1 s `PHASE_BOUND_MARGIN`:
+    10.05 s latest GST + 35.25 s window + 60 s `DEADLINE_MARGIN`).
 - **R14 — Deterministic execution.** Every target MUST reproduce the same behavior and observations
   from the same input. Scheduling and randomized choices MUST depend only on the input bytes and
   execute under the deterministic runtime, without entropy-backed randomness or wall-clock time.
@@ -454,8 +468,8 @@ produces, and on whether a block verifies.
   Every run MUST report how many messages a clog held and how many links the slow plan changed. A
   run whose plans held or slowed nothing is not a failure and is not unmeasured: a clog can start
   after a fast run has ended.
-- **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4, §7.6,
-  §7.7, §7.8) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
+- **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4,
+  §7.6-§7.9) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
   seeded by the run's decoded structured knobs followed by its byte tape (each byte XORed with a
   fixed tag distinct from the rollback plan's tag), so inputs with the same tape still vary across
   handoff decisions and optimistic lookahead values. Every non-empty input has a tape of at least
@@ -542,8 +556,10 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `state_sync.rs` — the late-joiner driver of R25.
 - `db_sync.rs` — the database-set driver of R26: set shapes, the serving and divergent history,
   the peer wrapper, and the convergence, prune, replay, crash, reopen, and read-back checks.
-- `torn_crash.rs` — the runtime crash with torn writes of §7.5: the crash plan, its fault
-  configuration, and the phase loop that crashes and recovers the runtime.
+- `torn_crash.rs` — the runtime crash with torn writes of §7.5 and §7.9: the crash plan, its
+  fault configuration, and the phase loop that crashes and recovers the runtime.
+- `cluster_torn_crash.rs` — the whole-cluster torn-crash driver of §7.9: the crash phases, each
+  arming its crash plan, pacing its crash and crashing the runtime, and the final phase.
 - `rollback.rs` — the rollback driver of §7.6: the plan and its decoding, the leader lookup, the
   view-scoped partition, the leader's crash, and the report of whether the rollback staged.
 - `net_faults.rs` — the clogged database-adapter target of §7.7: its input, the two plans and the
@@ -552,7 +568,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `multi_epoch.rs` — the multi-epoch target of §7.8: its input, the per-epoch schemes, the epoch
   orchestrator each node runs in place of one Simplex engine, I18, I19, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
-  database-adapter, and rollback targets.
+  database-adapter, torn-crash, and rollback targets.
 - `liveness.rs` — the unified three-phase GST heal barrier, the mode rule of R8
   (`classify_prune_mode`), fresh `Application::finalized` baseline capture, target policy,
   timer-aware post-GST recovery window, the safety-only wait for restarted nodes, and I16
@@ -572,6 +588,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db_clog.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_multi_epoch.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_rollback_db.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_torn_crash_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_state_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_db_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_probe.rs`
@@ -614,6 +631,8 @@ is Byzantine at the message and application layers, while correct nodes are neve
 probe adversary is limited to R20, R21, and I8. The restart targets, plain and database-adapter,
 contain no Byzantine participants; their crash schedule is an environment fault. The rollback
 target contains none either: its partition and its leader's crash are environment faults.
+The whole-cluster torn-crash target contains none either: its runtime crashes and the writes they
+tear are environment faults.
 
 - **A1 — Message layer.** Each of the compromised identity's channels that carries
   view-addressable traffic MUST be split in two, with the twins scenario deciding, per view, which
@@ -657,7 +676,7 @@ send one to an identity the engine did not address.
 ## 7. Run structures
 
 Every target MUST use its bounded, deterministic structure below. Every cluster target (§7.1,
-§7.2, §7.4, §7.6, §7.7, §7.8) draws its per-run handoff decision and optimistic lookahead per R29 and
+§7.2, §7.4, §7.6-§7.9) draws its per-run handoff decision and optimistic lookahead per R29 and
 installs them on every engine. In the Twins targets, the fallback elector inside the scripted
 elector carries the run's optimistic lookahead. In the rollback target, the target-term filter
 covers every view of the target term, so early handoffs at the target view and optimistic
@@ -1010,6 +1029,41 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    highest epoch each node entered, the engines started from a recorded boundary payload
    (`anchor_floors`), and the finalizations checked under I19.
 
+### 7.9 Whole-cluster torn-crash target
+
+1. **Setup.** Four correct identities are constructed over the backend the database-adapter
+   input selects, with its pruning (R24) and pipeline configuration (R29). The restart schedule of
+   §7.2 is drawn from the input before the runtime starts; each of its one to three events paces
+   one crash, and its downtime is unused.
+2. **Crashes (Phases 0 and 1 of R8).** Each of the one to three crash runtimes draws a crash plan
+   from the runtime RNG and arms it before its engines start, so every write the runtime issues
+   carries the plan's fault. It starts all four engines on their retained partitions and waits until
+   the event's victim has applied one to four heights above the highest it had applied when the
+   runtime started, paced as §7.2 paces a restart, or for 3 s when it has not. After the plan's
+   wait, at most one sync's suspension (16 ms), the whole runtime crashes. A torn plan, drawn in
+   three crashes of four, keeps a scattered part of each unsynced write on every node's partitions,
+   retaining 0 to 100 percent of its bytes; a clean plan keeps none. Only plain data crosses the
+   crash: the identities, their schemes, the genesis block, the observations, the schedule, the next
+   crash's index, and the plans so far; every subscriber of an observation is dropped. The next
+   runtime resumes on the crashed storage, clock and RNG with every storage fault off, rebuilds the
+   network, and starts all four engines again. A failing run prints its drawn restart events and the
+   plans of its crashes beside its input.
+3. **Post-GST recovery and measurement (Phase 2 of R8).** The last runtime arms no plan. Once its
+   four engines start, the heal barrier of §7.2 step 3 runs over all four nodes with
+   `TargetPolicy::AdvanceGlobalMax`; it is the run's GST. With `prune == None`
+   (`HealMode::Progress`, R8) every node is watched and must reach
+   `max(global_max + 1, required_heights)` within the post-GST window (I16). With `prune == Some(_)`
+   (`HealMode::SafetyOnly(PruneEnabled)`) the tail waits, at most `SAFETY_TAIL_WINDOW`, until every
+   node applies the required heights and one height above its baseline at GST, reports
+   `LivenessOutcome::Skipped`, and never fails on timeout. I17, then I1-I3, I9, I13, and I14 for
+   every adapter but the compact ones, are checked before a missed post-GST window fails I16.
+4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
+   storage, so a crash lands while syncs are in flight and can tear the writes they cover. Every
+   crash counts as a stop and a restart of every node, and I13 is checked over each.
+
+Input: the database-adapter target's, `DatabaseExt` first, a 5-byte prefix with the tape from
+byte 5.
+
 ## 8. Invariants (must hold at the measurement point)
 
 At each target's measurement point, every applicable invariant below MUST hold; a violation is a
@@ -1035,6 +1089,8 @@ target's runs whose post-GST wait under `HealMode::Progress` did not stall, over
 one waited for without being watched, and I19 to every run
 of the multi-epoch target. I1-I3, I13 and I14
 apply to the multi-epoch target's correct nodes as to the restart target's.
+I1-I3, I9, I13, I14 and I17 apply to the whole-cluster torn-crash target as to the
+database-adapter target, and I16 to its runs with `prune == None`, over all four correct nodes.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -1428,9 +1484,9 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
    errors for `stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`,
    `stateful_cert_mock_state_sync`, `stateful_cert_mock_restarts_db_clog`,
-   `stateful_cert_mock_multi_epoch`, and `stateful_db_sync` (acceptance criterion 1). The coding
-   target is built with only its own feature enabled, so the standard targets are confirmed not
-   to pull in the erasure coding stack.
+   `stateful_cert_mock_multi_epoch`, `stateful_cert_mock_torn_crash_db`, and `stateful_db_sync`
+   (acceptance criterion 1). The coding target is built with only its own feature enabled, so the
+   standard targets are confirmed not to pull in the erasure coding stack.
 
 7. **Throughput clears the floor.**
    A short smoke run of each target in step 6, `cargo +nightly fuzz run --fuzz-dir glue/fuzz
@@ -1534,6 +1590,9 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      the restart control and live equivalence tests. On a pruned crashing rollback run, isolating
      the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`
      while isolating `P` panics with `I16 violated`.
+     On an unpruned whole-cluster torn-crash run, isolating one node at GST panics with
+     `I16 violated`, and with a workload fault (I14) planted on the same run, `I14 violated` fires
+     first.
    - I17: the correct application declines the first candidate it processes, whose commitment
      matches, on restart, state-sync, and rollback runs; on a restart run it executes that
      candidate with its bump one above the correct one and hands it on as accepted, so the
@@ -1585,6 +1644,11 @@ reference implementation and may change without amending this document.
   enforce R12's bound of one correct identity down at a time rather than relying on the schedule to
   respect it. In the rollback target the leader's restart is the run's only one, and the
   harness asserts that no identity was restarted before it.
+- **Whole-runtime crashes.** In the whole-cluster torn-crash target the runtime crash replaces
+  R12's bound of one identity down at a time. A crash plan MUST be armed before its runtime's
+  engines start, and no context, task handle, channel, or waker of a crashed runtime may reach the
+  next one: only plain data crosses a crash. Every node's observations record each crash as a stop
+  and a restart.
 - **Observation.** The oracle MUST record what each engine actually delivered and applied, taken
   from the engine's own reporting path, and MUST NOT infer agreement from harness-side bookkeeping
   about what should have been delivered. Records MUST be keyed by engine.

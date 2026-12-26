@@ -16,13 +16,15 @@
 //! and two more Twins targets, one per marshal variant, select the backend. The
 //! restart targets run four correct identities instead and crash and restart
 //! them on a schedule; the database-adapter restart target selects from every supported
-//! backend class. The rollback target runs the same four correct identities
+//! backend class. The whole-cluster torn-crash target runs the same four correct
+//! identities over every backend class and crashes the whole runtime instead, so
+//! unsynced writes tear. The rollback target runs the same four correct identities
 //! and confines one leader's proposal to one peer, over every backend class.
 //!
 //! The Twins targets and runs whose clogs or slow links persist past GST
 //! check safety only: the correct nodes must agree on the chain, on the
 //! database state that chain produces, and on whether a block verifies. The
-//! restart, database-adapter, clogged and multi-epoch targets also assert
+//! restart, database-adapter, torn-crash, clogged and multi-epoch targets also assert
 //! post-GST liveness (I16) over all four correct nodes, and the state-sync
 //! target over its three serving nodes and over its joiner when the joiner's
 //! sync finished before GST, whenever periodic pruning is disabled and any
@@ -63,6 +65,9 @@
 //! - `restarts` is the environment driver: four correct engines, crashed and
 //!   restarted on a schedule.
 //! - `db_restarts` runs the restart driver over every database backend.
+//! - `cluster_torn_crash` runs the database-adapter restart cluster through one
+//!   to three crashes of the whole runtime, each tearing every node's unsynced
+//!   writes, then recovers all four nodes on what the storage kept.
 //! - `net_faults` runs the database-adapter restart cluster with clogs and
 //!   slow links (the consensus fuzzers' plans) on its network.
 //! - `multi_epoch` runs the restart cluster over the `any` backend with short
@@ -98,6 +103,8 @@
 
 mod app;
 mod backend;
+#[cfg(feature = "stateful-cert-mock-torn-crash-db")]
+mod cluster_torn_crash;
 #[cfg(feature = "stateful-cert-mock-restarts-db")]
 mod db_restarts;
 #[cfg(feature = "stateful-db-sync")]
@@ -141,6 +148,8 @@ mod trace_oracle;
 mod twins;
 mod yielding_sync;
 
+#[cfg(feature = "stateful-cert-mock-torn-crash-db")]
+pub use cluster_torn_crash::{fuzz_stateful_cert_mock_torn_crash_db, run_stateful_torn_crash_db};
 use commonware_consensus::simplex::{mocks::scheme::Scheme as MockScheme, types::Context};
 use commonware_cryptography::{ed25519, sha256};
 use commonware_utils::{NZU16, NZU64, NZUsize};
