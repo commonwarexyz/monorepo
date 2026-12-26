@@ -1,7 +1,7 @@
 //! SHA3-256 and Keccak-256 share the same rate and use distinct domain suffixes.
 
 use crate::{
-    Permute, SHAKE256, Sha3, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
+    Permute, SHAKE256, Shake, Squeeze, WORDS, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
 use commonware_cryptography::{StridedLayout, strided};
@@ -14,7 +14,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const RATE: usize = SHAKE256;
 
 /// Original Keccak appends the first padding bit without the SHA-3 domain bits.
-const KECCAK_SUFFIX: u8 = 0x01;
+pub(super) const KECCAK_SUFFIX: u8 = 0x01;
 
 /// Incremental SHA3-256 or Keccak-256. The state is cleared on drop.
 #[derive(Clone, Default)]
@@ -103,18 +103,24 @@ impl TryCryptoRng for Noise {}
 
 /// Computes SHA3-256 over one byte slice.
 pub fn hash(input: &[u8]) -> [u8; 32] {
-    hash_parts(&[input])
+    let mut state = Shake::<RATE>::new();
+    state.update(input);
+    let mut out = [0; 32];
+    state.digest(SHA3_SUFFIX, &mut out, |a| dispatch(Permute(a)));
+    out
 }
 
-/// Hashes two independent multipart messages in order.
+/// Hashes two independent multipart messages with SHA3-256, in order.
 pub fn hash_pair_parts(left: &[&[u8]], right: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
-    let mut out = [[0; 32]; 2];
+    hash_pair(left, right, SHA3_SUFFIX)
+}
+
+pub(super) fn hash_pair(left: &[&[u8]], right: &[&[u8]], suffix: u8) -> ([u8; 32], [u8; 32]) {
     dispatch(Pair {
         left,
         right,
-        out: &mut out,
-    });
-    (out[0], out[1])
+        suffix,
+    })
 }
 
 /// Hashes independent messages in order. Messages may overlap or have different lengths.
@@ -185,17 +191,18 @@ pub(super) fn strided_layout(len: usize, minimum: usize) -> Option<StridedLayout
     dispatch(Layout { len, minimum })
 }
 
+#[derive(Clone, Copy)]
 struct Pair<'a> {
     left: &'a [&'a [u8]],
     right: &'a [&'a [u8]],
-    out: &'a mut [[u8; 32]; 2],
+    suffix: u8,
 }
 
 impl<S: Simd> Operation<S> for Pair<'_> {
-    type Output = ();
+    type Output = ([u8; 32], [u8; 32]);
 
     #[inline(always)]
-    fn portable(self, simd: S) {
+    fn portable(self, simd: S) -> Self::Output {
         // Each message has its own part boundaries and buffered byte count.
         let mut states = [const { Shake::<RATE>::new() }; 2];
         for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
@@ -205,15 +212,30 @@ impl<S: Simd> Operation<S> for Pair<'_> {
         }
 
         // Short messages need only this permutation.
-        for state in states.iter_mut() {
-            state.pad_block(SHA3_SUFFIX);
+        for state in &mut states {
+            state.pad_block(self.suffix);
         }
+
+        // With two lanes, keep both states in vectors and extract only their digests.
+        if S::U64_LANES == 2 {
+            let mut columns = core::array::from_fn(
+                #[inline(always)]
+                |i| simd.u64_load(&[states[0].state[i], states[1].state[i]]),
+            );
+            permute_many(simd, &mut columns);
+            let mut out = [[0; 32]; 2];
+            write_digests::<_, 2>(simd, &columns, None, &mut out);
+            return (out[0], out[1]);
+        }
+
         for chunk in states.chunks_mut(S::U64_LANES) {
-            permute_group(simd, chunk);
+            PermuteGroup(chunk).run(simd);
         }
-        for (state, dst) in states.iter().zip(self.out.iter_mut()) {
-            copy_bytes(&state.state, 0, dst);
-        }
+        let mut left = [0; 32];
+        let mut right = [0; 32];
+        copy_bytes(&states[0].state, 0, &mut left);
+        copy_bytes(&states[1].state, 0, &mut right);
+        (left, right)
     }
 }
 
@@ -237,6 +259,18 @@ impl<S: Simd> Operation<S> for PermuteGroup<'_> {
     #[inline(always)]
     fn portable(self, simd: S) {
         permute_group(simd, self.0);
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        if let [a, b] = self.0 {
+            crate::permutation::permute_narrow(simd, &mut a.state, Some(&mut b.state));
+        } else {
+            permute_group(simd, self.0);
+        }
     }
 
     #[inline(always)]
@@ -273,7 +307,12 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        self.run::<S, LANES>(simd, S::U64_LANES);
+        self.run::<S, LANES>(
+            simd,
+            S::U64_LANES,
+            #[inline(always)]
+            |a, _| permute_many(simd, a),
+        );
     }
 
     #[inline(always)]
@@ -282,33 +321,55 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
         S: ArmV9,
     {
         const { assert!(S::U64_LANES + 1 == HYBRID_STATES) };
-        self.run::<S, HYBRID_STATES>(simd, HYBRID_STATES);
+        self.run::<S, HYBRID_STATES>(
+            simd,
+            HYBRID_STATES,
+            #[inline(always)]
+            |a, b| permute_hybrid(simd, a, b),
+        );
     }
 }
 
 impl<M: AsRef<[u8]>> Many<'_, M> {
     #[inline(always)]
-    fn run<S: Simd, const N: usize>(self, simd: S, width: usize) {
+    fn run<S: Simd, const N: usize>(
+        self,
+        simd: S,
+        width: usize,
+        mut permute: impl FnMut(&mut [S::U64; WORDS], &mut [u64; WORDS]),
+    ) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
-            // The single-message SHA3 path always applies the FIPS 202 suffix.
-            if let [input] = inputs
-                && self.suffix == SHA3_SUFFIX
-            {
-                simd.execute(Sha3 {
-                    parts: &[input.as_ref()],
-                    output: &mut out[0],
-                });
+            // Use the single-state permutation for either domain's last message.
+            if let [input] = inputs {
+                let mut state = Shake::<RATE>::new();
+                state.absorb(simd, input.as_ref());
+                state.digest(
+                    self.suffix,
+                    &mut out[0],
+                    #[inline(always)]
+                    |a| simd.execute(Permute(a)),
+                );
                 continue;
             }
 
-            // Absorb complete blocks together while every message has one.
+            // Borrow once so the length check and the kernel see the same bytes.
             let mut sources: [&[u8]; N] = [&[]; N];
-            let mut states = [const { Shake::<RATE>::new() }; N];
-            let sources = &mut sources[..inputs.len()];
-            let states = &mut states[..inputs.len()];
             for (source, input) in sources.iter_mut().zip(inputs) {
                 *source = input.as_ref();
             }
+            let active = &mut sources[..inputs.len()];
+            let len = active[0].len();
+            if width == N && active.len() > 2 && active.iter().all(|s| s.len() == len) {
+                let first = sources[0];
+                sources[inputs.len()..].fill(first);
+                equal(simd, &sources, out, self.suffix, &mut permute);
+                continue;
+            }
+
+            // Keep separate states for pairs and messages that finish at different times.
+            let mut states = [const { Shake::<RATE>::new() }; N];
+            let states = &mut states[..inputs.len()];
+            let sources = active;
             while sources.iter().all(|input| input.len() >= RATE) {
                 for (state, input) in states.iter_mut().zip(sources.iter_mut()) {
                     state
@@ -335,6 +396,96 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
     }
 }
 
+/// Keep corresponding words in the same vector across all rate blocks.
+/// Armv9 carries one extra message in the scalar state.
+///
+/// ```text
+///             lane 0       lane 1       ...
+/// vector 0    A[0..8]      B[0..8]
+/// vector 1    A[8..16]     B[8..16]
+/// ```
+#[inline(always)]
+fn equal<S: Simd, const N: usize>(
+    simd: S,
+    inputs: &[&[u8]; N],
+    out: &mut [[u8; 32]],
+    suffix: u8,
+    mut permute: impl FnMut(&mut [S::U64; WORDS], &mut [u64; WORDS]),
+) {
+    // The final block includes padding even when the last input block was full.
+    let hybrid = N > S::U64_LANES;
+    let mut state = [simd.u64_splat(0); WORDS];
+    let mut third = [0; WORDS];
+    let len = inputs[0].len();
+    for block in 0..=len / RATE {
+        // Take one little-endian word from each message.
+        let start = block * RATE;
+        let bytes = (len - start).min(RATE);
+        for i in 0..bytes / 8 {
+            let pos = start + i * 8;
+            let row = core::array::from_fn::<_, N, _>(
+                #[inline(always)]
+                |lane| {
+                    let input = inputs[lane];
+                    u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap())
+                },
+            );
+            state[i] = simd.u64_xor(state[i], simd.u64_load(&row));
+            if hybrid {
+                third[i] ^= row[N - 1];
+            }
+        }
+
+        // The domain suffix and the final bit can occupy the same word.
+        if bytes < RATE {
+            let i = bytes / 8;
+            let rem = bytes % 8;
+            let mut row = [u64::from(suffix); N];
+            if rem != 0 {
+                for (word, input) in row.iter_mut().zip(inputs) {
+                    let mut tail = [0; 8];
+                    tail[..rem].copy_from_slice(&input[start + i * 8..]);
+                    tail[rem] = suffix;
+                    *word = u64::from_le_bytes(tail);
+                }
+            }
+            const LAST: usize = RATE / 8 - 1;
+            state[i] = simd.u64_xor(state[i], simd.u64_load(&row));
+            state[LAST] = simd.u64_xor(state[LAST], simd.u64_splat(1 << 63));
+            if hybrid {
+                third[i] ^= row[N - 1];
+                third[LAST] ^= 1 << 63;
+            }
+        }
+
+        // Advance all states once per rate block.
+        permute(&mut state, &mut third);
+    }
+
+    // Return the first 32 bytes of each state in message order.
+    write_digests::<_, N>(simd, &state, hybrid.then_some(&third), out);
+}
+
+/// The hybrid kernel keeps its last message in integer registers.
+#[inline(always)]
+fn write_digests<S: Simd, const N: usize>(
+    simd: S,
+    state: &[S::U64; WORDS],
+    third: Option<&[u64; WORDS]>,
+    out: &mut [[u8; 32]],
+) {
+    for i in 0..4 {
+        let mut row = [0; N];
+        simd.u64_store(state[i], &mut row);
+        if let Some(third) = third {
+            row[N - 1] = third[i];
+        }
+        for (dst, word) in out.iter_mut().zip(row) {
+            dst[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
 #[inline(always)]
 fn gather_word<S: Simd>(
     simd: S,
@@ -353,36 +504,16 @@ fn gather_word<S: Simd>(
 fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
     const { assert!(S::U64_LANES <= LANES) };
 
-    // Gather the same word from each state directly into the array without zeroing it first or
-    // going through core::array::try_from_fn (which can stay out of line on aarch64).
+    // Gather each row at a fixed word index so the loads stay in the SIMD kernel.
     let mut row = [0; LANES];
-    let mut vectors = [
-        gather_word(simd, states, &mut row, 0),
-        gather_word(simd, states, &mut row, 1),
-        gather_word(simd, states, &mut row, 2),
-        gather_word(simd, states, &mut row, 3),
-        gather_word(simd, states, &mut row, 4),
-        gather_word(simd, states, &mut row, 5),
-        gather_word(simd, states, &mut row, 6),
-        gather_word(simd, states, &mut row, 7),
-        gather_word(simd, states, &mut row, 8),
-        gather_word(simd, states, &mut row, 9),
-        gather_word(simd, states, &mut row, 10),
-        gather_word(simd, states, &mut row, 11),
-        gather_word(simd, states, &mut row, 12),
-        gather_word(simd, states, &mut row, 13),
-        gather_word(simd, states, &mut row, 14),
-        gather_word(simd, states, &mut row, 15),
-        gather_word(simd, states, &mut row, 16),
-        gather_word(simd, states, &mut row, 17),
-        gather_word(simd, states, &mut row, 18),
-        gather_word(simd, states, &mut row, 19),
-        gather_word(simd, states, &mut row, 20),
-        gather_word(simd, states, &mut row, 21),
-        gather_word(simd, states, &mut row, 22),
-        gather_word(simd, states, &mut row, 23),
-        gather_word(simd, states, &mut row, 24),
-    ];
+    macro_rules! gather {
+        ($($i:literal),*) => {
+            [$(gather_word(simd, states, &mut row, $i)),*]
+        };
+    }
+    let mut vectors = gather!(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+    );
     permute_many(simd, &mut vectors);
 
     // Restore each state for the next block or digest extraction.
@@ -398,9 +529,10 @@ fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::test;
+    use commonware_cryptography::{Hasher as _, test};
+    use commonware_parallel::Sequential;
     use commonware_simd::{
-        check_consistent,
+        check_consistent, check_dispatch,
         emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
     };
     use core::array;
@@ -412,7 +544,7 @@ mod tests {
 
     #[test]
     fn strided_layouts() {
-        // The pair threshold changes when batching replaces a direct SHA3-256 pair.
+        // Batching replaces a direct pair starting at three messages.
         for minimum in [2, 3] {
             let layout = || Layout { len: 72, minimum };
             test::strided_layout(EmulatedX86V4C.execute(layout()), 72, 8, minimum);
@@ -420,6 +552,44 @@ mod tests {
             assert_eq!(EmulatedNeon.execute(layout()), None);
             assert_eq!(EmulatedX86V3.execute(layout()), None);
             assert_eq!(EmulatedScalar.execute(layout()), None);
+        }
+    }
+
+    #[test]
+    fn pairs_with_independent_parts_and_padding() {
+        // Use overlapping inputs at different offsets so either lane can differ.
+        let data: [u8; 3 * RATE + 17] = array::from_fn(|i| (i % 251) as u8);
+        for ((left_len, left_split), (right_len, right_split)) in [
+            ((0, 0), (0, 0)),
+            ((0, 0), (RATE - 1, 8)),
+            ((RATE - 1, RATE - 2), (RATE, 1)),
+            ((RATE, 8), (RATE + 1, RATE)),
+            ((RATE + 1, 7), (3 * RATE, 3)),
+            ((2 * RATE - 1, RATE - 1), (2 * RATE, RATE)),
+            ((3 * RATE + 1, RATE - 1), (7, 3)),
+        ] {
+            // Only one message needs to advance when it reaches a full block.
+            let a = &data[1..1 + left_len];
+            let b = &data[9..9 + right_len];
+            let left = [&a[..left_split], &[], &a[left_split..]];
+            let left = if a.is_empty() { &left[..0] } else { &left[..] };
+            let right = [&b[..right_split], &b[right_split..], &[]];
+            let sha3 = (reference(a), reference(b));
+            let keccak = (Keccak256::digest(a).into(), Keccak256::digest(b).into());
+
+            // Check each suffix and input order on all profiles, then through the public types.
+            for (suffix, expected) in [(SHA3_SUFFIX, sha3), (KECCAK_SUFFIX, keccak)] {
+                let pair = Pair {
+                    left,
+                    right: &right,
+                    suffix,
+                };
+                assert_eq!(check_dispatch(pair), expected);
+            }
+            let (a, b) = crate::Sha3_256::hash_pair(left, &right, &Sequential);
+            assert_eq!((a.0, b.0), sha3);
+            let (a, b) = crate::Keccak256::hash_pair(left, &right, &Sequential);
+            assert_eq!((a.0, b.0), keccak);
         }
     }
 
@@ -457,7 +627,7 @@ mod tests {
         type Output = (Vec<[u8; 32]>, Vec<[u8; 32]>);
 
         fn portable(self, simd: S) -> Self::Output {
-            // Keep the chosen backend for both the batch and the multipart pair.
+            // Use the same messages to check both suffixes on every backend.
             let mut out = vec![[0xa5; 32]; self.0.len()];
             simd.execute(Many {
                 suffix: SHA3_SUFFIX,
@@ -465,21 +635,6 @@ mod tests {
                 out: &mut out,
             });
 
-            // Compare each complete pair with its two batch digests.
-            let (pairs, _) = self.0.as_chunks::<2>();
-            let (digests, _) = out.as_chunks::<2>();
-            for (&[left, right], expected) in pairs.iter().zip(digests) {
-                let (a, b) = left.split_at(left.len() / 3);
-                let mut pair = [[0; 32]; 2];
-                simd.execute(Pair {
-                    left: &[a, &[], b],
-                    right: &[right],
-                    out: &mut pair,
-                });
-                assert_eq!(&pair, expected);
-            }
-
-            // Use the same messages to check the original Keccak suffix on every backend.
             let mut keccak = vec![[0xa5; 32]; self.0.len()];
             simd.execute(Many {
                 suffix: KECCAK_SUFFIX,
@@ -513,7 +668,9 @@ mod tests {
     fn independent_messages_and_partial_groups() {
         // Overlapping inputs exercise unaligned loads on either side of the rate boundary.
         let data: [u8; 640] = array::from_fn(|i| (i % 251) as u8);
-        for len in [0, 1, 32, 135, 136, 137, 272, 511] {
+        for len in [
+            0, 1, 32, 36, 64, 72, 135, 136, 137, 138, 139, 140, 141, 142, 143, 272, 511,
+        ] {
             let messages: [&[u8]; 17] = array::from_fn(|i| &data[i..i + len]);
             for count in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
                 compare(&messages[..count]);

@@ -1,6 +1,6 @@
 use crate::{
     keccak256_many,
-    sha3_256::{LANES, strided_layout},
+    sha3_256::{KECCAK_SUFFIX, LANES, hash_pair, strided_layout},
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -44,8 +44,10 @@ impl Hasher for Keccak256 {
         state.finalize().1
     }
 
+    #[inline]
     fn hash_pair(left: &[&[u8]], right: &[&[u8]], _: &impl Strategy) -> (Digest, Digest) {
-        (Self::hash(left), Self::hash(right))
+        let (a, b) = hash_pair(left, right, KECCAK_SUFFIX);
+        (Digest(a), Digest(b))
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
@@ -54,6 +56,10 @@ impl Hasher for Keccak256 {
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
         strided_layout(len, 2)
+    }
+
+    fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+        strided_layout(len, 3)
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
@@ -79,7 +85,8 @@ mod tests {
     fn matches_reference() {
         test::same_digest::<Keccak256, commonware_cryptography::Keccak256>();
         test::secret_hasher::<Keccak256>();
-        assert_eq!(Keccak256::strided_pair_layout(72), strided_layout(72, 2));
+        assert_eq!(Keccak256::strided_layout(72), strided_layout(72, 2));
+        assert_eq!(Keccak256::strided_pair_layout(72), strided_layout(72, 3));
         test::hash_strided::<Keccak256>();
     }
 }
