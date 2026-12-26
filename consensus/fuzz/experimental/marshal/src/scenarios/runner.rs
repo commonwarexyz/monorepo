@@ -26,6 +26,7 @@ use crate::marshal::end_to_end::{
     },
     finalized_log::FinalizedLog,
     invariants,
+    trace_oracle::{self, TraceProfile},
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
         stack::{
@@ -64,7 +65,7 @@ use commonware_cryptography::{
 use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{
-    Clock, ReadOptions, Runner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, ReadOptions, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
 use commonware_utils::{FuzzRng, NZUsize, probability};
@@ -148,9 +149,14 @@ where
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let config = deterministic::Config::new().with_rng(rng);
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
+    let byzantine = input.config.faults > 0;
+    let trace_profile = TraceProfile {
+        all_honest: !byzantine,
+        single_epoch: true,
+    };
     let executor = deterministic::Runner::new(config);
 
-    executor.start(|mut context| async move {
+    trace_oracle::start(trace_profile, executor, |mut context| async move {
         // === SETUP ===
         let (participants, schemes) = P::setup(
             &mut context,
@@ -165,7 +171,6 @@ where
         block_contexts.record(genesis_commitment, genesis.context.clone());
         let stack_label: Arc<str> = "scenario".into();
 
-        let byzantine = input.config.faults > 0;
         // Every honest marshal records its finalized-store writes here.
         let log = FinalizedLog::default();
 

@@ -21,6 +21,7 @@ use super::{
         input::{MarshalMode, MarshalTwinsInput},
         invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
         ring::{CodingTwinsWorkload, NoWorkload},
+        trace_oracle::{self, TraceProfile},
         trusted::CodingReads,
     },
     DEEP_PENDING_ACKS, MAX_CASES, MarshalTwinsInputDebug, ObservedMarshal, PublicKeyOf, SchemeOf,
@@ -54,7 +55,7 @@ use commonware_p2p::{
     Receiver, Sender,
     simulated::{Link, Oracle, SplitOrigin},
 };
-use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
+use commonware_runtime::{Clock as _, Handle, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, SystemTimeExt as _};
 use std::{
     collections::HashMap, marker::PhantomData, num::NonZeroUsize, sync::Arc, time::Duration,
@@ -725,9 +726,15 @@ where
     let _sizes = hook
         .is_none()
         .then(|| commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes));
+    // A Twins run splits one compromised identity in two, and stays in epoch
+    // zero.
+    let trace_profile = TraceProfile {
+        all_honest: false,
+        single_epoch: true,
+    };
     let executor = deterministic::Runner::new(cfg);
 
-    executor.start(|mut context| async move {
+    trace_oracle::start(trace_profile, executor, |mut context| async move {
         let scenario_entropy = entropy.clone();
         let mut backend = CodingTwinsBackend::<P, W>::new(
             input,

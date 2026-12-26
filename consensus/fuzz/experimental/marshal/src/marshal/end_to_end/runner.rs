@@ -96,6 +96,7 @@ use super::{
     modes, poison_tape,
     ring::{NoWorkload, StandardWorkload},
     rollback::{self, Schedule},
+    trace_oracle::{self, TraceProfile},
     trusted::{self, CodingActor, CodingReads, StandardActor, StandardReads},
     twins::{
         B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
@@ -136,7 +137,7 @@ use commonware_consensus_fuzz_core::{
     disrupter,
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault},
-    gray_failure::GrayController,
+    gray_failure::{self, GrayController},
     ingress::{self, Sample},
     journaled_votes, journaled_votes_with_digest,
     mode_liveness::ModeLivenessInput,
@@ -158,9 +159,10 @@ use commonware_cryptography::{
 };
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
+#[cfg(test)]
+use commonware_runtime::Runner;
 use commonware_runtime::{
-    Clock, Handle, IoBufs, Metrics as _, Runner, Spawner as _, Supervisor as _, deterministic,
-    reschedule,
+    Clock, Handle, IoBufs, Metrics as _, Spawner as _, Supervisor as _, deterministic, reschedule,
 };
 use commonware_utils::{
     FuzzRng, NZUsize, SystemTimeExt as _,
@@ -1081,6 +1083,20 @@ fn starts_spells(continuation: bool, crashes: bool) -> bool {
     !continuation
 }
 
+/// The tracing profile of a disrupter run, which stays in epoch zero. It has
+/// no Byzantine participant when it runs a gray failure or a rollback, which
+/// the runtime arms exactly when the plan is armed on this thread and the run
+/// has no `continuation`; `gray_eligible` says whether the runner takes a gray
+/// failure at all. Both disrupter runners decide with it before their runtime
+/// starts and assert it against what the runtime armed.
+fn disrupter_trace_profile(continuation: bool, gray_eligible: bool) -> TraceProfile {
+    TraceProfile {
+        all_honest: !continuation
+            && ((gray_eligible && gray_failure::armed().is_some()) || rollback::armed().is_some()),
+        single_epoch: true,
+    }
+}
+
 /// [run_standard_disrupter_with] that runs `workload`: each honest node runs the
 /// application `workload` makes around the basic one, the dissemination actor
 /// takes the workload's stamps, the certify observer reports each verify to
@@ -1141,8 +1157,9 @@ where
     // land while one is in flight; other runs keep their schedule.
     let _suspend = (crash::armed().is_some() || rollback::armed().is_some())
         .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
+    let trace_profile = disrupter_trace_profile(hook.is_some(), true);
 
-    executor.start(|mut context| async move {
+    trace_oracle::start(trace_profile, executor, |mut context| async move {
         if let Some(poison) = poison.as_ref().filter(|poison| poison.has_ledger()) {
             poison.start_ledger(context.child("poison_ledger"));
         }
@@ -1220,6 +1237,11 @@ where
             .map(Schedule::Crash)
             .or(rollback.map(Schedule::Rollback));
         let rollback = schedule.as_ref().is_some_and(Schedule::rollback);
+        assert_eq!(
+            trace_profile.all_honest,
+            gray.is_some() || rollback,
+            "harness bug: the tracing profile disagrees with the armed plans"
+        );
 
         // Pre-GST network fault held for the bounded fault phase, applied via
         // the simulated-network topology (not byzzfuzz interceptors).
@@ -2453,8 +2475,9 @@ where
     // standard stack.
     let _suspend = (crash::armed().is_some() || rollback::armed().is_some())
         .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
+    let trace_profile = disrupter_trace_profile(hook.is_some(), !poison);
 
-    executor.start(|mut context| async move {
+    trace_oracle::start(trace_profile, executor, |mut context| async move {
         let (participants, schemes) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
@@ -2532,6 +2555,11 @@ where
             .map(Schedule::Crash)
             .or(rollback.map(Schedule::Rollback));
         let rollback = schedule.as_ref().is_some_and(Schedule::rollback);
+        assert_eq!(
+            trace_profile.all_honest,
+            gray.is_some() || rollback,
+            "harness bug: the tracing profile disagrees with the armed plans"
+        );
 
         // A continuation applies the partition at its release; a crash run holds its
         // plan's cut, from the end of its lead-in.
