@@ -1101,7 +1101,11 @@ commonware_macros::stability_scope!(ALPHA {
             }
 
             // Each schedule gets fresh views of the same overlapping messages.
-            for inputs in [&slices[..65], &slices[..]] {
+            let blocks: [_; 65] = core::array::from_fn(|i| &data[i..i + BLOCK_LEN]);
+            let empty = [&data[..0]; 3];
+            for inputs in [
+                &empty[..], &blocks[..2], &blocks[..3], &blocks[..], &slices[..65], &slices[..],
+            ] {
                 let messages = || {
                     inputs.iter().map(|&bytes| Message {
                         bytes,

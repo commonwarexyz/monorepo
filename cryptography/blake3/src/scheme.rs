@@ -131,18 +131,44 @@ impl Hasher for Blake3 {
             return vec![Self::hash_across(&[message.as_ref()], strategy)];
         }
         let messages: Vec<_> = messages.iter().map(AsRef::as_ref).collect();
+        let messages = messages.as_slice();
+
+        // A single chunk cannot split. Each message is one unit with a known byte cost.
+        if let Some(first) = messages.first()
+            && first.len() <= crate::CHUNK_LEN
+            && messages.iter().all(|m| m.len() == first.len())
+        {
+            let hash = |batch: &[&[u8]]| {
+                let mut out = vec![[0; crate::OUT_LEN]; batch.len()];
+                crate::simd::hash_many_equal_single_chunk(batch, first.len(), &mut out);
+                out.into_iter().map(Digest).collect::<Vec<_>>()
+            };
+            return strategy.run_batches(
+                messages.len(),
+                NonZeroUsize::MIN,
+                first.len(),
+                |batches| {
+                    if batches.is_whole() {
+                        return hash(messages);
+                    }
+                    batches
+                        .map_collect_vec(|ranges| ranges, |range| hash(&messages[range]))
+                        .concat()
+                },
+            );
+        }
 
         // Keep four-chunk groups intact. Independent trees can split at any message.
         if let Some(first) = messages.first()
             && let Some(width) = dispatch(crate::simd::BatchWidth(first.len()))
             && messages.iter().all(|m| m.len() == first.len())
         {
-            return hash_many_bytes(&messages, width, strategy, crate::hash_slices);
+            return hash_many_bytes(messages, width, strategy, crate::hash_slices);
         }
 
         // Mixed runs and large messages can split inside a message at a chunk boundary.
         blake3::hash_many::<Self, _>(
-            &messages,
+            messages,
             |batch| {
                 let mut out = vec![[0; crate::OUT_LEN]; batch.len()];
                 crate::hash_slices(batch, &mut out);
