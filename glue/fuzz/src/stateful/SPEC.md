@@ -770,7 +770,9 @@ byte 6.
    none. The plan picks one of the four identities as its victim and one event of the restart
    schedule, whose victim it takes over. Its faults hit every partition named by the victim's
    prefix, alone or followed by a dash: the Simplex voter journal, the marshal archives and
-   metadata, the startup plan, the Stateful actor's metadata and the database's partitions. Half
+   metadata, the startup plan, the Stateful actor's metadata and the database's partitions, but
+   no scan of the marshal's epoch-cache partitions (`-cache-cache-`): at its start the marshal
+   takes a scan error on one of them for a present partition and goes on. Half
    of the plans are off, a quarter fail the victim's storage operations of one of eight classes,
    an eighth flip one bit, and an eighth fail its opens, reads and scans at a restart:
    - **I/O error.** From the event on, the first operation of the class that the plan's draw

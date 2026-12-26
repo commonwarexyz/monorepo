@@ -10,7 +10,8 @@
 //! partition named by its prefix `engine-{victim}`, or by that prefix and a
 //! dash: the Simplex voter journal, the marshal archives and metadata, the
 //! startup plan, the Stateful actor's metadata, and every partition of its
-//! database.
+//! database. Scans of its marshal epoch-cache partitions never fail
+//! ([`UNFAILED_SCAN_INFIX`]).
 //!
 //! A plan has one of four modes:
 //!
@@ -201,6 +202,11 @@ pub(crate) const OP_CLASSES: [Ops; 8] = [
 /// The operations [`StorageIoMode::IoErrorOnRestart`] fails: what a restart's
 /// replay does.
 pub(crate) const RESTART_OPS: Ops = Ops::OPEN.union(Ops::READ).union(Ops::SCAN);
+
+/// The infix of the marshal's epoch-cache partitions, whose scans never fail.
+/// At its start the marshal takes a scan error on one of them for a present
+/// partition and goes on, so a failed scan there would not stop the engine.
+const UNFAILED_SCAN_INFIX: &str = "-cache-cache-";
 
 /// What a plan does to the victim's storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,11 +539,14 @@ impl StorageFaultController {
 
     /// The failure of `op` on `partition`, when the controller is armed for it
     /// and its draw at the armed rate hits; counted, and `None` when it is
-    /// swallowed. Draws only for an armed operation on a victim partition.
+    /// swallowed. Draws only for an armed operation on a victim partition,
+    /// and never for a scan of an epoch-cache partition
+    /// ([`UNFAILED_SCAN_INFIX`]).
     fn draw_failure(&self, partition: &str, op: Ops) -> Option<Error> {
         if !self.is_armed()
             || !self.matches(partition)
             || !Ops(self.ops.load(Ordering::Relaxed)).contains(op)
+            || (op == Ops::SCAN && partition.contains(UNFAILED_SCAN_INFIX))
         {
             return None;
         }
@@ -1995,6 +2004,43 @@ mod tests {
         for partition in ["engine-1", "engine-20", "engine-2simplex", "engine", ""] {
             assert!(!controller.matches(partition), "{partition}");
         }
+    }
+
+    /// A scan of a marshal epoch-cache partition never fails and draws
+    /// nothing; its other operations and the scans of every other partition
+    /// fail as armed.
+    #[test]
+    fn a_scan_of_an_epoch_cache_partition_never_fails() {
+        let controller = controller(&[]);
+        controller.arm(Ops::ALL, 100);
+        for partition in [
+            "engine-2-cache-cache-0-verified-metadata",
+            "engine-2-cache-cache-3-finalizations-key",
+        ] {
+            assert!(
+                controller.inject(partition, Ops::SCAN).is_ok(),
+                "{partition}"
+            );
+            assert!(
+                controller.inject(partition, Ops::READ).is_err(),
+                "{partition}"
+            );
+            assert!(
+                controller.inject(partition, Ops::OPEN).is_err(),
+                "{partition}"
+            );
+        }
+        for partition in [
+            "engine-2-cache-metadata",
+            "engine-2-simplex",
+            "engine-2-finalizations-key",
+        ] {
+            assert!(
+                controller.inject(partition, Ops::SCAN).is_err(),
+                "{partition}"
+            );
+        }
+        assert_eq!(controller.injected(), 7);
     }
 
     /// Failures follow the stream of the tape at the armed rate, and a call
