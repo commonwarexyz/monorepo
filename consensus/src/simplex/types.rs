@@ -207,7 +207,7 @@ impl<D: Digest> Viewable for Subject<'_, D> {
 }
 
 /// Vote represents individual votes ([Notarize], [Nullify], [Finalize]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Vote<S: Attester, D: Digest> {
     /// A validator's notarize vote over a proposal.
     Notarize(Notarize<S, D>),
@@ -216,6 +216,19 @@ pub enum Vote<S: Attester, D: Digest> {
     /// A validator's finalize vote over a proposal.
     Finalize(Finalize<S, D>),
 }
+
+impl<S: Attester, D: Digest> PartialEq for Vote<S, D> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Notarize(a), Self::Notarize(b)) => a == b,
+            (Self::Nullify(a), Self::Nullify(b)) => a == b,
+            (Self::Finalize(a), Self::Finalize(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<S: Attester, D: Digest> Eq for Vote<S, D> {}
 
 impl<S: Attester, D: Digest> Write for Vote<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
@@ -410,6 +423,8 @@ impl<S: Verifier, D: Digest> PartialEq for Certificate<S, D> {
     }
 }
 
+impl<S: Verifier, D: Digest> Eq for Certificate<S, D> {}
+
 impl<S: Verifier, D: Digest> Write for Certificate<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
@@ -512,7 +527,7 @@ where
 }
 
 /// Artifact represents all consensus artifacts (votes and certificates) for storage.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Artifact<S: Attester, D: Digest> {
     /// A validator's notarize vote over a proposal.
     Notarize(Notarize<S, D>),
@@ -529,6 +544,23 @@ pub enum Artifact<S: Attester, D: Digest> {
     /// A recovered certificate for a finalization.
     Finalization(Finalization<S, D>),
 }
+
+impl<S: Attester, D: Digest> PartialEq for Artifact<S, D> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Notarize(a), Self::Notarize(b)) => a == b,
+            (Self::Notarization(a), Self::Notarization(b)) => a == b,
+            (Self::Certification(a, x), Self::Certification(b, y)) => a == b && x == y,
+            (Self::Nullify(a), Self::Nullify(b)) => a == b,
+            (Self::Nullification(a), Self::Nullification(b)) => a == b,
+            (Self::Finalize(a), Self::Finalize(b)) => a == b,
+            (Self::Finalization(a), Self::Finalization(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<S: Attester, D: Digest> Eq for Artifact<S, D> {}
 
 impl<S: Attester, D: Digest> Write for Artifact<S, D> {
     fn write(&self, writer: &mut impl BufMut) {

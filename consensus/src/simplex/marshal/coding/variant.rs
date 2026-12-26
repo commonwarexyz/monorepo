@@ -34,34 +34,15 @@ use std::{future::Future, sync::Arc};
 ///
 /// This variant distributes blocks as erasure-coded shards, allowing reconstruction
 /// from a subset of shards. This reduces bandwidth requirements for block propagation.
-#[derive(Default)]
-pub struct Coding<B, C, H, N>(std::marker::PhantomData<(B, C, H, N)>)
-where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
-    C: CodingScheme,
-    H: Hasher,
-    N: Array;
+pub struct Coding<B, C, H, N>(std::marker::PhantomData<(B, C, H, N)>);
 
-impl<B, C, H, N> Clone for Coding<B, C, H, N>
-where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
-    C: CodingScheme,
-    H: Hasher,
-    N: Array,
-{
+impl<B, C, H, N> Clone for Coding<B, C, H, N> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<B, C, H, N> Copy for Coding<B, C, H, N>
-where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
-    C: CodingScheme,
-    H: Hasher,
-    N: Array,
-{
-}
+impl<B, C, H, N> Copy for Coding<B, C, H, N> {}
 
 impl<B, C, H, N> Variant for Coding<B, C, H, N>
 where

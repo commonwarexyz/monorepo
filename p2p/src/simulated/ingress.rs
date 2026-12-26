@@ -172,9 +172,14 @@ pub use commonware_runtime::network::simulated::delivery::Link;
 ///
 /// At any point, peers can be added/removed and links
 /// between said peers can be modified.
-#[derive(Debug)]
 pub struct Oracle<N: Array, E: Clock> {
     sender: mpsc::UnboundedSender<Message<N, E>>,
+}
+
+impl<N: Array, E: Clock> std::fmt::Debug for Oracle<N, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Oracle").finish_non_exhaustive()
+    }
 }
 
 impl<N: Array, E: Clock> Clone for Oracle<N, E> {
@@ -497,13 +502,20 @@ impl<N: Array, E: Clock> crate::AddressableManager for SocketManager<N, E> {
 }
 
 /// Individual control interface for a peer in the simulated network.
-#[derive(Debug)]
 pub struct Control<N: Array, E: Clock> {
     /// The name of the peer this control interface is for.
     me: N,
 
     /// Sender for messages to the oracle.
     sender: mpsc::UnboundedSender<Message<N, E>>,
+}
+
+impl<N: Array, E: Clock> std::fmt::Debug for Control<N, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Control")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<N: Array, E: Clock> Clone for Control<N, E> {
