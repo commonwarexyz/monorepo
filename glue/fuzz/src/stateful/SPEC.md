@@ -1307,9 +1307,10 @@ apply to the multi-epoch target's correct nodes as to the restart target's.
   I16 holds under the unified three-phase GST model for all-correct recovery runs: all four nodes
   on unpruned restart-based and state-sync runs and on unpruned or non-crashing rollback runs; the
   nodes that never crash on pruned restart-based and state-sync runs with at most one
-  prune-vulnerable identity and on pruned crashing rollback runs. Twins runs, runs with
-  persistent clogs or slow links, and pruned runs with more than one prune-vulnerable identity or
-  with clogs or slow links armed stay safety-only.
+  prune-vulnerable identity and on pruned crashing rollback runs. Twins runs whose prefix has no
+  bound or whose handoff is `Handoff::Vote`, runs with persistent clogs or slow links, and pruned
+  runs with more than one prune-vulnerable identity or with clogs or slow links armed stay
+  safety-only.
 
 - **I17 — No forbidden processor event.** In the restart, database-adapter, clogged
   database-adapter, multi-epoch, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
@@ -1568,7 +1569,12 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      bound in isolation. The database-adapter target shares `restarts::execute` and is covered by both
      the restart control and live equivalence tests. On a pruned crashing rollback run, isolating
      the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`
-     while isolating `P` panics with `I16 violated`.
+     while isolating `P` panics with `I16 violated`. On the standard and coding Twins targets, a
+     checked run (bounded prefix, `Wait` or `Stage`) whose correct nodes cannot reach their
+     post-prefix height count panics with `I16 violated: glue twins: no post-prefix progress`;
+     with a workload fault (I14) planted on the same stalled run, `I14 violated` fires first; and
+     with the same unreachable count, a run without a bound and a `Vote` run pass and record
+     `LivenessOutcome::Skipped(SafetyOnlyTarget)`.
    - I17: the correct application declines the first candidate it processes, whose commitment
      matches, on restart, state-sync, and rollback runs; on a restart run it executes that
      candidate with its bump one above the correct one and hands it on as accepted, so the

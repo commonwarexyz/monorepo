@@ -273,18 +273,24 @@ impl fmt::Display for LivenessSkip {
     }
 }
 
-/// Explicit outcome of post-GST liveness on a run.
+/// Explicit outcome of post-GST liveness on a run, or of post-prefix
+/// liveness on a checked twins run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LivenessOutcome {
-    /// Post-GST liveness ran over a non-empty eligible set and every watched
-    /// node advanced to `target`.
+    /// Liveness ran over a non-empty eligible set and every watched node
+    /// reached `target`.
     Checked {
-        /// Eligible nodes watched after GST.
+        /// Eligible nodes watched after GST; on a checked twins run, the
+        /// correct identities watched after the script.
         watched: usize,
-        /// Minimum applied height every watched node had to reach.
+        /// Minimum applied height every watched node had to reach; on a
+        /// checked twins run, the number of distinct heights past the script
+        /// each correct identity had to apply.
         target: u64,
         /// Simulated duration from GST (`heal.at`) until all watched nodes
-        /// satisfied their post-GST target.
+        /// satisfied their post-GST target; on a checked twins run, from the
+        /// start of its post-prefix wait until every correct identity applied
+        /// its heights.
         elapsed: Duration,
         /// Why a node that was waited for was not watched, if one was not.
         excluded: Option<LivenessSkip>,
@@ -570,10 +576,11 @@ pub(super) async fn end_fault_phase(
     }
 }
 
-/// Outcome of [`wait_post_gst`].
+/// Outcome of [`wait_post_gst`], or of a checked twins run's post-prefix wait.
 ///
-/// A missed [`HealMode::Progress`] post-GST window returns [`Self::Stalled`]
-/// rather than panicking inside [`wait_post_gst`], so the caller runs
+/// A missed [`HealMode::Progress`] post-GST window, or a checked twins run's
+/// missed post-prefix window (a suffix without GST), returns
+/// [`Self::Stalled`] rather than panicking inside the wait, so the caller runs
 /// end-of-run safety checks (`runner::check_invariants`, and I15 where armed)
 /// before calling [`Self::finish`] to raise `I16 violated`.
 #[must_use = "call finish() after end-of-run safety checks so any I16 violation panics"]
@@ -585,13 +592,15 @@ pub(super) enum WaitResult {
         outcome: Outcome,
         liveness: LivenessOutcome,
     },
-    /// A [`HealMode::Progress`] post-GST window expired.
+    /// A [`HealMode::Progress`] post-GST window, or a checked twins run's
+    /// post-prefix window, expired.
     Stalled(String),
 }
 
 impl WaitResult {
     /// Returns `(outcome, liveness)` for a completed wait, or panics with
-    /// `I16 violated` when the post-GST progress window expired.
+    /// `I16 violated` when the post-GST or post-prefix progress window
+    /// expired.
     pub(super) fn finish(self) -> (Outcome, LivenessOutcome) {
         match self {
             Self::Completed { outcome, liveness } => (outcome, liveness),
