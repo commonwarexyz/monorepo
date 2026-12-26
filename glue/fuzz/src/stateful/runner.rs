@@ -843,7 +843,7 @@ pub(super) fn latest_restart_phase(restarts: u8) -> Duration {
 /// Milliseconds of a drawn restart delay per height the victim applies
 /// before the restart: a delay of 50 ms to 800 ms waits for one to four new
 /// heights.
-const DELAY_MS_PER_HEIGHT: u64 = 200;
+pub(super) const DELAY_MS_PER_HEIGHT: u64 = 200;
 
 /// How often a progress wait reads the applied heights.
 const PROGRESS_POLL: Duration = Duration::from_millis(10);
