@@ -36,6 +36,7 @@ use super::{
     input::NotarizationBlockSplitScenarioInput,
     invariants,
     runner::{highest_delivered, wait_for_targets},
+    trace_oracle::{self, TraceProfile},
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
         stack::{
@@ -73,7 +74,7 @@ use commonware_cryptography::{
     Digestible as _, certificate::ConstantProvider, sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated::{Link, Oracle};
-use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, Supervisor as _, deterministic};
 use commonware_utils::{Array, FuzzRng, probability};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -451,10 +452,15 @@ pub fn run_scenario<P: Simplex>(
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
+    // The byzantine role runs in every scenario, in epoch zero.
+    let trace_profile = TraceProfile {
+        all_honest: false,
+        single_epoch: true,
+    };
     let executor = deterministic::Runner::new(cfg);
     let fault_bytes = input.raw_bytes.clone();
 
-    executor.start(|mut context| async move {
+    trace_oracle::start(trace_profile, executor, |mut context| async move {
         let (participants, schemes) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
