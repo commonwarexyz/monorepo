@@ -838,8 +838,8 @@ Input: `RunBaseExt`, `StateSyncExt` and `PruneExt`, a 6-byte prefix with the tap
    sync, so once the drawn height's finalization flushes, the height before is durable whatever
    its barrier reported. Nothing of the drawn height reaches storage there unless applying it
    filled a blob. A crash after the finalization starts finds the flushed writes in flight. A
-   clean plan loses every write no completed sync covered; a torn plan keeps a prefix or a
-   scattered part of each.
+   clean plan loses every write no completed sync covered; a torn plan keeps a scattered part of
+   each.
    On the recovered runtime the set reopens at the height before the crash height, the last
    durable one, which MUST restore its recorded targets and roots and pass the read-back of I14,
    with the crash height's keys absent; it then re-executes the rest of the history and goes on

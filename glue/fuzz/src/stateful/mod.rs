@@ -88,8 +88,8 @@
 //!   post-GST liveness gate (I16).
 //! - `trace_oracle` collects the `WARN` and `ERROR` events of an all-honest
 //!   cluster run and fails it on a forbidden processor event (I17).
-//! - `torn_crash` crashes a whole runtime so unsynced writes can tear, and
-//!   resumes the driver on what the storage kept.
+//! - `torn_crash` crashes a whole runtime so unsynced writes can tear, keeping a
+//!   scattered subset of each, and resumes the driver on what the storage kept.
 //! - `yielding_sync` wraps every engine's storage so the restart drivers can
 //!   crash a node while a sync is in flight.
 
