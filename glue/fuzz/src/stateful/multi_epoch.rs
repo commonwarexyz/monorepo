@@ -55,7 +55,7 @@ use super::{
     net_faults::{self, NetFaults, NetFaultsReport},
     runner::{self, CorrectEngine, NodeConfig, Reportable, RestartEvent, RunReport},
     stack::{PipelineConfig, SimplexConfig, round_robin, start_simplex},
-    trace_oracle, yielding_sync,
+    storage_io, trace_oracle, yielding_sync,
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
@@ -555,10 +555,10 @@ pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
             .scheme(epoch)
             .expect("a node holds a scheme for every epoch");
         let engine = start_simplex::<M, EC>(
-            yielding_sync::YieldingSyncContext::new(
+            storage_io::passthrough(yielding_sync::YieldingSyncContext::new(
                 context.child("engine").with_attribute("epoch", epoch),
                 yielding_sync::turns(),
-            ),
+            )),
             &oracle,
             identity.clone(),
             SimplexConfig {

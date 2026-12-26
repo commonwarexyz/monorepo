@@ -22,7 +22,7 @@
 
 use super::{
     Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CONCURRENCY,
-    yielding_sync::YieldingSyncContext,
+    storage_io::StorageFaultContext, yielding_sync::YieldingSyncContext,
 };
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
@@ -96,8 +96,10 @@ const LOG_BLOB_ITEMS: NonZeroU64 = NZU64!(7);
 const WITNESS_SECTION_ITEMS: NonZeroU64 = NZU64!(7);
 
 /// The runtime every database runs under: the deterministic runtime, with
-/// syncs that wait the turns of the driver's [`super::yielding_sync::scope`].
-pub(super) type Runtime = YieldingSyncContext<deterministic::Context>;
+/// syncs that wait the turns of the driver's [`super::yielding_sync::scope`],
+/// under the storage faults of a victim node's plan
+/// ([`super::storage_io::wrap`]) or none ([`super::storage_io::passthrough`]).
+pub(super) type Runtime = StorageFaultContext<YieldingSyncContext<deterministic::Context>>;
 
 /// The resolver mailbox the stateful actor hands a backend's database.
 pub(super) type Resolver<B> = qmdb_resolver::Mailbox<mmr::Family, <B as Backend>::Op, Digest>;
@@ -323,6 +325,10 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     /// The database configuration for one engine's storage partitions.
     fn config(prefix: &str, page_cache: CacheRef) -> Config<Self>;
 
+    /// Every storage partition of the database [`Self::config`] configures
+    /// under `prefix`.
+    fn partitions(prefix: &str) -> Vec<String>;
+
     /// The commitment the genesis block carries, matching a freshly
     /// initialized database.
     fn initial() -> StateCommitment;
@@ -484,7 +490,13 @@ macro_rules! keyed_state {
         /// Read every key of the plan, and on a sweep prove the state with
         /// the module's `prove`.
         async fn read_back(db: &Self::Db, plan: &FoldPlan) -> Option<StateFold> {
-            let read = observed(plan.height, db.get_many(&plan.keys()).await);
+            let read = observed(
+                plan.height,
+                Ok(db
+                    .get_many(&plan.keys())
+                    .await
+                    .unwrap_or_else(|error| read_failed(error))),
+            );
             let proved = if plan.sweep {
                 prove(db, plan).await
             } else {
@@ -975,6 +987,14 @@ fn observed<E>(
     read
 }
 
+/// Panics on a database error a read-back meets: it reads the node's own
+/// durable state, and a storage failure there, a stored page that fails
+/// validation included, is fatal. A read the closed form calls absent is not
+/// an error.
+fn read_failed(error: impl std::fmt::Display) -> ! {
+    panic!("read-back failed to read the database: {error}")
+}
+
 /// What an append-only read-back read through the database's own reads;
 /// tests count these reads, so a read-back that skips them is caught.
 #[cfg(any(
@@ -1403,10 +1423,56 @@ fn digest_to_u64(digest: &Digest) -> u64 {
     u64::from_be_bytes(bytes[..8].try_into().expect("digest is 32 bytes"))
 }
 
+/// The partitions of [`merkle_config`] and [`log_config`]: every partition
+/// of a standard adapter but the grafted metadata of `current`. The log keeps
+/// its blobs and its metadata in partitions of its own name and a suffix.
+fn standard_partitions(prefix: &str) -> Vec<String> {
+    let log = log_partition(prefix);
+    vec![
+        merkle_partition(prefix),
+        format!("{log}-blobs"),
+        format!("{log}-metadata"),
+        log,
+    ]
+}
+
+/// The partition of [`merkle_config`].
+fn merkle_partition(prefix: &str) -> String {
+    format!("{prefix}-qmdb-mmr-metadata")
+}
+
+/// The partition of [`log_config`].
+fn log_partition(prefix: &str) -> String {
+    format!("{prefix}-qmdb-log-journal")
+}
+
+/// The partition of [`witness_config`].
+fn witness_partition(prefix: &str) -> String {
+    format!("{prefix}-qmdb-witness")
+}
+
+/// Every partition of a compact adapter: the witness journal keeps its data
+/// and its offsets, with their blobs and metadata, in partitions of its name
+/// and a suffix.
+fn compact_partitions(prefix: &str) -> Vec<String> {
+    let witness = witness_partition(prefix);
+    vec![
+        format!("{witness}_data"),
+        format!("{witness}_offsets"),
+        format!("{witness}_offsets-blobs"),
+        format!("{witness}_offsets-metadata"),
+    ]
+}
+
+/// The grafted metadata partition of the `current` adapter.
+fn grafted_partition(prefix: &str) -> String {
+    format!("{prefix}-qmdb-grafted-metadata")
+}
+
 /// Configuration of the authenticated journal every standard adapter keeps.
 fn merkle_config(prefix: &str) -> MerkleConfig<Sequential> {
     MerkleConfig {
-        partition: format!("{prefix}-qmdb-mmr-metadata"),
+        partition: merkle_partition(prefix),
         replay_buffer: IO_BUFFER_SIZE,
         strategy: Sequential,
         resident_height: Default::default(),
@@ -1416,7 +1482,7 @@ fn merkle_config(prefix: &str) -> MerkleConfig<Sequential> {
 /// Configuration of the fixed-size operation log every standard adapter keeps.
 fn log_config(prefix: &str, page_cache: CacheRef) -> FixedLogConfig {
     FixedLogConfig {
-        partition: format!("{prefix}-qmdb-log-journal"),
+        partition: log_partition(prefix),
         items_per_blob: LOG_BLOB_ITEMS,
         page_cache,
         write_buffer: IO_BUFFER_SIZE,
@@ -1428,7 +1494,7 @@ fn log_config(prefix: &str, page_cache: CacheRef) -> FixedLogConfig {
 /// of an operation log.
 fn witness_config(prefix: &str, page_cache: CacheRef) -> VariableLogConfig<()> {
     VariableLogConfig {
-        partition: format!("{prefix}-qmdb-witness"),
+        partition: witness_partition(prefix),
         items_per_section: WITNESS_SECTION_ITEMS,
         compression: None,
         codec_config: (),
@@ -1469,7 +1535,7 @@ mod any_backend {
         let (proof, ops) = db
             .proof(floor, max_ops)
             .await
-            .map_err(|error| error.to_string())?;
+            .unwrap_or_else(|error| read_failed(error));
         if ops.len() as u64 != count {
             return Err(format!("{} operations proved of {count}", ops.len()));
         }
@@ -1506,6 +1572,10 @@ mod any_backend {
                 init_buffer: QMDB_INIT_BUFFER,
                 init_concurrency: QMDB_INIT_CONCURRENCY,
             }
+        }
+
+        fn partitions(prefix: &str) -> Vec<String> {
+            standard_partitions(prefix)
         }
 
         fn initial() -> StateCommitment {
@@ -1599,7 +1669,10 @@ mod current_backend {
                     ));
                 }
                 (Err(qmdb::Error::KeyNotFound), None) => {}
-                (Err(error), _) => return Err(format!("the proof of {key} failed: {error}")),
+                (Err(error @ qmdb::Error::KeyNotFound), Some(_)) => {
+                    return Err(format!("the proof of {key} failed: {error}"));
+                }
+                (Err(error), _) => read_failed(error),
             }
         }
         Ok(())
@@ -1614,11 +1687,17 @@ mod current_backend {
             current::unordered::fixed::Config {
                 merkle: merkle_config(prefix),
                 log: log_config(prefix, page_cache),
-                grafted_metadata_partition: format!("{prefix}-qmdb-grafted-metadata"),
+                grafted_metadata_partition: grafted_partition(prefix),
                 translator: TwoCap,
                 init_buffer: QMDB_INIT_BUFFER,
                 init_concurrency: QMDB_INIT_CONCURRENCY,
             }
+        }
+
+        fn partitions(prefix: &str) -> Vec<String> {
+            let mut partitions = standard_partitions(prefix);
+            partitions.push(grafted_partition(prefix));
+            partitions
         }
 
         /// The genesis block is never verified against its canonical root,
@@ -1689,6 +1768,10 @@ mod immutable_backend {
             }
         }
 
+        fn partitions(prefix: &str) -> Vec<String> {
+            standard_partitions(prefix)
+        }
+
         fn initial() -> StateCommitment {
             StateCommitment::from_target(<StandardDb as ManagedDb<Runtime>>::initial_sync_target())
         }
@@ -1736,7 +1819,7 @@ mod immutable_backend {
                 let (proof, ops) = db
                     .proof(Location::new(start), NZU64!(count))
                     .await
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 proven(
                     &proof,
                     start,
@@ -1756,7 +1839,7 @@ mod immutable_backend {
                     immutable::fixed::Operation::Commit(..) => None,
                 })?;
                 let values = observed(plan.height, read_through(db.get_many(&keys).await))
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 Ok((proved, values))
             };
             let read = match first {
@@ -1789,6 +1872,10 @@ mod immutable_backend {
                 strategy: Sequential,
                 witness: witness_config(prefix, page_cache),
             }
+        }
+
+        fn partitions(prefix: &str) -> Vec<String> {
+            compact_partitions(prefix)
         }
 
         fn initial() -> StateCommitment {
@@ -1856,6 +1943,10 @@ mod keyless_backend {
             }
         }
 
+        fn partitions(prefix: &str) -> Vec<String> {
+            standard_partitions(prefix)
+        }
+
         fn initial() -> StateCommitment {
             StateCommitment::from_target(<StandardDb as ManagedDb<Runtime>>::initial_sync_target())
         }
@@ -1902,7 +1993,7 @@ mod keyless_backend {
                 let (proof, ops) = db
                     .proof(Location::new(start), NZU64!(count))
                     .await
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 proven(
                     &proof,
                     start,
@@ -1918,7 +2009,7 @@ mod keyless_backend {
                     .map(|height| Location::new(2 * height - 1))
                     .collect();
                 let values = observed(plan.height, read_through(db.get_many(&locations).await))
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 Ok((proved, values))
             };
             let read = match first {
@@ -1950,6 +2041,10 @@ mod keyless_backend {
                 strategy: Sequential,
                 witness: witness_config(prefix, page_cache),
             }
+        }
+
+        fn partitions(prefix: &str) -> Vec<String> {
+            compact_partitions(prefix)
         }
 
         fn initial() -> StateCommitment {
@@ -1996,7 +2091,7 @@ mod keyless_backend {
 ))]
 mod tests {
     use super::*;
-    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE, yielding_sync};
+    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE, storage_io, yielding_sync};
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_cryptography::Digest as _;
     use commonware_glue::stateful::db::DatabaseSet;
@@ -2028,7 +2123,10 @@ mod tests {
     ) -> (Databases<B>, StateCommitment, bool) {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let databases = Databases::<B>::init(
-            YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
+            storage_io::passthrough(YieldingSyncContext::new(
+                context.child("db"),
+                yielding_sync::turns(),
+            )),
             B::config(&format!("{prefix}-{}", B::NAME), page_cache),
             None,
         )
@@ -2090,7 +2188,10 @@ mod tests {
     async fn fresh<B: Backend>(context: &deterministic::Context, prefix: &str) -> Databases<B> {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         Databases::<B>::init(
-            YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
+            storage_io::passthrough(YieldingSyncContext::new(
+                context.child("db"),
+                yielding_sync::turns(),
+            )),
             B::config(&format!("{prefix}-{}", B::NAME), page_cache),
             None,
         )
@@ -2817,7 +2918,10 @@ mod tests {
             async fn check<B: Backend>(context: &deterministic::Context) {
                 let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
                 let databases = Databases::<B>::init(
-                    YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
+                    storage_io::passthrough(YieldingSyncContext::new(
+                        context.child("db"),
+                        yielding_sync::turns(),
+                    )),
                     B::config(&format!("initial-{}", B::NAME), page_cache),
                     None,
                 )
