@@ -384,6 +384,7 @@ pub struct StorageFaultController {
     injected_total: AtomicUsize,
     failed_ops: AtomicU8,
     accepted_panics: AtomicUsize,
+    carried_panics: AtomicUsize,
     accept_victim_panics: AtomicBool,
     accept_after_delivery: AtomicBool,
     delivered: AtomicBool,
@@ -423,6 +424,7 @@ impl StorageFaultController {
             injected_total: AtomicUsize::new(0),
             failed_ops: AtomicU8::new(0),
             accepted_panics: AtomicUsize::new(0),
+            carried_panics: AtomicUsize::new(0),
             accept_victim_panics: AtomicBool::new(false),
             accept_after_delivery: AtomicBool::new(false),
             delivered: AtomicBool::new(false),
@@ -527,7 +529,8 @@ impl StorageFaultController {
     /// of a failure delivered to the victim in its current incarnation: that error names a
     /// victim partition, so only a part of the victim that awaits its storage outside a victim
     /// task can carry it. An error that names a longer partition does not match, and a
-    /// swallowed failure delivers no error. Off by default.
+    /// swallowed failure delivers no error. Such a panic outside a victim task counts in
+    /// [`Self::carried_panics`], not in [`Self::accepted_panics`]. Off by default.
     pub fn set_accept_carried_failures(&self, accept: bool) {
         self.accept_carried.store(accept, Ordering::Relaxed);
     }
@@ -571,16 +574,24 @@ impl StorageFaultController {
         self.accepted_panics.load(Ordering::Relaxed)
     }
 
+    /// The panics outside victim tasks the [`scope`] hook let unwind in the victim's current
+    /// incarnation because they carry a delivered failure
+    /// ([`Self::set_accept_carried_failures`]); [`Self::accepted_panics`] does not count them.
+    pub fn carried_panics(&self) -> usize {
+        self.carried_panics.load(Ordering::Relaxed)
+    }
+
     /// Forgets what the victim's previous incarnation received: its injected failures, whether
-    /// one was delivered and the errors delivered, the operations they failed, and its accepted panics. A driver calls it
-    /// whenever the victim's engine is crashed or about to be built again, so no failure of one
-    /// incarnation excuses a return of the next.
+    /// one was delivered and the errors delivered, the operations they failed, and its accepted
+    /// and carried panics. A driver calls it whenever the victim's engine is crashed or about to
+    /// be built again, so no failure of one incarnation excuses a return of the next.
     pub fn begin_incarnation(&self) {
         self.injected.store(0, Ordering::Relaxed);
         self.delivered.store(false, Ordering::Relaxed);
         self.carried.lock().clear();
         self.failed_ops.store(0, Ordering::Relaxed);
         self.accepted_panics.store(0, Ordering::Relaxed);
+        self.carried_panics.store(0, Ordering::Relaxed);
     }
 
     /// A draw below `bound` from the controller's stream; zero for a zero bound.
@@ -740,7 +751,7 @@ fn install_hook() {
             let Some(controller) = controller else {
                 return previous(info);
             };
-            let accepted = match VICTIM_POLL.try_with(Cell::get).ok().flatten() {
+            let victim = match VICTIM_POLL.try_with(Cell::get).ok().flatten() {
                 Some(received) => {
                     received
                         || controller.accept_victim_panics.load(Ordering::Relaxed)
@@ -748,13 +759,25 @@ fn install_hook() {
                             && controller.delivered.load(Ordering::Relaxed))
                 }
                 None => false,
-            } || (controller.accept_carried.load(Ordering::Relaxed)
-                && panic_message(info)
-                    .is_some_and(|message| controller.carries_delivered(message)));
-            if accepted {
-                controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
+            };
+            let carried = !victim
+                && controller.accept_carried.load(Ordering::Relaxed)
+                && panic_message(info).is_some_and(|message| controller.carries_delivered(message));
+            if victim || carried {
+                let (count, what) = if victim {
+                    (
+                        &controller.accepted_panics,
+                        "victim stopped on an injected failure",
+                    )
+                } else {
+                    (
+                        &controller.carried_panics,
+                        "a delivered failure stopped a task",
+                    )
+                };
+                count.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
-                    eprintln!("storage_io: victim stopped on an injected failure: {info}");
+                    eprintln!("storage_io: {what}: {info}");
                 }
                 return;
             }
@@ -2088,8 +2111,9 @@ mod tests {
 
     /// With carried failures accepted, a panic outside the victim's tasks that
     /// carries the exact error of a failure delivered in this incarnation is
-    /// accepted; one that carries another partition's error, a swallowed
-    /// failure's error or a previous incarnation's error stays stray.
+    /// accepted and counted apart from victim-task panics; one that carries
+    /// another partition's error, a swallowed failure's error or a previous
+    /// incarnation's error stays stray.
     #[test]
     fn only_a_panic_carrying_a_failure_delivered_in_the_incarnation_is_accepted() {
         let controller = controller(&[]);
@@ -2126,7 +2150,8 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(controller.carried_panics(), 1);
+            assert_eq!(controller.accepted_panics(), 0);
             assert_eq!(take_stray_panic(), None);
 
             for carried in [error(&format!("{VICTIM}-other")), error("bystander")] {
@@ -2141,7 +2166,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(controller.accepted_panics(), 0);
+            assert_eq!(controller.carried_panics(), 0);
             let message = take_stray_panic().expect("a stray panic");
             assert!(message.contains("failed to sync"), "{message}");
         });
