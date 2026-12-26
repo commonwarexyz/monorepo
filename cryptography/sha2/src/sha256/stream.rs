@@ -1,6 +1,6 @@
 use super::{
     IV, check_length,
-    message::{compress_blocks, init, leave, load},
+    message::{compress_stream, init, leave, load},
 };
 use commonware_simd::{Operation, Simd, dispatch};
 use core::fmt;
@@ -36,7 +36,7 @@ impl<S: Simd> Operation<S> for Blocks<'_> {
         // Keep the state in registers across full blocks.
         let mut state = [init(simd, self.0)];
         for block in self.1 {
-            state = compress_blocks::<_, 1, false>(simd, &state, [load(simd, block)]);
+            state = compress_stream(simd, &state, [load(simd, block)]);
         }
         let [lo, hi] = leave(simd, state[0]);
         simd.u32x4_store(lo, self.0);
