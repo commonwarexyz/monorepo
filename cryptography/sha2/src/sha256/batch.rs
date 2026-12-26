@@ -19,7 +19,14 @@ pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
         *digest = super::hash(message.as_ref());
         return;
     }
-    for_each_group::<16, _>(inputs, out, |inputs, out| dispatch(Group { inputs, out }));
+    for_each_group::<16, _>(inputs, out, hash_group);
+}
+
+/// Hash one nonempty group of at most 16 equal-length messages.
+/// Both the strided and general callers supply one output per message.
+#[inline]
+pub(crate) fn hash_group(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
+    dispatch(Group { inputs, out });
 }
 
 /// Smallest equal-length batch for which [hash_many] uses the AVX-512 kernel on x86-v4c.

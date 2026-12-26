@@ -192,11 +192,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shards.extend(generated);
 
         // Bind positions by building the tree in wire order.
-        let mut builder = Builder::<H>::new(k + m);
-        for digest in H::hash_many(&shards, strategy) {
-            builder.add(&digest);
-        }
-        let tree = builder.build();
+        let tree = Builder::<H>::from_digests(H::hash_many(&shards, strategy)).build();
 
         // Attach each proof to the shard at the corresponding leaf index.
         let mut output = Vec::with_capacity(k + m);
@@ -217,15 +213,9 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shard: &Self::Shard,
         strategy: &impl Strategy,
     ) -> Result<Self::CheckedShard, Error> {
-        // Reject invalid metadata before hashing the payload.
         counts(config)?;
         shard.validate(config, index)?;
-        let digest = H::hash_across(&[&shard.data], strategy);
-        shard
-            .proof
-            .verify_element_inclusion::<H>(u32::from(index), &digest, root)
-            .map_err(|_| Error::InvalidProof)?;
-        Ok(shard.checked::<H>(config, root, digest))
+        shard.verify::<H>(config, root, H::hash_across(&[&shard.data], strategy))
     }
 
     fn check_many(
@@ -249,22 +239,9 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // Hash equal-width shards in batches, keeping digests in request order.
         let payloads: Vec<_> = shards.iter().map(|(_, shard)| &shard.data).collect();
         let digests = H::hash_many(&payloads, strategy);
-        let proofs: Vec<_> = shards
-            .iter()
-            .enumerate()
-            .map(|(i, &(index, shard))| (u32::from(index), &digests[i], &shard.proof))
-            .collect();
-        let checks = bmt::Proof::verify_many::<H>(&proofs, root, strategy);
-
-        // Cache only the payloads whose own proofs passed.
-        checks
-            .into_iter()
-            .enumerate()
-            .map(|(i, result)| {
-                result.map_err(|_| Error::InvalidProof)?;
-                Ok(shards[i].1.checked::<H>(config, root, digests[i]))
-            })
-            .collect()
+        strategy.map_collect_vec(shards.iter().zip(digests), |((_, shard), digest)| {
+            shard.verify::<H>(config, root, digest)
+        })
     }
 
     fn decode<'a>(
@@ -342,15 +319,16 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
 
         // Merge digests in wire order and verify the full codeword before releasing the payload.
         let mut recovered = digests.into_iter();
-        let mut builder = Builder::<H>::new(k + m);
-        for slot in supplied {
-            let digest = slot.map_or_else(
-                || recovered.next().expect("each shard must have a digest"),
-                |shard| shard.digest,
-            );
-            builder.add(&digest);
-        }
-        if builder.build_root() != *root {
+        let leaves = supplied
+            .into_iter()
+            .map(|slot| {
+                slot.map_or_else(
+                    || recovered.next().expect("each shard must have a digest"),
+                    |shard| shard.digest,
+                )
+            })
+            .collect();
+        if Builder::<H>::from_digests(leaves).build_root() != *root {
             return Err(Error::Inconsistent);
         }
         data

@@ -102,6 +102,33 @@ fn check_metadata<D: Digest>(counts: Counts, index: u16, shard: &Chunk<D>) -> Re
     Ok(())
 }
 
+/// Authenticate a shard at its requested position and cache its digest with the commitment.
+/// The digest is evaluated only after the shard metadata is valid.
+fn check_chunk<H: Hasher>(
+    counts: Counts,
+    commitment: &H::Digest,
+    index: u16,
+    shard: &Chunk<H::Digest>,
+    digest: impl FnOnce() -> H::Digest,
+) -> Result<CheckedChunk<H>, Error> {
+    check_metadata(counts, index, shard)?;
+
+    // Bind the shard digest to its requested position and commitment.
+    let digest = digest();
+    shard
+        .proof
+        .verify_element_inclusion::<H>(u32::from(index), &digest, commitment)
+        .map_err(|_| Error::InvalidProof)?;
+
+    // Cache the verified digest with the commitment and shard it authenticates.
+    Ok(CheckedChunk::new(
+        *commitment,
+        shard.shard.clone(),
+        index,
+        digest,
+    ))
+}
+
 /// A piece of data from a Reed-Solomon encoded object.
 #[derive(Debug, Clone)]
 pub struct Chunk<D: Digest> {
@@ -450,12 +477,7 @@ fn encode<H: Hasher, S: Strategy>(
     shards.extend(recoveries);
 
     // Commit to the shards in index order.
-    let mut builder = Builder::<H>::new(n);
-    let shard_hashes = H::hash_many(&shards, strategy);
-    for hash in &shard_hashes {
-        builder.add(hash);
-    }
-    let tree = builder.build();
+    let tree = Builder::<H>::from_digests(H::hash_many(&shards, strategy)).build();
     let root = tree.root();
 
     // Move each payload into its chunk without copying it.
@@ -470,8 +492,6 @@ fn encode<H: Hasher, S: Strategy>(
 
 /// Inputs shared by the decode helpers.
 struct DecodeCtx<'a, H: Hasher, S: Strategy> {
-    /// Total number of shards (`k + m`).
-    n: usize,
     /// Minimum shards required to decode (the number of original shards).
     k: usize,
     /// Number of recovery shards (`n - k`).
@@ -947,11 +967,7 @@ fn verify_commitment<H: Hasher, S: Strategy>(
     recoveries: &[&[u8]],
 ) -> Result<(), Error> {
     let &DecodeCtx {
-        n,
-        k,
-        root,
-        strategy,
-        ..
+        k, root, strategy, ..
     } = ctx;
     let (missing_indices, missing_payloads): (Vec<_>, Vec<_>) = shard_digests
         .iter()
@@ -975,14 +991,11 @@ fn verify_commitment<H: Hasher, S: Strategy>(
         shard_digests[i] = Some(digest);
     }
 
-    let mut builder = Builder::<H>::new(n);
-    shard_digests
+    let digests = shard_digests
         .into_iter()
         .map(|digest| digest.expect("digest must be present for every shard"))
-        .for_each(|digest| {
-            builder.add(&digest);
-        });
-    if builder.build_root() != *root {
+        .collect();
+    if Builder::<H>::from_digests(digests).build_root() != *root {
         return Err(Error::Inconsistent);
     }
 
@@ -1103,7 +1116,6 @@ fn decode<'a, H: Hasher, S: Strategy>(
     }
 
     let ctx = DecodeCtx {
-        n,
         k,
         m,
         shard_len,
@@ -1338,21 +1350,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shard: &Self::Shard,
         strategy: &impl Strategy,
     ) -> Result<Self::CheckedShard, Self::Error> {
-        // Reject invalid metadata before hashing the payload.
-        check_metadata(Counts::new(config)?, index, shard)?;
-        let digest = H::hash_across(&[&shard.shard], strategy);
-        shard
-            .proof
-            .verify_element_inclusion::<H>(u32::from(index), &digest, commitment)
-            .map_err(|_| Error::InvalidProof)?;
-
-        // Cache the digest with the commitment and shard it authenticates.
-        Ok(CheckedChunk::new(
-            *commitment,
-            shard.shard.clone(),
-            index,
-            digest,
-        ))
+        let counts = Counts::new(config)?;
+        check_chunk::<H>(counts, commitment, index, shard, || {
+            H::hash_across(&[&shard.shard], strategy)
+        })
     }
 
     fn check_many(
@@ -1380,34 +1381,17 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
             });
         }
 
-        // Pair each proof with the digest at the same request index.
         let payloads = shards
             .iter()
             .map(|(_, shard)| shard.shard.as_ref())
             .collect::<Vec<_>>();
         let digests = H::hash_many(&payloads, strategy);
-        let proofs: Vec<_> = shards
-            .iter()
-            .enumerate()
-            .map(|(i, &(index, shard))| (u32::from(index), &digests[i], &shard.proof))
-            .collect();
-        let checks = bmt::Proof::verify_many::<H>(&proofs, commitment, strategy);
-
-        // Cache only the payloads whose own proofs passed.
-        checks
-            .into_iter()
-            .enumerate()
-            .map(|(i, result)| {
-                result.map_err(|_| Error::InvalidProof)?;
-                let (index, shard) = shards[i];
-                Ok(CheckedChunk::new(
-                    *commitment,
-                    shard.shard.clone(),
-                    index,
-                    digests[i],
-                ))
-            })
-            .collect()
+        strategy.map_collect_vec(
+            shards.iter().copied().zip(digests),
+            |((index, shard), digest)| {
+                check_chunk::<H>(counts, commitment, index, shard, || digest)
+            },
+        )
     }
 
     fn decode<'a>(
@@ -1424,7 +1408,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
 mod tests {
     use super::*;
     use commonware_codec::{Decode as _, Encode, MaxEncodeSize, varint::UInt};
-    use commonware_cryptography::{Sha256, StridedLayout, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_invariants::minifuzz;
     use commonware_parallel::{
         Rayon, Sequential,
@@ -1455,7 +1439,6 @@ mod tests {
     std::thread_local! {
         static HASH_MANY_CALLS: RefCell<Vec<Vec<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
         static HASH_INPUTS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-        static WIDE_HASHES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     }
 
     #[derive(Default)]
@@ -1500,15 +1483,6 @@ mod tests {
                 .iter()
                 .map(|message| Sha256::hash(&[message.as_ref()]))
                 .collect()
-        }
-
-        fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
-            Some(StridedLayout::new(len, NZUsize!(4), NZUsize!(3)))
-        }
-
-        fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
-            WIDE_HASHES.with_borrow_mut(|calls| calls.push((len, out.len())));
-            Sha256::hash_strided(buffer, stride, len, out);
         }
 
         fn update(&mut self, bytes: &[u8]) -> &mut Self {
@@ -1617,37 +1591,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(checked, &scalar);
-        }
-    }
-
-    #[test]
-    fn test_check_many_batches_independent_proofs() {
-        // Keep the payload and metadata intact so only the proof can fail.
-        let config = counts(9, 4);
-        let (root, chunks) = RS::encode(&config, &b"independent checks"[..], &STRATEGY).unwrap();
-        let mut corrupt = chunks[1].clone();
-        corrupt.proof.siblings[0] = root;
-        let requests = [
-            (8, &chunks[8]),
-            (1, &corrupt),
-            (3, &chunks[3]),
-            (1, &chunks[1]),
-        ];
-
-        // Check the position prefix, four parent levels and the count-bound root.
-        WIDE_HASHES.with_borrow_mut(Vec::clear);
-        let checks = InstrumentedRS::check_many(&config, &root, &requests, &STRATEGY);
-        assert_eq!(
-            WIDE_HASHES.take(),
-            [(36, 4), (64, 4), (64, 4), (64, 4), (64, 4), (36, 4)]
-        );
-        assert_eq!(checks.len(), requests.len());
-        for (result, (index, chunk)) in checks.into_iter().zip(requests) {
-            let scalar = InstrumentedRS::check(&config, &root, index, chunk, &STRATEGY);
-            assert_eq!(
-                result.map_err(|e| e.to_string()),
-                scalar.map_err(|e| e.to_string())
-            );
         }
     }
 
