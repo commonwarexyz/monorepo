@@ -11,8 +11,8 @@ use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
         config::{
-            EARLY_ARTIFACTS_PER_SIGNER, Error as ConfigError, HEIGHT_WINDOW_PIPELINES, Profile,
-            ResourceLimits, Role, Tuning,
+            EARLY_ARTIFACTS_PER_SIGNER, Error as ConfigError, HEIGHT_WINDOW_PIPELINES,
+            LeaderSchedule, Profile, ResourceLimits, Role, Tuning,
         },
         machine::{
             artifact::Dependency,
@@ -1126,6 +1126,61 @@ fn a_displaced_parent_returns_when_a_proposal_names_it() {
         admit(&mut machine, variant);
     }
     assert!(machine.views.holds_parent(&id));
+}
+
+#[test]
+fn leader_proposal_attaches_exact_parent_and_unblocks_after_variant_flood() {
+    // View-2 leader proposes on its forwarded view-1 V-QC and attaches that exact parent.
+    let leader_signer = LeaderSchedule::round_robin(6).unwrap().leader(View::new(2));
+    let (mut proposer, _) = Harness::validator(leader_signer.get())
+        .participants(6)
+        .start();
+    let parent = view_one_vqc(&proposer);
+    let (_, effects) = admit(&mut proposer, Artifact::Vqc(parent.clone()));
+    let request = effects
+        .iter()
+        .find_map(
+            |effect| match durable_effect(effect).and_then(EffectExt::sign_one) {
+                Some(SignRequest::LeaderBlock(request)) => Some(request.clone()),
+                _ => None,
+            },
+        )
+        .expect("the view-2 leader must propose on view 1's V-QC");
+    assert_eq!(request.parent().exact().map(Arc::as_ref), Some(&parent));
+    assert!(
+        request.attach_parent(),
+        "proposals built on a V-QC must always attach their exact parent"
+    );
+    let proposal = Artifact::LeaderBlock(SignedLeaderBlock::new(
+        request.block().clone(),
+        attestation(leader_signer.get()),
+    ));
+
+    // A follower exits view 1 via a different V-QC, receives the leader's V-QC, and then sees a
+    // flood of valid V-QC variants that evicts the leader's unnamed parent.
+    let (mut follower, _) = Harness::validator(5).participants(6).start();
+    let proposed = leader(&follower, 1);
+    let first = vqc_variant(&follower, &proposed, 1);
+    admit(&mut follower, first);
+    admit(&mut follower, Artifact::Vqc(parent.clone()));
+    for coins in 2..20 {
+        let variant = vqc_variant(&follower, &proposed, coins);
+        admit(&mut follower, variant);
+    }
+    assert!(!follower.views.holds_parent(&parent.id::<Sha256>()));
+
+    // Delivering the leader's proposal frame with its attached parent immediately unblocks the
+    // follower without waiting for any egress retry.
+    let batch = cohort::<Sha256, _>(vec![Artifact::Vqc(parent.clone()), proposal]);
+    let observed = follower.step(batch).unwrap();
+    let verified = follower.verify(&observed.verify_job(), true, Until::CursorAdvance);
+    let effects = follower.drain_persisting(verified);
+    assert_eq!(follower.inspect().waiting_artifacts(), 0);
+    assert!(follower.views.holds_parent(&parent.id::<Sha256>()));
+    assert!(effects.iter().any(|effect| matches!(
+        durable_effect(effect).and_then(EffectExt::sign_one),
+        Some(SignRequest::Vote(vote)) if vote.round().view() == View::new(2)
+    )));
 }
 
 #[test]

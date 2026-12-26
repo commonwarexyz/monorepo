@@ -101,7 +101,7 @@ fn updated_broadcast_parent_is_attached_to_a_live_proposal() {
 }
 
 #[test_traced]
-fn exact_broadcast_parent_is_omitted_from_a_live_proposal() {
+fn exact_broadcast_parent_is_attached_to_a_live_proposal() {
     broadcast_parent_proposal(ParentCase::Live);
 }
 
@@ -112,7 +112,7 @@ fn exact_broadcast_parent_is_reattached_after_a_gap() {
 
 /// The state of the view-1 V-QC broadcast when the leader proposes on it.
 enum ParentCase {
-    /// The broadcast is still live in view 2, so the proposal omits its parent.
+    /// The broadcast is still live in view 2, and the proposal still attaches its exact parent.
     Live,
     /// A view-2 nullification retired the broadcast, so the view-3 proposal reattaches it.
     Retired,
@@ -274,11 +274,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
             let published = published.expect("a view-1 V-QC must be published");
             let Some(updated) = &updated else {
                 assert_eq!(block.block().parent(), published.id::<Sha256>());
-                if matches!(case, ParentCase::Live) {
-                    assert!(parent.is_none(), "the proposal must omit a parent whose exact broadcast is still live");
-                } else {
-                    assert_eq!(parent.as_deref(), Some(&published));
-                }
+                assert_eq!(parent.as_deref(), Some(&published));
                 break;
             };
             let parent = parent.expect("the fuller parent must accompany the proposal");

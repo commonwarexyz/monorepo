@@ -2,9 +2,10 @@
 
 use super::fixtures::{
     Harness, TEST_RESOURCES, TestMachine, admit, attestation, digest, drain_da_choices,
-    frontier_chain, leader, lqc, no_vote, nullify, observe, offer_eligible, resigned,
-    role_attestation, self_certifying_view_proofs, sign_job, start_profile,
-    symbolic_da_certificate, symbolic_nullification, view_vote, vqc_variant,
+    durable_effect, frontier_chain, leader, leader_extending_vqc, lqc, no_vote, nullify, observe,
+    offer_eligible, resigned, role_attestation, self_certifying_view_proofs, sign_job,
+    sign_request, start_profile, symbolic_da_certificate, symbolic_nullification, view_messages,
+    view_vote, vqc, vqc_variant,
 };
 use crate::{
     Epochable as _,
@@ -18,14 +19,14 @@ use crate::{
             durability::{DurableEffect, SignEffect, SignRequest, SigningCompletion},
             input::{Input, ObservationStatus, Rejection, Step, StepStatus},
             testing::{
-                CapabilitiesExt as _, CapabilityExt as _, Drive as _, MachineExt as _,
+                CapabilitiesExt as _, CapabilityExt as _, Drive as _, EffectExt, MachineExt as _,
                 SymbolicVerifier, Until, cohort, fixtures::TestConfig,
             },
         },
         mocks::FnDsa,
         types::{
             Artifact, ChainId, DaVote, LeaderBlock, PathLimits, SignedLeaderBlock,
-            SignedTransactionBlock, TransactionBlockHeader,
+            SignedTransactionBlock, TransactionBlockHeader, Vote,
         },
     },
     types::{Height, Participant, Round, View, ViewDelta},
@@ -856,4 +857,198 @@ fn evicting_a_waiting_vote_discards_its_view_record() {
         machine.views.retained_records(),
         baseline + EARLY_ARTIFACTS_PER_SIGNER
     );
+}
+
+#[test]
+fn withheld_da_certificates_on_a_deep_pipeline_leave_room_for_view_signing() {
+    let chain = ChainId::new(1);
+    let mut limits = vec![PathLimits::new(2, 1); 6];
+    limits[chain.index()] = PathLimits::new(2, 1).with_pipeline_window(400).unwrap();
+    let profile = Profile::new::<FnDsa>(
+        TestConfig::new(6).chain_limits(limits).build(),
+        Role::Validator(Participant::new(5)),
+        Tuning::default(),
+    )
+    .unwrap();
+    let (mut machine, start) = start_profile(profile);
+    machine.drain_persisting(start);
+    let protocol = machine.profile().protocol().clone();
+    let producer = protocol.producer(chain).unwrap();
+
+    // Drip 400 valid available blocks on chain 1 without ever publishing a DA certificate. Each
+    // block generates one durable DA-vote publication whose discharge waits on a certificate.
+    let mut parent = protocol.genesis().tips()[chain.index()].digest();
+    let mut all_routed = Vec::new();
+    for height in 1..=400 {
+        let header = TransactionBlockHeader::new(
+            protocol.epoch(),
+            chain,
+            Height::new(height),
+            parent,
+            digest(format!("withheld cert block {height}").as_bytes()),
+        )
+        .unwrap();
+        parent = header.digest::<Sha256>();
+        let block = SignedTransactionBlock::new(header, attestation(producer.get()));
+        let (_, effects) = admit(&mut machine, Artifact::TransactionBlock(block));
+        let routed = effects
+            .find(|capability| match capability {
+                Capability::Validator(
+                    _,
+                    ValidatorCommand::Observe(ObservedBlock {
+                        id,
+                        observation,
+                        block,
+                        custodied,
+                    }),
+                ) => Some((*id, *observation, Arc::clone(block), *custodied)),
+                _ => None,
+            })
+            .expect("the verified block must route to its chain plane");
+        all_routed.push(routed);
+        let opened = offer_eligible(&mut machine, chain.get(), &all_routed);
+        let released = machine.drain_persisting(opened);
+        let sign = released
+            .find(|capability| match capability {
+                Capability::Released(job) if job.request().sign_requests().is_some() => {
+                    Some(job.clone())
+                }
+                _ => None,
+            })
+            .expect("each available block within the pipeline window must reserve a DA vote");
+        let signed = sign
+            .request()
+            .sign_requests()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let SignRequest::DaVote(block) = request else {
+                    panic!("expected a DA vote signing request at height {height}");
+                };
+                Arc::new(Artifact::DaVote(DaVote::new(
+                    block.header().clone(),
+                    role_attestation(5),
+                )))
+            })
+            .collect();
+        let completed = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                sign.issued(),
+                signed,
+            )))
+            .unwrap();
+        machine.drain_persisting(completed);
+    }
+    assert!(machine.inspect().outbox().len() >= 400);
+
+    // Even with all 400 uncertified DA-vote publications in the durable outbox, the validator can
+    // still sign a vote for the current view's honest leader.
+    let proposed = leader(&machine, 1);
+    let owner = protocol.leader(View::new(1));
+    let (_, effects) = admit(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed, attestation(owner.get()))),
+    );
+    assert!(
+        effects.iter().any(|effect| matches!(
+            durable_effect(effect).and_then(EffectExt::sign_one),
+            Some(SignRequest::Vote(vote)) if vote.round().view() == View::new(1)
+        )),
+        "current-view voting must still fit when a deep pipeline holds back DA certificates"
+    );
+}
+
+#[test]
+fn long_vqc_only_stretch_leaves_room_for_view_signing() {
+    let profile = Profile::new::<FnDsa>(
+        TestConfig::new(6).build(),
+        Role::Validator(Participant::new(5)),
+        Tuning {
+            view_retention: ViewDelta::new(400),
+            ..Tuning::default()
+        },
+    )
+    .unwrap();
+    let (mut machine, start) = start_profile(profile);
+    machine.drain_persisting(start);
+    let protocol = machine.profile().protocol().clone();
+
+    // Advance 300 consecutive views via V-QCs that include one NoVote (so no L-QC forms and
+    // retired_view stays behind by the full retention window), accumulating own-message duties.
+    let mut parent = None;
+    let mut own_leader_view = None;
+    for view_num in 1..=300u64 {
+        let view = View::new(view_num);
+        let (proposed, sign) = if let Some((proposed, sign)) = own_leader_view.take() {
+            (proposed, sign)
+        } else {
+            let proposed = parent.as_ref().map_or_else(
+                || leader(&machine, view_num),
+                |vqc| leader_extending_vqc(&machine, view_num, vqc).0,
+            );
+            let owner = protocol.leader(view);
+            let (_, effects) = admit(
+                &mut machine,
+                Artifact::LeaderBlock(SignedLeaderBlock::new(
+                    proposed.clone(),
+                    attestation(owner.get()),
+                )),
+            );
+            let sign = effects
+                .find(|capability| match capability {
+                    Capability::Released(job) if job.request().sign_one().is_some() => {
+                        Some(job.clone())
+                    }
+                    _ => None,
+                })
+                .expect("validator 5 must still be able to stage a vote");
+            (proposed, sign)
+        };
+        let SignRequest::Vote(body) = sign_request(&sign) else {
+            panic!("validator 5 must still be able to stage a vote in view {view_num}");
+        };
+        let signed = Artifact::Vote(Vote::new(body.clone(), attestation(5)));
+        let completed = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                sign.issued(),
+                vec![Arc::new(signed)],
+            )))
+            .unwrap();
+        machine.drain_persisting(completed);
+
+        // Exit view_num with a V-QC carrying four votes and one NoVote (no L-QC possible).
+        let messages = view_messages(&machine, &proposed, &[0, 1, 2, 3], &[4]);
+        let exit = vqc(&machine, proposed, &messages);
+        let (_, exit_effects) = admit(&mut machine, Artifact::Vqc(exit.clone()));
+        assert_eq!(machine.inspect().view(), view.next());
+        // If validator 5 leads the next view, complete its staged proposal signing and keep the
+        // resulting vote signing job for the next iteration.
+        if let Some(sign) = exit_effects.find(|capability| match capability {
+            Capability::Released(job) if job.request().sign_one().is_some() => Some(job.clone()),
+            _ => None,
+        }) && let SignRequest::LeaderBlock(proposal) = sign_request(&sign)
+        {
+            let proposed = proposal.block().clone();
+            let signed =
+                Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(5)));
+            let completed = machine
+                .step(Input::SigningCompleted(SigningCompletion::new(
+                    sign.issued(),
+                    vec![Arc::new(signed)],
+                )))
+                .unwrap();
+            let post_propose = machine.drain_persisting(completed);
+            let vote_sign = post_propose
+                .find(|capability| match capability {
+                    Capability::Released(job) if job.request().sign_one().is_some() => {
+                        Some(job.clone())
+                    }
+                    _ => None,
+                })
+                .expect("validator 5 must stage a vote for its own proposal");
+            own_leader_view = Some((proposed, vote_sign));
+        }
+        parent = Some(exit);
+    }
+    assert!(machine.inspect().outbox().len() >= 300);
 }

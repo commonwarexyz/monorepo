@@ -340,11 +340,10 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             return Ok(None);
         }
 
-        // A skipped view's exit discharges retries for the previous V-QC. A follower
-        // may hold a different V-QC for that parent and needs the exact one named here.
-        let skipped = view.get().saturating_sub(parent.view.get()) > 1;
-        let attach_parent = matches!(parent.proof, ParentProof::Vqc(_))
-            && (skipped || self.forwarded_vqcs.get(&parent.view) != Some(&parent.id));
+        // Always attach the exact parent V-QC. A follower may have forwarded another V-QC for
+        // `parent.view` and evicted an unnamed copy of this one under a variant flood before the
+        // proposal arrives.
+        let attach_parent = matches!(parent.proof, ParentProof::Vqc(_));
         Ok(Some(RegularSignPass::Proposal {
             view,
             parent,
