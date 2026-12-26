@@ -51,9 +51,15 @@ impl<S: Simd> Operation<S> for Leave<S> {
 }
 
 /// `FIXED` selects the padding schedule for a 64-byte message.
-struct Compress<'a, S: Simd, const L: usize, const FIXED: bool>(&'a [Entered<S>; L], [Block<S>; L]);
+/// `STREAM` marks a block in a run of complete input blocks.
+struct Compress<'a, S: Simd, const L: usize, const FIXED: bool, const STREAM: bool = false>(
+    &'a [Entered<S>; L],
+    [Block<S>; L],
+);
 
-impl<S: Simd, const L: usize, const FIXED: bool> Operation<S> for Compress<'_, S, L, FIXED> {
+impl<S: Simd, const L: usize, const FIXED: bool, const STREAM: bool> Operation<S>
+    for Compress<'_, S, L, FIXED, STREAM>
+{
     type Output = [Entered<S>; L];
 
     #[inline(always)]
@@ -82,7 +88,7 @@ impl<S: Simd, const L: usize, const FIXED: bool> Operation<S> for Compress<'_, S
         for (dst, s) in raw.iter_mut().zip(self.0) {
             *dst = s.0;
         }
-        let next = compress::intel_rounds::<_, L, FIXED>(simd, &raw, self.1);
+        let next = compress::intel_rounds::<_, L, FIXED, STREAM>(simd, &raw, self.1);
         let mut out = *self.0;
         for (dst, s) in out.iter_mut().zip(next) {
             *dst = Entered(s);
@@ -128,6 +134,16 @@ pub(super) fn compress_blocks<S: Simd, const L: usize, const FIXED: bool>(
     blocks: [Block<S>; L],
 ) -> [Entered<S>; L] {
     simd.execute(Compress::<_, L, FIXED>(state, blocks))
+}
+
+/// Compresses a full input block within a run of consecutive blocks.
+#[inline(always)]
+pub(super) fn compress_stream<S: Simd, const L: usize>(
+    simd: S,
+    state: &[Entered<S>; L],
+    blocks: [Block<S>; L],
+) -> [Entered<S>; L] {
+    simd.execute(Compress::<_, L, false, true>(state, blocks))
 }
 
 #[inline(always)]
@@ -249,37 +265,85 @@ fn finish_inputs<S: Simd, const L: usize>(
             #[inline(always)]
             |j| load(simd, &aligned[j][i]),
         );
-        state = compress_blocks::<_, L, false>(simd, &state, blocks);
+        state = compress_stream(simd, &state, blocks);
     }
 
     // A delimiter at byte 56 or later leaves no room for the eight-byte length.
     let rem = len % 64;
-    let mut tail = [padding(simd, total); L];
-    if rem != 0 {
-        let mut scratch = [[0; 64]; L];
-        for (buf, m) in scratch.iter_mut().zip(inputs) {
-            buf[..rem].copy_from_slice(&m[full * 64..]);
-            buf[rem] = 0x80;
-        }
-        if rem >= 56 {
-            state = compress_blocks::<_, L, false>(
-                simd,
-                &state,
-                blocks(
-                    simd,
-                    #[inline(always)]
-                    |i| load(simd, &scratch[i]),
-                ),
-            );
-            scratch = [[0; 64]; L];
-        }
-        for (block, buf) in tail.iter_mut().zip(&mut scratch) {
-            buf[56..].copy_from_slice(&((total as u64) << 3).to_be_bytes());
-            *block = load(simd, buf);
-        }
+    let bits = (total as u64) << 3;
+    let mut tail = if rem == 0 {
+        [padding(simd, total); L]
+    } else {
+        blocks(
+            simd,
+            #[inline(always)]
+            |j| padded_tail(simd, &inputs[j][full * 64..], bits),
+        )
+    };
+    if rem >= 56 {
+        state = compress_blocks::<_, L, false>(simd, &state, tail);
+        let zero = simd.u32x4_load(&[0; 4]);
+        tail = [[zero, zero, zero, end(simd, bits)]; L];
     }
     state = compress_blocks::<_, L, false>(simd, &state, tail);
     digests::<_, L>(simd, state)
+}
+
+/// Packs up to seven bytes and a delimiter into a big-endian word.
+#[inline(always)]
+fn delimiter_word(mut data: &[u8]) -> u64 {
+    let len = data.len();
+    debug_assert!(len < 8);
+
+    // Read only the bytes left before the delimiter. The first byte goes in the low
+    // bits so the same shift works for every length.
+    let mut bits = 0u64;
+    let mut shift = 0;
+    if let Some((word, rest)) = data.split_first_chunk::<4>() {
+        bits = u32::from_le_bytes(*word).into();
+        shift = 32;
+        data = rest;
+    }
+    if let Some((word, rest)) = data.split_first_chunk::<2>() {
+        bits |= u64::from(u16::from_le_bytes(*word)) << shift;
+        shift += 16;
+        data = rest;
+    }
+    if let [byte] = data {
+        bits |= u64::from(*byte) << shift;
+    }
+    (bits | (0x80 << (8 * len))).swap_bytes()
+}
+
+/// Loads complete vectors directly and packs the vector containing the delimiter.
+#[inline(always)]
+fn padded_tail<S: Simd>(simd: S, data: &[u8], bits: u64) -> Block<S> {
+    // The delimiter always falls within the current block.
+    let (vectors, partial) = data.as_chunks::<16>();
+    let n = vectors.len();
+    let zero = simd.u32x4_load(&[0; 4]);
+    let mut block = [zero, zero, zero, end(simd, bits)];
+    for (dst, bytes) in block.iter_mut().zip(vectors) {
+        *dst = simd.u32x4_load_be(bytes);
+    }
+
+    // Replacing the fourth vector can move the bit length into the next block.
+    //
+    //   tail bytes    vector 3, bytes 48..56    vector 3, bytes 56..64
+    //     48..=55     data | 80 | zeros         bit length
+    //     56..=63     data                      data | 80 | zeros
+    let (first, second) = if let Some((word, rest)) = partial.split_first_chunk::<8>() {
+        (u64::from_be_bytes(*word), delimiter_word(rest))
+    } else {
+        (delimiter_word(partial), if n == 3 { bits } else { 0 })
+    };
+    block[n] = simd.u32x4_load(&[
+        (first >> 32) as u32,
+        first as u32,
+        (second >> 32) as u32,
+        second as u32,
+    ]);
+    block
 }
 
 struct Bytes<'a>(&'a [u8]);
@@ -521,6 +585,7 @@ pub fn hash_pair_parts(a: &[&[u8]], b: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
 mod tests {
     use super::*;
     use crate::sha256::Hasher;
+    use commonware_cryptography::{Hasher as _, Sha256};
     use commonware_formatting::hex;
     use commonware_simd::{check_consistent, test_dispatch};
 
@@ -584,7 +649,8 @@ mod tests {
         let bytes: [u8; 4098] = array::from_fn(|i| (i % 251) as u8);
         for len in (0..=193).chain([255, 256, 511, 1024, 4096, 4097]) {
             let input = &bytes[1..=len];
-            let expected = check_consistent(|| Bytes(input));
+            let expected = Sha256::hash(&[input]).0;
+            assert_eq!(check_consistent(|| Bytes(input)), expected);
             assert_eq!(hash(input), expected);
 
             // Digest snapshots leave an unfinished block available for further updates.

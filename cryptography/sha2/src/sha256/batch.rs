@@ -1,6 +1,6 @@
 //! Single-threaded hashing of independent messages.
 
-use super::{IV, check_length, compress_many_x86_v4c, message::equal};
+use super::{IV, check_length, compress::batch_block, message::equal};
 use crate::batch::for_each_group;
 use commonware_simd::{
     Neon, Operation, Simd, X86V4C, dispatch,
@@ -15,6 +15,10 @@ use commonware_simd::{
 /// Panics if the number of destinations differs from the number of inputs.
 #[inline]
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
+    if let ([message], [digest]) = (inputs, &mut *out) {
+        *digest = super::hash(message.as_ref());
+        return;
+    }
     for_each_group::<16, _>(inputs, out, |inputs, out| dispatch(Group { inputs, out }));
 }
 
@@ -172,7 +176,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     let full = len / 64;
     for i in 0..full {
         let rows = rows!(m => simd.u32_load_be(&m[i * 64..]));
-        state = compress_many_x86_v4c(simd, &state, transpose_16x16(simd, rows));
+        state = batch_block(simd, &state, Some(transpose_16x16(simd, rows)));
     }
 
     // Masked loads zero the bytes beyond the input before the delimiter is added.
@@ -190,13 +194,17 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
         });
         tail = transpose_16x16(simd, rows);
         if rem >= 56 {
-            state = compress_many_x86_v4c(simd, &state, tail);
+            state = batch_block(simd, &state, Some(tail));
             tail = [simd.u32_splat(0); 16];
         }
     }
     tail[14] = simd.u32_splat(((len as u64) >> 29) as u32);
     tail[15] = simd.u32_splat((len as u32) << 3);
-    state = compress_many_x86_v4c(simd, &state, tail);
+    state = if len == 64 {
+        batch_block(simd, &state, None)
+    } else {
+        batch_block(simd, &state, Some(tail))
+    };
 
     // Convert digest words to big-endian bytes before storing in message order.
     let swapped = state.map(
