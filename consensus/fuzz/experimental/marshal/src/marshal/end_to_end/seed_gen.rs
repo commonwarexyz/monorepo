@@ -208,7 +208,7 @@ fn scenario_prefix(i: usize) -> MarshalScenarioPrefixExt {
 /// A plan slot: zero for every sixth seed, else bytes that step through
 /// every value.
 fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
-    if i % 6 == 0 {
+    if i.is_multiple_of(6) {
         return [0; PLAN_SLOT_BYTES];
     }
     std::array::from_fn(|b| byte(i * 37 + b * 11))
@@ -423,7 +423,7 @@ fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
     let crashed = decoded::<FramedCrashedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&crashed.inner),
-        &crashed.crash,
+        crashed.crash,
         slotted_tape::<DisrupterConfig, MarshalCrashExt>(data),
     );
     let input = crashed.inner.clone();

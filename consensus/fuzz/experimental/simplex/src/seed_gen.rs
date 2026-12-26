@@ -150,7 +150,7 @@ fn term(i: usize) -> TermExt {
 /// knobs, homogeneous nodes, every honest application certifying, and no
 /// congestion, channel cut or fault profile. Every sixth seed.
 const fn quiet(i: usize) -> bool {
-    i % 6 == 0
+    i.is_multiple_of(6)
 }
 
 /// The partition, degraded links and certification of a run; the
@@ -284,7 +284,7 @@ fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
 /// judged. The other quiet seeds keep the all-zero slot (clogs alone), which
 /// keeps the degraded links of a connected input that a cut drops.
 fn compound_slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
-    if i % 24 == 0 {
+    if i.is_multiple_of(24) {
         let mut slot = [0; PLAN_SLOT_BYTES];
         slot[0] = Axes::THIRD - 1;
         return slot;
@@ -636,7 +636,7 @@ fn inspect_mallory(data: &[u8]) -> Result<SeedSummary, String> {
     let schedule = Schedule::decode(&input.raw_bytes);
     Ok(SeedSummary {
         axes: modes::<SimplexCertificateMock>(&input),
-        ..resolved(&input, &schedule)
+        ..resolved(&input, schedule)
     }
     .with_axis(format!("mallory_role_{:?}", schedule.role())))
 }

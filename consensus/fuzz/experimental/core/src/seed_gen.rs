@@ -810,10 +810,10 @@ pub fn fuzz_target_names(dir: &Path) -> io::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "rs") {
-            if let Some(stem) = path.file_stem() {
-                names.insert(stem.to_string_lossy().into_owned());
-            }
+        if path.extension().is_some_and(|ext| ext == "rs")
+            && let Some(stem) = path.file_stem()
+        {
+            names.insert(stem.to_string_lossy().into_owned());
         }
     }
     Ok(names)
@@ -1065,7 +1065,11 @@ mod tests {
     }
 
     fn summary_of(seed: &[u8]) -> SeedSummary {
-        let axis = if seed[0] % 2 == 0 { "even" } else { "odd" };
+        let axis = if seed[0].is_multiple_of(2) {
+            "even"
+        } else {
+            "odd"
+        };
         SeedSummary::new(
             format!("index={}", seed[0]),
             seed[PREFIX..].to_vec(),

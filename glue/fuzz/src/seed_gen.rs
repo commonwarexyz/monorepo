@@ -90,10 +90,10 @@ fn twins(i: usize, raw_bytes: Vec<u8>) -> StatefulTwinsFuzzInput {
     input.case_selector = u16::from(byte(i * 11) % 64);
     input.sustained = i % 3 == 1;
     input.prefix = (i % 7 != 6).then(|| 1 + byte(i * 7) % 16);
-    input.faults.reject_verification = (i / 4) % 2 == 0;
+    input.faults.reject_verification = (i / 4).is_multiple_of(2);
     input.faults.abstain_verification = pick(&[true, false, false, true, false], i);
-    input.faults.divergent_proposal = (i / 3) % 2 == 0;
-    input.faults.decline_proposal = (i / 5) % 2 == 0;
+    input.faults.divergent_proposal = (i / 3).is_multiple_of(2);
+    input.faults.decline_proposal = (i / 5).is_multiple_of(2);
     input.required_heights = 2 + byte(i) % 9;
     input.term_length = term(i);
     input.raw_bytes = raw_bytes;
@@ -119,7 +119,7 @@ fn framed(
 /// batch has unpruned seeds with clogs that heal at GST.
 fn net_case_of(i: usize) -> (bool, bool) {
     (
-        i % 5 != 0,
+        !i.is_multiple_of(5),
         pick(&[false, true, true, false, true, false, false], i),
     )
 }
@@ -132,7 +132,7 @@ fn slot(
     i: usize,
     decode: impl Fn([u8; PLAN_SLOT_BYTES]) -> (bool, bool),
 ) -> [u8; PLAN_SLOT_BYTES] {
-    if i % 12 == 0 {
+    if i.is_multiple_of(12) {
         return [0; PLAN_SLOT_BYTES];
     }
     let wanted = net_case_of(i);
@@ -787,6 +787,7 @@ const TRANSFERS_AXES: &[&str] = &[
 
 /// A constructed target of `prefix_len` prefix bytes and seeds of at most
 /// `max_bytes` bytes.
+#[allow(clippy::too_many_arguments)]
 const fn constructed(
     name: &'static str,
     family: &'static str,
