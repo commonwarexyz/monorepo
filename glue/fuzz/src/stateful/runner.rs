@@ -5,9 +5,10 @@
 //! last round its driver scripts (and past the post-heal target under I16), or
 //! when its bounded window expires. Completion is keyed on application rather
 //! than on delivery, because the database commitment I2 compares is written
-//! only once the batch is applied. Twins and safety-only runs stop cleanly at
-//! their window; runs under `HealMode::Progress` fail with `I16 violated` when
-//! a watched node misses its post-GST window.
+//! only once the batch is applied. Safety-only runs stop cleanly at their
+//! window; runs under `HealMode::Progress` fail with `I16 violated` when a
+//! watched node misses its post-GST window, and checked Twins runs when a
+//! correct node misses its post-prefix window.
 
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 use super::net_faults;

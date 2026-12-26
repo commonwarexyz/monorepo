@@ -125,7 +125,7 @@ produces, and on whether a block verifies.
 ## 3. Technical requirements
 
 - **R1 — Focused fuzz targets.** The feature MUST expose independently runnable libFuzzer targets
-  for Twins safety over the standard marshal, Twins safety over the coding marshal, restart
+  for Twins over the standard marshal, Twins over the coding marshal, restart
   recovery, database-adapter coverage under restart recovery, the same under clogs and slow
   links, the restart cluster across epoch boundaries, rollback over every database adapter,
   whole-cluster torn crashes over every database adapter, late-joiner state sync, database-set
@@ -162,7 +162,9 @@ produces, and on whether a block verifies.
   applied by splitting each identity's channels rather than by manipulating network links.
 - **R8 — Safety and conditional post-GST liveness.** The Twins cluster targets
   (`stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`, `stateful_cert_mock_twins_db`
-  and `stateful_cert_mock_twins_coding_db`) are strictly safety-only. The clogged
+  and `stateful_cert_mock_twins_coding_db`) MUST assert post-prefix liveness (I16) on a run whose
+  prefix has a bound and whose handoff is not `Handoff::Vote` (§7.1), and are safety-only on
+  every other run. The clogged
   database-adapter target (`stateful_cert_mock_restarts_db_clog`) and the multi-epoch target are
   safety-only whenever their clogs or slow links persist past GST (R28). A run of those
   safety-only targets or modes that makes no progress MUST NOT be reported as a failure.
@@ -224,7 +226,8 @@ produces, and on whether a block verifies.
   skipped with its reason; an empty eligible set, or one with no watched node, is reported as
   skipped, never passed.
 
-  The Twins targets stay safety-only. The restart-based targets (`restarts`, `restarts_db`,
+  The Twins targets check post-prefix I16 on a run whose prefix has a bound and whose handoff
+  is not `Handoff::Vote`, and safety only on every other run. The restart-based targets (`restarts`, `restarts_db`,
   `restarts_db_clog`, `state_sync` and `multi_epoch`) check I16 whenever their network heals at
   GST and at most one identity can fall behind the prune boundary, and `rollback_db` on every
   run. The `prune == None` share is 1/4 in the restart, database-adapter, and rollback inputs.
@@ -270,7 +273,9 @@ produces, and on whether a block verifies.
   `restarts` (for the restart and state-sync targets), and the rollback plan's crash, stage delay,
   and downtime (for `rollback_db`), independent of database adapter, capped by a fixed per-target
   maximum derived from the stack timers:
-  - Twins targets: fixed `RUN_TIMEOUT` (30 s).
+  - Twins targets: a run that checks I16 (§7.1) waits at most its post-prefix window
+    (`twins_post_prefix_window`, 28.75 s to 138.5 s), and its runtime deadline lies
+    `DEADLINE_MARGIN` (60 s) past that window; every other run ends at `RUN_TIMEOUT` (30 s).
   - `restarts`, `restarts_db`, `restarts_db_clog`: post-GST window at most 35.25 s (15 s in
     `SafetyOnly`); runtime deadline at most 125.25 s on `restarts` and `restarts_db`
     (worst-case 3 restarts, each charged the longest downtime of §7.2: 30 s Phase 1 + 35.25 s
@@ -698,10 +703,18 @@ proposals within the target term are confined to `P` alike.
    halves stay partitioned, and the three correct identities exchange every message among
    themselves.
 4. **Measurement.** The run ends when every correct node applies the required heights past the
-   script's last round, or the bounded timeout expires. Without a bound that is past the first 16
-   rounds. I1-I4 and I14 are checked over everything observed. Both halves of the compromised
-   identity run the correct application's read-back too, so the primary half stays configured
-   like the correct nodes; their reads are not judged. A stalled run is not a liveness failure.
+   script's last round, or its wait expires. Without a bound that is past the first 16 rounds.
+   A run whose prefix has a bound and whose handoff is not `Handoff::Vote`
+   (`twins_liveness_checked`) checks post-prefix progress (I16): its wait is the post-prefix
+   window (`twins_post_prefix_window`), and a miss fails the run. The faulty application stays
+   armed in the suffix, so the compromised identity can still cost its own leader terms; the three
+   correct identities form a quorum on loss-free links. Under `Handoff::Vote` an incoming
+   leader's early vote on a parent the compromised identity leaves uncertified can cost the term,
+   and an unbounded prefix keeps the halves partitioned, so those runs wait `RUN_TIMEOUT` and a
+   stalled run there is not a liveness failure. I1-I4 and I14 are checked over everything
+   observed, before a checked run's I16 failure. Both halves of the compromised identity run the
+   correct application's read-back too, so the primary half stays configured like the correct
+   nodes; their reads are not judged.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
 
@@ -1077,7 +1090,9 @@ rollback targets. I14 applies to correct nodes in the Twins, restart, database-a
 state-sync, and rollback targets whose adapter is `any`, `current`, immutable standard, or
 keyless standard, and to the members of those adapters in the database-set target. The compact
 adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
-of the clogged database-adapter and multi-epoch targets. I16 applies to the runs of the restart,
+of the clogged database-adapter and multi-epoch targets. I16 applies to the Twins runs whose
+prefix has a bound and whose handoff is not `Handoff::Vote` (§7.1), over the three correct
+identities, and to the runs of the restart,
 database-adapter, clogged database-adapter, state-sync and multi-epoch targets in
 `HealMode::Progress` (R8): over all four correct nodes, except the state-sync joiner when its
 sync had not finished at GST (§7.4), when `prune == None`, and over the nodes that never crash
@@ -1326,12 +1341,32 @@ database-adapter target, and I16 to its runs with `prune == None`, over all four
     skipped runs, or no watched node) MUST record `LivenessOutcome::Skipped(reason)` on
     `RunReport` rather than claiming a liveness pass.
 
+  - **Twins targets.** A Twins run whose prefix has a bound and whose handoff is not
+    `Handoff::Vote` has no GST: its suffix starts after the script's last round
+    (`scripted_through`). Every correct identity MUST apply `required_heights` distinct heights
+    past `scripted_through` within `twins_post_prefix_window`, derived from `stack.rs` timer
+    constants: one scripted-round budget per round of the script (`rounds` brought into `1..=16`),
+    `LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + SKIP_TIMEOUT + FETCH_TIMEOUT` = 3.25 s for a
+    single-view term and `TERM_STALL_TIMEOUT + LEADER_TIMEOUT + CERTIFICATION_TIMEOUT +
+    FETCH_TIMEOUT` = 4.25 s for a longer one, plus twice the post-GST recovery window above for
+    `term_length` and `required_heights`. The runtime deadline lies `DEADLINE_MARGIN` (60 s) past
+    the window. A miss panics with
+    `I16 violated: glue twins: no post-prefix progress within <window>: scripted_through=..
+    required=..` followed by each correct node's `node<i>={max_applied=..}` and the run's pipeline
+    configuration, raised only after I1-I4 and I14 complete. A passing run records
+    `LivenessOutcome::Checked { watched: 3, target: required_heights, elapsed, excluded: None }`;
+    every other Twins run records `LivenessOutcome::Skipped(SafetyOnlyTarget)`. Across 2,112
+    synthetic checked runs (1,056 per marshal variant, every adapter, prefix 1 to 16, term length
+    1 to 4, every drawn lookahead, `Wait` and `Stage`, every `FaultArming` combination), every run
+    reached its target and the largest simulated elapsed time was 0.10 of its window.
+
   I16 holds under the unified three-phase GST model for all-correct recovery runs: all four nodes
   on unpruned restart-based and state-sync runs and on unpruned or non-crashing rollback runs; the
   nodes that never crash on pruned restart-based and state-sync runs with at most one
-  prune-vulnerable identity and on pruned crashing rollback runs. Twins runs, runs with
-  persistent clogs or slow links, and pruned runs with more than one prune-vulnerable identity or
-  with clogs or slow links armed stay safety-only.
+  prune-vulnerable identity and on pruned crashing rollback runs. Twins runs whose prefix has no
+  bound or whose handoff is `Handoff::Vote`, runs with persistent clogs or slow links, and pruned
+  runs with more than one prune-vulnerable identity or with clogs or slow links armed stay
+  safety-only.
 
 - **I17 — No forbidden processor event.** In the restart, database-adapter, clogged
   database-adapter, multi-epoch, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
@@ -1389,8 +1424,9 @@ no exclusion may be introduced in code.
 
 - **Fuzzers for all components of the glue.** This feature covers the Stateful module only.
 - **100% coverage.**
-- **Unconditional liveness.** Twins targets (`prefix == None`, active `FaultyApp`, early handoff
-  under a Byzantine outgoing leader), runs whose clogs or slow links persist past GST, pruned runs
+- **Unconditional liveness.** Twins runs whose prefix has no bound (`prefix == None`) or whose
+  handoff is `Handoff::Vote` (an early vote under a Byzantine outgoing leader), runs whose clogs
+  or slow links persist past GST, pruned runs
   with clogs or slow links armed or with more than one prune-vulnerable identity (`PruneControls`
   can legally prune blocks or QMDB operations a restarted or late-joining node needs), the one
   prune-vulnerable identity of a pruned run, the crashed leader `L` in a pruned crashing rollback
@@ -1589,7 +1625,12 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      bound in isolation. The database-adapter target shares `restarts::execute` and is covered by both
      the restart control and live equivalence tests. On a pruned crashing rollback run, isolating
      the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`
-     while isolating `P` panics with `I16 violated`.
+     while isolating `P` panics with `I16 violated`. On the standard and coding Twins targets, a
+     checked run (bounded prefix, `Wait` or `Stage`) whose correct nodes cannot reach their
+     post-prefix height count panics with `I16 violated: glue twins: no post-prefix progress`;
+     with a workload fault (I14) planted on the same stalled run, `I14 violated` fires first; and
+     with the same unreachable count, a run without a bound and a `Vote` run pass and record
+     `LivenessOutcome::Skipped(SafetyOnlyTarget)`.
      On an unpruned whole-cluster torn-crash run, isolating one node at GST panics with
      `I16 violated`, and with a workload fault (I14) planted on the same run, `I14 violated` fires
      first.
