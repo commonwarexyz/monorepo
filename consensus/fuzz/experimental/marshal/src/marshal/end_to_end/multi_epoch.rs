@@ -3011,6 +3011,10 @@ mod tests {
     /// The panic message of a boundary crash run of `input` with `plant`
     /// planted into what its crash check compares.
     fn planted_crash(input: MarshalMultiEpochInput, plant: runner_seams::CrashPlant) -> String {
+        // A storage plan would change the crash the plant is checked on.
+        let _off = super::super::storage_io::seams::force(
+            commonware_consensus_fuzz_core::storage_io::StorageIoPlan::OFF,
+        );
         runner_seams::plant_crash(plant);
         let _planted = CrashPlanted;
         failure(|| {

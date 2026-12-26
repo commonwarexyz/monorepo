@@ -16,7 +16,9 @@
 //!   ([`Faults::started`]): the first failure drawn at the plan's rate on its
 //!   operations is the only one, and it must stop the victim within
 //!   [`STOP_WINDOW`] of the poll that sees it, at most [`STOP_POLL`] after
-//!   the injection. The plan stops injecting at the crash, which waits for
+//!   the injection. A panic that carries the failure counts as that stop: the
+//!   actor hands the syncs of verified and certified blocks to the Marshal
+//!   application wrapper, whose panic is the node's stop on them. The plan stops injecting at the crash, which waits for
 //!   that verdict and fails the run with [`LIVE_FAILURE_SWALLOWED`] on a late
 //!   or missing stop ([`Faults::before_crash`]). The crash then aborts the
 //!   victim, and it restarts without faults.
@@ -81,7 +83,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 /// Mixed into every byte of the stream the plan is drawn from.
@@ -315,6 +317,8 @@ pub(crate) struct Faults {
     /// Whether the victim stopped within [`STOP_WINDOW`] of the first live
     /// failure injected into it, once the live watch decided.
     live: Arc<Mutex<Option<bool>>>,
+    /// When the live watch first saw an injected failure.
+    first_failure: Arc<Mutex<Option<SystemTime>>>,
     /// The live watch of an I/O error plan.
     live_watch: Mutex<Option<Handle<()>>>,
     /// The watch of a corrupted incarnation that came up.
@@ -349,6 +353,7 @@ impl Faults {
             down: Arc::default(),
             tasks: Arc::default(),
             live: Arc::default(),
+            first_failure: Arc::default(),
             live_watch: Mutex::new(None),
             corrupted_watch: Mutex::new(None),
             verdict: Arc::default(),
@@ -391,10 +396,11 @@ impl Faults {
             self.plan,
             self.controller.opened_partitions()
         ));
-        let (controller, tasks, live) = (
+        let (controller, tasks, live, first_failure) = (
             self.controller.clone(),
             self.tasks.clone(),
             self.live.clone(),
+            self.first_failure.clone(),
         );
         let watch = context
             .child("storage_io_live")
@@ -402,6 +408,7 @@ impl Faults {
                 while controller.injected() == 0 {
                     context.sleep(STOP_POLL).await;
                 }
+                *first_failure.lock() = Some(context.current());
                 let deadline = context.current() + STOP_WINDOW;
                 loop {
                     let stopped = stopped(&controller, &tasks);
@@ -445,13 +452,22 @@ impl Faults {
         }
         self.check();
         note(format!(
-            "crash node={} injected={injected} accepted={}",
+            "crash node={} injected={injected} accepted={} carried={}",
             self.victim,
-            self.controller.accepted_panics()
+            self.controller.accepted_panics(),
+            self.controller.carried_panics()
         ));
         *self.tasks.lock() = None;
         self.controller.set_swallow(false);
         self.controller.begin_incarnation();
+    }
+
+    /// The time up to which the crash at `crashed` may claim the syncs the
+    /// victim started as finished: before the live watch saw the first
+    /// injected failure, a poll earlier and one more for a failure in the
+    /// same instant, since a failed sync never finishes.
+    pub(crate) fn claims_until(&self, crashed: SystemTime) -> SystemTime {
+        claims_until(*self.first_failure.lock(), crashed)
     }
 
     /// Fails the run on a stray panic ([`Self::check_stray_panic`]), on a
@@ -502,6 +518,11 @@ impl Faults {
             partitions
                 .into_iter()
                 .filter(|p| self.is_journal(p))
+                .collect()
+        } else if seams::take(seams::Plant::FlipMarshal) {
+            partitions
+                .into_iter()
+                .filter(|p| !self.is_journal(p))
                 .collect()
         } else {
             partitions
@@ -578,6 +599,10 @@ impl Faults {
             (StorageIoMode::IoErrorOnRestart, _) => {
                 #[cfg(test)]
                 let after_setup = seams::take(seams::Plant::StopAfterSetup);
+                #[cfg(test)]
+                let carried_after_setup = seams::take(seams::Plant::CarriedAfterSetup);
+                #[cfg(test)]
+                let after_setup = after_setup || carried_after_setup;
                 #[cfg(not(test))]
                 let after_setup = false;
                 if !after_setup {
@@ -591,7 +616,11 @@ impl Faults {
                 let mut started = start_victim(start(&parent)).await;
                 #[cfg(test)]
                 if after_setup && started.is_some() {
-                    self.plant_stop(&parent, true);
+                    if carried_after_setup {
+                        self.plant_carried(&parent);
+                    } else {
+                        self.plant_stop(&parent, true);
+                    }
                 }
                 if let Some((_, tasks)) = &mut started {
                     self.await_stop(context, tasks).await;
@@ -607,12 +636,14 @@ impl Faults {
                 self.check_stray_panic();
                 let injected = self.controller.injected();
                 note(format!(
-                    "restart node={} ops={} injected={injected} stopped={stopped}",
+                    "restart node={} ops={} injected={injected} stopped={stopped} carried={}",
                     self.victim,
                     self.controller.failed_ops(),
+                    self.controller.carried_panics(),
                 ));
                 if injected == 0 {
-                    let (value, tasks) = started.expect("a start without a failure returns");
+                    let (value, mut tasks) = started.expect("a start without a failure returns");
+                    self.judge(&mut tasks);
                     return self.run_on(&parent, value, tasks);
                 }
                 assert!(
@@ -635,7 +666,7 @@ impl Faults {
                 let (node, parent) = node_task(context).await;
                 let started = start_victim(start(&parent)).await;
                 self.check_stray_panic();
-                let Some((value, mut tasks)) = started else {
+                let Some((value, tasks)) = started else {
                     self.stays_down(node, "start").await;
                     return Restarted::Down;
                 };
@@ -643,8 +674,12 @@ impl Faults {
                 if seams::take(seams::Plant::StopInWindow) {
                     self.plant_stop(&parent, false);
                 }
+                #[cfg(test)]
+                let tasks = seams::exit_in_window(&parent, tasks);
+                let mut tasks = tasks;
                 if self.await_stop(context, &mut tasks).await {
                     self.check_stray_panic();
+                    self.judge(&mut tasks);
                     self.stays_down(node, "window").await;
                     return Restarted::Down;
                 }
@@ -667,6 +702,10 @@ impl Faults {
     fn run_on<T>(&self, parent: &deterministic::Context, value: T, tasks: Tasks) -> Restarted<T> {
         #[cfg(test)]
         let tasks = seams::late_exit(parent, tasks);
+        #[cfg(test)]
+        if seams::take(seams::Plant::CarriedPanic) {
+            self.plant_carried(parent);
+        }
         *self.tasks.lock() = Some(tasks);
         Restarted::Up(value)
     }
@@ -681,8 +720,9 @@ impl Faults {
         self.stopped_now(tasks)
     }
 
-    /// Whether the victim stopped in its current incarnation: the hook
-    /// accepted a panic of it, or one of its `tasks` ended.
+    /// Whether the restarted victim stopped in its current incarnation: the
+    /// hook accepted a panic of one of its tasks, or one of its `tasks` ended.
+    /// A panic that only carries a delivered failure does not count.
     fn stopped_now(&self, tasks: &mut Tasks) -> bool {
         self.controller.accepted_panics() > 0 || tasks.finished()
     }
@@ -778,6 +818,32 @@ impl Faults {
         );
     }
 
+    /// Plants a failure delivered to a task of the victim under `parent` a
+    /// quarter window later, which keeps running, and a panic that carries the
+    /// failure in a task outside the victim, as a wrapper on a plain context
+    /// would.
+    #[cfg(test)]
+    fn plant_carried(&self, parent: &deterministic::Context) {
+        use commonware_runtime::Storage as _;
+        let controller = self.controller.clone();
+        let marshal = self.marshal.clone();
+        let wrapper = parent.child("planted_wrapper");
+        storage_io::wrap_context(parent.child("planted_owner"), &self.marshal).spawn(
+            move |context| async move {
+                context.sleep(STOP_WINDOW / 4).await;
+                controller.arm_once(Ops::SCAN, 100);
+                let error = context
+                    .scan(&marshal)
+                    .await
+                    .err()
+                    .expect("a planted failure");
+                wrapper.spawn(move |_| async move {
+                    panic!("a planted wrapper stop: {error}");
+                });
+            },
+        );
+    }
+
     /// Plants a live failure the victim swallows, for [`seams::Plant::SwallowLive`],
     /// and one it stops on late, for [`seams::Plant::LateLiveStop`].
     #[cfg(test)]
@@ -803,10 +869,26 @@ impl Faults {
     }
 }
 
-/// Whether the victim stopped: the hook accepted a panic of it, or one of the
-/// tasks of its running incarnation ended.
+/// Whether the running victim stopped on a live failure: the hook accepted a
+/// panic of one of its tasks, or of a task that carries a failure delivered to
+/// it (its Marshal application wrapper, which awaits the syncs of the writes
+/// the actor hands it), or one of the tasks of its running incarnation ended.
 fn stopped(controller: &StorageFaultController, tasks: &Mutex<Option<Tasks>>) -> bool {
-    controller.accepted_panics() > 0 || tasks.lock().as_mut().is_some_and(Tasks::finished)
+    controller.accepted_panics() > 0
+        || controller.carried_panics() > 0
+        || tasks.lock().as_mut().is_some_and(Tasks::finished)
+}
+
+/// The time up to which a crash at `crashed` may claim started syncs as
+/// finished, when a live failure was first seen at `first_failure`: two polls
+/// before it.
+fn claims_until(first_failure: Option<SystemTime>, crashed: SystemTime) -> SystemTime {
+    first_failure.map_or(crashed, |seen| {
+        crashed.min(
+            seen.checked_sub(STOP_POLL * 2)
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        )
+    })
 }
 
 /// The failure of an end of one of `tasks`, of node `victim`, without a panic
@@ -930,8 +1012,19 @@ pub(crate) mod seams {
         /// A victim restarted on a flipped Marshal blob stops half a window
         /// after it started.
         StopInWindow,
+        /// A storage-owning task of a victim restarted on a flipped Marshal
+        /// blob returns half a window after it started.
+        ExitInWindow,
+        /// The faulty restart's setup passes, and a failure delivered a
+        /// quarter window later stops only a task outside the victim.
+        CarriedAfterSetup,
+        /// A failure delivered to the restarted victim a quarter window after
+        /// it started stops only a task outside the victim.
+        CarriedPanic,
         /// The flip draws its blob from the voter journals only.
         FlipJournal,
+        /// The flip draws its blob from the Marshal partitions only.
+        FlipMarshal,
         /// A task outside the victim panics before the crash.
         StrayPanic,
     }
@@ -995,6 +1088,17 @@ pub(crate) mod seams {
         if take(Plant::LateExit) {
             tasks.push(parent.child("late_exit").spawn(|context| async move {
                 context.sleep(STOP_WINDOW).await;
+            }));
+        }
+        tasks
+    }
+
+    /// `tasks`, with a task under `parent` that returns half a window after it
+    /// starts when [`Plant::ExitInWindow`] is planted.
+    pub(super) fn exit_in_window(parent: &deterministic::Context, mut tasks: Tasks) -> Tasks {
+        if take(Plant::ExitInWindow) {
+            tasks.push(parent.child("exit_in_window").spawn(|context| async move {
+                context.sleep(STOP_WINDOW / 2).await;
             }));
         }
         tasks
@@ -1161,6 +1265,16 @@ mod tests {
         ] {
             assert!(judge(flipped, after).is_err(), "{name}");
         }
+    }
+
+    /// A crash claims started syncs up to its own time, and after a live
+    /// failure only up to two polls before the watch saw it.
+    #[test]
+    fn a_live_failure_bounds_the_syncs_a_crash_claims() {
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(claims_until(None, at(5000)), at(5000));
+        assert_eq!(claims_until(Some(at(3000)), at(5000)), at(2980));
+        assert_eq!(claims_until(Some(at(6000)), at(5000)), at(5000));
     }
 
     /// Every plan's controller fails scans of the victim's partitions but

@@ -813,6 +813,16 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
     }
 }
 
+/// The time of the victim's abort, now, up to which its crash claims the
+/// syncs it started as finished; a live storage failure bounds it
+/// ([`Faults::claims_until`]).
+fn crashed_at(faults: &Option<Faults>, context: &deterministic::Context) -> SystemTime {
+    let now = context.current();
+    faults
+        .as_ref()
+        .map_or(now, |faults| faults.claims_until(now))
+}
+
 /// Records the `incarnations` that node `idx` started after its crash in
 /// `restarts`, the first continuing its delivery log where the crash left it.
 pub(super) fn record_restarts(
@@ -1673,7 +1683,6 @@ where
             // their callers waiting, alive.
             drop(mailbox);
             schedule.cut(&context, &oracle, &participants).await;
-            let crashed_at = context.current();
             // The crashed node's counters go with its tasks.
             check_ingress(
                 &context,
@@ -1686,6 +1695,7 @@ where
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
+            let crashed_at = crashed_at(&faults, &context);
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
@@ -3110,7 +3120,7 @@ where
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
-            let crashed_at = context.current();
+            let crashed_at = crashed_at(&faults, &context);
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
@@ -4887,6 +4897,9 @@ mod tests {
                 )
             };
             super::storage_io::seams::plant(plant);
+            if plant == super::storage_io::seams::Plant::StopInWindow {
+                super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipMarshal);
+            }
             storage_run(stack, smoke_input(vec![0], 3), crash, plan)
         };
         let plans = super::storage_io::seams::plans();
@@ -4902,6 +4915,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A faulty restart whose setup passes and whose only stop is a task
+    /// outside the victim that carries a failure delivered to it, while every
+    /// storage-owning task keeps running, fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: restart failure swallowed")]
+    fn storage_io_rejects_a_carried_panic_as_a_restart_stop() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::CarriedAfterSetup);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
+    }
+
+    /// A panic outside the victim that carries a failure delivered to the
+    /// restarted victim does not excuse a later return of a storage-owning
+    /// task.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: unexpected exit")]
+    fn storage_io_rejects_a_late_exit_after_a_carried_panic() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::CarriedPanic);
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::LateExit);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    /// A storage-owning task of a victim restarted on a flipped Marshal blob
+    /// that returns inside the window fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: unexpected exit")]
+    fn storage_io_rejects_an_exit_in_the_corrupted_window() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipMarshal);
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::ExitInWindow);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[2]);
     }
 
     /// A panic outside the victim fails a run with a storage plan.
