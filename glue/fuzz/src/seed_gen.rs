@@ -17,13 +17,17 @@ use crate::{
         StatefulMultiEpochClogFuzzInput, StatefulMultiEpochFuzzInput, StatefulProbeFuzzInput,
         StatefulRestartsFuzzInput, StatefulRollbackDbFuzzInput, StatefulStateSyncFuzzInput,
         StatefulTwinsDbFuzzInput, StatefulTwinsFuzzInput, SyncControls,
-        framing::{MIN_TAPE_LEN, PLAN_SLOT_BYTES},
+        framing::{ConfigExtension, FramedInput, MIN_TAPE_LEN, PLAN_SLOT_BYTES},
         fuzz_stateful_cert_mock_multi_epoch, fuzz_stateful_cert_mock_restarts,
         fuzz_stateful_cert_mock_restarts_db, fuzz_stateful_cert_mock_restarts_db_clog,
         fuzz_stateful_cert_mock_rollback_db, fuzz_stateful_cert_mock_state_sync,
         fuzz_stateful_cert_mock_twins, fuzz_stateful_cert_mock_twins_coding,
         fuzz_stateful_cert_mock_twins_coding_db, fuzz_stateful_cert_mock_twins_db,
         fuzz_stateful_db_sync, fuzz_stateful_probe,
+        input::{
+            DbRestartsLayout, DbSyncLayout, ProbeHeaderExt, RestartsLayout, RollbackDbLayout,
+            StateSyncLayout, TwinsDbLayout, TwinsLayout,
+        },
     },
     transfers::{self, Block},
 };
@@ -33,7 +37,7 @@ use commonware_consensus_fuzz_core::{
     reach::decode_input,
     seed_gen::{
         CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
-        axes::joined, framed_tape, select, spread,
+        axes::joined, framed_tape, pick, select, spread,
     },
     slow::SlowPlan,
 };
@@ -56,14 +60,16 @@ fn term(i: usize) -> TermLength {
     TermLength::new(NZU32!(u32::try_from(1 + i % 4).expect("at most 4")))
 }
 
-/// The database of seed `i`: four seeds for each kind in turn.
+/// The database of seed `i`: each block of four seeds takes four kinds in
+/// turn, one kind further on than the block before, so the first nine seeds
+/// reach every kind and 24 seeds pair every kind with every [`term`].
 fn database(i: usize) -> DatabaseKind {
-    DatabaseKind::ALL[(i / 4) % DatabaseKind::ALL.len()]
+    DatabaseKind::ALL[(i + i / 4) % DatabaseKind::ALL.len()]
 }
 
-/// The pruning of seed `i`: none for every other seed, else varied controls.
-fn prune(i: usize) -> Option<PruneControls> {
-    (i % 2 == 1).then(|| {
+/// The pruning of seed `i`: none unless `some`, else controls varied by `i`.
+fn prune(some: bool, i: usize) -> Option<PruneControls> {
+    some.then(|| {
         let retained_marshal_blocks = byte(i / 2) % 7;
         PruneControls {
             maintenance_interval: 1 + byte(i / 3) % 8,
@@ -75,14 +81,17 @@ fn prune(i: usize) -> Option<PruneControls> {
 
 /// The Twins input of seed `i` with the tape `raw_bytes`: distinct case
 /// selectors, sustained and sampled cases, scripted prefixes of 1 to 16
-/// rounds and whole-run scripts, every fault lane armed and disarmed.
+/// rounds and whole-run scripts, every fault lane armed and disarmed. The
+/// sustained case, the prefix and the abstain lane step with periods 3, 7
+/// and 5, coprime with each other and with the term's 4, and the other lanes
+/// with blocks of 3, 4 and 5 seeds, so no two of them move in phase.
 fn twins(i: usize, raw_bytes: Vec<u8>) -> StatefulTwinsFuzzInput {
     let mut input = StatefulTwinsFuzzInput::decode(&[]);
     input.case_selector = u16::from(byte(i * 11) % 64);
-    input.sustained = (i / 2) % 2 == 1;
-    input.prefix = (i % 5 != 4).then(|| 1 + byte(i * 7) % 16);
-    input.faults.reject_verification = i % 2 == 0;
-    input.faults.abstain_verification = (i / 2) % 2 == 0;
+    input.sustained = i % 3 == 1;
+    input.prefix = (i % 7 != 6).then(|| 1 + byte(i * 7) % 16);
+    input.faults.reject_verification = (i / 4) % 2 == 0;
+    input.faults.abstain_verification = pick(&[true, false, false, true, false], i);
     input.faults.divergent_proposal = (i / 3) % 2 == 0;
     input.faults.decline_proposal = (i / 5) % 2 == 0;
     input.required_heights = 2 + byte(i) % 9;
@@ -104,9 +113,20 @@ fn framed(
         .collect()
 }
 
+/// The net-fault case of seed `i` of a clogged target: clogs unless `i` is a
+/// multiple of 5, and a heal at GST on three seeds of every seven. The periods
+/// 5 and 7 are coprime with the term's 4 and the pruning's 3 and 6, so the
+/// batch has unpruned seeds with clogs that heal at GST.
+fn net_case_of(i: usize) -> (bool, bool) {
+    (
+        i % 5 != 0,
+        pick(&[false, true, true, false, true, false, false], i),
+    )
+}
+
 /// The plan slot of seed `i` of a clogged target: all zero for every twelfth
-/// seed, else the first keyed slot whose plans reach the seed's case, clogs
-/// or none and a heal at GST or none in turn, as `decode` reads them.
+/// seed, else the first keyed slot whose plans reach the seed's case
+/// ([`net_case_of`]), as `decode` reads them.
 fn slot(
     name: &str,
     i: usize,
@@ -115,7 +135,7 @@ fn slot(
     if i % 12 == 0 {
         return [0; PLAN_SLOT_BYTES];
     }
-    let wanted = (i % 2 == 1, (i / 2) % 2 == 1);
+    let wanted = net_case_of(i);
     let mut slot = [0; PLAN_SLOT_BYTES];
     for candidate in 0..PLAN_CANDIDATES {
         let bytes = SeedRng::new(&format!("{name}/slot/{candidate}"), i).bytes(PLAN_SLOT_BYTES);
@@ -142,38 +162,35 @@ fn net_faults<I>(inner: I) -> NetFaults<I> {
     }
 }
 
-/// The restart input of seed `i` on a database.
+/// The restart input of seed `i` on a database: pruned on one seed of every
+/// three.
 fn db_restarts(i: usize, raw_bytes: Vec<u8>) -> StatefulDbRestartsFuzzInput {
     StatefulDbRestartsFuzzInput {
         database: database(i),
-        required_heights: 2 + byte(i * 5) % 9,
+        required_heights: 2 + byte(i * 5 % 9),
         term_length: term(i),
         restarts: 1 + byte(i / 2) % 3,
-        prune: prune(i),
+        prune: prune(i % 3 == 1, i),
         raw_bytes,
     }
 }
 
 fn db_restarts_clog_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
-    framed(
-        name,
-        count,
-        DB_RESTARTS_PREFIX + PLAN_SLOT_BYTES,
-        |i, tape| {
-            let input = net_faults(db_restarts(i, tape));
-            let slot = slot(name, i, |slot| {
-                net_case(&StatefulDbRestartsClogFuzzInput::decode(
-                    &input.encode_with_slot(slot),
-                ))
-            });
-            input.encode_with_slot(slot)
-        },
-    )
+    framed(name, count, DB_RESTARTS_CLOG_PREFIX, |i, tape| {
+        let input = net_faults(db_restarts(i, tape));
+        let slot = slot(name, i, |slot| {
+            net_case(&StatefulDbRestartsClogFuzzInput::decode(
+                &input.encode_with_slot(slot),
+            ))
+        });
+        input.encode_with_slot(slot)
+    })
 }
 
 /// The multi-epoch input of seed `i`: every epoch length, boundary count,
 /// term, restart count and post-boundary block count, with and without
-/// network faults.
+/// network faults (on six seeds of every ten), and pruned on blocks of three
+/// seeds, out of phase with [`net_case_of`].
 fn multi_epoch(i: usize, raw_bytes: Vec<u8>) -> StatefulMultiEpochFuzzInput {
     let epoch_length = 2 + byte(i) % 3;
     StatefulMultiEpochFuzzInput {
@@ -182,8 +199,8 @@ fn multi_epoch(i: usize, raw_bytes: Vec<u8>) -> StatefulMultiEpochFuzzInput {
         post_boundary_blocks: 1 + byte(i / 2) % epoch_length,
         term_length: term(i / 2),
         restarts: byte(i / 4) % 4,
-        prune: prune(i / 3),
-        network_faults: (i / 6) % 2 == 0,
+        prune: prune((i / 3) % 2 == 1, i / 3),
+        network_faults: pick(&[true, false, true, false, true], i / 2),
         raw_bytes,
     }
 }
@@ -200,14 +217,15 @@ fn multi_epoch_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
     })
 }
 
-/// Rollback seeds: four seeds for each database, each of the four with its
-/// own crash and confinement case, drawn from the first keyed tape whose plan
-/// reaches it.
+/// Rollback seeds: every database, and a crash on two seeds of every three
+/// and confinement on two of every five, each drawn from the first keyed tape
+/// whose plan reaches it; pruned on two seeds of every seven.
 fn rollback_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
     (0..count)
         .map(|i| {
-            let len = spread(i, count, MIN_SEED_BYTES..=CONSTRUCTED_MAX_BYTES) - ROLLBACK_PREFIX;
-            let wanted = (i % 2 == 1, (i / 2) % 2 == 1);
+            let min = MIN_SEED_BYTES.max(ROLLBACK_PREFIX + MIN_TAPE_LEN);
+            let len = spread(i, count, min..=CONSTRUCTED_MAX_BYTES) - ROLLBACK_PREFIX;
+            let wanted = (i % 3 != 0, pick(&[false, false, true, true, false], i));
             let mut tape = Vec::new();
             for candidate in 0..PLAN_CANDIDATES {
                 tape = SeedRng::new(&format!("{name}/tape/{candidate}"), i).bytes(len);
@@ -218,9 +236,9 @@ fn rollback_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
             }
             StatefulRollbackDbFuzzInput {
                 database: database(i),
-                required_heights: 2 + byte(i * 5) % 9,
+                required_heights: 2 + byte(i * 5 % 9),
                 term_length: term(i),
-                prune: prune(i / 2),
+                prune: prune(pick(&[false, true, false, false, true, false, false], i), i),
                 raw_bytes: tape,
             }
             .encode()
@@ -407,8 +425,9 @@ fn inspect_db_restarts(data: &[u8]) -> Result<SeedSummary, String> {
     Ok(db_restarts_summary(&input))
 }
 
-/// The axes of the plans of a net-fault input whose slot is `slot`.
-fn net_axes<I>(summary: SeedSummary, input: &NetFaults<I>, slot: &[u8]) -> SeedSummary {
+/// The axes of the plans of a net-fault input whose slot is `slot`, `None`
+/// for an input too short to hold one.
+fn net_axes<I>(summary: SeedSummary, input: &NetFaults<I>, slot: Option<&[u8]>) -> SeedSummary {
     let mut summary = summary.with([
         if input.clogs.clogs().is_empty() {
             "glue_clogs_none"
@@ -426,7 +445,7 @@ fn net_axes<I>(summary: SeedSummary, input: &NetFaults<I>, slot: &[u8]) -> SeedS
             "glue_heal_persistent"
         },
     ]);
-    if slot.iter().all(|byte| *byte == 0) {
+    if slot.is_some_and(|slot| slot.iter().all(|byte| *byte == 0)) {
         summary = summary.with(["glue_slot_zero"]);
     }
     summary
@@ -447,7 +466,7 @@ fn inspect_db_restarts_clog(data: &[u8]) -> Result<SeedSummary, String> {
     Ok(net_axes(
         summary,
         &input,
-        &data[DB_RESTARTS_PREFIX..DB_RESTARTS_PREFIX + PLAN_SLOT_BYTES],
+        data.get(StatefulDbRestartsClogFuzzInput::SLOT),
     ))
 }
 
@@ -515,18 +534,23 @@ fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
         .with_axis(restarts_axis(inner.restarts))
         .with_axis(format!("glue_epoch_length_{}", inner.epoch_length))
         .with_axis(format!("glue_boundaries_{}", inner.boundaries));
+    // The runner drops the plans of a run without network faults.
+    if !inner.network_faults {
+        return Ok(summary);
+    }
     Ok(net_axes(
         with_plans(summary, &input),
         &input,
-        &data[MULTI_EPOCH_PREFIX - PLAN_SLOT_BYTES..MULTI_EPOCH_PREFIX],
+        data.get(StatefulMultiEpochClogFuzzInput::SLOT),
     ))
 }
 
-/// Database-set seeds: three seeds for each shape, with every served height
-/// count and varied sync and peer controls.
+/// Database-set seeds: each block of eight seeds takes every shape, one
+/// further on than the block before, with every served height count and
+/// varied sync and peer controls.
 fn db_sync(i: usize, raw_bytes: Vec<u8>) -> StatefulDbSyncFuzzInput {
     StatefulDbSyncFuzzInput {
-        shape: SetShape::ALL[(i / 3) % SetShape::ALL.len()],
+        shape: SetShape::ALL[(i + i / 8) % SetShape::ALL.len()],
         served_heights: 1 + byte(i) % 8,
         extra_heights: byte(i * 5) % 7,
         post_heights: byte(i / 2) % 5,
@@ -588,7 +612,7 @@ fn inspect_probe(data: &[u8]) -> Result<SeedSummary, String> {
 fn transfers_summary(data: &[u8]) -> Option<SeedSummary> {
     let input: transfers::FuzzInput = decoded(data).ok()?;
     let mut summary = SeedSummary::new(
-        format!("{input:?}"),
+        format!("{:?} {:?}", input.accounts, input.blocks),
         data.to_vec(),
         [if input.accounts.is_empty() {
             "transfers_accounts_empty"
@@ -808,15 +832,19 @@ fn twins_db_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
     })
 }
 
-const TWINS_PREFIX: usize = 5;
-const TWINS_DB_PREFIX: usize = 6;
-const RESTARTS_PREFIX: usize = 4;
-const DB_RESTARTS_PREFIX: usize = 5;
-const ROLLBACK_PREFIX: usize = 4;
-const STATE_SYNC_PREFIX: usize = 6;
-const MULTI_EPOCH_PREFIX: usize = 4 + PLAN_SLOT_BYTES;
-const DB_SYNC_PREFIX: usize = 5;
-const PROBE_PREFIX: usize = 3;
+// The prefix of each framed input, from the layout its decoder reads: the
+// tape starts here.
+const TWINS_PREFIX: usize = FramedInput::<TwinsLayout>::PREFIX_LEN;
+const TWINS_DB_PREFIX: usize = FramedInput::<TwinsDbLayout>::PREFIX_LEN;
+const RESTARTS_PREFIX: usize = FramedInput::<RestartsLayout>::PREFIX_LEN;
+const DB_RESTARTS_PREFIX: usize = FramedInput::<DbRestartsLayout>::PREFIX_LEN;
+const ROLLBACK_PREFIX: usize = FramedInput::<RollbackDbLayout>::PREFIX_LEN;
+const STATE_SYNC_PREFIX: usize = FramedInput::<StateSyncLayout>::PREFIX_LEN;
+const DB_SYNC_PREFIX: usize = FramedInput::<DbSyncLayout>::PREFIX_LEN;
+const DB_RESTARTS_CLOG_PREFIX: usize = StatefulDbRestartsClogFuzzInput::PREFIX_LEN;
+const MULTI_EPOCH_PREFIX: usize = StatefulMultiEpochClogFuzzInput::PREFIX_LEN;
+// The probe header; the event count follows.
+const PROBE_PREFIX: usize = ProbeHeaderExt::LEN;
 
 /// Every Glue fuzz target.
 pub const TARGETS: [SeedTarget; 13] = [
@@ -833,7 +861,7 @@ pub const TARGETS: [SeedTarget; 13] = [
     constructed(
         "stateful_cert_mock_restarts_db_clog",
         "GlueDbRestartsClog",
-        DB_RESTARTS_PREFIX + PLAN_SLOT_BYTES,
+        DB_RESTARTS_CLOG_PREFIX,
         CONSTRUCTED_MAX_BYTES,
         DB_RESTARTS_CLOG_AXES,
         |count| db_restarts_clog_seeds("stateful_cert_mock_restarts_db_clog", count),
@@ -870,10 +898,10 @@ pub const TARGETS: [SeedTarget; 13] = [
                 RESTARTS_PREFIX,
                 |i, tape| {
                     StatefulRestartsFuzzInput {
-                        required_heights: 2 + byte(i * 5) % 11,
+                        required_heights: 2 + byte(i * 5 % 9),
                         term_length: term(i),
-                        restarts: 1 + byte(i / 2) % 3,
-                        prune: prune(i / 3),
+                        restarts: pick(&[1, 2, 3, 2, 3], i),
+                        prune: prune((i / 3) % 2 == 1, i / 3),
                         raw_bytes: tape,
                     }
                     .encode()
@@ -906,13 +934,13 @@ pub const TARGETS: [SeedTarget; 13] = [
                 STATE_SYNC_PREFIX,
                 |i, tape| {
                     StatefulStateSyncFuzzInput {
-                        required_heights: 2 + byte(i * 5) % 9,
+                        required_heights: 2 + byte(i * 5 % 9),
                         term_length: term(i),
                         join_after: 1 + byte(i / 2) % 6,
                         sync_batch: NZU64!(1 + u64::from(byte(i * 3) % 16)),
                         joiner_crash: (i % 3 != 0).then(|| byte(i * 7) % 41),
                         restarts: byte(i / 4) % 4,
-                        prune: prune(i / 2),
+                        prune: prune(i % 5 == 3, i),
                         raw_bytes: tape,
                     }
                     .encode()
@@ -1013,7 +1041,7 @@ pub const TARGETS: [SeedTarget; 13] = [
 mod tests {
     use super::*;
     use commonware_consensus_fuzz_core::seed_gen::{
-        DEFAULT_COUNT, Verify, check_batch, fuzz_target_names,
+        BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
     };
     use std::{collections::BTreeSet, path::PathBuf};
 
@@ -1044,7 +1072,8 @@ mod tests {
         }
     }
 
-    /// The prefix lengths match the inputs' own encoders.
+    /// The prefix lengths match the inputs' own encoders, and a clogged
+    /// input's encoder writes its slot where the inspectors read it.
     #[test]
     fn seed_gen_prefixes_match_the_encoders() {
         let empty = |encoded: Vec<u8>| encoded.len();
@@ -1073,36 +1102,47 @@ mod tests {
             STATE_SYNC_PREFIX
         );
         assert_eq!(
-            empty(StatefulMultiEpochFuzzInput::decode(&[]).encode()) + PLAN_SLOT_BYTES,
-            MULTI_EPOCH_PREFIX
-        );
-        assert_eq!(
             empty(StatefulDbSyncFuzzInput::decode(&[]).encode()),
             DB_SYNC_PREFIX
         );
+        // The probe header, then an event count of zero.
+        assert_eq!(
+            empty(StatefulProbeFuzzInput::decode(&[]).encode()),
+            PROBE_PREFIX + 1
+        );
+        let slot = [0xa5; PLAN_SLOT_BYTES];
+        let encoded = StatefulDbRestartsClogFuzzInput::decode(&[]).encode_with_slot(slot);
+        assert_eq!(encoded.len(), DB_RESTARTS_CLOG_PREFIX);
+        assert_eq!(encoded[StatefulDbRestartsClogFuzzInput::SLOT], slot);
+        let encoded = StatefulMultiEpochClogFuzzInput::decode(&[]).encode_with_slot(slot);
+        assert_eq!(encoded.len(), MULTI_EPOCH_PREFIX);
+        assert_eq!(encoded[StatefulMultiEpochClogFuzzInput::SLOT], slot);
     }
 
-    /// Every batch decodes to distinct parameters and raw bytes, lies in the
-    /// size bounds and reaches every required axis: every database on the
-    /// database targets, every set shape, temporary and persistent net faults
-    /// and every transfers block kind among them.
+    /// Every batch of every upload size, and the largest batch, decodes to
+    /// distinct parameters and raw bytes, lies in the size bounds and reaches
+    /// every required axis: every database on the database targets, every set
+    /// shape, temporary and persistent net faults and every transfers block
+    /// kind among them.
     #[test]
     fn seed_gen_batches_pass_the_decode_checks() {
-        for target in &TARGETS {
-            let seeds = (target.generate)(DEFAULT_COUNT);
-            assert_eq!(seeds.len(), DEFAULT_COUNT, "{}", target.name);
-            let report = check_batch(target, &seeds, Verify::Decode);
-            assert!(report.passed(), "{}: {:?}", target.name, report.failures);
-            assert_eq!(report.unique_params, DEFAULT_COUNT, "{}", target.name);
-            assert_eq!(report.unique_raw_bytes, DEFAULT_COUNT, "{}", target.name);
-            assert!(report.missing_axes.is_empty(), "{}", target.name);
-            for seed in &seeds {
-                assert!(
-                    (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
-                    "{}",
-                    target.name
-                );
-                assert!(seed.len() >= target.shortest(), "{}", target.name);
+        for count in BATCH_COUNTS.chain([MAX_COUNT]) {
+            for target in &TARGETS {
+                let name = format!("{} at {count}", target.name);
+                let seeds = (target.generate)(count);
+                assert_eq!(seeds.len(), count, "{name}");
+                let report = check_batch(target, &seeds, Verify::Decode);
+                assert!(report.passed(), "{name}: {:?}", report.failures);
+                assert_eq!(report.unique_params, count, "{name}");
+                assert_eq!(report.unique_raw_bytes, count, "{name}");
+                assert!(report.missing_axes.is_empty(), "{name}");
+                for seed in &seeds {
+                    assert!(
+                        (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
+                        "{name}"
+                    );
+                    assert!(seed.len() >= target.shortest(), "{name}");
+                }
             }
         }
         for (name, required) in [
@@ -1136,6 +1176,51 @@ mod tests {
                 .collect();
             for axis in required {
                 assert!(reached.contains(*axis), "{name} misses {axis}");
+            }
+        }
+    }
+
+    /// The smallest upload batch crosses the fields that move independently:
+    /// an unpruned seed whose clogs heal at GST on both clogged targets (with
+    /// network faults on the multi-epoch one), and every sustained and abstain
+    /// pair of the Twins lanes.
+    #[test]
+    fn seed_gen_batches_cross_their_fields() {
+        let count = *BATCH_COUNTS.start();
+        let seeds = |name: &str| (target(name).generate)(count);
+        assert!(
+            seeds("stateful_cert_mock_restarts_db_clog")
+                .iter()
+                .map(|seed| StatefulDbRestartsClogFuzzInput::decode(seed))
+                .any(|input| input.inner.prune.is_none()
+                    && !input.clogs.clogs().is_empty()
+                    && input.heal_at_gst)
+        );
+        assert!(
+            seeds("stateful_cert_mock_multi_epoch")
+                .iter()
+                .map(|seed| StatefulMultiEpochClogFuzzInput::decode(seed))
+                .any(|input| input.inner.network_faults
+                    && input.inner.prune.is_none()
+                    && !input.clogs.clogs().is_empty()
+                    && input.heal_at_gst)
+        );
+        let pairs: BTreeSet<(bool, bool)> = seeds("stateful_cert_mock_twins")
+            .iter()
+            .map(|seed| StatefulTwinsFuzzInput::decode(seed))
+            .map(|input| (input.sustained, input.faults.abstain_verification))
+            .collect();
+        assert_eq!(pairs.len(), 4, "{pairs:?}");
+    }
+
+    /// An inspector returns for an input of any length, even one too short to
+    /// hold its prefix or plan slot.
+    #[test]
+    fn seed_gen_inspectors_take_short_inputs() {
+        for target in &TARGETS {
+            for len in [0, 1, 4, 5, 16, 20, 21] {
+                let _ = (target.inspect)(&vec![0; len]);
+                let _ = (target.inspect)(&vec![0xff; len]);
             }
         }
     }
