@@ -68,6 +68,7 @@ mod runner;
 mod scenario;
 #[cfg(any(feature = "mocks", test))]
 pub mod seed_gen;
+pub(crate) mod storage_io;
 pub(crate) mod trace_oracle;
 mod trusted;
 pub mod twins;

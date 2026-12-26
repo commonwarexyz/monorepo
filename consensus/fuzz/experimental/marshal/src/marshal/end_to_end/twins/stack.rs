@@ -50,7 +50,8 @@ use commonware_consensus_fuzz_core::{
     reach, rollback,
     simplex::Simplex,
     sizes, slow, state_bounds,
-    yielding_sync::{self, YieldingSyncContext},
+    storage_io::{self, StorageFaultContext},
+    yielding_sync::YieldingSyncContext,
 };
 use commonware_cryptography::{
     Digest, Digested, Hasher as _, Sha256,
@@ -384,8 +385,10 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> TwinsMarshal<P, A> for SelectedMarshal
 }
 
 /// The runtime of every storage-owning part of a node: its durability operations
-/// wait [`yielding_sync::turns`] turns, zero outside a crash run.
-type StorageContext = YieldingSyncContext<deterministic::Context>;
+/// wait [`commonware_consensus_fuzz_core::yielding_sync::turns`] turns, zero
+/// outside a crash run, and the crash
+/// victim's fail as its storage plan says ([`storage_io::wrap_context`]).
+type StorageContext = StorageFaultContext<YieldingSyncContext<deterministic::Context>>;
 /// The marshal's finalization store, recording its writes into a
 /// [`FinalizedLog`].
 type Finalizations<P> = LoggedCertificates<
@@ -423,7 +426,8 @@ pub struct Validator<P: Simplex> {
 }
 
 impl<P: Simplex> Validator<P> {
-    pub(crate) fn start(&mut self, reporter: impl Reporter<Activity = Update<B<P>>>) {
+    /// Starts the marshal actor; returns its task.
+    pub(crate) fn start(&mut self, reporter: impl Reporter<Activity = Update<B<P>>>) -> Handle<()> {
         let actor = self
             .actor
             .take()
@@ -436,7 +440,7 @@ impl<P: Simplex> Validator<P> {
             reporter,
             PressureBuffer::new(self.buffer.clone(), self.pressure.clone()),
             resolver,
-        );
+        )
     }
 
     /// Removes the installed resolver so a caller can wrap it (for example in an
@@ -630,7 +634,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         max_repair: sizes::max_repair(NZUsize!(10)),
         max_pending_acks,
         block_codec_config: (),
-        partition_prefix: format!("validator-{validator}"),
+        partition_prefix: super::super::storage_io::marshal_prefix(&validator),
         prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
         replay_buffer: NZUsize!(1024),
         key_write_buffer: NZUsize!(1024),
@@ -702,9 +706,9 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     broadcast_engine.start((broadcast_sender, broadcast_receiver));
 
     let finalizations_by_height = immutable::Archive::init(
-        YieldingSyncContext::new(
+        storage_io::wrap_context(
             context.child("finalizations_by_height"),
-            yielding_sync::turns(),
+            &config.partition_prefix,
         ),
         immutable::Config {
             metadata_partition: format!(
@@ -744,7 +748,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .await
     .expect("failed to initialize finalizations by height archive");
     let finalized_blocks = immutable::Archive::init(
-        YieldingSyncContext::new(context.child("finalized_blocks"), yielding_sync::turns()),
+        storage_io::wrap_context(context.child("finalized_blocks"), &config.partition_prefix),
         immutable::Config {
             metadata_partition: format!("{}-finalized-blocks-metadata", config.partition_prefix),
             freezer_table_partition: format!(
@@ -778,7 +782,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .expect("failed to initialize finalized blocks archive");
 
     let (actor, mailbox, floor) = Actor::init(
-        YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
+        storage_io::wrap_context(context.child("actor"), &config.partition_prefix),
         log.certificates(finalizations_by_height, provider),
         log.blocks(finalized_blocks),
         config,
@@ -953,7 +957,7 @@ where
 {
     let settings = EngineSettings::from_knobs(knobs);
     let engine = Engine::new(
-        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
+        storage_io::wrap_context(context.child("engine"), &partition),
         config::Config {
             blocker,
             scheme,

@@ -48,7 +48,7 @@ pub const MAX_DOWN: Duration = Duration::from_secs(3);
 pub const MAX_ACK_DELAY: Duration = Duration::from_secs(2);
 
 /// The least time from the latest restart to GST.
-const MIN_CUT_AFTER_RESTART: Duration = Duration::from_secs(2);
+pub(crate) const MIN_CUT_AFTER_RESTART: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
     MAX_START.as_millis()

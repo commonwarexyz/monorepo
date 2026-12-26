@@ -96,6 +96,7 @@ use super::{
     modes, poison_tape,
     ring::{NoWorkload, StandardWorkload},
     rollback::{self, Schedule},
+    storage_io::{self, Faults, Restarted, Tasks},
     trace_oracle::{self, TraceProfile},
     trusted::{self, CodingActor, CodingReads, StandardActor, StandardReads},
     twins::{
@@ -149,6 +150,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     sizes, slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
+    try_journaled_votes, try_journaled_votes_with_digest,
     utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
 };
@@ -811,6 +813,38 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
     }
 }
 
+/// The time of the victim's abort, now, up to which its crash claims the
+/// syncs it started as finished; a live storage failure bounds it
+/// ([`Faults::claims_until`]).
+fn crashed_at(faults: &Option<Faults>, context: &deterministic::Context) -> SystemTime {
+    let now = context.current();
+    faults
+        .as_ref()
+        .map_or(now, |faults| faults.claims_until(now))
+}
+
+/// Records the `incarnations` that node `idx` started after its crash in
+/// `restarts`, the first continuing its delivery log where the crash left it.
+pub(super) fn record_restarts(
+    #[cfg_attr(not(test), allow(unused_variables))] context: &deterministic::Context,
+    idx: usize,
+    incarnations: Vec<Restart>,
+    restarts: &mut Vec<(usize, Vec<Restart>)>,
+) {
+    if incarnations.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    for restart in &incarnations {
+        seams::push(seams::Event::Restarted(
+            context.current().epoch(),
+            idx,
+            *restart,
+        ));
+    }
+    restarts.push((idx, incarnations));
+}
+
 /// Applies a planted [`seams::CrashPlant::UnjournaledVote`] to what a crash victim
 /// reported: its last own notarize vote again, a thousand views later.
 #[cfg(test)]
@@ -1119,8 +1153,11 @@ where
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     let rng = FuzzRng::new(input.raw_bytes.clone());
+    // A crash run takes a storage plan; one that is not off catches task panics.
+    let _storage_io = storage_io::arm(&input.raw_bytes);
     let cfg = deterministic::Config::new()
         .with_rng(rng)
+        .with_catch_panics(!storage_io::armed().is_mild())
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
@@ -1242,6 +1279,14 @@ where
             gray.is_some() || rollback,
             "harness bug: the tracing profile disagrees with the armed plans"
         );
+        // The storage plan of the crash victim, in force before it is built.
+        let mut faults = crash.and_then(|plan| {
+            Faults::start(
+                plan.victim,
+                storage_io::standard_prefixes(&participants[plan.victim], plan.victim),
+                &input.raw_bytes,
+            )
+        });
 
         // Pre-GST network fault held for the bounded fault phase, applied via
         // the simulated-network topology (not byzzfuzz interceptors).
@@ -1411,7 +1456,7 @@ where
                 application.clone(),
                 node.mailbox.clone(),
             );
-            node.start(application);
+            let actor = node.start(application);
             let observed = ObservedMarshal {
                 validator: idx,
                 probe_input: probe_input.clone(),
@@ -1435,7 +1480,7 @@ where
             );
             let (vote_sender, vote_receiver) = vote;
             let (certificate_sender, certificate_receiver) = certificate;
-            drop(start_engine_with::<P, _, _, _, _>(
+            let engine = start_engine_with::<P, _, _, _, _>(
                 validator_ctx,
                 tap_blocker(tap, oracle.control(validator.clone())),
                 scheme,
@@ -1444,7 +1489,7 @@ where
                 builder.clone(),
                 reporter,
                 Floor::Genesis(genesis_commitment),
-                format!("marshal-liveness-{idx}"),
+                storage_io::standard_journal(idx),
                 config.forwarding,
                 &config.knobs,
                 (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
@@ -1453,8 +1498,13 @@ where
                     gate(tap, certificate_receiver, Channel::Certificate),
                 ),
                 resolver,
-            ));
-            (node.application, node.dispatch_from, node.mailbox)
+            );
+            (
+                node.application,
+                node.dispatch_from,
+                node.mailbox,
+                Tasks::new([actor, engine]),
+            )
         };
 
         // The crashed node, once built: its task, its sink and its header check.
@@ -1555,7 +1605,7 @@ where
                             Arc::new(Mutex::new(ReportedArtifacts::default())),
                         )
                     });
-                    let (application, _, mailbox) = start_honest(
+                    let (application, _, mailbox, tasks) = start_honest(
                         &mut oracle,
                         &parent,
                         idx,
@@ -1567,6 +1617,9 @@ where
                         Some((signer, reported.clone())),
                     )
                     .await;
+                    if let Some(faults) = &faults {
+                        faults.started(&context, tasks);
+                    }
                     crashed = Some((
                         node,
                         application.clone(),
@@ -1630,7 +1683,6 @@ where
             // their callers waiting, alive.
             drop(mailbox);
             schedule.cut(&context, &oracle, &participants).await;
-            let crashed_at = context.current();
             // The crashed node's counters go with its tasks.
             check_ingress(
                 &context,
@@ -1638,6 +1690,12 @@ where
                 &honest_keys::<P>(&participants, &honest_apps),
                 Sample::Optional,
             );
+            #[cfg(test)]
+            storage_io::seams::stray_panic(&context).await;
+            if let Some(faults) = &faults {
+                faults.before_crash(&context).await;
+            }
+            let crashed_at = crashed_at(&faults, &context);
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
@@ -1646,7 +1704,7 @@ where
             let journaled = journaled_votes::<P>(
                 context.child("crash"),
                 &schemes[idx],
-                &format!("marshal-liveness-{idx}"),
+                &storage_io::standard_journal(idx),
                 0,
             )
             .await;
@@ -1656,42 +1714,94 @@ where
             plant_reported(&reported, plant);
             check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
+            if let Some(faults) = faults.as_mut() {
+                let journal = storage_io::standard_journal(idx);
+                faults
+                    .flip(&context, async |partition, read| {
+                        if partition != journal {
+                            return None;
+                        }
+                        let records = try_journaled_votes::<P>(
+                            context.child("storage_io"),
+                            &schemes[idx],
+                            partition,
+                            read,
+                        )
+                        .await;
+                        Some(records.map_err(|error| format!("{error:?}")))
+                    })
+                    .await;
+            }
             crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
             let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
-            let (_node, parent) = node_task(&context).await;
-            let channels =
-                register_engine_networks::<P>(&context, &oracle, participants[idx].clone()).await;
-            let at = application.delivered().len();
-            let (_, from, mailbox) = start_honest(
-                &mut oracle,
-                &parent,
-                idx,
-                channels,
-                None,
-                Some(application),
-                header_mismatch,
-                Duration::ZERO,
-                None,
-            )
-            .await;
-            crashed.check(idx, from, &mailbox, &stack_label).await;
-            drop(mailbox);
-            #[cfg(test)]
-            seams::push(seams::Event::Restarted(
-                context.current().epoch(),
-                idx,
-                Restart { at, from },
-            ));
-            restarts.push((idx, vec![Restart { at, from }]));
-            fault_budget::healed(idx, Fault::Crashed);
+            // Every incarnation that starts, also one that a storage plan
+            // stops again, continues the delivery log.
+            let mut incarnations = Vec::new();
+            let mut start = async |parent: &deterministic::Context| {
+                let at = application.delivered().len();
+                let channels =
+                    register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
+                        .await;
+                let (_, from, mailbox, tasks) = start_honest(
+                    &mut oracle,
+                    parent,
+                    idx,
+                    channels,
+                    None,
+                    Some(application.clone()),
+                    header_mismatch.clone(),
+                    Duration::ZERO,
+                    None,
+                )
+                .await;
+                incarnations.push(Restart { at, from });
+                ((from, mailbox), tasks)
+            };
+            let restarted = match faults.as_ref() {
+                Some(faults) if faults.down() => Restarted::Down,
+                Some(faults) => faults.restart(&context, start).await,
+                None => {
+                    let (_node, parent) = node_task(&context).await;
+                    Restarted::Up(start(&parent).await.0)
+                }
+            };
+            if let Restarted::Up((_, mailbox)) = restarted {
+                if faults.as_ref().is_none_or(Faults::checks_restart) {
+                    crashed
+                        .check(idx, incarnations[0].from, &mailbox, &stack_label)
+                        .await;
+                }
+                drop(mailbox);
+                fault_budget::healed(idx, Fault::Crashed);
+            }
+            record_restarts(&context, idx, incarnations, &mut restarts);
+            if let Some(faults) = &faults {
+                faults.check();
+            }
             schedule
                 .heal(&context, &oracle, &honest_apps, &stack_label)
                 .await;
         }
+        // A flip that changed the victim's storage checks safety only.
+        let liveness = match &faults {
+            Some(faults) if faults.safety_only() => {
+                faults.enter_safety_only();
+                Liveness::SafetyOnly
+            }
+            _ => liveness,
+        };
+        // The victim, when it stays down to the end.
+        let down = || {
+            faults
+                .as_ref()
+                .filter(|faults| faults.down())
+                .and(crash)
+                .map(|plan| plan.victim)
+        };
         // A rollback that keeps its leader apart takes its steps without a crash.
         if let Some(schedule) = schedule.as_mut().filter(|schedule| schedule.apart()) {
             schedule
@@ -1703,6 +1813,10 @@ where
         let finish = async |honest_apps: HonestApps<P>| {
             #[cfg(test)]
             seams::push(seams::Event::CheckAllBlocks);
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
+            }
 
             workload.check_end();
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
@@ -1722,10 +1836,15 @@ where
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
             let state = context.auditor().state();
+            let up: HonestApps<P> = honest_apps
+                .iter()
+                .filter(|(idx, _)| down() != Some(*idx))
+                .cloned()
+                .collect();
             check_ingress(
                 &context,
                 "public_key",
-                &honest_keys::<P>(&participants, &honest_apps),
+                &honest_keys::<P>(&participants, &up),
                 channel_cut::end_sample(),
             );
             (state, context.current().epoch(), honest_apps)
@@ -2463,8 +2582,11 @@ where
     let claims_rng = extended.as_ref().map(ExtendedPoison::rng);
 
     let rng = FuzzRng::new(input.raw_bytes.clone());
+    // A crash run takes a storage plan; one that is not off catches task panics.
+    let _storage_io = storage_io::arm(&input.raw_bytes);
     let cfg = deterministic::Config::new()
         .with_rng(rng)
+        .with_catch_panics(!storage_io::armed().is_mild())
         .with_timeout(rollback::runtime_timeout());
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
@@ -2560,6 +2682,14 @@ where
             gray.is_some() || rollback,
             "harness bug: the tracing profile disagrees with the armed plans"
         );
+        // The storage plan of the crash victim, in force before it is built.
+        let mut faults = crash.and_then(|plan| {
+            Faults::start(
+                plan.victim,
+                storage_io::coding_prefixes(&participants[plan.victim]),
+                &input.raw_bytes,
+            )
+        });
 
         // A continuation applies the partition at its release; a crash run holds its
         // plan's cut, from the end of its lead-in.
@@ -2678,6 +2808,7 @@ where
                     node.dispatch_from,
                     node.mailbox.clone(),
                 );
+                let [actor, shard_engine] = node.tasks;
 
                 let config = settings.node(idx, input.term_length, base);
                 let application = DigestLookups::<P, _>::new(
@@ -2715,7 +2846,7 @@ where
                 let (vote_sender, vote_receiver) = vote;
                 let (certificate_sender, certificate_receiver) = certificate;
                 let (resolver_sender, resolver_receiver) = resolver;
-                drop(start_engine_coding_with_networks::<P, _, _, _, _>(
+                let engine = start_engine_coding_with_networks::<P, _, _, _, _>(
                     validator_ctx,
                     tap_blocker(tap, oracle.control(validator.clone())),
                     validator.clone(),
@@ -2739,8 +2870,14 @@ where
                         resolver_sender,
                         gate(tap, resolver_receiver, Channel::Resolver),
                     ),
-                ));
-                built
+                );
+                (
+                    built.0,
+                    built.1,
+                    built.2,
+                    built.3,
+                    Tasks::new([actor, shard_engine, engine]),
+                )
             };
 
         // The crashed node, once built: its task, its sink and its header check.
@@ -2826,7 +2963,7 @@ where
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
             let channels =
                 register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
-            let (application, shards, _, _) =
+            let (application, shards) =
                 match schedule.as_ref().filter(|schedule| schedule.crashes(idx)) {
                     Some(schedule) => {
                         let (node, parent) = node_task(&context).await;
@@ -2837,7 +2974,7 @@ where
                                 Arc::new(Mutex::new(ReportedArtifacts::default())),
                             )
                         });
-                        let built = start_honest(
+                        let (application, shards, _, mailbox, tasks) = start_honest(
                             &mut oracle,
                             &parent,
                             idx,
@@ -2849,17 +2986,20 @@ where
                             Some((signer, reported.clone())),
                         )
                         .await;
+                        if let Some(faults) = &faults {
+                            faults.started(&context, tasks);
+                        }
                         crashed = Some((
                             node,
-                            built.0.clone(),
+                            application.clone(),
                             header_mismatch,
-                            built.3.clone(),
+                            mailbox,
                             reported,
                         ));
-                        built
+                        (application, shards)
                     }
                     _ => {
-                        start_honest(
+                        let built = start_honest(
                             &mut oracle,
                             &context,
                             idx,
@@ -2870,7 +3010,8 @@ where
                             ack_delay,
                             schedule.as_ref().and_then(|schedule| schedule.record(idx)),
                         )
-                        .await
+                        .await;
+                        (built.0, built.1)
                     }
                 };
             honest_apps.push((idx, application));
@@ -2974,7 +3115,12 @@ where
                 honest,
                 coding_disrupter::check_no_dropped_shards_so_far,
             );
-            let crashed_at = context.current();
+            #[cfg(test)]
+            storage_io::seams::stray_panic(&context).await;
+            if let Some(faults) = &faults {
+                faults.before_crash(&context).await;
+            }
+            let crashed_at = crashed_at(&faults, &context);
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
@@ -2983,7 +3129,7 @@ where
             let journaled = journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
                 context.child("crash"),
                 &schemes[idx],
-                &format!("engine-{}", participants[idx]),
+                &storage_io::coding_journal(&participants[idx]),
                 0,
             )
             .await;
@@ -2993,46 +3139,99 @@ where
             plant_reported(&reported, plant);
             check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
+            if let Some(faults) = faults.as_mut() {
+                let journal = storage_io::coding_journal(&participants[idx]);
+                faults
+                    .flip(&context, async |partition, read| {
+                        if partition != journal {
+                            return None;
+                        }
+                        let records =
+                            try_journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
+                                context.child("storage_io"),
+                                &schemes[idx],
+                                partition,
+                                read,
+                            )
+                            .await;
+                        Some(records.map_err(|error| format!("{error:?}")))
+                    })
+                    .await;
+            }
             crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
             let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
-            let (_node, parent) = node_task(&context).await;
-            let channels =
-                register_engine_networks::<P>(&context, &oracle, participants[idx].clone()).await;
-            let at = application.delivered().len();
-            let (_, shards, from, mailbox) = start_honest(
-                &mut oracle,
-                &parent,
-                idx,
-                channels,
-                None,
-                Some(application),
-                header_mismatch,
-                Duration::ZERO,
-                None,
-            )
-            .await;
-            crashed.check(idx, from, &mailbox, &stack_label).await;
-            drop(mailbox);
-            // The new shard engine starts with an empty cache, so RB-2 judges it
-            // only on votes logged from now on.
-            let first_vote = leader_log.lock().finalized.len();
-            held.lock().install(idx, shards, first_vote);
-            #[cfg(test)]
-            seams::push(seams::Event::Restarted(
-                context.current().epoch(),
-                idx,
-                Restart { at, from },
-            ));
-            restarts.push((idx, vec![Restart { at, from }]));
-            fault_budget::healed(idx, Fault::Crashed);
+            // Every incarnation that starts, also one that a storage plan
+            // stops again, continues the delivery log.
+            let mut incarnations = Vec::new();
+            let mut start = async |parent: &deterministic::Context| {
+                let at = application.delivered().len();
+                let channels =
+                    register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
+                        .await;
+                let (_, shards, from, mailbox, tasks) = start_honest(
+                    &mut oracle,
+                    parent,
+                    idx,
+                    channels,
+                    None,
+                    Some(application.clone()),
+                    header_mismatch.clone(),
+                    Duration::ZERO,
+                    None,
+                )
+                .await;
+                incarnations.push(Restart { at, from });
+                ((shards, from, mailbox), tasks)
+            };
+            let restarted = match faults.as_ref() {
+                Some(faults) if faults.down() => Restarted::Down,
+                Some(faults) => faults.restart(&context, start).await,
+                None => {
+                    let (_node, parent) = node_task(&context).await;
+                    Restarted::Up(start(&parent).await.0)
+                }
+            };
+            if let Restarted::Up((shards, _, mailbox)) = restarted {
+                if faults.as_ref().is_none_or(Faults::checks_restart) {
+                    crashed
+                        .check(idx, incarnations[0].from, &mailbox, &stack_label)
+                        .await;
+                }
+                drop(mailbox);
+                // The new shard engine starts with an empty cache, so RB-2 judges it
+                // only on votes logged from now on.
+                let first_vote = leader_log.lock().finalized.len();
+                held.lock().install(idx, shards, first_vote);
+                fault_budget::healed(idx, Fault::Crashed);
+            }
+            record_restarts(&context, idx, incarnations, &mut restarts);
+            if let Some(faults) = &faults {
+                faults.check();
+            }
             schedule
                 .heal(&context, &oracle, &honest_apps, &stack_label)
                 .await;
         }
+        // A flip that changed the victim's storage checks safety only.
+        let liveness = match &faults {
+            Some(faults) if faults.safety_only() => {
+                faults.enter_safety_only();
+                Liveness::SafetyOnly
+            }
+            _ => liveness,
+        };
+        // The victim, when it stays down to the end.
+        let down = || {
+            faults
+                .as_ref()
+                .filter(|faults| faults.down())
+                .and(crash)
+                .map(|plan| plan.victim)
+        };
         // A rollback that keeps its leader apart takes its steps without a crash.
         if let Some(schedule) = schedule.as_mut().filter(|schedule| schedule.apart()) {
             schedule
@@ -3042,6 +3241,10 @@ where
 
         // The end-of-run checks of every branch below.
         let finish = async |honest_apps: Vec<(usize, Application<CodingB<P>>)>| {
+            if let Some(faults) = &faults {
+                faults.settle().await;
+                faults.check();
+            }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check_all_blocks(
                 &honest_apps,
@@ -3067,6 +3270,12 @@ where
                     }
                 }
             }
+            // The victim may have stopped while the oracle answered: settle it
+            // before reading which shard engines are left.
+            if let Some(faults) = &faults {
+                faults.settle().await;
+                faults.check();
+            }
             // A metrics read is an auditor event, so the cache checks run after the
             // last read of the run's state.
             let state = context.auditor().state();
@@ -3083,12 +3292,31 @@ where
             } else {
                 coding_disrupter::check_no_dropped_shards
             };
-            check_shard_engines(&context, honest, no_dropped_shards);
+            // A victim that stays down has no shard engine left.
+            let down = down();
+            check_shard_engines(
+                &context,
+                honest - usize::from(down.is_some()),
+                no_dropped_shards,
+            );
 
             let log = leader_log.lock().clone();
             let installed = held.lock().installed();
-            for engine in &installed {
+            #[cfg(test)]
+            super::storage_io::seams::stray_panic_for(
+                &context,
+                super::storage_io::seams::Plant::StrayInEndChecks,
+            )
+            .await;
+            for engine in installed.iter().filter(|engine| down != Some(engine.node)) {
                 check_eviction::<P>(&context, engine, &log).await;
+            }
+            // A task that fails while the shard engines answer is judged here.
+            // A victim that stops during the reads answers no more of them, so
+            // no forged block reads as cached after its stop.
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
             }
 
             CodingRun {
@@ -3167,6 +3395,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock,
         hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
+        storage_io::StorageIoPlan,
         strategy::StrategyChoice,
         utils::Partition,
     };
@@ -3426,9 +3655,9 @@ mod tests {
         fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
     }
 
-    /// Runs the disrupter on `input` with `crash` armed, over the inline wrapper
-    /// when `inline`, else the deferred one, and returns the honest sinks, the
-    /// run's end and its restart events.
+    /// Runs the disrupter on `input` with `crash` armed and no storage plan,
+    /// over the inline wrapper when `inline`, else the deferred one, and
+    /// returns the honest sinks, the run's end and its restart events.
     fn crash_run(
         inline: bool,
         input: MarshalDisrupterInput,
@@ -3438,6 +3667,7 @@ mod tests {
         Duration,
         Vec<seams::Event>,
     ) {
+        let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
         seams::reset();
         let (_, end, honest) = Crashed {
             inner: input,
@@ -3736,8 +3966,9 @@ mod tests {
     }
 
     /// The run of [`restarted_node_catches_up_after_gst`] with `plant` planted
-    /// into its crash.
+    /// into its crash, without a storage plan.
     fn planted_crash_run(plant: seams::CrashPlant) {
+        let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
         let input = MarshalDisrupterInput {
             partition: Partition::Static(SetPartition::n4(5)),
             ..smoke_input(vec![0], 5)
@@ -4020,12 +4251,14 @@ mod tests {
     /// The shard checks of a run: when each ran and the cache gauges it read.
     type ShardChecks = Vec<(Duration, Vec<String>)>;
 
-    /// Runs the coding disrupter on `input` with `crash` armed and returns the
-    /// run, its restart events and its shard-check events.
+    /// Runs the coding disrupter on `input` with `crash` armed and no storage
+    /// plan, and returns the run, its restart events and its shard-check
+    /// events.
     fn coding_crash_run(
         input: MarshalDisrupterInput,
         crash: Crash,
     ) -> (CodingRun, Vec<seams::Event>, ShardChecks) {
+        let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
         seams::reset();
         let run = Crashed {
             inner: input,
@@ -4517,6 +4750,255 @@ mod tests {
             assert_eq!(end, plain);
             assert!(log.is_empty());
         }
+    }
+
+    /// A crash run of the stack `stack` (0 standard deferred, 1 standard
+    /// inline, 2 coding) on `input` with `crash` and `plan` forced, and the
+    /// delivery logs of its honest nodes.
+    fn storage_run(
+        stack: usize,
+        input: MarshalDisrupterInput,
+        crash: Crash,
+        plan: StorageIoPlan,
+    ) -> Vec<(usize, Vec<Height>)> {
+        let _forced = super::storage_io::seams::force(plan);
+        seams::reset();
+        Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(|input| match stack {
+            0 | 1 => {
+                let honest = crash_run_honest(stack == 1, input);
+                honest
+                    .iter()
+                    .map(|(idx, app)| (*idx, app.delivered().into_iter().map(|(h, _)| h).collect()))
+                    .collect()
+            }
+            _ => run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None)
+                .delivered
+                .into_iter()
+                .map(|(idx, delivered)| (idx, delivered.into_iter().map(|(h, _)| h).collect()))
+                .collect(),
+        })
+    }
+
+    /// The honest sinks of a standard crash run, over the inline wrapper when
+    /// `inline`.
+    fn crash_run_honest(
+        inline: bool,
+        input: MarshalDisrupterInput,
+    ) -> HonestApps<SimplexCertificateMock> {
+        if inline {
+            run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                MarshalChoice::Inline,
+                input,
+                None,
+                None,
+                None,
+            )
+            .2
+        } else {
+            run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None).2
+        }
+    }
+
+    /// The input and crash of the storage tests: a crash after a lead-in of
+    /// two seconds, isolated for one, down for two.
+    fn storage_case() -> (MarshalDisrupterInput, Crash) {
+        (
+            smoke_input(vec![0], 3),
+            crash(
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ),
+        )
+    }
+
+    /// Every forced storage plan on every crash-capable stack runs without a
+    /// panic, and repeats.
+    #[test]
+    fn storage_io_crash_runs_pass_and_repeat() {
+        for stack in 0..3 {
+            for plan in super::storage_io::seams::plans() {
+                let (input, crash) = storage_case();
+                let first = storage_run(stack, input.clone(), crash, plan);
+                let second = storage_run(stack, input, crash, plan);
+                assert_eq!(first, second, "stack={stack} plan={plan}");
+            }
+        }
+    }
+
+    /// A victim that swallows its injected live failure fails the run, on the
+    /// standard and the coding stack.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: live failure swallowed")]
+    fn storage_io_rejects_a_swallowed_live_failure() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::SwallowLive);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: live failure swallowed")]
+    fn storage_io_rejects_a_swallowed_live_failure_on_the_coding_stack() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::SwallowLive);
+        storage_run(2, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    /// A victim that stops later than a window after its first live failure,
+    /// still before the crash, fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: live failure swallowed")]
+    fn storage_io_rejects_a_late_live_stop() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::LateLiveStop);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    /// A storage-owning task of the restarted victim that returns later in
+    /// the run fails it.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: unexpected exit")]
+    fn storage_io_rejects_a_late_exit_of_the_restarted_victim() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::LateExit);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    /// A victim that swallows its injected restart failure fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: restart failure swallowed")]
+    fn storage_io_rejects_a_swallowed_restart_failure() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::SwallowRestart);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
+    }
+
+    /// A bit flip run of the standard and the coding stack whose flip draws
+    /// from the victim's voter journals, crashed at the latest lead-in, passes
+    /// and repeats.
+    #[test]
+    fn storage_io_journal_flip_runs_pass_and_repeat() {
+        let run = |stack| {
+            let (input, _) = storage_case();
+            let crash = crash(
+                crash::MAX_START,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            );
+            super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipJournal);
+            storage_run(stack, input, crash, super::storage_io::seams::plans()[2])
+        };
+        for stack in [0, 2] {
+            assert_eq!(run(stack), run(stack), "stack={stack}");
+        }
+    }
+
+    /// A faulty restart whose victim passes its setup, replays the deliveries
+    /// a slow application left unacknowledged, and stops later on a failure
+    /// injected into a scan, starts again; a restart on a flipped Marshal blob
+    /// whose victim stops inside the window stays down. Both runs pass and
+    /// repeat, on the standard and the coding stack.
+    #[test]
+    fn storage_io_restarts_that_stop_after_their_start_pass_and_repeat() {
+        // A slow application leaves deliveries for the restart to replay.
+        let _sizes = sizes::force(sizes::Sizes::default());
+        let run = |stack, plant, plan| {
+            let crash = Crash {
+                ack_delay: Duration::from_secs(1),
+                ..crash(
+                    Duration::from_secs(3),
+                    Duration::ZERO,
+                    Duration::from_secs(1),
+                )
+            };
+            super::storage_io::seams::plant(plant);
+            if plant == super::storage_io::seams::Plant::StopInWindow {
+                super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipMarshal);
+            }
+            storage_run(stack, smoke_input(vec![0], 3), crash, plan)
+        };
+        let plans = super::storage_io::seams::plans();
+        for stack in [0, 2] {
+            for (plant, plan) in [
+                (super::storage_io::seams::Plant::StopAfterSetup, plans[1]),
+                (super::storage_io::seams::Plant::StopInWindow, plans[2]),
+            ] {
+                assert_eq!(
+                    run(stack, plant, plan),
+                    run(stack, plant, plan),
+                    "stack={stack} {plant:?}"
+                );
+            }
+        }
+    }
+
+    /// A faulty restart whose setup passes and whose only stop is a task
+    /// outside the victim that carries a failure delivered to it, while every
+    /// storage-owning task keeps running, fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: restart failure swallowed")]
+    fn storage_io_rejects_a_carried_panic_as_a_restart_stop() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::CarriedAfterSetup);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
+    }
+
+    /// A panic outside the victim that carries a failure delivered to the
+    /// restarted victim does not excuse a later return of a storage-owning
+    /// task.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: unexpected exit")]
+    fn storage_io_rejects_a_late_exit_after_a_carried_panic() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::CarriedPanic);
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::LateExit);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    /// A storage-owning task of a victim restarted on a flipped Marshal blob
+    /// that returns inside the window fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: unexpected exit")]
+    fn storage_io_rejects_an_exit_in_the_corrupted_window() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipMarshal);
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::ExitInWindow);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[2]);
+    }
+
+    /// An I/O error plan whose one failure fails a sync whose handle is
+    /// dropped unawaited owes no stop; the run passes and repeats.
+    #[test]
+    fn storage_io_a_dropped_sync_receipt_owes_no_stop() {
+        let run = || {
+            let (input, crash) = storage_case();
+            super::storage_io::seams::plant(super::storage_io::seams::Plant::DroppedSync);
+            storage_run(0, input, crash, super::storage_io::seams::plans()[0])
+        };
+        assert_eq!(run(), run());
+    }
+
+    /// A panic outside the victim during the coding end checks' reads fails a
+    /// run with a storage plan.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: stray panic")]
+    fn storage_io_rejects_a_stray_panic_during_the_coding_end_checks() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::StrayInEndChecks);
+        storage_run(2, input, crash, super::storage_io::seams::plans()[2]);
+    }
+
+    /// A panic outside the victim fails a run with a storage plan.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: stray panic")]
+    fn storage_io_rejects_a_stray_panic() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::StrayPanic);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
     }
 }
 
