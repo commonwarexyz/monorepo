@@ -12,7 +12,8 @@ Companion: `consensus/fuzz/experimental/COMPONENTS.md` (C18, A12, C3, C4).
 The Simplex voter logs a few `WARN` events that only a misbehaving proposer or application can
 cause. In a run where every participant is honest, the fuzz block relay is the application and
 no node is restarted, those events are defects: a proposal an honest node rejects, a
-certification the always-certifying application refuses, or two verified proposals for one view.
+certification the always-certifying application refuses, two verified proposals for one view, or
+a proposal whose ancestry no honest leader builds.
 The end-of-run safety invariants (C2) catch the consequences of such a defect only when it also
 breaks agreement or a vote rule; a lone rejection that costs one view, or a slot conflict the
 voter ignores, passes them.
@@ -26,7 +27,7 @@ events and fails if one of them is a forbidden site.
 
 - Standard-mode runs through `fuzz::<P, Standard, C>` for every coverage signal `C`, and audit
   runs through `fuzz_audit`, whenever the run is clean and all honest (Section 4.2).
-- Three forbidden voter sites (Section 4.3), matched exactly.
+- Five forbidden voter sites (Section 4.3), matched exactly.
 
 ### Non-goals
 
@@ -66,8 +67,9 @@ failure. A match panics with:
 TRACING-ORACLE violated: forbidden tracing event [<level>] <target>: <message> (fields=<fields>)
 ```
 
-Message-only matching is unsound: `proposal failed verification` is logged both by the voter
-actor (forbidden) and by the voter state (legal, Section 4.4).
+Message-only matching is unsound: the voter actor and the voter state both log `proposal failed
+verification`, for an application's answer and for a proposal's ancestry, so only the target names
+the site and its argument.
 
 ### 4.2 Activation Contract
 
@@ -104,6 +106,8 @@ trusted prefix entry passes `false`.
 | `WARN` | `commonware_consensus::simplex::actors::voter::actor` | `proposal failed verification` |
 | `WARN` | `commonware_consensus::simplex::actors::voter::actor` | `proposal failed certification` |
 | `WARN` | `commonware_consensus::simplex::actors::voter::slot` | `ignoring verified proposal because slot already populated` |
+| `WARN` | `commonware_consensus::simplex::actors::voter::state` | `proposal failed verification` |
+| `WARN` | `commonware_consensus::simplex::actors::voter::state` | `proposal failed certification precheck` |
 
 1. **`proposal failed verification`** (`consensus/src/simplex/actors/voter/actor.rs`,
    `process_verified`). Logged only when the automaton answers a verification with `false`; a
@@ -126,14 +130,28 @@ trusted prefix entry passes `false`.
    restart there is no replay, and the leader's build latch requests at most one proposal per
    view, so a different proposal can reach the slot only through a certificate for a proposal
    its honest leader never made, which needs an equivocating leader.
+4. **`proposal failed verification`** under the voter state's target
+   (`consensus/src/simplex/actors/voter/state.rs`, `try_verify`). Logged only when the proposal's
+   ancestry is permanently invalid (`ParentPayloadError::invalid_proposal`): its parent is not
+   before it (`ParentNotBeforeProposal`), an intra-term proposal skips a view
+   (`IntraTermProposalSkipsViews`), or its parent is below the node's last finalized view
+   (`ParentBeforeFinalized`). A missing nullification or an uncertified parent waits or fetches
+   and logs at `DEBUG`. An honest leader names an earlier parent: the previous view inside a term
+   (`find_parent`) and, at a term start, a certified view after which a nullification covers every
+   view, where a nullification covers the rest of its term (`first_unnullified_view`). A node that
+   voted to nullify a view votes to finalize no view from there to the end of its term
+   (`construct_finalize`, the same-term vote safety rule), so in an all-honest run, where a
+   nullify quorum and a finalize quorum share a signer, no covered view is finalized and the
+   parent is never below a finalized view.
+5. **`proposal failed certification precheck`** (same file, `certify_candidates`). Logged only
+   when `certification_parent_ready` finds the same permanently invalid ancestry before a
+   notarized proposal certifies; a parent that is not certified yet fetches instead. The argument
+   of site 4 applies to the notarized proposal of an honest leader.
 
 ### 4.4 Excluded Voter Sites
 
 These are legal in clean all-honest runs and stay off the list:
 
-- `commonware_consensus::simplex::actors::voter::state`: `proposal failed verification` and
-  `proposal failed certification precheck`, logged when a proposal's parent is not finalized
-  yet.
 - `commonware_consensus::simplex::actors::voter::state`: `entry certificate not found`; a
   candidate for later, once calibrated across view retention, replay and optimistic entry.
 - `commonware_consensus::simplex::actors::voter::actor`: `dropped our proposal`, logged when the
@@ -177,7 +195,8 @@ first; the oracle adds failures, it never replaces one.
 
 ## 6. False-Positive Avoidance and Edge Cases
 
-- **Exact matching** keeps the voter state's `proposal failed verification` out.
+- **Exact matching** keeps the excluded voter warnings (Section 4.4) and same-message events of
+  other targets out.
 - **Network faults** never alter a message, so they are inside the profile (Section 4.2).
 - **Early handoff and lookahead** (`Handoff::Vote`, `Handoff::Stage`, optimistic views) keep one
   proposal per view at an honest leader: a superseded build request's result is dropped, not
@@ -191,9 +210,9 @@ first; the oracle adds failures, it never replaces one.
 
 ## 7. Controls and Allowed Tests
 
-- **Pure harness tests** (`trace_oracle.rs`): every site fires on an exact match; the same
-  message under the voter state's target, an `ERROR` at a `WARN` site, an extended or shortened
-  message, and the unlisted warnings of Section 4.4 do not; `INFO` and `DEBUG` events and spans
+- **Pure harness tests** (`trace_oracle.rs`): every site fires on an exact match; a site's
+  message under another target, an `ERROR` at a `WARN` site, an extended or shortened message,
+  and the unlisted warnings of Section 4.4 do not; `INFO` and `DEBUG` events and spans
   are not collected; an empty list passes; `is_clean_all_honest` rejects each exclusion; an
   unarmed `run_checked` installs nothing.
 - **Planted-fault controls** (`lib.rs` tests, assert only the oracle's message prefix). The

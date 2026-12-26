@@ -37,6 +37,8 @@
 //! - `invariants` holds the safety invariants and automaton assertions.
 //! - `finalized_log` keeps what every marshal wrote to its finalized stores,
 //!   for the delivery tie.
+//! - `trace_oracle` fails a run that logged a Marshal `WARN` its profile
+//!   forbids.
 
 use commonware_consensus::simplex::marshal::mocks::harness::BLOCKS_PER_EPOCH;
 
@@ -66,6 +68,7 @@ mod runner;
 mod scenario;
 #[cfg(any(feature = "mocks", test))]
 pub mod seed_gen;
+pub(crate) mod trace_oracle;
 mod trusted;
 pub mod twins;
 

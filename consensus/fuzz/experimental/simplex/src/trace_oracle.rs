@@ -43,6 +43,9 @@ const VOTER_ACTOR: &str = "commonware_consensus::simplex::actors::voter::actor";
 /// The module path the voter's per-view slot events carry as their target.
 const VOTER_SLOT: &str = "commonware_consensus::simplex::actors::voter::slot";
 
+/// The module path the voter state's events carry as their target.
+const VOTER_STATE: &str = "commonware_consensus::simplex::actors::voter::state";
+
 /// The sites the oracle forbids.
 pub(crate) const FORBIDDEN_SITES: &[ForbiddenSite] = &[
     // The application answered a verification with false. The fuzz block
@@ -66,6 +69,26 @@ pub(crate) const FORBIDDEN_SITES: &[ForbiddenSite] = &[
         level: Level::WARN,
         target: VOTER_SLOT,
         message: "ignoring verified proposal because slot already populated",
+    },
+    // A proposal's ancestry is permanently invalid: its parent is not before
+    // it, an intra-term proposal skips a view, or its parent is below the
+    // last finalized view. An honest leader builds on the previous view
+    // inside a term and, at a term start, on a certified view after which a
+    // nullification covers every view, each nullification the rest of its
+    // term. A node that voted to nullify a view votes to finalize no view
+    // from there to the end of its term, so in an all-honest run, where a
+    // nullify quorum and a finalize quorum share a signer, no covered view is
+    // finalized.
+    ForbiddenSite {
+        level: Level::WARN,
+        target: VOTER_STATE,
+        message: "proposal failed verification",
+    },
+    // The same ancestry rules, checked again before certification.
+    ForbiddenSite {
+        level: Level::WARN,
+        target: VOTER_STATE,
+        message: "proposal failed certification precheck",
     },
 ];
 
@@ -457,24 +480,53 @@ mod tests {
 
     #[test]
     fn every_site_fires_on_an_exact_match() {
+        assert_eq!(FORBIDDEN_SITES.len(), 5);
         for site in FORBIDDEN_SITES {
-            let events = collected(|| match site.message {
-                "proposal failed verification" => tracing::warn!(
+            let events = collected(|| match (site.target, site.message) {
+                (
+                    "commonware_consensus::simplex::actors::voter::actor",
+                    "proposal failed verification",
+                ) => tracing::warn!(
                     target: "commonware_consensus::simplex::actors::voter::actor",
                     round = 3,
                     "proposal failed verification"
                 ),
-                "proposal failed certification" => tracing::warn!(
+                (
+                    "commonware_consensus::simplex::actors::voter::actor",
+                    "proposal failed certification",
+                ) => tracing::warn!(
                     target: "commonware_consensus::simplex::actors::voter::actor",
                     round = 3,
                     "proposal failed certification"
                 ),
-                "ignoring verified proposal because slot already populated" => tracing::warn!(
+                (
+                    "commonware_consensus::simplex::actors::voter::slot",
+                    "ignoring verified proposal because slot already populated",
+                ) => tracing::warn!(
                     target: "commonware_consensus::simplex::actors::voter::slot",
                     "ignoring verified proposal because slot already populated"
                 ),
-                other => panic!("no emitter for site {other:?}"),
+                (
+                    "commonware_consensus::simplex::actors::voter::state",
+                    "proposal failed verification",
+                ) => tracing::warn!(
+                    target: "commonware_consensus::simplex::actors::voter::state",
+                    round = 3,
+                    err = "parent before finalized",
+                    "proposal failed verification"
+                ),
+                (
+                    "commonware_consensus::simplex::actors::voter::state",
+                    "proposal failed certification precheck",
+                ) => tracing::warn!(
+                    target: "commonware_consensus::simplex::actors::voter::state",
+                    round = 3,
+                    err = "parent before finalized",
+                    "proposal failed certification precheck"
+                ),
+                (target, message) => panic!("no emitter for site {target}: {message}"),
             });
+            assert_eq!(events.len(), 1, "{site:?}");
             let message = violation(&events).expect("an exact match fires");
             assert!(
                 message.starts_with(&format!(
@@ -489,16 +541,27 @@ mod tests {
     #[test]
     fn near_misses_do_not_fire() {
         let events = collected(|| {
-            // Same message, the voter state's target: legal on a parent the
-            // engine has not finalized yet.
+            // Same message, another target.
             tracing::warn!(
-                target: "commonware_consensus::simplex::actors::voter::state",
+                target: "commonware_consensus::simplex::actors::voter::slot",
+                "proposal failed verification"
+            );
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed certification precheck"
+            );
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::resolver::actor",
                 "proposal failed verification"
             );
             // Same target and message, a level the oracle does not forbid.
             tracing::error!(
                 target: "commonware_consensus::simplex::actors::voter::actor",
                 "proposal failed certification"
+            );
+            tracing::error!(
+                target: "commonware_consensus::simplex::actors::voter::state",
+                "proposal failed verification"
             );
             // Same target, a message that only extends or abbreviates a site.
             tracing::warn!(
@@ -509,7 +572,11 @@ mod tests {
                 target: "commonware_consensus::simplex::actors::voter::slot",
                 "ignoring verified proposal"
             );
-            // Unlisted warnings an honest run may emit.
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::state",
+                "proposal failed certification"
+            );
+            // The allowed voter warnings an honest run may emit.
             tracing::warn!(
                 target: "commonware_consensus::simplex::actors::voter::actor",
                 "dropped our proposal"
@@ -519,7 +586,7 @@ mod tests {
                 "entry certificate not found"
             );
         });
-        assert_eq!(events.len(), 6, "every WARN and ERROR event is collected");
+        assert_eq!(events.len(), 10, "every WARN and ERROR event is collected");
         assert_eq!(violation(&events), None);
     }
 

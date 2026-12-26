@@ -16,10 +16,12 @@
 //!
 //! [`TornCrash`] is the plan of one crash, drawn from the runtime's random stream at the start
 //! of the phase that ends in it, because a write takes its fault policy when it is issued:
-//! whether the crash keeps bytes of unsynced writes at all, the partial-write mode, the
-//! retention rate, and how long the phase runs on before it ends. A write fault never fails a
-//! write (its failure rate is zero), and every other fault stays off, an unsynced resize
-//! included.
+//! whether the crash keeps bytes of unsynced writes at all, the retention rate, and how long
+//! the phase runs on before it ends. A drawn plan keeps a scattered subset of each unsynced
+//! write ([`PartialWriteMode::Subset`]): the runtime's prefix mode keeps a geometric run of
+//! leading bytes, and a paged writer rewrites a page from its start, so that run almost always
+//! stays inside bytes that are already durable. A write fault never fails a write (its failure
+//! rate is zero), and every other fault stays off, an unsynced resize included.
 
 use commonware_runtime::{
     Clock,
@@ -59,21 +61,16 @@ pub struct TornCrash {
 }
 
 impl TornCrash {
-    /// Draws a plan from the runtime's random stream. The wait is at most `turns`
-    /// milliseconds, which at one millisecond per executor turn covers a sync that suspends
-    /// for `turns` turns.
+    /// Draws a plan from the runtime's random stream, in [`PartialWriteMode::Subset`]. The wait
+    /// is at most `turns` milliseconds, which at one millisecond per executor turn covers a sync
+    /// that suspends for `turns` turns.
     pub fn draw(context: &mut deterministic::Context, turns: u32) -> Self {
         let torn = context.random_range(0..CLEAN_CRASH_ODDS) != 0;
-        let mode = if context.random_range(0..2u8) == 0 {
-            PartialWriteMode::Prefix
-        } else {
-            PartialWriteMode::Subset
-        };
         let retention = context.random_range(0..=100u8);
         let wait = Duration::from_millis(context.random_range(0..=u64::from(turns)));
         Self {
             torn,
-            mode,
+            mode: PartialWriteMode::Subset,
             retention,
             wait,
         }
@@ -258,12 +255,13 @@ mod tests {
         );
     }
 
+    fn draw(seed: u64) -> TornCrash {
+        deterministic::Runner::new(deterministic::Config::new().with_seed(seed))
+            .start(|mut context| async move { TornCrash::draw(&mut context, 32) })
+    }
+
     #[test]
     fn the_plan_is_a_function_of_the_seed() {
-        let draw = |seed| {
-            deterministic::Runner::new(deterministic::Config::new().with_seed(seed))
-                .start(|mut context| async move { TornCrash::draw(&mut context, 32) })
-        };
         assert_eq!(draw(3), draw(3));
         let plans: Vec<TornCrash> = (0..64).map(draw).collect();
         assert!(plans.iter().any(|plan| !plan.torn));
@@ -271,18 +269,26 @@ mod tests {
         assert!(
             plans
                 .iter()
-                .any(|plan| plan.mode == PartialWriteMode::Prefix)
-        );
-        assert!(
-            plans
-                .iter()
-                .any(|plan| plan.mode == PartialWriteMode::Subset)
+                .all(|plan| plan.mode == PartialWriteMode::Subset)
         );
         assert!(plans.iter().all(|plan| plan.retention <= 100));
         assert!(
             plans
                 .iter()
                 .all(|plan| plan.wait <= Duration::from_millis(32))
+        );
+    }
+
+    /// One drawn plan in `CLEAN_CRASH_ODDS` is clean and the rest tear: over 400 draws the clean
+    /// share stays within 4.6 standard deviations of 1/4.
+    #[test]
+    fn one_plan_in_four_is_clean() {
+        const DRAWS: u64 = 400;
+        let clean = (0..DRAWS).map(draw).filter(|plan| !plan.torn).count() as u64;
+        let expected = DRAWS / u64::from(CLEAN_CRASH_ODDS);
+        assert!(
+            clean.abs_diff(expected) <= DRAWS / 10,
+            "{clean} of {DRAWS} plans were clean, expected about {expected}"
         );
     }
 }

@@ -5,9 +5,10 @@
 //! last round its driver scripts (and past the post-heal target under I16), or
 //! when its bounded window expires. Completion is keyed on application rather
 //! than on delivery, because the database commitment I2 compares is written
-//! only once the batch is applied. Twins and safety-only runs stop cleanly at
-//! their window; runs under `HealMode::Progress` fail with `I16 violated` when
-//! a watched node misses its post-GST window.
+//! only once the batch is applied. Safety-only runs stop cleanly at their
+//! window; runs under `HealMode::Progress` fail with `I16 violated` when a
+//! watched node misses its post-GST window, and checked Twins runs when a
+//! correct node misses its post-prefix window.
 
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 use super::net_faults;
@@ -46,7 +47,7 @@ use std::{
 };
 
 /// Environment variable enabling the per-run report.
-const REPORT_ENV: &str = "GLUE_FUZZ_LOG";
+pub(super) const REPORT_ENV: &str = "GLUE_FUZZ_LOG";
 
 /// Every directed link stays up for the whole run. A driver that partitions the
 /// network does so on channels, by splitting them or by narrowing whom one node
@@ -436,6 +437,11 @@ pub(super) struct CorrectEngine<B: Backend, M: Marshal, EC> {
     config: NodeConfig<EC>,
     pub(super) observations: EngineObservations,
     handle: Handle<()>,
+    /// Whether the task of `handle` has ended.
+    finished: bool,
+    /// Whether the node had state from its current start when it last
+    /// stopped ([`EngineObservations::live`]).
+    live: bool,
     backend: PhantomData<(B, M)>,
 }
 
@@ -476,8 +482,59 @@ where
             config,
             observations,
             handle,
+            finished: false,
+            live: false,
             backend: PhantomData,
         }
+    }
+
+    /// Whether this engine's task has ended: stopped ([`Self::stop`]), or
+    /// returned after one of the actors that own its storage ended. Polls the
+    /// task once and never waits.
+    pub(super) fn is_finished(&mut self) -> bool {
+        if !self.finished {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            self.finished = self.handle.poll_sync(&mut cx).is_ready();
+        }
+        self.finished
+    }
+
+    /// Crash this engine without bringing it back: abort its task, unless it
+    /// has ended, and wait until every task of it is gone, and with it every
+    /// sync it started, so its partitions can reopen.
+    pub(super) async fn stop(&mut self, context: &deterministic::Context) {
+        self.live = self.observations.live();
+        #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+        net_faults::check_ingress(
+            context,
+            &[self.engine],
+            commonware_consensus_fuzz_core::ingress::Sample::Optional,
+        );
+        #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+        let _ = context;
+        self.observations.note_stopped();
+        if !self.finished {
+            self.handle.abort();
+            let _ = (&mut self.handle).await;
+            self.finished = true;
+        }
+    }
+
+    /// Bring this engine back on its retained storage after [`Self::stop`].
+    pub(super) async fn resume(&mut self, context: &deterministic::Context, cluster: &Cluster<M>) {
+        self.handle = spawn::<B, M, EC>(
+            context,
+            cluster,
+            self.engine,
+            &self.identity,
+            &self.scheme,
+            &self.partition,
+            &self.config,
+            &self.observations,
+        )
+        .await;
+        self.finished = false;
+        self.observations.note_restart(self.live);
     }
 
     /// Crash this engine and bring it back on its retained storage.
@@ -492,31 +549,9 @@ where
         cluster: &Cluster<M>,
         downtime: Duration,
     ) {
-        // Wait until every task of the old engine is gone, and with it every
-        // sync it started, before the same partitions reopen.
-        let live = self.observations.live();
-        #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-        net_faults::check_ingress(
-            context,
-            &[self.engine],
-            commonware_consensus_fuzz_core::ingress::Sample::Optional,
-        );
-        self.observations.note_stopped();
-        self.handle.abort();
-        let _ = (&mut self.handle).await;
+        self.stop(context).await;
         commonware_runtime::Clock::sleep(context, downtime).await;
-        self.handle = spawn::<B, M, EC>(
-            context,
-            cluster,
-            self.engine,
-            &self.identity,
-            &self.scheme,
-            &self.partition,
-            &self.config,
-            &self.observations,
-        )
-        .await;
-        self.observations.note_restart(live);
+        self.resume(context, cluster).await;
     }
 }
 
@@ -843,7 +878,7 @@ pub(super) fn latest_restart_phase(restarts: u8) -> Duration {
 /// Milliseconds of a drawn restart delay per height the victim applies
 /// before the restart: a delay of 50 ms to 800 ms waits for one to four new
 /// heights.
-const DELAY_MS_PER_HEIGHT: u64 = 200;
+pub(super) const DELAY_MS_PER_HEIGHT: u64 = 200;
 
 /// How often a progress wait reads the applied heights.
 const PROGRESS_POLL: Duration = Duration::from_millis(10);

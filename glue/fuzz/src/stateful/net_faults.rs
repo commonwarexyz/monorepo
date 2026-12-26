@@ -1095,8 +1095,9 @@ pub(super) mod tests {
     }
 
     /// Without plans, every adapter's run is the database-adapter target's run
-    /// on the same input (both pruned and unpruned, including I16): the hooks
-    /// change nothing outside an armed run.
+    /// on the same input (both pruned and unpruned, including I16 and the
+    /// storage plan both draw from it): the hooks change nothing outside an
+    /// armed run.
     #[test]
     fn a_run_without_plans_is_the_database_adapter_run() {
         use crate::stateful::liveness::LivenessOutcome;
@@ -1115,11 +1116,16 @@ pub(super) mod tests {
                 });
                 assert_eq!(report.run, run_stateful_db_restarts(base), "{report}");
                 assert_eq!((report.held, report.slowed), (0, 0), "{report}");
+                // A storage plan that flipped a bit of its victim's storage
+                // leaves the victim out of I16.
+                let flipped = crate::stateful::storage_io::seams::last()
+                    .is_some_and(|summary| summary.flipped.is_some());
+                let expected = if flipped { 3 } else { 4 };
                 if prune_disabled {
                     assert!(
                         matches!(
                             report.run.liveness,
-                            LivenessOutcome::Checked { watched: 4, .. }
+                            LivenessOutcome::Checked { watched, .. } if watched == expected
                         ),
                         "{report}"
                     );

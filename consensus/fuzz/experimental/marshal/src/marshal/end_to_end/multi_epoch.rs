@@ -75,6 +75,7 @@ use super::{
         MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress, delivered,
         heal_mode, highest_delivered, node_task, signer_of, wait_for_targets,
     },
+    trace_oracle::{self, TraceProfile},
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
         stack::{
@@ -139,8 +140,8 @@ use commonware_p2p::{
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Handle, Runner as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef,
-    deterministic, reschedule,
+    Clock as _, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    reschedule,
 };
 use commonware_storage::{
     archive::{Identifier, Lookup, prunable},
@@ -1511,6 +1512,9 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
         #[cfg(test)]
         let (record, send) = {
             let plant = seams::prune_plant();
+            if plant == Some(seams::PrunePlant::AboveFloor) {
+                self.mailbox.prune(Height::new(u64::MAX));
+            }
             (
                 plant != Some(seams::PrunePlant::Unrequested),
                 plant != Some(seams::PrunePlant::Unsent),
@@ -1798,8 +1802,14 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
     #[cfg(not(test))]
     let shared_namespace = false;
 
+    // Every run crosses an epoch boundary, and each epoch has its disrupter.
+    let trace_profile = TraceProfile {
+        all_honest: false,
+        single_epoch: false,
+    };
+
     let executor = deterministic::Runner::new(cfg);
-    let outcome = executor.start(|mut context| async move {
+    let outcome = trace_oracle::start(trace_profile, executor, |mut context| async move {
         let (participants, _) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
@@ -2300,6 +2310,9 @@ pub(super) mod seams {
         /// highest height above it that it held, planted into what the prune
         /// check reads back.
         LostAbove,
+        /// A node also asks marshal to prune above any processed floor before
+        /// each request.
+        AboveFloor,
     }
 
     /// Plants `plant` into the pruning of this thread's later runs.
@@ -2409,6 +2422,7 @@ mod tests {
         strategy::StrategyChoice,
         utils::Partition,
     };
+    use commonware_runtime::Runner as _;
     use commonware_utils::NZU32;
     use std::panic;
 
@@ -2937,6 +2951,22 @@ mod tests {
                 "{plant:?}: {message}"
             );
         }
+    }
+
+    /// A planted control of the tracing oracle: each node also asks marshal to
+    /// prune above its processed floor, which marshal ignores with a warning.
+    /// The run passes its own checks, and the oracle fails it.
+    #[test]
+    fn a_prune_above_the_floor_fails_the_tracing_oracle() {
+        let message = planted_prune(seams::PrunePlant::AboveFloor);
+        assert!(
+            message.starts_with(
+                "MARSHAL-TRACING-ORACLE violated: forbidden tracing event [WARN] \
+                 commonware_consensus::simplex::marshal::core::actor: prune height above \
+                 floor, ignoring"
+            ),
+            "{message}"
+        );
     }
 
     /// A crash of node 0 once it delivered a few heights, with a slow

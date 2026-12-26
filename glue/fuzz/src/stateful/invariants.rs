@@ -175,6 +175,12 @@ impl EngineObservations {
         receiver
     }
 
+    /// Drop every subscriber, before a runtime crash drops the tasks that read them, so no
+    /// channel of a crashed runtime reaches the next one.
+    pub(super) fn clear_waiters(&self) {
+        self.0.lock().waiters.clear();
+    }
+
     /// This engine's application's verdict on the block `digest`: `None` if it
     /// never judged the block, `Some(true)` if it ever accepted it, and
     /// `Some(false)` if it only rejected it.
@@ -1923,6 +1929,20 @@ mod tests {
         assert_eq!(applied.try_recv(), Ok((Height::new(1), View::new(1))));
         assert_eq!(applied.try_recv(), Ok((Height::new(2), View::new(2))));
         assert!(applied.try_recv().is_err());
+    }
+
+    /// Clearing the waiters drops their senders: a subscriber keeps what it was sent before,
+    /// then sees its channel close, and a later application reaches it no more.
+    #[test]
+    fn cleared_waiters_close_their_channels() {
+        use commonware_utils::channel::mpsc::error::TryRecvError;
+        let node = EngineObservations::new();
+        node.record_applied(applied(1, b"a", 0, 0));
+        let mut subscriber = node.subscribe_applied();
+        node.clear_waiters();
+        node.record_applied(applied(2, b"b", 0, 0));
+        assert_eq!(subscriber.try_recv(), Ok((Height::new(1), View::new(1))));
+        assert_eq!(subscriber.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     /// Two heights behind the newest finalized height may be pruned. The
