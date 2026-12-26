@@ -94,7 +94,7 @@ pub fn compress_scalar(state: [u32; 8], block: [u32; 16]) -> [u32; 8] {
 /// Compresses one block per lane. Each vector holds one word across all messages.
 #[inline(always)]
 pub fn compress_many<S: Simd>(simd: S, state: &[S::U32; 8], block: [S::U32; 16]) -> [S::U32; 8] {
-    rounds::<S, 1, 0>(
+    rounds::<S, 1, 0, false, false>(
         simd,
         &[*state],
         [*state],
@@ -126,11 +126,45 @@ pub fn compress_many_x86_v4c_groups<S: X86V4C, const GROUPS: usize>(
     mid: &[[S::U32; 8]; GROUPS],
     w: [[S::U32; 16]; GROUPS],
 ) -> [[S::U32; 8]; GROUPS] {
+    x86_rounds::<S, GROUPS, 0, false, false>(simd, mid, *mid, w)
+}
+
+/// A missing block selects the precomputed padding of a 64-byte message.
+///
+/// Keep a separate frame in debug builds. Inlining every schedule into the
+/// group would retain all its temporaries on the caller's stack.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn batch_block<S: X86V4C>(
+    simd: S,
+    state: &[S::U32; 8],
+    block: Option<[S::U32; 16]>,
+) -> [S::U32; 8] {
+    // Keep both schedules in the caller's AVX-512 target-feature scope.
+    let Some(block) = block else {
+        let zero = [simd.u32_splat(0); 16];
+        return x86_rounds::<S, 1, 0, true, true>(simd, &[*state], [*state], [zero])[0];
+    };
+    x86_rounds::<S, 1, 0, true, false>(simd, &[*state], [*state], [block])[0]
+}
+
+#[inline(always)]
+fn x86_rounds<
+    S: X86V4C,
+    const GROUPS: usize,
+    const SKIP: usize,
+    const COMPACT: bool,
+    const FIXED: bool,
+>(
+    simd: S,
+    mid: &[[S::U32; 8]; GROUPS],
+    state: [[S::U32; 8]; GROUPS],
+    w: [[S::U32; 16]; GROUPS],
+) -> [[S::U32; 8]; GROUPS] {
     // VPTERNLOGD indexes the parity, choose and majority tables by 4a + 2b + c.
-    rounds::<S, GROUPS, 0>(
+    rounds::<S, GROUPS, SKIP, COMPACT, FIXED>(
         simd,
         mid,
-        *mid,
+        state,
         w,
         #[inline(always)]
         |a, b, c| simd.u32_ternary::<0x96>(a, b, c),
@@ -190,19 +224,7 @@ impl<S: X86V4C, const PREFIX: usize> PreparedBlock<S, PREFIX> {
         }
         let mids = [self.mid; GROUPS];
         let states = [self.state; GROUPS];
-        let simd = self.simd;
-        rounds::<S, GROUPS, PREFIX>(
-            simd,
-            &mids,
-            states,
-            blocks,
-            #[inline(always)]
-            |a, b, c| simd.u32_ternary::<0x96>(a, b, c),
-            #[inline(always)]
-            |a, b, c| simd.u32_ternary::<0xca>(a, b, c),
-            #[inline(always)]
-            |a, b, c| simd.u32_ternary::<0xe8>(a, b, c),
-        )
+        x86_rounds::<S, GROUPS, PREFIX, false, false>(self.simd, &mids, states, blocks)
     }
 }
 
@@ -236,7 +258,13 @@ fn advance_rounds_scalar(state: [u32; 8], words: &[u32]) -> [u32; 8] {
 }
 
 #[inline(always)]
-fn rounds<S: Simd, const GROUPS: usize, const SKIP: usize>(
+fn rounds<
+    S: Simd,
+    const GROUPS: usize,
+    const SKIP: usize,
+    const COMPACT: bool,
+    const FIXED: bool,
+>(
     simd: S,
     mid: &[[S::U32; 8]; GROUPS],
     mut state: [[S::U32; 8]; GROUPS],
@@ -251,8 +279,9 @@ fn rounds<S: Simd, const GROUPS: usize, const SKIP: usize>(
     macro_rules! round {
         ($q:expr, $r:expr) => {{
             if 16 * $q + $r >= SKIP {
-                let k = simd.u32_splat(SHA256_K[16 * $q + $r]);
-                if $q > 0 {
+                let constants = if FIXED { &FINAL_64 } else { &SHA256_K };
+                let k = simd.u32_splat(constants[16 * $q + $r]);
+                if !FIXED && $q > 0 {
                     for g in 0..GROUPS {
                         let w15 = w[g][($r + 1) & 15];
                         let w2 = w[g][($r + 14) & 15];
@@ -324,10 +353,25 @@ fn rounds<S: Simd, const GROUPS: usize, const SKIP: usize>(
             round!($q, 15);
         }};
     }
-    window!(0);
-    window!(1);
-    window!(2);
-    window!(3);
+
+    // Batch calls share one copy of the expansion loop. A fixed schedule can
+    // also use it for the first window because all its words are precomputed.
+    if FIXED {
+        for q in 0..4 {
+            window!(q);
+        }
+    } else {
+        window!(0);
+        if COMPACT {
+            for q in 1..4 {
+                window!(q);
+            }
+        } else {
+            window!(1);
+            window!(2);
+            window!(3);
+        }
+    }
 
     // Add the incoming chaining words to the working state.
     for g in 0..GROUPS {
@@ -455,7 +499,7 @@ pub fn compress_sha_ni<S: X86V4C, const L: usize>(
     for (dst, &words) in initial.iter_mut().zip(state) {
         *dst = sha_ni_load(simd, words);
     }
-    let rounded = intel_rounds::<_, L, false>(simd, &initial, w);
+    let rounded = intel_rounds::<_, L, false, false>(simd, &initial, w);
     let mut out = [[zero; 2]; L];
     for (dst, words) in out.iter_mut().zip(rounded) {
         *dst = sha_ni_store(simd, words);
@@ -482,7 +526,7 @@ pub(super) fn sha_ni_store<S: X86V4C>(simd: S, state: [S::U32x4; 2]) -> [S::U32x
 }
 
 #[inline(always)]
-pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
+pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool, const STREAM: bool>(
     simd: S,
     initial: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
@@ -495,11 +539,20 @@ pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
         cdgh[s] = initial[s][1];
     }
 
-    // Constant schedule indices keep the four words of each group in registers.
-    // Interleave the first two rounds of every stream before the next two.
+    // Keep a chaining register available across consecutive SHA-NI blocks.
+    // Hoisting all sixteen constants can spill it on the critical path.
+    let schedule = if FIXED {
+        &FINAL_64
+    } else if L == 1 && STREAM {
+        core::hint::black_box(&SHA256_K)
+    } else {
+        &SHA256_K
+    };
+
+    // Constant indices keep the schedule in four registers. Issue each stream's
+    // first two rounds before starting the next two.
     macro_rules! group {
         ($g:expr) => {{
-            let schedule = if FIXED { &FINAL_64 } else { &SHA256_K };
             let k = simd.u32x4_load(&schedule[4 * $g..]);
             let mut work = [k; L];
             for s in 0..L {

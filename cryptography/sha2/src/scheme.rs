@@ -12,6 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// The SIMD backend determines which equal-length batches can share the compression work.
 enum Layout {
     Sha256(usize),
+    Sha256Pairs(usize),
     Sha512(usize),
 }
 
@@ -29,7 +30,11 @@ impl<S: Simd> Operation<S> for Layout {
         S: X86V4C,
     {
         match self {
-            Self::Sha256(len) => strided::layout(len, S::U32_LANES, sha256::x86_v4c_min_width(len)),
+            // Short positions and digests fit the direct leaf kernel.
+            Self::Sha256Pairs(36 | 40) => None,
+            Self::Sha256(len) | Self::Sha256Pairs(len) => {
+                strided::layout(len, S::U32_LANES, sha256::x86_v4c_min_width(len))
+            }
             Self::Sha512(len) => strided::layout(len, S::U64_LANES, 2),
         }
     }
@@ -40,7 +45,9 @@ impl<S: Simd> Operation<S> for Layout {
         S: Neon,
     {
         match self {
-            Self::Sha256(len) => strided::layout(len, 4, 4),
+            // Direct leaf and parent hashes avoid packing a four-message buffer.
+            Self::Sha256Pairs(36 | 40 | 64 | 72) => None,
+            Self::Sha256(len) | Self::Sha256Pairs(len) => strided::layout(len, 4, 4),
             Self::Sha512(_) => None,
         }
     }
@@ -52,14 +59,14 @@ impl<S: Simd> Operation<S> for Layout {
     {
         // SHA-256 uses the NEON quads. Only SHA-512 gains a pair kernel on Armv9.
         match self {
-            Self::Sha256(_) => self.neon(simd),
+            Self::Sha256(_) | Self::Sha256Pairs(_) => self.neon(simd),
             Self::Sha512(len) => strided::layout(len, 2, 2),
         }
     }
 }
 
 macro_rules! impl_hasher {
-    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal) => {
+    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal, $pairs:ident) => {
         #[doc = concat!("Commonware ", $algorithm, " with independent-message batching.")]
         #[derive(Debug, Default)]
         pub struct $name($module::Hasher);
@@ -99,6 +106,10 @@ macro_rules! impl_hasher {
                 dispatch(Layout::$name(len))
             }
 
+            fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+                dispatch(Layout::$pairs(len))
+            }
+
             fn hash_strided(buf: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
                 strided::hash_bytes::<Self, $lanes, $bytes>(
                     buf,
@@ -127,8 +138,8 @@ macro_rules! impl_hasher {
 // SHA-256 can split at any message. Workers can use SHA instructions for
 // short groups and still fill wide batches when enough messages remain.
 // SHA-512 keeps whole batches because its wide kernel pays for every lane.
-impl_hasher!(Sha256, "SHA-256", sha256, 32, 16, 1);
-impl_hasher!(Sha512, "SHA-512", sha512, 64, 8, 8);
+impl_hasher!(Sha256, "SHA-256", sha256, 32, 16, 1, Sha256Pairs);
+impl_hasher!(Sha512, "SHA-512", sha512, 64, 8, 8, Sha512);
 
 impl Zeroize for Sha256 {
     fn zeroize(&mut self) {
@@ -170,8 +181,23 @@ mod tests {
         assert_eq!(EmulatedNeon.execute(Layout::Sha512(136)), None);
         test::strided_layout(EmulatedArmV9.execute(Layout::Sha512(136)), 136, 2, 2);
 
+        // Positions occupy four or eight bytes before a 32-byte digest.
+        for len in [36, 40] {
+            assert_eq!(EmulatedX86V4C.execute(Layout::Sha256Pairs(len)), None);
+        }
+        for len in [36, 40, 64, 72] {
+            assert_eq!(EmulatedNeon.execute(Layout::Sha256Pairs(len)), None);
+            assert_eq!(EmulatedArmV9.execute(Layout::Sha256Pairs(len)), None);
+        }
+        for len in [64, 72] {
+            assert_eq!(
+                EmulatedX86V4C.execute(Layout::Sha256Pairs(len)),
+                EmulatedX86V4C.execute(Layout::Sha256(len))
+            );
+        }
+
         // Portable kernels do not advertise a batch layout.
-        for layout in [Layout::Sha256, Layout::Sha512] {
+        for layout in [Layout::Sha256, Layout::Sha256Pairs, Layout::Sha512] {
             assert_eq!(EmulatedScalar.execute(layout(72)), None);
             assert_eq!(EmulatedX86V3.execute(layout(72)), None);
         }
@@ -183,7 +209,7 @@ mod tests {
         test::secret_hasher::<Sha256>();
         assert_eq!(
             Sha256::strided_pair_layout(72),
-            dispatch(Layout::Sha256(72))
+            dispatch(Layout::Sha256Pairs(72))
         );
         test::hash_strided::<Sha256>();
     }
