@@ -417,7 +417,7 @@ fn fuzz_planned<P: simplex::Simplex>(input: TwinConfigInput, terms: bool) {
         let _ = run_twins_planned::<P>(inner, plan, terms, tape);
     }));
     if let Err(payload) = run_result {
-        println!(
+        eprintln!(
             "Panicked with raw_bytes: {raw_bytes:?} tape: {printed:?} plan: {plan:?} terms: {terms}"
         );
         panic::resume_unwind(payload);

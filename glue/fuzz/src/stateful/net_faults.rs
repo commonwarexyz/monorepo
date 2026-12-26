@@ -145,6 +145,13 @@ impl PlanExtension for NetFaultsExt {
     reason = "the framing traits stay inside the crate, which instantiates NetFaults with its own framed inputs only"
 )]
 impl<I: FramedInner> NetFaults<I> {
+    /// The length of the inner input's config extensions and the plan slot;
+    /// the tape starts here.
+    pub(crate) const PREFIX_LEN: usize = SlottedFramedInput::<I::Config, NetFaultsExt>::PREFIX_LEN;
+
+    /// The bytes of an encoded input that hold the plan slot.
+    pub(crate) const SLOT: Range<usize> = FramedInput::<I::Config>::PREFIX_LEN..Self::PREFIX_LEN;
+
     /// Decodes the fuzzer's input `raw` in one pass: the inner input's config
     /// extensions, the 16-byte plan slot and the tape.
     pub fn decode(raw: &[u8]) -> Self {

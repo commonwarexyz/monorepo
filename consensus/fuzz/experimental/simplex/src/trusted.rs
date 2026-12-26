@@ -162,7 +162,7 @@ where
 /// Rethrows a run's panic as the base entries do, or reports the end of the run.
 fn finish(result: std::thread::Result<()>, raw_bytes: Vec<u8>, observer: &dyn Observer) {
     if let Err(payload) = result {
-        println!("Panicked with raw_bytes: {:?}", raw_bytes);
+        eprintln!("Panicked with raw_bytes: {:?}", raw_bytes);
         panic::resume_unwind(payload);
     }
     observer.done();
