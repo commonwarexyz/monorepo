@@ -145,7 +145,7 @@ pub fn test_config(
             BlockRef::new(
                 ChainId::new(chain),
                 Height::zero(),
-                digest(b"mock genesis", seed + u64::from(chain)),
+                digest(b"mock genesis", seed.wrapping_add(u64::from(chain))),
             )
         })
         .collect();

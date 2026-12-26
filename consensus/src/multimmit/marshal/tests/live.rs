@@ -85,15 +85,17 @@ async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, de
 
 /// A replacement joins the verification that lost its first caller. Only the second peer can
 /// serve a retry after a negative verdict blocks the first peer.
+///
+/// Node 1 must turn away peer proofs of the certificate, so that only its fetches verify it.
 async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
     let mailbox = harness.mailbox(1);
     let expected = &harness.script.views[view].lqc;
     let id = expected.id::<Sha256>();
     let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
-    let release = gate.pause();
+    let release = gate.pause_for(id);
     let mut first = Box::pin(mailbox.fetch_certificate(id));
     assert!(futures::poll!(&mut first).is_pending());
-    while gate.started() == 0 {
+    while gate.started_for(&id) == 0 {
         harness.settle(Duration::from_millis(5)).await;
     }
     drop(first);
@@ -103,7 +105,7 @@ async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
     let mut replacement = Box::pin(mailbox.fetch_certificate(id));
     assert!(futures::poll!(&mut replacement).is_pending());
     mailbox.progress().await.unwrap();
-    assert_eq!(gate.started(), 1);
+    assert_eq!(gate.started_for(&id), 1);
     if invalid {
         harness.start(2).await;
         seed_holder(harness, 2).await;
@@ -112,7 +114,7 @@ async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
         .send(if invalid { Err(Rejected) } else { Ok(()) })
         .unwrap();
     assert_eq!(replacement.await.unwrap(), harness.script.views[view].lqc);
-    assert_eq!(gate.started(), 1 + usize::from(invalid));
+    assert_eq!(gate.started_for(&id), 1 + usize::from(invalid));
 }
 
 /// Stages and proves every view on `node`, then waits until it delivers the whole script.
@@ -222,10 +224,18 @@ pub(crate) fn exercise(input: &[u8]) {
         harness.limits.max_pending_acks = NZUsize!(1 + schedule.index() % 5);
         harness.limits.max_serving = NZUsize!(1 + schedule.index() % 3);
 
+        // Draw the stall and the certificate node 1 may resolve here, in input order, so that
+        // node 1 turns away peer proofs of that certificate from its first start until the
+        // resolution ends.
+        let stalled = schedule.byte();
+        let resolved = (flags & 4 == 0).then(|| schedule.index() % views);
+        let target = resolved.map(|view| harness.script.views[view].lqc.id::<Sha256>());
+        harness.refuse_proofs(1, target);
+
         // Stall node 1's first write, then seed node 0 with the whole history.
         harness.start(0).await;
         harness.start(1).await;
-        stall(&mut harness, &blocks, flags & 2 != 0, schedule.byte()).await;
+        stall(&mut harness, &blocks, flags & 2 != 0, stalled).await;
         seed_holder(&harness, 0).await;
 
         // Node 1 either installs the first floor or resolves a certificate through a paused
@@ -233,19 +243,17 @@ pub(crate) fn exercise(input: &[u8]) {
         let client = harness.mailbox(1);
         let app = harness.applications[1].clone();
         app.set_auto(false);
-        let base = if flags & 4 != 0 {
-            let floor = harness.script.views[0].floor(harness.script.tips[1].clone());
-            client.install_floor(floor).await.unwrap();
-            harness.script.views[0].ordered().len()
-        } else {
-            resolve(
-                &mut harness,
-                schedule.index() % views,
-                flags & 8 != 0,
-                schedule.byte(),
-            )
-            .await;
-            0
+        let base = match resolved {
+            None => {
+                let floor = harness.script.views[0].floor(harness.script.tips[1].clone());
+                client.install_floor(floor).await.unwrap();
+                harness.script.views[0].ordered().len()
+            }
+            Some(view) => {
+                resolve(&mut harness, view, flags & 8 != 0, schedule.byte()).await;
+                harness.refuse_proofs(1, None);
+                0
+            }
         };
 
         // Prove the views in a drawn order, each bare or with its record, and some twice.
@@ -332,4 +340,69 @@ fn live_schedules_cover_retry_install_and_interrupted_append() {
     ] {
         exercise(seed);
     }
+}
+
+#[test]
+fn a_refused_proof_of_the_target_leaves_its_fetch_counts_exact() {
+    runner(17).start(|context| async move {
+        let mut harness = Harness::new(context, 17, 3).await;
+        for _ in 0..3 {
+            harness.script.certify([1, 1]);
+        }
+        // A second verification slot lets a duplicate fetch start a verification.
+        harness.limits.max_serving = NZUsize!(2);
+        let expected = Arc::clone(&harness.script.views[0].lqc);
+        let id = expected.id::<Sha256>();
+        harness.refuse_proofs(1, Some(id));
+        harness.start(0).await;
+        harness.start(1).await;
+        seed_holder(&harness, 0).await;
+
+        // Once consensus is quiet, node 1 asks its peer for the proof after genesis, which
+        // carries the first view's L-QC. The refused proof neither starts a verification nor
+        // takes the pause armed for the fetch.
+        let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
+        let release = gate.pause_for(id);
+        harness.settle(Duration::from_secs(3)).await;
+        assert!(harness.refused_proofs(1) > 0);
+        assert_eq!(gate.started_for(&id), 0);
+
+        // The fetch takes the pause. While it is held, peers keep offering the refused proof,
+        // and a replacement caller joins the running verification instead of fetching again.
+        let mailbox = harness.mailbox(1);
+        let mut first = Box::pin(mailbox.fetch_certificate(id));
+        assert!(futures::poll!(&mut first).is_pending());
+        while gate.started_for(&id) == 0 {
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        drop(first);
+        let refused = harness.refused_proofs(1);
+        harness.settle(Duration::from_millis(300)).await;
+        let mut replacement = Box::pin(mailbox.fetch_certificate(id));
+        assert!(futures::poll!(&mut replacement).is_pending());
+        harness.settle(Duration::from_millis(500)).await;
+        assert!(harness.refused_proofs(1) > refused);
+        assert_eq!(gate.started_for(&id), 1);
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(replacement.await.unwrap(), expected);
+        harness.settle(Duration::from_millis(500)).await;
+        assert_eq!(gate.started_for(&id), 1);
+    });
+}
+
+#[test]
+fn quiet_period_proof_is_not_a_fetch_retry() {
+    // Node 1 verifies a quiet-period peer proof of another view while it resolves the fetch.
+    exercise(&[0x5b, 0x29, 0xbd, 0xfe]);
+    exercise(&[
+        0x98, 0x07, 0x7a, 0x81, 0xa7, 0x1b, 0x3e, 0xe9, 0x32, 0x3b, 0x35, 0x95, 0x2f, 0x21, 0x35,
+        0x0f, 0xa2, 0xff, 0x91, 0xff, 0xb8, 0x3a, 0xeb, 0x13,
+    ]);
+}
+
+#[test]
+fn the_largest_seed_builds_a_committee() {
+    // The input maps to seed u64::MAX, from which the mock derives one genesis tip per chain.
+    exercise(&[0xff; 8]);
 }
