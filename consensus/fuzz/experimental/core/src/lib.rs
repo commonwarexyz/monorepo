@@ -1937,9 +1937,24 @@ pub async fn try_journaled_votes<P: simplex::Simplex>(
     partition: &str,
     read: u64,
 ) -> Result<Vec<JournalRecord>, JournalError> {
+    try_journaled_votes_with_digest::<P::Scheme, Sha256Digest>(context, scheme, partition, read)
+        .await
+}
+
+/// [`try_journaled_votes`] for a journal whose proposals carry payloads of
+/// type `D`, such as the commitments of the coding marshal.
+pub async fn try_journaled_votes_with_digest<S, D>(
+    context: deterministic::Context,
+    scheme: &S,
+    partition: &str,
+    read: u64,
+) -> Result<Vec<JournalRecord>, JournalError>
+where
+    S: CertificateScheme<Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>>,
+    D: Digest,
+{
     let context = context.with_attribute("read", read);
-    let mut replay =
-        try_open_voter_journal::<P::Scheme, Sha256Digest>(&context, scheme, partition).await?;
+    let mut replay = try_open_voter_journal::<S, D>(&context, scheme, partition).await?;
     let mut records = Vec::new();
     while let Some(item) = replay.next().await {
         let (section, offset, _, artifact) = item?;

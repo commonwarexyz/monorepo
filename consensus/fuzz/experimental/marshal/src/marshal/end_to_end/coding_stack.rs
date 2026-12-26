@@ -53,8 +53,7 @@ use commonware_consensus_fuzz_core::{
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     knobs::KnobPlan,
     simplex::Simplex,
-    sizes,
-    yielding_sync::{self, YieldingSyncContext},
+    sizes, storage_io,
 };
 use commonware_cryptography::{
     Digest as _, Digested, Digestible, Hasher, Sha256,
@@ -336,6 +335,8 @@ pub(crate) struct CodingValidator<P: Simplex> {
     /// The height its marshal dispatches first: one above the last height it
     /// processed before a restart, genesis otherwise.
     pub(crate) dispatch_from: Height,
+    /// The tasks of its marshal actor and its shard engine.
+    pub(crate) tasks: [Handle<()>; 2],
 }
 
 /// Records every peer an honest resolver blocks into the extended poison
@@ -522,7 +523,7 @@ where
         max_repair: sizes::max_repair(NZUsize!(10)),
         max_pending_acks,
         block_codec_config: (),
-        partition_prefix: format!("validator-{validator}"),
+        partition_prefix: super::storage_io::marshal_prefix(&validator),
         prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
         replay_buffer: NZUsize!(1024),
         key_write_buffer: NZUsize!(1024),
@@ -584,15 +585,15 @@ where
         CutChannel::BlockRelay,
         clog::wrap(&context, &validator, shard_receiver),
     );
-    shard_engine.start((
+    let shard_task = shard_engine.start((
         shard_sender,
         marshal_gate(tap, shard_receiver, MarshalChannel::Broadcast),
     ));
 
     let finalizations_by_height = immutable::Archive::init(
-        YieldingSyncContext::new(
+        storage_io::wrap_context(
             context.child("finalizations_by_height"),
-            yielding_sync::turns(),
+            &config.partition_prefix,
         ),
         immutable::Config {
             metadata_partition: format!(
@@ -632,7 +633,7 @@ where
     .await
     .expect("failed to initialize finalizations by height archive");
     let finalized_blocks = immutable::Archive::init(
-        YieldingSyncContext::new(context.child("finalized_blocks"), yielding_sync::turns()),
+        storage_io::wrap_context(context.child("finalized_blocks"), &config.partition_prefix),
         immutable::Config {
             metadata_partition: format!("{}-finalized-blocks-metadata", config.partition_prefix),
             freezer_table_partition: format!(
@@ -666,13 +667,13 @@ where
     .expect("failed to initialize finalized blocks archive");
 
     let (actor, mailbox, floor) = Actor::init(
-        YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
+        storage_io::wrap_context(context.child("actor"), &config.partition_prefix),
         log.certificates(finalizations_by_height, provider),
         log.blocks(finalized_blocks),
         config,
     )
     .await;
-    actor.start(reporter(delivery_reporter), shard_mailbox.clone(), resolver);
+    let actor_task = actor.start(reporter(delivery_reporter), shard_mailbox.clone(), resolver);
 
     CodingValidator {
         mailbox,
@@ -681,6 +682,7 @@ where
         dispatch_from: floor
             .processed()
             .map_or(Height::zero(), |processed| processed.height().next()),
+        tasks: [actor_task, shard_task],
     }
 }
 
@@ -1113,7 +1115,7 @@ where
 {
     let settings = EngineSettings::from_knobs(knobs);
     let engine = Engine::new(
-        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
+        storage_io::wrap_context(context.child("engine"), &partition),
         config::Config {
             blocker,
             scheme,
