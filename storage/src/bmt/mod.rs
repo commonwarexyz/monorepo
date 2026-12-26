@@ -43,9 +43,9 @@
 
 use alloc::{
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
+use batch::Batch;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, FixedSize, Read, ReadExt, ReadRangeExt, Write, util::max_items_size,
@@ -55,6 +55,8 @@ use commonware_parallel::Sequential;
 use commonware_utils::{non_empty_vec, vec::NonEmptyVec};
 use core::borrow::Borrow;
 use thiserror::Error;
+
+mod batch;
 
 /// There should never be more than 32 sibling levels in a proof. Because
 /// [Proof::leaf_count] is a `u32`, a tree can have at most `u32::MAX` leaves,
@@ -96,7 +98,7 @@ impl<H: Hasher> Builder<H> {
 
     /// Adds a leaf to the Binary Merkle Tree.
     ///
-    /// When added, the leaf is hashed with its position.
+    /// Returns the position that will be hashed with the leaf when building the tree.
     ///
     /// # Panics
     ///
@@ -107,8 +109,7 @@ impl<H: Hasher> Builder<H> {
         let position: u32 = self.leaves.len().try_into().expect("too many leaves");
         assert!(position < u32::MAX, "too many leaves");
 
-        let digest = H::hash(&[&position.to_be_bytes(), leaf.as_ref()]);
-        self.leaves.push(digest);
+        self.leaves.push(*leaf);
         position
     }
 
@@ -117,7 +118,79 @@ impl<H: Hasher> Builder<H> {
     /// It is valid to build a tree with no leaves, in which case
     /// just an "empty" node is included (no leaves will be provable).
     pub fn build(self) -> Tree<H::Digest> {
-        Tree::new::<H>(self.leaves)
+        let empty = self.leaves.is_empty();
+        let mut levels = Vec::with_capacity(levels_in_tree(self.leaves.len() as u32));
+        let root = self.reduce(Some(&mut levels));
+        Tree {
+            empty,
+            levels: non_empty_vec![@levels],
+            root,
+        }
+    }
+
+    /// Returns the same count-bound root as [Self::build] without retaining proof levels.
+    pub fn build_root(self) -> H::Digest {
+        self.reduce(None)
+    }
+
+    fn reduce(self, mut levels: Option<&mut Vec<NonEmptyVec<H::Digest>>>) -> H::Digest {
+        // Bind each leaf to its position. The empty tree has one unprovable placeholder.
+        let mut current = self.leaves;
+        let count = current.len() as u32;
+        let mut scratch = Vec::new();
+        let positions = Batch::new::<H>(u32::SIZE);
+        if current.is_empty() {
+            current.push(H::hash(&[]));
+        } else if positions.has_layout() {
+            positions.hash::<H, _>(&mut scratch, &mut current, |i, leaf| {
+                ((i as u32).to_be_bytes(), leaf)
+            });
+        } else {
+            for (i, leaf) in current.iter_mut().enumerate() {
+                *leaf = H::hash(&[&(i as u32).to_be_bytes(), leaf.as_ref()]);
+            }
+        }
+
+        // Duplicate the last child of each odd level. A root-only build alternates
+        // between two buffers, reusing the children once their parents are ready.
+        let parents = Batch::new::<H>(H::Digest::EMPTY.as_ref().len());
+        let mut next = Vec::new();
+        while current.len() > 1 {
+            if parents.has_layout() {
+                next.resize(current.len().div_ceil(2), H::Digest::EMPTY);
+                parents.hash::<H, _>(&mut scratch, &mut next, |i, _| {
+                    let left = current[2 * i];
+                    (left, current.get(2 * i + 1).copied().unwrap_or(left))
+                });
+            } else {
+                // Borrow the children directly when the hasher prefers pairs.
+                next.clear();
+                next.reserve(current.len().div_ceil(2));
+                let mut pairs = current
+                    .chunks(2)
+                    .map(|pair| [pair[0].as_ref(), pair.last().unwrap().as_ref()]);
+                while let Some(left) = pairs.next() {
+                    if let Some(right) = pairs.next() {
+                        let (a, b) = H::hash_pair(&left, &right, &Sequential);
+                        next.push(a);
+                        next.push(b);
+                    } else {
+                        next.push(H::hash(&left));
+                    }
+                }
+            }
+            core::mem::swap(&mut current, &mut next);
+            if let Some(levels) = &mut levels {
+                levels.push(non_empty_vec![@core::mem::take(&mut next)]);
+            }
+        }
+
+        // Finalize with the original count, including zero for the empty tree.
+        let root = H::hash(&[&count.to_be_bytes(), current[0].as_ref()]);
+        if let Some(levels) = levels {
+            levels.push(non_empty_vec![@current]);
+        }
+        root
     }
 }
 
@@ -139,74 +212,6 @@ pub struct Tree<D: Digest> {
 }
 
 impl<D: Digest> Tree<D> {
-    /// Builds a Merkle Tree from a slice of position-hashed leaf digests.
-    fn new<H: Hasher<Digest = D>>(mut leaves: Vec<D>) -> Self {
-        // If no leaves, add an empty node.
-        //
-        // Because this node only includes a position, there is no way a valid proof
-        // can be generated that references it.
-        let mut empty = false;
-        let leaf_count = leaves.len() as u32;
-        if leaves.is_empty() {
-            leaves.push(H::hash(&[]));
-            empty = true;
-        }
-
-        // Create the first level
-        let mut levels = non_empty_vec![non_empty_vec![@leaves]];
-
-        // Construct the tree level-by-level
-        let mut current_level = levels.last();
-        while !current_level.is_singleton() {
-            let mut next_level = Vec::with_capacity(current_level.len().get().div_ceil(2));
-
-            // Process four nodes (two sibling pairs) at a time, duplicating an unpaired
-            // trailing node. Hashing both pairs together lets the underlying hasher
-            // interleave independent messages (see `Hasher::hash_pair`). A trailing
-            // group with a single pair falls back to a single hash.
-            for group in current_level.chunks(4) {
-                match group {
-                    [a, b, c, d] => {
-                        let (left, right) = H::hash_pair(
-                            &[a.as_ref(), b.as_ref()],
-                            &[c.as_ref(), d.as_ref()],
-                            &Sequential,
-                        );
-                        next_level.push(left);
-                        next_level.push(right);
-                    }
-                    [a, b, c] => {
-                        let (left, right) = H::hash_pair(
-                            &[a.as_ref(), b.as_ref()],
-                            &[c.as_ref(), c.as_ref()],
-                            &Sequential,
-                        );
-                        next_level.push(left);
-                        next_level.push(right);
-                    }
-                    [a, b] => next_level.push(H::hash(&[a.as_ref(), b.as_ref()])),
-                    [a] => next_level.push(H::hash(&[a.as_ref(), a.as_ref()])),
-                    _ => unreachable!("chunks(4) yields at most 4 elements"),
-                }
-            }
-
-            // Add the computed level to the tree
-            levels.push(non_empty_vec![@next_level]);
-            current_level = levels.last();
-        }
-
-        // Compute the finalized root: H(leaf_count || tree_root)
-        // This binds the root to the tree size, preventing malleability attacks.
-        let tree_root = levels.last().first();
-        let root = H::hash(&[&leaf_count.to_be_bytes(), tree_root.as_ref()]);
-
-        Self {
-            empty,
-            levels,
-            root,
-        }
-    }
-
     /// Returns the finalized root of the tree.
     ///
     /// The root incorporates the leaf count via `H(leaf_count || tree_root)`,
@@ -839,9 +844,52 @@ impl<D: Digest> Proof<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merkle::hasher::{HINTED_PAIRS, HINTED_SLOTS, Hinted};
     use commonware_codec::{Decode, Encode};
     use commonware_cryptography::sha256::{Digest, Sha256};
     use rstest::rstest;
+
+    type Wide = Hinted<4, 3, 80, 64>;
+
+    #[test]
+    fn build_batches_and_root_only() {
+        // Nine leaves produce widths 9, 5, 3, 2, 1. The wide groups cover 8 + 4 + 3 slots.
+        for (count, slots, pairs) in [(0, 0, 0), (1, 0, 0), (2, 0, 1), (9, 15, 1)] {
+            let leaves: Vec<_> = (0..count)
+                .map(|i: u32| Sha256::hash(&[&i.to_be_bytes()]))
+                .collect();
+            let builder = || {
+                let mut builder = Builder::<Wide>::new(leaves.len());
+                for (i, leaf) in leaves.iter().enumerate() {
+                    assert_eq!(builder.add(leaf), i as u32);
+                }
+                builder
+            };
+
+            // Both builds must take the same wide groups and pair tails.
+            HINTED_SLOTS.set(0);
+            HINTED_PAIRS.set(0);
+            let tree = builder().build();
+            assert_eq!(HINTED_SLOTS.replace(0), slots);
+            assert_eq!(HINTED_PAIRS.replace(0), pairs);
+            assert_eq!(builder().build_root(), tree.root());
+            assert_eq!(HINTED_SLOTS.get(), slots);
+            assert_eq!(HINTED_PAIRS.get(), pairs);
+
+            // The scalar verifier independently checks the position, siblings and count.
+            if leaves.is_empty() {
+                let empty = Sha256::hash(&[]);
+                assert_eq!(tree.root(), Sha256::hash(&[&0u32.to_be_bytes(), &empty]));
+                assert!(tree.proof(0).is_err());
+            }
+            for (i, leaf) in leaves.iter().enumerate() {
+                tree.proof(i as u32)
+                    .unwrap()
+                    .verify_element_inclusion::<Sha256>(i as u32, leaf, &tree.root())
+                    .unwrap();
+            }
+        }
+    }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/2837
     ///

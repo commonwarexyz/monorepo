@@ -1009,8 +1009,7 @@ fn verify_commitment<H: Hasher, S: Strategy>(
         .for_each(|digest| {
             builder.add(&digest);
         });
-    let tree = builder.build();
-    if tree.root() != *root {
+    if builder.build_root() != *root {
         return Err(Error::Inconsistent);
     }
 
