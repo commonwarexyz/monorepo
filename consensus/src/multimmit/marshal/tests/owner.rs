@@ -18,10 +18,12 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _, deterministic,
+    mocks::{PendingSyncs, drive_pending_syncs, release_pending_syncs},
     telemetry::metrics::metric_sum,
 };
 use commonware_utils::{NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
+use futures::FutureExt as _;
 use std::{
     num::NonZeroU16,
     sync::{
@@ -123,6 +125,51 @@ fn a_stalled_append_keeps_its_fetch_credit_until_storage_finishes() {
         second.await.unwrap();
         third.await.unwrap();
         assert_eq!(counter(&context, "ledger_fetches_total"), 3);
+    });
+}
+
+#[rstest::rstest]
+fn acknowledged_custody_survives_any_held_sync(#[values(0, 1, 2)] held: usize) {
+    let (acknowledged, checkpoint) = runner(6).start_and_recover(|context| async move {
+        let mut harness = Harness::new(context, 6, 1).await;
+        let syncs = PendingSyncs::default();
+        harness.syncs = syncs.clone();
+        drive_pending_syncs(&syncs, harness.start(0)).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        let mailbox = harness.mailbox(0);
+        let mut custody = Vec::new();
+
+        // The first cut opens the stream's segment, so it syncs the index, the values and the
+        // manifest that names them. One of those syncs never completes.
+        let first = mailbox.stage_block(Arc::clone(&blocks[0])).await.unwrap();
+        custody.push(Box::pin(first.wait()));
+        harness.settle(Duration::from_millis(20)).await;
+        assert_eq!(syncs.lock().len(), 3);
+        let _stalled = syncs.lock().remove(held);
+        release_pending_syncs(&syncs);
+
+        // Every sync of the next cut completes.
+        let second = mailbox.stage_block(Arc::clone(&blocks[1])).await.unwrap();
+        custody.push(Box::pin(second.wait()));
+        for _ in 0..20 {
+            harness.settle(Duration::from_millis(5)).await;
+            release_pending_syncs(&syncs);
+        }
+        custody
+            .into_iter()
+            .map(|custody| matches!(custody.now_or_never(), Some(Ok(()))))
+            .collect::<Vec<_>>()
+    });
+
+    // After a crash, every block whose custody was acknowledged is held.
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let mut harness = Harness::new(context, 6, 1).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        harness.start(0).await;
+        for (block, acknowledged) in blocks.iter().zip(acknowledged) {
+            let found = harness.mailbox(0).get_block(block.reference()).await;
+            assert!(found.unwrap().is_some() || !acknowledged);
+        }
     });
 }
 
