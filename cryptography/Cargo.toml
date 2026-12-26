@@ -22,6 +22,7 @@ blake3 = { workspace = true, features = ["zeroize"] }
 blst = { workspace = true, optional = true, features = ["no-threads"] }
 bytes.workspace = true
 cfg-if.workspace = true
+chacha20poly1305 = { workspace = true, features = ["alloc"] }
 commonware-codec.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
@@ -48,16 +49,12 @@ x25519-dalek = { workspace = true, features = ["static_secrets", "zeroize"] }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# aws-lc-rs provides optimized P-256 verification and ChaCha20-Poly1305 on x86_64 and aarch64.
-aws-lc-rs.workspace = true
+# aws-lc-rs provides optimized P-256 verification and ChaCha20-Poly1305 on x86_64 and aarch64
+# when `std` is enabled.
+aws-lc-rs = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 cpufeatures.workspace = true
-
-[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.chacha20poly1305]
-workspace = true
-default-features = false
-features = ["alloc"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
 # Enable the JS backend for transitive dependencies that use getrandom on WASM.
@@ -82,6 +79,10 @@ commonware-parallel = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 ecdsa = { workspace = true, features = ["alloc"] }
 rstest.workspace = true
+
+[package.metadata.cargo-udeps.ignore]
+# Used on non-x86_64/aarch64 targets and in `no_std` builds where `aws-lc-rs` is disabled.
+normal = ["chacha20poly1305"]
 
 [lib]
 bench = false
@@ -112,6 +113,7 @@ std = [
 	"commonware-math/std",
 	"commonware-parallel/std",
 	"commonware-utils/std",
+	"dep:aws-lc-rs",
 	"dep:paste",
 	"ecdsa/std",
 	"fixedbitset/std",
