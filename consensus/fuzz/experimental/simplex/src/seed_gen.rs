@@ -1,0 +1,2249 @@
+//! The seed registry of the Simplex fuzz targets
+//! (`examples/simplex_seed_gen.rs`,
+//! [`commonware_consensus_fuzz_core::seed_gen`]).
+//!
+//! A framed target's seeds are typed extension values, encoded with the
+//! extensions' own encoders, and a keyed runtime tape: each field steps
+//! through its own list of selectors ([`pick`]), so a batch reaches every
+//! value of every field. An unframed target's seeds are keyed candidates its
+//! own decoder reads, chosen to reach every required axis ([`select`]). The
+//! axes of a seed are the labels the reach audit decoders
+//! ([`crate::reach_audit`]) and the runners' recorder (`record_run_modes`)
+//! record for it before the run, and the decoded values no label names.
+
+use crate::{
+    Byzzfuzz, Chaos, ChaosTwins, CodeCoverage, FaultyNet, FloorFuzzInput, FloorMode, FuzzInput,
+    HappensBeforeCoverage, HappensBeforeStateCoverage, MalloryContainer, MalloryFuzzInput,
+    N7AuditInput, SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    SimplexCertificateMockAttributable, SimplexCertificateMockByzantineFirstLeader,
+    SimplexCertificateMockCustomRoundRobin, Standard, StateCoverage, TwinsCampaign, TwinsMutator,
+    blackout, compound, evidence, flood, fuzz, fuzz_audit_with, fuzz_cert_mock, fuzz_chaos_hosts,
+    fuzz_floor_audit, fuzz_n7_audit, fuzz_twins_audit, ghost, gray,
+    inputs::{
+        AuditInput, CampaignClogInput, CampaignInput, ChaosInput, ClogInput, CompoundInput,
+        FastInput, NotarizeOmissionInput, SlowInput, TwinsMutatorInput, VrfAuditInput,
+        VrfChaosInput, VrfTwinsMutatorInput, clogged, enveloped, fast, fuzz_audit_input,
+        fuzz_notarize_omission_input, slowed,
+    },
+    mallory::{
+        adversary::AdversaryRole,
+        schedule::{PAYLOAD_OFFSET, SCHEDULE_LEN, SCHEDULE_STEPS, Schedule, encode_role},
+    },
+    mallory_observe_input, proposal_switch, reach_audit, rollback, storage_copy,
+    twin_config::{self, ConfigPlan, TwinConfigInput},
+};
+use commonware_consensus_fuzz_core::{
+    channel_cut::ChannelCutExt,
+    congestion::CongestionExt,
+    extensions::{
+        BaseExt, ClogExt, CompoundExt, CoreProfile, FastN4, GhostExt, GhostNetExt, LowCapVrfN4,
+        NetworkExt, NotarizeOmissionExt, RejectCertExt, SlowExt, StandardN4, StandardN7,
+        StorageCopyExt, StrategyExt, TermExt, TwinConfigExt, WithholdExt,
+    },
+    fault_envelope::PLAN_SLOT_BYTES,
+    fault_profile::FaultProfileExt,
+    framing::{ConfigTuple, FramedInput, PlanExtension, SlottedFramedInput, catalog},
+    gray_failure::{Direction, GrayFailureInput, GrayKind, StartTrigger},
+    hetero::HeteroExt,
+    knobs::KnobsExt,
+    reach::{
+        self, decode_input,
+        labels::{fault, mode},
+    },
+    rollback::RollbackInput,
+    seed_gen::{
+        CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
+        axes, framed_tape, pick, reach_axes, select,
+    },
+    simplex::Simplex,
+    sizes,
+    storage_io::StorageIoExt,
+};
+use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData, ops::RangeInclusive};
+
+/// The byte lengths of an unframed target's candidates.
+const GUIDED_LENGTHS: RangeInclusive<usize> = MIN_SEED_BYTES..=160;
+
+/// The byte lengths of the candidates of an unframed target whose decoder
+/// reads more bytes for more steps.
+const LONG_LENGTHS: RangeInclusive<usize> = 96..=MAX_SEED_BYTES;
+
+/// A seed index as a byte.
+fn byte(value: usize) -> u8 {
+    u8::try_from(value % 256).expect("below 256")
+}
+
+/// Container selectors of the standard and seven-node profiles: 2 to 12
+/// containers.
+const CONTAINERS: &[u8] = &[1, 4, 7, 10, 2, 5, 11];
+
+/// Container selectors of the BLS12-381 VRF profile: 1 to 4 containers.
+const VRF_CONTAINERS: &[u8] = &[0, 1, 2, 3];
+
+fn base<P: CoreProfile>(i: usize, containers: &[u8]) -> BaseExt<P> {
+    BaseExt {
+        containers: pick(containers, i),
+        slow_certifiers: false,
+        forwarding: pick(&[0, 1, 2], i),
+        sizes_enable: pick(&[true, false], i),
+        mailbox: 0,
+        reporting: pick(&[0, 1, 2, 3, 4, 8, 12, 15, 6], i),
+        profile: PhantomData,
+    }
+}
+
+/// Lookahead classes of [`term`]: none, inside the term, at it and above it.
+#[derive(Clone, Copy)]
+enum Lookahead {
+    Zero,
+    Inside,
+    Boundary,
+    Above,
+}
+
+/// The lookahead selector of class `class` for terms of `views` views: the
+/// decoder takes a selector with bit 3 set to `1 + (bits 0..=2)` views
+/// (below the term's lookahead cap) and any other selector to no lookahead.
+fn lookahead(class: Lookahead, views: u8) -> u8 {
+    match class {
+        Lookahead::Zero => 0x00,
+        Lookahead::Inside => 0x08,
+        Lookahead::Boundary => 0x08 | (views - 1),
+        Lookahead::Above => 0x08 | views,
+    }
+}
+
+/// Term lengths 1 to 5, each with every lookahead class in turn, and every
+/// handoff.
+fn term(i: usize) -> TermExt {
+    let term = pick(&[0, 2, 5, 8, 12], i);
+    let views = TermExt {
+        term,
+        lookahead: 0,
+        handoff: 0,
+    }
+    .term_length()
+    .get();
+    let class = pick(
+        &[
+            Lookahead::Zero,
+            Lookahead::Inside,
+            Lookahead::Boundary,
+            Lookahead::Above,
+        ],
+        i / 5,
+    );
+    TermExt {
+        term,
+        lookahead: lookahead(class, u8::try_from(views).expect("a term fits a byte")),
+        handoff: pick(
+            &[0, 128, 255, 40, 100, 200, 85, 86, 170, 171, 20, 140, 230],
+            i,
+        ),
+    }
+}
+
+/// The partition, degraded links and certification of a run; the
+/// configuration steps through `configurations`.
+fn network<P: CoreProfile>(i: usize, configurations: &[u8]) -> NetworkExt<P> {
+    NetworkExt {
+        partition: pick(&[0, 1, 2, 0, 3, 0, 1], i),
+        degraded: pick(&[7, 7, 0], i / 2),
+        victim: pick(&[0, 1, 2, 3, 4, 5, 6, 7], i),
+        configuration: pick(configurations, i),
+        slow_certifiers: false,
+        certify_target: pick(&[0, 1, 2], i / 3),
+        static_part_seed: u16::from(byte(i)),
+        certify_mode: pick(&[0, 2, 3, 1], i),
+        profile: PhantomData,
+    }
+}
+
+fn strategy(i: usize) -> StrategyExt {
+    StrategyExt {
+        fault_bound: pick(&[0, 2, 4, 6, 7], i),
+        fault_rounds: pick(&[0, 1, 2, 3], i),
+        strategy: pick(&[0, 6, 7, 3, 6, 7, 5], i),
+    }
+}
+
+fn withhold(i: usize) -> WithholdExt {
+    WithholdExt {
+        draw: pick(&[0, 7, 3, 7, 5], i),
+        view: pick(&[0, 1, 2, 3], i),
+        target: pick(&[0, 1, 2], i),
+    }
+}
+
+/// A low selector byte of a fault extension: `modes` steps through its mode
+/// selectors, and the bits above step through every value.
+fn selector(modes: &[u8], i: usize) -> u8 {
+    pick(modes, i) | (byte(i % 32) << 3)
+}
+
+fn knobs(i: usize) -> KnobsExt {
+    KnobsExt {
+        raw: [
+            pick(&[0, 10, 11, 12, 13, 14, 15], i) | (pick(&[0, 1, 2, 3], i) << 4),
+            byte(i),
+            byte(i * 7),
+            byte(i * 13),
+        ],
+    }
+}
+
+fn congestion(i: usize) -> CongestionExt {
+    CongestionExt {
+        raw: [selector(&[0, 4, 5, 6, 7], i), byte(i * 3)],
+    }
+}
+
+fn hetero(i: usize) -> HeteroExt {
+    HeteroExt {
+        raw: [selector(&[0, 4, 5, 6, 7], i + 1), byte(i)],
+    }
+}
+
+fn channel_cut(i: usize) -> ChannelCutExt {
+    ChannelCutExt {
+        raw: [selector(&[0, 4, 5, 6, 7], i + 2), byte(i * 11)],
+    }
+}
+
+fn storage_io(i: usize) -> StorageIoExt {
+    StorageIoExt {
+        raw: [selector(&[0, 4, 5, 6, 7], i + 3), byte(i * 5)],
+    }
+}
+
+/// Profile bytes that step through every mode, half of them with a profile.
+fn fault_profile(i: usize) -> FaultProfileExt {
+    FaultProfileExt {
+        raw: [byte(i * 29), byte(i * 7)],
+    }
+}
+
+/// Four nodes, five and six nodes, and four correct nodes; no quiet pair.
+const STANDARD_CONFIGURATIONS: &[u8] = &[0, 12, 15, 13, 15];
+
+/// Seven nodes with two faults, five and six nodes, seven nodes with one
+/// fault, and seven correct nodes; neither the quiet pair nor five faults.
+const N7_CONFIGURATIONS: &[u8] = &[0, 10, 11, 12, 14];
+
+fn standard(i: usize) -> catalog::Standard {
+    (
+        base(i, CONTAINERS),
+        term(i),
+        network::<StandardN4>(i, STANDARD_CONFIGURATIONS),
+        strategy(i),
+        withhold(i),
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+        fault_profile(i),
+    )
+}
+
+fn campaign(i: usize) -> catalog::Campaign {
+    (base(i, CONTAINERS), term(i))
+}
+
+/// A plan slot: empty for every sixth seed, else bytes that step through
+/// every value.
+fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
+    if i % 6 == 0 {
+        return [0; PLAN_SLOT_BYTES];
+    }
+    std::array::from_fn(|b| byte(i * 37 + b * 11))
+}
+
+/// `count` framed seeds of `name`: the extensions `extensions(i)` and the
+/// keyed tape.
+fn framed<T: ConfigTuple>(
+    name: &str,
+    count: usize,
+    extensions: impl Fn(usize) -> T,
+) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            FramedInput {
+                extensions: extensions(i),
+                tape: framed_tape(name, FramedInput::<T>::PREFIX_LEN, i, count),
+            }
+            .encode()
+        })
+        .collect()
+}
+
+/// `count` slotted seeds of `name`: the extensions `extensions(i)`, the plan
+/// of [`slot`] and the keyed tape.
+fn slotted<T: ConfigTuple, P: PlanExtension>(
+    name: &str,
+    count: usize,
+    extensions: impl Fn(usize) -> T,
+) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            SlottedFramedInput {
+                extensions: extensions(i),
+                plan: P::decode_slot(&slot(i)),
+                tape: framed_tape(name, SlottedFramedInput::<T, P>::PREFIX_LEN, i, count),
+            }
+            .encode()
+        })
+        .collect()
+}
+
+fn decoded<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8]) -> Result<T, String> {
+    decode_input::<T>(data).ok_or_else(|| "the decoder refuses the input".to_string())
+}
+
+/// The parameters of a decoded framed input: its extensions; and its raw
+/// bytes: its tape.
+fn framed_summary<T: ConfigTuple + Debug>(framed: &FramedInput<T>) -> SeedSummary {
+    SeedSummary::new(format!("{:?}", framed.extensions), framed.tape.clone(), [])
+}
+
+fn slotted_summary<T: ConfigTuple + Debug, P: PlanExtension + Debug>(
+    framed: &SlottedFramedInput<T, P>,
+) -> SeedSummary {
+    SeedSummary::new(
+        format!("{:?} {:?}", framed.extensions, framed.plan),
+        framed.tape.clone(),
+        [],
+    )
+}
+
+/// A decoded input without its runtime tape and raw bytes, as text.
+fn params_of(input: &FuzzInput) -> String {
+    let mut input = input.clone();
+    input.tape.clear();
+    input.raw_bytes.clear();
+    format!("{input:?}")
+}
+
+/// Records the modes of a run of `input` under the scheme `P`, with its
+/// per-request handoff answers and its size plan armed, as its runner records
+/// them.
+fn record_modes<P: Simplex>(input: &FuzzInput) {
+    let _per_request = crate::arm_per_request(input);
+    let _sizes = input.sizes_enable.then(|| sizes::arm(input.runtime_tape()));
+    crate::record_run_modes(input, P::effective_term_length(input.term_length));
+}
+
+fn modes<P: Simplex>(input: &FuzzInput) -> BTreeSet<String> {
+    reach_axes(|| record_modes::<P>(input))
+}
+
+/// The labels the reach audit decoder of the profiled target `name` records
+/// for `data`.
+fn profiled(name: &str, data: &[u8]) -> BTreeSet<String> {
+    let target = reach_audit::TARGETS
+        .iter()
+        .find(|target| target.profile.target == name)
+        .expect("a profiled target");
+    reach_axes(|| (target.decode)(data))
+}
+
+fn liveness(input: &FuzzInput) -> &'static str {
+    axes::liveness(crate::should_bound_standard_liveness(input))
+}
+
+/// A standard seed, summarized with the labels of the standard decoder.
+fn inspect_standard(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: FramedInput<catalog::Standard> = decoded(data)?;
+    let input = framed.clone().into_fuzz_input();
+    let summary = framed_summary(&framed);
+    Ok(SeedSummary {
+        axes: profiled("exp_simplex_cert_mock", data),
+        ..summary
+    }
+    .with([liveness(&input)]))
+}
+
+fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: ClogInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input().0;
+    Ok(SeedSummary {
+        axes: profiled("exp_simplex_cert_mock_clog", data),
+        ..slotted_summary(&framed)
+    }
+    .with([liveness(&input)]))
+}
+
+fn inspect_slow(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: SlowInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input().0;
+    Ok(SeedSummary {
+        axes: profiled("exp_simplex_cert_mock_slow", data),
+        ..slotted_summary(&framed)
+    }
+    .with([liveness(&input)]))
+}
+
+fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: CompoundInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input().0;
+    Ok(SeedSummary {
+        axes: profiled("exp_simplex_cert_mock_compound", data),
+        ..slotted_summary(&framed)
+    }
+    .with([liveness(&input)]))
+}
+
+fn inspect_n7(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: N7AuditInput = decoded(data)?;
+    let reject_cert = framed.extensions.5.reject_cert;
+    let mut input = framed.clone().into_fuzz_input();
+    crate::arm_reject_cert::<SimplexCertificateMockAttributable>(&mut input, reject_cert);
+    Ok(SeedSummary {
+        axes: profiled("exp_simplex_cert_mock_attributable_n7_audit", data),
+        ..framed_summary(&framed)
+    }
+    .with([liveness(&input)]))
+}
+
+fn inspect_chaos(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: ChaosInput = decoded(data)?;
+    Ok(SeedSummary {
+        axes: profiled("exp_simplex_cert_mock_chaos", data),
+        ..framed_summary(&framed)
+    })
+}
+
+fn inspect_audit<P: Simplex>(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: AuditInput = decoded(data)?;
+    let reject_cert = framed.extensions.5.reject_cert;
+    let mut input = framed.clone().into_fuzz_input();
+    crate::arm_reject_cert::<P>(&mut input, reject_cert);
+    Ok(SeedSummary {
+        axes: modes::<P>(&input),
+        ..framed_summary(&framed)
+    }
+    .with([liveness(&input)]))
+}
+
+fn inspect_notarize_omission(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: NotarizeOmissionInput = decoded(data)?;
+    let victim = framed.extensions.1.victim;
+    let input = framed.clone().into_fuzz_input();
+    Ok(SeedSummary {
+        axes: modes::<SimplexCertificateMock>(&input),
+        ..framed_summary(&framed)
+    }
+    .with_axis(format!("notarize_omission_victim_{victim}")))
+}
+
+fn inspect_fast(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: FastInput = decoded(data)?;
+    let input = fast(framed.clone());
+    Ok(SeedSummary {
+        axes: modes::<SimplexCertificateMock>(&input),
+        ..framed_summary(&framed)
+    }
+    .with([if input.slow_certifiers {
+        "fast_slow_certifiers"
+    } else {
+        "fast_prompt_certifiers"
+    }]))
+}
+
+fn inspect_campaign(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: CampaignInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input();
+    Ok(SeedSummary {
+        axes: modes::<SimplexCertificateMock>(&input),
+        ..framed_summary(&framed)
+    })
+}
+
+fn inspect_campaign_clog(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: CampaignClogInput = decoded(data)?;
+    let summary = slotted_summary(&framed);
+    let axes = reach_axes(|| {
+        clogged(framed).run(|input| record_modes::<SimplexCertificateMock>(&input));
+    });
+    Ok(SeedSummary { axes, ..summary })
+}
+
+/// The modes of `input` and the scope of its strategy, which the recorder
+/// names only for a run with a Byzantine node or an adaptive partition.
+fn strategy_modes<P: Simplex>(input: &FuzzInput) -> BTreeSet<String> {
+    reach_axes(|| {
+        record_modes::<P>(input);
+        reach::record_strategy(&input.strategy);
+    })
+}
+
+fn inspect_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: TwinsMutatorInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input();
+    Ok(SeedSummary {
+        axes: strategy_modes::<SimplexCertificateMock>(&input),
+        ..framed_summary(&framed)
+    })
+}
+
+fn inspect_vrf_chaos(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: VrfChaosInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input();
+    Ok(SeedSummary {
+        axes: modes::<SimplexBls12381ThresholdVrf>(&input),
+        ..framed_summary(&framed)
+    })
+}
+
+fn inspect_vrf_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: VrfTwinsMutatorInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input();
+    Ok(SeedSummary {
+        axes: strategy_modes::<SimplexBls12381ThresholdVrf>(&input),
+        ..framed_summary(&framed)
+    })
+}
+
+fn inspect_vrf_audit(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: VrfAuditInput = decoded(data)?;
+    let input = framed.clone().into_fuzz_input();
+    Ok(SeedSummary {
+        axes: modes::<SimplexBls12381ThresholdVrf>(&input),
+        ..framed_summary(&framed)
+    })
+}
+
+fn inspect_storage_copy(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: FramedInput<catalog::StorageCopy> = decoded(data)?;
+    let summary = framed_summary(&framed);
+    let input = storage_copy::FuzzInput::from_framed(framed);
+    let plan = input.plan % (storage_copy::PLAN_MAX + 1);
+    Ok(SeedSummary {
+        axes: modes::<SimplexCertificateMock>(&input.base),
+        ..summary
+    }
+    .with_axis(format!("storage_copy_view_{}", plan % 8))
+    .with_axis(format!("storage_copy_delay_{}", plan / 8)))
+}
+
+fn inspect_ghost(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: FramedInput<catalog::Ghost> = decoded(data)?;
+    let summary = framed_summary(&framed);
+    let input = ghost::GhostInput::from_framed(framed);
+    let plan = input.plan;
+    Ok(SeedSummary {
+        axes: modes::<SimplexCertificateMock>(&ghost::effective(&input)),
+        ..summary
+    }
+    .with_axis(format!("ghost_identity_{}", plan.ghost))
+    .with([
+        if plan.silent {
+            "ghost_silent"
+        } else {
+            "ghost_engine"
+        },
+        if plan.free {
+            "ghost_free"
+        } else {
+            "ghost_held"
+        },
+    ]))
+}
+
+fn inspect_twin_config(data: &[u8]) -> Result<SeedSummary, String> {
+    let framed: FramedInput<catalog::TwinConfig> = decoded(data)?;
+    let summary = framed_summary(&framed);
+    let input = TwinConfigInput::from_framed(framed);
+    let primary = ConfigPlan::from_bytes(ConfigPlan::PRIMARY_BYTES);
+    let matches = ConfigPlan {
+        scenario: primary.scenario,
+        ..input.plan
+    } == primary;
+    Ok(SeedSummary {
+        axes: modes::<SimplexCertificateMock>(&input.inner),
+        ..summary
+    }
+    .with([if matches {
+        "twin_config_primary"
+    } else {
+        "twin_config_secondary"
+    }]))
+}
+
+/// The keyed bytes of stream `part` of seed `i` of `name`.
+fn keyed(name: &str, part: &str, i: usize, len: usize) -> Vec<u8> {
+    SeedRng::new(&format!("{name}/{part}"), i).bytes(len)
+}
+
+/// The prefix of a Mallory seed: the config extensions and the schedule.
+const MALLORY_PREFIX: usize = PAYLOAD_OFFSET + SCHEDULE_LEN;
+
+/// Mallory seeds: the campaign extensions, a role byte that steps through
+/// every role, keyed action bytes and a keyed entropy tape.
+fn mallory_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let mut tape = vec![encode_role(AdversaryRole::from_index(
+                i % AdversaryRole::COUNT,
+            ))];
+            tape.extend(keyed(name, "schedule", i, SCHEDULE_STEPS));
+            tape.extend(framed_tape(name, MALLORY_PREFIX, i, count));
+            FramedInput {
+                extensions: campaign(i),
+                tape,
+            }
+            .encode()
+        })
+        .collect()
+}
+
+fn inspect_mallory(data: &[u8]) -> Result<SeedSummary, String> {
+    let header = FramedInput::<catalog::Campaign>::decode_header_only(data);
+    let input = MalloryFuzzInput::decode_raw(data).0;
+    let schedule = Schedule::decode(&input.raw_bytes);
+    Ok(SeedSummary {
+        params: format!("{:?} {schedule:?}", header.extensions),
+        raw_bytes: input.tape.clone(),
+        axes: modes::<SimplexCertificateMock>(&input),
+    }
+    .with_axis(format!("mallory_role_{:?}", schedule.role())))
+}
+
+/// `summary` as the result of an inspection.
+fn found(summary: Option<SeedSummary>) -> Result<SeedSummary, String> {
+    summary.ok_or_else(|| "outside the generator's bounds".to_string())
+}
+
+fn gray_summary(data: &[u8]) -> Option<SeedSummary> {
+    let (run, plan) = gray::decode(&GrayFailureInput::new(data.to_vec()));
+    let kind = match plan.kind {
+        GrayKind::Hold => "gray_kind_hold",
+        GrayKind::Slow { .. } => "gray_kind_slow",
+        GrayKind::Lossy { .. } => "gray_kind_lossy",
+    };
+    let direction = match plan.direction {
+        Direction::Inbound => "gray_direction_inbound",
+        Direction::Outbound => "gray_direction_outbound",
+        Direction::Both => "gray_direction_both",
+    };
+    let start = match plan.start {
+        StartTrigger::Genesis => "gray_start_genesis",
+        StartTrigger::AfterProgress(_) => "gray_start_after_progress",
+    };
+    Some(
+        SeedSummary {
+            params: format!("{plan:?} {}", params_of(&run)),
+            raw_bytes: data.to_vec(),
+            axes: modes::<SimplexCertificateMock>(&run),
+        }
+        .with([kind, direction, start]),
+    )
+}
+
+fn rollback_summary(data: &[u8]) -> Option<SeedSummary> {
+    let (run, plan) = rollback::decode(&RollbackInput::new(data.to_vec()));
+    Some(
+        SeedSummary {
+            params: format!("{plan:?} {}", params_of(&run)),
+            raw_bytes: data.to_vec(),
+            axes: modes::<SimplexCertificateMock>(&run),
+        }
+        .with([
+            if plan.crash {
+                "rollback_crash"
+            } else {
+                "rollback_no_crash"
+            },
+            if plan.isolate_peer {
+                "rollback_isolate"
+            } else {
+                "rollback_no_isolate"
+            },
+            if plan.cut {
+                "rollback_cut"
+            } else {
+                "rollback_hold"
+            },
+        ]),
+    )
+}
+
+/// The longest isolation of a blackout seed, in milliseconds.
+const BLACKOUT_MAX_ISOLATE_MS: u64 = 3_000;
+
+/// The longest crash of a blackout seed, in milliseconds.
+const BLACKOUT_MAX_DOWN_MS: u64 = 2_000;
+
+/// A blackout seed of at most `max_blackouts` blackouts, each with a
+/// moderate isolation and crash.
+fn blackout_summary(data: &[u8], max_blackouts: usize) -> Option<SeedSummary> {
+    let input: blackout::FuzzInput = decoded(data).ok()?;
+    let moderate = input.blackouts.len() <= max_blackouts
+        && input.blackouts.iter().all(|blackout| {
+            blackout.isolate_ms <= BLACKOUT_MAX_ISOLATE_MS
+                && blackout.down_ms <= BLACKOUT_MAX_DOWN_MS
+        });
+    if !moderate {
+        return None;
+    }
+    let mut summary = SeedSummary::new(
+        format!(
+            "{:?}",
+            blackout::FuzzInput {
+                raw_bytes: Vec::new(),
+                ..input.clone()
+            }
+        ),
+        data.to_vec(),
+        [if input.absent {
+            "blackout_absent"
+        } else {
+            "blackout_all_present"
+        }],
+    )
+    .with_axis(format!("blackouts_{}", input.blackouts.len()));
+    for blackout in &input.blackouts {
+        summary = summary.with([
+            if blackout.crash_mask == 0 {
+                "blackout_crash_mask_zero"
+            } else {
+                "blackout_crash_mask_nonzero"
+            },
+            if blackout.relink_first {
+                "blackout_relink_first"
+            } else {
+                "blackout_relink_last"
+            },
+        ]);
+    }
+    Some(summary)
+}
+
+fn blackout_cert_mock_summary(data: &[u8]) -> Option<SeedSummary> {
+    blackout_summary(data, blackout::MAX_BLACKOUTS)
+}
+
+fn blackout_wots_c_summary(data: &[u8]) -> Option<SeedSummary> {
+    blackout_summary(data, 2)
+}
+
+/// The most containers of a flood seed.
+const FLOOD_MAX_CONTAINERS: u64 = 45;
+
+fn flood_summary(data: &[u8]) -> Option<SeedSummary> {
+    let input: flood::FuzzInput = decoded(data).ok()?;
+    if input.required_containers > FLOOD_MAX_CONTAINERS {
+        return None;
+    }
+    Some(
+        SeedSummary::new(
+            format!(
+                "{:?}",
+                flood::FuzzInput {
+                    raw_bytes: Vec::new(),
+                    ..input.clone()
+                }
+            ),
+            data.to_vec(),
+            [if input.optimistic_views.get() == 0 {
+                "flood_lookahead_zero"
+            } else {
+                "flood_lookahead_nonzero"
+            }],
+        )
+        .with_axis(format!("flood_term_{}", input.term_length.get()))
+        .with_axis(format!("flood_bursts_{}", input.bursts)),
+    )
+}
+
+fn floor_summary(data: &[u8]) -> Option<SeedSummary> {
+    let input: FloorFuzzInput = decoded(data).ok()?;
+    let floor_mode = match input.mode {
+        FloorMode::LateJoiner {
+            restart_lower_floor: false,
+        } => "floor_late_joiner",
+        FloorMode::LateJoiner {
+            restart_lower_floor: true,
+        } => "floor_late_joiner_restart",
+        FloorMode::ClusterBootstrap => "floor_cluster_bootstrap",
+    };
+    let configuration = input.base.configuration;
+    let axes = reach_axes(|| {
+        reach::record_handoff(input.base.handoff);
+        reach::record_partition(&input.base.partition);
+    });
+    Some(
+        SeedSummary {
+            params: format!(
+                "{:?} {:?} {} {} {}",
+                input.mode,
+                input.floor_view,
+                input.bootstrap_parent_delta,
+                input.required_above_floor,
+                params_of(&input.base)
+            ),
+            raw_bytes: data.to_vec(),
+            axes,
+        }
+        .with([floor_mode])
+        .with_axis(format!(
+            "floor_n{}_f{}",
+            configuration.n, configuration.faults
+        )),
+    )
+}
+
+/// The containers of an evidence seed.
+const EVIDENCE_CONTAINERS: RangeInclusive<u64> = 20..=36;
+
+fn evidence_summary(data: &[u8]) -> Option<SeedSummary> {
+    let input: evidence::FuzzInput = decoded(data).ok()?;
+    if !EVIDENCE_CONTAINERS.contains(&input.required_containers) {
+        return None;
+    }
+    Some(
+        SeedSummary::new(
+            format!(
+                "{:?}",
+                evidence::FuzzInput {
+                    raw_bytes: Vec::new(),
+                    ..input.clone()
+                }
+            ),
+            data.to_vec(),
+            [
+                if input.track_historical_votes {
+                    "evidence_track_historical"
+                } else {
+                    "evidence_untracked"
+                },
+                if input.optimistic_views.get() == 0 {
+                    "evidence_lookahead_zero"
+                } else {
+                    "evidence_lookahead_nonzero"
+                },
+            ],
+        )
+        .with_axis(format!("evidence_term_{}", input.term_length.get())),
+    )
+}
+
+/// The extra steps of a proposal-switch seed.
+const PROPOSAL_SWITCH_EXTRA: RangeInclusive<usize> = 5..=20;
+
+fn proposal_switch_summary(data: &[u8]) -> Option<SeedSummary> {
+    let input: proposal_switch::FuzzInput = decoded(data).ok()?;
+    let extra = input.steps.len() - proposal_switch::CANONICAL_STEPS;
+    if !PROPOSAL_SWITCH_EXTRA.contains(&extra) {
+        return None;
+    }
+    let mut summary = SeedSummary::new(format!("{:?}", input.steps), data.to_vec(), []);
+    for step in &input.steps {
+        summary = summary
+            .with_axis(format!("proposal_switch_op_{:?}", step.op))
+            .with_axis(format!("proposal_switch_view_{}", step.view))
+            .with_axis(format!("proposal_switch_proposal_{}", step.p));
+    }
+    Some(summary)
+}
+
+/// The decode labels of the standard targets, and both liveness regimes.
+const STANDARD_AXES: &[&str] = &[
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_ABOVE,
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::PARTITION_ADAPTIVE,
+    mode::DEGRADED_ACTIVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::CERTIFY_PENDING,
+    mode::CERTIFY_CANCEL,
+    mode::WITHHOLD_ACTIVE,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
+    axes::LIVENESS_BOUND,
+    axes::SAFETY_ONLY,
+];
+
+const CLOG_AXES: &[&str] = &[
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_ABOVE,
+    mode::DEGRADED_ACTIVE,
+    mode::SIZES_ARMED,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CLOG_ACTIVE,
+    axes::LIVENESS_BOUND,
+    axes::SAFETY_ONLY,
+];
+
+const SLOW_AXES: &[&str] = &[
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_ABOVE,
+    mode::DEGRADED_ACTIVE,
+    mode::SIZES_ARMED,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::SLOW_ACTIVE,
+    axes::LIVENESS_BOUND,
+    axes::SAFETY_ONLY,
+];
+
+const COMPOUND_AXES: &[&str] = &[
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_ABOVE,
+    mode::DEGRADED_ACTIVE,
+    mode::SIZES_ARMED,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CLOG_ACTIVE,
+    fault::SLOW_ACTIVE,
+    axes::LIVENESS_BOUND,
+    axes::SAFETY_ONLY,
+];
+
+const AUDIT_AXES: &[&str] = &[
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_ABOVE,
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::PARTITION_ADAPTIVE,
+    mode::DEGRADED_ACTIVE,
+    mode::CERTIFY_PENDING,
+    mode::CERTIFY_CANCEL,
+    mode::WITHHOLD_ACTIVE,
+    mode::REJECT_CERT_ARMED,
+    mode::SIZES_ARMED,
+    axes::LIVENESS_BOUND,
+    axes::SAFETY_ONLY,
+];
+
+const N7_AXES: &[&str] = &[
+    mode::N7,
+    mode::N5,
+    mode::N6,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::CERTIFY_PENDING,
+    mode::CERTIFY_CANCEL,
+    mode::WITHHOLD_ACTIVE,
+    mode::REPORTING_NON_SOLO,
+    mode::REJECT_CERT_ARMED,
+    mode::DEGRADED_ACTIVE,
+    mode::SIZES_ARMED,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    axes::LIVENESS_BOUND,
+    axes::SAFETY_ONLY,
+];
+
+const NOTARIZE_OMISSION_AXES: &[&str] = &[
+    "notarize_omission_victim_0",
+    "notarize_omission_victim_1",
+    "notarize_omission_victim_2",
+    "notarize_omission_victim_3",
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+];
+
+/// The labels of the campaign extensions: every term class, lookahead class,
+/// handoff and forwarding policy.
+const CAMPAIGN_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_ZERO,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_BOUNDARY,
+    mode::LOOKAHEAD_ABOVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+];
+
+const FAST_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_ZERO,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_BOUNDARY,
+    mode::LOOKAHEAD_ABOVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+    "fast_slow_certifiers",
+    "fast_prompt_certifiers",
+];
+
+const CAMPAIGN_CLOG_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_ZERO,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_BOUNDARY,
+    mode::LOOKAHEAD_ABOVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+    fault::CLOG_ACTIVE,
+];
+
+const CHAOS_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    fault::KNOBS_SAFE,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
+];
+
+const TWINS_MUTATOR_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_ZERO,
+    mode::LOOKAHEAD_INSIDE,
+    mode::LOOKAHEAD_ABOVE,
+    mode::STRATEGY_SMALL,
+    mode::STRATEGY_FUTURE,
+    mode::STRATEGY_ANY,
+];
+
+const VRF_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+];
+
+const VRF_STRATEGY_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::STRATEGY_SMALL,
+    mode::STRATEGY_FUTURE,
+    mode::STRATEGY_ANY,
+];
+
+const VRF_AUDIT_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::F0,
+    mode::F1,
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::PARTITION_ADAPTIVE,
+    mode::DEGRADED_ACTIVE,
+    mode::WITHHOLD_ACTIVE,
+];
+
+const STORAGE_COPY_AXES: &[&str] = &[
+    "storage_copy_view_0",
+    "storage_copy_view_1",
+    "storage_copy_view_2",
+    "storage_copy_view_3",
+    "storage_copy_view_4",
+    "storage_copy_view_5",
+    "storage_copy_view_6",
+    "storage_copy_view_7",
+    "storage_copy_delay_0",
+    "storage_copy_delay_1",
+    "storage_copy_delay_2",
+    "storage_copy_delay_3",
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+];
+
+const GHOST_AXES: &[&str] = &[
+    "ghost_identity_0",
+    "ghost_identity_1",
+    "ghost_identity_2",
+    "ghost_identity_3",
+    "ghost_silent",
+    "ghost_engine",
+    "ghost_free",
+    "ghost_held",
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::DEGRADED_ACTIVE,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+];
+
+const TWIN_CONFIG_AXES: &[&str] = &[
+    "twin_config_primary",
+    "twin_config_secondary",
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+];
+
+const MALLORY_AXES: &[&str] = &[
+    "mallory_role_Honest",
+    "mallory_role_Disrupter",
+    "mallory_role_Conflicter",
+    "mallory_role_Nuller",
+    "mallory_role_Equivocator",
+    "mallory_role_Impersonator",
+    "mallory_role_Outdated",
+    "mallory_role_NullifyOnly",
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+];
+
+const GRAY_AXES: &[&str] = &[
+    "gray_kind_hold",
+    "gray_kind_slow",
+    "gray_kind_lossy",
+    "gray_direction_inbound",
+    "gray_direction_outbound",
+    "gray_direction_both",
+    "gray_start_genesis",
+    "gray_start_after_progress",
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::N7,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+];
+
+const ROLLBACK_AXES: &[&str] = &[
+    "rollback_crash",
+    "rollback_no_crash",
+    "rollback_isolate",
+    "rollback_no_isolate",
+    "rollback_cut",
+    "rollback_hold",
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::N7,
+];
+
+const BLACKOUT_AXES: &[&str] = &[
+    "blackout_absent",
+    "blackout_all_present",
+    "blackout_crash_mask_zero",
+    "blackout_crash_mask_nonzero",
+    "blackout_relink_first",
+    "blackout_relink_last",
+    "blackouts_1",
+    "blackouts_2",
+    "blackouts_3",
+];
+
+const WOTS_C_BLACKOUT_AXES: &[&str] = &[
+    "blackout_absent",
+    "blackout_all_present",
+    "blackout_crash_mask_zero",
+    "blackout_crash_mask_nonzero",
+    "blackout_relink_first",
+    "blackout_relink_last",
+    "blackouts_1",
+    "blackouts_2",
+];
+
+const FLOOD_AXES: &[&str] = &[
+    "flood_term_1",
+    "flood_term_2",
+    "flood_term_3",
+    "flood_term_4",
+    "flood_term_5",
+    "flood_lookahead_zero",
+    "flood_lookahead_nonzero",
+    "flood_bursts_1",
+    "flood_bursts_2",
+    "flood_bursts_3",
+    "flood_bursts_4",
+    "flood_bursts_5",
+    "flood_bursts_6",
+];
+
+const FLOOR_AXES: &[&str] = &[
+    "floor_late_joiner",
+    "floor_late_joiner_restart",
+    "floor_cluster_bootstrap",
+    "floor_n4_f0",
+    "floor_n4_f1",
+    "floor_n7_f1",
+    "floor_n7_f2",
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+];
+
+const EVIDENCE_AXES: &[&str] = &[
+    "evidence_track_historical",
+    "evidence_untracked",
+    "evidence_lookahead_zero",
+    "evidence_lookahead_nonzero",
+    "evidence_term_1",
+    "evidence_term_2",
+    "evidence_term_3",
+    "evidence_term_4",
+    "evidence_term_5",
+];
+
+const PROPOSAL_SWITCH_AXES: &[&str] = &[
+    "proposal_switch_op_Canonical",
+    "proposal_switch_op_LeaderNotarize",
+    "proposal_switch_op_Notarize",
+    "proposal_switch_op_Finalize",
+    "proposal_switch_op_Nullify",
+    "proposal_switch_op_Notarization",
+    "proposal_switch_op_Finalization",
+    "proposal_switch_op_Nullification",
+    "proposal_switch_view_1",
+    "proposal_switch_view_2",
+    "proposal_switch_proposal_0",
+    "proposal_switch_proposal_1",
+    "proposal_switch_proposal_2",
+];
+
+/// A constructed target of `prefix_len` prefix bytes.
+const fn constructed(
+    name: &'static str,
+    family: &'static str,
+    prefix_len: usize,
+    required_axes: &'static [&'static str],
+    generate: fn(usize) -> Vec<Vec<u8>>,
+    inspect: fn(&[u8]) -> Result<SeedSummary, String>,
+    execute: fn(&[u8]),
+) -> SeedTarget {
+    SeedTarget {
+        name,
+        family,
+        prefix_len: Some(prefix_len),
+        min_bytes: MIN_SEED_BYTES,
+        max_bytes: CONSTRUCTED_MAX_BYTES,
+        required_axes,
+        generate,
+        inspect,
+        execute,
+    }
+}
+
+/// A target whose seeds [`select`] chooses.
+const fn guided(
+    name: &'static str,
+    family: &'static str,
+    max_bytes: usize,
+    required_axes: &'static [&'static str],
+    generate: fn(usize) -> Vec<Vec<u8>>,
+    inspect: fn(&[u8]) -> Result<SeedSummary, String>,
+    execute: fn(&[u8]),
+) -> SeedTarget {
+    SeedTarget {
+        name,
+        family,
+        prefix_len: None,
+        min_bytes: MIN_SEED_BYTES,
+        max_bytes,
+        required_axes,
+        generate,
+        inspect,
+        execute,
+    }
+}
+
+const STANDARD_PREFIX: usize = FramedInput::<catalog::Standard>::PREFIX_LEN;
+const CAMPAIGN_PREFIX: usize = CampaignInput::PREFIX_LEN;
+const TWINS_MUTATOR_PREFIX: usize = TwinsMutatorInput::PREFIX_LEN;
+
+/// Runs `data` as a target of input `T` does: nothing when it does not
+/// decode.
+fn run<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8], entry: impl FnOnce(T)) {
+    if let Ok(input) = decoded::<T>(data) {
+        entry(input);
+    }
+}
+
+/// Every Simplex fuzz target.
+pub const TARGETS: [SeedTarget; 46] = [
+    constructed(
+        "exp_simplex_bls12381_vrf_audit",
+        "VrfAudit",
+        VrfAuditInput::PREFIX_LEN,
+        VRF_AUDIT_AXES,
+        |count| {
+            framed("exp_simplex_bls12381_vrf_audit", count, |i| {
+                (
+                    base::<LowCapVrfN4>(i, VRF_CONTAINERS),
+                    term(i),
+                    network::<LowCapVrfN4>(i, &[0, 14, 7, 15, 3]),
+                    strategy(i),
+                    withhold(i),
+                )
+            })
+        },
+        inspect_vrf_audit,
+        |data| {
+            run(data, |input: VrfAuditInput| {
+                fuzz_audit_with::<SimplexBls12381ThresholdVrf>(input.into_fuzz_input(), false);
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_bls12381_vrf_chaos",
+        "VrfChaos",
+        VrfChaosInput::PREFIX_LEN,
+        VRF_AXES,
+        |count| {
+            framed("exp_simplex_bls12381_vrf_chaos", count, |i| {
+                (base::<LowCapVrfN4>(i, VRF_CONTAINERS), term(i))
+            })
+        },
+        inspect_vrf_chaos,
+        |data| {
+            run(data, |input: VrfChaosInput| {
+                fuzz::<SimplexBls12381ThresholdVrf, Chaos, CodeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_bls12381_vrf_twins_mutator",
+        "VrfTwinsMutator",
+        VrfTwinsMutatorInput::PREFIX_LEN,
+        VRF_STRATEGY_AXES,
+        |count| {
+            framed("exp_simplex_bls12381_vrf_twins_mutator", count, |i| {
+                (base::<LowCapVrfN4>(i, VRF_CONTAINERS), term(i), strategy(i))
+            })
+        },
+        inspect_vrf_twins_mutator,
+        |data| {
+            run(data, |input: VrfTwinsMutatorInput| {
+                fuzz::<SimplexBls12381ThresholdVrf, TwinsMutator, CodeCoverage>(
+                    input.into_fuzz_input(),
+                );
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_attributable_audit",
+        "Audit",
+        AuditInput::PREFIX_LEN,
+        AUDIT_AXES,
+        |count| framed("exp_simplex_cert_mock_attributable_audit", count, audit),
+        inspect_audit::<SimplexCertificateMockAttributable>,
+        |data| run(data, fuzz_audit_input::<SimplexCertificateMockAttributable>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_attributable_n7_audit",
+        "N7Audit",
+        N7AuditInput::PREFIX_LEN,
+        N7_AXES,
+        |count| framed("exp_simplex_cert_mock_attributable_n7_audit", count, n7),
+        inspect_n7,
+        |data| run(data, fuzz_n7_audit::<SimplexCertificateMockAttributable>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_attributable_twins_campaign_audit",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_attributable_twins_campaign_audit",
+                count,
+                campaign,
+            )
+        },
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_twins_audit::<SimplexCertificateMockAttributable, TwinsCampaign>(
+                    input.into_fuzz_input(),
+                );
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_audit_notarize_omission",
+        "NotarizeOmission",
+        NotarizeOmissionInput::PREFIX_LEN,
+        NOTARIZE_OMISSION_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_audit_notarize_omission",
+                count,
+                |i| {
+                    (
+                        base::<StandardN4>(i, CONTAINERS),
+                        NotarizeOmissionExt {
+                            victim: pick(&[0, 1, 2, 3], i),
+                            handoff: pick(&[0, 30, 50, 10, 40, 63, 21], i),
+                        },
+                    )
+                },
+            )
+        },
+        inspect_notarize_omission,
+        |data| run(data, fuzz_notarize_omission_input::<SimplexCertificateMock>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_audit",
+        "Audit",
+        AuditInput::PREFIX_LEN,
+        AUDIT_AXES,
+        |count| framed("exp_simplex_cert_mock_audit", count, audit),
+        inspect_audit::<SimplexCertificateMock>,
+        |data| run(data, fuzz_audit_input::<SimplexCertificateMock>),
+    ),
+    guided(
+        "exp_simplex_cert_mock_blackout",
+        "Blackout",
+        MAX_SEED_BYTES,
+        BLACKOUT_AXES,
+        |count| {
+            select(
+                "exp_simplex_cert_mock_blackout",
+                count,
+                GUIDED_LENGTHS,
+                BLACKOUT_AXES,
+                blackout_cert_mock_summary,
+            )
+        },
+        |data| found(blackout_cert_mock_summary(data)),
+        |data| run(data, blackout::fuzz),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_byzantine_first_leader",
+        "Standard",
+        STANDARD_PREFIX,
+        STANDARD_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_byzantine_first_leader",
+                count,
+                standard,
+            )
+        },
+        inspect_standard,
+        |data| {
+            run(
+                data,
+                fuzz::<SimplexCertificateMockByzantineFirstLeader, Standard, CodeCoverage>,
+            );
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_byzzfuzz",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| framed("exp_simplex_cert_mock_byzzfuzz", count, campaign),
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_cert_mock::<Byzzfuzz, CodeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_chaos_hosts",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| framed("exp_simplex_cert_mock_chaos_hosts", count, campaign),
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_chaos_hosts::<SimplexCertificateMock>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_chaos_twins",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| framed("exp_simplex_cert_mock_chaos_twins", count, campaign),
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_cert_mock::<ChaosTwins, CodeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_chaos",
+        "Chaos",
+        ChaosInput::PREFIX_LEN,
+        CHAOS_AXES,
+        |count| {
+            framed("exp_simplex_cert_mock_chaos", count, |i| {
+                (
+                    base::<StandardN4>(i, CONTAINERS),
+                    term(i),
+                    knobs(i),
+                    congestion(i),
+                    hetero(i),
+                    channel_cut(i),
+                    storage_io(i),
+                    fault_profile(i),
+                )
+            })
+        },
+        inspect_chaos,
+        |data| {
+            run(data, |input: ChaosInput| {
+                fuzz_cert_mock::<Chaos, CodeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_clog",
+        "StandardClog",
+        ClogInput::PREFIX_LEN,
+        CLOG_AXES,
+        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_clog", count, standard),
+        inspect_clog,
+        |data| {
+            run(data, |input: ClogInput| {
+                clogged(input).run(fuzz_cert_mock::<Standard, CodeCoverage>);
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_compound",
+        "StandardCompound",
+        CompoundInput::PREFIX_LEN,
+        COMPOUND_AXES,
+        |count| slotted::<_, CompoundExt>("exp_simplex_cert_mock_compound", count, standard),
+        inspect_compound,
+        |data| {
+            run(data, |input: CompoundInput| {
+                compound::fuzz_cert_mock(enveloped(input));
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_fast",
+        "Fast",
+        FastInput::PREFIX_LEN,
+        FAST_AXES,
+        |count| {
+            framed("exp_simplex_cert_mock_fast", count, |i| {
+                (
+                    BaseExt::<FastN4> {
+                        slow_certifiers: (i / 2) % 2 == 1,
+                        mailbox: pick(&[0, 0, 9, 14], i),
+                        ..base(i, CONTAINERS)
+                    },
+                    term(i),
+                )
+            })
+        },
+        inspect_fast,
+        |data| {
+            run(data, |input: FastInput| {
+                fuzz_cert_mock::<Standard, CodeCoverage>(fast(input));
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_faulty_net",
+        "Standard",
+        STANDARD_PREFIX,
+        STANDARD_AXES,
+        |count| framed("exp_simplex_cert_mock_faulty_net", count, standard),
+        inspect_standard,
+        |data| run(data, fuzz_cert_mock::<FaultyNet, CodeCoverage>),
+    ),
+    guided(
+        "exp_simplex_cert_mock_flood",
+        "Flood",
+        MAX_SEED_BYTES,
+        FLOOD_AXES,
+        |count| {
+            select(
+                "exp_simplex_cert_mock_flood",
+                count,
+                GUIDED_LENGTHS,
+                FLOOD_AXES,
+                flood_summary,
+            )
+        },
+        |data| found(flood_summary(data)),
+        |data| run(data, flood::fuzz),
+    ),
+    guided(
+        "exp_simplex_cert_mock_floor_audit",
+        "Floor",
+        MAX_SEED_BYTES,
+        FLOOR_AXES,
+        |count| {
+            select(
+                "exp_simplex_cert_mock_floor_audit",
+                count,
+                GUIDED_LENGTHS,
+                FLOOR_AXES,
+                floor_summary,
+            )
+        },
+        |data| found(floor_summary(data)),
+        |data| run(data, fuzz_floor_audit::<SimplexCertificateMockAttributable>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_ghost_cluster",
+        "Ghost",
+        FramedInput::<catalog::Ghost>::PREFIX_LEN,
+        GHOST_AXES,
+        |count| {
+            framed("exp_simplex_cert_mock_ghost_cluster", count, |i| {
+                (
+                    base::<StandardN4>(i, CONTAINERS),
+                    term(i),
+                    GhostNetExt {
+                        static_partition: pick(&[false, true, false], i),
+                        degraded: pick(&[7, 0, 7, 7, 3], i),
+                        victim: pick(&[0, 1, 2, 3, 4, 5, 6, 7], i),
+                        static_part_seed: u16::from(byte(i * 5)),
+                    },
+                    GhostExt {
+                        byte: byte(i * 43) & 0x7f,
+                    },
+                )
+            })
+        },
+        inspect_ghost,
+        |data| run(data, ghost::fuzz::<SimplexCertificateMock>),
+    ),
+    guided(
+        "exp_simplex_cert_mock_gray_failure",
+        "GrayFailure",
+        MAX_SEED_BYTES,
+        GRAY_AXES,
+        |count| {
+            select(
+                "exp_simplex_cert_mock_gray_failure",
+                count,
+                GUIDED_LENGTHS,
+                GRAY_AXES,
+                gray_summary,
+            )
+        },
+        |data| found(gray_summary(data)),
+        |data| run(data, gray::fuzz::<SimplexCertificateMock>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_hb_state_cov",
+        "Standard",
+        STANDARD_PREFIX,
+        STANDARD_AXES,
+        |count| framed("exp_simplex_cert_mock_hb_state_cov", count, standard),
+        inspect_standard,
+        |data| run(data, fuzz_cert_mock::<Standard, HappensBeforeStateCoverage>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_hb",
+        "Standard",
+        STANDARD_PREFIX,
+        STANDARD_AXES,
+        |count| framed("exp_simplex_cert_mock_hb", count, standard),
+        inspect_standard,
+        |data| run(data, fuzz_cert_mock::<Standard, HappensBeforeCoverage>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_mallory",
+        "Mallory",
+        MALLORY_PREFIX,
+        MALLORY_AXES,
+        |count| mallory_seeds("exp_simplex_cert_mock_mallory", count),
+        inspect_mallory,
+        |data| {
+            let input = MalloryFuzzInput::decode_raw(data);
+            mallory_observe_input(data);
+            fuzz_cert_mock::<MalloryContainer, CodeCoverage>(input.0);
+        },
+    ),
+    guided(
+        "exp_simplex_cert_mock_rollback",
+        "Rollback",
+        MAX_SEED_BYTES,
+        ROLLBACK_AXES,
+        |count| {
+            select(
+                "exp_simplex_cert_mock_rollback",
+                count,
+                GUIDED_LENGTHS,
+                ROLLBACK_AXES,
+                rollback_summary,
+            )
+        },
+        |data| found(rollback_summary(data)),
+        |data| run(data, rollback::fuzz::<SimplexCertificateMock>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_shuffled_twins_mutator",
+        "TwinsMutator",
+        TWINS_MUTATOR_PREFIX,
+        TWINS_MUTATOR_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_shuffled_twins_mutator",
+                count,
+                twins_mutator,
+            )
+        },
+        inspect_twins_mutator,
+        |data| {
+            run(data, |input: TwinsMutatorInput| {
+                fuzz::<SimplexCertificateMockCustomRoundRobin, TwinsMutator, CodeCoverage>(
+                    input.into_fuzz_input(),
+                );
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_slow",
+        "StandardSlow",
+        SlowInput::PREFIX_LEN,
+        SLOW_AXES,
+        |count| slotted::<_, SlowExt>("exp_simplex_cert_mock_slow", count, standard),
+        inspect_slow,
+        |data| {
+            run(data, |input: SlowInput| {
+                slowed(input).run(fuzz_cert_mock::<Standard, CodeCoverage>);
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_stale_restart",
+        "StorageCopy",
+        FramedInput::<catalog::StorageCopy>::PREFIX_LEN,
+        STORAGE_COPY_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_stale_restart",
+                count,
+                storage_copy_ext,
+            )
+        },
+        inspect_storage_copy,
+        |data| run(data, storage_copy::fuzz::<storage_copy::StaleRestart>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_state_cov",
+        "Standard",
+        STANDARD_PREFIX,
+        STANDARD_AXES,
+        |count| framed("exp_simplex_cert_mock_state_cov", count, standard),
+        inspect_standard,
+        |data| run(data, fuzz_cert_mock::<Standard, StateCoverage>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twin_config",
+        "TwinConfig",
+        FramedInput::<catalog::TwinConfig>::PREFIX_LEN,
+        TWIN_CONFIG_AXES,
+        |count| twin_config_seeds("exp_simplex_cert_mock_twin_config", count),
+        inspect_twin_config,
+        |data| {
+            run(
+                data,
+                twin_config::fuzz_twin_config::<SimplexCertificateMock>,
+            )
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twin_terms",
+        "TwinConfig",
+        FramedInput::<catalog::TwinConfig>::PREFIX_LEN,
+        TWIN_CONFIG_AXES,
+        |count| twin_config_seeds("exp_simplex_cert_mock_twin_terms", count),
+        inspect_twin_config,
+        |data| run(data, twin_config::fuzz_twin_terms::<SimplexCertificateMock>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_campaign_audit",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_twins_campaign_audit",
+                count,
+                campaign,
+            )
+        },
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_twins_audit::<SimplexCertificateMock, TwinsCampaign>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_campaign_clog",
+        "CampaignClog",
+        CampaignClogInput::PREFIX_LEN,
+        CAMPAIGN_CLOG_AXES,
+        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_twins_campaign_clog", count, campaign),
+        inspect_campaign_clog,
+        |data| {
+            run(data, |input: CampaignClogInput| {
+                clogged(input).run(fuzz_cert_mock::<TwinsCampaign, CodeCoverage>);
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_campaign_hb",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| framed("exp_simplex_cert_mock_twins_campaign_hb", count, campaign),
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_cert_mock::<TwinsCampaign, HappensBeforeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_campaign_state_cov",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_twins_campaign_state_cov",
+                count,
+                campaign,
+            )
+        },
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_cert_mock::<TwinsCampaign, StateCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_campaign",
+        "Campaign",
+        CAMPAIGN_PREFIX,
+        CAMPAIGN_AXES,
+        |count| framed("exp_simplex_cert_mock_twins_campaign", count, campaign),
+        inspect_campaign,
+        |data| {
+            run(data, |input: CampaignInput| {
+                fuzz_cert_mock::<TwinsCampaign, CodeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_midcopy",
+        "StorageCopy",
+        FramedInput::<catalog::StorageCopy>::PREFIX_LEN,
+        STORAGE_COPY_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_twins_midcopy",
+                count,
+                storage_copy_ext,
+            )
+        },
+        inspect_storage_copy,
+        |data| run(data, storage_copy::fuzz::<storage_copy::Twin>),
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_mutator_audit",
+        "TwinsMutator",
+        TWINS_MUTATOR_PREFIX,
+        TWINS_MUTATOR_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_twins_mutator_audit",
+                count,
+                twins_mutator,
+            )
+        },
+        inspect_twins_mutator,
+        |data| {
+            run(data, |input: TwinsMutatorInput| {
+                fuzz_twins_audit::<SimplexCertificateMock, TwinsMutator>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_mutator_hb",
+        "TwinsMutator",
+        TWINS_MUTATOR_PREFIX,
+        TWINS_MUTATOR_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_twins_mutator_hb",
+                count,
+                twins_mutator,
+            )
+        },
+        inspect_twins_mutator,
+        |data| {
+            run(data, |input: TwinsMutatorInput| {
+                fuzz_cert_mock::<TwinsMutator, HappensBeforeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_mutator_state_cov",
+        "TwinsMutator",
+        TWINS_MUTATOR_PREFIX,
+        TWINS_MUTATOR_AXES,
+        |count| {
+            framed(
+                "exp_simplex_cert_mock_twins_mutator_state_cov",
+                count,
+                twins_mutator,
+            )
+        },
+        inspect_twins_mutator,
+        |data| {
+            run(data, |input: TwinsMutatorInput| {
+                fuzz_cert_mock::<TwinsMutator, StateCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock_twins_mutator",
+        "TwinsMutator",
+        TWINS_MUTATOR_PREFIX,
+        TWINS_MUTATOR_AXES,
+        |count| framed("exp_simplex_cert_mock_twins_mutator", count, twins_mutator),
+        inspect_twins_mutator,
+        |data| {
+            run(data, |input: TwinsMutatorInput| {
+                fuzz_cert_mock::<TwinsMutator, CodeCoverage>(input.into_fuzz_input());
+            });
+        },
+    ),
+    constructed(
+        "exp_simplex_cert_mock",
+        "Standard",
+        STANDARD_PREFIX,
+        STANDARD_AXES,
+        |count| framed("exp_simplex_cert_mock", count, standard),
+        inspect_standard,
+        |data| run(data, fuzz_cert_mock::<Standard, CodeCoverage>),
+    ),
+    guided(
+        "exp_simplex_ed25519_equivocation_evidence",
+        "Evidence",
+        MAX_SEED_BYTES,
+        EVIDENCE_AXES,
+        |count| {
+            select(
+                "exp_simplex_ed25519_equivocation_evidence",
+                count,
+                GUIDED_LENGTHS,
+                EVIDENCE_AXES,
+                evidence_summary,
+            )
+        },
+        |data| found(evidence_summary(data)),
+        |data| run(data, evidence::fuzz),
+    ),
+    guided(
+        "exp_simplex_secp256r1_proposal_switch",
+        "ProposalSwitch",
+        MAX_SEED_BYTES,
+        PROPOSAL_SWITCH_AXES,
+        |count| {
+            select(
+                "exp_simplex_secp256r1_proposal_switch",
+                count,
+                LONG_LENGTHS,
+                PROPOSAL_SWITCH_AXES,
+                proposal_switch_summary,
+            )
+        },
+        |data| found(proposal_switch_summary(data)),
+        |data| run(data, proposal_switch::fuzz),
+    ),
+    guided(
+        "exp_simplex_wots_c_blackout",
+        "Blackout",
+        MAX_SEED_BYTES,
+        WOTS_C_BLACKOUT_AXES,
+        |count| {
+            select(
+                "exp_simplex_wots_c_blackout",
+                count,
+                GUIDED_LENGTHS,
+                WOTS_C_BLACKOUT_AXES,
+                blackout_wots_c_summary,
+            )
+        },
+        |data| found(blackout_wots_c_summary(data)),
+        |data| run(data, blackout::fuzz_wots_c),
+    ),
+];
+
+fn audit(i: usize) -> catalog::Audit {
+    (
+        base(i, CONTAINERS),
+        term(i),
+        network::<StandardN4>(i, STANDARD_CONFIGURATIONS),
+        strategy(i),
+        withhold(i),
+        RejectCertExt {
+            reject_cert: pick(&[true, false, true], i),
+        },
+    )
+}
+
+fn n7(i: usize) -> catalog::N7Audit {
+    (
+        base::<StandardN7>(i, CONTAINERS),
+        term(i),
+        network::<StandardN7>(i, N7_CONFIGURATIONS),
+        strategy(i),
+        withhold(i),
+        RejectCertExt {
+            reject_cert: pick(&[true, false, true], i),
+        },
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+        fault_profile(i),
+    )
+}
+
+fn twins_mutator(i: usize) -> catalog::TwinsMutator {
+    (base(i, CONTAINERS), term(i), strategy(i))
+}
+
+/// A storage-copy plan for every seed: 13 is coprime to the 32 plans, so the
+/// seeds of a batch take distinct plans.
+fn storage_copy_ext(i: usize) -> catalog::StorageCopy {
+    (
+        base(i, CONTAINERS),
+        term(i),
+        StorageCopyExt {
+            plan: byte(i * 13) % (storage_copy::PLAN_MAX + 1),
+        },
+    )
+}
+
+/// Twin-config seeds: every fourth keeps the primary's settings (the zero
+/// slot), the others take keyed slots.
+fn twin_config_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
+    framed(name, count, |i| {
+        let raw_slot = if i % 4 == 0 {
+            [0; 6]
+        } else {
+            let bytes = keyed(name, "twin-config", i, 6);
+            std::array::from_fn(|b| bytes[b])
+        };
+        (
+            base::<StandardN4>(i, CONTAINERS),
+            term(i),
+            TwinConfigExt { raw_slot },
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus_fuzz_core::{
+        reach::audit,
+        seed_gen::{DEFAULT_COUNT, Verify, check_batch, fuzz_target_names},
+    };
+    use std::path::PathBuf;
+
+    fn target(name: &str) -> &'static SeedTarget {
+        TARGETS
+            .iter()
+            .find(|target| target.name == name)
+            .expect("a registered target")
+    }
+
+    #[test]
+    fn seed_gen_registers_every_fuzz_target_once() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fuzz_targets");
+        let names: BTreeSet<String> = TARGETS.iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names.len(), TARGETS.len(), "a target is registered twice");
+        assert_eq!(names, fuzz_target_names(&dir).unwrap());
+    }
+
+    #[test]
+    fn seed_gen_is_repeatable() {
+        for target in &TARGETS {
+            assert_eq!(
+                (target.generate)(DEFAULT_COUNT),
+                (target.generate)(DEFAULT_COUNT),
+                "{}",
+                target.name
+            );
+        }
+    }
+
+    /// Every batch decodes to distinct parameters and raw bytes, lies in the
+    /// size bounds and reaches every required axis.
+    #[test]
+    fn seed_gen_batches_pass_the_decode_checks() {
+        for target in &TARGETS {
+            let seeds = (target.generate)(DEFAULT_COUNT);
+            assert_eq!(seeds.len(), DEFAULT_COUNT, "{}", target.name);
+            let report = check_batch(target, &seeds, Verify::Decode);
+            assert!(report.passed(), "{}: {:?}", target.name, report.failures);
+            assert_eq!(report.unique_params, DEFAULT_COUNT, "{}", target.name);
+            assert_eq!(report.unique_raw_bytes, DEFAULT_COUNT, "{}", target.name);
+            assert!(report.missing_axes.is_empty(), "{}", target.name);
+            for seed in &seeds {
+                assert!(
+                    (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
+                    "{}",
+                    target.name
+                );
+                assert!(seed.len() >= target.shortest(), "{}", target.name);
+            }
+        }
+    }
+
+    /// The batch of every profiled target passes its reach audit decode gate,
+    /// without a short input.
+    #[test]
+    fn seed_gen_batches_pass_the_reach_audit_decode_gates() {
+        for profiled in &reach_audit::TARGETS {
+            let name = profiled.profile.target;
+            let seeds = (target(name).generate)(DEFAULT_COUNT);
+            assert_eq!(
+                target(name).prefix_len,
+                profiled.profile.prefix_len,
+                "{name}"
+            );
+            let report = audit::audit_inputs(
+                profiled,
+                audit::Mode::Decode,
+                seeds.iter().map(Vec::as_slice),
+            );
+            assert_eq!(report.short_inputs, 0, "{name}");
+            assert_eq!(
+                report.check_gate(profiled.profile.decode_required),
+                Ok(()),
+                "{name}: {}",
+                report.format_text(profiled.profile.decode_required)
+            );
+        }
+    }
+
+    /// The first seed of fast targets runs through the target's entry.
+    #[test]
+    fn seed_gen_first_seeds_execute() {
+        for name in [
+            "exp_simplex_cert_mock_fast",
+            "exp_simplex_cert_mock",
+            "exp_simplex_secp256r1_proposal_switch",
+        ] {
+            let target = target(name);
+            let seeds = (target.generate)(DEFAULT_COUNT);
+            reach::reset();
+            (target.execute)(&seeds[0]);
+            reach::reset();
+        }
+    }
+}

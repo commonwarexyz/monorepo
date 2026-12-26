@@ -22,6 +22,8 @@ pub mod proposal_switch;
 #[cfg(any(feature = "mocks", test))]
 pub mod reach_audit;
 pub mod rollback;
+#[cfg(any(feature = "mocks", test))]
+pub mod seed_gen;
 pub mod state_cov;
 pub mod storage_copy;
 mod trace_oracle;
