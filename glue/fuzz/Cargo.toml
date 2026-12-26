@@ -52,6 +52,10 @@ stateful-cert-mock-state-sync = [ "mocks" ]
 stateful-db-sync = [ "mocks" ]
 stateful-probe = [ "mocks" ]
 
+# The unsanitized command-line runner `glue_minifuzz`. No fuzz target enables
+# it (R16).
+minifuzz = [ "commonware-consensus-fuzz-core/minifuzz", "stateful-all" ]
+
 [package.metadata]
 cargo-fuzz = true
 
@@ -87,6 +91,10 @@ rand.workspace = true
 rand_core.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[[example]]
+name = "glue_minifuzz"
+required-features = ["stateful-all", "minifuzz"]
 
 [[bin]]
 name = "stateful_cert_mock_twins"

@@ -2122,6 +2122,7 @@ dependencies = [
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-cryptography-wots-c",
+ "commonware-invariants",
  "commonware-macros",
  "commonware-math",
  "commonware-p2p",

@@ -16,6 +16,10 @@ mocks = [
 	"commonware-resolver/mocks",
 ]
 
+# The unsanitized command-line runner `marshal_minifuzz`. No fuzz target
+# enables it.
+minifuzz = [ "commonware-consensus-fuzz-core/minifuzz" ]
+
 [package.metadata]
 cargo-fuzz = true
 
@@ -49,6 +53,10 @@ rand.workspace = true
 rand_core.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[[example]]
+name = "marshal_minifuzz"
+required-features = ["mocks", "minifuzz"]
 
 [[bin]]
 name = "exp_marshal_scenario_standard_deferred_cert_mock"

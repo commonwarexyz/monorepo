@@ -19,6 +19,8 @@ pub mod hetero;
 pub mod hosts;
 pub mod ingress;
 pub mod knobs;
+#[cfg(feature = "minifuzz")]
+pub mod minifuzz;
 pub mod mode_liveness;
 pub mod network;
 pub mod progress;

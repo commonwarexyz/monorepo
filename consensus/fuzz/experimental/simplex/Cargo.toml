@@ -25,6 +25,10 @@ twins = [ "mocks" ]
 # leave it out; only its test needs it.
 blame = [ "mocks" ]
 
+# The unsanitized command-line runner `simplex_minifuzz`. No fuzz target
+# enables it, so the build partitions leave it out.
+minifuzz = [ "commonware-consensus-fuzz-core/minifuzz" ]
+
 [package.metadata]
 cargo-fuzz = true
 
@@ -66,6 +70,10 @@ commonware-storage.workspace = true
 name = "consensus_c7_acceptance"
 path = "tests/consensus_c7_acceptance.rs"
 required-features = ["blame"]
+
+[[example]]
+name = "simplex_minifuzz"
+required-features = ["mocks", "minifuzz"]
 
 [[bin]]
 name = "exp_simplex_bls12381_vrf_twins_mutator"
