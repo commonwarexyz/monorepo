@@ -240,7 +240,8 @@ pub(super) fn runtime_timeout(latest_gst: Duration, window: Duration) -> Duratio
 /// Why post-GST liveness (I16) was not asserted on a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LivenessSkip {
-    /// Target is strictly safety-only under R8 (Twins).
+    /// A Twins run whose prefix has no bound or whose handoff is `Vote`:
+    /// safety-only under R8.
     SafetyOnlyTarget,
     /// Periodic pruning can legally strand a restarted or late-joining node,
     /// or one a clog or a slow link held back, behind the marshal or QMDB
