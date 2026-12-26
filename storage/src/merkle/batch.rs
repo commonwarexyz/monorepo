@@ -1063,7 +1063,7 @@ impl<F: Family, D: Digest> Replacements<F, D> {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (Position<F>, D)> + '_ {
-        let (positions, levels): (_, &[Vec<(Position<F>, D)>]) = match self {
+        let (positions, levels): (_, &[Vec<_>]) = match self {
             Self::ByPosition(map) => (Some(map), &[]),
             #[cfg(feature = "std")]
             Self::ByHeight(levels) => (None, levels.as_slice()),
