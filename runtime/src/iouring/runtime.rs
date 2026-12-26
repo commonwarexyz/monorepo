@@ -2298,29 +2298,6 @@ impl crate::Runner for Runner {
         Scope::assert_vacant();
         self.cfg.validate();
 
-        // On Linux 6.16 and later without upstream fix 3eff68bce255, a private
-        // futex wait that io_uring queues before the process has created its
-        // first thread lands in the global futex hash. The first thread
-        // created afterwards installs the process's private hash, where every
-        // later wake looks instead, so that ring wait never completes. Worker
-        // zero runs on this thread, and with one worker the process can have
-        // no other thread. Creating a thread before any worker can queue a
-        // ring wait installs the private hash first, and the hash outlives the
-        // thread. This runs on every start, since one thread costs little and
-        // needs no reasoning about which threads exist already. Upstream commit
-        // 3eff68bce255 ("io_uring/futex: allocate private hash before
-        // waiting", merged for 7.4 and backported to 6.18.60, 7.2.14 and
-        // 7.3.2) fixes the kernel. Remove this once the documented kernel
-        // target excludes every release without that fix.
-        let hash = thread::Builder::new()
-            .name("iou-futex".into())
-            .spawn(|| {})
-            .unwrap_or_else(|error| {
-                panic!("failed to create the io_uring futex hash thread: {error}")
-            });
-
-        hash.join().expect("an empty thread cannot panic");
-
         let mut registry = Registry::new();
         let mut runtime_registry = registry.sub_registry(METRICS_PREFIX);
         let metrics = TaskMetrics::new(&mut runtime_registry);
@@ -2331,6 +2308,12 @@ impl crate::Runner for Runner {
         );
         let process = ProcessMetrics::init(&mut runtime_registry);
 
+        // Start the resident storage thread before any worker can queue a
+        // private futex wait on a ring. On kernels without fix 3eff68bce255,
+        // creating the first thread installs the private futex hash, leaving
+        // any earlier ring wait in the global hash where wakes miss it. Linux
+        // 7.4, 7.3.2 and 7.2.14 have the fix. This order stops mattering once
+        // the runtime requires a kernel with it.
         let storage = Storage::new(StorageConfig {
             storage_directory: self.cfg.storage_directory.clone(),
             blob_layouts: self.cfg.storage_blob_layouts.clone(),

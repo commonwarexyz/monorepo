@@ -324,6 +324,9 @@ impl Drop for Turn {
 impl Pool {
     /// Start one resident filesystem worker. The pool grows to at most `limit`
     /// workers and retires surplus workers after `keep_alive` of idle time.
+    ///
+    /// The resident's thread always exists by the time this returns, before any
+    /// job is submitted. Panics if the thread cannot be created.
     pub(super) fn start(limit: usize, keep_alive: Duration) -> Arc<Self> {
         assert!(limit > 0);
         let mut state = State::default();
