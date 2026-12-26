@@ -140,7 +140,7 @@ pub fn run_engine_profile(storage_delay: bool) -> EngineRun {
         let started = Instant::now();
         cluster.stop_producing();
         cluster
-            .wait_finalized(
+            .wait_finalized_locally(
                 &nodes,
                 &chains,
                 ENGINE_BLOCKS_PER_CHAIN,
@@ -148,6 +148,7 @@ pub fn run_engine_profile(storage_delay: bool) -> EngineRun {
             )
             .await;
         block_elapsed += started.elapsed();
+        cluster.wait_proven(&nodes, Duration::from_secs(120)).await;
 
         // Advance the fixed views past the highest current view, timing only the view region.
         let view_initial_views = collect_views(&cluster, &nodes).await;

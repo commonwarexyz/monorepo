@@ -421,14 +421,22 @@ and the application's acknowledgements.
 
 | Activity from consensus | Use in Marshal |
 | --- | --- |
-| `Proven` | Store the verified L-QC and available history records. The certificate proves finality independently of the node's vote pool. |
+| `Proven` | Store the verified L-QC. The certificate proves finality independently of the node's vote pool. |
+| `HistoryAccepted` | Store the history record of a leader, and serve it to peers. |
 | `Placed` | Fetch blocks likely to be needed for delivery. |
 | `CertificateRecorded` | Advance the height through which Marshal may reclaim bodies when pruning. |
 
 The `Mailbox` accepts these reports without blocking consensus. Under pressure it can drop
 placement hints and older proofs. If queued history records exceed their byte budget, Marshal
-stops. Consensus itself retains a bounded suffix of unreported records. Marshal can retrieve
-missing links by commitment.
+stops. Marshal retrieves missing links from other Marshals by commitment.
+
+The correct nodes must therefore report every record of the finalized history between them. A
+node reports a record as soon as it has the leader block that commits to it and that leader's
+parent. At least `f + 1` correct validators had both when they voted for an ancestor of a
+finalized leader, so each of their Marshals receives the ancestor's record.
+
+A leader may never become final. Marshal stores its record but gives it no place in the order
+until an L-QC proves it.
 
 #### Stores
 
@@ -440,7 +448,8 @@ as jobs and return events to that task. A failed storage mutation stops the serv
   committing local custody never waits for fetched bytes. The fixed-width headers in the index
   rows suffice to rebuild the index and follow parent links without reading bodies.
 - **Proofs** stores immutable L-QCs, history records, and cut entries by content. Parent links
-  connect records to the genesis or floor record. Connected records receive local ordinals.
+  connect the records an L-QC proves to the genesis or floor record. Connected records receive
+  local ordinals.
 - **Meta** stores the acknowledged cut, floor, ordinal base, and block retention height of
   each chain in one record.
 
@@ -939,10 +948,12 @@ views. A late vote from before GST can then miss a local opportunity to finalize
 view open until every such pool resolves would let one faulty signer stall the epoch.
 After GST, a correct leader and a covering L-QC allow convergence within the fault bound.
 
-Assembly freezes the exact votes in an L-QC. A late certificate can advance the finalized floor
+A node assembles an L-QC from the first `n - f` raw votes it holds, in participant order, when
+it issues the job. Votes learned only from a certificate count toward local finality but cannot
+be aggregated again, so waiting for one would let its signer withhold the L-QC. The L-QC can
+prove lower tips than the local pool. A late certificate can advance the finalized floor
 without replacing votes the local pool retained. Report each verified L-QC with the finality it
-proves and the available history records placed since the last report. A restart can repeat
-the report. Feedback cannot hold up consensus.
+proves. A restart can repeat the report. Feedback cannot hold up consensus.
 
 Tip commitments let Marshal recover missing records without replaying historical V-QCs.
 [Marshal](#marshal-service-lifecycle) constructs and delivers the paper's `Emit` sequence.

@@ -672,14 +672,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         activities.extend(histories.into_iter().map(history_accepted));
         activities.extend(placed);
         for (fact, proof) in certified {
-            let records = self.placement.proven(proof.lqc().leader().history());
             let floor = self.exposure_floor(ArtifactId::new(proof.id().get()));
-            let activity = Activity::Proven {
-                proof,
-                fact,
-                records,
-            };
-            activities.extend(self.pipeline.report(floor, activity));
+            activities.extend(
+                self.pipeline
+                    .report(floor, Activity::Proven { proof, fact }),
+            );
         }
         (activities, self.placement.take_halts())
     }
@@ -704,38 +701,21 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         });
     }
 
-    /// Offers an admitted leader block for history reporting, reusing the digest its
-    /// provisions carry.
+    /// Offers an admitted leader block, or the one an admitted V-QC or L-QC designates, for
+    /// history reporting, reusing the digest its provisions carry.
     pub(super) fn report_leader_history(
         &mut self,
         artifact: &Artifact<S, H::Digest>,
         provisions: &[Dependency<H::Digest>],
     ) {
-        let Artifact::LeaderBlock(block) = artifact else {
-            return;
+        let block = match artifact {
+            Artifact::LeaderBlock(block) => block.block(),
+            Artifact::Vqc(certificate) => certificate.leader(),
+            Artifact::Lqc(certificate) => certificate.leader(),
+            _ => return,
         };
-        if let Some(leader) = leader_digest(provisions) {
-            self.report_history(LeaderHistory::new(block.block(), leader));
-        }
-    }
-
-    /// Offers the leader of a verified L-QC for history reporting.
-    ///
-    /// `leader` is the leader digest when verification already derived it.
-    pub(super) fn report_certificate_history(
-        &mut self,
-        certificate: &Artifact<S, H::Digest>,
-        leader: Option<H::Digest>,
-    ) {
-        let Artifact::Lqc(certificate) = certificate else {
-            return;
-        };
-        if self.lifecycle != Lifecycle::Live {
-            return;
-        }
-        let block = certificate.leader();
-        let leader = leader.unwrap_or_else(|| block.digest::<H>());
-        self.views.report_history(LeaderHistory::new(block, leader));
+        let leader = leader_digest(provisions).unwrap_or_else(|| block.digest::<H>());
+        self.report_history(LeaderHistory::new(block, leader));
     }
 
     /// Places every history record, then direct finality, then each certificate's own projection,
@@ -745,27 +725,27 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         histories: &[HistoryRecord<H::Digest>],
         updates: &[FinalityUpdate<S, H::Digest>],
     ) -> Vec<Activity<S, H::Digest>> {
-        let mut placed = Vec::new();
+        let mut reports = Vec::new();
         for (source, record) in histories {
             self.placement.history(
                 source.view,
                 source.leader,
                 source.history,
                 record,
-                &mut placed,
+                &mut reports,
             );
         }
         for update in updates {
             if let FinalityUpdate::Finalized(fact) | FinalityUpdate::Advanced(fact) = update {
-                self.placement.finality(fact, &mut placed);
+                self.placement.finality(fact, &mut reports);
             }
         }
         for update in updates {
             if let FinalityUpdate::Certified(fact, _) = update {
-                self.placement.finality(fact, &mut placed);
+                self.placement.finality(fact, &mut reports);
             }
         }
-        placed
+        reports
     }
 
     pub(super) fn exposure_floor(&self, id: ArtifactId<H::Digest>) -> Cursor {

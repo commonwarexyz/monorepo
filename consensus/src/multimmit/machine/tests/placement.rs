@@ -2,8 +2,8 @@
 
 use super::{
     fixtures::{
-        Harness, TestMachine, attestation, digest, leader, lqc, observe, start_profile,
-        symbolic_nullification,
+        Harness, TestMachine, attestation, digest, leader, leader_extending_view_one_vqc, lqc,
+        observe, start_profile, symbolic_nullification, view_messages, vqc,
     },
     history::admit,
 };
@@ -48,27 +48,14 @@ fn placed(activities: &[TestActivity]) -> Vec<&TestActivity> {
         .collect()
 }
 
-/// Returns the identifier, fact and record commitments of every reported proof.
-fn proven(
-    activities: &[TestActivity],
-) -> Vec<(CertificateId<Digest>, FinalityId<Digest>, Vec<Digest>)> {
+/// Returns the identifier and fact of every reported proof.
+fn proven(activities: &[TestActivity]) -> Vec<(CertificateId<Digest>, FinalityId<Digest>)> {
     activities
         .iter()
         .filter_map(|activity| match activity {
-            Activity::Proven {
-                proof,
-                fact,
-                records,
-            } => {
+            Activity::Proven { proof, fact } => {
                 assert_eq!(proof.lqc().id::<Sha256>(), proof.id());
-                Some((
-                    proof.id(),
-                    fact.id(),
-                    records
-                        .iter()
-                        .map(|record| record.commitment::<Sha256>())
-                        .collect(),
-                ))
+                Some((proof.id(), fact.id()))
             }
             _ => None,
         })
@@ -138,7 +125,7 @@ fn direct_finality_places_the_final_sweep_above_the_leaders_history() {
         &vec![Placement::new(extension, Height::zero(), Height::new(1))]
     );
 
-    // A later certificate for the leader reports the record that direct finality placed, once.
+    // Later certificates report only themselves.
     let report = |machine: &mut TestMachine, signers: core::ops::Range<u32>| {
         let votes = signers
             .map(|signer| extending_vote(machine, &proposed, signer))
@@ -152,12 +139,9 @@ fn direct_finality_places_the_final_sweep_above_the_leaders_history() {
         (id, reported)
     };
     let (id, reported) = report(&mut machine, 0..5);
-    assert_eq!(
-        reported,
-        vec![(id, FinalityId::Lqc(id), vec![proposed.history()])]
-    );
+    assert_eq!(reported, vec![(id, FinalityId::Lqc(id))]);
     let (id, reported) = report(&mut machine, 1..6);
-    assert_eq!(reported, vec![(id, FinalityId::Lqc(id), Vec::new())]);
+    assert_eq!(reported, vec![(id, FinalityId::Lqc(id))]);
 }
 
 #[test]
@@ -186,7 +170,6 @@ fn certificate_finality_places_only_once_the_leaders_history_is_known() {
         let votes = (0..5)
             .map(|signer| extending_vote(&machine, &proposed, signer))
             .collect::<Vec<_>>();
-        let history = proposed.history();
         let certificate = Artifact::Lqc(lqc(&machine, proposed, &votes));
         let id = certificate.id::<Sha256>().certificate();
         let certificate = observe(&mut machine, certificate);
@@ -197,20 +180,37 @@ fn certificate_finality_places_only_once_the_leaders_history_is_known() {
                 .any(|activity| matches!(activity, Activity::LeaderFinalized { .. }))
         );
 
-        // The certificate is reported either way, with the leader's record only when known.
-        let records = if known_parent {
-            vec![history]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(
-            proven(step.activities()),
-            vec![(id, FinalityId::Lqc(id), records)]
-        );
+        // The certificate is reported either way.
+        assert_eq!(proven(step.activities()), vec![(id, FinalityId::Lqc(id))]);
         placed(step.activities()).len()
     };
     assert_eq!(run(true), 1);
     assert_eq!(run(false), 0);
+}
+
+/// Views that end in a V-QC extend the history without a proof. However long that lasts, the
+/// reporter gets every record as soon as its leader is admitted.
+#[test]
+fn every_record_of_a_long_unproven_run_is_reported() {
+    const LAST: u64 = 50;
+    let (mut machine, _) = Harness::observer()
+        .participants(6)
+        .retention(ViewDelta::new(4))
+        .start();
+    let mut block = leader(&machine, 1);
+    for view in 1..=LAST {
+        let messages = view_messages(&machine, &block, &[0, 1, 2], &[3, 4]);
+        let parent = vqc(&machine, block.clone(), &messages);
+        let history = block.history();
+        let proposal = SignedLeaderBlock::new(block, attestation(0));
+        let activities = admit(&mut machine, Artifact::LeaderBlock(proposal));
+        assert!(activities.iter().any(|activity| matches!(
+            activity,
+            Activity::HistoryAccepted { commitment, .. } if *commitment == history
+        )));
+        admit(&mut machine, Artifact::Vqc(parent.clone()));
+        (block, _) = leader_extending_view_one_vqc(&machine, view + 1, &parent);
+    }
 }
 
 #[test]
@@ -224,7 +224,6 @@ fn an_lqc_verified_below_the_finality_floor_still_places() {
     let votes = (0..5)
         .map(|signer| extending_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
-    let history = proposed.history();
     let certificate = Artifact::Lqc(lqc(&machine, proposed, &votes));
     let id = certificate.id::<Sha256>();
     let pending = observe(&mut machine, certificate);
@@ -265,10 +264,7 @@ fn an_lqc_verified_below_the_finality_floor_still_places() {
     };
     assert_eq!(*view, View::new(2));
     assert_eq!(*evidence, FinalityId::Lqc(id.certificate()));
-    assert_eq!(
-        proven(&activities),
-        vec![(id.certificate(), *evidence, vec![history])]
-    );
+    assert_eq!(proven(&activities), vec![(id.certificate(), *evidence)]);
     assert_eq!(placed.len(), 1);
     assert_eq!(placed[0].tip().height(), Height::new(1));
     assert_eq!(placed[0].above(), Height::zero());

@@ -355,7 +355,7 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
 
         // Take the first closing proof and the latest, a descendant of it.
         let mut proofs = reporter.activities().into_iter().filter_map(|activity| {
-            let Activity::Proven { proof, fact, .. } = activity else {
+            let Activity::Proven { proof, fact } = activity else {
                 return None;
             };
             Some((proof, fact))
@@ -381,11 +381,9 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             harness.start(node).await;
             let id = proof.id();
             assert_eq!(
-                harness.mailbox(node).report(Activity::Proven {
-                    proof,
-                    fact,
-                    records: Arc::from([]),
-                }),
+                harness
+                    .mailbox(node)
+                    .report(Activity::Proven { proof, fact }),
                 Feedback::Ok
             );
             harness.settle(Duration::from_millis(500)).await;

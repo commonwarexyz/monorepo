@@ -14,7 +14,7 @@ use crate::{
             Placement, TipRecord,
         },
     },
-    types::{Epoch, Height},
+    types::{Epoch, Height, View},
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
@@ -108,8 +108,9 @@ const LANE_PLACEMENTS: usize = 4096;
 
 /// What consensus reported since the owner last drained the feed.
 pub(crate) struct Fed<S: Scheme, D: Digest> {
-    /// History records, oldest first. Never dropped.
-    pub(crate) records: Vec<Arc<TipRecord<D>>>,
+    /// History records with the view that commits to each and their commitments, in report order.
+    /// Never dropped.
+    pub(crate) records: Vec<(View, D, Arc<TipRecord<D>>)>,
     /// Verified L-QCs with the finality each proves, oldest first.
     pub(crate) proofs: VecDeque<(LqcProof<S, D>, FinalityFact<D>)>,
     /// Placement runs, oldest first.
@@ -202,6 +203,7 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
         if !matches!(
             activity,
             Activity::Proven { .. }
+                | Activity::HistoryAccepted { .. }
                 | Activity::Placed { .. }
                 | Activity::CertificateRecorded { .. }
         ) {
@@ -213,15 +215,16 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
         // lock before dropping the receiver.
         let _ = self.signal.try_send(());
         match activity {
-            Activity::Proven {
-                proof,
-                fact,
-                records,
+            Activity::HistoryAccepted {
+                view,
+                commitment,
+                record,
+                ..
             } => {
-                let total = records.iter().try_fold(fed.record_bytes, |held, record| {
-                    held.checked_add(record.encode_size())
-                        .filter(|&bytes| bytes <= self.max_record_bytes)
-                });
+                let total = fed
+                    .record_bytes
+                    .checked_add(record.encode_size())
+                    .filter(|&bytes| bytes <= self.max_record_bytes);
                 let Some(total) = total else {
                     self.overflows.inc();
                     self.backlog.used.observe(0);
@@ -230,7 +233,9 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
                 };
                 fed.record_bytes = total;
                 self.backlog.observe(total, self.max_record_bytes);
-                fed.records.extend(records.iter().cloned());
+                fed.records.push((view, commitment, record));
+            }
+            Activity::Proven { proof, fact } => {
                 if fed.proofs.len() == LANE_PROOFS {
                     fed.proofs.pop_front();
                 }
