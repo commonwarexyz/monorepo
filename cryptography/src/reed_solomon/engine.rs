@@ -73,6 +73,9 @@ mod engine_neon;
 mod fwht;
 mod shards;
 
+#[cfg(any(feature = "fuzz", lawful, all(test, feature = "std")))]
+pub(crate) use fwht::fwht as fwht_for_formal;
+
 pub mod tables;
 pub mod utils;
 

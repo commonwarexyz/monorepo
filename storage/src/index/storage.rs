@@ -160,6 +160,29 @@ impl<'a, K: Hash + Eq + Copy, V: Send + Sync, E: IndexEntry<V, Key = K>, S: Buil
     }
 }
 
+#[cfg(any(test, feature = "fuzzing", lawful))]
+impl State {
+    /// Whether dropping a cursor in this state removes its entry from the index's map.
+    const fn removes_entry(self) -> bool {
+        matches!(self, Self::EntryRemoved)
+    }
+}
+
+#[cfg(any(test, feature = "fuzzing", lawful))]
+impl<K: Hash + Eq + Copy, V: Send + Sync, E: IndexEntry<V, Key = K>, S: BuildHasher>
+    Cursor<'_, K, V, E, S>
+{
+    /// Whether dropping this cursor removes its entry from the index's map, for the formal module.
+    pub(super) const fn removes_entry(&self) -> bool {
+        self.state.removes_entry()
+    }
+
+    /// The entry of this cursor, for the formal module.
+    pub(super) const fn entry(&self) -> &Option<E> {
+        &self.entry
+    }
+}
+
 impl<
     K: Hash + Eq + Copy + Send + Sync,
     V: Send + Sync,

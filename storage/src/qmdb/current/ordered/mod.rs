@@ -14,6 +14,8 @@
 
 pub(crate) mod db;
 pub mod fixed;
+#[cfg(any(test, feature = "fuzzing", lawful))]
+pub mod formal;
 pub mod proof;
 pub mod variable;
 

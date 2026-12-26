@@ -38,6 +38,9 @@ use crate::merkle::{Family, Location};
 use commonware_utils::Widen;
 use core::marker::PhantomData;
 
+#[cfg(any(test, feature = "fuzzing", lawful))]
+pub mod formal;
+
 /// How far a walk advances the floor: it decides at most `entries` active updates and passes at
 /// most `skips` inactive locations. Skips left once `entries` updates are decided go unspent, and
 /// zero `entries` passes no location.

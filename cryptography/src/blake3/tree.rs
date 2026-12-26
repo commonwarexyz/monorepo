@@ -8,6 +8,11 @@ use blake3::{CHUNK_LEN, hazmat::ChainingValue};
 use commonware_parallel::Strategy;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
+// The formal module states claims that cargo lawful extracts from this crate with
+// `--cfg lawful` and proves in Lean.
+#[cfg(any(test, lawful))]
+mod formal;
+
 // Keep a partial chunk with the last complete one. Empty messages take no
 // units, so appending one leaves the other messages' boundaries intact.
 fn message_units(len: usize) -> usize {
@@ -146,6 +151,7 @@ pub trait Backend: Hasher<Digest = Digest> {
 
 /// The remaining parts and the byte offset of the first one in the message.
 #[derive(Clone, Copy)]
+#[cfg_attr(lawful, allow(dead_code))]
 struct Input<'a> {
     parts: &'a [&'a [u8]],
     base: usize,
@@ -153,6 +159,7 @@ struct Input<'a> {
 
 impl Input<'_> {
     // Both the batch boundaries and the subtrees within a batch arrive in order.
+    #[cfg(not(lawful))]
     fn seek(&mut self, offset: usize) -> &[u8] {
         while self.base + self.parts[0].len() <= offset {
             self.base += self.parts[0].len();
@@ -161,6 +168,7 @@ impl Input<'_> {
         &self.parts[0][offset - self.base..]
     }
 
+    #[cfg(not(lawful))]
     fn subtree<H: Backend>(
         &mut self,
         offset: usize,
@@ -201,6 +209,7 @@ impl Input<'_> {
     /// ranges     0..5     5..10      10..14
     /// subtrees   4 + 1    1 + 2 + 2  2 + 2
     /// ```
+    #[cfg(not(lawful))]
     fn hash<H: Backend>(
         mut self,
         mut range: Range<usize>,
@@ -229,6 +238,20 @@ impl Input<'_> {
             rest.push(next(&mut range));
         }
         core::iter::once(first).chain(rest)
+    }
+
+    // Aeneas rejects the loops of `seek` and `subtree` over a slice of slices. The extraction hashes
+    // messages of one part, where `seek` stays at the first.
+    #[cfg(lawful)]
+    const fn seek(&mut self, _: usize) {}
+
+    #[cfg(lawful)]
+    fn hash<H: Backend>(
+        self,
+        range: Range<usize>,
+        _: usize,
+    ) -> impl Iterator<Item = (usize, ChainingValue)> + use<H> {
+        formal::environment::harness::hash_range::<H>(self.parts[0], range).into_iter()
     }
 }
 
@@ -261,12 +284,16 @@ fn reduce<H: Backend>(
 /// strategy. Whole-message plans use [Hasher::hash] directly.
 pub fn hash_across<H: Backend>(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
     // Aliased parts can have a total length that only the streaming hasher can count.
+    #[cfg(not(lawful))]
     let Some(len) = parts
         .iter()
         .try_fold(0usize, |n, part| n.checked_add(part.len()))
     else {
         return H::hash(parts);
     };
+    // Aeneas has no model of `try_fold`. The extraction hashes messages of one part.
+    #[cfg(lawful)]
+    let len = parts[0].len();
     if len <= CHUNK_LEN {
         return H::hash(parts);
     }

@@ -88,6 +88,13 @@ impl Version {
         }
     }
 
+    /// Returns whether a peer's own identity is committed before it signs [Syn], for the formal
+    /// module.
+    #[cfg(any(test, feature = "fuzz", lawful))]
+    pub(super) const fn early(self) -> bool {
+        self.binds_identity_before_syn()
+    }
+
     /// Commits the scheme byte of [Version::V2] and then the names of the dialer and the
     /// listener, each as its own packet. Earlier versions commit nothing.
     fn commit_names(
@@ -102,6 +109,17 @@ impl Version {
                 .commit(dialer)
                 .commit(listener);
         }
+    }
+
+    /// Commits the scheme byte and peer names for the formal module.
+    #[cfg(any(test, feature = "fuzz", lawful))]
+    pub(super) fn commit_names_for_formal(
+        self,
+        transcript: &mut Transcript<impl Hasher>,
+        dialer: &[u8],
+        listener: &[u8],
+    ) {
+        self.commit_names(transcript, dialer, listener);
     }
 
     /// Returns the statement signed by the dialer and leaves both identities in the transcript.
@@ -336,6 +354,95 @@ impl<S, P, K: Kem, H: Hasher> Context<S, P, K, H> {
             my_identity,
             peer_identity,
         }
+    }
+
+    /// Returns the version, transcript, local time, accepted timestamps, local signer, and peer
+    /// identity, for the formal module.
+    #[cfg(any(test, feature = "fuzz", lawful))]
+    pub(super) fn into_parts(self) -> (Version, Transcript<H>, u64, Range<u64>, S, P) {
+        (
+            self.version,
+            self.transcript,
+            self.current_time,
+            self.ok_timestamps,
+            self.my_identity,
+            self.peer_identity,
+        )
+    }
+}
+
+// What the formal module needs of the messages and states above, whose fields stay private. It
+// builds messages for the attacker and takes apart the outputs of the public steps.
+#[cfg(any(test, feature = "fuzz", lawful))]
+impl<S: Signature, K: Kem> Syn<S, K> {
+    pub(super) const fn new(time_ms: u64, ek: K::EncapsulationKey, sig: S) -> Self {
+        Self { time_ms, ek, sig }
+    }
+
+    pub(super) fn into_parts(self) -> (u64, K::EncapsulationKey, S) {
+        (self.time_ms, self.ek, self.sig)
+    }
+}
+
+#[cfg(any(test, feature = "fuzz", lawful))]
+impl<S: Signature, K: Kem> SynAck<S, K> {
+    pub(super) const fn new(
+        time_ms: u64,
+        ct: K::Ciphertext,
+        sig: S,
+        confirmation: Summary,
+    ) -> Self {
+        Self {
+            time_ms,
+            ct,
+            sig,
+            confirmation,
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (u64, K::Ciphertext, S, Summary) {
+        (self.time_ms, self.ct, self.sig, self.confirmation)
+    }
+}
+
+#[cfg(any(test, feature = "fuzz", lawful))]
+impl Ack {
+    pub(super) const fn new(confirmation: Summary) -> Self {
+        Self { confirmation }
+    }
+
+    pub(super) const fn confirmation(&self) -> &Summary {
+        &self.confirmation
+    }
+}
+
+#[cfg(any(test, feature = "fuzz", lawful))]
+impl<P, K: Kem, H: Hasher> DialState<P, K, H> {
+    pub(super) const fn dk(&self) -> &K::DecapsulationKey {
+        &self.dk
+    }
+
+    pub(super) const fn peer_identity(&self) -> &P {
+        &self.peer_identity
+    }
+
+    pub(super) const fn transcript(&self) -> &Transcript<H> {
+        &self.transcript
+    }
+
+    pub(super) const fn ok_timestamps(&self) -> &Range<u64> {
+        &self.ok_timestamps
+    }
+}
+
+#[cfg(any(test, feature = "fuzz", lawful))]
+impl<H: Hasher> ListenState<H> {
+    pub(super) const fn new(transcript: Transcript<H>) -> Self {
+        Self { transcript }
+    }
+
+    pub(super) const fn transcript(&self) -> &Transcript<H> {
+        &self.transcript
     }
 }
 

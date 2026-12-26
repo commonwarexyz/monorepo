@@ -48,6 +48,16 @@ pub struct SecretKey {
     inner: Secret<x25519_dalek::EphemeralSecret>,
 }
 
+#[cfg(any(test, feature = "fuzz", lawful))]
+impl SecretKey {
+    /// Returns the public key corresponding to this secret key.
+    pub(crate) fn public(&self) -> EphemeralPublicKey {
+        self.inner.expose(|secret| EphemeralPublicKey {
+            inner: x25519_dalek::PublicKey::from(secret),
+        })
+    }
+}
+
 /// Ephemeral X25519 Diffie-Hellman as a key encapsulation mechanism.
 ///
 /// The ciphertext is the responder's ephemeral public key. Encapsulation and decapsulation reject

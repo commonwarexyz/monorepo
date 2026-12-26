@@ -13,6 +13,9 @@ use commonware_utils::{Cached, MAX_ALLOCATION_BYTES, NZUsize, Widen};
 use std::{marker::PhantomData, mem::MaybeUninit, ops::Range};
 use thiserror::Error;
 
+#[cfg(any(test, feature = "fuzzing", lawful))]
+pub(crate) mod formal;
+
 // Thread-local caches for reusing `Encoder` and `Decoder`
 // instances across calls. Constructing these objects is expensive because
 // the underlying engine initializes GF lookup tables. The `reset()` method

@@ -711,6 +711,7 @@ pub trait Simd: Copy + Send + Sync + 'static {
     ///     simd.execute(child)
     /// }
     /// ```
+    #[cfg(not(lawful))]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output;
 }
 

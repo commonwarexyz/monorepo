@@ -10,6 +10,8 @@ use crate::compress::{
     hash_single_chunk_u32x4, le_bytes_from_words_32, round_scalar_idx, unroll_rounds,
     words_from_le_bytes_32, words_from_le_bytes_64,
 };
+#[cfg(lawful)]
+use commonware_simd::Execute as _;
 use commonware_simd::{
     ArmV9, Neon, Operation, Simd, X86V4C, dispatch,
     transpose::{store_transpose_16x8, transpose_16x16},
@@ -5165,7 +5167,10 @@ fn hash_chunks_in_portable<S: Simd>(
     out_cvs: &mut [[u8; 32]],
 ) {
     let n_chunks = chunks.len();
+    #[cfg(not(lawful))]
     let lanes = S::U32_LANES;
+    #[cfg(lawful)]
+    let lanes = 1; // The wide loops are not extracted.
     let mut idx = 0usize;
 
     if lanes == 8 {
@@ -5675,7 +5680,10 @@ fn compress_parents_in_portable<S: Simd>(
     out: &mut [[u8; 32]],
 ) {
     let count = pairs.len();
+    #[cfg(not(lawful))]
     let lanes = S::U32_LANES;
+    #[cfg(lawful)]
+    let lanes = 1; // The wide loops are not extracted.
     let mut idx = 0usize;
 
     if lanes == 8 && count >= 8 {
@@ -9288,7 +9296,10 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
     #[inline(always)]
     fn portable(self, simd: S) {
         let total_blocks = self.out.len() / 64;
+        #[cfg(not(lawful))]
         let lanes = S::U32_LANES;
+        #[cfg(lawful)]
+        let lanes = 1; // The wide loops are not extracted.
         let mut blk_idx = 0usize;
 
         if lanes == 8 && total_blocks >= 8 {

@@ -120,6 +120,8 @@
 //! ```
 
 pub mod batch;
+#[cfg(any(feature = "fuzzing", lawful))]
+pub(crate) mod formal;
 pub mod iterator;
 pub mod mem;
 pub mod proof;

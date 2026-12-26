@@ -63,6 +63,9 @@ fn portable(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+#[cfg(any(test, lawful))]
+mod formal;
+
 #[cfg(test)]
 mod tests {
     use super::*;

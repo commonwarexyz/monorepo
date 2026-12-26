@@ -16,6 +16,8 @@
 use crate::translator::Translator;
 use commonware_runtime::Metrics;
 
+#[cfg(any(test, feature = "fuzzing", lawful))]
+pub mod formal;
 mod storage;
 
 pub mod immutable;

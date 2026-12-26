@@ -61,8 +61,8 @@ clippy *args='':
 fix-clippy *args='':
     cargo {{ clippy_toolchain }} clippy --all-targets --fix --allow-dirty $@
 
-# Runs all lints (fmt, clippy, docs, features, toml, custom, publish order, and stability)
-lint: check-fmt check-toml-fmt clippy check-docs check-features dylint check-publish-order check-stability
+# Runs all lints (fmt, clippy, docs, features, toml, custom, publish order, formal, and stability)
+lint: check-fmt check-toml-fmt clippy check-docs check-features dylint check-publish-order check-formal-lint check-stability
 
 # Fixes all lint issues in the workspace
 fix: fix-clippy fix-fmt fix-toml-fmt fix-features
@@ -196,6 +196,27 @@ check-docs *args='':
 # Check publish workflow ordering against workspace dependencies
 check-publish-order:
     python3 .github/scripts/check_publish_order.py
+
+# Check the layout of formal modules, and that production code matches the upstream baseline of lawful.toml
+check-formal-lint:
+    @cargo lawful --version >/dev/null 2>&1 || { echo "install cargo lawful (https://github.com/vicsn/cargo-lawful): put its checkout on PATH"; exit 1; }
+    cargo lawful lint
+
+# Run the claims against production, including the in-process fuzz tests.
+test-formal:
+    cargo test --locked -p commonware-storage --features fuzzing --lib -- merkle::formal index::formal qmdb::floor::formal qmdb::current::ordered::formal qmdb::formal
+    cargo test --locked -p commonware-cryptography --lib -- handshake::sake reed_solomon::formal blake3::tree::formal
+    cargo test --locked -p commonware-cryptography-blake3 --lib formal
+    cargo test --locked -p commonware-coding --lib reed_solomon
+    cargo test --locked -p commonware-parallel --lib formal
+
+# Run all formal checks. For proofs alone, use cargo lawful check.
+check-formal: test-formal
+    cargo lawful check
+
+# Check claim metadata and public entrypoints against the current extraction.
+check-public-entrypoints:
+    cargo lawful coverage --check
 
 # Check that locked dependencies are at least 7 days old
 cooldown:

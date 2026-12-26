@@ -1,0 +1,553 @@
+# cargo lawful (https://github.com/vicsn/cargo-lawful) extracts the claims of every formal::claims
+# module (and every implementation of a Lawful* trait) to Lean with Charon and Aeneas and checks
+# the proof of each:
+#
+#   cargo lawful check -p commonware-storage
+#
+# It writes the extraction to target/lawful, never to the repository. What it derives (the
+# release, the Charon options that make the extraction go through) it keeps there too.
+
+version = "0.24.0"
+
+# The build of Charon and Aeneas: the release of the vicsn fork of Aeneas at 2fe74da3 (branch
+# prod-reductions), with Charon 48319595. cargo lawful pins the Lean std models.
+release = "build-2fe74da"
+
+# The proofs: those of a package are the Lean library ../aeneas-models/proofs/<Lib>, such as
+# CommonwareStorage.
+artifacts = "../aeneas-models/proofs"
+
+# Options of Charon and Aeneas for every package; the tables [package.<name>] add their own.
+#
+# What the options that change the extraction assume. Every assumption is audited, not proved.
+#
+# -abstract-externals     the function returns on every input and is deterministic
+# -assume-pure-drop       dropping the type has no effect that a claim observes
+# --tracing-off           the log events change nothing that a claim observes
+# --inline, --inline-mut  implementations that override or specialize the function do the same
+#
+# --opaque and --hide-traits assume nothing: a proof that needs what they remove fails. Charon
+# reports an error if --dissolve-traits removes a trait that is still used. The models of
+# third-party crates below are assumed to behave like the crates, and the initializer of a LazyLock
+# or OnceLock static to have no effect but its result.
+charon = []
+aeneas = []
+
+# cargo lawful lint diff: production code must be that of this commit of commonwarexyz/monorepo, apart from
+# what cfg(lawful), cfg(test) or an ignored feature gates. Bump it when merging upstream: the check
+# then proves that the merge did not change production.
+[lint.diff]
+baseline = "52a9243bc1f191db934fe9402240ce9a037a97fa"
+ignored-features = ["fuzz", "fuzzing"]
+
+# Safe-Rust models of third-party crates.
+[models]
+git = "https://github.com/vicsn/aeneas-models"
+rev = "b48f78ef717efcadd32aeab31fb41faf06396e32"
+crates = ["bytes", "fixedbitset"]
+
+# Every formal module is compiled with cfg(lawful), which cargo lawful sets, and no feature (cargo
+# lawful lint layout checks its gate).
+
+# The Merkle claims (merkle::formal), the keyless QMDB claims (qmdb::formal), and the claims about
+# the index, the floor walk and exclusion proofs (index::formal, qmdb::floor::formal,
+# qmdb::current::ordered::formal).
+[package.commonware-storage]
+charon = [
+  # What the claims assume of a Merkle family.
+  "--start-from=commonware_storage::merkle::formal::environment::model::family::AssumedFamily::peaks_split",
+  "--start-from=commonware_storage::merkle::formal::environment::model::family::AssumedFamily::children_split",
+  "--start-from=commonware_storage::merkle::formal::environment::model::family::AssumedFamily::peaks_tile",
+  "--start-from=commonware_storage::merkle::formal::environment::model::family::AssumedFamily::children_halve",
+  "--start-from=commonware_storage::merkle::formal::environment::model::family::AssumedFamily::nodes_differ",
+  # The single-element verifier the range claims check against.
+  "--start-from=commonware_storage::merkle::proof::Proof::verify_element_inclusion",
+  "--opaque=commonware_codec::error::Error",
+  "--opaque=commonware_storage::merkle::Family::nodes_to_pin",
+  "--include=commonware_storage::merkle::Family::nodes_to_pin::_",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+  # The hash model that every formal module shares.
+  "--include=commonware_cryptography::formal::environment::*",
+  # Widen::widen for usize -> u64 used by qmdb::floor::Walk::new.
+  "--include=commonware_utils::_::widen",
+  # Walk::reachable counts the candidates that a closure over the floor and the skips accepts: the
+  # calls that pass this closure are inlined. Assumption, audited: the iterators of the standard
+  # library that override Iterator::fold, count and take_while do what the provided methods do, as
+  # their documentation says.
+  "--inline-mut-closures",
+  # Proof::reconstruct_root_inner calls its closure push_peak itself.
+  "--keep-called-closures",
+  # Proof::verify_range_inclusion logs why it rejects a proof. Assumption, audited: the log event
+  # changes nothing that the claims observe, as when tracing is built with max_level_off.
+  "--tracing-off",
+  "--inline=core::iter::traits::iterator::Iterator::fold",
+  "--inline=core::iter::traits::iterator::Iterator::count",
+  "--inline=core::iter::traits::iterator::Iterator::take_while",
+  "--include=core::iter::adapters::take_while::_::new",
+  "--include=core::iter::adapters::take_while::_::next",
+  "--include=core::iter::adapters::take_while::TakeWhile",
+  # The index's cursor reaches its chain and its entry through options of mutable borrows: the calls
+  # to these functions with such options are inlined, and the others use Aeneas's models.
+  "--include=core::option::_::as_mut",
+  "--include=core::option::_::unwrap",
+  "--include=core::option::_::unwrap_unchecked",
+  "--include=core::option::_::get_or_insert_with",
+  # Cyclic span check used by ExclusionProof::verify (over Range<&K>).
+  "--include=commonware_utils::range::contains_cyclic",
+  "--include=core::ops::range::_::start_bound",
+  "--include=core::ops::range::_::end_bound",
+  "--include=core::iter::adapters::map::Map",
+  "--include=core::iter::adapters::map::{impl _}::len",
+  # Production Write impls for u8, bool, Option<T>, and UInt<u64> used by keyless::Operation::write.
+  "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::Write for u8}::write",
+  "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::Write for bool}::write",
+  "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::Write for core::option::Option<_>}::write",
+  "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::EncodeSize for core::option::Option<_>}::encode_size",
+  "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::FixedSize for bool}::SIZE",
+  "--include=commonware_codec::varint::{impl commonware_codec::codec::Write for commonware_codec::varint::UInt<_>}::write",
+  "--include=commonware_codec::varint::{impl commonware_codec::codec::EncodeSize for commonware_codec::varint::UInt<_>}::encode_size",
+  "--include=commonware_codec::varint::write",
+  "--include=commonware_codec::varint::size",
+  "--include=commonware_codec::varint::sealed::_::leading_zeros",
+  "--include=commonware_codec::varint::BITS_PER_BYTE",
+  "--include=commonware_codec::varint::DATA_BITS_PER_BYTE",
+  "--include=commonware_codec::varint::CONTINUATION_BIT_MASK",
+  "--include=commonware_codec::varint::sealed::_::BITS",
+  "--include=commonware_codec::varint::sealed::_::as_u8",
+  "--include=commonware_codec::varint::sealed::_::from_u8",
+  "--include=commonware_codec::varint::sealed::_::as_u64",
+  "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::FixedSize for u64}::SIZE",
+  # Blanket codec traits needed to normalize Read::Cfg = () on FixedRaw<S>.
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::CodecFixedShared for _}",
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::CodecFixed for _}",
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::CodecShared for _}",
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::Codec for _}",
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::Decode for _}",
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::Encode for _}",
+  "--include=commonware_codec::codec::Encode::encode",
+  "--include=commonware_codec::codec::Encode::encode_mut",
+  "--include=commonware_codec::codec::{impl commonware_codec::codec::EncodeSize for _}",
+  # Read paths of keyless::Operation and Location are not called by the Write claims.
+  "--opaque=commonware_storage::qmdb::keyless::operation::fixed::_::read_operation",
+  "--opaque=commonware_storage::qmdb::keyless::operation::variable::_::read_operation",
+  "--opaque=commonware_storage::merkle::location::_::read_cfg",
+  # verify clones the metadata of a commit.
+  "--include=core::option::{impl core::clone::Clone for core::option::Option<_>}::clone",
+  # ExclusionProof::verify checks the cyclic span and delegates operation authentication to
+  # OperationProof::verify; RangeProof (which carries Graftable::PendingChunk<D>) stays opaque.
+  "--opaque=commonware_storage::qmdb::current::proof::RangeProof",
+  "--opaque=commonware_storage::merkle::Graftable::chunk_peaks",
+  "--opaque=commonware_storage::qmdb::any::operation::{impl commonware_codec::codec::Write for _}",
+  "--opaque=commonware_storage::qmdb::any::operation::{impl commonware_codec::codec::EncodeSize for _}",
+  "--opaque=commonware_storage::qmdb::any::operation::{impl commonware_codec::codec::Read for _}",
+  # ProofExt::verify builds Standard<H> via qmdb::hasher and maps Encode::encode over ops;
+  # node_digest_pair (parallel Strategy) and unused ProofExt methods stay opaque.
+  "--opaque=commonware_storage::merkle::hasher::{impl _}::node_digest_pair",
+  "--opaque=commonware_storage::merkle::hasher::{impl _}::node_digest_many",
+  "--opaque=commonware_storage::merkle::hasher::{impl _}::leaf_digests",
+  "--opaque=commonware_storage::merkle::hasher::node_digest_pairs",
+  "--opaque=commonware_storage::merkle::hasher::Hasher::leaf_digests",
+  "--opaque=commonware_storage::qmdb::verify::{impl _}::verify_with_pinned_nodes",
+  "--opaque=commonware_storage::qmdb::verify::{impl _}::verify_and_extract_digests",
+  "--opaque=commonware_storage::qmdb::verify::{impl _}::to_proof_store",
+  "--opaque=commonware_storage::qmdb::verify::{impl _}::verify_multi",
+]
+#
+# Assumptions, audited: the operations on the index's metrics return, and dropping a metric only
+# unregisters it, which no claim observes. OperationProof::verify returns, and the claims about
+# exclusion proofs hold for every such verifier.
+aeneas = [
+  "-abstract-externals", "commonware_runtime::telemetry::metrics::_::deref",
+  "-abstract-externals", "prometheus_client::metrics::gauge::_::inc",
+  "-abstract-externals", "prometheus_client::metrics::gauge::_::dec",
+  "-abstract-externals", "prometheus_client::metrics::counter::_::inc",
+  "-abstract-externals", "commonware_storage::qmdb::current::proof::operation::_::verify",
+]
+
+# That production's MMR and MMB meet what the claims about Merkle proofs assume of a family
+# (mmr::formal, mmb::formal), apart from the other claims because they need more of production inlined.
+[package.commonware-storage.part.families]
+claims = ["merkle::mmr::formal::claims", "merkle::mmb::formal::claims"]
+charon = [
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+  "--opaque=commonware_codec::error::Error",
+  # The generic functions of Position and Location take the implementation of Family, which Aeneas can
+  # not translate for the MMR and the MMB. Inlined, they do not.
+  "--inline=commonware_storage::merkle::position::_::new",
+  "--inline=commonware_storage::merkle::position::_::deref",
+  "--inline=commonware_storage::merkle::position::_::sub",
+  "--inline=commonware_storage::merkle::position::_::add_assign",
+  "--inline=commonware_storage::merkle::position::_::sub_assign",
+  "--inline=commonware_storage::merkle::position::_::default",
+  "--inline=commonware_storage::merkle::position::_::eq",
+  "--inline=commonware_storage::merkle::position::_::cmp",
+  "--inline=commonware_storage::merkle::position::_::partial_cmp",
+  "--inline=commonware_storage::merkle::position::_::as_u64",
+  "--inline=commonware_storage::merkle::location::_::new",
+  "--inline=commonware_storage::merkle::location::_::deref",
+  "--inline=commonware_storage::merkle::location::_::as_u64",
+  "--inline=commonware_storage::merkle::location::_::add",
+  "--inline=commonware_storage::merkle::location::_::sub",
+  "--inline=commonware_storage::merkle::location::_::add_assign",
+  "--inline=commonware_storage::merkle::location::_::default",
+  "--inline=commonware_storage::merkle::location::_::eq",
+  # Position compares with <, whose provided method calls partial_cmp. Assumption, audited: the
+  # implementations of PartialOrd that override lt or ge, those of the integers, do the same.
+  "--inline=core::cmp::PartialOrd::lt",
+  "--inline=core::cmp::PartialOrd::ge",
+  "--inline=core::option::_::is_some_and",
+  "--inline=core::cmp::_::_::call_once",
+]
+
+# The SAKE handshake against a Dolev-Yao attacker and what its public steps accept
+# (handshake::sake::formal), and the Reed-Solomon codec over GF(2^16) (reed_solomon::formal).
+[package.commonware-cryptography]
+charon = [
+  # The public steps run production's protocol.rs over a transcript, secrets and X25519 keys that
+  # stay opaque, apart from what the claims about them read.
+  "--opaque=commonware_cryptography::blake3",
+  "--opaque=commonware_cryptography::transcript",
+  "--include=commonware_cryptography::transcript::Version",
+  "--include=commonware_cryptography::transcript::_::commit",
+  "--include=commonware_cryptography::transcript::_::sign",
+  "--include=commonware_cryptography::transcript::_::verify",
+  "--opaque=commonware_cryptography::secret",
+  "--include=commonware_cryptography::secret::Secret",
+  "--include=commonware_cryptography::secret::_::new",
+  "--include=commonware_cryptography::secret::_::expose",
+  # The public steps commit the shared secret in a closure that borrows the transcript mutably.
+  "--inline-mut-closures",
+  "--opaque={impl commonware_codec::codec::Write for commonware_cryptography::x25519::EphemeralPublicKey}",
+  "--opaque={impl commonware_codec::codec::Read for commonware_cryptography::x25519::EphemeralPublicKey}",
+  "--opaque={impl core::cmp::PartialEq<commonware_cryptography::x25519::EphemeralPublicKey> for commonware_cryptography::x25519::EphemeralPublicKey}",
+  "--include=x25519_dalek::x25519::EphemeralSecret",
+  "--include=x25519_dalek::x25519::_::random_from_rng",
+  "--include=rand_core::*",
+  "--opaque=commonware_cryptography::handshake::sake::protocol::_::namespace",
+  "--opaque=commonware_cryptography::Signer::from_seed",
+  "--include=commonware_codec::extensions::ReadExt::read",
+  "--include=core::ops::range::_::contains",
+  "--include=core::option::_::map_or_else",
+  "--hide-traits=commonware_math::algebra::Random",
+  "--dissolve-traits=commonware_cryptography::reed_solomon::rate::Rate",
+  "--dissolve-traits=commonware_cryptography::reed_solomon::rate::RateEncoder",
+  "--dissolve-traits=commonware_cryptography::reed_solomon::rate::RateDecoder",
+  "--inline-mut=core::iter::adapters::zip::zip",
+  "--inline-mut=core::iter::adapters::zip::{impl core::iter::traits::iterator::Iterator for _}::next",
+  "--inline-mut=core::iter::adapters::zip::{impl core::iter::adapters::zip::ZipImpl<_,_> for _}::next",
+  "--inline-mut=core::iter::adapters::zip::{impl core::iter::adapters::zip::ZipImpl<_,_> for _}::new",
+  "--inline-mut=core::iter::adapters::zip::_::new",
+  "--include=core::iter::adapters::zip::Zip",
+  "--inline-mut=core::iter::adapters::enumerate::{impl core::iter::traits::iterator::Iterator for _}::next",
+  "--inline-mut=core::iter::adapters::enumerate::_::new",
+  "--include=core::iter::adapters::enumerate::Enumerate",
+  "--inline-mut=core::iter::traits::iterator::Iterator::enumerate",
+  "--inline-mut=core::iter::traits::iterator::Iterator::zip",
+  "--inline-mut=core::iter::traits::collect::{impl core::iter::traits::collect::IntoIterator for _}::into_iter",
+  "--inline-mut=core::option::_::branch",
+  "--inline-mut=core::option::_::from_residual",
+  "--inline-mut=core::result::_::branch",
+  "--inline-mut=core::result::_::from_residual",
+  "--inline-mut=core::result::_::expect",
+  "--include=commonware_utils::MAX_ALLOCATION_BYTES",
+  "--hide-traits=commonware_cryptography::transcript::Hasher",
+  "--opaque=commonware_codec::error::Error",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+# Assumptions, audited: each function returns on every input and is deterministic. The claims
+# about the public steps hold for every BLAKE3 transcript and X25519 that return. Each pattern
+# names an implementation block _, which both Charon and Aeneas parse.
+#
+# -assume-pure-drop: dropping these types only wipes their memory, which no claim observes.
+aeneas = [
+  "-assume-pure-drop", "commonware_cryptography::secret::Secret",
+  "-assume-pure-drop", "x25519_dalek::x25519::EphemeralSecret",
+  "-abstract-externals", "commonware_cryptography::transcript::_::new",
+  "-abstract-externals", "commonware_cryptography::transcript::_::fork",
+  "-abstract-externals", "commonware_cryptography::transcript::_::append",
+  "-abstract-externals", "commonware_cryptography::transcript::_::flush",
+  "-abstract-externals", "commonware_cryptography::transcript::_::summarize",
+  "-abstract-externals", "commonware_cryptography::transcript::_::as_ref",
+  "-abstract-externals", "commonware_cryptography::transcript::_::eq",
+  "-abstract-externals", "core::mem::maybe_uninit::_::new",
+  "-abstract-externals", "core::mem::maybe_uninit::_::assume_init_ref",
+  "-abstract-externals", "x25519_dalek::x25519::_::from",
+  "-abstract-externals", "commonware_cryptography::x25519::_::clone",
+  "-abstract-externals", "commonware_cryptography::x25519::_::decapsulate",
+  "-abstract-externals", "commonware_cryptography::handshake::sake::protocol::_::namespace",
+  "-abstract-externals", "commonware_cryptography::handshake::sake::protocol::_::from",
+  "-abstract-externals", "commonware_codec::codec::Encode::encode",
+  "-abstract-externals", "commonware_codec::mode::_::new",
+]
+
+# Splitting BLAKE3 trees across a strategy (blake3::tree::formal), apart from the other claims because it
+# monomorphizes the items at mutable borrows.
+[package.commonware-cryptography.part.tree]
+claims = ["blake3::tree::formal::claims"]
+charon = [
+  # The items at mutable borrows are monomorphized. The batches of a strategy do not name it, as its
+  # implementation makes them.
+  "--monomorphize-mut=except-types",
+  "--remove-unused-clauses-of=commonware_parallel::Batches",
+  "--remove-unused-clauses-of=commonware_parallel::_::from_ranges",
+  "--hide-traits=commonware_cryptography::Digest",
+  "--include=blake3::CHUNK_LEN",
+  "--include=commonware_cryptography::blake3::tree",
+  "--include=commonware_cryptography::blake3::Digest",
+  "--include=commonware_cryptography::blake3::_::clone",
+  "--include=commonware_cryptography::hash_batches",
+  "--include=commonware_parallel::Batches",
+  "--include=commonware_parallel::_::run_batches",
+  "--include=commonware_parallel::_::map_collect_vec",
+  "--include=commonware_parallel::_::is_whole",
+  "--include=commonware_parallel::_::whole",
+  "--include=commonware_parallel::_::from_ranges",
+  # The bodies of these functions of the standard library are extracted like any other.
+  "--include=core::iter::adapters::peekable",
+  "--include=core::iter::traits::iterator::Iterator::peekable",
+  "--include=core::iter::sources::once",
+  "--include=core::iter::traits::iterator::Iterator::flatten",
+  "--include=core::ops::range::_::is_empty",
+  "--include=core::ops::range::_::clone",
+  "--include=core::ops::function::impls",
+  "--include=alloc::vec::_::as_ref",
+  "--opaque=commonware_codec::error::Error",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+
+# The claims about the Reed-Solomon coding scheme (coding::reed_solomon::formal), over the model
+# environment/rules.rs of production's reed_solomon.rs, and the claim that Scheme::check matches it.
+[package.commonware-coding]
+charon = [
+  # The hash model that every formal module shares.
+  "--include=commonware_cryptography::formal::environment::*",
+  "--include=commonware_utils::MAX_ALLOCATION_BYTES",
+  # Scheme::check, which check_matches_rules calls, shares its implementation block with the
+  # striped codec, which no claim runs.
+  "--opaque=commonware_coding::reed_solomon::striped",
+  "--opaque=commonware_coding::reed_solomon::encode",
+  "--opaque=commonware_coding::reed_solomon::decode",
+  "--opaque=commonware_coding::reed_solomon::prepare_data",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+# Assumption, audited: this function returns on every input and is deterministic. It is the
+# verifier of the binary Merkle tree, which production's check and the model's call with the same
+# arguments. The claim holds for every such function.
+aeneas = [
+  "-abstract-externals", "commonware_storage::bmt::_::verify_element_inclusion",
+]
+
+# The claim about Strategy::fold (parallel::formal). Sequential takes fold from the trait, which
+# calls fold_init and Iterator::fold with a closure that holds a mutable borrow: these calls are
+# inlined. No claim runs the other methods. Assumption, audited: the iterators of the standard
+# library that override Iterator::fold do what the provided method does, as its documentation says.
+[package.commonware-parallel]
+charon = [
+  "--duplicate-defaulted-methods",
+  "--inline-mut-closures",
+  "--inline=commonware_parallel::{impl commonware_parallel::Strategy for commonware_parallel::Sequential}::fold_init",
+  "--inline=core::iter::traits::iterator::Iterator::fold",
+  "--opaque=commonware_parallel::Strategy::block_on",
+  "--opaque=commonware_parallel::Strategy::map_init_collect_vec",
+  "--opaque=commonware_parallel::{impl commonware_parallel::Strategy for commonware_parallel::Sequential}::try_fold",
+  "--opaque=commonware_parallel::_::choose",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+
+# Cross-backend equivalence of Operation<S> over all five emulated SIMD backends (simd::formal).
+[package.commonware-simd]
+charon = [
+  "--include=core::ops::range::_::contains",
+  "--opaque=commonware_simd::emulated::x86_v4c::_::u32_compress",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+
+# Equivalence of table-driven portable CRC-32C and simd::full_words across the four non-scalar
+# emulated SIMD backends (crc32c::formal).
+[package.commonware-cryptography-crc]
+charon = [
+  "--include=commonware_simd::emulated::common::crc32c",
+  "--include=commonware_simd::emulated::_::_::crc32c_u64",
+  "--include=core::num::_::wrapping_neg",
+  "--opaque=commonware_simd::emulated::x86_v4c::_::u32_compress",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+
+# The claims that the hashing of the standalone BLAKE3 crate is BLAKE3 (blake3::formal). Under
+# cfg(lawful), commonware_simd::dispatch runs the scalar backend, as it does on targets without a
+# native one, so the operations of commonware-simd it reaches are extracted too.
+[package.commonware-cryptography-blake3]
+charon = [
+  "--monomorphize-mut=except-types",
+  "--hide-traits=commonware_simd::core::ClMul",
+  "--hide-traits=commonware_simd::core::X86V4C",
+  "--hide-traits=commonware_simd::core::Neon",
+  "--hide-traits=commonware_simd::core::ArmV9",
+  "--include=core::result::_::unwrap",
+  "--include=commonware_simd::dispatch",
+  "--include=commonware_simd::core::*",
+  # Of the scalar backend, the kernels compute with the registers of four words only.
+  "--include=commonware_simd::emulated::scalar::EmulatedScalar",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_load",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_store",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_add",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_xor",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_rotate_right",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_shuffle",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_align",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_blend",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_load_le",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_store_le",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_zip_lo",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_zip_hi",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_zip64_lo",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_zip64_hi",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_unzip_lo",
+  "--include=commonware_simd::emulated::scalar::_::u32x4_unzip_hi",
+  "--include=commonware_simd::emulated::scalar::_::prefetch_read",
+  "--include=commonware_simd::emulated::scalar::_::U32_LANES",
+  # The scalar backend runs Operation::portable, never the paths of an instruction profile.
+  "--opaque=commonware_cryptography_blake3::simd::_::x86_v4c",
+  "--opaque=commonware_cryptography_blake3::simd::_::neon",
+  "--opaque=commonware_cryptography_blake3::simd::_::arm_v9",
+  "--opaque=commonware_cryptography_blake3::compress::_::x86_v4c",
+  "--opaque=commonware_cryptography_blake3::compress::_::neon",
+  "--opaque=commonware_cryptography_blake3::compress::_::arm_v9",
+  # The wide loops do not run in the extraction, so their kernels stay opaque.
+  "--opaque=commonware_cryptography_blake3::simd::compress_vec",
+  "--opaque=commonware_cryptography_blake3::simd::hash_8_chunks_portable8",
+  "--opaque=commonware_cryptography_blake3::simd::hash_16_chunks_to_cv_portable8",
+  "--opaque=commonware_cryptography_blake3::simd::run_rounds_mem8_rolled",
+  "--opaque=commonware_cryptography_blake3::simd::compress_vec_mem_8",
+  "--opaque=commonware_cryptography_blake3::simd::compress_vec_mem_8_lazy",
+  "--opaque=commonware_cryptography_blake3::simd::compress_vec_mem_8_32b",
+  "--opaque=commonware_cryptography_blake3::simd::store_transpose_8x8_portable",
+  "--opaque=commonware_cryptography_blake3::simd::load_transpose_8x16_into",
+  "--opaque=commonware_cryptography_blake3::simd::load_transpose_8x8_32b_into",
+  "--opaque={impl core::fmt::Debug for _}",
+  "--opaque={impl core::fmt::Display for _}",
+]
+
+# How claims are linked to production: cargo lawful coverage writes it into their doc comments, and
+# fails if a claim has no link and is no exception below.
+[coverage]
+packages = ["commonware-codec", "commonware-parallel", "commonware-simd", "commonware-utils"]
+
+# The claims that prove a model function to match a public function of production. Another claim of the
+# module that reaches the model function then covers the public function.
+[[coverage.refinements]]
+module = "commonware_cryptography::handshake::sake::formal::claims"
+claim = "dial_start_matches_rules"
+model = "commonware_cryptography::handshake::sake::formal::environment::rules::dial_start"
+function = "handshake::sake::dial_start"
+
+[[coverage.refinements]]
+module = "commonware_cryptography::handshake::sake::formal::claims"
+claim = "listen_start_matches_rules"
+model = "commonware_cryptography::handshake::sake::formal::environment::rules::listen_start"
+function = "handshake::sake::listen_start"
+
+[[coverage.refinements]]
+module = "commonware_cryptography::handshake::sake::formal::claims"
+claim = "dial_end_matches_rules"
+model = "commonware_cryptography::handshake::sake::formal::environment::rules::dial_end"
+function = "handshake::sake::dial_end"
+
+[[coverage.refinements]]
+module = "commonware_cryptography::handshake::sake::formal::claims"
+claim = "listen_end_matches_rules"
+model = "commonware_cryptography::handshake::sake::formal::environment::rules::listen_end"
+function = "handshake::sake::listen_end"
+
+# These bridge encode alone: high_rate_restores_originals and low_rate_restores_originals state the end
+# result of the decoders on production, and run no model.
+[[coverage.refinements]]
+module = "commonware_cryptography::reed_solomon::formal::claims"
+claim = "high_rate_encoder_matches_schedule"
+model = "commonware_cryptography::reed_solomon::formal::environment::model::schedule::encode_high"
+function = "<HighRateEncoder as RateEncoder>::encode"
+
+[[coverage.refinements]]
+module = "commonware_cryptography::reed_solomon::formal::claims"
+claim = "low_rate_encoder_matches_schedule"
+model = "commonware_cryptography::reed_solomon::formal::environment::model::schedule::encode_low"
+function = "<LowRateEncoder as RateEncoder>::encode"
+
+# This bridges check alone.
+[[coverage.refinements]]
+module = "commonware_coding::reed_solomon::formal::claims"
+claim = "check_matches_rules"
+model = "commonware_coding::reed_solomon::formal::environment::rules::check"
+function = "<ReedSolomon as Scheme>::check"
+
+# The other functions of a model: those that only tests or fuzzing compare with a public function
+# (tested), those that stand for no public function (unlinked) and the parts of a model (helpers).
+# cargo lawful can not see whether a test makes the comparison: check that in review. When a
+# refinement claim proves one, move it above.
+
+# Compared by the tests and the fuzzer of coding/src/reed_solomon/formal (fuzz.rs and tests.rs).
+[[coverage.models]]
+module = "commonware_coding::reed_solomon::formal::claims"
+tested = [
+  { model = "commonware_coding::reed_solomon::formal::environment::rules::encode", function = "<ReedSolomon as Scheme>::encode" },
+  { model = "commonware_coding::reed_solomon::formal::environment::rules::decode", function = "<ReedSolomon as Scheme>::decode" },
+]
+helpers = [
+  "commonware_coding::reed_solomon::formal::environment::rules::codeword_fits",
+]
+
+[[coverage.models]]
+module = "commonware_cryptography::reed_solomon::formal::claims"
+tested = [
+  # Compared by rates_agree_on_elements_and_shards and rates_agree_on_the_whole_field.
+  { model = "commonware_cryptography::reed_solomon::formal::environment::model::schedule::decode_high", function = "<HighRateDecoder as RateDecoder>::decode" },
+  { model = "commonware_cryptography::reed_solomon::formal::environment::model::schedule::decode_low", function = "<LowRateDecoder as RateDecoder>::decode" },
+  # Compared by scalar_engine_uses_the_proved_chunk_multiplication.
+  { model = "commonware_cryptography::reed_solomon::formal::environment::model::tables::mul16_chunk", function = "<Scalar as Engine>::mul" },
+]
+# The multiply-and-add of a butterfly, which production has only inside the engines.
+unlinked = ["commonware_cryptography::reed_solomon::formal::environment::model::tables::mul16_add_chunk"]
+helpers = [
+  # The premises, counts and erasure logarithms of the schedules.
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::high_supports",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::high_encoder_work_count",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::high_decoder_work_count",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::low_supports",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::low_encoder_work_count",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::low_decoder_work_count",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::next_power_of_two",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::indicator_high",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::indicator_low",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::locator_direct",
+  "commonware_cryptography::reed_solomon::formal::environment::model::schedule::negate_logs",
+  # The tables that the schedules and the chunk operations take.
+  "commonware_cryptography::reed_solomon::formal::environment::model::tables::element",
+  "commonware_cryptography::reed_solomon::formal::environment::model::tables::mul16_entry",
+  "commonware_cryptography::reed_solomon::formal::environment::model::tables::new_exp_log",
+  "commonware_cryptography::reed_solomon::formal::environment::model::tables::new_skew",
+]
+
+# The claims that neither call a public function nor run a model that is proved to match one.
+[[coverage.exceptions]]
+module = "commonware_coding::reed_solomon::formal::claims"
+claims = ["decode_ignores_order", "decode_rejects_duplicates", "decode_rejects_other_commitments"]
+reason = "`ReedSolomon` fixes production's backend, so a claim through it could not range over every MDS code and commitment"
+
+# Runtime dispatch and the Native* backends use CPU feature detection and intrinsics, which are unsafe.
+[[coverage.exceptions]]
+module = "commonware_simd::formal::claims"
+claims = ["xor_one_consistent"]
+reason = "calls the five Emulated* Simd impls directly; runtime dispatch and Native* backends use unsafe intrinsics"
+
+[[coverage.exceptions]]
+module = "commonware_cryptography_crc::crc32c::formal::claims"
+claims = ["crc32c_word_consistent"]
+reason = "compares internal crc32c::portable and simd::full_words across Emulated* backends; public checksum/extend go through runtime dispatch"

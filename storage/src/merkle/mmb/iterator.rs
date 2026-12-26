@@ -57,6 +57,21 @@ impl PeakIterator {
         }
     }
 
+    /// What [`Self::new`] returns for the size of an MMB of `n` leaves.
+    #[cfg(any(feature = "fuzzing", lawful))]
+    pub(crate) fn of_leaves_for_formal(n: Location) -> Self {
+        if n.as_u64() == 0 {
+            return Self::default();
+        }
+        let num_peaks = (n.as_u64() + 1).ilog2();
+        Self {
+            n,
+            current_i: num_peaks - 1,
+            remaining: num_peaks,
+            start_leaf_cursor: Location::new(0),
+        }
+    }
+
     /// Return the number of leaves in the MMB.
     #[inline]
     pub const fn leaves(&self) -> Location {

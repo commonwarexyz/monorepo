@@ -13,6 +13,11 @@ pub mod hasher;
 mod persisted;
 #[cfg(feature = "std")]
 pub use persisted::{compact, full};
+#[cfg(any(feature = "fuzzing", lawful))]
+pub mod formal;
+// The proof internals that the claims of other formal modules state.
+#[cfg(any(feature = "fuzzing", lawful))]
+pub(crate) use formal::environment::proof::{FamilyNodes, range::range_root};
 mod location;
 pub mod mem;
 pub mod mmb;
