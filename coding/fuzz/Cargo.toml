@@ -21,6 +21,7 @@ libfuzzer-sys.workspace = true
 
 [dependencies.commonware-coding]
 path = ".."
+features = ["fuzzing"]
 
 [lib]
 bench = false
@@ -28,6 +29,13 @@ bench = false
 [[bin]]
 name = "reed_solomon"
 path = "fuzz_targets/reed_solomon.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reed_solomon_formal"
+path = "fuzz_targets/reed_solomon_formal.rs"
 test = false
 doc = false
 bench = false

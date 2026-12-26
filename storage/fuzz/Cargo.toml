@@ -336,3 +336,10 @@ path = "fuzz_targets/qmdb_current_recovery.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "qmdb_formal"
+path = "fuzz_targets/qmdb_formal.rs"
+test = false
+doc = false
+bench = false

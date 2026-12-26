@@ -8,7 +8,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     journal::{authenticated::Config as MerkleConfig, contiguous::variable::Config as VConfig},
-    merkle::{Family, Location, mmb, mmr},
+    merkle::{Family, Location, formal::AssumedFamily, mmb, mmr},
     qmdb::{
         Error, ProofExt as _,
         keyless::variable::{Config, Db as Keyless},
@@ -235,7 +235,7 @@ async fn reopen<F: Family, S: Strategy>(
     db
 }
 
-fn fuzz_family<F: Family, S: Strategy>(
+fn fuzz_family<F: AssumedFamily, S: Strategy>(
     input: &FuzzInput,
     suffix: &str,
     strategy: impl FnOnce(&deterministic::Context) -> S,
@@ -447,6 +447,31 @@ fn fuzz_family<F: Family, S: Strategy>(
                                 "Failed to verify proof for start loc{start_loc} with ops {max_ops} ops",
                             );
                     }
+                    // The formally verified binding claims, on a single-operation proof and an
+                    // operation that differs from the proved one.
+                    if let Ok((proof, ops)) = db.proof(start_loc, NZU64!(1)).await {
+                        use commonware_storage::qmdb::{
+                            formal::{check, keyless_proof_claims},
+                            keyless::Operation as Op,
+                        };
+                        let op = &ops[0];
+                        let other = match op {
+                            Op::Append(value) => {
+                                let mut value = value.clone();
+                                value.push(0);
+                                Op::Append(value)
+                            }
+                            Op::Commit(metadata, floor) => {
+                                Op::Commit(metadata.clone(), Location::new(floor.as_u64() + 1))
+                            }
+                        };
+                        for claim in keyless_proof_claims(&root, start_loc, op, &proof, &other) {
+                            assert!(
+                                check::<F, Sha256>(&claim),
+                                "binding claim failed at {start_loc}",
+                            );
+                        }
+                    }
                     db
                 }
 
@@ -559,7 +584,65 @@ fn fuzz_family<F: Family, S: Strategy>(
     });
 }
 
+/// Runs the formally verified encoding claims on every pair of the input's appends and commits,
+/// in the variable and the fixed encoding.
+fn check_encodings(input: &FuzzInput) {
+    use commonware_storage::qmdb::{
+        formal::{
+            check, encodes_fixed, encodes_variable, fixed_injective_claim, variable_injective_claim,
+        },
+        keyless::Operation as Op,
+        value::{FixedEncoding, VariableEncoding},
+    };
+    use commonware_utils::sequence::U64;
+
+    let variable: Vec<Op<mmr::Family, VariableEncoding<Vec<u8>>>> = input
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            Operation::Append { value_bytes } => Some(Op::Append(value_bytes.clone())),
+            Operation::Commit { metadata_bytes, .. } => {
+                Some(Op::Commit(metadata_bytes.clone(), Location::new(i as u64)))
+            }
+            _ => None,
+        })
+        .collect();
+    let word = |bytes: &[u8]| {
+        let mut word = [0u8; 8];
+        let n = bytes.len().min(8);
+        word[..n].copy_from_slice(&bytes[..n]);
+        U64::new(u64::from_le_bytes(word))
+    };
+    let fixed: Vec<Op<mmr::Family, FixedEncoding<U64>>> = variable
+        .iter()
+        .map(|op| match op {
+            Op::Append(value) => Op::Append(word(value)),
+            Op::Commit(metadata, floor) => Op::Commit(metadata.as_deref().map(word), *floor),
+        })
+        .collect();
+    for a in &variable {
+        assert!(encodes_variable(a), "encoding differs: {a:?}");
+        for b in &variable {
+            assert!(
+                check::<mmr::Family, Sha256>(&variable_injective_claim(a, b)),
+                "encoding claim failed: {a:?} {b:?}"
+            );
+        }
+    }
+    for a in &fixed {
+        assert!(encodes_fixed(a), "encoding differs: {a:?}");
+        for b in &fixed {
+            assert!(
+                check::<mmr::Family, Sha256>(&fixed_injective_claim(a, b)),
+                "encoding claim failed: {a:?} {b:?}"
+            );
+        }
+    }
+}
+
 fuzz_target!(|input: FuzzInput| {
+    check_encodings(&input);
     fuzz_family::<mmr::Family, Sequential>(&input, "fuzz-mmr-sequential", |_| Sequential);
     fuzz_family::<mmb::Family, Sequential>(&input, "fuzz-mmb-sequential", |_| Sequential);
     fuzz_family::<mmr::Family, Rayon>(&input, "fuzz-mmr-rayon", |context| {

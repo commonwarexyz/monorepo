@@ -210,8 +210,18 @@ test-formal:
     cargo test --locked -p commonware-coding --lib reed_solomon
     cargo test --locked -p commonware-parallel --lib formal
 
+# Run each storage fuzz target for the given number of seconds.
+fuzz-formal seconds=env("FUZZ_SECONDS", "60"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"
+    cd storage/fuzz
+    for target in proofs_malleability qmdb_keyless_operations qmdb_any_unordered_operations qmdb_any_ordered_operations qmdb_formal; do
+        cargo {{nightly_version}} fuzz run "$target" --fuzz-dir . -- -max_total_time={{quote(seconds)}} -rss_limit_mb=4000
+    done
+
 # Run all formal checks. For proofs alone, use cargo lawful check.
-check-formal: test-formal
+check-formal: test-formal fuzz-formal
     cargo lawful check
 
 # Check claim metadata and public entrypoints against the current extraction.

@@ -6,8 +6,16 @@ use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_storage::{
     bmt::Builder as BmtBuilder,
     merkle::{
-        Bagging, Bagging::ForwardFold, Family as MerkleFamily, Location, hasher::Standard,
-        mem::Mem, mmb, mmr, verification,
+        Bagging,
+        Bagging::ForwardFold,
+        Location, Proof,
+        formal::{
+            AssumedFamily, check, check_multi_verifier, check_range_verifier, multi_binding_claims,
+            multi_completeness_claim, range_claims, range_completeness_claim,
+        },
+        hasher::Standard,
+        mem::Mem,
+        mmb, mmr, multi_proof_positions, verification,
     },
 };
 use futures::executor::block_on;
@@ -125,7 +133,73 @@ where
     }
 }
 
-fn supported_root_specs<F: MerkleFamily>(merkle: &Mem<F, Digest>) -> Vec<(Bagging, usize)> {
+/// Whether the formally verified multi-proof binding claims hold at `location` for the two
+/// multi-proofs under `root`, or `true` if one of them does not select it.
+#[allow(clippy::too_many_arguments)]
+fn multi_claim_holds<F: AssumedFamily>(
+    hasher: &Standard<Sha256>,
+    root: &Digest,
+    location: u64,
+    honest_locations: &[u64],
+    honest_elements: &[Vec<u8>],
+    honest: &Proof<F, Digest>,
+    other_locations: &[u64],
+    other_elements: &[Vec<u8>],
+    other: &Proof<F, Digest>,
+) -> bool {
+    multi_binding_claims(
+        root,
+        location,
+        honest_locations,
+        honest_elements,
+        honest,
+        other_locations,
+        other_elements,
+        other,
+    )
+    .is_none_or(|claims| claims.iter().all(|claim| check::<F, _>(hasher, claim)))
+}
+
+/// Production's verdict on `other`, the adversary's proof of `other_elements` from
+/// `other_start`, against `root` of the structure whose leaf at each location `i` holds
+/// `elements[i]`, after checking that production accepts `honest`, the structure's proof of the
+/// `count` elements from `start`, that production agrees with the proved reconstruction on
+/// both proofs, and that every claim [`range_claims`] gives for the two holds. Returns `None`
+/// if a check fails: with SHA-256, a failed binding claim would show a hash collision, and a failed
+/// comparison a divergence between the proved reconstruction and the rest of the verifier.
+#[allow(clippy::too_many_arguments)]
+fn range_verdict<F: AssumedFamily>(
+    hasher: &Standard<Sha256>,
+    elements: &[Vec<u8>],
+    root: &Digest,
+    start: u64,
+    count: u64,
+    honest: &Proof<F, Digest>,
+    other_start: u64,
+    other_elements: &[Vec<u8>],
+    other: &Proof<F, Digest>,
+) -> Option<bool> {
+    let honest_elements = &elements[start as usize..(start + count) as usize];
+    if check_range_verifier::<F, _>(hasher, root, honest, start, honest_elements) != Some(true) {
+        return None;
+    }
+    let accepted = check_range_verifier::<F, _>(hasher, root, other, other_start, other_elements)?;
+    range_claims::<F, _>(
+        elements,
+        root,
+        start,
+        count,
+        honest,
+        other_start,
+        other_elements,
+        other,
+    )
+    .iter()
+    .all(|claim| check::<F, _>(hasher, claim))
+    .then_some(accepted)
+}
+
+fn supported_root_specs<F: AssumedFamily>(merkle: &Mem<F, Digest>) -> Vec<(Bagging, usize)> {
     let peak_count = F::peaks(merkle.size()).count();
     let mut specs = Vec::with_capacity(2 * (peak_count + 1));
     let mut push_unique = |spec| {
@@ -140,43 +214,10 @@ fn supported_root_specs<F: MerkleFamily>(merkle: &Mem<F, Digest>) -> Vec<(Baggin
     specs
 }
 
-fn fuzz_element_proof<F: MerkleFamily>(input: &FuzzInput, digests: &[Digest]) {
-    let build_hasher = Standard::<Sha256>::new(ForwardFold);
-    let mut merkle = Mem::<F, Digest>::new();
-    let batch = {
-        let mut batch = merkle.new_batch();
-        for digest in digests {
-            batch = batch.add(&build_hasher, digest);
-        }
-        batch.merkleize(&merkle, &build_hasher)
-    };
-    merkle.apply_batch(&batch).unwrap();
-
-    for (bagging, inactive_peaks) in supported_root_specs(&merkle) {
-        let hasher = Standard::<Sha256>::new(bagging);
-        let root = merkle.root(&hasher, inactive_peaks).unwrap();
-        for (leaf, element) in digests.iter().enumerate() {
-            let loc = Location::<F>::new(leaf as u64);
-            let original_proof = merkle.proof(&hasher, loc, inactive_peaks).unwrap();
-            assert!(original_proof.verify_element_inclusion(&hasher, loc, element, &root));
-
-            let mut mutated_proof = original_proof.clone();
-            mutated_proof.inactive_peaks ^= input.inactive_peaks_mask.get();
-            assert_ne!(mutated_proof, original_proof);
-            assert!(!mutated_proof.verify_element_inclusion(&hasher, loc, element, &root));
-
-            for mutation in &input.mutations {
-                let mut mutated_proof = original_proof.clone();
-                mutate_proof_bytes(&mut mutated_proof, mutation, &256);
-                if mutated_proof != original_proof {
-                    assert!(!mutated_proof.verify_element_inclusion(&hasher, loc, element, &root));
-                }
-            }
-        }
+fn fuzz_multi_proof<F: AssumedFamily>(input: &FuzzInput, digests: &[Digest]) {
+    if digests.is_empty() || input.positions.is_empty() {
+        return;
     }
-}
-
-fn fuzz_range_proof<F: MerkleFamily>(input: &FuzzInput, digests: &[Digest]) {
     let hasher = Standard::<Sha256>::new(ForwardFold);
     let mut merkle = Mem::<F, Digest>::new();
     let batch = {
@@ -187,74 +228,225 @@ fn fuzz_range_proof<F: MerkleFamily>(input: &FuzzInput, digests: &[Digest]) {
         batch.merkleize(&merkle, &hasher)
     };
     merkle.apply_batch(&batch).unwrap();
-    let root = merkle.root(&hasher, 0).unwrap();
+    let leaves = merkle.leaves();
 
-    let (start_idx, range_len) = if digests.is_empty() || input.positions.is_empty() {
-        (0, 0)
-    } else if input.positions.len() == 1 {
-        let i = (input.positions[0] as usize) % digests.len();
-        (i, 1)
-    } else {
+    // A multi-proof of the selected locations, read from the structure.
+    let prove = |selected: &[u64]| {
+        let locations: Vec<_> = selected.iter().map(|l| Location::<F>::new(*l)).collect();
+        commonware_storage::merkle::Proof::<F, Digest> {
+            leaves,
+            inactive_peaks: 0,
+            digests: multi_proof_positions(leaves, &locations)
+                .unwrap()
+                .into_iter()
+                .map(|pos| merkle.get_node(pos).unwrap())
+                .collect(),
+        }
+    };
+    let selected: Vec<u64> = input
+        .positions
+        .iter()
+        .map(|p| *p as u64 % digests.len() as u64)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let bytes: Vec<Vec<u8>> = selected
+        .iter()
+        .map(|l| digests[*l as usize].as_ref().to_vec())
+        .collect();
+    let proof = prove(&selected);
+
+    // The formally verified completeness claim: production's verifier accepts the honest
+    // multi-proof with the honest root, under every bagging and inactive-peak count.
+    let leaf_bytes: Vec<Vec<u8>> = digests.iter().map(|d| d.as_ref().to_vec()).collect();
+    for (bagging, inactive_peaks) in supported_root_specs(&merkle) {
+        let bagged = Standard::<Sha256>::new(bagging);
+        assert!(check::<F, _>(
+            &bagged,
+            &multi_completeness_claim::<F, Digest>(&leaf_bytes, inactive_peaks, &selected)
+        ));
+    }
+
+    // Completeness: the honest multi-proof is accepted, as the proved reconstruction reads it.
+    let root = merkle.root(&hasher, 0).unwrap();
+    let pairs: Vec<_> = selected
+        .iter()
+        .zip(&bytes)
+        .map(|(l, b)| (Location::<F>::new(*l), b))
+        .collect();
+    assert!(proof.verify_multi_inclusion(&hasher, &pairs, &root));
+    assert!(check_multi_verifier::<F, _>(
+        &hasher, &selected, &bytes, &proof, &root
+    ));
+
+    // Strictness: locations that repeat or descend are rejected, however the elements and
+    // digests are arranged, and the proved reconstruction agrees.
+    let mut repeated_locations = selected.clone();
+    let mut repeated_bytes = bytes.clone();
+    repeated_locations.insert(0, selected[0]);
+    repeated_bytes.insert(0, bytes[0].clone());
+    let mut changed_repeat = repeated_bytes.clone();
+    changed_repeat[0][0] ^= 1;
+    let mut reversed_locations = selected.clone();
+    reversed_locations.reverse();
+    let mut reversed_bytes = bytes.clone();
+    reversed_bytes.reverse();
+    let mut cases = vec![
+        (repeated_locations, repeated_bytes),
+        (selected.iter().chain(&selected[..1]).copied().collect(), {
+            let mut b = bytes.clone();
+            b.push(bytes[0].clone());
+            b
+        }),
+    ];
+    cases.push((cases[0].0.clone(), changed_repeat));
+    if selected.len() > 1 {
+        cases.push((reversed_locations, reversed_bytes));
+    }
+    for (locations, elements) in &cases {
+        let pairs: Vec<_> = locations
+            .iter()
+            .zip(elements)
+            .map(|(l, b)| (Location::<F>::new(*l), b))
+            .collect();
+        assert!(!proof.verify_multi_inclusion(&hasher, &pairs, &root));
+        assert!(check_multi_verifier::<F, _>(
+            &hasher, locations, elements, &proof, &root
+        ));
+    }
+    for mutation in &input.mutations {
+        let mut mutated = proof.clone();
+        mutate_proof_bytes(&mut mutated, mutation, &256);
+        assert!(check_multi_verifier::<F, _>(
+            &hasher, &selected, &bytes, &mutated, &root
+        ));
+    }
+
+    // The formally verified multi-proof binding claim, at every selected location, against the
+    // proof with that element changed, a proof of that location alone, and each mutated proof.
+    for (index, location) in selected.iter().enumerate() {
+        let mut changed = bytes.clone();
+        changed[index][0] ^= 1;
+        assert!(multi_claim_holds::<F>(
+            &hasher, &root, *location, &selected, &bytes, &proof, &selected, &changed, &proof,
+        ));
+        let single = prove(&[*location]);
+        assert!(multi_claim_holds::<F>(
+            &hasher,
+            &root,
+            *location,
+            &selected,
+            &bytes,
+            &proof,
+            &[*location],
+            &[changed[index].clone()],
+            &single,
+        ));
+        for mutation in &input.mutations {
+            let mut mutated = proof.clone();
+            mutate_proof_bytes(&mut mutated, mutation, &256);
+            assert!(multi_claim_holds::<F>(
+                &hasher, &root, *location, &selected, &bytes, &proof, &selected, &changed,
+                &mutated,
+            ));
+        }
+    }
+}
+
+/// Range proofs of every single element and of the input's range, under every bagging and
+/// inactive-peak count the structure supports: production's verdict on the honest proof, the
+/// honest proof with an element changed, the proof with its inactive peaks changed and each mutated
+/// proof, and the formally verified claims about each, all through `range_verdict`.
+fn fuzz_range_proof<F: AssumedFamily>(input: &FuzzInput, digests: &[Digest]) {
+    if digests.is_empty() {
+        return;
+    }
+    let build_hasher = Standard::<Sha256>::new(ForwardFold);
+    let mut merkle = Mem::<F, Digest>::new();
+    let batch = {
+        let mut batch = merkle.new_batch();
+        for digest in digests {
+            batch = batch.add(&build_hasher, digest);
+        }
+        batch.merkleize(&merkle, &build_hasher)
+    };
+    merkle.apply_batch(&batch).unwrap();
+    let elements: Vec<Vec<u8>> = digests.iter().map(|digest| digest.to_vec()).collect();
+
+    // Every single element, and the input's range when it is longer.
+    let mut ranges: Vec<(u64, u64)> = (0..digests.len() as u64).map(|i| (i, 1)).collect();
+    if input.positions.len() > 1 {
         let i1 = (input.positions[0] as usize) % digests.len();
         let i2 = (input.positions[1] as usize) % digests.len();
-        (i1.min(i2), i1.abs_diff(i2) + 1)
-    };
-    let start_loc = Location::<F>::new(start_idx as u64);
-    let Ok(original_proof) =
-        merkle.range_proof(&hasher, start_loc..start_loc + range_len as u64, 0)
-    else {
-        return;
-    };
-    let range_elements: Vec<Digest> = digests[start_idx..start_idx + range_len].to_vec();
-    assert!(original_proof.verify_range_inclusion(&hasher, start_loc, &range_elements, &root));
-
-    let mut mutated_proof = original_proof.clone();
-    mutated_proof.inactive_peaks ^= input.inactive_peaks_mask.get();
-    assert_ne!(mutated_proof, original_proof);
-    assert!(!mutated_proof.verify_range_inclusion(&hasher, start_loc, &range_elements, &root));
-
-    for mutation in &input.mutations {
-        let mut mutated_proof = original_proof.clone();
-        mutate_proof_bytes(&mut mutated_proof, mutation, &256);
-        if mutated_proof != original_proof {
-            assert!(!mutated_proof.verify_range_inclusion(
-                &hasher,
-                start_loc,
-                &range_elements,
-                &root
-            ));
+        if i1 != i2 {
+            ranges.push((i1.min(i2) as u64, (i1.abs_diff(i2) + 1) as u64));
         }
     }
 
     for (bagging, inactive_peaks) in supported_root_specs(&merkle) {
         let hasher = Standard::<Sha256>::new(bagging);
         let root = merkle.root(&hasher, inactive_peaks).unwrap();
-        let Ok(original_proof) = block_on(verification::historical_range_proof(
-            &hasher,
-            &merkle,
-            merkle.leaves(),
-            start_loc..start_loc + range_len as u64,
-            inactive_peaks,
-        )) else {
-            continue;
-        };
-        assert!(original_proof.verify_range_inclusion(&hasher, start_loc, &range_elements, &root));
+        for &(start, count) in &ranges {
+            let range = Location::<F>::new(start)..Location::<F>::new(start + count);
+            let original_proof = merkle
+                .range_proof(&hasher, range.clone(), inactive_peaks)
+                .unwrap();
+            let historical = block_on(verification::historical_range_proof(
+                &hasher,
+                &merkle,
+                merkle.leaves(),
+                range,
+                inactive_peaks,
+            ))
+            .unwrap();
+            assert_eq!(historical, original_proof);
+            let honest = &elements[start as usize..(start + count) as usize];
 
-        let mut mutated_proof = original_proof.clone();
-        mutated_proof.inactive_peaks ^= input.inactive_peaks_mask.get();
-        assert_ne!(mutated_proof, original_proof);
-        assert!(!mutated_proof.verify_range_inclusion(&hasher, start_loc, &range_elements, &root));
+            // Production's prover and verifiers agree on the honest proof of the range.
+            assert!(check::<F, _>(
+                &hasher,
+                &range_completeness_claim::<F, Digest>(&elements, inactive_peaks, start, count)
+            ));
 
-        for mutation in &input.mutations {
-            let mut mutated_proof = original_proof.clone();
-            mutate_proof_bytes(&mut mutated_proof, mutation, &256);
-            if mutated_proof != original_proof {
-                assert!(!mutated_proof.verify_range_inclusion(
+            // Production's verdict on `other` for `other_elements` from `start`, after the claims.
+            let check = |other_elements: &[Vec<u8>], other: &Proof<F, Digest>| {
+                range_verdict::<F>(
                     &hasher,
-                    start_loc,
-                    &range_elements,
-                    &root
-                ));
+                    &elements,
+                    &root,
+                    start,
+                    count,
+                    &original_proof,
+                    start,
+                    other_elements,
+                    other,
+                )
+            };
+            let changed = |offset: usize| {
+                let mut changed = honest.to_vec();
+                changed[offset][0] ^= 1;
+                changed
+            };
+
+            assert_eq!(check(honest, &original_proof), Some(true));
+            for offset in 0..count as usize {
+                assert_eq!(check(&changed(offset), &original_proof), Some(false));
+            }
+
+            let mut mutated_proof = original_proof.clone();
+            mutated_proof.inactive_peaks ^= input.inactive_peaks_mask.get();
+            assert_ne!(mutated_proof, original_proof);
+            assert_eq!(check(honest, &mutated_proof), Some(false));
+
+            for (index, mutation) in input.mutations.iter().enumerate() {
+                let mut mutated_proof = original_proof.clone();
+                mutate_proof_bytes(&mut mutated_proof, mutation, &256);
+                let unchanged = mutated_proof == original_proof;
+                assert_eq!(check(honest, &mutated_proof), Some(unchanged));
+                assert_eq!(
+                    check(&changed(index % count as usize), &mutated_proof),
+                    Some(false)
+                );
             }
         }
     }
@@ -269,12 +461,12 @@ fn fuzz(input: FuzzInput) {
 
     match input.proof {
         ProofType::Merkle => {
-            fuzz_element_proof::<mmr::Family>(&input, &digests);
-            fuzz_element_proof::<mmb::Family>(&input, &digests);
-        }
-        ProofType::MerkleMulti => {
             fuzz_range_proof::<mmr::Family>(&input, &digests);
             fuzz_range_proof::<mmb::Family>(&input, &digests);
+        }
+        ProofType::MerkleMulti => {
+            fuzz_multi_proof::<mmr::Family>(&input, &digests);
+            fuzz_multi_proof::<mmb::Family>(&input, &digests);
         }
         ProofType::Bmt => {
             let mut builder = BmtBuilder::<Sha256>::new(digests.len());
