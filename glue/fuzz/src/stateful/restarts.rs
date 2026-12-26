@@ -10,22 +10,34 @@
 //!
 //! Because every node here is correct, the invariants are checked over all four.
 //! Every node runs the standard marshal.
+//!
+//! Post-GST liveness (I16) follows [`liveness::classify_prune_mode`] over the
+//! victims of the restart schedule, which is drawn before the runtime starts.
+//! On the clogged target, clogs or slow links that persist past GST keep the
+//! run safety-only, and so does any armed on a pruned run. Otherwise an
+//! unpruned run is held to it over all four nodes; a pruned run over the
+//! never-crashed nodes when at most one identity restarted, that one waited
+//! for but not watched; and a pruned run that restarted more than one identity
+//! is safety-only. A safety-only run waits for every restarted node to apply
+//! one height above its baseline at GST, at most
+//! [`liveness::SAFETY_TAIL_WINDOW`], so the end-of-run checks see its state
+//! after the restart.
 
 use super::{
     NUM_IDENTITIES,
     backend::{Any, Backend},
     input::{PruneControls, StatefulRestartsFuzzInput},
     invariants::EngineObservations,
-    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy},
+    liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
-    runner::{self, CorrectEngine, NodeConfig, RunReport},
+    runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{PipelineConfig, round_robin},
     trace_oracle, yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_runtime::{Runner as _, deterministic, telemetry::traces::collector::TraceStorage};
 use commonware_utils::FuzzRng;
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-restarts";
@@ -63,22 +75,44 @@ pub(super) fn execute_with_pipeline<B: Backend>(
     input: StatefulRestartsFuzzInput,
     pipeline: PipelineConfig,
 ) -> RunReport {
+    let events = runner::restart_schedule(
+        &mut FuzzRng::new(input.raw_bytes.clone()),
+        input.restarts,
+        NUM_IDENTITIES as usize,
+    );
+    execute_with_schedule::<B>(target, input, pipeline, events)
+}
+
+/// [`execute_with_pipeline`] with the restart schedule `events` in place of
+/// the one the input draws.
+fn execute_with_schedule<B: Backend>(
+    target: &'static str,
+    input: StatefulRestartsFuzzInput,
+    pipeline: PipelineConfig,
+    events: Vec<RestartEvent>,
+) -> RunReport {
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-    let degraded = super::net_faults::degraded();
+    let (net_persistent, net_any, drain) = (
+        super::net_faults::persistent_degraded(),
+        super::net_faults::any_armed(),
+        super::net_faults::drain_bound(&runner::LINK),
+    );
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
-    let degraded = false;
-    let mode = if degraded {
-        HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
-    } else if input.prune.is_some() {
-        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
-    } else {
-        HealMode::Progress
-    };
-    let window = match mode {
-        HealMode::Progress => liveness::post_gst_window(input.term_length, input.required_heights),
-        HealMode::SafetyOnly(_) => liveness::SAFETY_TAIL_WINDOW,
-    };
-    let latest_gst = runner::latest_restart_phase(input.restarts);
+    let (net_persistent, net_any, drain) = (false, false, Duration::ZERO);
+    let restarted = liveness::prune_vulnerable(&events);
+    let mode = liveness::classify_prune_mode(
+        net_persistent,
+        net_any,
+        input.prune.is_some(),
+        restarted.len(),
+    );
+    let window = liveness::phase_window(
+        mode,
+        liveness::post_gst_window(input.term_length, input.required_heights),
+    );
+    let latest_gst = runner::latest_restart_phase(
+        u8::try_from(events.len()).expect("a schedule has at most MAX_RESTARTS events"),
+    ) + drain;
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
@@ -86,13 +120,20 @@ pub(super) fn execute_with_pipeline<B: Backend>(
     // Every engine restarts, so its syncs wait and a crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&entropy);
+    let schedule = Schedule { events, restarted };
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start(|context| {
             run::<B>(
-                context, target, input, entropy, pipeline, mode, window, trace,
+                context, target, input, schedule, pipeline, mode, window, trace,
             )
         })
     })
+}
+
+/// A restart schedule and its distinct victims.
+struct Schedule {
+    events: Vec<RestartEvent>,
+    restarted: BTreeSet<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -100,7 +141,7 @@ async fn run<B: Backend>(
     mut context: deterministic::Context,
     target: &'static str,
     input: StatefulRestartsFuzzInput,
-    entropy: Vec<u8>,
+    schedule: Schedule,
     pipeline: PipelineConfig,
     mode: HealMode,
     window: Duration,
@@ -133,45 +174,82 @@ async fn run<B: Backend>(
 
     // Phases 0 and 1: the scheduler paces and executes restarts one at a time,
     // so at most one correct identity is ever down.
-    let mut restart_rng = FuzzRng::new(entropy);
-    let events = runner::restart_schedule(&mut restart_rng, input.restarts, correct.len());
+    let Schedule { events, restarted } = schedule;
     runner::note_restarts(format!("{events:?}"));
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
-    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
-    let heal = liveness::end_fault_phase(
-        &context,
-        HealNetwork {
-            oracle: &cluster.oracle,
-            participants: &cluster.participants,
-            link: &runner::LINK,
-        },
-        &watched,
-        &observations,
-        mode,
-        TargetPolicy::AdvanceGlobalMax {
-            required: u64::from(input.required_heights),
-        },
-    )
-    .await;
-    let phase = Phase {
-        failure: liveness::NO_PROGRESS_AFTER_GST,
-        name: "restarts-post-gst",
-        since: heal.at,
-        window,
-        mode,
+    // A heal at GST that leaves a node blind fails I16, raised after the
+    // end-of-run safety checks.
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    let blind = if super::net_faults::temporary_degraded() {
+        super::net_faults::heal_at_gst(
+            &context,
+            &cluster.oracle,
+            &cluster.participants,
+            &runner::LINK,
+            mode,
+        )
+        .await
+    } else {
+        None
     };
-    let wait = liveness::wait_post_gst(
-        &context,
-        &phase,
-        &heal,
-        &observations,
-        usize::from(input.required_heights),
-        View::zero(),
-        || format!(" {pipeline}"),
-    )
-    .await;
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let blind: Option<String> = None;
+    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let wait = if let Some(stall) = blind {
+        WaitResult::Stalled(format!("{stall} {pipeline}"))
+    } else {
+        let mut heal = liveness::end_fault_phase(
+            &context,
+            HealNetwork {
+                oracle: &cluster.oracle,
+                participants: &cluster.participants,
+                link: &runner::LINK,
+            },
+            &watched,
+            &observations,
+            mode,
+            TargetPolicy::AdvanceGlobalMax {
+                required: u64::from(input.required_heights),
+            },
+        )
+        .await;
+        heal.mark_restarted(&restarted, mode, input.prune.is_some());
+        let phase = Phase {
+            failure: liveness::NO_PROGRESS_AFTER_GST,
+            name: "restarts-post-gst",
+            since: heal.at,
+            window,
+            mode,
+        };
+        let wait = liveness::wait_post_gst(
+            &context,
+            &phase,
+            &heal,
+            &observations,
+            usize::from(input.required_heights),
+            View::zero(),
+            || format!(" {pipeline}"),
+        )
+        .await;
+        #[cfg(test)]
+        seams::record(seams::Wait {
+            waited: commonware_runtime::Clock::current(&context)
+                .duration_since(heal.at)
+                .unwrap_or(Duration::ZERO),
+            nodes: heal
+                .watches
+                .iter()
+                .map(|watch| seams::Recovered {
+                    node: watch.node,
+                    baseline: watch.baseline,
+                    applied: observations[watch.node].max_applied(),
+                })
+                .collect(),
+        });
+        wait
+    };
 
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
@@ -183,6 +261,44 @@ async fn run<B: Backend>(
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<B, Standard>(target, pipeline, outcome, liveness, counts)
+}
+
+/// Test seams of the restart driver.
+#[cfg(test)]
+pub(super) mod seams {
+    use std::{cell::RefCell, time::Duration};
+
+    /// What the post-GST wait saw of one node it waited for: the node's
+    /// baseline at GST and the highest height it had applied when the wait
+    /// ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Recovered {
+        pub(crate) node: usize,
+        pub(crate) baseline: u64,
+        pub(crate) applied: u64,
+    }
+
+    /// The post-GST wait of a run: how long after GST it ended, and what it
+    /// saw of every node it waited for.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Wait {
+        pub(crate) waited: Duration,
+        pub(crate) nodes: Vec<Recovered>,
+    }
+
+    thread_local! {
+        static LAST: RefCell<Option<Wait>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(wait: Wait) {
+        LAST.set(Some(wait));
+    }
+
+    /// Takes the post-GST wait of the last run on this thread that reached
+    /// one.
+    pub(crate) fn take() -> Option<Wait> {
+        LAST.take()
+    }
 }
 
 #[cfg(test)]
@@ -606,13 +722,10 @@ mod tests {
 
     /// Live I16 control on the restart target: an unpruned run checks I16 over
     /// all four nodes and fails with `I16 violated:` when one node is isolated
-    /// at GST, while a pruned run stays safety-only and skips I16.
+    /// at GST.
     #[test]
     fn unpruned_recovery_checks_i16_and_detects_post_gst_stall() {
-        use crate::stateful::{
-            backend::plant::Reported,
-            liveness::{LivenessOutcome, LivenessSkip},
-        };
+        use crate::stateful::{backend::plant::Reported, liveness::LivenessOutcome};
 
         let mut unpruned = input(2, 1, 1, 0);
         unpruned.prune = None;
@@ -637,13 +750,155 @@ mod tests {
             reported_failure(unpruned, Reported::StallAfterGst(0))
         };
         assert!(safety_first.starts_with("I14 violated:"), "{safety_first}");
+    }
 
-        let _planted = crate::stateful::backend::plant::report(Reported::StallAfterGst(0));
-        let pruned = run_stateful_restarts(input(2, 1, 1, 0));
+    /// A restart of `victim` after one of its heights, down for 500 ms.
+    const fn restart(victim: usize) -> RestartEvent {
+        RestartEvent {
+            delay: Duration::from_millis(50),
+            victim,
+            downtime: Duration::from_millis(500),
+        }
+    }
+
+    /// A run under aggressive pruning of the restart schedule of `victims`,
+    /// one event each, with `planted` in what the engines report.
+    fn pruned_schedule(
+        victims: &[usize],
+        planted: Option<crate::stateful::backend::plant::Reported>,
+    ) -> RunReport {
+        let restarts = u8::try_from(victims.len()).expect("a short schedule");
+        let input = input(2, 1, restarts, 0);
+        let pipeline = input.pipeline();
+        let events = victims.iter().copied().map(restart).collect();
+        let _planted = planted.map(crate::stateful::backend::plant::report);
+        let report = execute_with_schedule::<Any>(TARGET, input, pipeline, events);
+        println!("{report}");
+        report
+    }
+
+    /// Planted-fault control of I16 over the never-crashed quorum: a pruned
+    /// run whose restarts all take down one identity watches the other three
+    /// and waits for the victim without watching it. Isolating a
+    /// never-crashed node at GST fails with `I16 violated:`; isolating the
+    /// victim fails nothing.
+    #[test]
+    fn a_pruned_single_victim_run_checks_the_three_node_quorum() {
+        use crate::stateful::{
+            backend::plant::Reported,
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+
+        let victim = 1;
+        let quorum = |report: &RunReport| {
+            matches!(
+                report.liveness,
+                LivenessOutcome::Checked {
+                    watched: 3,
+                    excluded: Some(LivenessSkip::PruneEnabled),
+                    ..
+                }
+            )
+        };
+        let healthy = pruned_schedule(&[victim, victim], None);
+        assert!(healthy.measured() && quorum(&healthy), "{healthy}");
+
+        let message = runner::failure(|| {
+            pruned_schedule(&[victim, victim], Some(Reported::StallAfterGst(2)))
+        });
+        assert!(message.starts_with("I16 violated:"), "{message}");
+
+        let stranded = pruned_schedule(&[victim, victim], Some(Reported::StallAfterGst(victim)));
+        assert!(quorum(&stranded), "{stranded}");
+    }
+
+    /// Planted-fault control of the pruned safety-only rule: a pruned run
+    /// that restarts two identities leaves fewer than three continuously
+    /// online, so it skips I16 even with a never-crashed node isolated at
+    /// GST.
+    #[test]
+    fn a_pruned_two_victim_run_skips_i16() {
+        use crate::stateful::{
+            backend::plant::Reported,
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+
+        let report = pruned_schedule(&[0, 1], Some(Reported::StallAfterGst(2)));
         assert_eq!(
-            pruned.liveness,
+            report.liveness,
             LivenessOutcome::Skipped(LivenessSkip::PruneEnabled),
-            "{pruned}"
+            "{report}"
         );
+    }
+
+    /// Planted-fault control of the safety-only recovery wait: an unpruned run
+    /// with restarts of nodes 0 and 1 and a persistent plan
+    /// (`heal_at_gst: false`) whose one clog ends before GST, so the run is
+    /// safety-only. Its post-GST wait ends only once each restarted node has
+    /// applied a height above its baseline at GST, or at the safety tail:
+    /// also with the last victim isolated at GST, which then fails no
+    /// liveness check. Both runs replay identically and skip I16.
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    #[test]
+    fn a_safety_only_run_waits_for_each_restarted_node() {
+        use crate::stateful::{
+            backend::plant::{self, Reported},
+            liveness::{LivenessOutcome, LivenessSkip},
+            net_faults::NetFaults,
+        };
+        use commonware_consensus_fuzz_core::{
+            clog::{Clog, ClogPlan, Dir},
+            slow::SlowPlan,
+        };
+
+        let run = || {
+            let mut inner = input(2, 1, 2, 0);
+            inner.prune = None;
+            let pipeline = inner.pipeline();
+            let report = NetFaults {
+                inner,
+                clogs: ClogPlan::new(vec![Clog {
+                    node: 2,
+                    dir: Dir::Receive,
+                    start: Duration::ZERO,
+                    length: Duration::from_millis(200),
+                }]),
+                slow: SlowPlan::default(),
+                heal_at_gst: false,
+            }
+            .run(|inner| {
+                execute_with_schedule::<Any>(TARGET, inner, pipeline, vec![restart(0), restart(1)])
+            });
+            println!("{report}");
+            let wait = seams::take().expect("the run reaches its post-GST wait");
+            println!("{wait:?}");
+            for victim in [0, 1] {
+                let node = wait
+                    .nodes
+                    .iter()
+                    .find(|node| node.node == victim)
+                    .expect("the wait waits for every restarted node");
+                assert!(
+                    node.applied > node.baseline || wait.waited >= liveness::SAFETY_TAIL_WINDOW,
+                    "the wait ended before node {victim} applied a height above its baseline: \
+                     {wait:?}"
+                );
+            }
+            report.run
+        };
+        let safety_only = LivenessOutcome::Skipped(LivenessSkip::DegradedNetwork);
+
+        let healthy = run();
+        assert_eq!(healthy, run());
+        assert_eq!(healthy.liveness, safety_only, "{healthy}");
+
+        // The plant isolates the node in one run only.
+        let stranded = || {
+            let _planted = plant::report(Reported::StallAfterGst(1));
+            run()
+        };
+        let first = stranded();
+        assert_eq!(first, stranded());
+        assert_eq!(first.liveness, safety_only, "{first}");
     }
 }

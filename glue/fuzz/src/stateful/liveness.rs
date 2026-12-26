@@ -22,12 +22,20 @@
 //!   shorter.
 //! - Under [`HealMode::SafetyOnly`], baselines are read immediately, no
 //!   liveness panic can fire, and the skipped reason is recorded explicitly on
-//!   [`super::runner::RunReport`].
+//!   [`super::runner::RunReport`]. A node marked
+//!   [`Watch::fresh_in_safety_tail`] (one that restarted or joined late) is
+//!   waited for until it applies one height above its baseline or until
+//!   [`SAFETY_TAIL_WINDOW`] passes, so the end-of-run safety checks see its
+//!   post-restart state and not only the heights it replayed.
+//!
+//! [`classify_prune_mode`] picks the mode of an all-correct run from its
+//! network faults, its pruning and the nodes that can fall behind the prune
+//! floor in Phase 1 ([`prune_vulnerable`]).
 
 use super::{
     PublicKey,
     invariants::EngineObservations,
-    runner::{self, Outcome},
+    runner::{self, Outcome, RestartEvent},
     stack::{
         CERTIFICATION_TIMEOUT, FETCH_TIMEOUT, LEADER_TIMEOUT, PROBE_RETRY, RESOLVER_TIMEOUT,
         SKIP_TIMEOUT, TERM_STALL_TIMEOUT, TIMEOUT_RETRY,
@@ -39,6 +47,7 @@ use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock as _, deterministic};
 use futures::future::join_all;
 use std::{
+    collections::BTreeSet,
     fmt::{self, Write as _},
     time::{Duration, SystemTime},
 };
@@ -211,6 +220,16 @@ pub(super) const fn multi_epoch_post_gst_window(
         .saturating_add(epoch_transition_allowance(term_length).saturating_mul(boundaries as u32))
 }
 
+/// The Phase 2 window of a run in `mode`: `progress`, the target's post-GST
+/// recovery window, under [`HealMode::Progress`], and [`SAFETY_TAIL_WINDOW`]
+/// under [`HealMode::SafetyOnly`].
+pub(super) const fn phase_window(mode: HealMode, progress: Duration) -> Duration {
+    match mode {
+        HealMode::Progress => progress,
+        HealMode::SafetyOnly(_) => SAFETY_TAIL_WINDOW,
+    }
+}
+
 /// Deterministic runtime deadline covering `latest_gst`, `window`, and
 /// [`DEADLINE_MARGIN`], so any `I16 violated` panic fires before the runtime
 /// times out.
@@ -223,10 +242,11 @@ pub(super) fn runtime_timeout(latest_gst: Duration, window: Duration) -> Duratio
 pub enum LivenessSkip {
     /// Target is strictly safety-only under R8 (Twins).
     SafetyOnlyTarget,
-    /// Periodic pruning can legally strand a restarted or late-joining node
-    /// behind the marshal or QMDB prune floor.
+    /// Periodic pruning can legally strand a restarted or late-joining node,
+    /// or one a clog or a slow link held back, behind the marshal or QMDB
+    /// prune floor.
     PruneEnabled,
-    /// Clogs or slow links are armed on this run without GST heal.
+    /// Clogs or slow links are armed on this run and persist past GST.
     DegradedNetwork,
     /// No eligible nodes remained in the post-GST watch set.
     EmptyWatchSet,
@@ -306,6 +326,44 @@ pub(super) enum HealMode {
     SafetyOnly(LivenessSkip),
 }
 
+/// The mode of an all-correct cluster run, from whether its clogs or slow
+/// links persist past GST (`net_persistent`), whether it arms any
+/// (`net_any`), whether it prunes (`prune_enabled`), and how many distinct
+/// identities can fall behind the prune floor in Phase 1 by restarting or
+/// joining late (`prune_vulnerable`, [`prune_vulnerable`]):
+/// - links that stay slowed or clogged past GST:
+///   [`HealMode::SafetyOnly`]`(`[`LivenessSkip::DegradedNetwork`]`)`;
+/// - pruning with any clog or slow link: a node held back before GST can fall
+///   behind the prune floor without crashing, so
+///   [`HealMode::SafetyOnly`]`(`[`LivenessSkip::PruneEnabled`]`)`;
+/// - pruning with more than one vulnerable identity: fewer than three of the
+///   four stayed online, below the quorum of three, so
+///   [`HealMode::SafetyOnly`]`(`[`LivenessSkip::PruneEnabled`]`)`;
+/// - otherwise [`HealMode::Progress`]. Under pruning the never-crashed
+///   identities, at least three, form a quorum and are watched, and the
+///   vulnerable one, if any, is waited for but not watched
+///   ([`Heal::mark_restarted`]).
+pub(super) const fn classify_prune_mode(
+    net_persistent: bool,
+    net_any: bool,
+    prune_enabled: bool,
+    prune_vulnerable: usize,
+) -> HealMode {
+    if net_persistent {
+        HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
+    } else if prune_enabled && (net_any || prune_vulnerable > 1) {
+        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
+    } else {
+        HealMode::Progress
+    }
+}
+
+/// The distinct victims of `events`: the identities a restart schedule takes
+/// down in Phase 1.
+pub(super) fn prune_vulnerable(events: &[RestartEvent]) -> BTreeSet<usize> {
+    events.iter().map(|event| event.victim).collect()
+}
+
 /// How post-heal per-node baselines map to the post-GST height target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TargetPolicy {
@@ -351,9 +409,29 @@ pub(super) struct Watch {
     pub(super) baseline: u64,
     /// Applied height this node must reach within the post-GST window.
     pub(super) target: u64,
+    /// When `true` under [`HealMode::SafetyOnly`], the safety tail waits for
+    /// this node to apply at least one fresh height above `baseline`
+    /// (`baseline + 1`, clamped by `target`), bounded by
+    /// [`SAFETY_TAIL_WINDOW`].
+    pub(super) fresh_in_safety_tail: bool,
     /// Why missing the window does not fail I16, if it does not: the node is
     /// waited for, but not watched.
     pub(super) unwatched: Option<LivenessSkip>,
+}
+
+impl Watch {
+    /// The height this node's waiter must see applied under `mode`: `target`
+    /// under [`HealMode::Progress`]; under [`HealMode::SafetyOnly`] one above
+    /// `baseline`, never above `target`, when [`Self::fresh_in_safety_tail`],
+    /// and none otherwise.
+    pub(super) fn min_height(&self, mode: HealMode) -> Option<u64> {
+        match mode {
+            HealMode::Progress => Some(self.target),
+            HealMode::SafetyOnly(_) => self
+                .fresh_in_safety_tail
+                .then_some(self.target.min(self.baseline.saturating_add(1))),
+        }
+    }
 }
 
 /// Bounded post-GST wait configuration.
@@ -388,6 +466,31 @@ pub(super) struct Heal {
     pub(super) watches: Vec<Watch>,
     /// Shared target height computed from the post-heal baselines.
     pub(super) target: u64,
+}
+
+impl Heal {
+    /// Marks the watch of every node of `restarted`, the nodes that restarted
+    /// or joined late in Phase 1: each waits for one fresh height under
+    /// [`HealMode::SafetyOnly`] ([`Watch::fresh_in_safety_tail`]), and under
+    /// [`HealMode::Progress`] on a pruned run it is waited for but not watched
+    /// ([`LivenessSkip::PruneEnabled`]).
+    pub(super) fn mark_restarted(
+        &mut self,
+        restarted: &BTreeSet<usize>,
+        mode: HealMode,
+        prune_enabled: bool,
+    ) {
+        for watch in self
+            .watches
+            .iter_mut()
+            .filter(|watch| restarted.contains(&watch.node))
+        {
+            watch.fresh_in_safety_tail = true;
+            if mode == HealMode::Progress && prune_enabled {
+                watch.unwatched = Some(LivenessSkip::PruneEnabled);
+            }
+        }
+    }
 }
 
 /// Simulated network references passed into [`end_fault_phase`].
@@ -454,6 +557,7 @@ pub(super) async fn end_fault_phase(
             node,
             baseline,
             target,
+            fresh_in_safety_tail: false,
             unwatched: None,
         })
         .collect();
@@ -507,8 +611,10 @@ impl WaitResult {
 /// [`WaitResult::finish`]. Once every watched node reached its target, nodes
 /// waited for but not watched get until `phase.since + SAFETY_TAIL_WINDOW` or
 /// `phase.deadline()`, whichever comes first, and missing it ends the wait
-/// with [`Outcome::Timeout`]. Under [`HealMode::SafetyOnly`], missing the deadline
-/// aborts all unfinished waiters and returns [`WaitResult::Completed`] with
+/// with [`Outcome::Timeout`]. Under [`HealMode::SafetyOnly`], a node marked
+/// [`Watch::fresh_in_safety_tail`] also waits for one height above its
+/// baseline ([`Watch::min_height`]), and missing the deadline aborts all
+/// unfinished waiters and returns [`WaitResult::Completed`] with
 /// `(Outcome::Timeout, LivenessOutcome::Skipped(reason))`.
 pub(super) async fn wait_post_gst(
     context: &deterministic::Context,
@@ -530,14 +636,13 @@ pub(super) async fn wait_post_gst(
         };
     }
 
-    let require_fresh = phase.mode == HealMode::Progress;
     let mut waiters = runner::spawn_height_waiters(
         context,
         heal.watches.iter().map(|watch| {
             (
                 watch.node,
                 &observations[watch.node],
-                require_fresh.then_some(watch.target),
+                watch.min_height(phase.mode),
             )
         }),
         required_heights,
@@ -628,9 +733,12 @@ fn format_stall(phase: &Phase<'_>, watches: &[Watch], current: &[u64], extra: &s
 mod tests {
     use super::*;
     use crate::stateful::runner::LINK;
-    use commonware_runtime::Runner as _;
+    use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _};
     use commonware_utils::NZU32;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// The nodes of a cluster.
+    const NUM_NODES: usize = crate::stateful::NUM_IDENTITIES as usize;
 
     #[test]
     fn advance_global_max_requires_strict_progress_and_minimum_floor() {
@@ -734,6 +842,7 @@ mod tests {
                     node: 0,
                     baseline: 0,
                     target: 1,
+                    fresh_in_safety_tail: false,
                     unwatched: None,
                 }],
                 target: 1,
@@ -777,6 +886,7 @@ mod tests {
                     node: 0,
                     baseline: 2,
                     target: 3,
+                    fresh_in_safety_tail: false,
                     unwatched: None,
                 }],
                 target: 3,
@@ -812,6 +922,7 @@ mod tests {
             node,
             baseline: 0,
             target,
+            fresh_in_safety_tail: false,
             unwatched,
         };
         let run = |watches: Vec<Watch>, window| {
@@ -902,5 +1013,243 @@ mod tests {
             checked(Some(LivenessSkip::SyncInProgress)).to_string(),
             "checked(watched=3,target=57,elapsed_ms=201,excluded=sync-in-progress)"
         );
+    }
+
+    /// Every combination of network faults, pruning and vulnerable count maps
+    /// to its mode: persistent faults first, then pruning with any fault or
+    /// with more than one vulnerable identity, and progress otherwise.
+    #[test]
+    fn classify_prune_mode_follows_the_rules_in_order() {
+        for net_persistent in [false, true] {
+            for net_any in [false, true] {
+                for prune_enabled in [false, true] {
+                    for vulnerable in 0..=NUM_NODES {
+                        let expected = if net_persistent {
+                            HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
+                        } else if prune_enabled && (net_any || vulnerable > 1) {
+                            HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
+                        } else {
+                            HealMode::Progress
+                        };
+                        assert_eq!(
+                            classify_prune_mode(net_persistent, net_any, prune_enabled, vulnerable),
+                            expected,
+                            "persistent={net_persistent} any={net_any} \
+                             prune={prune_enabled} vulnerable={vulnerable}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The vulnerable identities are the distinct victims of a schedule.
+    #[test]
+    fn prune_vulnerable_counts_distinct_victims() {
+        let event = |victim| RestartEvent {
+            delay: Duration::from_millis(50),
+            victim,
+            downtime: Duration::ZERO,
+        };
+        assert!(prune_vulnerable(&[]).is_empty());
+        assert_eq!(
+            prune_vulnerable(&[event(2), event(2), event(2)]),
+            BTreeSet::from([2])
+        );
+        assert_eq!(
+            prune_vulnerable(&[event(1), event(3), event(1)]),
+            BTreeSet::from([1, 3])
+        );
+    }
+
+    /// Phase 2 waits the target's post-GST window under progress and the
+    /// safety tail under either safety-only reason, also when the target's
+    /// window is longer.
+    #[test]
+    fn a_safety_only_phase_waits_the_safety_tail() {
+        for progress in [
+            Duration::ZERO,
+            post_gst_window(TermLength::ONE, 2),
+            multi_epoch_post_gst_window(TermLength::new(NZU32!(4)), 15, 4),
+        ] {
+            assert_eq!(phase_window(HealMode::Progress, progress), progress);
+            for reason in [LivenessSkip::PruneEnabled, LivenessSkip::DegradedNetwork] {
+                assert_eq!(
+                    phase_window(HealMode::SafetyOnly(reason), progress),
+                    SAFETY_TAIL_WINDOW
+                );
+            }
+        }
+        assert!(
+            multi_epoch_post_gst_window(TermLength::ONE, 2, 1) > SAFETY_TAIL_WINDOW,
+            "the shortest multi-epoch window is longer than the safety tail"
+        );
+    }
+
+    /// A node marked fresh waits under the safety tail for one height above
+    /// its baseline, never above its target (a multi-epoch ceiling caps the
+    /// target), and an unmarked node waits for none; under progress every
+    /// node waits for its target.
+    #[test]
+    fn fresh_in_safety_tail_asks_one_height_above_the_baseline() {
+        let tail = HealMode::SafetyOnly(LivenessSkip::PruneEnabled);
+        let policy = TargetPolicy::AdvanceGlobalMaxBelow {
+            required: 2,
+            ceiling: 9,
+        };
+        let watch = |baseline, target, fresh| Watch {
+            node: 0,
+            baseline,
+            target,
+            fresh_in_safety_tail: fresh,
+            unwatched: None,
+        };
+        let target = policy.target(&[3, 7, 5, 0]);
+        assert_eq!(target, 8);
+        assert_eq!(watch(3, target, true).min_height(tail), Some(4));
+        assert_eq!(watch(7, target, true).min_height(tail), Some(8));
+        let capped = policy.target(&[9, 12, 5, 0]);
+        assert_eq!(capped, 9);
+        assert_eq!(watch(9, capped, true).min_height(tail), Some(9));
+        assert_eq!(
+            watch(u64::MAX, u64::MAX, true).min_height(tail),
+            Some(u64::MAX)
+        );
+        assert_eq!(watch(3, target, false).min_height(tail), None);
+        for fresh in [false, true] {
+            assert_eq!(
+                watch(3, target, fresh).min_height(HealMode::Progress),
+                Some(8)
+            );
+        }
+    }
+
+    /// Marking the restarted nodes flags each for a fresh height, and under
+    /// progress on a pruned run leaves it waited for but not watched; other
+    /// nodes keep their watch.
+    #[test]
+    fn mark_restarted_flags_only_the_restarted_nodes() {
+        let heal = || Heal {
+            at: SystemTime::UNIX_EPOCH,
+            watches: (0..NUM_NODES)
+                .map(|node| Watch {
+                    node,
+                    baseline: 1,
+                    target: 2,
+                    fresh_in_safety_tail: false,
+                    unwatched: None,
+                })
+                .collect(),
+            target: 2,
+        };
+        let restarted = BTreeSet::from([1]);
+        let marks = |mode, prune_enabled| {
+            let mut heal = heal();
+            heal.mark_restarted(&restarted, mode, prune_enabled);
+            heal.watches
+                .iter()
+                .map(|watch| (watch.fresh_in_safety_tail, watch.unwatched))
+                .collect::<Vec<_>>()
+        };
+        let pruned = Some(LivenessSkip::PruneEnabled);
+        assert_eq!(
+            marks(HealMode::Progress, true),
+            [(false, None), (true, pruned), (false, None), (false, None)]
+        );
+        let tail = HealMode::SafetyOnly(LivenessSkip::PruneEnabled);
+        for (mode, prune_enabled) in [(HealMode::Progress, false), (tail, true), (tail, false)] {
+            assert_eq!(
+                marks(mode, prune_enabled),
+                [(false, None), (true, None), (false, None), (false, None)]
+            );
+        }
+    }
+
+    /// One application of `height` on `node`.
+    fn apply(node: &EngineObservations, height: u64) {
+        use crate::stateful::invariants::Applied;
+        use commonware_consensus::types::Height;
+        use commonware_cryptography::{Hasher as _, Sha256};
+
+        node.record_applied(Applied {
+            height: Height::new(height),
+            view: View::new(height),
+            root: Sha256::hash(&[&height.to_be_bytes()]),
+            prune_floor: None,
+            oldest_retained: None,
+            fold: None,
+        });
+    }
+
+    /// Under the safety tail, a node whose replayed history already meets the
+    /// required heights ends the wait at once unless it is marked fresh;
+    /// marked, it waits for one height above its baseline, which ends the
+    /// wait when it comes and otherwise runs to the deadline, with no panic.
+    #[test]
+    fn a_fresh_node_waits_for_a_height_above_its_baseline() {
+        let run = |fresh: bool, fresh_at: Option<Duration>| {
+            deterministic::Runner::default().start(|context| async move {
+                let observations = [EngineObservations::new()];
+                for height in 1..=3 {
+                    apply(&observations[0], height);
+                }
+                let phase = Phase {
+                    failure: NO_PROGRESS_AFTER_GST,
+                    name: "restarts-post-gst",
+                    since: context.current(),
+                    window: SAFETY_TAIL_WINDOW,
+                    mode: HealMode::SafetyOnly(LivenessSkip::PruneEnabled),
+                };
+                let heal = Heal {
+                    at: phase.since,
+                    watches: vec![Watch {
+                        node: 0,
+                        baseline: 3,
+                        target: 4,
+                        fresh_in_safety_tail: fresh,
+                        unwatched: None,
+                    }],
+                    target: 4,
+                };
+                if let Some(after) = fresh_at {
+                    let (clock, node) = (context.child("apply"), observations[0].clone());
+                    clock.spawn(move |context| async move {
+                        context.sleep(after).await;
+                        apply(&node, 4);
+                    });
+                }
+                let wait = wait_post_gst(
+                    &context,
+                    &phase,
+                    &heal,
+                    &observations,
+                    2,
+                    View::zero(),
+                    String::new,
+                )
+                .await;
+                (wait, context.current().duration_since(phase.since).unwrap())
+            })
+        };
+        let skipped = LivenessOutcome::Skipped(LivenessSkip::PruneEnabled);
+        let completed = |outcome| WaitResult::Completed {
+            outcome,
+            liveness: skipped,
+        };
+        // The runtime's scheduling moves its clock by a few milliseconds.
+        let slack = Duration::from_secs(1);
+        let (wait, elapsed) = run(false, None);
+        assert_eq!(wait, completed(Outcome::Suffix));
+        assert!(elapsed < slack, "{elapsed:?}");
+        let (wait, elapsed) = run(true, None);
+        assert_eq!(wait, completed(Outcome::Timeout));
+        assert!(
+            (SAFETY_TAIL_WINDOW..SAFETY_TAIL_WINDOW + slack).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        let after = Duration::from_secs(2);
+        let (wait, elapsed) = run(true, Some(after));
+        assert_eq!(wait, completed(Outcome::Suffix));
+        assert!((after..after + slack).contains(&elapsed), "{elapsed:?}");
     }
 }

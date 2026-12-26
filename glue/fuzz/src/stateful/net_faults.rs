@@ -4,8 +4,9 @@
 //! The faults are the consensus fuzzers' own, used as they are rather than
 //! copied (R16's one exception): a clog holds what one node sends or receives
 //! for a while and then delivers it in arrival order, at the receivers
-//! ([`clog`]); a slow plan gives every directed pair a speed class for the
-//! whole run and, on some pairs, short spells of extra latency ([`slow`]).
+//! ([`clog`]); a slow plan gives every directed pair a speed class, until GST
+//! on a run whose faults heal there and for the whole run otherwise, and, on
+//! some pairs, short spells of extra latency ([`slow`]).
 //! Neither changes what a message says, and neither touches the twins,
 //! rollback, or any other target: every hook here does nothing unless
 //! [`NetFaults::run`] armed a plan on this thread.
@@ -21,6 +22,14 @@
 //! clog holds anything before the cluster's first applied height, or before
 //! [`clog::ONSET_FALLBACK`] when it comes later ([`clog::gated`]); each clog
 //! keeps its drawn end.
+//!
+//! The same slot decides whether the faults are temporary or persistent
+//! ([`NetFaults::heal_at_gst`]): three slots in four heal at GST, one in four
+//! keeps the links degraded past it, and the empty input heals. A temporary
+//! run heals at GST to the full loss-free mesh ([`heal_at_gst`]); unpruned, it
+//! is then held to post-GST liveness (I16) like an undegraded run. A pruned
+//! run with any clog or slow link armed, and every persistent run, stay
+//! safety-only under R8 ([`liveness::classify_prune_mode`]).
 
 use super::{
     PublicKey,
@@ -28,17 +37,18 @@ use super::{
     framing::{FramedInner, FramedInput, PLAN_SLOT_BYTES, PlanExtension, SlottedFramedInput},
     input::StatefulDbRestartsFuzzInput,
     invariants::EngineObservations,
+    liveness::{self, HealMode},
     runner::{self, LINK, Reportable, RunReport},
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus_fuzz_core::{
     clog::{self, Clog, ClogPlan, Clogged},
     ingress::{self, Sample},
-    slow::{self, SlowPlan, Slowed},
+    slow::{self, Delta, SlowPlan, Slowed},
 };
 use commonware_p2p::simulated::{Link, Oracle, Receiver};
-use commonware_runtime::{Metrics as _, Supervisor as _, deterministic};
-use std::{fmt, ops::Range, time::Duration};
+use commonware_runtime::{Clock as _, Metrics as _, Supervisor as _, deterministic};
+use std::{cell::Cell, fmt, ops::Range, time::Duration};
 
 /// Every drawn clog starts and lasts this many times sooner and shorter, so
 /// that it lands within [`FAULT_WINDOW`].
@@ -48,6 +58,16 @@ pub const CLOG_SCALE: u32 = 3;
 /// start: the clogs' window divided by [`CLOG_SCALE`], 10 s, about the length
 /// of a restart run.
 pub const FAULT_WINDOW: Duration = clog::CLOG_WINDOW.checked_div(CLOG_SCALE).unwrap();
+
+/// How long a heal at GST waits for every node to read what the network
+/// delivered to it before the heal ([`clog::drain`]) before it fails with
+/// [`BLIND_AFTER_GST`].
+pub(super) const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
+
+/// The start of the failure message of a run whose heal at GST cannot read
+/// fresh baselines: a node has not read every message the network delivered
+/// to it before the heal.
+pub(super) const BLIND_AFTER_GST: &str = "I16 violated: glue: blind after GST";
 
 /// The input of the clogged database-adapter target.
 pub type StatefulDbRestartsClogFuzzInput = NetFaults<StatefulDbRestartsFuzzInput>;
@@ -61,6 +81,9 @@ pub struct NetFaults<I> {
     pub clogs: ClogPlan,
     /// The slow links of the run.
     pub slow: SlowPlan,
+    /// Whether the clogs and slow links heal at GST (temporary) or keep the
+    /// links degraded past it (persistent).
+    pub heal_at_gst: bool,
 }
 
 /// The bytes of the plan slot the clog plan is drawn from.
@@ -69,9 +92,14 @@ const CLOG_SUBSLOT: Range<usize> = 0..8;
 /// The bytes of the plan slot the slow plan is drawn from.
 const SLOW_SUBSLOT: Range<usize> = 8..PLAN_SLOT_BYTES;
 
+/// The bits of the first byte of each sub-slot, XORed together, that choose
+/// the heal at GST: any of them set heals, so three slots in four do.
+const HEAL_SELECTOR: u8 = 0x03;
+
 /// The plan slot of a clogged target: the clog plan from its first 8 bytes,
-/// scaled by [`CLOG_SCALE`], and the slow plan from its last 8, fitted into
-/// [`FAULT_WINDOW`]. The empty input has neither plan.
+/// scaled by [`CLOG_SCALE`], the slow plan from its last 8, fitted into
+/// [`FAULT_WINDOW`], and the heal at GST from the first byte of each
+/// ([`HEAL_SELECTOR`]). The empty input has neither plan and heals at GST.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NetFaultsExt {
     /// The slot the plans were drawn from.
@@ -80,6 +108,8 @@ pub(crate) struct NetFaultsExt {
     pub(crate) clogs: ClogPlan,
     /// The slow links of the run.
     pub(crate) slow: SlowPlan,
+    /// Whether the clogs and slow links heal at GST.
+    pub(crate) heal_at_gst: bool,
 }
 
 impl PlanExtension for NetFaultsExt {
@@ -90,6 +120,7 @@ impl PlanExtension for NetFaultsExt {
             slot: [0; PLAN_SLOT_BYTES],
             clogs: ClogPlan::default(),
             slow: SlowPlan::default(),
+            heal_at_gst: true,
         }
     }
 
@@ -100,6 +131,7 @@ impl PlanExtension for NetFaultsExt {
             slot: *slot,
             clogs: scaled(&ClogPlan::draw(&slot[CLOG_SUBSLOT])),
             slow,
+            heal_at_gst: (slot[CLOG_SUBSLOT.start] ^ slot[SLOW_SUBSLOT.start]) & HEAL_SELECTOR != 0,
         }
     }
 
@@ -125,6 +157,7 @@ impl<I: FramedInner> NetFaults<I> {
             inner: I::from_framed(FramedInput { extensions, tape }),
             clogs: plan.clogs,
             slow: plan.slow,
+            heal_at_gst: plan.heal_at_gst,
         }
     }
 
@@ -175,10 +208,65 @@ impl<'a, I: FramedInner> Arbitrary<'a> for NetFaults<I> {
     }
 }
 
+/// The GST heal of the run in flight on this thread ([`NetFaults::run`]).
+#[derive(Clone, Copy, Debug)]
+struct GstHeal {
+    /// Whether the clogs and slow links heal at GST.
+    heal_at_gst: bool,
+    /// The most the slow plan adds to a link's latency and jitter before GST
+    /// ([`slowest_delta`]).
+    slowest: Delta,
+}
+
+thread_local! {
+    /// The GST heal of the run [`NetFaults::run`] runs on this thread.
+    static HEAL_AT_GST: Cell<Option<GstHeal>> = const { Cell::new(None) };
+}
+
+/// Restores the GST heal it replaced when dropped, also on unwind.
+struct ScopedHeal(Option<GstHeal>);
+
+impl ScopedHeal {
+    fn arm(heal: GstHeal) -> Self {
+        Self(HEAL_AT_GST.replace(Some(heal)))
+    }
+}
+
+impl Drop for ScopedHeal {
+    fn drop(&mut self) {
+        HEAL_AT_GST.set(self.0);
+    }
+}
+
+/// The most `plan` adds to a link before GST once attached with
+/// [`slow::MARSHAL_CLASSES`], as [`slow::slowest`] computes it: the largest
+/// latency and the largest jitter any pair's class adds, the latency with the
+/// largest extra latency of any spell on top.
+fn slowest_delta(plan: &SlowPlan) -> Delta {
+    let nodes = plan.nodes();
+    let (latency, jitter) = (0..nodes)
+        .flat_map(|sender| (0..nodes).map(move |receiver| (sender, receiver)))
+        .map(|(sender, receiver)| slow::MARSHAL_CLASSES[usize::from(plan.class(sender, receiver))])
+        .fold(
+            (Duration::ZERO, Duration::ZERO),
+            |(latency, jitter), delta| (latency.max(delta.latency), jitter.max(delta.jitter)),
+        );
+    let extra = plan
+        .spells()
+        .iter()
+        .map(|spell| spell.extra)
+        .max()
+        .unwrap_or_default();
+    Delta {
+        latency: latency + extra,
+        jitter,
+    }
+}
+
 impl<I> NetFaults<I> {
-    /// Runs `f` on the inner input with both plans armed on this thread, and
-    /// reports what they did. The plans are disarmed when `f` returns or
-    /// unwinds.
+    /// Runs `f` on the inner input with both plans and the heal at GST armed
+    /// on this thread, and reports what they did. Everything is disarmed when
+    /// `f` returns or unwinds.
     ///
     /// The run checks I15 (`check_ingress`). Its precondition holds here:
     /// the only ingress mailbox that drops is each engine's buffered broadcast
@@ -190,7 +278,16 @@ impl<I> NetFaults<I> {
     /// bunches stays far below the mailbox's capacity, and the receivers pace
     /// each origin to a quota burst and then the quota's rate in any case.
     pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
-        let Self { inner, clogs, slow } = self;
+        let Self {
+            inner,
+            clogs,
+            slow,
+            heal_at_gst,
+        } = self;
+        let _heal = ScopedHeal::arm(GstHeal {
+            heal_at_gst,
+            slowest: slowest_delta(&slow),
+        });
         ingress::checked(|| {
             Clogged { inner, plan: clogs }.run(|inner| {
                 let (run, slowed) = clog::gated(clog::ONSET_FALLBACK, || {
@@ -265,11 +362,12 @@ impl Reportable for NetFaultsReport {
 pub fn fuzz_stateful_cert_mock_restarts_db_clog(input: StatefulDbRestartsClogFuzzInput) {
     let raw_bytes = input.inner.raw_bytes.clone();
     let controls = format!(
-        "{:?} {} clogs={:?} slow={:?}",
+        "{:?} {} clogs={:?} slow={:?} heal_at_gst={}",
         input.inner,
         input.inner.pipeline(),
         input.clogs,
         input.slow,
+        input.heal_at_gst,
     );
     runner::report_input(&controls, &raw_bytes, || {
         run_stateful_db_restarts_clog(input)
@@ -284,10 +382,92 @@ pub fn run_stateful_db_restarts_clog(input: StatefulDbRestartsClogFuzzInput) -> 
     input.run(run_stateful_db_restarts)
 }
 
-/// Whether a non-empty clog or slow plan is armed on this thread. When true,
-/// the run has no GST heal and stays safety-only under R8.
-pub(super) fn degraded() -> bool {
+/// Whether a non-empty clog or slow plan is armed on this thread.
+pub(super) fn any_armed() -> bool {
     clog::armed() || slow::armed()
+}
+
+/// Whether the run in flight on this thread heals its plans at GST: as the
+/// empty input does outside [`NetFaults::run`].
+fn heals_at_gst() -> bool {
+    HEAL_AT_GST.get().is_none_or(|heal| heal.heal_at_gst)
+}
+
+/// Whether a plan is armed and keeps the links slowed or clogged past GST:
+/// the run stays safety-only under R8.
+pub(super) fn persistent_degraded() -> bool {
+    any_armed() && !heals_at_gst()
+}
+
+/// Whether a plan is armed and heals at GST ([`heal_at_gst`]).
+pub(super) fn temporary_degraded() -> bool {
+    any_armed() && heals_at_gst()
+}
+
+/// The longest a heal at GST of a run whose links are `link` without slow
+/// links can wait before its baselines are read, for the runtime's deadline:
+/// the longest latency of the slowest link the armed slow plan makes of
+/// `link`, [`CLOG_DRAIN_BOUND`] and [`liveness::PROCESSING_ALLOWANCE`], when
+/// the run heals at GST ([`temporary_degraded`]); zero otherwise. It reads
+/// the plan [`NetFaults::run`] armed, so it holds before the network
+/// attaches the plan.
+pub(super) fn drain_bound(link: &Link) -> Duration {
+    if !temporary_degraded() {
+        return Duration::ZERO;
+    }
+    let slowest = HEAL_AT_GST
+        .get()
+        .map_or(link.clone(), |heal| heal.slowest.apply(link));
+    liveness::longest_latency(&slowest) + CLOG_DRAIN_BOUND + liveness::PROCESSING_ALLOWANCE
+}
+
+/// Heals the clogs and slow links of a run whose plans heal at GST
+/// ([`temporary_degraded`]), over the network of `oracle` between
+/// `participants`, whose links are `link` without slow links:
+/// 1. ends the slow links so that every pair gets `link` ([`slow::gst_to_heal`]);
+/// 2. installs `link` on every ordered pair in place, which keeps the
+///    messages in flight ([`slow::install`]);
+/// 3. releases every clog, paced ([`clog::release_all`]).
+///
+/// Under [`HealMode::Progress`] it then waits until every message sent
+/// before GST has crossed its link (the longest latency of
+/// [`slow::slowest`]) and every node has read what the network delivered to
+/// it ([`clog::drain`]); [`liveness::end_fault_phase`] then adds its
+/// processing allowance and reads the baselines. When a node has not read it
+/// within [`CLOG_DRAIN_BOUND`], no fresh baseline can be read, and it returns
+/// the I16 failure message, starting with [`BLIND_AFTER_GST`], for the caller
+/// to raise after its end-of-run safety checks ([`liveness::WaitResult::Stalled`]).
+/// Under [`HealMode::SafetyOnly`] it does not wait.
+#[must_use]
+pub(super) async fn heal_at_gst(
+    context: &deterministic::Context,
+    oracle: &Oracle<PublicKey, deterministic::Context>,
+    participants: &[PublicKey],
+    link: &Link,
+    mode: HealMode,
+) -> Option<String> {
+    slow::gst_to_heal().await;
+    for sender in 0..participants.len() {
+        for receiver in (0..participants.len()).filter(|receiver| *receiver != sender) {
+            slow::install(oracle, participants, sender, receiver, link)
+                .await
+                .expect("link must be installed");
+        }
+    }
+    clog::release_all().await;
+    if mode != HealMode::Progress {
+        return None;
+    }
+    context
+        .sleep(liveness::longest_latency(&slow::slowest(link)))
+        .await;
+    let drained = clog::drain(context, participants, CLOG_DRAIN_BOUND).await;
+    (!drained).then(|| {
+        format!(
+            "{BLIND_AFTER_GST}: a node left messages delivered before the heal unread for \
+             {CLOG_DRAIN_BOUND:?}"
+        )
+    })
 }
 
 /// The context of the clogs a network about to start will carry, when this
@@ -476,13 +656,14 @@ pub(super) mod tests {
 
     /// No clog holds anything before the cluster's first applied height: a
     /// clog drawn from the run's start is applied only then, within the
-    /// gate's fallback, and still ends as drawn.
+    /// gate's fallback, and still ends as drawn when it persists past GST.
     #[test]
     fn a_clog_starts_at_the_first_applied_height() {
         let report = NetFaults {
             inner: inner(DatabaseKind::Any, 4, 1, 3),
             clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, 2_000)]),
             slow: SlowPlan::default(),
+            heal_at_gst: false,
         }
         .run(run_stateful_db_restarts);
         assert!(report.measured(), "{report}");
@@ -500,13 +681,15 @@ pub(super) mod tests {
     }
 
     /// The explicit plans, one per adapter: clogs of each direction, every
-    /// slow class, and spells, all early in the run.
+    /// slow class, and spells, all early in the run, healing at GST and
+    /// persisting past it in turn.
     fn planned() -> Vec<StatefulDbRestartsClogFuzzInput> {
         vec![
             NetFaults {
                 inner: inner(DatabaseKind::Any, 6, 2, 3),
                 clogs: ClogPlan::new(vec![clog(1, Dir::Both, 300, 2_000)]),
                 slow: slow(2, vec![spell(0, 2, 200, 100, 800)]),
+                heal_at_gst: true,
             },
             NetFaults {
                 inner: inner(DatabaseKind::ImmutableStandard, 4, 2, 3),
@@ -518,16 +701,19 @@ pub(super) mod tests {
                     1,
                     vec![spell(1, 0, 400, 50, 2_000), spell(3, 2, 100, 20, 300)],
                 ),
+                heal_at_gst: false,
             },
             NetFaults {
                 inner: inner(DatabaseKind::KeylessStandard, 5, 3, 7),
                 clogs: ClogPlan::new(vec![clog(0, Dir::Send, 500, 3_000)]),
                 slow: mixed(vec![spell(2, 1, 900, 100, 250)]),
+                heal_at_gst: true,
             },
             NetFaults {
                 inner: inner(DatabaseKind::Current, 4, 2, 11),
                 clogs: ClogPlan::new(vec![clog(3, Dir::Receive, 200, 1_200)]),
                 slow: slow(1, vec![spell(0, 1, 300, 50, 600)]),
+                heal_at_gst: false,
             },
             NetFaults {
                 inner: inner(DatabaseKind::ImmutableCompact, 4, 2, 13),
@@ -536,11 +722,13 @@ pub(super) mod tests {
                     clog(2, Dir::Both, 600, 900),
                 ]),
                 slow: mixed(vec![spell(3, 0, 250, 20, 1_000)]),
+                heal_at_gst: true,
             },
             NetFaults {
                 inner: inner(DatabaseKind::KeylessCompact, 4, 2, 17),
                 clogs: ClogPlan::new(vec![clog(0, Dir::Both, 400, 1_500)]),
                 slow: slow(2, vec![spell(1, 3, 150, 100, 400)]),
+                heal_at_gst: false,
             },
         ]
     }
@@ -605,7 +793,9 @@ pub(super) mod tests {
         }
 
         fn same_plans(&self, other: &Self) -> bool {
-            self.clogs == other.clogs && self.slow == other.slow
+            self.clogs == other.clogs
+                && self.slow == other.slow
+                && self.heal_at_gst == other.heal_at_gst
         }
     }
 
@@ -614,50 +804,59 @@ pub(super) mod tests {
         input.inner.clone().into_framed().encode()
     }
 
-    /// The plans of `slot`.
-    fn slot_plans(slot: &[u8]) -> (ClogPlan, SlowPlan) {
+    /// The plans and the heal at GST of `slot`.
+    fn slot_plans(slot: &[u8]) -> (ClogPlan, SlowPlan, bool) {
         let plan = NetFaultsExt::decode_slot(&slot.try_into().unwrap());
-        (plan.clogs, plan.slow)
+        (plan.clogs, plan.slow, plan.heal_at_gst)
+    }
+
+    /// The plans and the heal at GST of `input`.
+    fn plans<I>(input: &NetFaults<I>) -> (ClogPlan, SlowPlan, bool) {
+        (input.clogs.clone(), input.slow.clone(), input.heal_at_gst)
     }
 
     /// Checks the plan slot of `NetFaults<I>` on decoded plans:
-    /// - the empty input has neither plan;
-    /// - a short input draws both from the slot it completes under the slot's
-    ///   tag, and its config is the inner input's own; inputs of 1 to 16 bytes
-    ///   already reach clogs and slow links;
-    /// - a normal input draws both from its literal slot; a mutation of one
-    ///   half of the slot moves neither the other plan nor the inner input,
-    ///   and a mutation of a config or tape byte moves no plan;
+    /// - the empty input has neither plan and heals at GST;
+    /// - a short input draws both plans and the heal from the slot it
+    ///   completes under the slot's tag, and its config is the inner input's
+    ///   own; inputs of 1 to 16 bytes already reach clogs, slow links, and
+    ///   both a heal at GST and a persistent run;
+    /// - a normal input draws both plans and the heal from its literal slot;
+    ///   a mutation of one half of the slot moves neither the other plan nor
+    ///   the inner input, and a mutation of a config or tape byte moves no
+    ///   plan and no heal;
     /// - an input encoded with a slot decodes to its inner input and that
-    ///   slot's plans.
+    ///   slot's plans and heal.
     pub(crate) fn plan_slot_contract<I: FramedInner + Clone>() {
         let config = <I::Config as ConfigTuple>::LEN;
         let prefix = config + PLAN_SLOT_BYTES;
         let empty = NetFaults::<I>::decode(&[]);
-        assert!(empty.clogs.is_empty() && empty.slow.is_empty());
+        assert!(empty.clogs.is_empty() && empty.slow.is_empty() && empty.heal_at_gst);
 
         let mut rng = commonware_utils::test_rng();
         for len in 1..prefix + MIN_TAPE_LEN {
             let (mut clogged, mut slowed) = (false, false);
-            let mut plans = BTreeSet::new();
+            let mut heals = BTreeSet::new();
+            let mut drawn = BTreeSet::new();
             for _ in 0..256 {
                 let data = random_bytes(&mut rng, len);
                 let input = NetFaults::<I>::decode(&data);
                 let slot = defined_region(&data, config, PLAN_SLOT_BYTES, 0x39);
-                let (clogs, slow) = slot_plans(&slot);
-                assert_eq!((&input.clogs, &input.slow), (&clogs, &slow), "{data:?}");
+                assert_eq!(plans(&input), slot_plans(&slot), "{data:?}");
                 let inner = FramedInput::<I::Config>::decode(&data).encode();
                 assert_eq!(inner_bytes(&input)[..config], inner[..config]);
                 clogged |= !input.clogs.is_empty();
                 slowed |= !input.slow.is_empty();
-                plans.insert(format!("{:?}", (&input.clogs, &input.slow)));
+                heals.insert(input.heal_at_gst);
+                drawn.insert(format!("{:?}", (&input.clogs, &input.slow)));
             }
-            assert!(plans.len() > 1, "{len} bytes draw one plan pair");
+            assert!(drawn.len() > 1, "{len} bytes draw one plan pair");
             if len <= PLAN_SLOT_BYTES {
                 assert!(
                     clogged && slowed,
                     "{len} bytes reach no clog or no slow link"
                 );
+                assert_eq!(heals.len(), 2, "{len} bytes reach one heal mode");
             }
         }
 
@@ -665,8 +864,7 @@ pub(super) mod tests {
             let len = rng.random_range(prefix + MIN_TAPE_LEN..prefix + 96);
             let data = random_bytes(&mut rng, len);
             let input = NetFaults::<I>::decode(&data);
-            let (clogs, slow) = slot_plans(&data[config..prefix]);
-            assert_eq!((&input.clogs, &input.slow), (&clogs, &slow));
+            assert_eq!(plans(&input), slot_plans(&data[config..prefix]));
 
             let flip = |range: Range<usize>, rng: &mut TestRng| {
                 let mut other = data.clone();
@@ -681,15 +879,14 @@ pub(super) mod tests {
             assert_eq!(inner_bytes(&moved), inner_bytes(&input));
             for range in [0..config, prefix..len] {
                 let moved = flip(range, &mut rng);
-                assert_eq!((&moved.clogs, &moved.slow), (&input.clogs, &input.slow));
+                assert_eq!(plans(&moved), plans(&input));
             }
 
             let slot: [u8; PLAN_SLOT_BYTES] =
                 random_bytes(&mut rng, PLAN_SLOT_BYTES).try_into().unwrap();
             let decoded = NetFaults::<I>::decode(&input.encode_with_slot(slot));
-            let (clogs, slow) = slot_plans(&slot);
             assert_eq!(inner_bytes(&decoded), inner_bytes(&input));
-            assert_eq!((&decoded.clogs, &decoded.slow), (&clogs, &slow));
+            assert_eq!(plans(&decoded), slot_plans(&slot));
         }
     }
 
@@ -750,6 +947,120 @@ pub(super) mod tests {
         assert!(spells > 0, "no input drew a spell");
     }
 
+    /// The heal at GST reads the first byte of each sub-slot and nothing
+    /// else: of every pair of those bytes, exactly three in four heal, and
+    /// every other byte of the slot leaves the heal as it is. The empty
+    /// baseline heals.
+    #[test]
+    fn three_slots_in_four_heal_at_gst() {
+        assert!(NetFaultsExt::empty_baseline().heal_at_gst);
+        let (clog_byte, slow_byte) = (CLOG_SUBSLOT.start, SLOW_SUBSLOT.start);
+        let mut rng = commonware_utils::test_rng();
+        let mut healing = 0usize;
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                let mut slot: [u8; PLAN_SLOT_BYTES] =
+                    random_bytes(&mut rng, PLAN_SLOT_BYTES).try_into().unwrap();
+                slot[clog_byte] = first;
+                slot[slow_byte] = second;
+                let heal = NetFaultsExt::decode_slot(&slot).heal_at_gst;
+                healing += usize::from(heal);
+                let other = (0..PLAN_SLOT_BYTES)
+                    .filter(|index| ![clog_byte, slow_byte].contains(index))
+                    .nth(rng.random_range(0..PLAN_SLOT_BYTES - 2))
+                    .unwrap();
+                slot[other] ^= rng.random_range(1..=u8::MAX);
+                assert_eq!(NetFaultsExt::decode_slot(&slot).heal_at_gst, heal);
+            }
+        }
+        assert_eq!(healing * 4, 3 * 256 * 256);
+    }
+
+    /// The slowest link the heal's deadline assumes for a plan is the one
+    /// the core computes for that plan once attached with the marshal
+    /// classes, for every class and spell the slot draws.
+    #[test]
+    fn the_drain_bound_reads_the_slowest_link_of_the_plan() {
+        let mut rng = commonware_utils::test_rng();
+        let mut spells = 0;
+        for _ in 0..256 {
+            let slot: [u8; PLAN_SLOT_BYTES] =
+                random_bytes(&mut rng, PLAN_SLOT_BYTES).try_into().unwrap();
+            let plan = NetFaultsExt::decode_slot(&slot).slow;
+            spells += plan.spells().len();
+            let expected = Slowed::new((), plan.clone()).run(|()| {
+                slow::attach(&slow::MARSHAL_CLASSES);
+                slow::slowest(&LINK)
+            });
+            let slowest = slowest_delta(&plan).apply(&LINK);
+            assert_eq!(
+                (slowest.latency, slowest.jitter),
+                (expected.latency, expected.jitter),
+                "{plan:?}"
+            );
+        }
+        assert!(spells > 0, "no slot drew a spell");
+        let unslowed = slowest_delta(&SlowPlan::default()).apply(&LINK);
+        assert_eq!(
+            (unslowed.latency, unslowed.jitter),
+            (LINK.latency, LINK.jitter)
+        );
+    }
+
+    /// The deadline of a run makes room for its heal at GST only when its
+    /// plans heal there: the in-flight time of its slowest link, the clog
+    /// drain bound and the processing allowance, with slow links or with
+    /// clogs only. A persistent run, a run without plans and a run outside
+    /// [`NetFaults::run`] add nothing.
+    #[test]
+    fn the_drain_bound_counts_only_a_heal_at_gst() {
+        use crate::stateful::liveness::{LivenessOutcome, LivenessSkip};
+
+        let plan = slow(3, vec![spell(0, 1, 100, 50, 2_000)]);
+        let clogs = ClogPlan::new(vec![clog(2, Dir::Send, 0, 1_000)]);
+        let bound = |clogs: ClogPlan, plan: SlowPlan, heal_at_gst| {
+            let mut bound = None;
+            NetFaults {
+                inner: inner(DatabaseKind::Any, 2, 1, 3),
+                clogs,
+                slow: plan,
+                heal_at_gst,
+            }
+            .run(|inner| {
+                bound = Some(drain_bound(&LINK));
+                RunReport::skipped(
+                    "drain-bound",
+                    "any",
+                    "standard",
+                    inner.pipeline(),
+                    true,
+                    runner::Outcome::NoCase,
+                    LivenessOutcome::Skipped(LivenessSkip::SkippedRun),
+                )
+            });
+            bound.unwrap()
+        };
+        let allowance = |link: &Link| {
+            liveness::longest_latency(link) + CLOG_DRAIN_BOUND + liveness::PROCESSING_ALLOWANCE
+        };
+        let slowest = slowest_delta(&plan).apply(&LINK);
+        assert_eq!(
+            bound(ClogPlan::default(), plan.clone(), true),
+            allowance(&slowest)
+        );
+        assert_eq!(
+            bound(clogs.clone(), SlowPlan::default(), true),
+            allowance(&LINK)
+        );
+        assert_eq!(bound(ClogPlan::default(), plan, false), Duration::ZERO);
+        assert_eq!(bound(clogs, SlowPlan::default(), false), Duration::ZERO);
+        assert_eq!(
+            bound(ClogPlan::default(), SlowPlan::default(), true),
+            Duration::ZERO
+        );
+        assert_eq!(drain_bound(&LINK), Duration::ZERO);
+    }
+
     /// The slot an input is encoded with is the slot it writes.
     #[test]
     fn the_plan_slot_encodes_its_bytes() {
@@ -768,7 +1079,7 @@ pub(super) mod tests {
     #[test]
     fn the_empty_input_runs_the_fault_free_baseline() {
         let input = decode(&[]);
-        assert!(input.clogs.is_empty() && input.slow.is_empty());
+        assert!(input.clogs.is_empty() && input.slow.is_empty() && input.heal_at_gst);
         let baseline = run_stateful_db_restarts(input.inner.clone());
         let (report, spells) = run(input);
         assert!(report.measured(), "{report}");
@@ -793,6 +1104,7 @@ pub(super) mod tests {
                     inner: base.clone(),
                     clogs: ClogPlan::default(),
                     slow: SlowPlan::default(),
+                    heal_at_gst: true,
                 });
                 assert_eq!(report.run, run_stateful_db_restarts(base), "{report}");
                 assert_eq!((report.held, report.slowed), (0, 0), "{report}");
@@ -809,15 +1121,16 @@ pub(super) mod tests {
         }
     }
 
-    /// A run with node 2's receives clogged for 2 s while the others apply
-    /// heights, I15 checked, and every held receiver reporting a capacity of 2,
-    /// its release paced or not (`unpaced`): the release frees more blocks than
-    /// the mailbox holds.
+    /// A run with node 2's receives clogged for 2 s, past GST, while the
+    /// others apply heights, I15 checked, and every held receiver reporting a
+    /// capacity of 2, its release paced or not (`unpaced`): the release frees
+    /// more blocks than the mailbox holds.
     fn planted_run(unpaced: bool) {
         let input = NetFaults {
             inner: inner(DatabaseKind::Any, 8, 1, 3),
             clogs: ClogPlan::new(vec![clog(2, Dir::Receive, 0, 2_000)]),
             slow: SlowPlan::default(),
+            heal_at_gst: false,
         };
         let run = || input.run(run_stateful_db_restarts);
         clog::capacity(NZUsize!(2), || {
@@ -849,28 +1162,76 @@ pub(super) mod tests {
         assert_eq!(run(input.clone()), run(input));
     }
 
-    /// A clogged run stays safety-only under R8 even when pruning is disabled,
-    /// so a post-GST stall does not raise I16 and reports `DegradedNetwork`.
+    /// An unpruned run with slow links and a clog that holds everything node
+    /// 1 sends or receives for the whole clog window, longer than the run's
+    /// post-GST window, healing at GST or persisting past it.
+    fn degraded(heal_at_gst: bool) -> StatefulDbRestartsClogFuzzInput {
+        let mut base = inner(DatabaseKind::Any, 2, 1, 3);
+        base.prune = None;
+        let held = u64::try_from(clog::CLOG_WINDOW.as_millis()).unwrap();
+        NetFaults {
+            inner: base,
+            clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, held)]),
+            slow: slow(2, vec![spell(1, 0, 100, 100, 1_000)]),
+            heal_at_gst,
+        }
+    }
+
+    /// Persistent clogs and slow links keep the run safety-only under R8 even
+    /// when pruning is disabled, so a post-GST stall does not raise I16 and
+    /// reports `DegradedNetwork`.
     #[test]
-    fn degraded_network_skips_i16_even_with_prune_disabled() {
+    fn a_persistent_degraded_network_skips_i16() {
         use crate::stateful::{
             backend::plant::{self, Reported},
             liveness::{LivenessOutcome, LivenessSkip},
         };
 
-        let mut base = inner(DatabaseKind::Any, 2, 1, 3);
-        base.prune = None;
-        let input = NetFaults {
-            inner: base,
-            clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, 500)]),
-            slow: SlowPlan::default(),
-        };
         let _planted = plant::report(Reported::StallAfterGst(0));
-        let report = run_stateful_db_restarts_clog(input);
+        let report = run_stateful_db_restarts_clog(degraded(false));
         assert_eq!(
             report.run.liveness,
             LivenessOutcome::Skipped(LivenessSkip::DegradedNetwork),
             "{report}"
         );
+    }
+
+    /// Planted-fault control of I16 after a heal at GST: clogs and slow links
+    /// that heal at GST leave an unpruned run held to I16 over all four
+    /// nodes, and the same run with one node isolated after the heal fails
+    /// with `I16 violated`. Without the heal, node 1's clog would outlast the
+    /// post-GST window and fail I16; the heal gives every ordered pair the
+    /// baseline link exactly once after GST.
+    #[test]
+    fn a_temporary_degraded_network_checks_i16() {
+        use crate::stateful::{
+            backend::plant::{self, Reported},
+            liveness::LivenessOutcome,
+        };
+
+        let input = degraded(true);
+        let plan = input.slow.clone();
+        let report = run_stateful_db_restarts_clog(input);
+        slow::check_log_healed(
+            &slow::log(),
+            &plan,
+            &slow::MARSHAL_CLASSES,
+            |_, _| LINK,
+            |_, _| LINK,
+        );
+        assert!(
+            matches!(
+                report.run.liveness,
+                LivenessOutcome::Checked {
+                    watched: 4,
+                    excluded: None,
+                    ..
+                }
+            ),
+            "{report}"
+        );
+        let _planted = plant::report(Reported::StallAfterGst(0));
+        let message = runner::failure(|| run_stateful_db_restarts_clog(degraded(true)));
+        assert!(message.starts_with("I16 violated:"), "{message}");
     }
 }

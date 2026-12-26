@@ -16,13 +16,21 @@
 //! disagreement at the first height it applies. I10 holds the joiner to a
 //! single sync with a durable, monotone completion. Pruning on the serving
 //! nodes is fuzz-controlled, so the joiner may find the operations its
-//! targets need already pruned; pruned runs stay safety-only and a sync that
-//! then stalls is a healthy timeout, while unpruned runs assert post-GST
-//! liveness (I16) over the three serving nodes, and over the joiner when its
-//! sync finished before GST. A joiner still syncing at GST is waited for but
-//! judged only by the safety invariants: the target bounds neither its block
-//! rate nor how long a serving node takes to serve a fetch, so no sync
-//! settings guarantee the joiner catches up.
+//! targets need already pruned, and a sync that then stalls is a healthy
+//! timeout. Post-GST liveness (I16) follows [`liveness::classify_prune_mode`]
+//! with the joiner and the victims of the restart schedule, drawn before the
+//! runtime starts, as the identities that can fall behind the prune floor:
+//! - unpruned runs assert it over the three serving nodes, and over the
+//!   joiner when its sync finished before GST. A joiner still syncing at GST
+//!   is waited for but judged only by the safety invariants: the target
+//!   bounds neither its block rate nor how long a serving node takes to serve
+//!   a fetch, so no sync settings guarantee the joiner catches up;
+//! - pruned runs whose restarts take down no serving node assert it over the
+//!   three serving nodes, which never crash and hold a quorum, and wait for
+//!   the joiner without watching it;
+//! - pruned runs that restart a serving node are safety-only, and wait for
+//!   the joiner and every restarted node to apply one height past its
+//!   baseline at GST, at most [`liveness::SAFETY_TAIL_WINDOW`].
 
 use super::{
     JOINER_CRASH_STEP, NUM_IDENTITIES,
@@ -31,7 +39,7 @@ use super::{
     invariants::EngineObservations,
     liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, Watch},
     marshal::Standard,
-    runner::{self, CorrectEngine, NodeConfig, RunReport},
+    runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{PipelineConfig, SYNC_CONFIG, round_robin},
     trace_oracle, yielding_sync,
 };
@@ -43,7 +51,7 @@ use commonware_runtime::{
 };
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
-use std::{num::NonZeroU64, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-state-sync";
@@ -69,22 +77,40 @@ pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
 /// [`run_stateful_state_sync`] under `pipeline` in place of the one the input
 /// draws.
 fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineConfig) -> RunReport {
-    let mode = if input.prune.is_some() {
-        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
-    } else {
-        HealMode::Progress
-    };
-    let window = match mode {
-        HealMode::Progress => {
-            liveness::state_sync_post_gst_window(input.term_length, input.required_heights)
-        }
-        HealMode::SafetyOnly(_) => liveness::SAFETY_TAIL_WINDOW,
-    };
+    // The joiner crash draws its downtime from the restart stream before the
+    // schedule draws its events.
+    let mut restart_rng = FuzzRng::new(input.raw_bytes.clone());
+    let joiner = input
+        .joiner_crash
+        .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
+    let events =
+        runner::restart_schedule(&mut restart_rng, input.restarts, NUM_IDENTITIES as usize);
+    execute_with_schedule(input, pipeline, joiner, events)
+}
+
+/// [`execute_with_pipeline`] with the joiner crash `joiner` (its steps and
+/// downtime) and the restart schedule `events` in place of the ones the input
+/// draws.
+fn execute_with_schedule(
+    input: StatefulStateSyncFuzzInput,
+    pipeline: PipelineConfig,
+    joiner: Option<(u8, Duration)>,
+    events: Vec<RestartEvent>,
+) -> RunReport {
+    let mut restarted = liveness::prune_vulnerable(&events);
+    restarted.insert(JOINER);
+    let mode = liveness::classify_prune_mode(false, false, input.prune.is_some(), restarted.len());
+    let window = liveness::phase_window(
+        mode,
+        liveness::state_sync_post_gst_window(input.term_length, input.required_heights),
+    );
     let latest_gst = liveness::LEAD_IN_TIMEOUT
         + JOINER_STAGE_FALLBACK
         + runner::MAX_RESTART_DOWNTIME
         + runner::MAX_RESTART_WAIT
-        + runner::latest_restart_phase(input.restarts)
+        + runner::latest_restart_phase(
+            u8::try_from(events.len()).expect("a schedule has at most MAX_RESTARTS events"),
+        )
         + liveness::STATE_SYNC_PHASE_MARGIN;
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new()
@@ -94,10 +120,23 @@ fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineCo
     // land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&entropy);
+    let schedule = Schedule {
+        joiner,
+        events,
+        restarted,
+    };
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config)
-            .start(|context| run(context, input, entropy, pipeline, mode, window, trace))
+            .start(|context| run(context, input, schedule, pipeline, mode, window, trace))
     })
+}
+
+/// The joiner crash and the restart schedule of a run, and the identities
+/// they take down, the joiner included.
+struct Schedule {
+    joiner: Option<(u8, Duration)>,
+    events: Vec<RestartEvent>,
+    restarted: BTreeSet<usize>,
 }
 
 /// The serving nodes' and the joiner's configurations. Both sync with batches
@@ -129,7 +168,7 @@ fn node_configs<EC: Clone>(
 async fn run(
     mut context: deterministic::Context,
     input: StatefulStateSyncFuzzInput,
-    entropy: Vec<u8>,
+    schedule: Schedule,
     pipeline: PipelineConfig,
     mode: HealMode,
     window: Duration,
@@ -180,9 +219,7 @@ async fn run(
     }
 
     // Phase 1 (Fault phase): start the late joiner, run any joiner crash, and
-    // run the general restart schedule over every node. The joiner crash draws
-    // its downtime from the restart stream before the schedule draws its
-    // events.
+    // run the general restart schedule over every node.
     correct.push(
         CorrectEngine::<Any, Standard, _>::start(
             &context,
@@ -193,11 +230,11 @@ async fn run(
         )
         .await,
     );
-    let mut restart_rng = FuzzRng::new(entropy);
-    let joiner = input
-        .joiner_crash
-        .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
-    let events = runner::restart_schedule(&mut restart_rng, input.restarts, observations.len());
+    let Schedule {
+        joiner,
+        events,
+        restarted,
+    } = schedule;
     runner::note_restarts(format!("joiner crash {joiner:?}, events {events:?}"));
     if let Some((steps, downtime)) = joiner {
         joiner_crash(
@@ -215,10 +252,13 @@ async fn run(
     // The joiner counts only heights it applied itself, above its sync.
     let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
     // The joiner's sync state is read at GST, the instant `end_fault_phase`
-    // records before its drain.
+    // records before its drain. A pruned run waits for the joiner without
+    // watching it, whatever its sync state.
     let gst = context.current();
-    let synced_at_gst = mode == HealMode::Progress
-        && joiner_synced(observations[JOINER].start_syncs(), &context.encode());
+    let prune_enabled = input.prune.is_some();
+    let judge_sync = mode == HealMode::Progress && !prune_enabled;
+    let synced_at_gst =
+        judge_sync && joiner_synced(observations[JOINER].start_syncs(), &context.encode());
     let mut heal = liveness::end_fault_phase(
         &context,
         HealNetwork {
@@ -235,7 +275,8 @@ async fn run(
     )
     .await;
     assert_eq!(heal.at, gst, "the joiner's sync state is read at GST");
-    if mode == HealMode::Progress {
+    heal.mark_restarted(&restarted, mode, prune_enabled);
+    if judge_sync {
         for watch in heal.watches.iter_mut().filter(|watch| watch.node == JOINER) {
             *watch = joiner_watch(*watch, synced_at_gst);
         }
@@ -670,6 +711,7 @@ mod tests {
             node: JOINER,
             baseline: 8,
             target: 57,
+            fresh_in_safety_tail: true,
             unwatched: None,
         };
         assert_eq!(joiner_watch(watch, true), watch);
@@ -735,12 +777,12 @@ mod tests {
     /// handoff covers under the default sizes, restarts with its completed
     /// sync durable and so finished before GST. Unpruned runs then watch all
     /// four nodes and fail with `I16 violated:` when the joiner is isolated at
-    /// GST, while pruned runs stay safety-only.
+    /// GST.
     #[test]
     fn unpruned_state_sync_checks_i16_and_detects_post_gst_stall() {
         use crate::stateful::{
             backend::plant::{self, Reported},
-            liveness::{LivenessOutcome, LivenessSkip},
+            liveness::LivenessOutcome,
             sizes,
         };
 
@@ -766,29 +808,75 @@ mod tests {
             "{healthy}"
         );
 
-        let message = {
-            let _planted = plant::report(Reported::StallAfterGst(JOINER));
-            runner::failure(|| run_stateful_state_sync(unpruned))
-        };
-        assert!(message.starts_with("I16 violated:"), "{message}");
-
         let _planted = plant::report(Reported::StallAfterGst(JOINER));
-        let pruned = run_stateful_state_sync(input(
+        let message = runner::failure(|| run_stateful_state_sync(unpruned));
+        assert!(message.starts_with("I16 violated:"), "{message}");
+    }
+
+    /// A run under aggressive pruning with no joiner crash and the restart
+    /// schedule `events`, with `planted` in what the engines report.
+    fn pruned(
+        planted: crate::stateful::backend::plant::Reported,
+        events: Vec<RestartEvent>,
+    ) -> RunReport {
+        let input = input(
             2,
             3,
             16,
-            0,
+            u8::try_from(events.len()).expect("a short schedule"),
             Some(PruneControls {
                 maintenance_interval: 1,
                 retained_marshal_blocks: 0,
                 retained_qmdb_blocks: 0,
             }),
             0,
-        ));
+        );
+        let pipeline = input.pipeline();
+        let _planted = crate::stateful::backend::plant::report(planted);
+        let report = execute_with_schedule(input, pipeline, None, events);
+        println!("{report}");
+        report
+    }
+
+    /// Planted-fault control of the state-sync joiner under pruning: with no
+    /// serving node restarted, the three serving nodes form the watched
+    /// quorum and the joiner is waited for without being watched, so the
+    /// joiner isolated at GST fails nothing while a serving node isolated at
+    /// GST fails with `I16 violated:`. A pruned run that also restarts a
+    /// serving node is safety-only.
+    #[test]
+    fn pruned_state_sync_checks_the_serving_quorum() {
+        use crate::stateful::{
+            backend::plant::Reported,
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+
+        let joiner_stalled = pruned(Reported::StallAfterGst(JOINER), Vec::new());
+        assert!(
+            matches!(
+                joiner_stalled.liveness,
+                LivenessOutcome::Checked {
+                    watched: 3,
+                    excluded: Some(LivenessSkip::PruneEnabled),
+                    ..
+                }
+            ),
+            "{joiner_stalled}"
+        );
+
+        let message = runner::failure(|| pruned(Reported::StallAfterGst(0), Vec::new()));
+        assert!(message.starts_with("I16 violated:"), "{message}");
+
+        let restart = RestartEvent {
+            delay: Duration::from_millis(50),
+            victim: 0,
+            downtime: Duration::from_millis(500),
+        };
+        let restarted = pruned(Reported::StallAfterGst(1), vec![restart]);
         assert_eq!(
-            pruned.liveness,
+            restarted.liveness,
             LivenessOutcome::Skipped(LivenessSkip::PruneEnabled),
-            "{pruned}"
+            "{restarted}"
         );
     }
 }
