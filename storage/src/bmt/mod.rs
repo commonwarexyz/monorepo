@@ -46,6 +46,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use batch::Batch;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, FixedSize, Read, ReadExt, ReadRangeExt, Write, util::max_items_size,
@@ -55,6 +56,8 @@ use commonware_parallel::Sequential;
 use commonware_utils::{non_empty_vec, vec::NonEmptyVec};
 use core::borrow::Borrow;
 use thiserror::Error;
+
+mod batch;
 
 /// There should never be more than 32 sibling levels in a proof. Because
 /// [Proof::leaf_count] is a `u32`, a tree can have at most `u32::MAX` leaves,
@@ -112,6 +115,59 @@ impl<H: Hasher> Builder<H> {
         position
     }
 
+    /// Binds the digests to their positions in place. [Self::add] continues
+    /// from the end of the batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than `u32::MAX` digests.
+    pub fn from_digests(mut leaves: Vec<H::Digest>) -> Self {
+        // Check before narrowing any index to the position type.
+        assert!(u32::try_from(leaves.len()).is_ok(), "too many leaves");
+
+        // Reuse the input allocation for the position-bound leaves.
+        if let Some(batch) = Batch::new::<H>(u32::SIZE, leaves.len()) {
+            batch.hash::<H, _>(&mut Vec::new(), &mut leaves, |i, leaf| {
+                ((i as u32).to_be_bytes(), leaf)
+            });
+        } else {
+            for (i, digest) in leaves.iter_mut().enumerate() {
+                *digest = H::hash(&[&(i as u32).to_be_bytes(), digest.as_ref()]);
+            }
+        }
+        Self { leaves }
+    }
+
+    /// Returns the same count-bound root as [Self::build] without retaining proof levels.
+    pub fn build_root(self) -> H::Digest {
+        // Once a level has been hashed, its buffer can hold the next set of parents.
+        //
+        //    current         next
+        //    A B C D E   ->  F G H
+        //    I J         <-  F G H
+        //    I J         ->  H(I, J)
+        let count = self.leaves.len() as u32;
+        let mut current = self.leaves;
+        let mut next = Vec::new();
+        let mut scratch = Vec::new();
+        let groups = Batch::parents::<H>(current.len());
+        while current.len() > 2 {
+            next.clear();
+            next.reserve_exact(current.len().div_ceil(2));
+            batch::parents::<H>(groups.as_ref(), &mut scratch, &current, &mut next);
+            core::mem::swap(&mut current, &mut next);
+        }
+
+        // Finish the last pair directly and bind the original leaf count.
+        let top = match current.as_slice() {
+            [] => H::hash(&[]),
+            [one] => *one,
+            [left, right] => H::hash(&[left.as_ref(), right.as_ref()]),
+            _ => unreachable!(),
+        };
+        H::hash(&[&count.to_be_bytes(), top.as_ref()])
+    }
+
     /// Builds the Binary Merkle Tree.
     ///
     /// It is valid to build a tree with no leaves, in which case
@@ -160,35 +216,7 @@ impl<D: Digest> Tree<D> {
         while !current_level.is_singleton() {
             let mut next_level = Vec::with_capacity(current_level.len().get().div_ceil(2));
 
-            // Process four nodes (two sibling pairs) at a time, duplicating an unpaired
-            // trailing node. Hashing both pairs together lets the underlying hasher
-            // interleave independent messages (see `Hasher::hash_pair`). A trailing
-            // group with a single pair falls back to a single hash.
-            for group in current_level.chunks(4) {
-                match group {
-                    [a, b, c, d] => {
-                        let (left, right) = H::hash_pair(
-                            &[a.as_ref(), b.as_ref()],
-                            &[c.as_ref(), d.as_ref()],
-                            &Sequential,
-                        );
-                        next_level.push(left);
-                        next_level.push(right);
-                    }
-                    [a, b, c] => {
-                        let (left, right) = H::hash_pair(
-                            &[a.as_ref(), b.as_ref()],
-                            &[c.as_ref(), c.as_ref()],
-                            &Sequential,
-                        );
-                        next_level.push(left);
-                        next_level.push(right);
-                    }
-                    [a, b] => next_level.push(H::hash(&[a.as_ref(), b.as_ref()])),
-                    [a] => next_level.push(H::hash(&[a.as_ref(), a.as_ref()])),
-                    _ => unreachable!("chunks(4) yields at most 4 elements"),
-                }
-            }
+            batch::pairs::<H>(current_level, &mut next_level);
 
             // Add the computed level to the tree
             levels.push(non_empty_vec![@next_level]);
@@ -839,9 +867,82 @@ impl<D: Digest> Proof<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merkle::hasher::{HINTED_PAIRS, HINTED_SLOTS, Hinted};
     use commonware_codec::{Decode, Encode};
     use commonware_cryptography::sha256::{Digest, Sha256};
     use rstest::rstest;
+
+    type Wide = Hinted<4, 3, 80, 64>;
+
+    #[test]
+    fn owned_digests_match_incremental_construction() {
+        // Include inputs on both sides of a full group and each kind of odd edge.
+        for count in [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 19, 32, 33] {
+            let leaves: Vec<_> = (0..count)
+                .map(|i| Sha256::hash(&[&i.to_be_bytes()]))
+                .collect();
+            let mut reference = Builder::<Sha256>::new(0);
+            for leaf in &leaves {
+                reference.add(leaf);
+            }
+            let reference = reference.build();
+
+            // The first level reuses the caller's allocation, even without a full group.
+            let input = leaves.clone();
+            let address = input.as_ptr();
+            let builder = Builder::<Wide>::from_digests(input);
+            assert_eq!(builder.leaves.as_ptr(), address);
+            let tree = builder.build();
+            assert_eq!(tree.root(), reference.root());
+            assert_eq!(
+                Builder::<Wide>::from_digests(leaves.clone()).build_root(),
+                reference.root()
+            );
+
+            // Each proof binds the same position, sibling order and original leaf count.
+            for (i, leaf) in leaves.iter().enumerate() {
+                let proof = tree.proof(i as u32).unwrap();
+                assert_eq!(proof, reference.proof(i as u32).unwrap());
+                proof
+                    .verify_element_inclusion::<Sha256>(i as u32, leaf, &tree.root())
+                    .unwrap();
+            }
+
+            // Appending a leaf must continue the position sequence.
+            let split = leaves.len() / 2;
+            let mut partial = Builder::<Wide>::from_digests(leaves[..split].to_vec());
+            for (i, leaf) in leaves[split..].iter().enumerate() {
+                assert_eq!(partial.add(leaf), (split + i) as u32);
+            }
+            assert_eq!(partial.build_root(), reference.root());
+        }
+    }
+
+    #[test]
+    fn build_batches_and_root_only() {
+        // Nine leaves fill two groups. The root-only path can also pack the
+        // first four of five parents and reuse its scratch for three more.
+        for (count, build, root_only) in [
+            (0, (0, 0), (0, 0)),
+            (1, (0, 0), (0, 0)),
+            (3, (0, 1), (0, 1)),
+            (4, (4, 1), (4, 1)),
+            (9, (8, 4), (15, 1)),
+        ] {
+            let leaves: Vec<_> = (0..count)
+                .map(|i: u32| Sha256::hash(&[&i.to_be_bytes()]))
+                .collect();
+
+            // Count the wide and paired groups independently on each path.
+            HINTED_SLOTS.set(0);
+            HINTED_PAIRS.set(0);
+            let tree = Builder::<Wide>::from_digests(leaves.clone()).build();
+            assert_eq!((HINTED_SLOTS.replace(0), HINTED_PAIRS.replace(0)), build);
+            let root = Builder::<Wide>::from_digests(leaves).build_root();
+            assert_eq!(root, tree.root());
+            assert_eq!((HINTED_SLOTS.get(), HINTED_PAIRS.get()), root_only);
+        }
+    }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/2837
     ///
