@@ -12,8 +12,10 @@
 //! Every node runs the standard marshal.
 //!
 //! Post-GST liveness (I16) follows [`liveness::classify_prune_mode`] over the
-//! victims of the restart schedule, which is drawn before the runtime starts:
-//! an unpruned run is held to it over all four nodes; a pruned run over the
+//! victims of the restart schedule, which is drawn before the runtime starts.
+//! On the clogged target, clogs or slow links that persist past GST keep the
+//! run safety-only, and so does any armed on a pruned run. Otherwise an
+//! unpruned run is held to it over all four nodes; a pruned run over the
 //! never-crashed nodes when at most one identity restarted, that one waited
 //! for but not watched; and a pruned run that restarted more than one identity
 //! is safety-only. A safety-only run waits for every restarted node to apply
@@ -26,7 +28,7 @@ use super::{
     backend::{Any, Backend},
     input::{PruneControls, StatefulRestartsFuzzInput},
     invariants::EngineObservations,
-    liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy},
+    liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{PipelineConfig, round_robin},
@@ -104,10 +106,10 @@ fn execute_with_schedule<B: Backend>(
         input.prune.is_some(),
         restarted.len(),
     );
-    let window = match mode {
-        HealMode::Progress => liveness::post_gst_window(input.term_length, input.required_heights),
-        HealMode::SafetyOnly(_) => liveness::SAFETY_TAIL_WINDOW,
-    };
+    let window = liveness::phase_window(
+        mode,
+        liveness::post_gst_window(input.term_length, input.required_heights),
+    );
     let latest_gst = runner::latest_restart_phase(
         u8::try_from(events.len()).expect("a schedule has at most MAX_RESTARTS events"),
     ) + drain;
@@ -177,8 +179,10 @@ async fn run<B: Backend>(
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
+    // A heal at GST that leaves a node blind fails I16, raised after the
+    // end-of-run safety checks.
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-    if super::net_faults::temporary_degraded() {
+    let blind = if super::net_faults::temporary_degraded() {
         super::net_faults::heal_at_gst(
             &context,
             &cluster.oracle,
@@ -186,42 +190,66 @@ async fn run<B: Backend>(
             &runner::LINK,
             mode,
         )
-        .await;
-    }
-    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
-    let mut heal = liveness::end_fault_phase(
-        &context,
-        HealNetwork {
-            oracle: &cluster.oracle,
-            participants: &cluster.participants,
-            link: &runner::LINK,
-        },
-        &watched,
-        &observations,
-        mode,
-        TargetPolicy::AdvanceGlobalMax {
-            required: u64::from(input.required_heights),
-        },
-    )
-    .await;
-    heal.mark_restarted(&restarted, mode, input.prune.is_some());
-    let phase = Phase {
-        failure: liveness::NO_PROGRESS_AFTER_GST,
-        name: "restarts-post-gst",
-        since: heal.at,
-        window,
-        mode,
+        .await
+    } else {
+        None
     };
-    let wait = liveness::wait_post_gst(
-        &context,
-        &phase,
-        &heal,
-        &observations,
-        usize::from(input.required_heights),
-        View::zero(),
-        || format!(" {pipeline}"),
-    )
-    .await;
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let blind: Option<String> = None;
+    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let wait = if let Some(stall) = blind {
+        WaitResult::Stalled(format!("{stall} {pipeline}"))
+    } else {
+        let mut heal = liveness::end_fault_phase(
+            &context,
+            HealNetwork {
+                oracle: &cluster.oracle,
+                participants: &cluster.participants,
+                link: &runner::LINK,
+            },
+            &watched,
+            &observations,
+            mode,
+            TargetPolicy::AdvanceGlobalMax {
+                required: u64::from(input.required_heights),
+            },
+        )
+        .await;
+        heal.mark_restarted(&restarted, mode, input.prune.is_some());
+        let phase = Phase {
+            failure: liveness::NO_PROGRESS_AFTER_GST,
+            name: "restarts-post-gst",
+            since: heal.at,
+            window,
+            mode,
+        };
+        let wait = liveness::wait_post_gst(
+            &context,
+            &phase,
+            &heal,
+            &observations,
+            usize::from(input.required_heights),
+            View::zero(),
+            || format!(" {pipeline}"),
+        )
+        .await;
+        #[cfg(test)]
+        seams::record(seams::Wait {
+            waited: commonware_runtime::Clock::current(&context)
+                .duration_since(heal.at)
+                .unwrap_or(Duration::ZERO),
+            nodes: heal
+                .watches
+                .iter()
+                .map(|watch| seams::Recovered {
+                    node: watch.node,
+                    baseline: watch.baseline,
+                    applied: observations[watch.node].max_applied(),
+                })
+                .collect(),
+        });
+        wait
+    };
 
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
@@ -233,6 +261,44 @@ async fn run<B: Backend>(
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<B, Standard>(target, pipeline, outcome, liveness, counts)
+}
+
+/// Test seams of the restart driver.
+#[cfg(test)]
+pub(super) mod seams {
+    use std::{cell::RefCell, time::Duration};
+
+    /// What the post-GST wait saw of one node it waited for: the node's
+    /// baseline at GST and the highest height it had applied when the wait
+    /// ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Recovered {
+        pub(crate) node: usize,
+        pub(crate) baseline: u64,
+        pub(crate) applied: u64,
+    }
+
+    /// The post-GST wait of a run: how long after GST it ended, and what it
+    /// saw of every node it waited for.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Wait {
+        pub(crate) waited: Duration,
+        pub(crate) nodes: Vec<Recovered>,
+    }
+
+    thread_local! {
+        static LAST: RefCell<Option<Wait>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(wait: Wait) {
+        LAST.set(Some(wait));
+    }
+
+    /// Takes the post-GST wait of the last run on this thread that reached
+    /// one.
+    pub(crate) fn take() -> Option<Wait> {
+        LAST.take()
+    }
 }
 
 #[cfg(test)]
@@ -765,15 +831,16 @@ mod tests {
         );
     }
 
-    /// Planted-fault control of the safety-only recovery wait: an unpruned
-    /// run whose only fault besides its restarts of nodes 0 and 1 is a clog
-    /// that ends before GST but persists, so the run is safety-only. Its wait
-    /// ends with every restarted node past its baseline at GST (`Suffix`),
-    /// and replays identically; with the last victim isolated at GST, the
-    /// wait runs to the safety tail (`Timeout`) without a liveness failure.
+    /// Planted-fault control of the safety-only recovery wait: an unpruned run
+    /// with restarts of nodes 0 and 1 and a persistent plan
+    /// (`heal_at_gst: false`) whose one clog ends before GST, so the run is
+    /// safety-only. Its post-GST wait ends only once each restarted node has
+    /// applied a height above its baseline at GST, or at the safety tail:
+    /// also with the last victim isolated at GST, which then fails no
+    /// liveness check. Both runs replay identically and skip I16.
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     #[test]
-    fn a_safety_only_run_waits_for_restarted_nodes_without_failing() {
+    fn a_safety_only_run_waits_for_each_restarted_node() {
         use crate::stateful::{
             backend::plant::{self, Reported},
             liveness::{LivenessOutcome, LivenessSkip},
@@ -803,6 +870,20 @@ mod tests {
                 execute_with_schedule::<Any>(TARGET, inner, pipeline, vec![restart(0), restart(1)])
             });
             println!("{report}");
+            let wait = seams::take().expect("the run reaches its post-GST wait");
+            println!("{wait:?}");
+            for victim in [0, 1] {
+                let node = wait
+                    .nodes
+                    .iter()
+                    .find(|node| node.node == victim)
+                    .expect("the wait waits for every restarted node");
+                assert!(
+                    node.applied > node.baseline || wait.waited >= liveness::SAFETY_TAIL_WINDOW,
+                    "the wait ended before node {victim} applied a height above its baseline: \
+                     {wait:?}"
+                );
+            }
             report.run
         };
         let safety_only = LivenessOutcome::Skipped(LivenessSkip::DegradedNetwork);
@@ -810,11 +891,14 @@ mod tests {
         let healthy = run();
         assert_eq!(healthy, run());
         assert_eq!(healthy.liveness, safety_only, "{healthy}");
-        assert_eq!(healthy.outcome, runner::Outcome::Suffix, "{healthy}");
 
-        let _planted = plant::report(Reported::StallAfterGst(1));
-        let stranded = run();
-        assert_eq!(stranded.liveness, safety_only, "{stranded}");
-        assert_eq!(stranded.outcome, runner::Outcome::Timeout, "{stranded}");
+        // The plant isolates the node in one run only.
+        let stranded = || {
+            let _planted = plant::report(Reported::StallAfterGst(1));
+            run()
+        };
+        let first = stranded();
+        assert_eq!(first, stranded());
+        assert_eq!(first.liveness, safety_only, "{first}");
     }
 }

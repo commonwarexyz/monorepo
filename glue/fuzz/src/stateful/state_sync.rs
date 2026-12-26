@@ -100,12 +100,10 @@ fn execute_with_schedule(
     let mut restarted = liveness::prune_vulnerable(&events);
     restarted.insert(JOINER);
     let mode = liveness::classify_prune_mode(false, false, input.prune.is_some(), restarted.len());
-    let window = match mode {
-        HealMode::Progress => {
-            liveness::state_sync_post_gst_window(input.term_length, input.required_heights)
-        }
-        HealMode::SafetyOnly(_) => liveness::SAFETY_TAIL_WINDOW,
-    };
+    let window = liveness::phase_window(
+        mode,
+        liveness::state_sync_post_gst_window(input.term_length, input.required_heights),
+    );
     let latest_gst = liveness::LEAD_IN_TIMEOUT
         + JOINER_STAGE_FALLBACK
         + runner::MAX_RESTART_DOWNTIME

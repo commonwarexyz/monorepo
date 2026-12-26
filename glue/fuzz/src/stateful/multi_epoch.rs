@@ -32,7 +32,8 @@
 //! ([`liveness::classify_prune_mode`]): clogs and slow links that heal at GST
 //! are healed there ([`net_faults::heal_at_gst`]), persistent ones keep the
 //! run safety-only, and under pruning the never-crashed nodes are watched when
-//! at most one identity restarted. Every watched node below the last height of
+//! no clog or slow link is armed and at most one identity restarted, while a
+//! pruned run with any armed stays safety-only. Every watched node below the last height of
 //! epoch [`MAX_EPOCHS`] must then apply at least that target and one height
 //! past the highest any node applied before GST, capped at that last height,
 //! within the window of [`liveness::multi_epoch_post_gst_window`] for the
@@ -891,12 +892,15 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
         input.prune.is_some(),
         restarted.len(),
     );
-    // The longest post-GST window any run of this input waits: the one for the
-    // last height with a scheme.
-    let window = liveness::multi_epoch_post_gst_window(
-        input.term_length,
-        u8::try_from(input.ceiling_height()).expect("the ceiling height fits in u8"),
-        MAX_EPOCHS as u8,
+    // The longest post-GST window any run of this input waits: under
+    // Progress, the one for the last height with a scheme.
+    let window = liveness::phase_window(
+        mode,
+        liveness::multi_epoch_post_gst_window(
+            input.term_length,
+            u8::try_from(input.ceiling_height()).expect("the ceiling height fits in u8"),
+            MAX_EPOCHS as u8,
+        ),
     );
     let latest_gst =
         runner::latest_restart_phase(input.restarts) + net_faults::drain_bound(&runner::LINK);
@@ -970,8 +974,9 @@ async fn run(
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
     // Phase 2: heal barrier, then every watched node below the ceiling must
-    // apply the target height and make fresh progress.
-    if net_faults::temporary_degraded() {
+    // apply the target height and make fresh progress. A heal at GST that
+    // leaves a node blind fails I16, raised after the end-of-run safety checks.
+    let blind = if net_faults::temporary_degraded() {
         net_faults::heal_at_gst(
             &context,
             &cluster.oracle,
@@ -979,66 +984,86 @@ async fn run(
             &runner::LINK,
             mode,
         )
-        .await;
-    }
-    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
-    let mut heal = liveness::end_fault_phase(
-        &context,
-        HealNetwork {
-            oracle: &cluster.oracle,
-            participants: &cluster.participants,
-            link: &runner::LINK,
-        },
-        &watched,
-        &observations,
-        mode,
-        TargetPolicy::AdvanceGlobalMaxBelow {
-            required: target,
-            ceiling: input.ceiling_height(),
-        },
-    )
-    .await;
-    // A node at the ceiling has no watch, so only restarted nodes below it
-    // are marked.
-    heal.mark_restarted(&restarted, mode, input.prune.is_some());
-    let boundaries = input
-        .epocher()
-        .containing(Height::new(heal.target))
-        .map_or(MAX_EPOCHS, |info| info.epoch().get());
-    let window = liveness::multi_epoch_post_gst_window(
-        input.term_length,
-        u8::try_from(heal.target).expect("a post-GST target fits in u8"),
-        u8::try_from(boundaries).expect("an epoch fits in u8"),
-    );
-    let phase = Phase {
-        failure: liveness::NO_PROGRESS_AFTER_GST,
-        name: "multi-epoch-post-gst",
-        since: heal.at,
-        window,
-        mode,
+        .await
+    } else {
+        None
     };
-    let wait = liveness::wait_post_gst(
-        &context,
-        &phase,
-        &heal,
-        &observations,
-        usize::try_from(target).expect("a target height fits in usize"),
-        View::zero(),
-        || {
-            let entered: Vec<_> = epochs
-                .iter()
-                .map(|epochs| {
-                    epochs
-                        .entered()
-                        .into_iter()
-                        .map(|e| e.get())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            format!(" {pipeline} entered={entered:?}")
-        },
-    )
-    .await;
+    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    // The nodes waited for and not watched, which I18 does not cover.
+    let (wait, unwatched) = if let Some(stall) = blind {
+        (
+            WaitResult::Stalled(format!("{stall} {pipeline}")),
+            BTreeSet::new(),
+        )
+    } else {
+        let mut heal = liveness::end_fault_phase(
+            &context,
+            HealNetwork {
+                oracle: &cluster.oracle,
+                participants: &cluster.participants,
+                link: &runner::LINK,
+            },
+            &watched,
+            &observations,
+            mode,
+            TargetPolicy::AdvanceGlobalMaxBelow {
+                required: target,
+                ceiling: input.ceiling_height(),
+            },
+        )
+        .await;
+        // A node at the ceiling has no watch, so only restarted nodes below it
+        // are marked.
+        heal.mark_restarted(&restarted, mode, input.prune.is_some());
+        let boundaries = input
+            .epocher()
+            .containing(Height::new(heal.target))
+            .map_or(MAX_EPOCHS, |info| info.epoch().get());
+        let window = liveness::phase_window(
+            mode,
+            liveness::multi_epoch_post_gst_window(
+                input.term_length,
+                u8::try_from(heal.target).expect("a post-GST target fits in u8"),
+                u8::try_from(boundaries).expect("an epoch fits in u8"),
+            ),
+        );
+        let phase = Phase {
+            failure: liveness::NO_PROGRESS_AFTER_GST,
+            name: "multi-epoch-post-gst",
+            since: heal.at,
+            window,
+            mode,
+        };
+        let wait = liveness::wait_post_gst(
+            &context,
+            &phase,
+            &heal,
+            &observations,
+            usize::try_from(target).expect("a target height fits in usize"),
+            View::zero(),
+            || {
+                let entered: Vec<_> = epochs
+                    .iter()
+                    .map(|epochs| {
+                        epochs
+                            .entered()
+                            .into_iter()
+                            .map(|e| e.get())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                format!(" {pipeline} entered={entered:?}")
+            },
+        )
+        .await;
+        let unwatched: BTreeSet<usize> = heal
+            .watches
+            .iter()
+            .filter(|watch| watch.unwatched.is_some())
+            .map(|watch| watch.node)
+            .collect();
+        (wait, unwatched)
+    };
 
     // The end-of-run checks also cover the wait for epoch entries, of every
     // node but one waited for and not watched.
@@ -1046,12 +1071,7 @@ async fn run(
     let judged: Vec<(usize, &Epochs)> = epochs
         .iter()
         .enumerate()
-        .filter(|(engine, _)| {
-            !heal
-                .watches
-                .iter()
-                .any(|watch| watch.node == *engine && watch.unwatched.is_some())
-        })
+        .filter(|(engine, _)| !unwatched.contains(engine))
         .collect();
     if entries {
         let deadline = context.current() + ENTRY_WINDOW;
@@ -1216,8 +1236,8 @@ mod tests {
         types::{Round, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
-        clog::{Clog, ClogPlan, Dir},
-        slow::SlowPlan,
+        clog::{self, Clog, ClogPlan, Dir},
+        slow::{self, NODES, SlowPlan},
     };
     use commonware_cryptography::{Hasher as _, Sha256, certificate::Roster as _};
     use commonware_utils::non_empty;
@@ -1689,6 +1709,67 @@ mod tests {
             (victim + 1) % NUM_IDENTITIES as usize,
         ));
         let message = runner::failure(|| run_stateful_multi_epoch(connected(inner)));
+        assert!(
+            message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
+            "{message}"
+        );
+    }
+
+    /// Planted-fault control of the heal at GST on the multi-epoch target: an
+    /// unpruned run without restarts, whose GST comes before any clog opens,
+    /// with class-2 slow links and a clog that would hold everything node 1
+    /// sends or receives for the whole clog window, longer than the post-GST
+    /// window. Healing at GST, the clog never holds anything, every ordered
+    /// pair gets the baseline link exactly once after GST, and I16 is checked
+    /// with no node excluded; a node isolated after the heal fails I16.
+    /// Persisting past GST, the run skips I16 as `DegradedNetwork`.
+    #[test]
+    fn a_temporary_degraded_network_checks_i16() {
+        let faults = |heal_at_gst| {
+            let mut classes = [[2; NODES]; NODES];
+            for (node, row) in classes.iter_mut().enumerate() {
+                row[node] = 0;
+            }
+            NetFaults {
+                inner: input(2, 1, 1, 0, None, 9),
+                clogs: ClogPlan::new(vec![Clog {
+                    node: 1,
+                    dir: Dir::Both,
+                    start: Duration::ZERO,
+                    length: clog::CLOG_WINDOW,
+                }]),
+                slow: SlowPlan::new(classes),
+                heal_at_gst,
+            }
+        };
+
+        let temporary = faults(true);
+        let plan = temporary.slow.clone();
+        let healed = run_stateful_multi_epoch(temporary);
+        slow::check_log_healed(
+            &slow::log(),
+            &plan,
+            &slow::MARSHAL_CLASSES,
+            |_, _| runner::LINK,
+            |_, _| runner::LINK,
+        );
+        assert!(
+            matches!(
+                healed.faults.run.liveness,
+                liveness::LivenessOutcome::Checked { excluded: None, .. }
+            ),
+            "{healed}"
+        );
+
+        let persistent = run_stateful_multi_epoch(faults(false));
+        assert_eq!(
+            persistent.faults.run.liveness,
+            liveness::LivenessOutcome::Skipped(liveness::LivenessSkip::DegradedNetwork),
+            "{persistent}"
+        );
+
+        let _planted = plant::report(Reported::StallAfterGst(2));
+        let message = runner::failure(|| run_stateful_multi_epoch(faults(true)));
         assert!(
             message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
             "{message}"

@@ -4,8 +4,9 @@
 //! The faults are the consensus fuzzers' own, used as they are rather than
 //! copied (R16's one exception): a clog holds what one node sends or receives
 //! for a while and then delivers it in arrival order, at the receivers
-//! ([`clog`]); a slow plan gives every directed pair a speed class for the
-//! whole run and, on some pairs, short spells of extra latency ([`slow`]).
+//! ([`clog`]); a slow plan gives every directed pair a speed class, until GST
+//! on a run whose faults heal there and for the whole run otherwise, and, on
+//! some pairs, short spells of extra latency ([`slow`]).
 //! Neither changes what a message says, and neither touches the twins,
 //! rollback, or any other target: every hook here does nothing unless
 //! [`NetFaults::run`] armed a plan on this thread.
@@ -25,9 +26,10 @@
 //! The same slot decides whether the faults are temporary or persistent
 //! ([`NetFaults::heal_at_gst`]): three slots in four heal at GST, one in four
 //! keeps the links degraded past it, and the empty input heals. A temporary
-//! run heals at GST to the full loss-free mesh ([`heal_at_gst`]) and is held
-//! to post-GST liveness (I16) like an undegraded run; a persistent run stays
-//! safety-only under R8.
+//! run heals at GST to the full loss-free mesh ([`heal_at_gst`]); unpruned, it
+//! is then held to post-GST liveness (I16) like an undegraded run. A pruned
+//! run with any clog or slow link armed, and every persistent run, stay
+//! safety-only under R8 ([`liveness::classify_prune_mode`]).
 
 use super::{
     PublicKey,
@@ -430,17 +432,20 @@ pub(super) fn drain_bound(link: &Link) -> Duration {
 /// Under [`HealMode::Progress`] it then waits until every message sent
 /// before GST has crossed its link (the longest latency of
 /// [`slow::slowest`]) and every node has read what the network delivered to
-/// it ([`clog::drain`]), and fails with [`BLIND_AFTER_GST`] when a node has
-/// not within [`CLOG_DRAIN_BOUND`]; [`liveness::end_fault_phase`] then adds
-/// its processing allowance and reads the baselines. Under
-/// [`HealMode::SafetyOnly`] it does not wait.
+/// it ([`clog::drain`]); [`liveness::end_fault_phase`] then adds its
+/// processing allowance and reads the baselines. When a node has not read it
+/// within [`CLOG_DRAIN_BOUND`], no fresh baseline can be read, and it returns
+/// the I16 failure message, starting with [`BLIND_AFTER_GST`], for the caller
+/// to raise after its end-of-run safety checks ([`liveness::WaitResult::Stalled`]).
+/// Under [`HealMode::SafetyOnly`] it does not wait.
+#[must_use]
 pub(super) async fn heal_at_gst(
     context: &deterministic::Context,
     oracle: &Oracle<PublicKey, deterministic::Context>,
     participants: &[PublicKey],
     link: &Link,
     mode: HealMode,
-) {
+) -> Option<String> {
     slow::gst_to_heal().await;
     for sender in 0..participants.len() {
         for receiver in (0..participants.len()).filter(|receiver| *receiver != sender) {
@@ -451,17 +456,18 @@ pub(super) async fn heal_at_gst(
     }
     clog::release_all().await;
     if mode != HealMode::Progress {
-        return;
+        return None;
     }
     context
         .sleep(liveness::longest_latency(&slow::slowest(link)))
         .await;
-    if !clog::drain(context, participants, CLOG_DRAIN_BOUND).await {
-        panic!(
+    let drained = clog::drain(context, participants, CLOG_DRAIN_BOUND).await;
+    (!drained).then(|| {
+        format!(
             "{BLIND_AFTER_GST}: a node left messages delivered before the heal unread for \
              {CLOG_DRAIN_BOUND:?}"
-        );
-    }
+        )
+    })
 }
 
 /// The context of the clogs a network about to start will carry, when this
@@ -1003,18 +1009,20 @@ pub(super) mod tests {
 
     /// The deadline of a run makes room for its heal at GST only when its
     /// plans heal there: the in-flight time of its slowest link, the clog
-    /// drain bound and the processing allowance. A persistent run, a run
-    /// without plans and a run outside [`NetFaults::run`] add nothing.
+    /// drain bound and the processing allowance, with slow links or with
+    /// clogs only. A persistent run, a run without plans and a run outside
+    /// [`NetFaults::run`] add nothing.
     #[test]
     fn the_drain_bound_counts_only_a_heal_at_gst() {
         use crate::stateful::liveness::{LivenessOutcome, LivenessSkip};
 
         let plan = slow(3, vec![spell(0, 1, 100, 50, 2_000)]);
-        let bound = |plan: SlowPlan, heal_at_gst| {
+        let clogs = ClogPlan::new(vec![clog(2, Dir::Send, 0, 1_000)]);
+        let bound = |clogs: ClogPlan, plan: SlowPlan, heal_at_gst| {
             let mut bound = None;
             NetFaults {
                 inner: inner(DatabaseKind::Any, 2, 1, 3),
-                clogs: ClogPlan::default(),
+                clogs,
                 slow: plan,
                 heal_at_gst,
             }
@@ -1032,13 +1040,24 @@ pub(super) mod tests {
             });
             bound.unwrap()
         };
+        let allowance = |link: &Link| {
+            liveness::longest_latency(link) + CLOG_DRAIN_BOUND + liveness::PROCESSING_ALLOWANCE
+        };
         let slowest = slowest_delta(&plan).apply(&LINK);
         assert_eq!(
-            bound(plan.clone(), true),
-            liveness::longest_latency(&slowest) + CLOG_DRAIN_BOUND + liveness::PROCESSING_ALLOWANCE
+            bound(ClogPlan::default(), plan.clone(), true),
+            allowance(&slowest)
         );
-        assert_eq!(bound(plan, false), Duration::ZERO);
-        assert_eq!(bound(SlowPlan::default(), true), Duration::ZERO);
+        assert_eq!(
+            bound(clogs.clone(), SlowPlan::default(), true),
+            allowance(&LINK)
+        );
+        assert_eq!(bound(ClogPlan::default(), plan, false), Duration::ZERO);
+        assert_eq!(bound(clogs, SlowPlan::default(), false), Duration::ZERO);
+        assert_eq!(
+            bound(ClogPlan::default(), SlowPlan::default(), true),
+            Duration::ZERO
+        );
         assert_eq!(drain_bound(&LINK), Duration::ZERO);
     }
 
@@ -1143,14 +1162,16 @@ pub(super) mod tests {
         assert_eq!(run(input.clone()), run(input));
     }
 
-    /// An unpruned run with clogs and slow links on node 1, healing at GST
-    /// or persisting past it.
+    /// An unpruned run with slow links and a clog that holds everything node
+    /// 1 sends or receives for the whole clog window, longer than the run's
+    /// post-GST window, healing at GST or persisting past it.
     fn degraded(heal_at_gst: bool) -> StatefulDbRestartsClogFuzzInput {
         let mut base = inner(DatabaseKind::Any, 2, 1, 3);
         base.prune = None;
+        let held = u64::try_from(clog::CLOG_WINDOW.as_millis()).unwrap();
         NetFaults {
             inner: base,
-            clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, 2_000)]),
+            clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, held)]),
             slow: slow(2, vec![spell(1, 0, 100, 100, 1_000)]),
             heal_at_gst,
         }
@@ -1178,7 +1199,9 @@ pub(super) mod tests {
     /// Planted-fault control of I16 after a heal at GST: clogs and slow links
     /// that heal at GST leave an unpruned run held to I16 over all four
     /// nodes, and the same run with one node isolated after the heal fails
-    /// with `I16 violated`.
+    /// with `I16 violated`. Without the heal, node 1's clog would outlast the
+    /// post-GST window and fail I16; the heal gives every ordered pair the
+    /// baseline link exactly once after GST.
     #[test]
     fn a_temporary_degraded_network_checks_i16() {
         use crate::stateful::{
@@ -1186,7 +1209,16 @@ pub(super) mod tests {
             liveness::LivenessOutcome,
         };
 
-        let report = run_stateful_db_restarts_clog(degraded(true));
+        let input = degraded(true);
+        let plan = input.slow.clone();
+        let report = run_stateful_db_restarts_clog(input);
+        slow::check_log_healed(
+            &slow::log(),
+            &plan,
+            &slow::MARSHAL_CLASSES,
+            |_, _| LINK,
+            |_, _| LINK,
+        );
         assert!(
             matches!(
                 report.run.liveness,

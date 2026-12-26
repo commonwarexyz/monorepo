@@ -220,6 +220,16 @@ pub(super) const fn multi_epoch_post_gst_window(
         .saturating_add(epoch_transition_allowance(term_length).saturating_mul(boundaries as u32))
 }
 
+/// The Phase 2 window of a run in `mode`: `progress`, the target's post-GST
+/// recovery window, under [`HealMode::Progress`], and [`SAFETY_TAIL_WINDOW`]
+/// under [`HealMode::SafetyOnly`].
+pub(super) const fn phase_window(mode: HealMode, progress: Duration) -> Duration {
+    match mode {
+        HealMode::Progress => progress,
+        HealMode::SafetyOnly(_) => SAFETY_TAIL_WINDOW,
+    }
+}
+
 /// Deterministic runtime deadline covering `latest_gst`, `window`, and
 /// [`DEADLINE_MARGIN`], so any `I16 violated` panic fires before the runtime
 /// times out.
@@ -1051,6 +1061,30 @@ mod tests {
         assert_eq!(
             prune_vulnerable(&[event(1), event(3), event(1)]),
             BTreeSet::from([1, 3])
+        );
+    }
+
+    /// Phase 2 waits the target's post-GST window under progress and the
+    /// safety tail under either safety-only reason, also when the target's
+    /// window is longer.
+    #[test]
+    fn a_safety_only_phase_waits_the_safety_tail() {
+        for progress in [
+            Duration::ZERO,
+            post_gst_window(TermLength::ONE, 2),
+            multi_epoch_post_gst_window(TermLength::new(NZU32!(4)), 15, 4),
+        ] {
+            assert_eq!(phase_window(HealMode::Progress, progress), progress);
+            for reason in [LivenessSkip::PruneEnabled, LivenessSkip::DegradedNetwork] {
+                assert_eq!(
+                    phase_window(HealMode::SafetyOnly(reason), progress),
+                    SAFETY_TAIL_WINDOW
+                );
+            }
+        }
+        assert!(
+            multi_epoch_post_gst_window(TermLength::ONE, 2, 1) > SAFETY_TAIL_WINDOW,
+            "the shortest multi-epoch window is longer than the safety tail"
         );
     }
 
