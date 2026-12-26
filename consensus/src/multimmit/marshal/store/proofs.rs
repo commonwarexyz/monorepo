@@ -35,7 +35,10 @@ use commonware_codec::{
 use commonware_cryptography::Digest;
 use commonware_storage::{
     Context,
-    journal::segmented::{oversized::Record, value_cache::ValueCache},
+    journal::segmented::{
+        oversized::Record,
+        value_cache::{Capacity, ValueCache},
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -629,8 +632,8 @@ pub(crate) struct Config {
     pub(crate) buffers: Buffers,
     /// Decoding bounds for parts.
     pub(crate) codec: CodecConfig,
-    /// Most parts cached, or `None` to read every part from storage.
-    pub(crate) cached_proofs: Option<NonZeroUsize>,
+    /// Parts cached, or `None` to read every part from storage.
+    pub(crate) cached_proofs: Option<Capacity>,
     /// Parts in each segment. It is fixed when the store is created.
     pub(crate) segment_capacity: NonZeroU64,
     /// Most segments retained.
@@ -694,7 +697,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
                 prefix: config.prefix,
                 buffers: config.buffers,
                 codec: config.codec,
-                value_cache: config.cached_proofs.map(ValueCache::new),
+                value_cache: config.cached_proofs.map(ValueCache::bounded),
                 segment_capacity: config.segment_capacity,
                 max_segments: config.max_segments,
             },
