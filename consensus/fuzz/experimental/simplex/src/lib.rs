@@ -1548,16 +1548,20 @@ where
 }
 
 /// Waits until every task of `finalizers` has ended or the window of `phase`
-/// ends ([`progress::race`]), and returns whether the tasks ended; without a
-/// task it waits out the window. A wait under [`HealMode::SafetyOnly`] that
-/// misses aborts the tasks.
+/// ends ([`progress::race`]), and returns whether the tasks ended. Without a
+/// task nothing can miss: a wait under [`HealMode::SafetyOnly`] (a safety tail
+/// that waits for nothing, [`safety_tail`]) waits out the window and one under
+/// [`HealMode::Progress`] ends at once. A wait under [`HealMode::SafetyOnly`]
+/// that misses aborts the tasks.
 async fn race_finalizers(
     context: &deterministic::Context,
     phase: &Phase<'_>,
     finalizers: &mut Vec<Handle<()>>,
 ) -> bool {
     if finalizers.is_empty() {
-        context.sleep_until(phase.deadline()).await;
+        if phase.mode == HealMode::SafetyOnly {
+            context.sleep_until(phase.deadline()).await;
+        }
         return true;
     }
     let reached = progress::race(context, phase, async {
