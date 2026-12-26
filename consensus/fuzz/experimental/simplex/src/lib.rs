@@ -3960,8 +3960,8 @@ enum TwinsRole {
 /// progress: four nodes with one fault, single-view terms, no optimistic
 /// lookahead, no withheld block, every honest application certifying, liveness-safe
 /// knobs and heterogeneous settings, a handoff other than `Vote`, and a
-/// Disrupter strategy whose faults end after its fault rounds (`SmallScope`
-/// or `FutureScope`). After the prefix both halves address every participant
+/// Disrupter strategy that acts only on the fault views it samples
+/// (`SmallScope` or `FutureScope`). After the prefix both halves address every participant
 /// and the three honest validators form a quorum on loss-free links. A
 /// Disrupter without a fault bound keeps acting for the whole run and can slow
 /// the honest finalizations past the run's window without stopping them.
@@ -4056,7 +4056,8 @@ struct MockTwinsState<P: simplex::Simplex> {
     /// starts the pair at its release).
     honest_before: usize,
     twins_finished: bool,
-    /// When the run started: the progress window of a campaign counts from it.
+    /// When the run started: the progress window of a campaign, and of a
+    /// checked mutator run, counts from it.
     started: SystemTime,
 }
 
@@ -5044,9 +5045,11 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
 /// Unified twins driver. The two existing modes (TwinsMutator / TwinsCampaign)
 /// share scenario sampling, forwarders/routers, twin-half splitting, the
 /// primary engine, the honest validators, and the byzantine-aware invariants.
-/// Only the secondary half (Disrupter vs full engine) and the liveness wait
-/// shape (absolute view vs prefix-trailing count) differ; both are keyed on
-/// `role`. Liveness and state extraction run over honest reporters only;
+/// Only the secondary half (Disrupter vs full engine) and whether the
+/// liveness wait runs differ, both keyed on `role`: a campaign, and a mutator
+/// run that [`should_check_twins_mutator_liveness`] admits, count each honest
+/// node's finalizations past the prefix; every other mutator run checks safety
+/// only. Liveness and state extraction run over honest reporters only;
 /// signer-filtered vote/fault checks also observe twin reporters (Campaign
 /// halves and the retained Mutator primary).
 ///
@@ -5942,9 +5945,9 @@ mod tests {
         /// whose victim did not omit both kinds.
         pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
-        /// Holds the post-prefix progress of the Twins campaign runs on this
-        /// thread until this long after each run started, as a run whose honest
-        /// quorum finishes late.
+        /// Holds the post-prefix progress of the Twins campaign and checked
+        /// mutator runs on this thread until this long after each run started,
+        /// as a run whose honest quorum finishes late.
         pub(super) static POST_PREFIX_HOLD: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
         /// The node that omitted in the last run of
@@ -9045,7 +9048,7 @@ mod tests {
 
     /// A TwinsMutator input that checks its post-prefix progress: four nodes
     /// with one fault, single-view terms, no lookahead, a `Wait` handoff and a
-    /// Disrupter whose faults end after two rounds.
+    /// Disrupter that acts on two fault views within the first three views.
     fn checked_mutator_input() -> FuzzInput {
         FuzzInput {
             optimistic_views: ViewDelta::zero(),
