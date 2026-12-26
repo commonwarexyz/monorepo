@@ -1607,6 +1607,15 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                 self.prune(&context, last).await;
             }
             let (closed, digest, ack) = loop {
+                // A storage victim's orchestrator ends with its epoch's
+                // engine, so the storage oracle judges that engine's end.
+                let engine_ended = async {
+                    if self.storage_victim {
+                        let _ = (&mut engine).await;
+                    } else {
+                        futures::future::pending::<()>().await;
+                    }
+                };
                 select! {
                     delivery = self.boundaries.recv() => match delivery {
                         Some(delivery) => break delivery,
@@ -1616,6 +1625,7 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                     },
                     vote = self.vote_backup.recv() => self.hint(epoch, vote),
                     certificate = self.certificate_backup.recv() => self.hint(epoch, certificate),
+                    _ = engine_ended => return,
                 }
             };
             assert_eq!(
@@ -1931,9 +1941,9 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                         .start_honest(&mut oracle, &parent, idx, plan.ack_delay)
                         .await;
                     if let Some(faults) = &faults {
-                        faults.arm_live();
+                        faults.started(&context, tasks);
                     }
-                    victim_task = Some((task, tasks));
+                    victim_task = Some(task);
                 }
                 None => {
                     cluster
@@ -1963,7 +1973,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         let hold_to_gst = crash.is_some() || slow::slowed_run();
         let gst = context.current() + FAULT_PHASE;
         let mut restarts = Vec::new();
-        if let (Some(plan), Some((task, mut tasks))) = (crash, victim_task) {
+        if let (Some(plan), Some(task)) = (crash, victim_task) {
             let idx = plan.victim;
             let node = cluster.nodes[idx].clone();
             let deadline = context.current() + crash::MAX_START;
@@ -1987,7 +1997,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             #[cfg(test)]
             storage_io::seams::stray_panic(&context).await;
             if let Some(faults) = &faults {
-                faults.before_crash(&context, &mut tasks).await;
+                faults.before_crash(&context).await;
             }
             task.abort();
             let _ = task.await;
@@ -2027,29 +2037,27 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             #[cfg(test)]
             at_crash.plant(super::runner::seams::take_crash_plant());
             context.sleep(plan.down).await;
-            let at = node.application.delivered().len();
+            // Every incarnation that starts, also one that a storage plan
+            // stops again, continues the delivery log.
+            let mut incarnations = Vec::new();
+            let mut start = async |parent: &deterministic::Context| {
+                let at = node.application.delivered().len();
+                let (from, tasks) = cluster
+                    .start_honest(&mut oracle, parent, idx, Duration::ZERO)
+                    .await;
+                incarnations.push(Restart { at, from });
+                (from, tasks)
+            };
             let restarted = match faults.as_ref() {
                 Some(faults) if faults.down() => Restarted::Down,
-                Some(faults) => {
-                    faults
-                        .restart(&context, async |parent| {
-                            cluster
-                                .start_honest(&mut oracle, parent, idx, Duration::ZERO)
-                                .await
-                        })
-                        .await
-                }
+                Some(faults) => faults.restart(&context, start).await,
                 None => {
                     let (_task, parent) = node_task(&context).await;
-                    Restarted::Up(
-                        cluster
-                            .start_honest(&mut oracle, &parent, idx, Duration::ZERO)
-                            .await
-                            .0,
-                    )
+                    Restarted::Up(start(&parent).await.0)
                 }
             };
-            if let Restarted::Up(from) = restarted {
+            if let Restarted::Up(_) = restarted {
+                let from = incarnations[0].from;
                 if faults.as_ref().is_none_or(Faults::checks_restart) {
                     let mailbox = node
                         .mailbox
@@ -2060,11 +2068,13 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                         .check_retained(idx, from, &mailbox, || stores.floors(), &stack)
                         .await;
                 }
-                restarts.push((idx, vec![Restart { at, from }]));
                 fault_budget::healed(idx, Fault::Crashed);
             }
+            if !incarnations.is_empty() {
+                restarts.push((idx, incarnations));
+            }
             if let Some(faults) = &faults {
-                faults.check_stray_panic();
+                faults.check();
             }
         }
         // A flip that changed the victim's storage checks safety only.
@@ -2086,7 +2096,8 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
 
         let finish = async || {
             if let Some(faults) = &faults {
-                faults.check_stray_panic();
+                faults.settle().await;
+                faults.check();
             }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check_all_blocks(
@@ -2865,6 +2876,25 @@ mod tests {
                 assert_eq!(run(prune), run(prune), "prune={prune} plan={plan}");
             }
         }
+    }
+
+    /// A faulty restart whose victim passes its setup and stops later, on a
+    /// failure injected into a scan, starts again, and the run passes and
+    /// repeats.
+    #[test]
+    fn storage_io_multi_epoch_restart_that_stops_after_its_start_passes_and_repeats() {
+        use super::super::storage_io::seams;
+        let run = || {
+            seams::plant(seams::Plant::StopAfterSetup);
+            let outcome = crash::Crashed {
+                inner: input(2, 3, 2, false, vec![9; 16]),
+                crash: Some(boundary_crash()),
+            }
+            .run(run_multi_epoch::<Mock>);
+            (outcome.epochs, outcome.delivered, outcome.end)
+        };
+        let _forced = seams::force(seams::plans()[1]);
+        assert_eq!(run(), run());
     }
 
     /// A boundary crash of node 1 under pruning, after it delivered a few

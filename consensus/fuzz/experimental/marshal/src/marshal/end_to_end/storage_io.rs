@@ -13,12 +13,13 @@
 //! node runs on [`storage_io::wrap_context`]; only the victim's match.
 //!
 //! - An I/O error plan arms the controller once when the victim first starts
-//!   ([`Faults::arm_live`]): the first failure drawn at the plan's rate on its
-//!   operations is the only one. Before the crash the plan stops injecting,
-//!   and a failure already injected must stop the victim within
-//!   [`STOP_WINDOW`] ([`Faults::before_crash`]), or the run fails with
-//!   [`LIVE_FAILURE_SWALLOWED`]. The crash then aborts the victim, and it
-//!   restarts without faults.
+//!   ([`Faults::started`]): the first failure drawn at the plan's rate on its
+//!   operations is the only one, and it must stop the victim within
+//!   [`STOP_WINDOW`] of the poll that sees it, at most [`STOP_POLL`] after
+//!   the injection. The plan stops injecting at the crash, which waits for
+//!   that verdict and fails the run with [`LIVE_FAILURE_SWALLOWED`] on a late
+//!   or missing stop ([`Faults::before_crash`]). The crash then aborts the
+//!   victim, and it restarts without faults.
 //! - A restart plan makes the victim's restart faulty: the first open, read or
 //!   scan its draw hits fails. The part of the restart that runs in the
 //!   runner's task runs as a victim poll ([`storage_io::victim_poll`]), so the
@@ -31,8 +32,10 @@
 //!   in a voter journal keeps the victim down: a journal that recovers by
 //!   dropping synced votes would let it vote twice in a view, a second
 //!   faulty node in a cluster that tolerates one. Where a fallible reader of
-//!   the journal exists, its replay must then fail or return only records it
-//!   held before the flip ([`FLIP_DIVERGED`]). A flip in a Marshal partition
+//!   the journal exists (on every stack), its replay must then fail or return
+//!   the records it held before the flip as the journal recovers them: in
+//!   order, the flipped section a prefix of what it held, every other section
+//!   unchanged ([`FLIP_DIVERGED`]). A flip in a Marshal partition
 //!   restarts the victim on the corrupted storage, with every panic of its
 //!   tasks accepted for the rest of the run: it may stop at the restart or
 //!   later, when it reads the corruption, and then stays down. A run whose
@@ -43,11 +46,15 @@
 //!
 //! An injected failure, and the corruption of a flip, excuse a stop of the
 //! victim only: the controller's hook lets a victim task's panic unwind only
-//! after an injected failure reached its poll, or in a corrupted incarnation;
+//! after an injected failure that was not swallowed reached the victim in its
+//! incarnation, or in a corrupted incarnation, and lets any task's panic
+//! unwind that carries the exact error of such a failure in that incarnation;
 //! any other panic is stray and fails the run at its next check with
-//! [`STRAY_PANIC`]. A victim task that returns without such a panic fails it
-//! with [`UNEXPECTED_EXIT`]. The run checks for both before the crash, after
-//! the restart and at its end.
+//! [`STRAY_PANIC`]. A storage-owning task of the victim that ends without such
+//! a panic fails it with [`UNEXPECTED_EXIT`]. The run checks for both before
+//! the crash, after the restart and at its end ([`Faults::check`]), and the
+//! tasks of every incarnation are judged until it ends: the crash's, or the
+//! run's.
 
 use super::{crash, runner::node_task};
 use commonware_consensus_fuzz_core::{
@@ -61,12 +68,12 @@ use commonware_consensus_fuzz_core::{
 use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Supervisor as _, deterministic, reschedule,
 };
-use commonware_utils::FuzzRng;
+use commonware_utils::{FuzzRng, sync::Mutex};
 use futures::FutureExt as _;
 use rand::RngExt as _;
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -119,8 +126,8 @@ pub(crate) const STRAY_PANIC: &str = "MARSHAL-STORAGE-IO violated: stray panic";
 /// the hook accepted.
 pub(crate) const UNEXPECTED_EXIT: &str = "MARSHAL-STORAGE-IO violated: unexpected exit";
 
-/// The prefix of the failure of a flipped voter journal that replayed a
-/// record it did not hold.
+/// The prefix of the failure of a flipped voter journal whose replay is not
+/// one its recovery allows.
 pub(crate) const FLIP_DIVERGED: &str = "MARSHAL-STORAGE-IO violated: flip diverged";
 
 thread_local! {
@@ -182,10 +189,17 @@ pub(crate) fn armed() -> StorageIoPlan {
 pub(crate) const EPOCH_CACHE: &str = "-cache-cache-";
 
 /// The controller of a victim whose partitions are under `prefixes`, drawing
-/// from `tape`, with scans of its epoch-cache partitions exempt.
+/// from `tape`, with scans of its epoch-cache partitions exempt. After a
+/// failure reached the victim, every panic of its tasks is accepted until its
+/// incarnation ends: Marshal's archives and metadata cache a failed sync, and
+/// a later poll that reads it stops the victim. So is a panic of any task
+/// that carries the failure's exact error: the victim's Marshal application
+/// wrapper runs outside its storage stack and awaits the syncs of its writes.
 fn controller(prefixes: Vec<String>, tape: &[u8]) -> StorageFaultController {
     let controller = StorageFaultController::new_prefixes(prefixes, tape);
     controller.exempt(Ops::SCAN, EPOCH_CACHE);
+    controller.set_accept_after_delivery(true);
+    controller.set_accept_carried_failures(true);
     controller
 }
 
@@ -245,6 +259,12 @@ impl Tasks {
         }
     }
 
+    /// Adds the task of `handle`.
+    #[cfg(test)]
+    fn push(&mut self, handle: Handle<()>) {
+        self.handles.push(handle);
+    }
+
     /// Whether one of the tasks ended, by a panic or a return. Polls each once
     /// and never waits.
     fn finished(&mut self) -> bool {
@@ -286,8 +306,21 @@ pub(crate) struct Faults {
     controller: Arc<StorageFaultController>,
     victim: usize,
     journals: String,
+    #[cfg(test)]
+    marshal: String,
     flipped: Flipped,
     down: Arc<AtomicBool>,
+    /// The storage-owning tasks of the victim's running incarnation.
+    tasks: Arc<Mutex<Option<Tasks>>>,
+    /// Whether the victim stopped within [`STOP_WINDOW`] of the first live
+    /// failure injected into it, once the live watch decided.
+    live: Arc<Mutex<Option<bool>>>,
+    /// The live watch of an I/O error plan.
+    live_watch: Mutex<Option<Handle<()>>>,
+    /// The watch of a corrupted incarnation that came up.
+    corrupted_watch: Mutex<Option<Handle<()>>>,
+    /// The failure the watch of a corrupted incarnation found.
+    verdict: Arc<Mutex<Option<String>>>,
     _scope: storage_io::Scope,
 }
 
@@ -301,6 +334,8 @@ impl Faults {
             return None;
         }
         let journals = prefixes.last().cloned().expect("a victim has partitions");
+        #[cfg(test)]
+        let marshal = prefixes[0].clone();
         let controller = Arc::new(controller(prefixes, tape));
         let scope = storage_io::scope(controller.clone());
         Some(Self {
@@ -308,8 +343,15 @@ impl Faults {
             controller,
             victim,
             journals,
+            #[cfg(test)]
+            marshal,
             flipped: Flipped::Nothing,
             down: Arc::default(),
+            tasks: Arc::default(),
+            live: Arc::default(),
+            live_watch: Mutex::new(None),
+            corrupted_watch: Mutex::new(None),
+            verdict: Arc::default(),
             _scope: scope,
         })
     }
@@ -331,83 +373,112 @@ impl Faults {
         self.flipped == Flipped::Nothing
     }
 
-    /// Arms an I/O error plan once, after the victim's first start.
-    pub(crate) fn arm_live(&self) {
+    /// Takes the storage-owning `tasks` of the victim's first incarnation.
+    /// An I/O error plan arms once and watches the victim: once a failure
+    /// was injected, it must stop within [`STOP_WINDOW`] of the first poll
+    /// that sees the failure, at most [`STOP_POLL`] after it.
+    pub(crate) fn started(&self, context: &deterministic::Context, tasks: Tasks) {
+        *self.tasks.lock() = Some(tasks);
         if self.plan.mode != StorageIoMode::IoError {
             return;
         }
         self.controller.arm_once(self.plan.ops, self.plan.rate);
         #[cfg(test)]
-        if seams::take(seams::Plant::SwallowLive) {
-            self.controller.set_swallow(true);
-        }
+        self.plant_live(context);
         note(format!(
             "arm node={} {} on {:?}",
             self.victim,
             self.plan,
             self.controller.opened_partitions()
         ));
-    }
-
-    /// Whether the victim stopped in its current incarnation: the hook
-    /// accepted a panic of it, or one of its `tasks` ended.
-    fn stopped(&self, tasks: &mut Tasks) -> bool {
-        self.controller.accepted_panics() > 0 || tasks.finished()
-    }
-
-    /// Waits up to [`STOP_WINDOW`] for the victim to stop, and reports whether
-    /// it did.
-    async fn await_stop(&self, context: &deterministic::Context, tasks: &mut Tasks) -> bool {
-        let deadline = context.current() + STOP_WINDOW;
-        while !self.stopped(tasks) && context.current() < deadline {
-            context.sleep(STOP_POLL).await;
-        }
-        self.stopped(tasks)
+        let (controller, tasks, live) = (
+            self.controller.clone(),
+            self.tasks.clone(),
+            self.live.clone(),
+        );
+        let watch = context
+            .child("storage_io_live")
+            .spawn(move |context| async move {
+                while controller.injected() == 0 {
+                    context.sleep(STOP_POLL).await;
+                }
+                let deadline = context.current() + STOP_WINDOW;
+                loop {
+                    let stopped = stopped(&controller, &tasks);
+                    if stopped || context.current() >= deadline {
+                        *live.lock() = Some(stopped);
+                        return;
+                    }
+                    context.sleep(STOP_POLL).await;
+                }
+            });
+        *self.live_watch.lock() = Some(watch);
     }
 
     /// Prepares the victim's crash: the plan stops injecting, and a failure
-    /// already injected into the running victim must stop it within
-    /// [`STOP_WINDOW`]. Then judges its `tasks` ([`Self::judge`]).
-    pub(crate) async fn before_crash(&self, context: &deterministic::Context, tasks: &mut Tasks) {
+    /// injected into the running victim must have stopped it within
+    /// [`STOP_WINDOW`] ([`Self::started`]). Then judges the incarnation
+    /// ([`Self::check`]) and begins the next.
+    pub(crate) async fn before_crash(&self, context: &deterministic::Context) {
         self.controller.disarm();
         let injected = self.controller.injected();
         if injected > 0 {
-            let stopped = self.await_stop(context, tasks).await;
+            // The watch decides at most a poll and a window after the
+            // injection.
+            let stopped = loop {
+                if let Some(stopped) = *self.live.lock() {
+                    break stopped;
+                }
+                context.sleep(STOP_POLL).await;
+            };
             self.check_stray_panic();
             assert!(
                 stopped,
-                "{LIVE_FAILURE_SWALLOWED}: node{} kept running {STOP_WINDOW:?} after {injected} \
-                 injected failures of {}",
+                "{LIVE_FAILURE_SWALLOWED}: node{} did not stop within {STOP_WINDOW:?} of its \
+                 first injected failure, of {}",
                 self.victim,
                 self.controller.failed_ops(),
             );
         }
-        self.judge(tasks);
+        if let Some(watch) = self.live_watch.lock().take() {
+            watch.abort();
+        }
+        self.check();
         note(format!(
             "crash node={} injected={injected} accepted={}",
             self.victim,
             self.controller.accepted_panics()
         ));
+        *self.tasks.lock() = None;
         self.controller.set_swallow(false);
         self.controller.begin_incarnation();
     }
 
-    /// Fails the run on a stray panic ([`Self::check_stray_panic`]), and on
-    /// an end of one of `tasks` without a panic the hook accepted in this
-    /// incarnation.
-    fn judge(&self, tasks: &mut Tasks) {
+    /// Fails the run on a stray panic ([`Self::check_stray_panic`]), on a
+    /// failure the watch of a corrupted incarnation found, and on an end of a
+    /// task of the victim's running incarnation without a panic the hook
+    /// accepted in it.
+    pub(crate) fn check(&self) {
         self.check_stray_panic();
-        if tasks.finished() && self.controller.accepted_panics() == 0 {
-            panic!(
-                "{UNEXPECTED_EXIT}: a task of node{} ended without a storage failure",
-                self.victim
-            );
+        if let Some(verdict) = self.verdict.lock().take() {
+            panic!("{verdict}");
+        }
+        if let Some(tasks) = self.tasks.lock().as_mut() {
+            self.judge(tasks);
+        }
+    }
+
+    /// Fails the run on an end of one of `tasks` without a panic the hook
+    /// accepted in this incarnation.
+    fn judge(&self, tasks: &mut Tasks) {
+        if let Some(verdict) = exit_verdict(&self.controller, tasks, self.victim) {
+            panic!("{verdict}");
         }
     }
 
     /// Fails the run on a panic the controller's hook did not let unwind
     /// ([`storage_io::take_stray_panic`]).
-    pub(crate) fn check_stray_panic(&self) {
+    fn check_stray_panic(&self) {
         if let Some(stray) = storage_io::take_stray_panic() {
             panic!("{STRAY_PANIC}: {stray}");
         }
@@ -417,8 +488,7 @@ impl Faults {
     /// crashed victim opened, once its tasks were aborted; nothing for another
     /// plan. A flip in a voter journal is judged by `read`, the fallible
     /// replay of a voter journal partition in a numbered read, when it has
-    /// one for that partition: the replay must fail or return only records
-    /// the journal held before the flip.
+    /// one for that partition ([`judge_replay`]).
     pub(crate) async fn flip<R>(&mut self, context: &deterministic::Context, read: R) -> Flipped
     where
         R: AsyncFn(&str, u64) -> Option<Result<Vec<JournalRecord>, String>>,
@@ -462,14 +532,17 @@ impl Faults {
         };
         let mut outcome = String::from("unread");
         if let Some(held) = before.get(&partition) {
+            let section = <[u8; 8]>::try_from(flip.name.as_slice())
+                .map(u64::from_be_bytes)
+                .expect("a voter journal blob is named by its section");
             let replay = read(&partition, 2)
                 .await
                 .expect("the journal was read before");
-            outcome = judge_replay(held, replay).unwrap_or_else(|(section, offset)| {
+            outcome = judge_replay(held, section, replay).unwrap_or_else(|divergence| {
                 panic!(
-                    "{FLIP_DIVERGED}: node{}, partition {partition}, blob {:02x?}, flipped \
-                     offset {} mask {:#04x}: record at section {section} offset {offset}",
-                    self.victim, flip.name, flip.offset, flip.mask,
+                    "{FLIP_DIVERGED}: node{}, partition {partition}, section {section}, flipped \
+                     offset {} mask {:#04x}: {divergence}",
+                    self.victim, flip.offset, flip.mask,
                 )
             });
         }
@@ -489,12 +562,13 @@ impl Faults {
 
     /// Restarts the crashed victim with `start`, which builds it under the
     /// context it is given and returns what the runner keeps of it, with its
-    /// storage-owning tasks. A restart plan makes the first start faulty and,
-    /// once the victim stopped, aborts it and starts it again without faults;
-    /// a flip in a Marshal partition starts it on the corrupted storage, and
-    /// a victim that stops there is aborted and stays down. Any other restart
-    /// starts it once. Call it after [`Self::flip`]; never for a victim that
-    /// is down.
+    /// storage-owning tasks; the tasks of the incarnation that runs on are
+    /// judged at every later [`Self::check`]. A restart plan makes the first
+    /// start faulty and, once the victim stopped, aborts it and starts it
+    /// again without faults; a flip in a Marshal partition starts it on the
+    /// corrupted storage, and a victim that stops there is aborted and stays
+    /// down. Any other restart starts it once. Call it after [`Self::flip`];
+    /// never for a victim that is down.
     pub(crate) async fn restart<T>(
         &self,
         context: &deterministic::Context,
@@ -502,20 +576,34 @@ impl Faults {
     ) -> Restarted<T> {
         match (self.plan.mode, self.flipped) {
             (StorageIoMode::IoErrorOnRestart, _) => {
-                self.controller.arm_once(RESTART_OPS, self.plan.rate);
+                #[cfg(test)]
+                let after_setup = seams::take(seams::Plant::StopAfterSetup);
+                #[cfg(not(test))]
+                let after_setup = false;
+                if !after_setup {
+                    self.controller.arm_once(RESTART_OPS, self.plan.rate);
+                }
                 #[cfg(test)]
                 if seams::take(seams::Plant::SwallowRestart) {
                     self.controller.set_swallow(true);
                 }
                 let (node, parent) = node_task(context).await;
                 let mut started = start_victim(start(&parent)).await;
-                let stopped = match &mut started {
-                    None => true,
-                    Some((_, tasks)) => self.await_stop(context, tasks).await,
-                };
+                #[cfg(test)]
+                if after_setup && started.is_some() {
+                    self.plant_stop(&parent, true);
+                }
+                if let Some((_, tasks)) = &mut started {
+                    self.await_stop(context, tasks).await;
+                }
                 self.controller.disarm();
                 self.controller.set_swallow(false);
+                // A failure injected at the end of the window stops the victim
+                // within this poll.
                 context.sleep(STOP_POLL).await;
+                let stopped = started
+                    .as_mut()
+                    .is_none_or(|(_, tasks)| self.stopped_now(tasks));
                 self.check_stray_panic();
                 let injected = self.controller.injected();
                 note(format!(
@@ -524,9 +612,8 @@ impl Faults {
                     self.controller.failed_ops(),
                 ));
                 if injected == 0 {
-                    let (value, mut tasks) = started.expect("a start without a failure returns");
-                    self.judge(&mut tasks);
-                    return Restarted::Up(value);
+                    let (value, tasks) = started.expect("a start without a failure returns");
+                    return self.run_on(&parent, value, tasks);
                 }
                 assert!(
                     stopped,
@@ -540,7 +627,8 @@ impl Faults {
                 abort(node).await;
                 self.controller.begin_incarnation();
                 let (_node, parent) = node_task(context).await;
-                Restarted::Up(start(&parent).await.0)
+                let (value, tasks) = start(&parent).await;
+                self.run_on(&parent, value, tasks)
             }
             (_, Flipped::Marshal) => {
                 self.controller.set_accept_victim_panics(true);
@@ -551,20 +639,52 @@ impl Faults {
                     self.stays_down(node, "start").await;
                     return Restarted::Down;
                 };
+                #[cfg(test)]
+                if seams::take(seams::Plant::StopInWindow) {
+                    self.plant_stop(&parent, false);
+                }
                 if self.await_stop(context, &mut tasks).await {
                     self.check_stray_panic();
                     self.stays_down(node, "window").await;
                     return Restarted::Down;
                 }
                 note(format!("corrupted node={} up", self.victim));
+                let restarted = self.run_on(&parent, value, tasks);
                 self.watch(context, node);
-                Restarted::Up(value)
+                restarted
             }
             _ => {
                 let (_node, parent) = node_task(context).await;
-                Restarted::Up(start(&parent).await.0)
+                let (value, tasks) = start(&parent).await;
+                self.run_on(&parent, value, tasks)
             }
         }
+    }
+
+    /// Keeps `tasks` as the victim's running incarnation under `parent`,
+    /// which runs on with `value`.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn run_on<T>(&self, parent: &deterministic::Context, value: T, tasks: Tasks) -> Restarted<T> {
+        #[cfg(test)]
+        let tasks = seams::late_exit(parent, tasks);
+        *self.tasks.lock() = Some(tasks);
+        Restarted::Up(value)
+    }
+
+    /// Waits up to [`STOP_WINDOW`] for the victim to stop, and reports whether
+    /// it did.
+    async fn await_stop(&self, context: &deterministic::Context, tasks: &mut Tasks) -> bool {
+        let deadline = context.current() + STOP_WINDOW;
+        while !self.stopped_now(tasks) && context.current() < deadline {
+            context.sleep(STOP_POLL).await;
+        }
+        self.stopped_now(tasks)
+    }
+
+    /// Whether the victim stopped in its current incarnation: the hook
+    /// accepted a panic of it, or one of its `tasks` ended.
+    fn stopped_now(&self, tasks: &mut Tasks) -> bool {
+        self.controller.accepted_panics() > 0 || tasks.finished()
     }
 
     /// Aborts the victim's `node` after it stopped at `at` on its corrupted
@@ -579,19 +699,53 @@ impl Faults {
         abort(node).await;
     }
 
-    /// Aborts the victim's `node` once it stops on its corrupted storage
-    /// later in the run; it then stays down.
+    /// Watches the corrupted incarnation of the victim under `node`: once it
+    /// stops on its storage, aborts it, and it stays down; a task of it that
+    /// ends without a stop leaves its failure for the next [`Self::check`].
     fn watch(&self, context: &deterministic::Context, node: Handle<()>) {
-        let (controller, down) = (self.controller.clone(), self.down.clone());
-        context
+        let (controller, tasks, down, verdict, victim) = (
+            self.controller.clone(),
+            self.tasks.clone(),
+            self.down.clone(),
+            self.verdict.clone(),
+            self.victim,
+        );
+        let watch = context
             .child("storage_io_watch")
             .spawn(move |context| async move {
-                while controller.accepted_panics() == 0 {
+                loop {
+                    if controller.accepted_panics() > 0 {
+                        *tasks.lock() = None;
+                        down.store(true, Ordering::Relaxed);
+                        abort(node).await;
+                        return;
+                    }
+                    if let Some(found) = tasks
+                        .lock()
+                        .as_mut()
+                        .and_then(|tasks| exit_verdict(&controller, tasks, victim))
+                    {
+                        *verdict.lock() = Some(found);
+                        return;
+                    }
                     context.sleep(STOP_POLL).await;
                 }
-                down.store(true, Ordering::Relaxed);
-                abort(node).await;
             });
+        *self.corrupted_watch.lock() = Some(watch);
+    }
+
+    /// Settles the watch of a corrupted incarnation before the run's end
+    /// checks read [`Self::down`]: a victim that stopped is aborted and down,
+    /// and one that did not stays up unwatched.
+    pub(crate) async fn settle(&self) {
+        let Some(watch) = self.corrupted_watch.lock().take() else {
+            return;
+        };
+        if self.controller.accepted_panics() > 0 {
+            let _ = watch.await;
+        } else {
+            watch.abort();
+        }
     }
 
     /// Moves a run whose flip changed a blob to safety only: its budget, when
@@ -603,27 +757,126 @@ impl Faults {
             fault_budget::enter(Phase::SafetyOnly);
         }
     }
+
+    /// Plants a stop of the restarted victim under `parent` half a window
+    /// after it started: on a failure injected into a scan of its Marshal
+    /// storage when `inject` is set, else on its corrupted storage.
+    #[cfg(test)]
+    fn plant_stop(&self, parent: &deterministic::Context, inject: bool) {
+        use commonware_runtime::Storage as _;
+        let controller = self.controller.clone();
+        let marshal = self.marshal.clone();
+        storage_io::wrap_context(parent.child("planted_stop"), &self.marshal).spawn(
+            move |context| async move {
+                context.sleep(STOP_WINDOW / 2).await;
+                if inject {
+                    controller.arm_once(Ops::SCAN, 100);
+                    context.scan(&marshal).await.expect("a planted scan");
+                }
+                panic!("a planted stop of the victim");
+            },
+        );
+    }
+
+    /// Plants a live failure the victim swallows, for [`seams::Plant::SwallowLive`],
+    /// and one it stops on late, for [`seams::Plant::LateLiveStop`].
+    #[cfg(test)]
+    fn plant_live(&self, context: &deterministic::Context) {
+        let late = seams::take(seams::Plant::LateLiveStop);
+        if !(seams::take(seams::Plant::SwallowLive) || late) {
+            return;
+        }
+        self.controller.set_swallow(true);
+        if late {
+            let controller = self.controller.clone();
+            storage_io::wrap_context(context.child("late_stop"), &self.marshal).spawn(
+                move |context| async move {
+                    while controller.injected() == 0 {
+                        context.sleep(STOP_POLL).await;
+                    }
+                    context.sleep(STOP_WINDOW + STOP_WINDOW / 2).await;
+                    controller.set_accept_victim_panics(true);
+                    panic!("a planted late stop of the victim");
+                },
+            );
+        }
+    }
 }
 
-/// Judges the replay of a flipped voter journal that held `held` before the
-/// flip: a failed replay, or one of records it held, each at most once, is
-/// the outcome to log; a replayed record it did not hold is returned as its
-/// section and offset.
+/// Whether the victim stopped: the hook accepted a panic of it, or one of the
+/// tasks of its running incarnation ended.
+fn stopped(controller: &StorageFaultController, tasks: &Mutex<Option<Tasks>>) -> bool {
+    controller.accepted_panics() > 0 || tasks.lock().as_mut().is_some_and(Tasks::finished)
+}
+
+/// The failure of an end of one of `tasks`, of node `victim`, without a panic
+/// the hook accepted in this incarnation.
+fn exit_verdict(
+    controller: &StorageFaultController,
+    tasks: &mut Tasks,
+    victim: usize,
+) -> Option<String> {
+    (tasks.finished() && controller.accepted_panics() == 0).then(|| {
+        format!("{UNEXPECTED_EXIT}: a task of node{victim} ended without a storage failure")
+    })
+}
+
+/// Judges the replay of a flipped voter journal whose section `flipped` the
+/// flip changed, and which held `held` before the flip. A failed replay
+/// passes. A replay that returns records passes only as the journal recovers:
+/// in the order of `held`, the flipped section a prefix of what it held
+/// (empty for a flip in its first page), and every other section as it held
+/// it. Returns the outcome to log, or the divergence.
 fn judge_replay(
     held: &[JournalRecord],
+    flipped: u64,
     replay: Result<Vec<JournalRecord>, String>,
-) -> Result<String, (u64, u64)> {
+) -> Result<String, String> {
     let after = match replay {
         Err(error) => return Ok(format!("rejected({error})")),
         Ok(after) => after,
     };
-    // Each replayed record takes its match out, so a replay that repeats a
-    // record diverges too.
-    let mut unmatched: BTreeSet<_> = held.iter().collect();
-    match after.iter().find(|record| !unmatched.remove(record)) {
-        Some((section, offset, _)) => Err((*section, *offset)),
-        None => Ok(format!("kept({} of {})", after.len(), held.len())),
+    if let Some(pair) = after
+        .windows(2)
+        .find(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
+    {
+        return Err(format!(
+            "the record at section {} offset {} replays after section {} offset {}",
+            pair[1].0, pair[1].1, pair[0].0, pair[0].1
+        ));
     }
+    let by_section = |records: &[JournalRecord]| {
+        let mut sections: BTreeMap<u64, Vec<JournalRecord>> = BTreeMap::new();
+        for record in records {
+            sections.entry(record.0).or_default().push(record.clone());
+        }
+        sections
+    };
+    let (kept, replayed) = (by_section(held), by_section(&after));
+    if let Some(section) = replayed.keys().find(|section| !kept.contains_key(section)) {
+        return Err(format!("section {section} was not held"));
+    }
+    for (section, records) in &kept {
+        let again = replayed.get(section).map_or(&[][..], Vec::as_slice);
+        let legal = if *section == flipped {
+            records.starts_with(again)
+        } else {
+            records.as_slice() == again
+        };
+        if !legal {
+            return Err(format!(
+                "section {section} replays {} records that are not {} of the {} it held",
+                again.len(),
+                if *section == flipped {
+                    "a prefix"
+                } else {
+                    "all"
+                },
+                records.len()
+            ));
+        }
+    }
+    Ok(format!("kept({} of {})", after.len(), held.len()))
 }
 
 /// Awaits `start`, the part of a victim's start that runs in the caller's
@@ -663,8 +916,20 @@ pub(crate) mod seams {
     pub(crate) enum Plant {
         /// The victim swallows every live failure.
         SwallowLive,
+        /// The victim swallows every live failure and stops half a window
+        /// after the window of the first.
+        LateLiveStop,
+        /// A storage-owning task of the restarted victim returns a window
+        /// after the restart.
+        LateExit,
         /// The victim swallows every failure of its faulty restart.
         SwallowRestart,
+        /// The faulty restart's setup passes, and the victim stops on a
+        /// failure injected half a window later.
+        StopAfterSetup,
+        /// A victim restarted on a flipped Marshal blob stops half a window
+        /// after it started.
+        StopInWindow,
         /// The flip draws its blob from the voter journals only.
         FlipJournal,
         /// A task outside the victim panics before the crash.
@@ -724,6 +989,17 @@ pub(crate) mod seams {
         })
     }
 
+    /// `tasks`, with a task under `parent` that returns [`STOP_WINDOW`] after
+    /// it starts when [`Plant::LateExit`] is planted.
+    pub(super) fn late_exit(parent: &deterministic::Context, mut tasks: Tasks) -> Tasks {
+        if take(Plant::LateExit) {
+            tasks.push(parent.child("late_exit").spawn(|context| async move {
+                context.sleep(STOP_WINDOW).await;
+            }));
+        }
+        tasks
+    }
+
     /// Spawns a task outside the victim that panics, when
     /// [`Plant::StrayPanic`] is planted.
     pub(crate) async fn stray_panic(context: &deterministic::Context) {
@@ -744,6 +1020,7 @@ pub(crate) mod seams {
 mod tests {
     use super::*;
     use commonware_runtime::{Error, Runner as _, Storage as _};
+    use std::collections::BTreeSet;
 
     /// The plan of `raw_bytes` with a crash.
     fn drawn(raw_bytes: &[u8]) -> StorageIoPlan {
@@ -817,33 +1094,73 @@ mod tests {
         assert_eq!(armed(), StorageIoPlan::OFF);
     }
 
-    /// A replay that fails, or returns records the journal held, each at most
-    /// once, passes; a new record or a repeated one diverges.
+    /// A replay that fails passes, and so does one the journal's recovery
+    /// allows: the flipped section truncated to a prefix, an earlier one
+    /// included, and every other section as held. A reordered replay, a gap
+    /// inside a section, a dropped record of an unflipped section, a changed
+    /// record and a section that was not held diverge.
     #[test]
-    fn a_flipped_journal_replays_only_records_it_held() {
-        let record = |section, offset| (section, offset, vec![section as u8]);
-        let held = [record(0, 0), record(0, 8), record(1, 0)];
+    fn a_flipped_journal_replays_only_what_its_recovery_allows() {
+        let record = |section: u64, offset| (section, offset, vec![section as u8]);
+        let held = [
+            record(0, 0),
+            record(0, 8),
+            record(0, 16),
+            record(1, 0),
+            record(1, 8),
+        ];
+        let judge = |flipped, after: Vec<JournalRecord>| judge_replay(&held, flipped, Ok(after));
         assert_eq!(
-            judge_replay(&held, Err("checksum".into())),
+            judge_replay(&held, 0, Err("checksum".into())),
             Ok("rejected(checksum)".into())
         );
+        assert_eq!(judge(1, held.to_vec()), Ok("kept(5 of 5)".into()));
+        // A flip in the first page of the earlier section keeps none of it,
+        // and the later section replays whole.
         assert_eq!(
-            judge_replay(&held, Ok(Vec::new())),
-            Ok("kept(0 of 3)".into())
+            judge(0, vec![record(1, 0), record(1, 8)]),
+            Ok("kept(2 of 5)".into())
         );
         assert_eq!(
-            judge_replay(&held, Ok(vec![record(1, 0), record(0, 0)])),
-            Ok("kept(2 of 3)".into())
+            judge(0, vec![record(0, 0), record(1, 0), record(1, 8)]),
+            Ok("kept(3 of 5)".into())
         );
-        assert_eq!(
-            judge_replay(&held, Ok(vec![record(0, 0), record(2, 0)])),
-            Err((2, 0))
-        );
-        assert_eq!(
-            judge_replay(&held, Ok(vec![record(0, 8), record(0, 8)])),
-            Err((0, 8))
-        );
-        assert_eq!(judge_replay(&held, Ok(vec![(0, 0, vec![9])])), Err((0, 0)));
+        assert_eq!(judge(1, held[..4].to_vec()), Ok("kept(4 of 5)".into()));
+        for (name, flipped, after) in [
+            (
+                "reordered",
+                0,
+                vec![record(1, 0), record(0, 0), record(1, 8)],
+            ),
+            (
+                "repeated",
+                0,
+                vec![record(0, 0), record(0, 0), record(1, 0), record(1, 8)],
+            ),
+            (
+                "gap inside the flipped section",
+                0,
+                vec![record(0, 0), record(0, 16), record(1, 0), record(1, 8)],
+            ),
+            ("unflipped section dropped", 0, vec![record(0, 0)]),
+            (
+                "unflipped section truncated",
+                1,
+                vec![record(0, 0), record(1, 0), record(1, 8)],
+            ),
+            (
+                "changed record",
+                1,
+                vec![record(0, 0), record(0, 8), (0, 16, vec![9]), record(1, 0)],
+            ),
+            (
+                "section not held",
+                1,
+                [held.to_vec(), vec![record(2, 0)]].concat(),
+            ),
+        ] {
+            assert!(judge(flipped, after).is_err(), "{name}");
+        }
     }
 
     /// Every plan's controller fails scans of the victim's partitions but

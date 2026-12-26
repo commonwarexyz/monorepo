@@ -56,7 +56,8 @@ pub(crate) fn record_marshal_twins_modes(input: &MarshalTwinsInput) {
 
 /// Records the plans armed on this thread: a size plan with a fuzzed size,
 /// clogs, slow links, a crash, a channel cut, heterogeneous settings, slow
-/// verification, a gray failure and a rollback.
+/// verification, a gray failure, a rollback and a storage fault plan, and
+/// whether that plan flips a bit.
 pub(crate) fn record_armed_faults() {
     use labels::fault;
     if sizes::current() != sizes::Sizes::default() {
@@ -183,5 +184,32 @@ mod tests {
         assert!(labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
         drop(forced);
         assert!(!labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
+    }
+
+    /// Every storage fault plan armed on the thread records its label, and a
+    /// bit flip plan records the flip label too; without a plan neither.
+    #[test]
+    fn the_storage_labels_follow_the_armed_plan() {
+        use labels::fault::{STORAGE_IO_ACTIVE, STORAGE_IO_BITFLIP};
+        let recorded = labels_of(record_armed_faults);
+        assert!(!recorded.contains(STORAGE_IO_ACTIVE), "{recorded:?}");
+        assert!(!recorded.contains(STORAGE_IO_BITFLIP), "{recorded:?}");
+        for plan in storage_io::seams::plans() {
+            let _forced = storage_io::seams::force(plan);
+            let recorded = crash::Crashed {
+                inner: (),
+                crash: crash::Crash::draw(&[1; 16]),
+            }
+            .run(|()| {
+                let _armed = storage_io::arm(&[]);
+                labels_of(record_armed_faults)
+            });
+            assert!(recorded.contains(STORAGE_IO_ACTIVE), "{plan}: {recorded:?}");
+            assert_eq!(
+                recorded.contains(STORAGE_IO_BITFLIP),
+                plan.mode == StorageIoMode::Bitflip,
+                "{plan}: {recorded:?}"
+            );
+        }
     }
 }

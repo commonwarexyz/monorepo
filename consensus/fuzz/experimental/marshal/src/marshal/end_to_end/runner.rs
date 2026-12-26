@@ -150,7 +150,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     sizes, slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
-    try_journaled_votes,
+    try_journaled_votes, try_journaled_votes_with_digest,
     utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
 };
@@ -811,6 +811,28 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
             finalizations,
         }
     }
+}
+
+/// Records the `incarnations` that node `idx` started after its crash in
+/// `restarts`, the first continuing its delivery log where the crash left it.
+pub(super) fn record_restarts(
+    #[cfg_attr(not(test), allow(unused_variables))] context: &deterministic::Context,
+    idx: usize,
+    incarnations: Vec<Restart>,
+    restarts: &mut Vec<(usize, Vec<Restart>)>,
+) {
+    if incarnations.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    for restart in &incarnations {
+        seams::push(seams::Event::Restarted(
+            context.current().epoch(),
+            idx,
+            *restart,
+        ));
+    }
+    restarts.push((idx, incarnations));
 }
 
 /// Applies a planted [`seams::CrashPlant::UnjournaledVote`] to what a crash victim
@@ -1586,7 +1608,7 @@ where
                     )
                     .await;
                     if let Some(faults) = &faults {
-                        faults.arm_live();
+                        faults.started(&context, tasks);
                     }
                     crashed = Some((
                         node,
@@ -1594,7 +1616,6 @@ where
                         header_mismatch,
                         mailbox,
                         reported,
-                        tasks,
                     ));
                     application
                 }
@@ -1642,10 +1663,8 @@ where
         // recorded as a restart. A rollback takes its steps around the crash of
         // its leader instead (see [`Schedule`]).
         let mut restarts = Vec::new();
-        if let (
-            Some(schedule),
-            Some((node, application, header_mismatch, mailbox, reported, mut tasks)),
-        ) = (schedule.as_mut(), crashed)
+        if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
+            (schedule.as_mut(), crashed)
         {
             let idx = schedule.victim();
             schedule.lead_in(&context, &application).await;
@@ -1665,7 +1684,7 @@ where
             #[cfg(test)]
             storage_io::seams::stray_panic(&context).await;
             if let Some(faults) = &faults {
-                faults.before_crash(&context, &mut tasks).await;
+                faults.before_crash(&context).await;
             }
             node.abort();
             let _ = node.await;
@@ -1709,8 +1728,11 @@ where
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
-            let at = application.delivered().len();
+            // Every incarnation that starts, also one that a storage plan
+            // stops again, continues the delivery log.
+            let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
+                let at = application.delivered().len();
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
@@ -1726,6 +1748,7 @@ where
                     None,
                 )
                 .await;
+                incarnations.push(Restart { at, from });
                 ((from, mailbox), tasks)
             };
             let restarted = match faults.as_ref() {
@@ -1736,22 +1759,18 @@ where
                     Restarted::Up(start(&parent).await.0)
                 }
             };
-            if let Restarted::Up((from, mailbox)) = restarted {
+            if let Restarted::Up((_, mailbox)) = restarted {
                 if faults.as_ref().is_none_or(Faults::checks_restart) {
-                    crashed.check(idx, from, &mailbox, &stack_label).await;
+                    crashed
+                        .check(idx, incarnations[0].from, &mailbox, &stack_label)
+                        .await;
                 }
                 drop(mailbox);
-                #[cfg(test)]
-                seams::push(seams::Event::Restarted(
-                    context.current().epoch(),
-                    idx,
-                    Restart { at, from },
-                ));
-                restarts.push((idx, vec![Restart { at, from }]));
                 fault_budget::healed(idx, Fault::Crashed);
             }
+            record_restarts(&context, idx, incarnations, &mut restarts);
             if let Some(faults) = &faults {
-                faults.check_stray_panic();
+                faults.check();
             }
             schedule
                 .heal(&context, &oracle, &honest_apps, &stack_label)
@@ -1785,7 +1804,8 @@ where
             #[cfg(test)]
             seams::push(seams::Event::CheckAllBlocks);
             if let Some(faults) = &faults {
-                faults.check_stray_panic();
+                faults.settle().await;
+                faults.check();
             }
 
             workload.check_end();
@@ -2957,7 +2977,7 @@ where
                         )
                         .await;
                         if let Some(faults) = &faults {
-                            faults.arm_live();
+                            faults.started(&context, tasks);
                         }
                         crashed = Some((
                             node,
@@ -2965,7 +2985,6 @@ where
                             header_mismatch,
                             mailbox,
                             reported,
-                            tasks,
                         ));
                         (application, shards)
                     }
@@ -3063,10 +3082,8 @@ where
             crash.is_some(),
             slow::slowed_run(),
         );
-        if let (
-            Some(schedule),
-            Some((node, application, header_mismatch, mailbox, reported, mut tasks)),
-        ) = (schedule.as_mut(), crashed)
+        if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
+            (schedule.as_mut(), crashed)
         {
             let idx = schedule.victim();
             schedule.lead_in(&context, &application).await;
@@ -3091,7 +3108,7 @@ where
             #[cfg(test)]
             storage_io::seams::stray_panic(&context).await;
             if let Some(faults) = &faults {
-                faults.before_crash(&context, &mut tasks).await;
+                faults.before_crash(&context).await;
             }
             let crashed_at = context.current();
             node.abort();
@@ -3113,9 +3130,23 @@ where
             check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
             if let Some(faults) = faults.as_mut() {
-                // The voter journal of the coding stack carries commitments,
-                // which no fallible reader replays.
-                faults.flip(&context, async |_, _| None).await;
+                let journal = storage_io::coding_journal(&participants[idx]);
+                faults
+                    .flip(&context, async |partition, read| {
+                        if partition != journal {
+                            return None;
+                        }
+                        let records =
+                            try_journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
+                                context.child("storage_io"),
+                                &schemes[idx],
+                                partition,
+                                read,
+                            )
+                            .await;
+                        Some(records.map_err(|error| format!("{error:?}")))
+                    })
+                    .await;
             }
             crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
@@ -3123,8 +3154,11 @@ where
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
-            let at = application.delivered().len();
+            // Every incarnation that starts, also one that a storage plan
+            // stops again, continues the delivery log.
+            let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
+                let at = application.delivered().len();
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
@@ -3140,6 +3174,7 @@ where
                     None,
                 )
                 .await;
+                incarnations.push(Restart { at, from });
                 ((shards, from, mailbox), tasks)
             };
             let restarted = match faults.as_ref() {
@@ -3150,26 +3185,22 @@ where
                     Restarted::Up(start(&parent).await.0)
                 }
             };
-            if let Restarted::Up((shards, from, mailbox)) = restarted {
+            if let Restarted::Up((shards, _, mailbox)) = restarted {
                 if faults.as_ref().is_none_or(Faults::checks_restart) {
-                    crashed.check(idx, from, &mailbox, &stack_label).await;
+                    crashed
+                        .check(idx, incarnations[0].from, &mailbox, &stack_label)
+                        .await;
                 }
                 drop(mailbox);
                 // The new shard engine starts with an empty cache, so RB-2 judges it
                 // only on votes logged from now on.
                 let first_vote = leader_log.lock().finalized.len();
                 held.lock().install(idx, shards, first_vote);
-                #[cfg(test)]
-                seams::push(seams::Event::Restarted(
-                    context.current().epoch(),
-                    idx,
-                    Restart { at, from },
-                ));
-                restarts.push((idx, vec![Restart { at, from }]));
                 fault_budget::healed(idx, Fault::Crashed);
             }
+            record_restarts(&context, idx, incarnations, &mut restarts);
             if let Some(faults) = &faults {
-                faults.check_stray_panic();
+                faults.check();
             }
             schedule
                 .heal(&context, &oracle, &honest_apps, &stack_label)
@@ -3201,7 +3232,8 @@ where
         // The end-of-run checks of every branch below.
         let finish = async |honest_apps: Vec<(usize, Application<CodingB<P>>)>| {
             if let Some(faults) = &faults {
-                faults.check_stray_panic();
+                faults.settle().await;
+                faults.check();
             }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check_all_blocks(
@@ -4787,6 +4819,26 @@ mod tests {
         storage_run(2, input, crash, super::storage_io::seams::plans()[0]);
     }
 
+    /// A victim that stops later than a window after its first live failure,
+    /// still before the crash, fails the run.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: live failure swallowed")]
+    fn storage_io_rejects_a_late_live_stop() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::LateLiveStop);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
+    /// A storage-owning task of the restarted victim that returns later in
+    /// the run fails it.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: unexpected exit")]
+    fn storage_io_rejects_a_late_exit_of_the_restarted_victim() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::LateExit);
+        storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+    }
+
     /// A victim that swallows its injected restart failure fails the run.
     #[test]
     #[should_panic(expected = "MARSHAL-STORAGE-IO violated: restart failure swallowed")]
@@ -4796,11 +4848,12 @@ mod tests {
         storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
     }
 
-    /// A bit flip run of the standard stack whose flip draws from the victim's
-    /// voter journals, crashed at the latest lead-in, passes and repeats.
+    /// A bit flip run of the standard and the coding stack whose flip draws
+    /// from the victim's voter journals, crashed at the latest lead-in, passes
+    /// and repeats.
     #[test]
     fn storage_io_journal_flip_runs_pass_and_repeat() {
-        let run = || {
+        let run = |stack| {
             let (input, _) = storage_case();
             let crash = crash(
                 crash::MAX_START,
@@ -4808,9 +4861,47 @@ mod tests {
                 Duration::from_secs(2),
             );
             super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipJournal);
-            storage_run(0, input, crash, super::storage_io::seams::plans()[2])
+            storage_run(stack, input, crash, super::storage_io::seams::plans()[2])
         };
-        assert_eq!(run(), run());
+        for stack in [0, 2] {
+            assert_eq!(run(stack), run(stack), "stack={stack}");
+        }
+    }
+
+    /// A faulty restart whose victim passes its setup, replays the deliveries
+    /// a slow application left unacknowledged, and stops later on a failure
+    /// injected into a scan, starts again; a restart on a flipped Marshal blob
+    /// whose victim stops inside the window stays down. Both runs pass and
+    /// repeat, on the standard and the coding stack.
+    #[test]
+    fn storage_io_restarts_that_stop_after_their_start_pass_and_repeat() {
+        // A slow application leaves deliveries for the restart to replay.
+        let _sizes = sizes::force(sizes::Sizes::default());
+        let run = |stack, plant, plan| {
+            let crash = Crash {
+                ack_delay: Duration::from_secs(1),
+                ..crash(
+                    Duration::from_secs(3),
+                    Duration::ZERO,
+                    Duration::from_secs(1),
+                )
+            };
+            super::storage_io::seams::plant(plant);
+            storage_run(stack, smoke_input(vec![0], 3), crash, plan)
+        };
+        let plans = super::storage_io::seams::plans();
+        for stack in [0, 2] {
+            for (plant, plan) in [
+                (super::storage_io::seams::Plant::StopAfterSetup, plans[1]),
+                (super::storage_io::seams::Plant::StopInWindow, plans[2]),
+            ] {
+                assert_eq!(
+                    run(stack, plant, plan),
+                    run(stack, plant, plan),
+                    "stack={stack} {plant:?}"
+                );
+            }
+        }
     }
 
     /// A panic outside the victim fails a run with a storage plan.
