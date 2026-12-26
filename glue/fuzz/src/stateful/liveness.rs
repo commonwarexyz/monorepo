@@ -1026,9 +1026,7 @@ mod tests {
                     for vulnerable in 0..=NUM_NODES {
                         let expected = if net_persistent {
                             HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
-                        } else if prune_enabled && net_any {
-                            HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
-                        } else if prune_enabled && vulnerable > 1 {
+                        } else if prune_enabled && (net_any || vulnerable > 1) {
                             HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
                         } else {
                             HealMode::Progress
