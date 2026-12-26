@@ -2311,7 +2311,9 @@ impl crate::Runner for Runner {
         // Start the resident storage thread before any worker can queue a
         // private futex wait on a ring. On kernels without fix 3eff68bce255,
         // creating the first thread installs the private futex hash, leaving
-        // any earlier ring wait in the global hash where wakes miss it.
+        // any earlier ring wait in the global hash where wakes miss it. Linux
+        // 7.4, 7.3.2 and 7.2.14 have the fix. This order stops mattering once
+        // the runtime requires a kernel with it.
         let storage = Storage::new(StorageConfig {
             storage_directory: self.cfg.storage_directory.clone(),
             blob_layouts: self.cfg.storage_blob_layouts.clone(),
