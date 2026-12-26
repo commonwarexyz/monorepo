@@ -205,6 +205,12 @@ produces, and on whether a block verifies.
     `state_sync` for the joiner, to apply one height above its baseline at GST, at most
     `SAFETY_TAIL_WINDOW` (15 s) after GST, so the end-of-run checks see its state after the
     restart. Missing it fails nothing.
+  - On `restarts_db` and `restarts_db_clog`, the victim of the storage fault plan (§7.2) takes
+    over one event of the restart schedule before the mode is decided, so it is prune-vulnerable
+    as every restarted identity is. When the plan flipped a bit of the victim's storage, the
+    victim is left out of I16 from GST and out of the safety-only wait for restarted nodes, and
+    the other three, a quorum, are watched; every end-of-run check still covers all four nodes'
+    records.
 
   `stateful_cert_mock_multi_epoch` (§7.8) is all-correct as well and asserts I16 over its
   watched nodes under `HealMode::Progress`, with `TargetPolicy::AdvanceGlobalMaxBelow` in place
@@ -267,17 +273,20 @@ produces, and on whether a block verifies.
   For the recovery targets (`restarts`, `restarts_db`, `restarts_db_clog`, `rollback_db`, and
   `state_sync`), the Phase-2 post-GST window and the deterministic runtime deadline are fixed
   deterministic functions of the decoded liveness mode, `term_length`, `required_heights`,
-  `restarts` (for the restart and state-sync targets), and the rollback plan's crash, stage delay,
-  and downtime (for `rollback_db`), independent of database adapter, capped by a fixed per-target
-  maximum derived from the stack timers:
+  `restarts` (for the restart and state-sync targets), whether a storage fault plan is armed (for
+  `restarts_db` and `restarts_db_clog`), and the rollback plan's crash, stage delay, and downtime
+  (for `rollback_db`), independent of database adapter, capped by a fixed per-target maximum
+  derived from the stack timers:
   - Twins targets: fixed `RUN_TIMEOUT` (30 s).
   - `restarts`, `restarts_db`, `restarts_db_clog`: post-GST window at most 35.25 s (15 s in
-    `SafetyOnly`); runtime deadline at most 125.25 s on `restarts` and `restarts_db`
-    (worst-case 3 restarts, each charged the longest downtime of §7.2: 30 s Phase 1 + 35.25 s
-    window + 60 s `DEADLINE_MARGIN`), and at most 141.50 s on `restarts_db_clog`, whose latest
-    GST also counts the heal at GST of R28 (`net_faults::drain_bound`, at most 16.25 s: 6.15 s
-    for the slowest link, 5.31 s latency plus 14 times 60 ms jitter, + 10 s `CLOG_DRAIN_BOUND`
-    + 100 ms `PROCESSING_ALLOWANCE`).
+    `SafetyOnly`); runtime deadline at most 125.25 s on `restarts` (worst-case 3 restarts, each
+    charged the longest downtime of §7.2: 30 s Phase 1 + 35.25 s window + 60 s
+    `DEADLINE_MARGIN`), at most 132.27 s on `restarts_db`, whose latest GST also counts an armed
+    storage fault plan (`storage_io::STORAGE_IO_EXTRA`, 7.02 s: 1 s `STOP_WINDOW` + 20 ms of
+    polls + the 3 s longest downtime + the 3 s restart wait), and at most 148.52 s on
+    `restarts_db_clog`, whose latest GST counts the same plan and the heal at GST of R28
+    (`net_faults::drain_bound`, at most 16.25 s: 6.15 s for the slowest link, 5.31 s latency plus
+    14 times 60 ms jitter, + 10 s `CLOG_DRAIN_BOUND` + 100 ms `PROCESSING_ALLOWANCE`).
   - `rollback_db`: post-GST window at most 37.25 s (including up to 2.0 s rollback term tail);
     runtime deadline at most 123.20 s (worst-case crashing rollback: 25.95 s Phase 1 + 37.25 s
     window + 60 s `DEADLINE_MARGIN`).
@@ -303,7 +312,8 @@ produces, and on whether a block verifies.
   uses the consensus fuzzers' clogs and slow links from `commonware-consensus-fuzz-core` as they
   are, through an optional dependency that only its feature enables. The multi-epoch target
   (§7.8) uses the same clogs and slow links through the same dependency, which its own feature
-  also enables. Every other target builds without it.
+  also enables. Every other target builds without it. The storage faults of §7.2 are the
+  feature's own and do not use it.
 - **R17 — Non-blocking peer policy.** Simulated networks carrying adversarial traffic MUST set
   `disconnect_on_block` to `false` so blocking one peer does not prevent the harness from continuing
   to explore later faulty messages.
@@ -575,6 +585,10 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   progress gate.
 - `trace_oracle.rs` — the forbidden processor events of I17, the scoped collector that gathers
   each all-correct run's `WARN` and `ERROR` events, and their exact-match check.
+- `storage_io.rs` — the storage faults of §7.2: the plan and its decoding, the controller and the
+  storage wrapper that fail the victim's storage, the panic hook that tells the victim's stops
+  from stray panics, the bit flip in a closed blob, and the driver that arms the plan and judges
+  every engine's end.
 - `invariants.rs` — the checks in §8.
 
 ### 5.2 Fuzz targets
@@ -751,10 +765,33 @@ byte 6.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
+5. **Storage faults (database-adapter target).** Each run draws a storage fault plan from two
+   bytes of its tape's own stream (`storage_io`); the empty input and the restart target have
+   none. The plan picks one of the four identities as its victim and one event of the restart
+   schedule, whose victim it takes over. Its faults hit every partition named by the victim's
+   prefix, alone or followed by a dash: the Simplex voter journal, the marshal archives and
+   metadata, the startup plan, the Stateful actor's metadata and the database's partitions. Half
+   of the plans are off, a quarter fail the victim's storage operations of one of eight classes,
+   an eighth flip one bit, and an eighth fail its opens, reads and scans at a restart:
+   - **I/O error.** From the event on, the first operation of the class that the plan's draw
+     at its rate (5 to 100 percent) hits fails. The victim's engine MUST stop within 1 s through
+     a panic of the task that received the failure; it then restarts on its durable storage.
+   - **Failure at a restart.** The victim's restart at the event fails the first open, read or
+     scan the draw hits, and its engine MUST stop within 1 s; it then restarts without faults.
+   - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
+     closed blobs flips, so recovery cannot take it for a torn tail. After a flip in the voter
+     journal the victim stays down for the rest of the run. After any other flip the victim
+     restarts, and a panic of any of its tasks is accepted from then to the end of the run; a
+     victim that stops on one stays down. On a run with a flip, I16 watches the other three nodes
+     (R8).
+
+   A panic of any other task, a failure the victim survives, and any other end of an engine
+   fail the run. GST ends the plan's failures. The plan is printed beside the input and in the
+   restart record of a failing run; an off plan leaves the run unchanged.
 
 Input: the restart target reads `RunBaseExt`, `RestartsExt` and `PruneExt`, a 4-byte prefix with
 the tape from byte 4; the database-adapter target puts `DatabaseExt` first, a 5-byte prefix with
-the tape from byte 5.
+the tape from byte 5, and draws its storage fault plan from the tape without adding a byte.
 
 ### 7.3 Probe target
 
@@ -964,7 +1001,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    non-empty clog or slow plan persists past GST, Phase 2 runs in
    `HealMode::SafetyOnly(DegradedNetwork)`: a stalled run is not a liveness failure. A run whose
    plans heal at GST runs Phase 2 as §7.2 does, except that a pruned one is safety-only
-   (`PruneEnabled`). When both plans are empty, the run behaves identically to the
+   (`PruneEnabled`). The storage fault plan of §7.2 is drawn and applied as on the
+   database-adapter target. When both plans are empty, the run behaves identically to the
    database-adapter target on the same input.
 4. **Report.** The run's report, plus the messages the clogs held and the links the slow plan
    changed (class links and spell links).
@@ -1644,6 +1682,14 @@ reference implementation and may change without amending this document.
   enforce R12's bound of one correct identity down at a time rather than relying on the schedule to
   respect it. In the rollback target the leader's restart is the run's only one, and the
   harness asserts that no identity was restarted before it.
+- **Storage faults.** A storage fault plan MUST come from the input tape and MUST hit the storage
+  of one identity only, matched by its partition prefix. Every failure it injects MUST stop the
+  victim's engine through a panic of the task that received it; a failure the victim survives,
+  a panic of any other task and an end of any other engine fail the run, because a storage
+  failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
+  non-final page of a closed blob, so recovery may not truncate it. A victim whose voter journal
+  flipped is never restarted. The storage wrapper sits in every target's engine stack and does
+  nothing unless the run armed a plan on its thread.
 - **Whole-runtime crashes.** In the whole-cluster torn-crash target the runtime crash replaces
   R12's bound of one identity down at a time. A crash plan MUST be armed before its runtime's
   engines start, and no context, task handle, channel, or waker of a crashed runtime may reach the
