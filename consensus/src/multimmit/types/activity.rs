@@ -166,6 +166,9 @@ pub enum Activity<S: Scheme, D: Digest> {
     /// Local signatures and certificates are reported only after the journal covers the
     /// signatures they can expose. A producer's locally assembled DA certificate also waits for
     /// its durable record.
+    ///
+    /// A producer does not report the DA votes it collects from peers. It checks their signatures
+    /// only when it assembles their certificate, which it reports.
     ProtocolAccepted {
         /// Stable identifier for the canonical artifact.
         artifact_id: ArtifactId<D>,

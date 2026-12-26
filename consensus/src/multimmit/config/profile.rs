@@ -217,6 +217,9 @@ pub struct Tuning {
     /// ceiling of twice the view timeout, and should cover the deployment's message and scheduling
     /// delays. `None` takes five view timeouts, and disables early timeouts only when that product
     /// overflows.
+    ///
+    /// Any message that decodes counts as activity, so early timeouts cover leaders that crashed or
+    /// disconnected. They do not shorten the views of a faulty leader that keeps sending.
     pub skip_timeout: Option<Duration>,
     /// The least time a view this node leads runs before it proposes.
     ///
@@ -969,8 +972,9 @@ mod tests {
                     (PathLimits::new(0, 0).with_pipeline_window(8).unwrap(), true),
                 ] {
                     let base = protocol_with_limits(participants, limits);
-                    let parameters =
-                        Arc::unwrap_or_clone(Arc::clone(base.parameters())).with_payments(payments);
+                    let parameters = Arc::unwrap_or_clone(Arc::clone(base.parameters()))
+                        .with_payments(payments)
+                        .unwrap();
                     let protocol =
                         Protocol::from_parameters(Arc::new(parameters), base.genesis().clone())
                             .unwrap();

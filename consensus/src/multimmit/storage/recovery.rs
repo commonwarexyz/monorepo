@@ -100,7 +100,7 @@ pub enum OpenError {
     /// The durable signing-authority marker could not be read or written.
     #[error("signing authority storage failed: {0}")]
     Authority(#[from] commonware_storage::metadata::Error),
-    /// The configuration is invalid, and no storage was touched.
+    /// The configuration is invalid. Its static checks run before any storage is touched.
     #[error("invalid configuration: {0}")]
     Config(#[from] ConfigError),
     /// The safety journal failed to open, replay, or prune.
@@ -118,8 +118,10 @@ pub enum OpenError {
     /// The recovered machine holds staged or unacknowledged state, so it has no checkpoint cut.
     #[error("recovered machine has no acknowledged checkpoint cut")]
     NoCheckpointCut,
-    /// An artifact the recovered machine retains failed verification.
-    #[error("recovered machine contains an invalid artifact")]
+    /// An artifact the recovered machine retains failed verification, the partition's signing
+    /// authority belongs to another signer or protocol, or the sealed import a returning validator
+    /// needs is missing or wrong.
+    #[error("recovered artifact, signing authority, or sealed import is invalid")]
     InvalidArtifact,
     /// The application did not verify a payload the recovered machine depends on.
     #[error("application recovery verification did not succeed for a recovered payload")]

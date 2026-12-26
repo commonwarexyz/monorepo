@@ -3,12 +3,15 @@
 use crate::types::Participant;
 use std::time::{Duration, SystemTime};
 
-/// Last admitted observation from each committee peer.
+/// When each committee peer last sent a message that decodes.
+///
+/// Any such message counts, even one the core rejects. The early timeout therefore covers leaders
+/// that crashed or disconnected. A faulty leader keeps its full timeout by sending anything valid.
 ///
 /// A view timer fires immediately for a leader that has been silent for the activity window,
 /// unless too few peers are active to judge silence.
 pub(crate) struct PeerActivity {
-    /// Last admitted observation per participant. It starts empty after a restart.
+    /// Last decoded message per participant. It starts empty after a restart.
     last: Vec<Option<SystemTime>>,
     /// This replica. It always counts as active.
     local: Option<Participant>,
@@ -34,7 +37,7 @@ impl PeerActivity {
         }
     }
 
-    /// Records an admitted observation from `participant` at `now`.
+    /// Records a decoded message from `participant` at `now`.
     pub(crate) fn observe(&mut self, participant: Participant, now: SystemTime) {
         if Some(participant) != self.local {
             self.last[usize::from(participant)] = Some(now);

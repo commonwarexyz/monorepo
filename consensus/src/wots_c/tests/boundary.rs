@@ -53,6 +53,7 @@ pub(super) fn protocol<V: Variant>(epoch: u64, payments: bool) -> EpochProtocol<
         .as_ref()
         .clone()
         .with_payments(payments)
+        .unwrap()
         .with_closing_view::<Suite<V>, Digest>(NZU64!(5))
         .unwrap();
     EpochProtocol::from_parameters(Arc::new(parameters), base.genesis().clone()).unwrap()
