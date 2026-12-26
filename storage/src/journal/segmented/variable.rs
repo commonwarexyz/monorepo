@@ -589,7 +589,7 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
             && end < blob.size()
         {
             end = end.min(
-                blob.recoverable_prefix_len_at_most(0, end, replay_buffer, ReadOptions::default())
+                blob.recoverable_prefix_len_at_most(0, end, replay_buffer, ReadOptions::DONT_CACHE)
                     .await?,
             );
         }
@@ -597,7 +597,7 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
         // Replay the retained bytes to find the last complete frame.
         journal.manager = journal.manager.truncate_pending(section, end).await?;
         let mut recovery = journal
-            .recover(replay_buffer, ReadOptions::default())
+            .recover(replay_buffer, ReadOptions::DONT_CACHE)
             .await?;
         while let Some(item) = recovery.next().await {
             item?;
@@ -1337,7 +1337,8 @@ mod tests {
                         )
                         .await;
 
-                        // Bounded initialization must read independently of the discarded suffix.
+                        // Bounded initialization must read independently of the discarded suffix, and
+                        // without retaining what it reads in the OS page cache.
                         let cfg = Config {
                             partition,
                             page_cache: CacheRef::new(NZU16!(72), NZUsize!(4)),
@@ -1353,7 +1354,13 @@ mod tests {
                                 .unwrap();
                         let retained = if source_section == 0 { cap } else { 0 };
                         assert_eq!(journal.size(0).unwrap(), retained);
-                        counts.push(recordings.snapshot().reads.len());
+                        let reads = recordings.snapshot().reads;
+                        assert!(
+                            reads
+                                .iter()
+                                .all(|read| read.contains(ReadOptions::DONT_CACHE))
+                        );
+                        counts.push(reads.len());
 
                         // Appending after the cap must not reconnect any discarded frames.
                         (journal, _, _) = journal.append(0, &999).await.unwrap();

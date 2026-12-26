@@ -108,7 +108,7 @@ mod tests {
     use crate::journal::Error as JournalError;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
-        Metrics as _, Runner, Supervisor as _, deterministic, mocks::RecordingContext,
+        Metrics as _, ReadOptions, Runner, Supervisor as _, deterministic, mocks::RecordingContext,
         telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize};
@@ -375,8 +375,8 @@ mod tests {
             }
 
             // The 150 logical bytes occupy three pages. Writer construction reads the tail page,
-            // then one replay prefetch validates all three pages.
-            assert_eq!(recordings.snapshot().reads.len(), 2);
+            // then one replay prefetch validates all three pages. Both skip the OS page cache.
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE; 2]);
         });
     }
 

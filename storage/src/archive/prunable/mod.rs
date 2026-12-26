@@ -2954,6 +2954,29 @@ mod tests {
         });
     }
 
+    /// Reopening scans the key journal without retaining its pages in the OS page cache.
+    #[test_traced]
+    fn test_reopen_scans_keys_outside_os_page_cache() {
+        deterministic::Runner::default().start(|context| async move {
+            // One section's keys span several pages, so reading its last page does not cover them.
+            let config = || test_config("reopen-options", NZU64!(256), EightCap);
+            let mut archive = SectionArchive::init(context.child("seed"), config())
+                .await
+                .unwrap();
+            for index in 0..256 {
+                archive = archive.put(index, U64::new(index), &index).await.unwrap();
+            }
+            drop(archive.sync().await.unwrap());
+
+            let (recorded, recordings) = RecordingContext::new(context.child("reopen"));
+            let archive = SectionArchive::init(recorded, config()).await.unwrap();
+            assert_eq!(archive.ranges().collect::<Vec<_>>(), [(0, 255)]);
+            let snapshot = recordings.snapshot();
+            assert!(!snapshot.batches.is_empty());
+            assert!(!snapshot.os_cached.contains(&config().key_partition));
+        });
+    }
+
     /// A partly pruned section with no marker can retire without delaying the next receipt.
     #[rstest]
     #[case::in_order([0, 3])]

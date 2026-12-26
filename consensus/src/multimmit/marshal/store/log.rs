@@ -151,7 +151,7 @@ impl<E: Context, C: Clone + Send + Sync + 'static> Opener<E, C> {
             self.context,
             self.config,
             self.markers,
-            ReadOptions::default(),
+            ReadOptions::DONT_CACHE,
         )
         .await?;
         let mut rows = Vec::new();
