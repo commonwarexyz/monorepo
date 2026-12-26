@@ -969,7 +969,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// repeated after a restart.
     fn next_run_extension(&self) -> Option<Change<S, H::Digest>> {
         let state = &self.durable.state;
-        let previous = state.proposal_anchor_view();
+        let previous = self.usable_proposal_anchor_view();
         let nullified = self.views.nullified();
         if *nullified == state.nullified && !state.nullified.open_above(previous) {
             return None;

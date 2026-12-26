@@ -250,11 +250,14 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(())
     }
 
-    /// Checks that `opening_only` matches the profile phase and carries zero data-plane activity.
+    /// Checks that `opening_only` matches the profile phase and carries zero data-plane activity,
+    /// and that only an epoch that names a predecessor has adopted it.
     fn check_opening_state(&self, profile: &Profile<D>) -> Result<(), ReplayError> {
         let state = &self.state;
         let opening = profile.protocol().opening();
-        if state.opening_only != opening {
+        if state.opening_only != opening
+            || state.adopted && profile.protocol().predecessor().is_none()
+        {
             return Err(invalid(SnapshotReason::OpeningState));
         }
         if !state.opening_only {

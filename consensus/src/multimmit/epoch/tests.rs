@@ -6,9 +6,9 @@ mod closing;
 mod handoff;
 mod ordinary;
 
-pub(crate) use super::fixtures::{configure, payment_committee, quorum};
+pub(crate) use super::fixtures::{close, configure, payment_committee, quorum};
 use super::{
-    fixtures::{leader, vote_body},
+    fixtures::{child, inherited_report, leader, report, vote_body},
     *,
 };
 use crate::{
@@ -76,17 +76,6 @@ fn committee<S: Fixture>(epoch: u64) -> Committee<S> {
     payment_committee(epoch, 1)
 }
 
-fn report<S: Fixture>(base: ReportBase<S, D>, suffix: &[Header]) -> Bytes {
-    ClosingReport::new(vec![
-        PaymentReport::new(base, suffix.to_vec(), suffix.len()).unwrap(),
-    ])
-    .encode()
-}
-
-fn inherited_report<S: Fixture>(tip: BlockRef<D>, suffix: &[Header]) -> Bytes {
-    report::<S>(ReportBase::Inherited(tip), suffix)
-}
-
 fn certified_report<S: Fixture>(cert: &DaCertificate<S, D>, suffix: &[Header]) -> Bytes {
     report::<S>(ReportBase::Certified(cert.clone()), suffix)
 }
@@ -106,37 +95,6 @@ pub(crate) fn empty_report<S: Fixture>(c: &Committee<S>) -> Bytes {
         })
         .collect();
     ClosingReport::<S, D>::new(chains).encode()
-}
-
-fn child(c: &Committee<impl Fixture>, parent: BlockRef<D>, seed: u64) -> Header {
-    crate::multimmit::types::Context::new(
-        c.config.epoch(),
-        parent.chain(),
-        Height::new(parent.height().get() + 1),
-        parent.digest(),
-    )
-    .unwrap()
-    .payment(c.config.genesis().lqc())
-    .header(digest(b"payment", seed))
-}
-
-/// Closes `c` with five reports on a two-block payment chain. The first `supporters` report
-/// both blocks, and the rest report only the first.
-pub(crate) fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
-    let initial = c.config.genesis().tips()[0];
-    let one = child(c, initial, 1);
-    let two = child(c, one.block_ref::<Sha256>(), 2);
-    let reports = (0..5)
-        .map(|i| {
-            let path = [one.clone(), two.clone()];
-            inherited_report::<S>(initial, &path[..if i < supporters { 2 } else { 1 }])
-        })
-        .collect::<Vec<_>>();
-    let q = quorum(c, leader(c, 5), &reports);
-    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
-        .unwrap()
-        .finish()
-        .unwrap()
 }
 
 /// A signed two-payment ending whose producer leaves before the next epoch.

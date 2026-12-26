@@ -82,7 +82,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns the view whose V-QCs the next proposal can build on whether or not it is retired.
     pub(super) fn parent_floor(&self) -> View {
         self.signing_floor_view()
-            .max(self.durable.state.proposal_anchor_view())
+            .max(self.usable_proposal_anchor_view())
     }
 
     /// Drops the V-QCs nothing reads, and the oldest beyond one per validator, in every view where
@@ -121,6 +121,48 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
+    /// Returns whether `artifact` can be the proposal anchor: any artifact until a generation
+    /// starts after the epoch adopted its predecessor, and from then on every artifact but a V-QC
+    /// on another predecessor.
+    ///
+    /// Durable state decides this and the lifecycle does not, so an event replays as it was staged.
+    /// What a node recorded while the epoch was opening replays unchanged under the profile that
+    /// adopted a predecessor.
+    pub(crate) fn artifact_follows_adopted(&self, artifact: &Artifact<S, H::Digest>) -> bool {
+        if !self.durable.state.adopted {
+            return true;
+        }
+        let Some(adopted) = self.profile.protocol().predecessor() else {
+            return true;
+        };
+        match artifact {
+            Artifact::Vqc(certificate) => certificate.leader().predecessor() == Some(adopted),
+            _ => true,
+        }
+    }
+
+    /// Returns the view of the durable proposal anchor if it [can be
+    /// one](Self::artifact_follows_adopted), or zero.
+    ///
+    /// Every durable transition and every reader measures against this view. The recorded anchor
+    /// can lie above it only after adoption, while it is still a V-QC on a losing candidate.
+    pub(crate) fn usable_proposal_anchor_view(&self) -> View {
+        match self.durable.state.proposal_anchor.as_deref() {
+            Some(anchor) if self.artifact_follows_adopted(anchor) => {
+                self.durable.state.proposal_anchor_view()
+            }
+            _ => View::zero(),
+        }
+    }
+
+    /// Returns whether raising the signing floor to an L-QC of `view` installs the V-QC derived
+    /// from it as the proposal anchor.
+    pub(crate) fn finality_anchor_installs(&self, view: View) -> bool {
+        view >= self.usable_proposal_anchor_view()
+    }
+
+    /// Installs the V-QC `artifact` as the proposal anchor if it can be one and lies above the
+    /// current one, at or below the current view.
     pub(crate) fn advance_proposal_anchor(
         &mut self,
         artifact: &Arc<Artifact<S, H::Digest>>,
@@ -128,7 +170,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Artifact::Vqc(certificate) = artifact.as_ref() else {
             return Err(ReplayError::Transition(TransitionReason::ArtifactKind));
         };
-        let current = self.durable.state.proposal_anchor_view();
+        if !self.artifact_follows_adopted(artifact) {
+            return Ok(());
+        }
+        let current = self.usable_proposal_anchor_view();
         if certificate.view() <= current || certificate.view() > self.durable.state.view {
             return Ok(());
         }

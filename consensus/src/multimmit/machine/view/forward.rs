@@ -68,12 +68,13 @@ pub(super) fn set_member(set: &mut BTreeSet<View>, view: View, member: bool) {
 
 impl<S: Scheme, D: Digest> ViewState<S, D> {
     /// Returns the leader this validator votes for before it leaves through `exit`: the one a V-QC
-    /// designates, if the validator can still vote in that view.
+    /// designates, if the validator can still vote in that view and the leader [follows the adopted
+    /// predecessor](Self::follows_adopted).
     pub(crate) fn rescue<'a>(&self, exit: &'a Artifact<S, D>) -> Option<&'a LeaderBlock<S, D>> {
         let Artifact::Vqc(certificate) = exit else {
             return None;
         };
-        self.undecided(certificate.view())
+        (self.undecided(certificate.view()) && self.follows_adopted(certificate.leader()))
             .then(|| certificate.leader())
     }
 

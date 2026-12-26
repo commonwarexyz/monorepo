@@ -16,6 +16,7 @@ pub(super) mod fixtures;
 mod floors;
 mod forwarding;
 mod history;
+mod opening;
 mod placement;
 mod producer;
 mod properties;

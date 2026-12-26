@@ -574,16 +574,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.views.observe_attested_header(self.durable.state.view);
         }
         if let Artifact::LeaderBlock(block) = artifact.as_ref() {
-            let anchors =
-                block
-                    .block()
-                    .proposals()
-                    .iter()
-                    .filter_map(|proposal| match proposal.anchor() {
-                        Anchor::Certificate(certificate) => Some(certificate.clone()),
-                        Anchor::Tip(_) => None,
-                    });
-            self.chain.da.install_anchors::<H>(anchors)?;
+            self.chain.install_anchors::<H>(block.block())?;
         }
         if !self.store.artifacts[&id].view_observed {
             self.views

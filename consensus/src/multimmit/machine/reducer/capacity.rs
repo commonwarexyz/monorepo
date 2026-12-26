@@ -334,7 +334,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .finality_proof(proof)
             .ok_or(StepError::ViewInvariant)?
             .anchor;
-        let proposal_anchor = (certificate.view() >= self.durable.state.proposal_anchor_view())
+        let proposal_anchor = self
+            .finality_anchor_installs(certificate.view())
             .then_some(anchor.artifact_id);
         let occupancy = self
             .finality_floor_occupancy(retired_signing, proof.id::<H>(), proposal_anchor)

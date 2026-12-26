@@ -152,7 +152,10 @@ pub enum Activity<S: Scheme, D: Digest> {
     ///
     /// Reported once for every L-QC the engine verifies, assembled locally or received, in the
     /// drain that verifies it or once the local signatures it may carry are durable. A restarted
-    /// engine may report a certificate again.
+    /// engine reports the certificates its journal retains again, including the one this node's
+    /// next payment names. Marshal must receive every report, or peers cannot fetch what a payment
+    /// references. A successor's Marshal opens after its engine starts, so keep the reports made
+    /// while the epoch was opening and pass them on once the segment opens.
     Proven {
         /// The certificate.
         proof: LqcProof<S, D>,
