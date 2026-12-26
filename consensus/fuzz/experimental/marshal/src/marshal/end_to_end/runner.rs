@@ -3242,7 +3242,7 @@ where
         // The end-of-run checks of every branch below.
         let finish = async |honest_apps: Vec<(usize, Application<CodingB<P>>)>| {
             if let Some(faults) = &faults {
-                faults.end().await;
+                faults.settle().await;
                 faults.check();
             }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
@@ -3270,6 +3270,12 @@ where
                     }
                 }
             }
+            // The victim may have stopped while the oracle answered: settle it
+            // before reading which shard engines are left.
+            if let Some(faults) = &faults {
+                faults.settle().await;
+                faults.check();
+            }
             // A metrics read is an auditor event, so the cache checks run after the
             // last read of the run's state.
             let state = context.auditor().state();
@@ -3296,8 +3302,21 @@ where
 
             let log = leader_log.lock().clone();
             let installed = held.lock().installed();
+            #[cfg(test)]
+            super::storage_io::seams::stray_panic_for(
+                &context,
+                super::storage_io::seams::Plant::StrayInEndChecks,
+            )
+            .await;
             for engine in installed.iter().filter(|engine| down != Some(engine.node)) {
                 check_eviction::<P>(&context, engine, &log).await;
+            }
+            // A task that fails while the shard engines answer is judged here.
+            // A victim that stops during the reads answers no more of them, so
+            // no forged block reads as cached after its stop.
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
             }
 
             CodingRun {
@@ -4961,6 +4980,16 @@ mod tests {
             storage_run(0, input, crash, super::storage_io::seams::plans()[0])
         };
         assert_eq!(run(), run());
+    }
+
+    /// A panic outside the victim during the coding end checks' reads fails a
+    /// run with a storage plan.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: stray panic")]
+    fn storage_io_rejects_a_stray_panic_during_the_coding_end_checks() {
+        let (input, crash) = storage_case();
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::StrayInEndChecks);
+        storage_run(2, input, crash, super::storage_io::seams::plans()[2]);
     }
 
     /// A panic outside the victim fails a run with a storage plan.

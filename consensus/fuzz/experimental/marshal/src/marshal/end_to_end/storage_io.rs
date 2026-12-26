@@ -1075,8 +1075,8 @@ pub(crate) mod seams {
         /// The I/O error plan's one failure fails a sync whose handle is
         /// dropped unawaited.
         DroppedSync,
-        /// A task outside the victim panics during the multi-epoch end
-        /// checks' reads.
+        /// A task outside the victim panics during the multi-epoch or coding
+        /// end checks' reads.
         StrayInEndChecks,
         /// A task outside the victim panics before the crash.
         StrayPanic,
