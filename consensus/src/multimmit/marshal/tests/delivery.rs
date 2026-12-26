@@ -17,10 +17,8 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _};
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use commonware_utils::sync::Mutex;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 /// Returns the deterministic body of the block built in `context`.
 pub(super) fn body(context: Context<D>) -> TestBody {
@@ -45,25 +43,31 @@ const HONEST: [usize; 5] = [0, 1, 2, 3, 4];
 /// Longest wait for finality.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Records the chain heights of the first nonempty history record a running engine reports,
-/// before marshal expands it. Each producer has one build credit, so this record fixes the first
-/// pass.
+/// The chain heights of each history record the honest engines reported, by commitment.
+type Records = Arc<Mutex<BTreeMap<D, [u64; CHAINS]>>>;
+
+/// Records every history record a running engine reports, before marshal expands it.
+///
+/// One engine reports only the records it can reconstruct. Marshals exchange no others, so
+/// together the engines report every record that opens the order.
 #[derive(Clone)]
-struct ObserveOpening {
+struct ObserveRecords {
     mailbox: TestMailbox,
-    opening: Arc<OnceLock<[u64; CHAINS]>>,
+    records: Records,
 }
 
-impl Reporter for ObserveOpening {
+impl Reporter for ObserveRecords {
     type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        if self.opening.get().is_none()
-            && let Activity::HistoryAccepted { record, .. } = &activity
-            && record.tips().iter().any(|tip| tip.height().get() != 0)
+        if let Activity::HistoryAccepted {
+            commitment, record, ..
+        } = &activity
         {
-            self.opening
-                .get_or_init(|| std::array::from_fn(|i| record.tips()[i].height().get()));
+            self.records.lock().insert(
+                *commitment,
+                std::array::from_fn(|i| record.tips()[i].height().get()),
+            );
         }
         self.mailbox.report(activity)
     }
@@ -110,20 +114,15 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
         }
 
         // Launch the honest engines over their marshals, then the twins.
-        let opening = Arc::new(OnceLock::new());
+        let records = Records::default();
         for i in HONEST {
             harness.start(i).await;
             let spec = LaunchSpec::new(i);
-            let mailbox = harness.mailbox(i);
-            let spec = if i == 0 {
-                spec.reporter(ObserveOpening {
-                    mailbox,
-                    opening: Arc::clone(&opening),
-                })
-            } else {
-                spec.reporter(mailbox)
+            let reporter = ObserveRecords {
+                mailbox: harness.mailbox(i),
+                records: Arc::clone(&records),
             };
-            cluster.launch(spec).await;
+            cluster.launch(spec.reporter(reporter)).await;
         }
         let masks = (0..1 + schedule.index() % 6)
             .map(|_| (schedule.byte(), schedule.byte()))
@@ -180,8 +179,12 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
         app.clear();
         app.set_auto(true);
         harness.start(restarting).await;
+        let reporter = ObserveRecords {
+            mailbox: harness.mailbox(restarting),
+            records: Arc::clone(&records),
+        };
         cluster
-            .launch(LaunchSpec::new(restarting).reporter(harness.mailbox(restarting)))
+            .launch(LaunchSpec::new(restarting).reporter(reporter))
             .await;
         cluster.await_ready(&[restarting]).await;
 
@@ -204,15 +207,34 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
             blocks.push(block);
         }
 
+        // Marshal closes the first nonempty record after the blocks it placed. Each producer had
+        // one build credit, so that record places the first block of one chain or of both.
+        let first_closed = |node: usize| {
+            harness.applications[node]
+                .boundaries()
+                .into_iter()
+                .find(|closed| closed.through.get() > 0)
+                .expect("a delivered stream must close its first record")
+        };
+        harness
+            .wait_progress(0, |p| p.acknowledged.get() == blocks.len() as u64)
+            .await;
+        let closed = first_closed(0);
+        let opening = *records
+            .lock()
+            .get(&closed.record)
+            .expect("some engine must report the record that opens the order");
+        assert!(opening.iter().all(|height| *height <= 1));
+        let placed = opening.iter().sum::<u64>();
+        assert_eq!(
+            (closed.through.get(), closed.after as u64),
+            (placed, placed)
+        );
+
         // Only a first record advancing the ordinary chain alone puts its block first.
         // When both advance together, payment wins despite its higher chain index.
-        let opening = *opening
-            .get()
-            .expect("a proof must open the first nonempty record");
-        match opening {
-            [1, 0] => blocks.swap(0, 1),
-            [0, 1] | [1, 1] => {}
-            _ => panic!("first record must advance each chain at most once: {opening:?}"),
+        if opening == [1, 0] {
+            blocks.swap(0, 1);
         }
         assert_eq!(before, numbered(1, &blocks[..before.len()]));
         let expected = numbered(1, &blocks);
@@ -226,15 +248,14 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
                 expected[base..],
                 "honest replica {i} must deliver the expected stream"
             );
+            if i != restarting {
+                assert_eq!(first_closed(i), closed);
+            }
         }
 
-        // A single-block opening must close at index one even if payment came first.
+        // The second block closes its own record, even after a single-block opening.
         let boundaries = harness.applications[0].boundaries();
         assert!(boundaries.iter().any(|b| b.through.get() == 2));
-        assert_eq!(
-            boundaries.iter().any(|b| b.through.get() == 1),
-            opening != [1, 1]
-        );
         super::live::check_limits(&harness);
         opening
     })

@@ -307,6 +307,8 @@ index is volatile.
 - `multimmit::actors::ingress::tests::a_relayed_da_vote_is_dropped_without_blocking_its_sender`
 - `multimmit::twins::scripted::twin_halves_equivocate_without_extra_weight`
 - `multimmit::twins::randomized::randomized_twins_correlates_blocks_with_observer_evidence`
+- `multimmit::twins::randomized::randomized_twins_counts_evidence_fetched_through_the_resolver`
+- `multimmit::twins::randomized::accountability_oracle_expands_authenticated_certificate_transcripts`
 
 ### Admission
 
@@ -993,7 +995,7 @@ scenario per input.
 The harness matches finality reports to proposals, votes, blocks, and certificates. It checks
 that the authenticated leader and producer histories are complete and compatible. When an
 honest node blocks a peer, the harness checks that decision independently against messages
-the node had received by then.
+the node had received by then, including proofs it fetched through the resolver.
 
 An input can finish without exposing a conflict. A separate test checks that the observer
 blocks a proven signer exactly once. These checks cover [P-ACCT-1], the consensus part of

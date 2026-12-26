@@ -423,14 +423,14 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
         let mut overflow = tips.clone();
         overflow[0] = BlockRef::new(tips[0].chain(), Height::new(u64::MAX), tips[0].digest());
         let verifier = &harness.nodes[1].as_ref().unwrap().verifier;
-        let started = verifier.started();
+        let started = verifier.total();
         for boundary in [tips[..1].to_vec(), extra, reversed, overflow] {
             assert!(matches!(
                 follower.install_floor(certified.floor(boundary)).await,
                 Err(Error::Rejected(_))
             ));
         }
-        assert_eq!(verifier.started(), started);
+        assert_eq!(verifier.total(), started);
 
         // A boundary above the certificate's sweep.
         let mut high = harness.script.tips[1].clone();
@@ -523,11 +523,12 @@ fn a_floor_overtaken_during_verification_cannot_rewind_delivery() {
 
         // The floor through index three is fresh when verification starts.
         let gate = harness.nodes[0].as_ref().unwrap().verifier.clone();
-        let release = gate.pause();
+        let id = first.lqc.id::<Sha256>();
+        let release = gate.pause(id);
         let floor = first.floor(harness.script.tips[1].clone());
         let mut install = Box::pin(node.install_floor(floor));
         assert!(futures::poll!(&mut install).is_pending());
-        while gate.started() == 0 {
+        while gate.started(id) == 0 {
             harness.settle(Duration::from_millis(5)).await;
         }
 

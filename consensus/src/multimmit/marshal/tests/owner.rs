@@ -523,10 +523,10 @@ fn invalid_certificate_retries_follow_the_last_live_caller() {
             // Pause verification of the first response to node 1's fetch.
             let client = harness.mailbox(1);
             let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
-            let release = gate.pause();
+            let release = gate.pause(id);
             let mut first = Box::pin(client.fetch_certificate(id));
             assert!(futures::poll!(&mut first).is_pending());
-            while gate.started() == 0 {
+            while gate.started(id) == 0 {
                 harness.settle(Duration::from_millis(5)).await;
             }
 
@@ -556,13 +556,13 @@ fn invalid_certificate_retries_follow_the_last_live_caller() {
                 assert!(futures::poll!(&mut second).is_pending());
                 client.progress().await.unwrap();
             }
-            assert_eq!(gate.started(), 1);
+            assert_eq!(gate.started(id), 1);
             release.send(Err(Rejected)).unwrap();
             if replace {
                 assert_eq!(second.await.unwrap(), expected);
             }
             harness.settle(Duration::from_millis(150)).await;
-            assert_eq!(gate.started(), 1 + usize::from(replace));
+            assert_eq!(gate.started(id), 1 + usize::from(replace));
             assert_eq!(counter(&context, "ledger_invalid_responses_total"), 1);
             assert_eq!(counter(&context, "ledger_certificate_verifications"), 0);
             if !replace {
@@ -587,11 +587,11 @@ fn a_replacement_caller_joins_the_running_certificate_verification() {
         harness.wait_delivered(0, 1).await;
         let client = harness.mailbox(1);
         let node = harness.nodes[1].as_ref().unwrap();
-        let release = node.verifier.pause();
+        let release = node.verifier.pause(id);
         let mut first = Box::pin(client.fetch_certificate(id));
         assert!(futures::poll!(&mut first).is_pending());
         harness.settle(Duration::from_millis(200)).await;
-        assert_eq!(node.verifier.started(), 1);
+        assert_eq!(node.verifier.started(id), 1);
 
         // A dropped caller leaves its verification running, and a replacement joins it.
         drop(first);
@@ -599,7 +599,7 @@ fn a_replacement_caller_joins_the_running_certificate_verification() {
         let mut second = Box::pin(client.fetch_certificate(id));
         assert!(futures::poll!(&mut second).is_pending());
         harness.settle(Duration::from_millis(200)).await;
-        assert_eq!(node.verifier.started(), 1);
+        assert_eq!(node.verifier.started(id), 1);
         release.send(Ok(())).unwrap();
         assert_eq!(second.await.unwrap().id::<Sha256>(), id);
     });

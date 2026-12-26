@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     Epochable as _,
     multimmit::{
-        mocks::Committee,
+        mocks::{Committee, keys::bundle as signature_bundle},
         types::{SignedTransactionBlock, ViewMessage},
     },
     types::Round,
@@ -13,18 +13,21 @@ use crate::{
 use crate::{
     Viewable as _,
     multimmit::{
+        actors::resolver::ResolverKey,
         fuzz::ByteSchedule,
+        scheme::Scheme,
         types::{
             Activity, Anchor, BlockRef, CertificateId, DigestedLeader, FinalityFact, FinalityId,
-            LeaderBlock, Lqc, TransactionBlockHeader, VoteBody, Vqc,
+            LeaderBlock, Lqc, TransactionBlockHeader, ViewProof, VoteBody, Vqc,
         },
     },
     types::{Attributable as _, Height},
 };
 use commonware_actor::Feedback;
-use commonware_codec::Encode as _;
+use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::Hasher as _;
 use commonware_p2p::Sender as _;
+use commonware_resolver::p2p;
 use commonware_utils::{NZU32, TestRng, test_rng};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -94,6 +97,14 @@ impl DeliveredEvidence {
         self.frames.push_back((plane, bytes.clone()));
     }
 
+    /// Returns the evidence without what the observer fetched through its resolver.
+    fn pushed(&self) -> Self {
+        let frames = self.frames.iter().filter(|(plane, _)| *plane != 3);
+        Self {
+            frames: frames.cloned().collect(),
+        }
+    }
+
     fn proves(
         &self,
         observer: usize,
@@ -109,6 +120,51 @@ impl DeliveredEvidence {
         }
         oracle.proves(observer, target)
     }
+}
+
+/// Decodes the artifacts one frame delivers on `plane`, exactly as an engine reads them.
+///
+/// Returns nothing for a frame the engine cannot decode. The artifacts are unverified.
+fn decode_frame<S: Scheme>(
+    plane: u64,
+    bytes: &[u8],
+    epoch: Epoch,
+    codec: CodecConfig,
+) -> Vec<Artifact<S, Sha256Digest>> {
+    let bounds = codec
+        .encoded_bounds::<S, Sha256Digest>()
+        .expect("a running engine must have encoded protocol bounds");
+    let config = |max_frame_bytes| EnvelopeConfig {
+        max_frame_bytes,
+        epoch,
+        payload: codec,
+    };
+    match plane {
+        0 => Envelope::<DataMessage<S, _>>::decode_cfg(
+            Copying(bytes),
+            &config(bounds.max_data_frame_bytes()),
+        )
+        .map(|message| vec![message.into_payload().into_artifact()]),
+        1 => Envelope::<ConsensusMessage<S, _>>::decode_cfg(
+            Copying(bytes),
+            &config(bounds.max_consensus_frame_bytes()),
+        )
+        .map(|message| message.into_payload().into_artifacts().collect()),
+        2 => Envelope::<CertificateMessage<S, _>>::decode_cfg(
+            Copying(bytes),
+            &config(bounds.max_certificate_frame_bytes()),
+        )
+        .map(|message| vec![message.into_payload().into_artifact()]),
+        3 => p2p::mocks::Message::<ResolverKey>::decode(Copying(bytes)).and_then(|message| {
+            let p2p::mocks::Payload::Response(response) = message.payload else {
+                return Ok(Vec::new());
+            };
+            // The response names no key. A DA certificate, the other kind, implicates nobody.
+            ViewProof::decode_cfg(response, &codec).map(|proof| vec![proof.into_artifact()])
+        }),
+        _ => panic!("plane {plane} has no decoder"),
+    }
+    .unwrap_or_default()
 }
 
 /// Drops, holds, duplicates, and delays frames by a byte script until a deadline, then delivers
@@ -473,61 +529,14 @@ impl AccountabilityOracle {
     }
 
     fn record_wire(&mut self, observer: usize, plane: u64, bytes: &[u8]) {
-        let Some(bounds) = self.codec.encoded_bounds::<FnDsa, Sha256Digest>() else {
-            return;
-        };
-        match plane {
-            0 => {
-                let config = EnvelopeConfig {
-                    max_frame_bytes: bounds.max_data_frame_bytes(),
-                    epoch: self.verifier.epoch(),
-                    payload: self.codec,
-                };
-                let Ok(message) = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                    Copying(bytes),
-                    &config,
-                ) else {
-                    return;
-                };
-                self.record_artifact(observer, &message.into_payload().into_artifact());
-            }
-            1 => {
-                let config = EnvelopeConfig {
-                    max_frame_bytes: bounds.max_consensus_frame_bytes(),
-                    epoch: self.verifier.epoch(),
-                    payload: self.codec,
-                };
-                let Ok(message) = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                    Copying(bytes),
-                    &config,
-                ) else {
-                    return;
-                };
-                for artifact in message.into_payload().into_artifacts() {
-                    self.record_artifact(observer, &artifact);
-                }
-            }
-            2 => {
-                let config = EnvelopeConfig {
-                    max_frame_bytes: bounds.max_certificate_frame_bytes(),
-                    epoch: self.verifier.epoch(),
-                    payload: self.codec,
-                };
-                let Ok(message) = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                    Copying(bytes),
-                    &config,
-                ) else {
-                    return;
-                };
-                self.record_artifact(observer, &message.into_payload().into_artifact());
-            }
-            _ => {}
+        for artifact in decode_frame(plane, bytes, self.verifier.epoch(), self.codec) {
+            self.record_artifact(observer, &artifact);
         }
     }
 }
 
 #[derive(Default)]
-pub(in crate::multimmit) struct Agreement<S: crate::multimmit::scheme::Scheme = FnDsa> {
+pub(in crate::multimmit) struct Agreement<S: Scheme = FnDsa> {
     leaders: BTreeMap<View, Sha256Digest>,
     facts: BTreeMap<FinalityId<Sha256Digest>, FinalityFact<Sha256Digest>>,
     leader_views: BTreeMap<Sha256Digest, View>,
@@ -539,7 +548,7 @@ pub(in crate::multimmit) struct Agreement<S: crate::multimmit::scheme::Scheme = 
     pending_votes: BTreeMap<Sha256Digest, Vec<VoteBody<Sha256Digest>>>,
 }
 
-impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
+impl<S: Scheme> Agreement<S> {
     pub(in crate::multimmit) fn record_header(
         &mut self,
         node: usize,
@@ -802,82 +811,27 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         epoch: Epoch,
         codec: CodecConfig,
     ) {
-        let Some(bounds) = codec.encoded_bounds::<S, Sha256Digest>() else {
-            return;
-        };
-
         // Structurally decoded paths are digest-addressed hints. Agreement checks traverse them
         // only from machine-reported finality identities. Those identities authenticate the
         // referenced bytes.
-        match plane {
-            0 => {
-                let config = EnvelopeConfig {
-                    max_frame_bytes: bounds.max_data_frame_bytes(),
-                    epoch,
-                    payload: codec,
-                };
-                let Ok(message) =
-                    Envelope::<DataMessage<S, Sha256Digest>>::decode_cfg(Copying(bytes), &config)
-                else {
-                    return;
-                };
-                match message.into_payload() {
-                    DataMessage::Block(block) => self.record_header(node, block.header()),
-                    DataMessage::DaVote(vote) => self.record_header(node, vote.header()),
-                    DataMessage::DaCertificate(certificate) => {
-                        self.record_header(node, certificate.header());
-                    }
+        for artifact in decode_frame::<S>(plane, bytes, epoch, codec) {
+            match artifact {
+                Artifact::TransactionBlock(block) => self.record_header(node, block.header()),
+                Artifact::DaVote(vote) => self.record_header(node, vote.header()),
+                Artifact::DaCertificate(certificate) => {
+                    self.record_header(node, certificate.header());
                 }
-            }
-            1 => {
-                let config = EnvelopeConfig {
-                    max_frame_bytes: bounds.max_consensus_frame_bytes(),
-                    epoch,
-                    payload: codec,
-                };
-                let Ok(message) = Envelope::<ConsensusMessage<S, Sha256Digest>>::decode_cfg(
-                    Copying(bytes),
-                    &config,
-                ) else {
-                    return;
-                };
-                match message.into_payload() {
-                    ConsensusMessage::Proposal { parent, block } => {
-                        if let Some(parent) = parent {
-                            self.record_vqc(node, &parent, codec);
-                        }
-                        self.record_leader_block(node, block.block());
-                    }
-                    ConsensusMessage::Vote(vote) => self.record_vote_body(node, vote.body()),
-                    ConsensusMessage::NoVote(_) | ConsensusMessage::Nullify(_) => {}
+                Artifact::LeaderBlock(block) => self.record_leader_block(node, block.block()),
+                Artifact::Vote(vote) => self.record_vote_body(node, vote.body()),
+                Artifact::Vqc(certificate) => self.record_vqc(node, &certificate, codec),
+                Artifact::Lqc(certificate) => {
+                    let derived = certificate
+                        .derive_vqc(codec)
+                        .expect("a decoded L-QC must derive its equivalent V-QC");
+                    self.record_vqc(node, &derived, codec);
                 }
+                Artifact::NoVote(_) | Artifact::Nullify(_) | Artifact::Nullification(_) => {}
             }
-            2 => {
-                let config = EnvelopeConfig {
-                    max_frame_bytes: bounds.max_certificate_frame_bytes(),
-                    epoch,
-                    payload: codec,
-                };
-                let Ok(message) = Envelope::<CertificateMessage<S, Sha256Digest>>::decode_cfg(
-                    Copying(bytes),
-                    &config,
-                ) else {
-                    return;
-                };
-                match message.into_payload() {
-                    CertificateMessage::Vqc(certificate) => {
-                        self.record_vqc(node, &certificate, codec);
-                    }
-                    CertificateMessage::Lqc(certificate) => {
-                        let derived = certificate
-                            .derive_vqc(codec)
-                            .expect("a decoded L-QC must derive its equivalent V-QC");
-                        self.record_vqc(node, &derived, codec);
-                    }
-                    CertificateMessage::Nullification(_) => {}
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1173,8 +1127,9 @@ impl Safety {
 /// Runs one bounded case. Input bytes seed runtime scheduling and directly select topology, twin
 /// masks, delivery actions, and link perturbations.
 ///
-/// Returns the `(observer, target)` pairs honest observers blocked with objective evidence.
-pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
+/// Returns the `(observer, target)` pairs honest observers blocked with objective evidence, and
+/// whether that evidence includes a proof the observer fetched through its resolver.
+pub(crate) fn exercise(input: &[u8]) -> BTreeMap<(usize, usize), bool> {
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
     let mut schedule = ByteSchedule::cycling(&input[..input.len().min(MAX_SCHEDULE_BYTES)]);
     let flags = schedule.byte();
@@ -1416,28 +1371,34 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             );
         }
         let snapshots = safety.block_snapshots.lock();
-        let mut objective_blocks = BTreeSet::new();
+        let mut objective_blocks = BTreeMap::new();
         for snapshot in snapshots.iter() {
-            assert!(
-                snapshot.delivered.proves(
+            let proves = |evidence: &DeliveredEvidence| {
+                evidence.proves(
                     snapshot.observer,
                     Participant::from_usize(snapshot.target),
                     safety.verifier.clone(),
                     safety.codec,
                     safety.seed,
                     safety.targets.clone(),
-                ),
+                )
+            };
+            assert!(
+                proves(&snapshot.delivered),
                 "honest observer {} must receive authenticated conflicting claims from \
                  participant {} before blocking it",
                 snapshot.observer,
                 snapshot.target,
             );
-            objective_blocks.insert((snapshot.observer, snapshot.target));
+            objective_blocks.insert(
+                (snapshot.observer, snapshot.target),
+                !proves(&snapshot.delivered.pushed()),
+            );
         }
         assert!(
             blocked
                 .iter()
-                .all(|pair| !honest.contains(&pair.0) || objective_blocks.contains(pair)),
+                .all(|pair| !honest.contains(&pair.0) || objective_blocks.contains_key(pair)),
             "every honest-node block must have a synchronous evidence snapshot"
         );
         drop(snapshots);
@@ -1641,18 +1602,61 @@ fn accountability_oracle_expands_authenticated_certificate_transcripts() {
         )
         .unwrap();
 
-    deliver_certificate(
-        &mut oracle,
-        &fixture,
-        0,
-        CertificateMessage::Lqc(fixture.lqc(View::new(1))),
+    let lqc = fixture.lqc(View::new(1));
+
+    // The same transcripts under signatures that do not verify implicate nobody.
+    let codec = fixture.codec();
+    let bundle = || signature_bundle(9, codec.view_quorum());
+    let forged_vqc = Vqc::new(
+        vqc.leader().clone(),
+        vqc.tally().clone(),
+        vqc.novoters().clone(),
+        Vec::new(),
+        bundle(),
+        codec,
+    )
+    .unwrap();
+    let forged_lqc = Lqc::new(lqc.leader().clone(), lqc.tally().clone(), bundle(), codec).unwrap();
+    let fetched = |proof: ViewProof<FnDsa, Sha256Digest>| {
+        let payload = p2p::mocks::Payload::<ResolverKey>::Response(proof.encode());
+        p2p::mocks::Message { id: 0, payload }.encode()
+    };
+    let genuine = [
+        fetched(ViewProof::Vqc(Box::new(vqc.clone()))),
+        fetched(ViewProof::Lqc(Box::new(lqc.clone()))),
+    ];
+    let forged = [
+        fetched(ViewProof::Lqc(Box::new(forged_lqc))),
+        fetched(ViewProof::Vqc(Box::new(forged_vqc))),
+    ];
+    for (observer, (genuine, forged)) in (2..).zip(genuine.iter().zip(&forged)) {
+        oracle.record_wire(observer, 3, genuine);
+        oracle.record_wire(observer, 3, forged);
+        assert!(
+            !oracle.proves(observer, Participant::new(0)),
+            "a certificate with invalid signatures must not prove equivocation"
+        );
+    }
+
+    // A pushed V-QC and one fetched through the resolver count alike.
+    let pushed = Envelope::new(
+        fixture.config.epoch(),
+        CertificateMessage::<FnDsa, _>::Vqc(vqc),
     );
-    assert!(
-        !oracle.proves(0, Participant::new(0)),
-        "one authenticated certificate transcript must not prove equivocation"
-    );
-    deliver_certificate(&mut oracle, &fixture, 0, CertificateMessage::Vqc(vqc));
-    assert!(oracle.proves(0, Participant::new(0)));
+    for (observer, plane, frame) in [(0, 2, pushed.encode()), (1, 3, genuine[0].clone())] {
+        deliver_certificate(
+            &mut oracle,
+            &fixture,
+            observer,
+            CertificateMessage::Lqc(lqc.clone()),
+        );
+        assert!(
+            !oracle.proves(observer, Participant::new(0)),
+            "one authenticated certificate transcript must not prove equivocation"
+        );
+        oracle.record_wire(observer, plane, frame.as_ref());
+        assert!(oracle.proves(observer, Participant::new(0)));
+    }
 }
 
 #[test]
@@ -1672,8 +1676,24 @@ fn randomized_twins_correlates_blocks_with_observer_evidence() {
     input[2..7].copy_from_slice(&[5, 4, 0, 2, 1]);
     let outcome = exercise(&input);
     assert!(
-        outcome.contains(&(0, 3)),
+        outcome.contains_key(&(0, 3)),
         "observer 0 must block participant 3, objective blocks: {outcome:?}"
+    );
+}
+
+#[test]
+fn randomized_twins_counts_evidence_fetched_through_the_resolver() {
+    // Each input made one observer block on a vote it holds only in a view proof it fetched. The
+    // schedules depend on engine timing, so a change may need new inputs from a sweep.
+    let inputs: [&[u8]; 2] = [
+        &[84, 170, 175, 5, 113, 183, 100],
+        &[60, 96, 117, 21, 33, 245, 145],
+    ];
+    assert!(
+        inputs
+            .into_iter()
+            .any(|input| exercise(input).values().any(|fetched| *fetched)),
+        "some observer must block on evidence its resolver fetched"
     );
 }
 
