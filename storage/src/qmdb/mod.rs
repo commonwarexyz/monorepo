@@ -46,7 +46,13 @@
 //! return [`Error::StaleRead`], and merkleize and apply return [`Error::StaleBatch`]. Merkleize
 //! also returns [`Error::StaleBatch`] once an unapplied ancestor has been dropped, because it
 //! reads ancestor operations through the weak parent links, so every unapplied ancestor must be
-//! held until its descendant is merkleized. See [`chain`] for the details.
+//! held until its descendant is merkleized.
+//!
+//! A merkleized batch is bound to the database it was merkleized against, and not after a
+//! bounded reopen at an earlier commit (`init` with `Some(max_size)`). Using it with a
+//! database at an earlier state is unsupported: `validate_batch` can still return `Ok` while
+//! `apply_batch` fails, extending the batch can panic, and proof or pinned-node reads are not
+//! valid. See [`chain`] for the details.
 //!
 //! # Variable-size writes
 //!

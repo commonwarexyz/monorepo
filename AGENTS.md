@@ -25,7 +25,18 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Do not retry storage reads.** Choose the snapshot before reading. A genuine miss may fall back to another source only when the API requires data outside that view.
 - **Shutdown is not a failure.** Use `is_closed_or_aborted` to recognize interrupted operations and stop quietly. Never vote, deliver, acknowledge or reply based on interrupted work. Cancellation does not require draining outstanding operations or polling other handles for errors. When combining concurrent operations, returning the first error is sufficient unless the API explicitly requires otherwise.
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
+- **Design recovery against the crash model only.** A crash can tear writes that were not synced, and checksums detect that damage. Do not add guards for faults outside that model, such as checksum-valid bytes from a lost or misdirected write, a forged checksum or files mixed from different backups.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
+
+## QMDB batch invariants
+
+Apply these rules when writing or reviewing QMDB batch code. The `qmdb` module docs under "Batch validity" state the contract. Raise any proposed exception with a maintainer.
+
+- **A batch is used only with the database it was created from.** Do not add checks or tests for a batch passed to another database.
+- **Only recovery rewinds a database.** A database is never reopened at an earlier commit while batches are alive. Pruning still moves forward. Do not add guards for a rewind under live batches.
+- **A batch is stale once the database leaves its chain.** After a sibling or a descendant is applied, reads, merkleize and apply must reject the batch as stale.
+- **Hold every unapplied ancestor until its descendant is merkleized.** Merkleize rejects a batch as stale once an unapplied ancestor has been dropped.
+- **Applying a tip with unapplied ancestors is a common shape.** Keep one-call apply with one or two pending ancestors correct and fast.
 
 ## Public API and compatibility
 

@@ -29,7 +29,6 @@ where
     Op: EncodeShared + 'static,
 {
     let ops = ops.into();
-    let ancestors = batch.retain_ancestors();
     let mem = merkle.view();
     merkle
         .strategy()
@@ -37,7 +36,6 @@ where
             let hasher = qmdb::hasher::<H>();
             let merkleized = batch.add_many(&hasher, &ops).merkleize(&mem, &hasher);
             let root = merkleized.root(&hasher, inactive_peaks)?;
-            drop(ancestors);
             Ok((merkleized, root))
         })
         .await
@@ -113,9 +111,9 @@ mod tests {
             .start(|_| test_merkleize_ops_after_committed_prefix_dropped_inner::<mmb::Family>());
     }
 
-    /// A detached merkleization job owns the full ancestor chain after its waiter is dropped.
+    /// A detached merkleization job completes after its waiter and an ancestor are dropped.
     #[test_traced]
-    fn test_merkleize_ops_retains_ancestors_after_cancellation() {
+    fn test_merkleize_ops_completes_after_cancellation() {
         deterministic::Runner::default().start(|_| async move {
             let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
             let strategy = Explorer::parallel(&pool);
@@ -134,7 +132,6 @@ mod tests {
             }
             let b = b_batch.merkleize(merkle.mem(), &hasher);
 
-            let ancestor = Arc::downgrade(&a);
             let c_batch = compact::UnmerkleizedBatch::wrap(b.new_batch());
             drop(b);
 
@@ -150,7 +147,6 @@ mod tests {
             drop(merkleize);
             drop(a);
 
-            assert!(ancestor.upgrade().is_some());
             drop(release);
             assert!(
                 clean_drop
@@ -158,7 +154,6 @@ mod tests {
                     .expect("detached merkleization did not finish"),
                 "detached merkleization panicked"
             );
-            assert!(ancestor.upgrade().is_none());
         });
     }
 }
