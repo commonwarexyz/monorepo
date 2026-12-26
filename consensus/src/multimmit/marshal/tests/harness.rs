@@ -7,7 +7,7 @@ use crate::{
         config::Protocol,
         marshal::{
             Bridge, Config, Floor, Key, Limits, LqcVerifier, Mailbox, MarshalProgress, OutputIndex,
-            ServiceHandle, Update, open,
+            ServiceHandle, Update, open, wire,
         },
         mocks::{
             Committee, Fixture, FnDsa,
@@ -15,9 +15,10 @@ use crate::{
         },
         scheme::Generic,
         types::{
-            Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, DigestedLeader,
-            Extension, FinalityId, LeaderBlock, Lqc, LqcProof, PathLimits, Position, TipRecord,
-            TransactionBlock, TransactionBlockHeader, VoteBody, genesis_history,
+            Activity, Anchor, Artifact, BlockRef, CertificateId, ChainId, ChainProposal,
+            CodecConfig, DigestedLeader, Extension, FinalityId, LeaderBlock, Lqc, LqcProof,
+            PathLimits, Position, TipRecord, TransactionBlock, TransactionBlockHeader, VoteBody,
+            genesis_history,
         },
     },
     types::{Height, Participant, Round, View},
@@ -25,10 +26,14 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
+use commonware_codec::Decode as _;
 use commonware_cryptography::{Digestible as _, Sha256, ed25519, sha256::Digest as Sha256Digest};
 use commonware_p2p::simulated;
 use commonware_parallel::Sequential;
-use commonware_resolver::p2p::{self, Producer};
+use commonware_resolver::{
+    Consumer, Delivery, Outcome,
+    p2p::{self, Producer},
+};
 use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Supervisor as _,
     buffer::paged::CacheRef,
@@ -39,7 +44,11 @@ use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize, acknowledgement::Exact,
     channel::oneshot, sync::Mutex, test_rng,
 };
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 /// Chains of every scripted committee.
 pub(super) const CHAINS: usize = 2;
@@ -83,24 +92,88 @@ pub(super) struct Verifier<C: Fixture>(Generic<C>, VerificationGate);
 
 type VerificationRelease = oneshot::Receiver<Result<(), InvalidLqc>>;
 
+/// The L-QC a pause holds, any when `None`, and the verdict that releases it.
+type Pause = (Option<CertificateId<D>>, VerificationRelease);
+
 /// Lets a test pause the next L-QC verification and count the verifications started.
 #[derive(Clone, Default)]
 pub(super) struct VerificationGate {
-    next: Arc<Mutex<Option<VerificationRelease>>>,
-    started: Arc<std::sync::atomic::AtomicUsize>,
+    next: Arc<Mutex<Option<Pause>>>,
+    started: Arc<Mutex<HashMap<CertificateId<D>, usize>>>,
 }
 
 impl VerificationGate {
     /// Pauses the next verification until the returned sender delivers its verdict.
+    #[cfg(test)]
     pub(super) fn pause(&self) -> oneshot::Sender<Result<(), InvalidLqc>> {
+        self.arm(None)
+    }
+
+    /// Pauses the next verification of `id` until the returned sender delivers its verdict.
+    pub(super) fn pause_for(
+        &self,
+        id: CertificateId<D>,
+    ) -> oneshot::Sender<Result<(), InvalidLqc>> {
+        self.arm(Some(id))
+    }
+
+    fn arm(&self, id: Option<CertificateId<D>>) -> oneshot::Sender<Result<(), InvalidLqc>> {
         let (sender, receiver) = oneshot::channel();
-        *self.next.lock() = Some(receiver);
+        *self.next.lock() = Some((id, receiver));
         sender
     }
 
     /// Returns how many verifications have started.
+    #[cfg(test)]
     pub(super) fn started(&self) -> usize {
-        self.started.load(std::sync::atomic::Ordering::Relaxed)
+        self.started.lock().values().sum()
+    }
+
+    /// Returns how many verifications of `id` have started.
+    pub(super) fn started_for(&self, id: &CertificateId<D>) -> usize {
+        self.started.lock().get(id).copied().unwrap_or(0)
+    }
+
+    /// Counts a verification of `id` and takes the pause armed for it.
+    fn start(&self, id: CertificateId<D>) -> Option<VerificationRelease> {
+        *self.started.lock().entry(id).or_default() += 1;
+        self.next
+            .lock()
+            .take_if(|(paused, _)| paused.is_none_or(|paused| paused == id))
+            .map(|(_, release)| release)
+    }
+}
+
+/// Names the L-QC whose peer proofs a node turns away, and counts the proofs turned away.
+///
+/// Marshal verifies an L-QC fetched by identifier and the L-QC of a peer proof through the same
+/// verifier, so a test that counts the verifications of a fetch turns away proofs of that L-QC.
+#[derive(Clone, Default)]
+pub(super) struct ProofRefusal(Arc<Mutex<(Option<CertificateId<D>>, usize)>>);
+
+impl ProofRefusal {
+    /// Turns away peer proofs of `id` from now on, or none when `None`.
+    fn set(&self, id: Option<CertificateId<D>>) {
+        self.0.lock().0 = id;
+    }
+
+    /// Returns whether any peer proof would be turned away.
+    fn active(&self) -> bool {
+        self.0.lock().0.is_some()
+    }
+
+    /// Returns whether to turn away a peer proof of `id`, counting it if so.
+    fn refuses(&self, id: CertificateId<D>) -> bool {
+        let mut state = self.0.lock();
+        let refused = state.0 == Some(id);
+        state.1 += usize::from(refused);
+        refused
+    }
+
+    /// Returns how many peer proofs have been turned away.
+    #[cfg(test)]
+    fn refused(&self) -> usize {
+        self.0.lock().1
     }
 }
 
@@ -115,10 +188,7 @@ impl<C: Fixture> LqcVerifier<Sha256, C> for Verifier<C> {
             .0
             .verify_lqc::<_, Sha256, _>(&mut test_rng(), proof, &Sequential)
             .is_some();
-        let pause = self.1.next.lock().take();
-        self.1
-            .started
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pause = self.1.start(proof.id::<Sha256>());
         async move {
             if let Some(release) = pause {
                 release.await.unwrap()?;
@@ -313,6 +383,39 @@ impl<C: Fixture> Producer for Serving<C> {
             let _ = sender.send(Bytes::from(bytes));
         });
         receiver
+    }
+}
+
+/// Delivers a node's peer responses to its marshal, turning away the peer proofs its
+/// [`ProofRefusal`] names as unresolved, as a busy marshal does.
+#[derive(Clone)]
+struct Receiving<C: Fixture> {
+    bridge: Bridge<Sha256, C, TestBody>,
+    codec: CodecConfig,
+    refusal: ProofRefusal,
+}
+
+impl<C: Fixture> Consumer for Receiving<C> {
+    type Key = Key<D>;
+    type Value = Bytes;
+    type Subscriber = ();
+    type Outcome = Outcome;
+
+    fn deliver(
+        &mut self,
+        delivery: Delivery<Key<D>, ()>,
+        value: Bytes,
+    ) -> oneshot::Receiver<Outcome> {
+        if matches!(delivery.key, Key::Proofs { .. })
+            && self.refusal.active()
+            && let Ok(proof) = wire::Proof::<C, D>::decode_cfg(value.clone(), &self.codec)
+            && self.refusal.refuses(proof.lqc.id::<Sha256>())
+        {
+            let (outcome, receiver) = oneshot::channel();
+            let _ = outcome.send(Outcome::Unresolved);
+            return receiver;
+        }
+        self.bridge.deliver(delivery, value)
     }
 }
 
@@ -689,6 +792,8 @@ pub(super) struct Harness<C: Fixture = S> {
     corrupt: Vec<bool>,
     /// Nodes that order without the epoch's payment chains.
     ordinary: Vec<bool>,
+    /// The peer proofs each node turns away, kept across restarts.
+    refusals: Vec<ProofRefusal>,
     /// Resource bounds every node starts with.
     pub(super) limits: Limits,
 }
@@ -742,6 +847,7 @@ impl<C: Fixture> Harness<C> {
             launches: vec![0; nodes],
             corrupt: vec![false; nodes],
             ordinary: vec![false; nodes],
+            refusals: (0..nodes).map(|_| ProofRefusal::default()).collect(),
             limits,
         }
     }
@@ -819,12 +925,17 @@ impl<C: Fixture> Harness<C> {
         )
         .await?;
         let broadcast = broadcast_engine.start(broadcast_network);
+        let verifier = VerificationGate::default();
         let (resolver_engine, resolver) = p2p::Engine::new(
             context.child("resolver"),
             p2p::Config {
                 peer_provider: self.oracle.manager(),
                 blocker: control,
-                consumer: bridge.clone(),
+                consumer: Receiving {
+                    bridge: bridge.clone(),
+                    codec: protocol.codec_config(),
+                    refusal: self.refusals[index].clone(),
+                },
                 producer: Serving {
                     bridge: bridge.clone(),
                     corrupt: self.corrupt[index].then(|| Arc::new(context.child("serving"))),
@@ -838,7 +949,6 @@ impl<C: Fixture> Harness<C> {
             },
         );
         let resolver_handle = resolver_engine.start(resolver_network);
-        let verifier = VerificationGate::default();
         let (mailbox, marshal) = service.start(
             resolver,
             Verifier(self.script.committee.verifier.clone(), verifier.clone()),
@@ -871,6 +981,18 @@ impl<C: Fixture> Harness<C> {
     #[cfg(test)]
     pub(super) fn corrupt(&mut self, index: usize) {
         self.corrupt[index] = true;
+    }
+
+    /// Makes node `index` turn away peer proofs of `id` from now on, across restarts, or none
+    /// when `None`.
+    pub(super) fn refuse_proofs(&self, index: usize, id: Option<CertificateId<D>>) {
+        self.refusals[index].set(id);
+    }
+
+    /// Returns how many peer proofs node `index` has turned away.
+    #[cfg(test)]
+    pub(super) fn refused_proofs(&self, index: usize) -> usize {
+        self.refusals[index].refused()
     }
 
     /// Returns the (blocker, blocked) pairs of peers blocked so far.
@@ -979,4 +1101,44 @@ pub(super) fn stream(delivered: &[Delivered]) -> Vec<(u64, BlockRef<D>)> {
 /// Returns `blocks` numbered from `first`.
 pub(super) fn numbered(first: u64, blocks: &[Arc<TestBlock>]) -> Vec<(u64, BlockRef<D>)> {
     (first..).zip(references(blocks)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::Hasher as _;
+
+    fn ids() -> (CertificateId<D>, CertificateId<D>) {
+        (
+            CertificateId::new(Sha256::hash(&[b"fetched".as_slice()])),
+            CertificateId::new(Sha256::hash(&[b"other".as_slice()])),
+        )
+    }
+
+    #[test]
+    fn a_pause_for_a_certificate_holds_only_its_verification() {
+        let (id, other) = ids();
+        let gate = VerificationGate::default();
+        let _release = gate.pause_for(id);
+        assert!(gate.start(other).is_none());
+        assert!(gate.start(id).is_some());
+        assert!(gate.start(id).is_none());
+        assert_eq!((gate.started_for(&id), gate.started_for(&other)), (2, 1));
+        assert_eq!(gate.started(), 3);
+    }
+
+    #[test]
+    fn a_refusal_turns_away_only_proofs_of_its_certificate() {
+        let (id, other) = ids();
+        let refusal = ProofRefusal::default();
+        assert!(!refusal.active());
+        assert!(!refusal.refuses(id));
+        refusal.set(Some(id));
+        assert!(refusal.active());
+        assert!(!refusal.refuses(other));
+        assert!(refusal.refuses(id));
+        refusal.set(None);
+        assert!(!refusal.refuses(id));
+        assert_eq!(refusal.refused(), 1);
+    }
 }
