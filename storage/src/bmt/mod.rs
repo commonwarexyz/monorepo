@@ -51,8 +51,8 @@ use commonware_codec::{
     Buf, EncodeSize, FixedSize, Read, ReadExt, ReadRangeExt, Write, util::max_items_size,
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_parallel::{Sequential, Strategy};
-use commonware_utils::{NZUsize, non_empty_vec, vec::NonEmptyVec};
+use commonware_parallel::Sequential;
+use commonware_utils::{non_empty_vec, vec::NonEmptyVec};
 use core::borrow::Borrow;
 use thiserror::Error;
 
@@ -635,135 +635,6 @@ impl<D: Digest> Proof<D> {
         }
     }
 
-    /// Verifies independent single-leaf proofs against one root in input order.
-    ///
-    /// Each `(position, leaf, proof)` gets the same result as [Self::verify_element_inclusion].
-    /// Positions may repeat or arrive in any order. No proof supplies another's siblings.
-    pub fn verify_many<H: Hasher<Digest = D>>(
-        items: &[(u32, &D, &Self)],
-        root: &D,
-        strategy: &impl Strategy,
-    ) -> Vec<Result<(), Error>> {
-        // Keep each path on one worker all the way to the root.
-        let Some((_, _, first)) = items.first() else {
-            return Vec::new();
-        };
-        let prefix = Batch::new::<H>(u32::SIZE);
-        let parents = Batch::new::<H>(D::EMPTY.as_ref().len());
-        let work = (2 * levels_in_tree(first.leaf_count)).saturating_mul(D::EMPTY.as_ref().len());
-
-        // A pair can share the compression loop even on a worker with fewer than a full vector.
-        strategy.run_batches(items.len(), NZUsize!(2), work, |batches| {
-            // Allocate each column once for the whole request. Workers own disjoint ranges.
-            let mut computed: Vec<_> = items.iter().map(|&(_, leaf, _)| *leaf).collect();
-            let mut skipped = alloc::vec![0usize; items.len()];
-            let mut results = Vec::with_capacity(items.len());
-            results.resize_with(items.len(), || Ok(()));
-            let mut values = computed.as_mut_slice();
-            let mut skips = skipped.as_mut_slice();
-            let mut checks = results.as_mut_slice();
-            batches.map_collect_vec(
-                |ranges| {
-                    ranges.into_iter().map(move |range| {
-                        let n = range.len();
-                        (
-                            &items[range],
-                            values.split_off_mut(..n).unwrap(),
-                            skips.split_off_mut(..n).unwrap(),
-                            checks.split_off_mut(..n).unwrap(),
-                        )
-                    })
-                },
-                |(items, values, skips, checks)| {
-                    Self::verify_paths::<H>(items, root, &prefix, &parents, values, skips, checks)
-                },
-            );
-            results
-        })
-    }
-
-    fn verify_paths<H: Hasher<Digest = D>>(
-        items: &[(u32, &D, &Self)],
-        root: &D,
-        prefix: &Batch,
-        parents: &Batch,
-        values: &mut [D],
-        skips: &mut [usize],
-        checks: &mut [Result<(), Error>],
-    ) {
-        // Only paths with the same count share a level width. Keep runs in input order.
-        let mut scratch = Vec::new();
-        let mut start = 0;
-        for run in items.chunk_by(|a, b| a.2.leaf_count == b.2.leaf_count) {
-            let end = start + run.len();
-            let results = &mut checks[start..end];
-            let computed = &mut values[start..end];
-            let skipped = &mut skips[start..end];
-            start = end;
-            let count = run[0].2.leaf_count;
-            if run.len() == 1 || count == 0 {
-                for (result, &(position, leaf, proof)) in results.iter_mut().zip(run) {
-                    *result = proof.verify_element_inclusion::<H>(position, leaf, root);
-                }
-                continue;
-            }
-
-            // Each path starts from its own position and leaf digest.
-            prefix.hash::<H, _>(&mut scratch, computed, |i, leaf| {
-                (run[i].0.to_be_bytes(), leaf)
-            });
-
-            // A duplicated right edge consumes no sibling. A missing real sibling
-            // leaves a placeholder in that lane until the exact length check below.
-            let depth = levels_in_tree(count) - 1;
-            let mut size = count;
-            for height in 0..depth {
-                parents.hash::<H, _>(&mut scratch, computed, |i, node| {
-                    let (position, _, proof) = run[i];
-                    let index = position >> height;
-                    if index ^ 1 >= size {
-                        return (node, node);
-                    }
-                    let sibling = proof
-                        .siblings
-                        .get(height - skipped[i])
-                        .copied()
-                        .unwrap_or(node);
-                    if index.is_multiple_of(2) {
-                        (node, sibling)
-                    } else {
-                        (sibling, node)
-                    }
-                });
-                if !size.is_multiple_of(2) {
-                    for (n, &(position, _, _)) in skipped.iter_mut().zip(run) {
-                        *n += usize::from(position >> height == size - 1);
-                    }
-                }
-                size = size.div_ceil(2);
-            }
-
-            // Match scalar error precedence, then compare each count-bound root.
-            prefix.hash::<H, _>(&mut scratch, computed, |_, node| {
-                (count.to_be_bytes(), node)
-            });
-            for (i, &(position, _, proof)) in run.iter().enumerate() {
-                results[i] = if position >= count {
-                    Err(Error::InvalidPosition(position))
-                } else if proof.siblings.len() != depth - skipped[i] {
-                    Err(Error::UnalignedProof)
-                } else if computed[i] != *root {
-                    Err(Error::InvalidProof(
-                        computed[i].to_string(),
-                        root.to_string(),
-                    ))
-                } else {
-                    Ok(())
-                };
-            }
-        }
-    }
-
     /// Verifies that the given `elements` at their respective positions are included
     /// in a Binary Merkle Tree with `root`.
     ///
@@ -976,7 +847,6 @@ mod tests {
     use crate::merkle::hasher::{HINTED_PAIRS, HINTED_SLOTS, Hinted};
     use commonware_codec::{Decode, Encode};
     use commonware_cryptography::sha256::{Digest, Sha256};
-    use commonware_parallel::mocks::explore;
     use rstest::rstest;
 
     type Wide = Hinted<4, 3, 80, 64>;
@@ -1019,88 +889,6 @@ mod tests {
                     .unwrap();
             }
         }
-    }
-
-    #[test]
-    fn verify_many_independent_paths() {
-        // Position 8 has three implicit siblings before meeting the left subtree.
-        let leaves: Vec<_> = (0..9u32)
-            .map(|i| Sha256::hash(&[&i.to_be_bytes()]))
-            .collect();
-        let mut builder = Builder::<Sha256>::new(leaves.len());
-        for leaf in &leaves {
-            builder.add(leaf);
-        }
-        let tree = builder.build();
-        let root = tree.root();
-        let proofs: Vec<_> = (0..9).map(|i| tree.proof(i).unwrap()).collect();
-
-        // The same position appears with both a corrupt proof and a valid one.
-        let mut corrupt = proofs[1].clone();
-        corrupt.siblings[0] = leaves[0];
-        let mut missing = proofs[0].clone();
-        missing.siblings.pop();
-        let mut trailing = proofs[8].clone();
-        trailing.siblings.push(leaves[8]);
-        let mut wrong_count = proofs[0].clone();
-        wrong_count.leaf_count = 10;
-        let huge = Proof {
-            leaf_count: u32::MAX,
-            siblings: vec![leaves[0]; MAX_LEVELS],
-        };
-        let empty = Proof::default();
-        let requests = [
-            (8, &leaves[8], &proofs[8]),
-            (1, &leaves[1], &corrupt),
-            (3, &leaves[3], &proofs[3]),
-            (1, &leaves[1], &proofs[1]),
-            (0, &leaves[0], &missing),
-            (8, &leaves[8], &trailing),
-            (9, &leaves[0], &proofs[0]),
-            (0, &leaves[1], &proofs[0]),
-            (0, &leaves[0], &wrong_count),
-            (0, &leaves[0], &wrong_count),
-            (0, &leaves[0], &empty),
-            (u32::MAX, &leaves[0], &huge),
-            (u32::MAX - 1, &leaves[0], &huge),
-            (8, &leaves[8], &proofs[8]),
-        ];
-
-        // Four independent paths use wide hashes at the leaf, four parents and the root.
-        HINTED_SLOTS.set(0);
-        HINTED_PAIRS.set(0);
-        let checks = Proof::verify_many::<Wide>(&requests[..4], &root, &Sequential);
-        assert!(matches!(
-            checks.as_slice(),
-            [Ok(()), Err(Error::InvalidProof(..)), Ok(()), Ok(())]
-        ));
-        assert_eq!(HINTED_SLOTS.replace(0), 4 * 6);
-        assert_eq!(HINTED_PAIRS.get(), 0);
-        let pair = Proof::verify_many::<Wide>(&requests[..2], &root, &Sequential);
-        assert!(matches!(
-            pair.as_slice(),
-            [Ok(()), Err(Error::InvalidProof(..))]
-        ));
-        assert_eq!(HINTED_SLOTS.get(), 0);
-        assert_eq!(HINTED_PAIRS.get(), 6);
-
-        // Every schedule must preserve all scalar errors, including both root digests.
-        assert!(Proof::verify_many::<Wide>(&[], &root, &Sequential).is_empty());
-        let expected: Vec<_> = requests
-            .iter()
-            .map(|&(pos, leaf, proof)| {
-                proof
-                    .verify_element_inclusion::<Sha256>(pos, leaf, &root)
-                    .map_err(|e| e.to_string())
-            })
-            .collect();
-        let actual = explore(|strategy| {
-            Proof::verify_many::<Wide>(&requests, &root, strategy)
-                .into_iter()
-                .map(|r| r.map_err(|e| e.to_string()))
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(actual, expected);
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/2837
