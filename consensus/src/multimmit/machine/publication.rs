@@ -62,7 +62,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Own messages are counted from the durable retired view. The retained window is therefore the
     /// larger of this profile's view retention and the views the durable state still holds below
     /// the current one. The two agree in steady state. After a restart with a smaller view
-    /// retention, the durable window is larger until the next exit compacts it.
+    /// retention, the durable window is larger until the next generation starts.
     ///
     /// A floor retires the messages of the views below it but not of its own view, since an L-QC
     /// that sets the floor is still published. The duties therefore span the retired view through
@@ -301,14 +301,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// serves it, so publishing its own messages for the view helps no peer.
     fn view_nullified(&self, view: View, successor: Successor) -> bool {
         matches!(successor, Successor::Advance { exited, nullified: true, .. } if exited == view)
-            || matches!(
-                self.durable
-                    .state
-                    .exits
-                    .get(&view)
-                    .map(|proof| proof.as_ref()),
-                Some(Artifact::Nullification(_))
-            )
+            || self.durable.state.nullified_exits.contains(&view)
     }
 
     /// Returns the discharges of `publication`'s outstanding items, in item order, or `None`

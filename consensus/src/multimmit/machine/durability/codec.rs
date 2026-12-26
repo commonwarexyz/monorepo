@@ -14,7 +14,7 @@ use super::{
 use crate::{
     multimmit::{
         config::{Profile, Role},
-        machine::{job::Generation, scheduler::DA_VOTE_RUN},
+        machine::{job::Generation, nullified::NullifiedViews, scheduler::DA_VOTE_RUN},
         scheme::Scheme,
         types::{
             Artifact, ArtifactBatch, ArtifactId, ArtifactKind, ChainId, CodecConfig, DaCertificate,
@@ -27,7 +27,10 @@ use crate::{
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::Digest;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Bounds used to decode one acknowledged machine snapshot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -198,9 +201,10 @@ impl<S: Scheme, D: Digest> EncodeSize for DomainEvent<S, D> {
 impl<S: Scheme, D: Digest> Write for Change<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            Self::GenerationAdvanced(generation) => {
+            Self::GenerationAdvanced { generation, floor } => {
                 0u8.write(buf);
                 generation.write(buf);
+                floor.write(buf);
             }
             Self::OutboxQueued { id, effect } => {
                 1u8.write(buf);
@@ -261,6 +265,21 @@ impl<S: Scheme, D: Digest> Write for Change<S, D> {
                 retired_publications.write(buf);
                 artifact.write(buf);
             }
+            Self::ViewSkipped {
+                exit,
+                floor,
+                retired_publications,
+            } => {
+                8u8.write(buf);
+                exit.write(buf);
+                floor.write(buf);
+                retired_publications.write(buf);
+            }
+            Self::RunExtended { anchor, nullified } => {
+                9u8.write(buf);
+                anchor.write(buf);
+                nullified.write(buf);
+            }
         }
     }
 }
@@ -270,7 +289,10 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
 
     fn read_cfg(buf: &mut impl Buf, config: &Self::Cfg) -> Result<Self, Error> {
         let change = match u8::read(buf)? {
-            0 => Self::GenerationAdvanced(Generation::read(buf)?),
+            0 => Self::GenerationAdvanced {
+                generation: Generation::read(buf)?,
+                floor: View::read(buf)?,
+            },
             1 => Self::OutboxQueued {
                 id: EffectId::read(buf)?,
                 effect: Box::new(DurableEffect::read_cfg(buf, config)?),
@@ -303,6 +325,15 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
                 retired_publications: Vec::read_cfg(buf, &config.retired_cfg())?,
                 artifact: Arc::read_cfg(buf, config)?,
             },
+            8 => Self::ViewSkipped {
+                exit: Arc::read_cfg(buf, config)?,
+                floor: View::read(buf)?,
+                retired_publications: Vec::read_cfg(buf, &config.retired_cfg())?,
+            },
+            9 => Self::RunExtended {
+                anchor: Option::read_cfg(buf, config)?,
+                nullified: NullifiedViews::read(buf)?,
+            },
             tag => return Err(Error::InvalidEnum(tag)),
         };
         Ok(change)
@@ -312,7 +343,9 @@ impl<S: Scheme, D: Digest> Read for Change<S, D> {
 impl<S: Scheme, D: Digest> EncodeSize for Change<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Self::GenerationAdvanced(generation) => generation.encode_size(),
+            Self::GenerationAdvanced { generation, floor } => {
+                generation.encode_size() + floor.encode_size()
+            }
             Self::OutboxQueued { id, effect } => id.encode_size() + effect.encode_size(),
             Self::SignedArtifacts {
                 sign,
@@ -334,6 +367,14 @@ impl<S: Scheme, D: Digest> EncodeSize for Change<S, D> {
                 floor,
                 retired_publications,
             } => proof.encode_size() + floor.encode_size() + retired_publications.encode_size(),
+            Self::ViewSkipped {
+                exit,
+                floor,
+                retired_publications,
+            } => exit.encode_size() + floor.encode_size() + retired_publications.encode_size(),
+            Self::RunExtended { anchor, nullified } => {
+                anchor.encode_size() + nullified.encode_size()
+            }
             Self::FinalityFloorAdvanced {
                 proof,
                 retired_signing,
@@ -1033,13 +1074,13 @@ impl<S: Scheme, D: Digest> Write for DurableState<S, D> {
         self.retired_view.write(buf);
         self.signing_floor.write(buf);
         self.proposal_anchor.write(buf);
-        self.proposal_nullified_through.write(buf);
+        self.nullified.write(buf);
         self.local.write(buf);
         self.signing_reservations.write(buf);
         self.outbox.write(buf);
         self.forwarded_vqcs.write(buf);
         self.forwarded_nullifications.write(buf);
-        self.exits.write(buf);
+        self.nullified_exits.write(buf);
         self.opening_only.write(buf);
         self.carry.write(buf);
     }
@@ -1059,7 +1100,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         let retired_view = View::read(buf)?;
         let signing_floor = Option::read_cfg(buf, &config.event)?;
         let proposal_anchor = Option::read_cfg(buf, &config.event)?;
-        let proposal_nullified_through = View::read(buf)?;
+        let nullified = NullifiedViews::read(buf)?;
         let local = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
 
         // Signing reservations and publications share one outbox bound.
@@ -1076,7 +1117,8 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         )?;
         let forwarded_vqcs = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
         let forwarded_nullifications = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
-        let exits = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
+        let nullified_exits =
+            BTreeSet::read_cfg(buf, &(RangeCfg::from(0..=config.max_artifacts), ()))?;
         let opening_only = bool::read(buf)?;
         let carry = OrdinaryCarry::read_cfg(buf, config)?;
         Ok(Self {
@@ -1090,13 +1132,13 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
             retired_view,
             signing_floor,
             proposal_anchor,
-            proposal_nullified_through,
+            nullified,
             local,
             signing_reservations,
             outbox,
             forwarded_vqcs,
             forwarded_nullifications,
-            exits,
+            nullified_exits,
             opening_only,
             carry,
         })
@@ -1115,13 +1157,13 @@ impl<S: Scheme, D: Digest> EncodeSize for DurableState<S, D> {
             + self.retired_view.encode_size()
             + self.signing_floor.encode_size()
             + self.proposal_anchor.encode_size()
-            + self.proposal_nullified_through.encode_size()
+            + self.nullified.encode_size()
             + self.local.encode_size()
             + self.signing_reservations.encode_size()
             + self.outbox.encode_size()
             + self.forwarded_vqcs.encode_size()
             + self.forwarded_nullifications.encode_size()
-            + self.exits.encode_size()
+            + self.nullified_exits.encode_size()
             + self.opening_only.encode_size()
             + self.carry.encode_size()
     }
@@ -1133,7 +1175,7 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     use crate::multimmit::config::ResourceLimits;
     #[cfg(feature = "arbitrary")]
-    use crate::multimmit::machine::view::{ViewStance, ViewTransition};
+    use crate::multimmit::machine::view::ViewStance;
     use crate::{
         Epochable as _,
         multimmit::{
@@ -1267,7 +1309,7 @@ mod tests {
     #[test]
     fn round_trips_changes_and_effects() {
         let events = [
-            context(Change::GenerationAdvanced(Generation::new(9))),
+            context(Change::generation(Generation::new(9))),
             context(Change::FinalityFloorAdvanced {
                 proof: proof(3),
                 retired_signing: vec![EffectId(1)],
@@ -1396,7 +1438,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_tag_and_trailing_data() {
-        let event = context(Change::GenerationAdvanced(Generation::new(9)));
+        let event = context(Change::generation(Generation::new(9)));
 
         // An unknown change tag is rejected.
         let mut unknown = event.encode().to_vec();
@@ -1433,9 +1475,9 @@ mod tests {
 
     #[test]
     fn rejects_other_durability_schema() {
-        assert_eq!(DURABILITY_SCHEMA_VERSION, 1);
-        for unsupported in [0, 2, u8::MAX] {
-            let mut event = context(Change::GenerationAdvanced(Generation::new(9)))
+        assert_eq!(DURABILITY_SCHEMA_VERSION, 2);
+        for unsupported in [0, 1, 3, u8::MAX] {
+            let mut event = context(Change::generation(Generation::new(9)))
                 .encode()
                 .to_vec();
             event[0] = unsupported;
@@ -1530,7 +1572,7 @@ mod tests {
         // Change tags are dense from zero, and the next tag is rejected.
         let round = Round::new(Epoch::new(7), View::new(3));
         let changes = [
-            Change::GenerationAdvanced(Generation::new(9)),
+            Change::generation(Generation::new(9)),
             Change::OutboxQueued {
                 id: EffectId(5),
                 effect: Box::new(DurableEffect::sign(SignRequest::Nullify { round })),
@@ -1560,6 +1602,15 @@ mod tests {
                 publication: None,
                 retired_publications: Vec::new(),
                 artifact: proof(3),
+            },
+            Change::ViewSkipped {
+                exit: proof(3),
+                floor: View::new(1),
+                retired_publications: Vec::new(),
+            },
+            Change::RunExtended {
+                anchor: None,
+                nullified: NullifiedViews::starting(View::new(1)),
             },
         ];
         for (tag, change) in changes.iter().enumerate() {
@@ -1623,7 +1674,7 @@ mod tests {
             .state
             .forwarded_nullifications
             .insert(View::new(1), proof(1));
-        snapshot.state.exits.insert(View::new(1), proof(1));
+        snapshot.state.nullified_exits.insert(View::new(1));
         let encoded = snapshot.encode();
         assert_eq!(encoded[0], DURABILITY_SCHEMA_VERSION);
         assert_eq!(encoded.len(), snapshot.encode_size());
@@ -1682,17 +1733,26 @@ mod tests {
     fn snapshot_rejects_unsorted_maps() {
         let mut snapshot = snapshot::<FnDsa<FnDsa1024>>(9);
         let state = &mut snapshot.state;
-        state.exits.insert(View::new(1), proof(1));
-        state.exits.insert(View::new(2), proof(2));
+        for view in [1, 2] {
+            state
+                .forwarded_nullifications
+                .insert(View::new(view), proof(view));
+        }
         let encoded = snapshot.encode().to_vec();
 
-        // Exits encode last: a length prefix, then two equal-size entries in ascending order.
+        // The forwarded nullifications are a length prefix, then two equal-size entries in
+        // ascending order. The nullified exits, the opening flag and the carry ledger follow.
+        let state = &snapshot.state;
+        let after = state.nullified_exits.encode_size()
+            + state.opening_only.encode_size()
+            + state.carry.encode_size();
         let entry = View::new(1).encode_size() + proof(1).encode_size();
-        let second = encoded.len() - entry;
+        let second = encoded.len() - after - entry;
         let first = second - entry;
         let mut swapped = encoded[..first].to_vec();
-        swapped.extend_from_slice(&encoded[second..]);
+        swapped.extend_from_slice(&encoded[second..second + entry]);
         swapped.extend_from_slice(&encoded[first..second]);
+        swapped.extend_from_slice(&encoded[second + entry..]);
         assert!(matches!(
             Snapshot::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(swapped, &snapshot_config()),
             Err(Error::Invalid(_, "Keys must ascend"))
@@ -1851,10 +1911,13 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     impl<V: Variant> DomainEvent<FnDsa<V>, Sha256Digest> {
         pub(crate) fn conformance(seed: u64, cursor: Cursor) -> Self {
-            let lane = seed / 8 % 13;
+            let lane = seed / 10 % 13;
             let retired = || vec![EffectId(lane + 1), EffectId(lane + 2)];
-            let change = match seed % 8 {
-                0 => Change::GenerationAdvanced(Generation::new(seed)),
+            let change = match seed % 10 {
+                0 => Change::GenerationAdvanced {
+                    generation: Generation::new(seed),
+                    floor: View::new(seed / 2),
+                },
                 1 => Change::OutboxQueued {
                     id: EffectId(seed + 1),
                     effect: Box::new(conformance_outbox_effect(seed, lane)),
@@ -1890,6 +1953,21 @@ mod tests {
                     proof: conformance_artifact(seed, 9),
                     retired_signing: retired(),
                     retired_publications: vec![EffectId(seed + 3)],
+                },
+                8 => Change::ViewSkipped {
+                    exit: conformance_artifact(seed, 7 + lane % 2),
+                    floor: View::new(seed),
+                    retired_publications: retired(),
+                },
+                9 => Change::RunExtended {
+                    anchor: lane
+                        .is_multiple_of(2)
+                        .then(|| conformance_artifact(seed, 8)),
+                    nullified: {
+                        let mut nullified = NullifiedViews::starting(View::new(seed + 1));
+                        nullified.skip(View::new(seed), View::new(seed + 2), View::new(seed + 5));
+                        nullified
+                    },
                 },
                 _ => unreachable!("change arm must be reduced modulo the complete union"),
             };
@@ -1948,7 +2026,6 @@ mod tests {
             2,
             NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(16).unwrap(),
             NonZeroUsize::new(16).unwrap(),
         );
         Profile::with_limits(
@@ -2240,17 +2317,15 @@ mod tests {
             state.retired_view = View::new(1);
             state.signing_floor = Some(floor);
             state.proposal_anchor = Some(Arc::clone(&anchor));
-            state.proposal_nullified_through = View::new(1);
+            state.nullified = NullifiedViews::starting(View::new(1));
             state
                 .forwarded_vqcs
                 .insert(View::new(1), Arc::clone(&anchor));
             state.local.insert(anchor.id::<Sha256>(), anchor);
         } else if seed.is_multiple_of(2) {
             state.view = View::new(2);
-            state
-                .forwarded_nullifications
-                .insert(round.view(), Arc::clone(&proof));
-            state.exits.insert(round.view(), proof);
+            state.forwarded_nullifications.insert(round.view(), proof);
+            state.nullified_exits.insert(round.view());
         }
 
         if seed % 16 == 1 {
@@ -2354,7 +2429,7 @@ mod tests {
         let mut forwarded = 0u16;
         for seed in 0..128 {
             match DomainEvent::<FnDsa, Sha256Digest>::conformance(seed, Cursor(seed + 1)).change() {
-                Change::GenerationAdvanced(_) => changes |= 1 << 0,
+                Change::GenerationAdvanced { .. } => changes |= 1 << 0,
                 Change::OutboxQueued { effect, .. } => {
                     changes |= 1 << 1;
                     effects |= effect_arms(effect, &mut requests);
@@ -2374,9 +2449,11 @@ mod tests {
                 }
                 Change::ViewAdvanced { .. } => changes |= 1 << 6,
                 Change::FinalityFloorAdvanced { .. } => changes |= 1 << 7,
+                Change::ViewSkipped { .. } => changes |= 1 << 8,
+                Change::RunExtended { .. } => changes |= 1 << 9,
             }
         }
-        assert_eq!(changes, 0b1111_1111);
+        assert_eq!(changes, 0b11_1111_1111);
         assert_eq!(signed, 0b11);
         assert_eq!(effects, 0b0111_1111);
         assert_eq!(requests, 0b11_1111);
@@ -2429,11 +2506,7 @@ mod tests {
                         ViewStance::NoVoted => 2,
                     };
                 nullifications |= 1 << u8::from(slot.nullified());
-                transitions |= 1
-                    << match slot.transition {
-                        ViewTransition::Active => 0,
-                        ViewTransition::Exited(_) => 1,
-                    };
+                transitions |= 1 << u8::from(slot.exited());
                 proposals |= 1 << usize::from(slot.proposal.is_some());
             }
             state_owners |= u8::from(snapshot.state.signing_floor.is_some());

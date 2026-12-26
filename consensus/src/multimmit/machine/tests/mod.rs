@@ -21,4 +21,5 @@ mod producer;
 mod properties;
 mod proposal;
 mod signing;
+mod stranded;
 mod view;

@@ -913,7 +913,7 @@ where
                     .at(&root);
             }
         };
-        let kind = ViewProofKind::from(completion.proof());
+        let kind = ViewProofKind::from(completion.value());
         let resolved = info_span!(
             parent: &span,
             "multimmit.voter.resolve.complete",

@@ -378,22 +378,13 @@ pub(super) fn view_one_vqc(machine: &TestMachine) -> Vqc<FnDsa, Digest> {
     vqc(machine, proposed, &messages)
 }
 
-pub(super) fn leader_extending_view_one_vqc(
+pub(super) fn leader_extending_vqc(
     machine: &TestMachine,
     view: u64,
     parent: &Vqc<FnDsa, Digest>,
 ) -> (LeaderBlock<FnDsa, Digest>, Digest) {
     let protocol = machine.profile().protocol();
-    let (tips, _) = VqcExtraction::new::<Sha256, FnDsa>(parent, protocol.codec_config())
-        .unwrap()
-        .into_parts();
-    let history = TipRecord::new(
-        parent.leader().history(),
-        tips.blocks().to_vec(),
-        parent.leader().proposed_heights(),
-    )
-    .unwrap()
-    .commitment::<Sha256>();
+    let history = tip_record(machine, parent).commitment::<Sha256>();
     let leader = LeaderBlock::new(
         Round::new(protocol.epoch(), View::new(view)),
         parent.id::<Sha256>(),
@@ -403,6 +394,37 @@ pub(super) fn leader_extending_view_one_vqc(
     )
     .unwrap();
     (leader, history)
+}
+
+/// Returns the proposal of closing view `view` that freezes the tips of `parent`.
+pub(super) fn closing_leader(
+    machine: &TestMachine,
+    view: u64,
+    parent: &Vqc<FnDsa, Digest>,
+) -> LeaderBlock<FnDsa, Digest> {
+    let protocol = machine.profile().protocol();
+    LeaderBlock::closing::<Sha256>(
+        Round::new(protocol.epoch(), View::new(view)),
+        parent.id::<Sha256>(),
+        None,
+        tip_record(machine, parent),
+        protocol.codec_config(),
+    )
+    .unwrap()
+}
+
+/// Returns the tips that `parent` extracts, with the history before it.
+fn tip_record(machine: &TestMachine, parent: &Vqc<FnDsa, Digest>) -> TipRecord<Digest> {
+    let codec = machine.profile().codec();
+    let (tips, _) = VqcExtraction::new::<Sha256, FnDsa>(parent, codec)
+        .unwrap()
+        .into_parts();
+    TipRecord::new(
+        parent.leader().history(),
+        tips.blocks().to_vec(),
+        parent.leader().proposed_heights(),
+    )
+    .unwrap()
 }
 
 pub(in crate::multimmit::machine) fn start_profile(
@@ -1014,9 +1036,7 @@ pub(super) fn enqueue_due_batch_controls(
     ));
     let resolver = composer
         .enqueue(Input::ResolutionCompleted(ResolutionCompletion::new(
-            job.issued(),
-            job.view(),
-            proof,
+            job, proof,
         )))
         .unwrap();
     [

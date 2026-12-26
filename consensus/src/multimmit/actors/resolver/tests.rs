@@ -10,7 +10,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
-        machine::{CertificateJob, Generation, ResolutionJob, ViewRequirement},
+        machine::{CertificateJob, Generation, Refusal, ResolutionJob, ViewRequirement},
         mocks::{
             Committee, FnDsa, Mock, RecordingBlocker,
             cluster::{BOUNDED_QUOTA, QUOTA, link_all, start_network},
@@ -727,7 +727,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 scheme: committee.signers[0].clone(),
                 blocker: blocker.clone(),
                 strategy: Sequential,
-                fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                fetch_timeout: NZDuration!(Duration::from_millis(100)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
             },
         );
@@ -811,41 +811,97 @@ fn check_peer_retry(requirement: ViewRequirement) {
             ViewProof::Vqc(Box::new(committee.vqc(requested)))
         };
         let _ = correct_sender.send(
-            Recipients::One(local),
+            Recipients::One(local.clone()),
             resolver_response(request, requested, expected.clone()),
             true,
         );
         let Some(VoterMessage::Resolution { completion, .. }) = voter_receiver.recv().await else {
             panic!("the correct proof must complete the job");
         };
-        assert_eq!(completion.issued().id(), job.issued().id());
-        assert_eq!(completion.issued().generation(), job.issued().generation());
-        assert_eq!(completion.view(), requested);
-        assert_eq!(completion.proof(), &expected);
+        assert_eq!(completion.job(), job);
+        assert_eq!(completion.value(), &expected);
 
-        // A machine rejection is counted apart from unusable responses.
-        assert!(endpoints.reject(job).accepted());
-        context.sleep(Duration::from_millis(10)).await;
+        // A proof the machine refuses leaves the job open, so the fetcher asks again and another
+        // answer completes the same job.
+        for refusal in [Refusal::Invalid, Refusal::Unusable] {
+            assert!(endpoints.reject(job, refusal).accepted());
+            let completion = loop {
+                let (sender, request) = select! {
+                    message = voter_receiver.recv() => {
+                        let Some(VoterMessage::Resolution { completion, .. }) = message else {
+                            panic!("another proof must complete the job");
+                        };
+                        break completion;
+                    },
+                    request = malicious_receiver.recv() => (&mut malicious_sender, request),
+                    request = correct_receiver.recv() => (&mut correct_sender, request),
+                };
+                let (_, request) = request.expect("a peer must receive the retry");
+                let _ = sender.send(
+                    Recipients::One(local.clone()),
+                    resolver_response(request, requested, expected.clone()),
+                    true,
+                );
+            };
+            assert_eq!(completion.job(), job);
+        }
+
+        // A refusal is counted apart from unusable responses.
         let metrics = context.encode();
-        assert!(metrics.contains("resolver_rejected_total 1\n"), "{metrics}");
+        assert!(metrics.contains("resolver_rejected_total 2\n"), "{metrics}");
         assert!(
             metrics.contains("resolver_mismatched_total 1\n"),
             "{metrics}"
         );
         assert!(blocker.blocked().is_empty());
+
+        // The node's own store answers without a fetch. Once the machine refuses that proof, the
+        // job goes to a peer.
+        assert!(endpoints.cancel(job).accepted());
+        let stored = requested.next();
+        let proof: ViewProof<FnDsa, Digest> = ViewProof::Vqc(Box::new(committee.vqc(stored)));
+        assert!(endpoints.retain(proof).accepted());
+        let job = ResolutionJob::issue(10, Generation::new(13), stored);
+        assert!(
+            endpoints
+                .resolve(ResolveRequest {
+                    root: Span::none(),
+                    span: Span::none(),
+                    round: Round::new(committee.config.epoch(), stored),
+                    job,
+                })
+                .accepted()
+        );
+        let Some(VoterMessage::Resolution { completion, .. }) = voter_receiver.recv().await else {
+            panic!("the stored proof must complete the job");
+        };
+        assert_eq!(completion.job(), job);
+        assert!(endpoints.reject(job, Refusal::Unusable).accepted());
+        loop {
+            let (_, request) = select! {
+                request = malicious_receiver.recv() => request,
+                request = correct_receiver.recv() => request,
+            }
+            .expect("a peer must receive the request");
+            let mut request = Copying(request.as_ref());
+            let _ = u64::read(&mut request).unwrap();
+            let _ = u8::read(&mut request).unwrap();
+            if ResolverKey::read(&mut request).unwrap() == ResolverKey::View(stored) {
+                break;
+            }
+        }
         task.abort();
         let _ = task.await;
     });
 }
 
 #[test]
-fn control_overflow_coalesces_only_between_job_barriers() {
+fn control_overflow_keeps_live_jobs_and_the_final_retention() {
     // The mock scheme keeps the thousands of certificates this queue test retains cheap to build.
     let committee = Committee::<Mock>::builder(7, 6).build();
     let mut expected = State::new();
     let mut overflow = ControlOverflow::default();
 
-    // Retains and prunes before the first job form one delta.
     for index in 0..1_024 {
         let view = 8 + index % 3;
         let proof = if index % 2 == 0 {
@@ -866,18 +922,35 @@ fn control_overflow_coalesces_only_between_job_barriers() {
         }
     }
 
-    let first = ResolutionJob::issue(1, Generation::new(3), View::new(9));
-    Message::handle(
-        &mut overflow,
-        Message::Resolve(ResolveRequest {
+    // Requests that change while the resolver is stalled leave nothing behind.
+    let generation = Generation::new(3);
+    let chain = ChainId::new(0);
+    for sequence in 0..1_024 {
+        let job = ResolutionJob::issue(sequence, generation, View::new(9));
+        let resolve = Message::Resolve(ResolveRequest {
             root: Span::none(),
             span: Span::none(),
             round: Round::new(Epoch::new(4), View::new(9)),
-            job: first,
-        }),
-    );
+            job,
+        });
+        Message::handle(&mut overflow, resolve);
+        let certificate = CertificateJob::issue(sequence, generation, chain, Height::new(sequence));
+        let resolve = Message::ResolveCertificate(CertificateRequest {
+            root: Span::none(),
+            span: Span::none(),
+            job: certificate,
+        });
+        Message::handle(&mut overflow, resolve);
+        Message::handle(&mut overflow, Message::Cancel { job });
+        Message::handle(
+            &mut overflow,
+            Message::CancelCertificate { job: certificate },
+        );
+        assert!(overflow.jobs.is_empty());
+    }
 
-    // A floor and a prune between the resolve and the cancel form a second delta.
+    // The resolver already knows the first job, so it must hear the cancellation.
+    let first = ResolutionJob::issue(1_024, generation, View::new(9));
     let floor = ViewProof::Lqc(Box::new(committee.lqc(View::new(12))));
     expected.retain(floor.clone());
     Message::handle(&mut overflow, Message::Retain { proof: floor });
@@ -890,16 +963,20 @@ fn control_overflow_coalesces_only_between_job_barriers() {
     );
     Message::handle(&mut overflow, Message::Cancel { job: first });
 
-    // A third delta of retains precedes the reject.
-    let second = ResolutionJob::issue(2, Generation::new(3), View::new(14));
+    let second = ResolutionJob::issue(1_025, generation, View::new(14));
     for index in 0..1_024 {
         let proof = ViewProof::Vqc(Box::new(committee.vqc(View::new(14 + index % 2))));
         expected.retain(proof.clone());
         Message::handle(&mut overflow, Message::Retain { proof });
     }
-    Message::handle(&mut overflow, Message::Reject { job: second });
-
-    assert_eq!(overflow.chunks.len(), 6);
+    let refusal = Refusal::Invalid;
+    Message::handle(
+        &mut overflow,
+        Message::Reject {
+            job: second,
+            refusal,
+        },
+    );
 
     // Draining keeps the job order and reproduces the retained state.
     let mut drained = Vec::new();
@@ -913,22 +990,22 @@ fn control_overflow_coalesces_only_between_job_barriers() {
     let mut controls = Vec::new();
     for message in drained {
         match message {
-            Message::Resolve(request) => controls.push((0, request.job)),
             Message::Cancel { job } => controls.push((1, job)),
-            Message::Reject { job } => controls.push((2, job)),
+            Message::Reject { job, .. } => controls.push((2, job)),
             Message::Retain { proof } => {
                 observed.retain(proof);
             }
             Message::Prune { through } => observed.prune(through),
-            Message::ResolveCertificate(_)
+            Message::Resolve(_)
+            | Message::ResolveCertificate(_)
             | Message::CancelCertificate { .. }
             | Message::RejectCertificate { .. }
             | Message::RetainCertificate { .. } => {
-                unreachable!("the overflow must hold no certificate controls")
+                unreachable!("the overflow must hold no other control")
             }
         }
     }
-    assert_eq!(controls, vec![(0, first), (1, first), (2, second)]);
+    assert_eq!(controls, vec![(1, first), (2, second)]);
     for view in 0..=16 {
         let view = View::new(view);
         assert_eq!(
@@ -939,7 +1016,7 @@ fn control_overflow_coalesces_only_between_job_barriers() {
 }
 
 #[test]
-fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
+fn control_overflow_resumes_after_backpressure() {
     let committee = committee();
     let mut overflow = ControlOverflow::default();
     let job = ResolutionJob::issue(1, Generation::new(3), View::new(9));
@@ -947,13 +1024,8 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
     let late = ViewProof::Vqc(Box::new(committee.vqc(View::new(10))));
     let floor = ViewProof::Lqc(Box::new(committee.lqc(View::new(9))));
 
-    // Queue a retain, a cancel, and a trailing delta of retains and a prune.
-    Message::handle(
-        &mut overflow,
-        Message::Retain {
-            proof: early.clone(),
-        },
-    );
+    // Queue retains and a prune around a cancel. The floor and the prune drop the first retain.
+    Message::handle(&mut overflow, Message::Retain { proof: early });
     Message::handle(&mut overflow, Message::Cancel { job });
     Message::handle(
         &mut overflow,
@@ -992,8 +1064,7 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
     }
     assert!(!overflow.is_empty());
 
-    // Accept one message per drain, so every chunk resumes where the last drain stopped and the
-    // prune point, floor, and exit of the trailing delta are each handed back once.
+    // Accept one message per drain, so every part resumes where the last drain stopped.
     let mut drained = Vec::new();
     while !overflow.is_empty() {
         let mut accepted = false;
@@ -1010,18 +1081,16 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
     assert!(matches!(
         drained.as_slice(),
         [
-            Message::Retain { proof: first },
-            Message::Cancel { job: cancelled },
             Message::Prune { through },
             Message::Retain { proof: retained_floor },
-            Message::Retain { proof: second },
+            Message::Retain { proof: exit },
+            Message::Cancel { job: cancelled },
             Message::RetainCertificate { certificate: a },
             Message::RetainCertificate { certificate: b },
-        ] if *first == early
-            && *cancelled == job
-            && *through == View::new(9)
+        ] if *through == View::new(9)
             && *retained_floor == floor
-            && *second == late
+            && *exit == late
+            && *cancelled == job
             && *a.header() == header_at(&committee, first_chain, 5)
             && *b.header() == header_at(&committee, second_chain, 4)
     ));
@@ -1182,7 +1251,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
             panic!("the certificate must complete the job");
         };
         assert_eq!(completion.job(), job);
-        assert_eq!(completion.certificate(), &expected);
+        assert_eq!(completion.value(), &expected);
 
         task.abort();
         let _ = task.await;
@@ -1342,8 +1411,8 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
             panic!("expected the requested certificate");
         };
         assert_eq!(completion.job(), job);
-        assert_eq!(completion.certificate(), &certificate);
-        assert!(verifier.verify_receipt(&mut context, completion.certificate(), &Sequential));
+        assert_eq!(completion.value(), &certificate);
+        assert!(verifier.verify_receipt(&mut context, completion.value(), &Sequential));
         assert!(network.blocked().await.unwrap().is_empty());
     });
 }

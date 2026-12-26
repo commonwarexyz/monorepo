@@ -161,14 +161,6 @@ pub enum Error {
         /// The configured artifact cache capacity.
         actual: usize,
     },
-    /// The forwarding history cannot retain both exit-certificate classes for every retained view.
-    #[error("forwarding history capacity {actual} is below the required minimum {required}")]
-    ForwardingHistoryTooSmall {
-        /// Two certificates per retained view.
-        required: usize,
-        /// The configured capacity.
-        actual: usize,
-    },
     /// The finality pool partition cannot hold the pinned pools and one live pool for each of
     /// `f + 1` owners.
     #[error("finality pool capacity {actual} is below the required minimum {required}")]

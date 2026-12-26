@@ -405,6 +405,14 @@ impl<D: Digest> AccountabilityState<D> {
 }
 
 #[cfg(test)]
+impl<D: Digest> AccountabilityState<D> {
+    /// Returns the number of signers and views with a retained claim.
+    pub(super) fn retained_claims(&self) -> usize {
+        self.views.len()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::Epoch;

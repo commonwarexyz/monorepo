@@ -21,7 +21,7 @@ use crate::{
         scheme::Scheme,
         types::{Anchor, Artifact, ArtifactId, ChainId},
     },
-    types::{Attributable, Height},
+    types::{Attributable, Height, View},
 };
 use commonware_cryptography::Hasher;
 use std::sync::Arc;
@@ -152,7 +152,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Evicts refetchable future gossip with [`Self::evict_future_gossip`] until an admitted view
     /// proof fits its bounds or nothing is left to evict.
-    fn make_room_for_view_proof(&mut self, future: bool) -> Result<(), StepError> {
+    pub(super) fn make_room_for_view_proof(&mut self, future: bool) -> Result<(), StepError> {
         let resources = self.profile.resources();
         while (future && self.store.future.len() >= resources.max_future_artifacts())
             || self.store.artifacts.len() + self.local_artifact_reservations()
@@ -166,7 +166,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     /// Retains an artifact awaiting the verification `ticket`, with its claims and indexes.
-    fn insert_pending(
+    pub(super) fn insert_pending(
         &mut self,
         ticket: VerificationTicket<H::Digest>,
         observation: Observation,
@@ -181,10 +181,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // dependency that the view owner cannot discharge.
         let deferred_proposal = matches!(artifact.as_ref(), Artifact::LeaderBlock(_))
             && self.missing_dependency(artifact).is_some();
-        if !deferred_proposal {
-            self.views.claim(id, observation, artifact);
+        if !self.far_exit(artifact) {
+            if !deferred_proposal {
+                self.views.claim(id, observation, artifact);
+            }
+            self.claim_finality(id, observation, Arc::clone(artifact))?;
         }
-        self.claim_finality(id, observation, Arc::clone(artifact))?;
         debug_assert_eq!(provisions, artifact.provisions::<H>());
         let provisions = Arc::<[_]>::from(provisions);
         self.dependencies.add_provider(id, &provisions);
@@ -296,12 +298,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Some(Rejection::ArtifactTooLarge);
         }
         if let Some(view) = artifact.view()
-            && view > self.durable.state.view
-            && !artifact.self_certifying_view()
-            && view.get().saturating_sub(self.durable.state.view.get())
-                > resources.max_future_view_distance()
+            && self.beyond_horizon(view)
         {
-            return Some(Rejection::FutureView);
+            // An L-QC moves the node at once. Of the exits only the furthest can.
+            let moves = match artifact {
+                Artifact::Lqc(_) => true,
+                Artifact::Vqc(_) | Artifact::Nullification(_) => self.views.beyond_parked(view),
+                _ => false,
+            };
+            if !moves {
+                return Some(Rejection::FutureView);
+            }
         }
         if !self.readable(artifact) {
             return Some(Rejection::RetiredView);
@@ -323,6 +330,23 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Some(Rejection::FutureHeight);
         }
         None
+    }
+
+    /// Returns whether `view` lies too far ahead of the current one to collect its messages.
+    const fn beyond_horizon(&self, view: View) -> bool {
+        let horizon = self.profile.resources().max_future_view_distance();
+        view.get().saturating_sub(self.durable.state.view.get()) > horizon
+    }
+
+    /// Returns whether `artifact` is an exit beyond the horizon.
+    ///
+    /// Such an exit only tells the node how far the committee got, so the view state parks the
+    /// furthest one and nothing else is derived from it until the node reaches its view.
+    pub(super) fn far_exit(&self, artifact: &Artifact<S, H::Digest>) -> bool {
+        matches!(artifact, Artifact::Vqc(_) | Artifact::Nullification(_))
+            && artifact
+                .view()
+                .is_some_and(|view| self.beyond_horizon(view))
     }
 
     /// Returns the greatest height known certified on `chain`, from its durable certified tip or a
@@ -411,7 +435,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 let read = view > self.durable.state.retired_view
                     || view == self.parent_floor()
                     || self.views.named(&id.certificate())
-                    || self.resolution.requirement(view) == Some(ViewRequirement::Exit);
+                    || self.gap_request() == Some((view, ViewRequirement::Exit));
                 return (!read).then_some(ObservationStatus::Rejected(Rejection::RetiredView));
             }
             _ => {}

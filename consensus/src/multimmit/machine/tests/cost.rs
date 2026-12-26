@@ -169,7 +169,7 @@ fn verified_lqc_reuses_its_exact_parent_projection() {
             .finality_proof(&Arc::new(proof.as_ref().clone()))
             .is_none()
     );
-    let forwarded = machine.views.next_forward().unwrap();
+    let forwarded = machine.views.next_forward(View::new(1), None).unwrap();
     assert!(Arc::ptr_eq(&forwarded, &expected));
 }
 
@@ -331,7 +331,6 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(128).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
 
     // Size the pipeline depth and extension bound to spread `payloads` and `extensions` across

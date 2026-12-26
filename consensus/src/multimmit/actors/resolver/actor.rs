@@ -17,7 +17,7 @@ use crate::{
             voter::Resolutions,
         },
         machine::{
-            CertificateCompletion, CertificateJob, ResolutionCompletion, ResolutionJob,
+            CertificateCompletion, CertificateJob, Refusal, ResolutionCompletion, ResolutionJob,
             ViewRequirement,
         },
         scheme::{Generic, Scheme},
@@ -235,15 +235,6 @@ where
 struct Verdict {
     jobs: BTreeSet<Subscriber>,
     response: oneshot::Sender<VerdictOutcome>,
-}
-
-/// How the machine settled a job that a peer delivery may be waiting on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    /// The machine retracted the job. Deliveries waiting only on it settle as valid.
-    Cancelled,
-    /// The machine rejected the delivered proof. Deliveries carrying it settle as invalid.
-    Rejected,
 }
 
 /// A retained view proof and its canonical encoding, cached once a peer requests it.
@@ -640,20 +631,14 @@ where
     fn on_control(&mut self, message: Message<S, H::Digest>) {
         match message {
             Message::Resolve(request) => self.on_resolve(request),
-            Message::Cancel { job } => self.retire(Subscriber::View(job), Outcome::Cancelled),
-            Message::Reject { job } => {
-                self.metrics.rejected.inc();
-                self.retire(Subscriber::View(job), Outcome::Rejected);
-            }
+            Message::Cancel { job } => self.cancel(Subscriber::View(job)),
+            Message::Reject { job, refusal } => self.refuse(Subscriber::View(job), refusal),
             Message::Retain { proof } => self.state.retain(proof),
             Message::Prune { through } => self.state.prune(through),
             Message::ResolveCertificate(request) => self.on_resolve_certificate(request),
-            Message::CancelCertificate { job } => {
-                self.retire(Subscriber::Certificate(job), Outcome::Cancelled);
-            }
-            Message::RejectCertificate { job } => {
-                self.metrics.rejected.inc();
-                self.retire(Subscriber::Certificate(job), Outcome::Rejected);
+            Message::CancelCertificate { job } => self.cancel(Subscriber::Certificate(job)),
+            Message::RejectCertificate { job, refusal } => {
+                self.refuse(Subscriber::Certificate(job), refusal);
             }
             Message::RetainCertificate { certificate } => self.retain_certificate(certificate),
         }
@@ -693,9 +678,14 @@ where
             view = job.view().get().traced(),
             job = job.issued().id().get().traced(),
         );
+        self.fetch(Subscriber::View(job), span);
+    }
+
+    /// Asks peers for the answer to `job`.
+    fn fetch(&mut self, job: Subscriber, span: Span) {
         let _ = self.fetcher.fetch(Fetch {
-            key: Subscriber::View(job).key(),
-            subscriber: Subscriber::View(job),
+            key: job.key(),
+            subscriber: job,
             span,
         });
     }
@@ -726,11 +716,7 @@ where
             after = job.after().get().traced(),
             job = job.issued().id().get().traced(),
         );
-        let _ = self.fetcher.fetch(Fetch {
-            key: subscriber.key(),
-            subscriber,
-            span,
-        });
+        self.fetch(subscriber, span);
     }
 
     /// Serves one durable DA certificate, replacing a lower one of its chain.
@@ -956,7 +942,7 @@ where
         self.metrics
             .resolved_latency
             .observe_between(origin.started_at, self.context.current());
-        let completion = ResolutionCompletion::new(job.issued(), job.view(), proof);
+        let completion = ResolutionCompletion::new(job, proof);
         let round = origin
             .round
             .unwrap_or_else(|| Round::new(self.epoch, job.view()));
@@ -970,14 +956,32 @@ where
             .resolved(origin.root.clone(), span, round, completion);
     }
 
-    /// Stops tracking one job the machine settled and answers the peer deliveries waiting on it.
-    fn retire(&mut self, job: Subscriber, outcome: Outcome) {
+    /// Stops tracking one job the machine no longer needs.
+    fn cancel(&mut self, job: Subscriber) {
         self.outstanding.remove(&job);
         if let Subscriber::View(view_job) = job {
             self.pending_local.remove(&view_job);
         }
-        self.verdicts.settle(job, outcome);
+        self.verdicts.cancel(job);
         let _ = self.fetcher.retain(move |_, candidate| *candidate != job);
+    }
+
+    /// Answers the peer whose proof the machine refused. The job and its fetch stay open, so the
+    /// engine turns to other peers and remembers which it already tried.
+    fn refuse(&mut self, job: Subscriber, refusal: Refusal) {
+        let Some(origin) = self.outstanding.get(&job) else {
+            return;
+        };
+        self.metrics.rejected.inc();
+        let outcome = match refusal {
+            Refusal::Invalid => VerdictOutcome::Invalid,
+            Refusal::Unusable => VerdictOutcome::Unresolved,
+        };
+        if !self.verdicts.refuse(job, outcome) {
+            // The proof came from this node's own store, which opened no fetch.
+            let span = origin.root.clone();
+            self.fetch(job, span);
+        }
     }
 }
 
@@ -995,18 +999,23 @@ impl Verdicts {
         }
     }
 
-    /// Settles `job` in every delivery waiting on it.
-    ///
-    /// A rejection answers every delivery carrying `job` as invalid. A cancellation answers a
-    /// delivery as valid once no other job can reject it.
-    fn settle(&mut self, job: Subscriber, outcome: Outcome) {
-        let settled = self.0.extract_if(.., |verdict| {
-            verdict.jobs.remove(&job) && (outcome == Outcome::Rejected || verdict.jobs.is_empty())
+    /// Accepts every delivery that waited only on `job`.
+    fn cancel(&mut self, job: Subscriber) {
+        let accepted = self.0.extract_if(.., |verdict| {
+            verdict.jobs.remove(&job) && verdict.jobs.is_empty()
         });
-        for verdict in settled {
-            verdict
-                .response
-                .send_lossy((outcome == Outcome::Cancelled).into());
+        for verdict in accepted {
+            verdict.response.send_lossy(true.into());
         }
+    }
+
+    /// Answers every delivery for `job` with `outcome` and returns whether there was one.
+    fn refuse(&mut self, job: Subscriber, outcome: VerdictOutcome) -> bool {
+        let mut answered = false;
+        for verdict in self.0.extract_if(.., |verdict| verdict.jobs.contains(&job)) {
+            verdict.response.send_lossy(outcome);
+            answered = true;
+        }
+        answered
     }
 }

@@ -45,6 +45,11 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
         }
     }
 
+    /// Returns whether nothing is retained or pruned.
+    pub(super) fn is_empty(&self) -> bool {
+        self.floor.is_none() && self.exits.is_empty() && self.pruned.is_none()
+    }
+
     /// Retains `proof`, converted to `T`, if the rules keep it.
     pub(super) fn retain<P>(&mut self, proof: P)
     where

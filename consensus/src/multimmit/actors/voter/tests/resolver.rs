@@ -1,29 +1,30 @@
 //! Resolver port and view-proof resolution tests.
 
-use super::harness::{Node, NodeBuilder, Requested};
+use super::harness::{Node, NodeBuilder, Requested, tuning};
 use crate::{
-    Viewable as _,
+    Epochable as _, Viewable as _,
     multimmit::{
-        actors::resolver::ResolveRequest,
+        actors::resolver::{ResolveRequest, ResolverKey},
         config::Role,
         machine::ViewRequirement,
         mocks::{Committee, FnDsa, cluster::start_network},
         types::{Artifact, Nullification, ViewMessage, ViewProof, Vote, Vqc},
         wire::{CertificateMessage, ConsensusMessage, Envelope},
     },
-    types::{Attributable as _, Participant, View},
+    types::{Attributable as _, Participant, Round, View},
 };
-use commonware_codec::{Decode as _, Encode as _};
+use bytes::BytesMut;
+use commonware_codec::{Copying, Decode as _, Encode as _, ReadExt as _, Write as _};
 use commonware_cryptography::{Sha256, ed25519, sha256::Digest as D};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{Receiver, Recipients, Sender as _, simulated::Link};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Runner as _,
-    deterministic::{Context, Runner as DeterministicRunner},
+    Clock as _, Runner as _, Spawner as _, Supervisor as _,
+    deterministic::{Config, Context, Runner as DeterministicRunner},
 };
 use commonware_utils::{NZDuration, probability, test_rng};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 type Suite = FnDsa;
 
@@ -174,5 +175,94 @@ fn skipped_view_nullification_resolves_from_a_peer_node() {
             () = context.sleep(Duration::from_millis(450)) => panic!("gap retrieval must enable a vote before the view times out"),
         }
         assert!(node.inspect().await.ready_artifacts().contains(&expected));
+    });
+}
+
+/// A node that missed four exits recovers them from its peers although one of the five answers
+/// correctly once and then with signatures that do not verify.
+#[test_traced]
+fn a_faulty_peer_does_not_starve_recovery() {
+    for seed in 0..4 {
+        recover_past_a_faulty_peer(seed);
+    }
+}
+
+fn recover_past_a_faulty_peer(seed: u64) {
+    const FAULTY: usize = 1;
+    const AHEAD: u64 = 5;
+    let config = Config::default()
+        .with_seed(seed)
+        .with_timeout(Some(Duration::from_secs(10)));
+    DeterministicRunner::new(config).start(|context| async move {
+        let mut node = NodeBuilder::new(49, Role::Validator(Participant::new(0)), "voter")
+            .production_resolver()
+            .start(&context)
+            .await;
+        let other = Committee::<Suite>::builder(50, 6).build();
+        let epoch = node.committee.config.epoch();
+        let views = (1..=AHEAD).map(View::new);
+        let encode = |proof| ViewProof::<Suite, D>::Nullification(Box::new(proof)).encode();
+        let correct = views
+            .clone()
+            .map(|view| (view, encode(node.committee.nullification(view))))
+            .collect::<BTreeMap<_, _>>();
+        let wrong = views
+            .map(|view| {
+                let foreign = other.nullification(view);
+                let proof =
+                    Nullification::new(Round::new(epoch, view), foreign.certificate().clone())
+                        .unwrap();
+                (view, encode(proof))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for peer in 1..6 {
+            let (mut sender, mut receiver) = node.peer(peer, 3).await;
+            let me = node.me.clone();
+            let (correct, wrong) = (correct.clone(), wrong.clone());
+            context.child("peer").spawn(move |_| async move {
+                let mut truthful = if peer == FAULTY { 1 } else { usize::MAX };
+                while let Ok((_, request)) = receiver.recv().await {
+                    let mut request = Copying(request.as_ref());
+                    let id = u64::read(&mut request).unwrap();
+                    if u8::read(&mut request).unwrap() != 0 {
+                        continue;
+                    }
+                    let (ResolverKey::View(view) | ResolverKey::Nullification(view)) =
+                        ResolverKey::read(&mut request).unwrap()
+                    else {
+                        continue;
+                    };
+                    let proofs = if truthful > 0 { &correct } else { &wrong };
+                    truthful = truthful.saturating_sub(1);
+                    let mut response = BytesMut::new();
+                    id.write(&mut response);
+                    match proofs.get(&view) {
+                        Some(proof) => {
+                            1u8.write(&mut response);
+                            proof.write(&mut response);
+                        }
+                        None => 2u8.write(&mut response),
+                    }
+                    sender.send(Recipients::One(me.clone()), response.freeze(), true);
+                }
+            });
+        }
+
+        // The node only hears the exit of the last view. Until its first timer fires it could still
+        // vote, so it leaves no view without that view's exit and must fetch the others.
+        let started = context.current();
+        let (mut certificates, _) = node.peer(2, 2).await;
+        let last = node.committee.nullification(View::new(AHEAD));
+        certificates.send(
+            Recipients::One(node.me.clone()),
+            node.envelope(CertificateMessage::<Suite, D>::Nullification(last))
+                .encode(),
+            true,
+        );
+        while node.inspect().await.view() <= View::new(AHEAD) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed = context.current().duration_since(started).unwrap();
+        assert!(elapsed < tuning().view_timeout, "{elapsed:?}");
     });
 }

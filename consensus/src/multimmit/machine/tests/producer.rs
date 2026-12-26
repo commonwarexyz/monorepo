@@ -569,8 +569,7 @@ fn crash_recovery_rejects_mismatched_old_resolution_completions_as_stale() {
         assert_ne!(old.issued().generation(), current.issued().generation());
         let completed = restored
             .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-                old.issued(),
-                old.view(),
+                old,
                 mismatched_resolution_proof(&restored),
             )))
             .unwrap();

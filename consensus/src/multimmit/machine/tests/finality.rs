@@ -13,7 +13,7 @@ use crate::{
             capability::{Capability, CryptoJob, ResolverCommand},
             durability::{Change, DurableEffect, PersistDirective, SignRequest},
             finality::{FinalityError, FinalityOutput, FinalityState, LqcAggregateCompletion},
-            input::{CryptoCompletion, Input, ObservationStatus, StepError, StepStatus},
+            input::{CryptoCompletion, Input, ObservationStatus, Step, StepError, StepStatus},
             job::Generation,
             scheduler::WorkKey,
             testing::{
@@ -208,7 +208,6 @@ fn pool_stickiness_follows_observation_not_verification_completion() {
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
     let profile = Harness::observer()
         .participants(6)
@@ -463,7 +462,6 @@ fn independent_finality_pools_aggregate_in_parallel() {
         NonZeroUsize::new(32).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
     let profile = Harness::observer()
         .participants(6)
@@ -776,7 +774,6 @@ fn vqc_constituents_preserve_finality_observation_order() {
             NonZeroUsize::new(64).unwrap(),
             NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(32).unwrap(),
-            NonZeroUsize::new(64).unwrap(),
         );
         let profile = Harness::observer()
             .participants(6)
@@ -1676,7 +1673,7 @@ fn finality_primaries_rotate_across_correct_owners_and_views() {
 
 #[test]
 fn lqc_completion_must_match_the_selected_vote_transcript() {
-    let profile = Harness::observer().participants(6).profile();
+    let profile = Harness::validator(5).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
     let proposed = leader(&machine, 2);
     let (vqc_aggregate, aggregate) = drive_unanimous_votes(&mut machine, &proposed);
@@ -1716,12 +1713,7 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
         ))))
         .unwrap();
     let completed_vqc = machine.settle(completed_vqc, Until::CursorAdvance);
-    let retained_vqc = machine.persist(&completed_vqc.persist_job(), Until::CursorAdvance);
-    let forwarding = retained_vqc.persist_job();
-
-    // Fold the forwarding acknowledgement's own release here so the next window holds only
-    // the L-QC staging effects.
-    machine.persist(&forwarding, Until::CursorAdvance);
+    machine.persist(&completed_vqc.persist_job(), Until::CursorAdvance);
 
     // The corrected transcript completes and is journaled as a view certificate.
     let selected = aggregate.votes().cloned().collect::<Vec<_>>();
@@ -1738,6 +1730,14 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
         .unwrap();
     assert_eq!(completed.status(), &StepStatus::Accepted);
     let completed = machine.settle(completed, Until::CursorAdvance);
+
+    // The floor moves the node past view one, so the V-QC under it is forwarded first.
+    let forwarding = completed.persist_job();
+    assert!(matches!(
+        forwarding.events()[0].change(),
+        Change::ArtifactForwarded { artifact, .. } if matches!(artifact.as_ref(), Artifact::Vqc(_))
+    ));
+    let completed = machine.persist(&forwarding, Until::CursorAdvance);
     let job = completed.persist_job();
     assert!(matches!(
         job.events()[0].change(),
@@ -1746,21 +1746,20 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
 
     // The corrected transcript is finality evidence this node retains for itself, so neither
     // staging nor persistence releases a publication for it.
-    assert!(
-        completed.capabilities().iter().all(|effect| {
-            !durable_effect(effect)
+    let publishes_lqc = |step: &Step<FnDsa, Digest>| {
+        step.has(|effect| {
+            durable_effect(effect)
                 .and_then(EffectExt::broadcast_one)
-                .is_some()
-        }),
+                .is_some_and(|artifact| matches!(artifact.as_ref(), Artifact::Lqc(_)))
+        })
+    };
+    assert!(
+        !publishes_lqc(&completed),
         "staging must not publish the assembled certificate"
     );
     let persisted = machine.persist(&job, Until::CursorAdvance);
     assert!(
-        persisted.capabilities().iter().all(|effect| {
-            !durable_effect(effect)
-                .and_then(EffectExt::broadcast_one)
-                .is_some()
-        }),
+        !publishes_lqc(&persisted),
         "persistence must not publish the assembled certificate"
     );
     assert!(matches!(machine.signing_floor(), Some(Artifact::Lqc(_))));
