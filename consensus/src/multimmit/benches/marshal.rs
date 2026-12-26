@@ -241,7 +241,7 @@ fn stage_blocks() -> Duration {
         let custody = try_join_all(
             blocks
                 .iter()
-                .map(|block| mailbox.stage_block(Arc::clone(block))),
+                .map(|block| mailbox.stage_block(Arc::clone(block), None)),
         )
         .await
         .unwrap();

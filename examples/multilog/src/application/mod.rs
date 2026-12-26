@@ -15,7 +15,7 @@ use crate::{bench::Schedule, committee::Suite};
 pub use actor::Actor;
 pub use block::{Block, Body};
 use commonware_consensus::multimmit::{marshal, types::ChainId};
-use commonware_cryptography::{Sha256, ed25519};
+use commonware_cryptography::{Sha256, ed25519, sha256::Digest};
 pub use mailbox::Mailbox;
 pub use reporter::OutputReporter;
 use std::{
@@ -27,7 +27,7 @@ use std::{
 pub type Marshal = marshal::Mailbox<Sha256, Suite, Body>;
 
 /// Marshal's relay that broadcasts this node's staged blocks to peers.
-pub type Relay = marshal::Relay<Sha256, Body, ed25519::PublicKey>;
+pub type Relay = marshal::Relay<Digest, ed25519::PublicKey>;
 
 /// How a producer shapes its blocks.
 #[derive(Clone, Debug)]

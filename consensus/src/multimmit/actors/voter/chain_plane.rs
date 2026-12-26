@@ -35,7 +35,7 @@ use crate::{
             ValidationCompletion, ValidationId, ValidatorCommand,
         },
         scheme::Scheme,
-        types::{BlockRef, ChainId, Context},
+        types::{BlockRef, ChainId, Request},
     },
     types::Height,
 };
@@ -378,7 +378,7 @@ pub(crate) struct Actor<E, H, A, S>
 where
     E: Clock + Spawner + Metrics,
     H: Hasher,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     S: Scheme,
 {
     context: E,
@@ -390,7 +390,7 @@ impl<E, H, A, S> Actor<E, H, A, S>
 where
     E: Clock + Spawner + Metrics,
     H: Hasher,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     S: Scheme,
 {
     /// Creates the plane and its command mailbox.
@@ -457,7 +457,7 @@ struct Running<E, H, A, S>
 where
     E: Clock + Spawner + Metrics,
     H: Hasher,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     S: Scheme,
 {
     context: ContextCell<E>,
@@ -472,7 +472,7 @@ impl<E, H, A, S> Running<E, H, A, S>
 where
     E: Clock + Spawner + Metrics,
     H: Hasher,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     S: Scheme,
 {
     /// Drains commands and validation completions until the voter drops the mailbox or the runtime
@@ -551,7 +551,7 @@ where
             let mut automaton = self.config.automaton.clone();
             let started_at = self.context.current();
             let aborter = verifies.push(async move {
-                let receiver = automaton.verify(context, commitment).await;
+                let receiver = automaton.verify(context.into(), commitment).await;
                 let validity = match receiver.await {
                     Ok(true) => BlockValidity::Valid,
                     Ok(false) => BlockValidity::Invalid,

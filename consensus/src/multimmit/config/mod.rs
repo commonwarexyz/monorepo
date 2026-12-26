@@ -25,7 +25,7 @@ pub use profile::Tuning;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use profile::{
     EARLY_ARTIFACTS_PER_SIGNER, Profile, RETRY_CEILING_VIEWS, ResourceLimits, Role,
-    VERIFIED_BLOCKS_PER_HEIGHT, max_outbox_effects,
+    VERIFIED_BLOCKS_PER_HEIGHT,
 };
 pub(crate) use protocol::EpochState;
 pub use protocol::{LeaderSchedule, Parameters, Protocol};

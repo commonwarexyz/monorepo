@@ -2,7 +2,6 @@
 
 use super::{
     input::{Lane, Message, Reply},
-    relay::Staged,
     store::blocks::Block,
     types::{Custody, Error, Floor, MarshalProgress, OutputIndex},
 };
@@ -15,10 +14,7 @@ use crate::{
 };
 use commonware_actor::Feedback;
 use commonware_cryptography::Hasher;
-use commonware_utils::{
-    channel::{mpsc, oneshot},
-    sync::Mutex,
-};
+use commonware_utils::channel::{mpsc, oneshot};
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// The handle to a running marshal: requests, and the reporter consensus feeds.
@@ -31,7 +27,6 @@ pub struct Mailbox<H: Hasher, S: Scheme, B: Body<H>> {
     pub(super) ordering: H::Digest,
     sender: mpsc::Sender<Message<H, S, B>>,
     lane: Arc<Lane<S, H::Digest>>,
-    staged: Option<Arc<Mutex<Staged<H, B>>>>,
     max_pending_acks: NonZeroUsize,
 }
 
@@ -41,7 +36,6 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Mailbox<H, S, B> {
             ordering: self.ordering,
             sender: self.sender.clone(),
             lane: Arc::clone(&self.lane),
-            staged: self.staged.clone(),
             max_pending_acks: self.max_pending_acks,
         }
     }
@@ -52,14 +46,12 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
         ordering: H::Digest,
         sender: mpsc::Sender<Message<H, S, B>>,
         lane: Arc<Lane<S, H::Digest>>,
-        staged: Option<Arc<Mutex<Staged<H, B>>>>,
         max_pending_acks: NonZeroUsize,
     ) -> Self {
         Self {
             ordering,
             sender,
             lane,
-            staged,
             max_pending_acks,
         }
     }
@@ -101,32 +93,49 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
         receiver.await.unwrap_or(Err(Error::Closed))
     }
 
-    /// Holds a complete block durably.
+    /// Holds a block of this node's own chain durably.
     ///
-    /// Returns once marshal accepted the block, and the returned [`Custody`] resolves when the
-    /// block is crash-recoverable. With a [`Relay`](super::Relay), the block is also kept for
-    /// broadcast.
+    /// Returns once marshal accepted the block, and the returned [`Custody`] resolves when it is
+    /// crash-recoverable. A payment names an L-QC that no other node may hold. Hand over the one
+    /// the engine sent with the build [`Request`](crate::multimmit::types::Request). Custody then
+    /// covers both, and marshal serves the L-QC for as long as it holds the block, so confirming
+    /// custody only then never signs a payment that peers cannot check.
     ///
     /// Waits for room while marshal's queue is full, so subscriptions waiting there cannot starve
     /// a producer's own blocks. Returns [`Error::Busy`] if the staging or custody reply budget is
-    /// full and [`Error::Rejected`] if the block exceeds the encoded size limit.
-    pub async fn stage_block(&self, block: impl Into<Block<H, B>>) -> Result<Custody, Error> {
+    /// full and [`Error::Rejected`] if the block exceeds the encoded size limit, names another
+    /// L-QC than `reference`, or carries a proof of another epoch or predecessor.
+    pub async fn stage_block(
+        &self,
+        block: impl Into<Block<H, B>>,
+        reference: Option<LqcProof<S, H::Digest>>,
+    ) -> Result<Custody, Error> {
         let block = block.into();
-        let staged = self.staged.as_ref().map(|_| Arc::clone(&block));
-        let custody = self
-            .request_waiting(|reply| Message::Stage { block, reply })
-            .await?;
-        if let (Some(set), Some(block)) = (&self.staged, staged) {
-            set.lock().insert(block);
+        if block.header().context().reference() != reference.as_ref().map(LqcProof::id) {
+            return Err(Error::Rejected("the block names another L-QC"));
         }
-        Ok(custody)
+        self.stage(block, reference).await
     }
 
-    /// Holds a complete block durably and waits until it is crash-recoverable.
+    async fn stage(
+        &self,
+        block: Block<H, B>,
+        reference: Option<LqcProof<S, H::Digest>>,
+    ) -> Result<Custody, Error> {
+        self.request_waiting(|reply| Message::Stage {
+            block,
+            reference,
+            reply,
+        })
+        .await
+    }
+
+    /// Holds a complete block durably and waits until it is crash-recoverable. Says nothing about
+    /// the L-QC a payment names, unlike [`Self::stage_block`].
     /// Supply a carried body under its active epoch and chain slot. Its
     /// commitment still identifies the original producer's block.
     pub async fn put_block(&self, block: impl Into<Block<H, B>>) -> Result<(), Error> {
-        self.stage_block(block).await?.wait().await
+        self.stage(block.into(), None).await?.wait().await
     }
 
     /// Wait for any verified closing L-QC of this finite epoch. Prefer a durable
@@ -202,22 +211,18 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     }
 
     /// Returns the block with exactly `reference` once marshal holds it durably, from local
-    /// custody or the broadcast buffer. Never asks peers. Returns [`Error::Rejected`] if
-    /// retention excludes the block.
+    /// custody or the broadcast buffer. Never asks peers. Says nothing about the L-QC a payment
+    /// names, unlike [`Self::stage_block`]. Returns [`Error::Rejected`] if retention excludes the
+    /// block.
     pub async fn subscribe_block(
         &self,
         reference: BlockRef<H::Digest>,
     ) -> Result<Block<H, B>, Error> {
-        let block = self
-            .request_waiting(|reply| Message::Subscribe {
-                block: reference,
-                reply,
-            })
-            .await?;
-        if let Some(staged) = &self.staged {
-            staged.lock().remember(Arc::clone(&block));
-        }
-        Ok(block)
+        self.request_waiting(|reply| Message::Subscribe {
+            block: reference,
+            reply,
+        })
+        .await
     }
 
     /// Returns the newest retained floor whose index is at most `at`, with its index.

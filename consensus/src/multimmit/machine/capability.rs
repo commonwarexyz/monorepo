@@ -12,7 +12,9 @@ use crate::{
             view::{NullificationRecoveryJob, ViewTimer, VqcAggregateJob},
         },
         scheme::Scheme,
-        types::{Artifact, ArtifactId, BlockRef, ChainId, DaVote, SignedTransactionBlock},
+        types::{
+            Artifact, ArtifactId, BlockRef, ChainId, DaVote, LqcProof, SignedTransactionBlock,
+        },
     },
     types::{Height, Participant, View},
 };
@@ -49,7 +51,7 @@ pub(crate) enum Capability<S: Scheme, D: Digest> {
     /// repeated at a later view entry while it still matters.
     Forward(Vec<SendRequest<S, D>>),
     /// Application work for the local producer.
-    Application(AppJob<D>),
+    Application(AppJob<S, D>),
     /// Aggregation and recovery work on the critical crypto pool.
     Crypto(CryptoJob<S, D>),
     /// A logical timer to arm.
@@ -64,9 +66,10 @@ pub(crate) enum Capability<S: Scheme, D: Digest> {
 
 /// Application work for the local producer.
 #[derive(Clone, Debug)]
-pub(crate) enum AppJob<D: Digest> {
-    /// Build an application block against an immutable parent.
-    Build(BuildJob<D>),
+pub(crate) enum AppJob<S: Scheme, D: Digest> {
+    /// Build an application block against an immutable parent, with the L-QC it names if it is a
+    /// payment.
+    Build(BuildJob<D>, Option<LqcProof<S, D>>),
     /// Validate and durably retain one locally prepared block before signing its header.
     Custody(CustodyJob<D>),
     /// Stop custody work for one superseded prepared block.

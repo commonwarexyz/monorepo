@@ -5,7 +5,7 @@
 //! order. Each progress-record write takes every acknowledgement drained since the previous one,
 //! and one write runs at a time.
 
-use super::{Event, Fatal, Ledger, Probe, order::Slot, requests::Owner};
+use super::{Event, Fatal, Ledger, Probe, hot::Reader, order::Slot, requests::Owner};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
@@ -109,7 +109,7 @@ where
             };
             let block = slot.block.expect("a ready position must be resolved");
             let Some(body) = self.hot.get(block).cloned() else {
-                self.read_body(block);
+                self.read_body(block, Reader::Delivery);
                 break;
             };
             let slot = self
@@ -141,7 +141,7 @@ where
             .filter_map(|slot| slot.block);
         self.hot.pin(next);
         for block in ahead {
-            self.read_body(block);
+            self.read_body(block, Reader::Delivery);
         }
         Ok(())
     }
@@ -402,7 +402,7 @@ where
     }
 
     /// Takes a peer response.
-    pub(super) fn on_delivered(&mut self, delivered: Delivered<H, S, B>) -> Result<(), Fatal> {
+    pub(super) fn on_delivered(&mut self, delivered: Delivered<H, S, B>) {
         match delivered {
             Delivered::Blocks {
                 head,
@@ -414,7 +414,7 @@ where
                 // the append queue before letting any other request spend unused bytes.
                 if !self.asked.settle(&Key::Blocks { head, len }) {
                     let _ = verdict.send(Outcome::Ignored);
-                    return Ok(());
+                    return;
                 }
                 self.metrics.fetched_blocks.inc_by(blocks.len() as u64);
                 for block in blocks {
@@ -430,7 +430,7 @@ where
             } => {
                 if !self.asked.settle(&Key::Records { before, len }) {
                     let _ = verdict.send(Outcome::Ignored);
-                    return Ok(());
+                    return;
                 }
                 let progressed = self.on_records(records);
                 let _ = verdict.send(if progressed {
@@ -463,14 +463,20 @@ where
                 let key = Key::Proofs { after };
                 if !self.asked.in_flight(&key) {
                     let _ = verdict.send(Outcome::Ignored);
-                    return Ok(());
+                    return;
                 }
 
-                // One proof is verified at a time. A peer still running the epoch may offer an
-                // L-QC that does not close it, so reject that before it takes the slot.
-                if self.verifying_proof || !key.admits(lqc.view(), self.codec) {
-                    let _ = verdict.send(Outcome::Unresolved);
-                    return Ok(());
+                // One proof is verified at a time, so reject what cannot help before it takes the
+                // slot. An honest peer that is behind offers a proof this node is already past, or
+                // an L-QC that does not close the epoch. It earns neither credit nor blame, and
+                // the resolver asks the others.
+                let useful = key.admits(lqc.view(), self.codec)
+                    && (after.is_none()
+                        || !self.proofs.known_lqc(&id)
+                            && self.proofs.may_extend(lqc.view(), &lqc.leader().history()));
+                if self.verifying_proof || !useful {
+                    self.hold_verdict(after, verdict);
+                    return;
                 }
                 self.verifying_proof = true;
                 self.verify(
@@ -483,25 +489,33 @@ where
                     lqc,
                 );
             }
+            Delivered::Level { after, verdict } => {
+                if self.asked.in_flight(&Key::Proofs { after: Some(after) }) {
+                    self.hold_verdict(Some(after), verdict);
+                } else {
+                    let _ = verdict.send(Outcome::Ignored);
+                }
+            }
             Delivered::Lqc { id, lqc, verdict } => {
                 let key = Key::Lqc { id };
                 if !self.asked.in_flight(&key) {
                     let _ = verdict.send(Outcome::Ignored);
-                    return Ok(());
+                    return;
                 }
 
-                // While every verification slot is busy, leave the fetch in flight for another
-                // response.
-                if self.verifying_lqcs.len() >= self.limits.max_serving.get() {
+                // While every verification or durability slot is busy, leave the fetch in flight
+                // for another response so held fetched L-QCs stay bounded by `max_serving`.
+                if self.verifying_lqcs.len() + self.fetched_storing.len()
+                    >= self.limits.max_serving.get()
+                {
                     let _ = verdict.send(Outcome::Unresolved);
-                    return Ok(());
+                    return;
                 }
                 self.asked.settle(&key);
                 self.verifying_lqcs.insert(id);
                 self.verify(super::Verify::Fetched(id, verdict), id, lqc);
             }
         }
-        Ok(())
     }
 
     /// Returns whether a prune waits for its progress record.
@@ -509,8 +523,7 @@ where
         self.floor_waiters.iter().any(|waiter| waiter.writing())
     }
 
-    /// Drops in-memory state the delivered cut has passed, and every cached part the store no
-    /// longer holds or queues (a prune or floor dropped it).
+    /// Drops the order's state the delivered cut has passed, and the parts it needed.
     pub(super) fn trim(&mut self) {
         let proofs = &self.proofs;
         let index = proofs.index();
@@ -521,14 +534,12 @@ where
         };
         let floor = floor.min(self.order.queued());
         self.order.forget_below(floor);
-        self.records.retain(|commitment, _| {
-            index
-                .ordinal(commitment)
-                .map_or_else(|| proofs.known(commitment), |ordinal| ordinal + 1 >= floor)
-        });
+
+        // Ends at or below the delivered output are written or will never be reached.
+        let delivered = self.delivery.index();
         let keep = |id: &CertificateId<H::Digest>| {
             index.lqc(id).map_or_else(
-                || proofs.known(&id.get()),
+                || proofs.known_lqc(id),
                 |entry| {
                     index
                         .ordinal(&entry.history)
@@ -536,12 +547,7 @@ where
                 },
             )
         };
-        self.facts.retain(|id, _| keep(id));
-        self.lqcs.retain(|id, _| keep(id));
-        self.cuts.retain(|id, _| index.cut_of(id).is_some());
-
-        // Ends at or below the delivered output are written or will never be reached.
-        let delivered = self.delivery.index();
         self.ends.trim(keep, delivered);
+        self.evict();
     }
 }

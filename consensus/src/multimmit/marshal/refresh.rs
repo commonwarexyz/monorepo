@@ -293,7 +293,7 @@ mod tests {
                 check(
                     &source,
                     &Key::Proofs {
-                        after: Some(proof.lqc.leader().history())
+                        after: Some((proof.lqc.leader().history(), 0)),
                     },
                     &early
                 )

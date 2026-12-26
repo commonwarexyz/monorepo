@@ -16,6 +16,13 @@ pub(crate) struct Metrics {
     pub(crate) serve_dropped: Counter,
     /// Bytes in queued and running bulk appends.
     pub(crate) bulk_pending_bytes: Depth,
+    /// History records held in memory.
+    pub(crate) held_records: Depth,
+    /// L-QCs held in memory.
+    pub(crate) held_lqcs: Depth,
+    /// Finality facts held in memory.
+    pub(crate) held_facts: Depth,
+    pub(crate) held_cuts: Depth,
     /// Outstanding resolver requests.
     pub(crate) inflight_requests: Depth,
     /// Replies awaiting completion across all public request classes.
@@ -30,6 +37,8 @@ pub(crate) struct Metrics {
     pub(crate) parked_requests: BudgetMetrics,
     /// Delivered outputs awaiting acknowledgement.
     pub(crate) pending_acks: BudgetMetrics,
+    /// Record boundaries awaiting dispatch.
+    pub(crate) queued_boundaries: BudgetMetrics,
     /// Distinct targets across public request classes.
     pub(crate) waiter_keys: BudgetMetrics,
     /// Additional replies parked on existing targets.
@@ -52,6 +61,8 @@ pub(crate) struct Metrics {
     pub(crate) records: Counter,
     /// L-QCs stored.
     pub(crate) lqcs: Counter,
+    /// Reported L-QCs that add nothing to the ones stored for their leader.
+    pub(crate) redundant_lqcs: Counter,
     /// Block fetches issued to peers.
     pub(crate) fetches: Counter,
     /// Blocks received from peers.
@@ -101,6 +112,14 @@ impl Metrics {
                 "bulk_pending_bytes",
                 "bytes in queued and running bulk appends",
             ),
+            held_records: Depth::new(context, "held_records", "history records in memory"),
+            held_lqcs: Depth::new(context, "held_lqcs", "L-QCs in memory"),
+            held_facts: Depth::new(context, "held_facts", "L-QC finality facts in memory"),
+            held_cuts: Depth::new(
+                context,
+                "held_cuts",
+                "cuts opened and not acknowledged, and cut entries not durable",
+            ),
             inflight_requests: Depth::new(
                 context,
                 "inflight_requests",
@@ -131,6 +150,11 @@ impl Metrics {
                 context,
                 "pending_acks",
                 "outputs awaiting acknowledgement",
+            ),
+            queued_boundaries: BudgetMetrics::new(
+                context,
+                "queued_boundaries",
+                "record boundaries awaiting dispatch",
             ),
             waiter_keys: BudgetMetrics::new(
                 context,
@@ -166,6 +190,10 @@ impl Metrics {
             boundaries: context.counter("boundaries", "Record boundaries delivered"),
             records: context.counter("records", "History records stored"),
             lqcs: context.counter("lqcs", "L-QCs stored"),
+            redundant_lqcs: context.counter(
+                "redundant_lqcs",
+                "Reported L-QCs that add nothing to the ones stored for their leader",
+            ),
             fetches: context.counter("fetches", "Block fetches issued to peers"),
             fetched_blocks: context.counter("fetched_blocks", "Blocks received from peers"),
             buffered_blocks: context

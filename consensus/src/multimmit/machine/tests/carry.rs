@@ -4,7 +4,7 @@
 use super::fixtures::{
     CountingHasher, Harness, TestMachine, attestation, complete_custody, digest, durable_effect,
     observe, poll_seed, prepare_block, role_attestation, sign_job, snapshot_reason, start_profile,
-    symbolic_da_certificate, transition_reason,
+    symbolic_da_certificate, symbolic_nullification, transition_reason,
 };
 use crate::{
     Epochable as _,
@@ -195,7 +195,7 @@ fn produce_run<const N: usize>(
             ready.extend(machine.drain_persisting(step));
         }
         if machine.profile().carry_horizon() == Some(i + 1) {
-            assert!(!ready.has(|cap| matches!(cap, Capability::Application(AppJob::Build(_)))));
+            assert!(!ready.has(|cap| matches!(cap, Capability::Application(AppJob::Build(..)))));
         }
         signed
     })
@@ -744,7 +744,7 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
         blocked_wake
             .capabilities()
             .iter()
-            .all(|cap| !matches!(cap, Capability::Application(AppJob::Build(_)))),
+            .all(|cap| !matches!(cap, Capability::Application(AppJob::Build(..)))),
         "producer must not issue AppJob::Build above safe_ordered + carry_horizon"
     );
 
@@ -862,7 +862,7 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
     );
 
     let resumed_build = caps.iter().any(|cap| {
-        matches!(cap, Capability::Application(AppJob::Build(job)) if job.parent().height() == Height::new(2))
+        matches!(cap, Capability::Application(AppJob::Build(job, _)) if job.parent().height() == Height::new(2))
     });
     let resumed_da_vote = machine
         .ordinary_carry()
@@ -1246,4 +1246,36 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         snapshot_reason(non_succ_snap.rebase_opening::<Sha256>(&non_successor)),
         SnapshotReason::OpeningState
     );
+}
+
+/// The application gives the L-QC a payment names to peers, so a build waits until the journal
+/// holds every local signature the certificate may carry.
+#[test]
+fn a_payment_build_carries_an_l_qc_only_once_it_may_be_exposed() {
+    let producer = Role::Validator(Participant::new(2));
+    let (mut machine, _) = start_profile(finite_profile(producer, 10, true, None));
+    let (certificate, _) = lqc_for_tips(machine.profile(), View::new(1), &[]);
+    let proof = Artifact::Lqc(certificate);
+    let id = proof.id::<Sha256>();
+    let woken = machine.step(Input::ProducerWake).unwrap();
+    machine.settle(woken, Until::Quiesce);
+
+    // The certificate carries a local signature that only this barrier makes durable.
+    let skipped = Artifact::Nullification(symbolic_nullification(&machine, View::new(1), 7));
+    let observed = observe(&mut machine, skipped);
+    let skipped = machine.verify(&observed, true, Until::CursorAdvance);
+    let barrier = skipped.persist_job();
+    machine.pipeline.own_exposure = barrier.last_cursor();
+    let observed = observe(&mut machine, proof);
+    let entry = machine.store.artifacts.get_mut(&id).unwrap();
+    entry.local_exposure = Some(barrier.last_cursor());
+    let verified = machine.verify(&observed, true, Until::Quiesce);
+    assert!(!verified.has(|cap| matches!(cap, Capability::Application(AppJob::Build(..)))));
+
+    let acked = machine.persist(&barrier, Until::Quiesce);
+    let named = acked.find(|cap| match cap {
+        Capability::Application(AppJob::Build(_, reference)) => reference.clone(),
+        _ => None,
+    });
+    assert_eq!(named.unwrap().id().get(), id.get());
 }

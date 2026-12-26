@@ -1059,7 +1059,7 @@ type TestTypes<S = FnDsa> = (
     Sha256,
     ed25519::PublicKey,
     S,
-    MockApplication,
+    MockApplication<S>,
     RecordingRelay<Sha256Digest, ed25519::PublicKey>,
     RecordingReporter<S, Sha256Digest>,
     Sequential,

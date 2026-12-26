@@ -2,9 +2,10 @@
 //!
 //! A staged block is queued on the custody stream at once, and its token resolves once a durable
 //! cut covers it. A subscription resolves when the exact block is held durably. The broadcast
-//! buffer can supply it, but a subscription never starts a peer fetch.
+//! buffer can supply it, but a subscription never starts a peer fetch. Custody of a staged payment
+//! includes the L-QC its producer hands over with it.
 
-use super::{Error, Event, Fatal, Ledger, PartKey, requests::Owner};
+use super::{Error, Event, Ledger, PartKey, hot::Reader, requests::Owner};
 use crate::{
     Reporter,
     multimmit::{
@@ -20,14 +21,17 @@ use crate::{
         types::{BlockRef, Body, CertificateId, Lqc, TransactionBlock},
     },
 };
+use commonware_broadcast::Broadcaster as _;
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Digested, Hasher};
 use commonware_macros::select;
+use commonware_p2p::Recipients;
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::{Array, channel::oneshot};
 use std::{num::NonZeroU16, sync::Arc};
+use tracing::debug;
 
 /// Rejection for an encoded block too large to stage.
 const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
@@ -66,34 +70,54 @@ where
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
     /// Takes a public request.
-    pub(super) fn on_message(&mut self, message: Message<H, S, B>) -> Result<(), Fatal> {
+    pub(super) fn on_message(&mut self, message: Message<H, S, B>) {
         match message {
-            Message::Stage { block, reply } => {
+            Message::Stage {
+                block,
+                reference: named,
+                reply,
+            } => {
                 let reference = block.reference();
                 let size = block.encode_size();
                 if size > self.limits.max_block_bytes.get() {
                     let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
-                    return Ok(());
+                    return;
                 }
-                if (!self.blocks.known(reference) && !self.can_stage(size))
-                    || (!self.blocks.durable(reference) && !self.custody.can_park(&reference))
+                if let Some(proof) = &named
+                    && (proof.lqc().leader().round().epoch() != self.meta.durable().epoch
+                        || proof.lqc().leader().predecessor() != self.base.predecessor)
+                {
+                    let _ = reply.send(Err(Error::Rejected("wrong predecessor or epoch proof")));
+                    return;
+                }
+                let secured = self.secured(reference)
+                    && named
+                        .as_ref()
+                        .is_none_or(|proof| self.proofs.index().lqc(&proof.id()).is_some());
+                if (!self.can_stage(size) && !self.blocks.known(reference))
+                    || (!secured && !self.custody.can_park(&reference))
                 {
                     self.metrics.stage_busy.inc();
                     let _ = reply.send(Err(Error::Busy));
-                    return Ok(());
+                    return;
                 }
                 match self.blocks.insert(Stream::Custody, Arc::clone(&block)) {
                     Inserted::Refused => {
                         let _ = reply.send(Err(Error::Rejected(
                             "the block is of another epoch or chain, or below retention",
                         )));
-                        return Ok(());
+                        return;
                     }
                     Inserted::Queued | Inserted::Known => {}
                 }
+
+                // The block names the L-QC from here on, so no prune drops it before the block.
+                if let Some(proof) = named {
+                    self.accept_proof(proof, None);
+                }
                 self.on_block(block);
                 let (token, custody) = Completion::channel(|| Error::Closed);
-                if self.blocks.durable(reference) {
+                if secured {
                     let _ = token.send(Ok(()));
                 } else {
                     self.custody.park(reference, token);
@@ -108,13 +132,13 @@ where
             Message::Subscribe { block, reply } => {
                 if !self.blocks.index().admits(block) {
                     let _ = reply.send(Err(Error::Rejected(OUTSIDE_RETENTION)));
-                    return Ok(());
+                    return;
                 }
                 if self.blocks.durable(block)
                     && let Some(body) = self.hot.get(block).cloned()
                 {
                     let _ = reply.send(Ok(body));
-                    return Ok(());
+                    return;
                 }
                 if !self.subscribers.park(block, reply) {
                     self.metrics.waiters_busy.inc();
@@ -128,13 +152,19 @@ where
                 }
             }
             Message::RetainClosing { proof, fact, reply } => {
+                if proof.lqc().leader().round().epoch() != self.meta.durable().epoch
+                    || proof.lqc().leader().predecessor() != self.base.predecessor
+                {
+                    let _ = reply.send(Err(Error::Rejected("wrong predecessor or epoch proof")));
+                    return;
+                }
                 let id = proof.id();
                 let Ok(fact) = SweepFact::try_from(&fact) else {
                     let _ = reply.send(Err(Error::Rejected("invalid closing fact")));
-                    return Ok(());
+                    return;
                 };
                 if self.closing_sync.park(id, reply) {
-                    self.accept_proof(proof, Arc::new(fact));
+                    self.accept_proof(proof, Some(Arc::new(fact)));
                 } else {
                     self.metrics.waiters_busy.inc();
                 }
@@ -169,7 +199,39 @@ where
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Returns whether a block is durable, together with the L-QC it names if marshal was given it.
+    ///
+    /// Other nodes may hold only other L-QCs of that leader, so the node that vouches for a payment
+    /// must be able to serve both.
+    fn secured(&self, block: BlockRef<H::Digest>) -> bool {
+        self.blocks.durable_header(block).is_some_and(|header| {
+            header.context().reference().is_none_or(|id| {
+                self.proofs.index().lqc(&id).is_some() || !self.proofs.known_lqc(&id)
+            })
+        })
+    }
+
+    /// Broadcasts the held block with header digest `digest`, once its body is in memory.
+    pub(super) fn publish(&mut self, digest: H::Digest) {
+        let Some(block) = self.blocks.find(&digest) else {
+            debug!(?digest, "consensus published a block that is not held");
+            return;
+        };
+        match self.hot.get(block).or_else(|| self.blocks.pending(block)) {
+            Some(body) => self.broadcast(Arc::clone(body)),
+            None => {
+                self.publishing.insert(block);
+            }
+        }
+    }
+
+    /// Hands a block to every peer.
+    pub(super) fn broadcast(&self, block: Arc<TransactionBlock<H, B>>) {
+        let digest = block.reference().digest();
+        let block = Digested::precomputed(block, digest);
+        let _ = self.buffer.broadcast(Recipients::All, block);
     }
 
     const fn staging_room(&self) -> u64 {
@@ -319,7 +381,7 @@ where
             .copied()
             .filter(|block| {
                 if self.blocks.index().get(*block).is_some() {
-                    !self.reading_bodies.contains(block)
+                    !self.reading_bodies.contains_key(block)
                 } else {
                     !self.buffering.contains_key(block)
                 }
@@ -328,9 +390,7 @@ where
         let mut room = true;
         for block in ready {
             if self.blocks.index().get(block).is_some() {
-                if self.reading_bodies.len() < self.limits.mailbox_size.get() {
-                    self.read_body(block);
-                }
+                self.read_body(block, Reader::Caller);
             } else if !self.asked.claim(&block, Owner::Caller) && room {
                 room = self.make_room(Owner::Caller);
                 if room {
@@ -358,9 +418,7 @@ where
             if let Some(proof) = self.lqcs.get(&id) {
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
             } else if let Some(entry) = self.proofs.index().lqc(&id).copied() {
-                if self.reading.len() < self.limits.mailbox_size.get() {
-                    self.read_part(PartKey::Lqc(id), entry.stored);
-                }
+                self.read_part(PartKey::Lqc(id), entry.stored);
             } else {
                 let key = Key::Lqc { id };
                 self.issue(key, 0, Owner::Caller);
@@ -389,7 +447,7 @@ where
         // A newly accepted L-QC may still be queued for its first append, so check `known`.
         let proofs = &self.proofs;
         self.certificate_waiters
-            .finish_local_misses(|id| proofs.known(&id.get()));
+            .finish_local_misses(|id| proofs.known_lqc(&id));
         self.custody
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribers
@@ -397,6 +455,7 @@ where
         self.waiting
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribing.retain(|block, _| index.admits(*block));
+        self.publishing.retain(|block| index.admits(*block));
         let canceled = self.asked.retire_blocks(|block, _| index.admits(block));
         self.cancel_requests(canceled);
     }
@@ -404,27 +463,27 @@ where
     /// Resolves custody tokens and subscriptions whose blocks are durable, and answers
     /// certificate requests.
     pub(super) fn drive_custody(&mut self) {
-        let blocks = &self.blocks;
-        let durable = self
-            .custody
-            .keys()
-            .chain(self.subscribers.keys())
-            .filter(|block| blocks.durable(**block))
-            .copied()
+        let custody = self.custody.keys().copied();
+        let secured = custody
+            .filter(|block| self.secured(*block))
             .collect::<Vec<_>>();
-        for block in durable {
+        for block in secured {
             for token in self.custody.remove(&block) {
                 let _ = token.send(Ok(()));
             }
-            if self.subscribers.contains_key(&block) {
-                match self.hot.get(block).cloned() {
-                    Some(body) => {
-                        for reply in self.subscribers.remove(&block) {
-                            let _ = reply.send(Ok(Arc::clone(&body)));
-                        }
+        }
+        let subscribed = self.subscribers.keys().copied();
+        let durable = subscribed
+            .filter(|block| self.blocks.durable(*block))
+            .collect::<Vec<_>>();
+        for block in durable {
+            match self.hot.get(block).cloned() {
+                Some(body) => {
+                    for reply in self.subscribers.remove(&block) {
+                        let _ = reply.send(Ok(Arc::clone(&body)));
                     }
-                    None => self.read_body(block),
                 }
+                None => self.read_body(block, Reader::Caller),
             }
         }
 
@@ -438,17 +497,15 @@ where
             .closing_sync
             .keys()
             .copied()
-            .filter(|id| {
-                self.proofs
-                    .index()
-                    .lqc(id)
-                    .is_some_and(|entry| self.proofs.durable(entry.stored))
-            })
+            .filter(|id| self.proofs.index().lqc(id).is_some())
             .collect::<Vec<_>>();
         for id in synced {
             for reply in self.closing_sync.remove(&id) {
                 let _ = reply.send(Ok(()));
             }
+        }
+        for block in self.publishing.clone() {
+            self.read_body(block, Reader::Caller);
         }
         let (subscribers, blocks) = (&self.subscribers, &self.blocks);
         self.subscribing

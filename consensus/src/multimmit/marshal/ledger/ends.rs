@@ -103,6 +103,16 @@ impl<D: Digest> Ends<D> {
         ordinal < self.next && self.pending.range(..=ordinal).next().is_none()
     }
 
+    /// Returns whether the end of L-QC `id`, whose history the order opened at `ordinal`, is not
+    /// projected yet.
+    pub(super) fn needs(&self, id: &CertificateId<D>, ordinal: u64) -> bool {
+        ordinal >= self.next
+            || self
+                .pending
+                .get(&ordinal)
+                .is_some_and(|pending| pending.contains(id))
+    }
+
     /// Queues the newly indexed L-QCs whose ordinal the order already opened. The others are
     /// queued when the order opens theirs.
     pub(super) fn indexed(&mut self, lqcs: &[CertificateId<D>], index: &Index<D>) {
@@ -210,18 +220,17 @@ impl<D: Digest> Ends<D> {
         }
 
         // A restart can resume exactly at this endpoint. Record it only if the index and
-        // every chain height still match and the cut has not already been recorded.
+        // every chain height still match.
         let close = (through.index() == view.delivered_index()
             && view.stands_at(through.emitted())
-            && exact
-            && view.index.cut_of(&id).is_none())
-        .then(|| Closed {
-            history: entry.history,
-            entry: CutEntry {
-                lqc: id,
-                boundary: view.delivered.to_vec(),
-            },
-        });
+            && exact)
+            .then(|| Closed {
+                history: entry.history,
+                entry: CutEntry {
+                    lqc: id,
+                    boundary: view.delivered.to_vec(),
+                },
+            });
         Projected::Settled(close)
     }
 
@@ -233,7 +242,7 @@ impl<D: Digest> Ends<D> {
         // Forget the ends delivery has passed, since it never stands at them again.
         self.waiting = self.waiting.split_off(&index);
         ends.into_iter()
-            .filter(|(lqc, _, emitted)| view.stands_at(emitted) && view.index.cut_of(lqc).is_none())
+            .filter(|(_, _, emitted)| view.stands_at(emitted))
             .map(|(lqc, history, _)| Closed {
                 history,
                 entry: CutEntry {

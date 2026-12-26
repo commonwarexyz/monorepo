@@ -318,6 +318,8 @@ pub(crate) struct Index<D: Digest> {
     base: D,
     /// The base's ordinal.
     first: u64,
+    /// The view of the floor's L-QC, if any.
+    floor: Option<View>,
     /// Stored records by commitment.
     records: HashMap<D, RecordEntry<D>>,
     /// The proven child of a commitment, where one is known. Its record is stored.
@@ -332,7 +334,7 @@ pub(crate) struct Index<D: Digest> {
     by_history: HashMap<D, Vec<CertificateId<D>>>,
     /// Stored L-QCs whose leader history is connected, by that history's ordinal.
     by_ordinal: BTreeMap<u64, Vec<CertificateId<D>>>,
-    /// Stored L-QCs whose leader history is not connected, by view.
+    /// Stored L-QCs newer than the floor whose leader history is not connected, by view.
     unconnected: BTreeSet<(View, CertificateId<D>)>,
     /// Stored cut entries by output index.
     cuts: BTreeMap<u64, Vec<CutRow<D>>>,
@@ -346,6 +348,7 @@ impl<D: Digest> Index<D> {
         Self {
             base,
             first: 0,
+            floor: None,
             records: HashMap::new(),
             successors: HashMap::new(),
             chain: Vec::new(),
@@ -405,14 +408,11 @@ impl<D: Digest> Index<D> {
         self.by_history.get(history).map_or(&[], Vec::as_slice)
     }
 
-    /// Returns the stored L-QCs whose leader history is connected at an ordinal of at least
-    /// `from`, grouped by that ordinal in ascending order.
-    pub(crate) fn connected_from(
-        &self,
-        from: u64,
-    ) -> impl DoubleEndedIterator<Item = (u64, &[CertificateId<D>])> {
+    /// Returns the highest ordinal whose history a stored L-QC has as its leader's, and those
+    /// L-QCs.
+    pub(crate) fn newest_connected(&self) -> Option<(u64, &[CertificateId<D>])> {
         self.by_ordinal
-            .range(from..)
+            .last_key_value()
             .map(|(ordinal, ids)| (*ordinal, ids.as_slice()))
     }
 
@@ -447,50 +447,53 @@ impl<D: Digest> Index<D> {
             .map(|row| (index, row))
     }
 
-    /// Indexes a record, connecting what it completes when an L-QC already proves it.
+    /// Returns whether a stored cut entry closes the leader history `history` at output `end`.
+    pub(crate) fn closes(&self, history: &D, end: u64) -> bool {
+        self.cuts
+            .get(&end)
+            .is_some_and(|rows| rows.iter().any(|row| row.history == *history))
+    }
+
+    /// Indexes a record, connecting what it completes when an L-QC already proves it. Returns
+    /// whether it was new.
     ///
-    /// Returns the commitments newly connected, oldest first, or `None` when the record is
-    /// already indexed. The base's own record is indexed but connects nothing, since the base is
-    /// connected by definition.
-    fn insert_record(
-        &mut self,
-        commitment: D,
-        entry: RecordEntry<D>,
-    ) -> Result<Option<Vec<D>>, Fork> {
+    /// The base's own record is indexed but connects nothing, since the base is connected by
+    /// definition.
+    fn insert_record(&mut self, commitment: D, entry: RecordEntry<D>) -> Result<bool, Fork> {
         if self.records.contains_key(&commitment) {
-            return Ok(None);
+            return Ok(false);
         }
         self.records.insert(commitment, entry);
         let proven =
             self.by_history.contains_key(&commitment) || self.successors.contains_key(&commitment);
-        if !proven || commitment == self.base {
-            return Ok(Some(Vec::new()));
+        if proven && commitment != self.base {
+            self.prove(commitment)?;
         }
-        self.prove(commitment).map(Some)
+        Ok(true)
     }
 
     /// Follows the proven `commitment` back through stored records and connects them once they
-    /// reach the chain, returning the commitments newly connected, oldest first.
+    /// reach the chain.
     ///
     /// The walk ends at the first link proven before, so each record is visited once.
-    fn prove(&mut self, commitment: D) -> Result<Vec<D>, Fork> {
+    fn prove(&mut self, commitment: D) -> Result<(), Fork> {
         let mut cursor = commitment;
         while !self.ordinals.contains_key(&cursor) {
             let Some(record) = self.records.get(&cursor) else {
-                return Ok(Vec::new());
+                return Ok(());
             };
             match self.successors.insert(record.parent, cursor) {
                 Some(known) if known != cursor => return Err(Fork),
-                Some(_) => return Ok(Vec::new()),
+                Some(_) => return Ok(()),
                 None => cursor = record.parent,
             }
         }
-        Ok(self.connect_from(cursor))
+        self.connect_from(cursor);
+        Ok(())
     }
 
     /// Connects the proven descendants of the connected `from`.
-    fn connect_from(&mut self, from: D) -> Vec<D> {
-        let mut connected = Vec::new();
+    fn connect_from(&mut self, from: D) {
         let mut cursor = from;
         while let Some(next) = self.successors.get(&cursor).copied() {
             let ordinal = self.tip() + 1;
@@ -502,30 +505,34 @@ impl<D: Digest> Index<D> {
                     self.by_ordinal.entry(ordinal).or_default().push(*id);
                 }
             }
-            connected.push(next);
             cursor = next;
         }
-        connected
     }
 
-    /// Indexes an L-QC and connects the records it proves, returning the commitments newly
-    /// connected, oldest first, or `None` when the L-QC is already indexed.
-    fn insert_lqc(
-        &mut self,
-        id: CertificateId<D>,
-        entry: LqcEntry<D>,
-    ) -> Result<Option<Vec<D>>, Fork> {
+    /// Indexes an L-QC and connects the records it proves. Returns whether it was new.
+    fn insert_lqc(&mut self, id: CertificateId<D>, entry: LqcEntry<D>) -> Result<bool, Fork> {
         if self.lqcs.contains_key(&id) {
-            return Ok(None);
+            return Ok(false);
         }
         self.lqcs.insert(id, entry);
+        if self.detached(&entry) {
+            return Ok(true);
+        }
         self.by_history.entry(entry.history).or_default().push(id);
         if let Some(ordinal) = self.ordinals.get(&entry.history) {
             self.by_ordinal.entry(*ordinal).or_default().push(id);
-            return Ok(Some(Vec::new()));
+            return Ok(true);
         }
         self.unconnected.insert((entry.view, id));
-        self.prove(entry.history).map(Some)
+        self.prove(entry.history)?;
+        Ok(true)
+    }
+
+    /// Returns whether an L-QC proves nothing above the base: the floor passed its leader. One is
+    /// held only for those who ask for it by identifier.
+    fn detached(&self, entry: &LqcEntry<D>) -> bool {
+        self.floor.is_some_and(|floor| entry.view <= floor)
+            && !self.ordinals.contains_key(&entry.history)
     }
 
     /// Rebuilds the L-QC indexes by connection after the connected chain changed wholesale.
@@ -535,6 +542,7 @@ impl<D: Digest> Index<D> {
         for (id, entry) in &self.lqcs {
             match self.ordinals.get(&entry.history) {
                 Some(ordinal) => self.by_ordinal.entry(*ordinal).or_default().push(*id),
+                None if self.floor.is_some_and(|floor| entry.view <= floor) => {}
                 None => {
                     self.unconnected.insert((entry.view, *id));
                 }
@@ -542,9 +550,14 @@ impl<D: Digest> Index<D> {
         }
     }
 
-    /// Indexes a cut entry, returning whether its L-QC had none yet.
+    /// Indexes a cut entry, returning whether its L-QC is stored and had none yet.
+    ///
+    /// The log holds an L-QC before its cut entry, so a missing one was pruned in between.
     fn insert_cut(&mut self, index: u64, row: CutRow<D>) -> bool {
-        if self.cut_of.contains_key(&row.lqc) {
+        let Some(lqc) = self.lqcs.get(&row.lqc) else {
+            return false;
+        };
+        if self.detached(lqc) || self.cut_of.contains_key(&row.lqc) {
             return false;
         }
         self.cut_of.insert(row.lqc, index);
@@ -557,37 +570,54 @@ impl<D: Digest> Index<D> {
     ///
     /// A connected base keeps its ordinal. A base that is not connected starts above every
     /// ordinal used so far.
-    fn rebase(&mut self, base: D, floor_view: Option<View>) -> Vec<u64> {
+    fn rebase(
+        &mut self,
+        base: D,
+        floor_view: Option<View>,
+        named: impl Fn(&CertificateId<D>) -> bool,
+    ) -> Vec<u64> {
         self.first = self.ordinal(&base).unwrap_or(self.tip() + 1);
         self.base = base;
         self.chain.clear();
         self.ordinals = HashMap::from([(base, self.first)]);
         self.connect_from(base);
-        self.drop_obsolete(floor_view)
+        self.drop_obsolete(floor_view, named)
     }
 
     /// Drops every part the base makes obsolete, returning their log positions:
     ///
     /// - L-QCs whose leader history is not connected, unless newer than the floor's L-QC (a
-    ///   repair may still connect them), and their cut entries.
+    ///   repair may still connect them) or `named` by what the node still holds, and their cut
+    ///   entries.
     /// - records that are not connected, unless they are newer than the floor's L-QC (an L-QC may
     ///   still prove them) or a kept L-QC's history reaches them through parent links (a repair
     ///   in progress).
-    fn drop_obsolete(&mut self, floor_view: Option<View>) -> Vec<u64> {
+    fn drop_obsolete(
+        &mut self,
+        floor_view: Option<View>,
+        named: impl Fn(&CertificateId<D>) -> bool,
+    ) -> Vec<u64> {
+        self.floor = floor_view;
         let mut dropped = Vec::new();
         let ordinals = &self.ordinals;
         let mut gone = HashSet::new();
         self.lqcs.retain(|id, entry| {
-            let keep = ordinals.contains_key(&entry.history)
+            let live = ordinals.contains_key(&entry.history)
                 || floor_view.is_none_or(|floor| entry.view > floor);
+            if !live {
+                gone.insert(*id);
+            }
+            let keep = live || named(id);
             if !keep {
                 dropped.push(entry.stored.position);
-                gone.insert(*id);
             }
             keep
         });
         let mut reached = HashSet::new();
-        for entry in self.lqcs.values() {
+        for (id, entry) in &self.lqcs {
+            if gone.contains(id) {
+                continue;
+            }
             let mut cursor = entry.history;
             while !ordinals.contains_key(&cursor) && reached.insert(cursor) {
                 match self.records.get(&cursor) {
@@ -660,12 +690,28 @@ pub(crate) enum Finished {
     Reclaimed,
 }
 
-/// What a durable cut added to the index.
-pub(crate) struct Indexed<D: Digest> {
-    /// The records it connected, oldest first.
-    pub(crate) connected: Vec<D>,
-    /// The L-QCs it covers.
-    pub(crate) lqcs: Vec<CertificateId<D>>,
+/// Most L-QCs of one leader kept while its history record is not in memory, so that nobody can
+/// tell which of them proves more.
+pub(crate) const LEADER_LQCS: usize = 4;
+
+/// Most records and cut entries that wait for the cut of the next L-QC.
+///
+/// No more than the smallest order window, so cut entries never pause the order without a cut on
+/// its way.
+const MAX_WAITING: u64 = 4;
+
+/// The newest leader with a stored or queued L-QC.
+///
+/// Its history covers everything older leaders prove, so only an L-QC of a newer leader, or one of
+/// its own that reaches further, proves more of the order. Closing leaders share one history and
+/// count as one leader.
+struct Newest<D: Digest> {
+    history: D,
+    view: View,
+    /// L-QCs of the leader queued since the store opened.
+    queued: usize,
+    /// The furthest output index one of its L-QCs is known to prove the order to.
+    end: Option<u64>,
 }
 
 /// Every proof part marshal holds.
@@ -681,12 +727,18 @@ pub(crate) struct Proofs<E: Context, S: Scheme, D: Digest> {
     queued: Vec<(Row<D>, Part<S, D>)>,
     /// Rows appended and not yet durable, in log order.
     uncut: VecDeque<(u64, Row<D>)>,
-    /// Keys of records and L-QCs queued or not yet durable.
-    pending: HashSet<D>,
+    /// Commitments of records queued or not yet durable.
+    pending_records: HashSet<D>,
     /// Highest view reported for a pending record after it was queued.
     record_views: HashMap<D, View>,
-    /// L-QCs whose cut entries are queued or not yet durable.
-    pending_cuts: HashSet<CertificateId<D>>,
+    /// Identifiers of L-QCs queued or not yet durable.
+    pending_lqcs: HashSet<CertificateId<D>>,
+    /// Leader histories and outputs of the cut entries queued or not yet durable.
+    pending_cuts: HashSet<(D, u64)>,
+    /// The newest leader proven, if any.
+    newest: Option<Newest<D>>,
+    /// The position after the last L-QC stored or queued since the store opened.
+    lqc_end: u64,
 }
 
 impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
@@ -698,6 +750,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         config: Config,
         base: D,
         floor: Option<CertificateId<D>>,
+        named: impl Fn(&CertificateId<D>) -> bool,
     ) -> Result<Self, Error> {
         let (mut log, rows) = PartLog::<E, S, D>::open(
             context,
@@ -717,7 +770,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         for (position, row) in rows {
             let indexed = index_row(&mut index, position, &row)
                 .map_err(|_| Error::Inconsistent("stored history forks"))?;
-            if indexed.is_none() {
+            if !indexed {
                 log.release(position);
             } else if closing.is_none()
                 && row.kind == Kind::Lqc
@@ -729,18 +782,31 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         let floor_view = floor
             .and_then(|floor| index.lqc(&floor))
             .map(|entry| entry.view);
-        for position in index.drop_obsolete(floor_view) {
+        for position in index.drop_obsolete(floor_view, named) {
             log.release(position);
         }
+        let newest = index
+            .lqcs
+            .values()
+            .max_by_key(|entry| entry.view)
+            .map(|entry| Newest {
+                history: entry.history,
+                view: entry.view,
+                queued: 0,
+                end: None,
+            });
         Ok(Self {
             index,
             log,
             closing,
             queued: Vec::new(),
             uncut: VecDeque::new(),
-            pending: HashSet::new(),
+            pending_records: HashSet::new(),
             record_views: HashMap::new(),
+            pending_lqcs: HashSet::new(),
             pending_cuts: HashSet::new(),
+            newest,
+            lqc_end: 0,
         })
     }
 
@@ -754,16 +820,29 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         self.closing
     }
 
-    /// Returns whether the part at `stored` is durable.
-    pub(crate) const fn durable(&self, stored: Stored) -> bool {
-        stored.position < self.log.durable()
+    /// Returns the position after every part stored or queued so far.
+    pub(crate) const fn end(&self) -> u64 {
+        self.log.next() + self.queued.len() as u64
     }
 
-    /// Returns whether a part with `key` is stored or queued.
-    pub(crate) fn known(&self, key: &D) -> bool {
-        self.pending.contains(key)
-            || self.index.records.contains_key(key)
-            || self.index.lqcs.contains_key(&CertificateId::new(*key))
+    /// Returns whether every part below `end` is durable.
+    pub(crate) const fn durable_through(&self, end: u64) -> bool {
+        end <= self.log.durable()
+    }
+
+    /// Returns whether a record with `commitment` is queued or not yet durable.
+    pub(crate) fn pending_record(&self, commitment: &D) -> bool {
+        self.pending_records.contains(commitment)
+    }
+
+    /// Returns whether a record with `commitment` is stored or queued.
+    pub(crate) fn known_record(&self, commitment: &D) -> bool {
+        self.pending_records.contains(commitment) || self.index.records.contains_key(commitment)
+    }
+
+    /// Returns whether an L-QC with `id` is stored or queued.
+    pub(crate) fn known_lqc(&self, id: &CertificateId<D>) -> bool {
+        self.pending_lqcs.contains(id) || self.index.lqcs.contains_key(id)
     }
 
     /// Queues a record whose commitment is `commitment`, returning whether it was new.
@@ -775,10 +854,10 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         view: View,
         record: Arc<TipRecord<D>>,
     ) -> bool {
-        if self.known(&commitment) {
+        if self.known_record(&commitment) {
             if let Some(entry) = self.index.records.get_mut(&commitment) {
                 entry.view = entry.view.max(view);
-            } else if view > View::zero() && self.pending.contains(&commitment) {
+            } else if view > View::zero() && self.pending_records.contains(&commitment) {
                 self.record_views
                     .entry(commitment)
                     .and_modify(|held| *held = (*held).max(view))
@@ -792,44 +871,116 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             return false;
         }
         let row = Row::new(Kind::Record, commitment, record.parent(), view.get());
-        self.enqueue(commitment, row, Part::Record(record));
+        self.pending_records.insert(commitment);
+        self.queued.push((row, Part::Record(record)));
         true
     }
 
-    /// Queues the L-QC of `proof`, returning whether it was new.
-    pub(crate) fn insert_lqc(&mut self, proof: &LqcProof<S, D>) -> bool {
+    /// Returns whether an L-QC of the leader in `view` with history `history` proves more of the
+    /// order than what is stored or queued. It proves the order to output `end`, if that is known.
+    ///
+    /// Every view quorum forms its own L-QC, and one signer can sign again and again, so the
+    /// L-QCs of one leader are unlimited. Those that pass here are not: each reaches further than
+    /// the last, or is one of [`LEADER_LQCS`] whose end nobody can tell yet.
+    pub(crate) fn extends(&self, view: View, history: &D, end: Option<u64>) -> bool {
+        let Some(newest) = &self.newest else {
+            return true;
+        };
+        if *history != newest.history {
+            return view > newest.view;
+        }
+        end.map_or(newest.queued < LEADER_LQCS, |end| {
+            newest.end.is_none_or(|held| end > held)
+        })
+    }
+
+    /// Returns whether an L-QC a peer has not proved yet could prove more of the order than what is
+    /// stored or queued.
+    pub(crate) fn may_extend(&self, view: View, history: &D) -> bool {
+        self.newest
+            .as_ref()
+            .is_none_or(|newest| *history == newest.history || view > newest.view)
+    }
+
+    /// Records that a stored L-QC of the leader with history `history` proves the order to `end`.
+    pub(crate) fn proves(&mut self, history: &D, end: u64) {
+        if let Some(newest) = &mut self.newest
+            && newest.history == *history
+        {
+            newest.end = newest.end.max(Some(end));
+        }
+    }
+
+    /// Queues the L-QC of `proof`, which proves the order to output `end` if that is known,
+    /// returning whether it was new.
+    pub(crate) fn insert_lqc(&mut self, proof: &LqcProof<S, D>, end: Option<u64>) -> bool {
         let id = proof.id();
-        if self.known(&id.get()) {
+        if self.known_lqc(&id) {
             return false;
         }
         let leader = proof.lqc().leader();
         if leader.frozen().is_some() {
             self.closing.get_or_insert(id);
         }
-        let row = Row::new(Kind::Lqc, id.get(), leader.history(), leader.view().get());
-        self.enqueue(id.get(), row, Part::lqc(proof));
+        let history = leader.history();
+        let row = Row::new(Kind::Lqc, id.get(), history, leader.view().get());
+        self.pending_lqcs.insert(id);
+        match &mut self.newest {
+            Some(newest) if newest.history == history => {
+                newest.view = newest.view.max(leader.view());
+                newest.queued += 1;
+                newest.end = newest.end.max(end);
+            }
+            Some(newest) if newest.view >= leader.view() => {}
+            newest => {
+                *newest = Some(Newest {
+                    history,
+                    view: leader.view(),
+                    queued: 1,
+                    end,
+                });
+            }
+        }
+        self.queued.push((row, Part::lqc(proof)));
+        self.lqc_end = self.end();
         true
     }
 
     /// Queues the cut entry of the L-QC with leader history `history`, returning whether it was
     /// new.
+    ///
+    /// Any number of L-QCs prove one history to one output, and the entry of one serves as the
+    /// floor of all.
     pub(crate) fn insert_cut(&mut self, history: D, cut: CutEntry<D>) -> bool {
-        if self.index.cut_of.contains_key(&cut.lqc) || !self.pending_cuts.insert(cut.lqc) {
+        let end = cut.index();
+        if self.index.closes(&history, end) || !self.pending_cuts.insert((history, end)) {
             return false;
         }
-        let row = Row::new(Kind::Cut, cut.lqc.get(), history, cut.index());
+        let row = Row::new(Kind::Cut, cut.lqc.get(), history, end);
         self.queued.push((row, Part::Cut(Arc::new(cut))));
         true
     }
 
-    fn enqueue(&mut self, key: D, row: Row<D>, part: Part<S, D>) {
-        self.pending.insert(key);
-        self.queued.push((row, part));
+    /// Returns how many cut entries are not durable yet.
+    pub(crate) fn pending_cuts(&self) -> usize {
+        self.pending_cuts.len()
     }
 
     /// Returns whether appends no started cut covers exist.
     pub(crate) fn dirty(&self) -> bool {
         self.log.dirty()
+    }
+
+    /// Returns whether delivery, custody or a caller may wait for a part no started cut covers.
+    ///
+    /// They wait for every L-QC, and for every record while an L-QC lacks part of its history. A
+    /// record that comes ahead of its L-QC and the cut entries of earlier ones prove nothing new,
+    /// so up to [`MAX_WAITING`] of them share the next L-QC's cut.
+    pub(crate) fn wanted(&self) -> bool {
+        let captured = self.log.captured();
+        self.lqc_end > captured
+            || self.log.next() - captured >= MAX_WAITING
+            || self.index.unconnected().next().is_some()
     }
 
     /// Returns whether no job runs.
@@ -876,61 +1027,61 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         }
     }
 
-    /// Indexes the parts below `end`, which a cut made durable.
+    /// Indexes the parts below `end`, which a cut made durable, and returns the L-QCs among them.
     ///
     /// Nothing is indexed earlier. A record connects the ones above it, and delivery acknowledges
     /// what is connected, so a connection a crash can undo would leave an acknowledgement that the
     /// recovered index does not reach.
-    pub(crate) fn mark_durable(&mut self, end: u64) -> Result<Indexed<D>, Error> {
+    pub(crate) fn mark_durable(&mut self, end: u64) -> Result<Vec<CertificateId<D>>, Error> {
         self.log.mark_durable(end);
-        let mut indexed = Indexed {
-            connected: Vec::new(),
-            lqcs: Vec::new(),
-        };
+        let mut lqcs = Vec::new();
         let durable = self.log.durable();
         while let Some((position, mut row)) =
             self.uncut.pop_front_if(|(position, _)| *position < durable)
         {
-            if row.kind == Kind::Cut {
-                self.pending_cuts.remove(&CertificateId::new(row.key));
-            } else {
-                self.pending.remove(&row.key);
-                if row.kind == Kind::Record
-                    && let Some(view) = self.record_views.remove(&row.key)
-                {
-                    row.number = row.number.max(view.get());
+            match row.kind {
+                Kind::Cut => {
+                    self.pending_cuts.remove(&(row.link, row.number));
+                }
+                Kind::Record => {
+                    self.pending_records.remove(&row.key);
+                    if let Some(view) = self.record_views.remove(&row.key) {
+                        row.number = row.number.max(view.get());
+                    }
+                }
+                Kind::Lqc => {
+                    self.pending_lqcs.remove(&CertificateId::new(row.key));
                 }
             }
-            match index_row(&mut self.index, position, &row)
-                .map_err(|_| Error::Inconsistent("finalized history forked"))?
-            {
-                Some(newly) => {
-                    if row.kind == Kind::Lqc {
-                        indexed.lqcs.push(CertificateId::new(row.key));
-                    }
-                    indexed.connected.extend(newly);
-                }
-
-                // A row indexed already is a duplicate.
-                None => self.log.release(position),
+            let indexed = index_row(&mut self.index, position, &row)
+                .map_err(|_| Error::Inconsistent("finalized history forked"))?;
+            if !indexed {
+                // A duplicate, or the cut entry of an L-QC pruned since.
+                self.log.release(position);
+            } else if row.kind == Kind::Lqc {
+                lqcs.push(CertificateId::new(row.key));
             }
         }
-        Ok(indexed)
+        Ok(lqcs)
     }
 
     /// Moves the base to the connected `base`, the history of the L-QC `floor`, and releases
     /// everything it drops.
     ///
     /// The caller persists the new base first, so a crash cannot resurrect what is dropped here.
-    pub(crate) fn rebase(&mut self, base: D, floor: Option<CertificateId<D>>) -> Result<(), Error> {
+    pub(crate) fn rebase(
+        &mut self,
+        base: D,
+        floor: Option<CertificateId<D>>,
+        named: impl Fn(&CertificateId<D>) -> bool,
+    ) {
         let floor_view = floor
             .and_then(|floor| self.index.lqc(&floor))
             .map(|entry| entry.view);
-        let dropped = self.index.rebase(base, floor_view);
+        let dropped = self.index.rebase(base, floor_view, named);
         for position in dropped {
             self.log.release(position);
         }
-        Ok(())
     }
 
     /// Returns a reader of the part at `stored` when its segment is open.
@@ -954,13 +1105,9 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
     }
 }
 
-/// Indexes one stored row, returning the records it connected, or `None` when the row duplicates
-/// an indexed part.
-fn index_row<D: Digest>(
-    index: &mut Index<D>,
-    position: u64,
-    row: &Row<D>,
-) -> Result<Option<Vec<D>>, Fork> {
+/// Indexes one stored row, returning whether it belongs in the index. A duplicate does not, nor
+/// does the cut entry of an L-QC that was pruned.
+fn index_row<D: Digest>(index: &mut Index<D>, position: u64, row: &Row<D>) -> Result<bool, Fork> {
     let stored = Stored {
         position,
         location: (row.offset, row.size),
@@ -982,16 +1129,14 @@ fn index_row<D: Digest>(
                 stored,
             },
         ),
-        Kind::Cut => Ok(index
-            .insert_cut(
-                row.number,
-                CutRow {
-                    lqc: CertificateId::new(row.key),
-                    history: row.link,
-                    stored,
-                },
-            )
-            .then(Vec::new)),
+        Kind::Cut => Ok(index.insert_cut(
+            row.number,
+            CutRow {
+                lqc: CertificateId::new(row.key),
+                history: row.link,
+                stored,
+            },
+        )),
     }
 }
 
@@ -1068,16 +1213,18 @@ mod tests {
         )
     }
 
-    /// Indexes `chain` from `position` on, returning the records it connected.
-    fn store(index: &mut Index<D>, chain: &[(D, Arc<TipRecord<D>>)], position: u64) -> Vec<D> {
-        (position..)
-            .zip(chain)
-            .flat_map(|(position, (commitment, record))| {
-                index
-                    .insert_record(*commitment, entry(record.parent(), position))
-                    .unwrap()
-                    .unwrap()
-            })
+    /// Indexes `chain` from `position` on.
+    fn store(index: &mut Index<D>, chain: &[(D, Arc<TipRecord<D>>)], position: u64) {
+        for (position, (commitment, record)) in (position..).zip(chain) {
+            let entry = entry(record.parent(), position);
+            assert!(index.insert_record(*commitment, entry).unwrap());
+        }
+    }
+
+    /// Returns the connected commitments above the base, oldest first.
+    fn connected(index: &Index<D>) -> Vec<D> {
+        (index.first() + 1..=index.tip())
+            .map(|ordinal| index.at(ordinal).unwrap())
             .collect()
     }
 
@@ -1095,29 +1242,23 @@ mod tests {
         let (id, proof) = lqc(b"proof", expected[3], 9, 9);
         for before in 0..=chain.len() {
             let mut index = Index::new(base());
-            let mut connected = store(&mut index, &chain[..before], 0);
-            assert!(connected.is_empty());
-            connected.extend(index.insert_lqc(id, proof).unwrap().unwrap());
-            connected.extend(store(&mut index, &chain[before..], 0));
+            store(&mut index, &chain[..before], 0);
+            assert_eq!(index.tip(), 0);
+            assert!(index.insert_lqc(id, proof).unwrap());
+            store(&mut index, &chain[before..], 0);
 
-            // The last arrival connects the whole chain, oldest first.
-            assert_eq!(connected, expected);
-            assert_eq!(index.tip(), 4);
+            // The last arrival connects the whole chain.
+            assert_eq!(connected(&index), expected);
             assert_eq!(index.at(0), Some(base()));
             for (ordinal, commitment) in (1..).zip(&expected) {
                 assert_eq!(index.ordinal(commitment), Some(ordinal));
-                assert_eq!(index.at(ordinal), Some(*commitment));
             }
 
             // Re-inserting indexes nothing.
             let (first, record) = &chain[3];
-            assert_eq!(
-                index
-                    .insert_record(*first, entry(record.parent(), 9))
-                    .unwrap(),
-                None
-            );
-            assert_eq!(index.insert_lqc(id, proof).unwrap(), None);
+            let again = entry(record.parent(), 9);
+            assert!(!index.insert_record(*first, again).unwrap());
+            assert!(!index.insert_lqc(id, proof).unwrap());
         }
     }
 
@@ -1137,12 +1278,12 @@ mod tests {
             } else {
                 [&chain[..], &rivals[..]]
             };
-            assert!(store(&mut index, early, 0).is_empty());
+            store(&mut index, early, 0);
+            assert_eq!(index.tip(), 0);
             let (id, entry) = lqc(b"proof", chain[1].0, 2, 2);
-            let mut connected = index.insert_lqc(id, entry).unwrap().unwrap();
-            connected.extend(store(&mut index, late, 3));
-            assert_eq!(connected, commitments(&chain));
-            assert_eq!(index.tip(), 2);
+            index.insert_lqc(id, entry).unwrap();
+            store(&mut index, late, 3);
+            assert_eq!(connected(&index), commitments(&chain));
 
             // Every record stays stored, so a peer can still fetch it.
             assert!(rivals.iter().all(|(c, _)| index.record(c).is_some()));
@@ -1196,7 +1337,7 @@ mod tests {
         );
 
         // Rebasing at the second record drops what lies below it and what cannot connect.
-        let mut dropped = index.rebase(chain[1].0, Some(View::new(2)));
+        let mut dropped = index.rebase(chain[1].0, Some(View::new(2)), |_| false);
         dropped.sort_unstable();
 
         // Dropped are the first record, the stray, the old L-QC and its cut entry.
@@ -1220,15 +1361,15 @@ mod tests {
         // Records keep connecting above the new base.
         assert_eq!(index.tip(), 4);
         let (id, entry) = lqc(b"next", next[0].0, 5, 21);
-        assert_eq!(index.insert_lqc(id, entry).unwrap(), Some(vec![next[0].0]));
-        assert_eq!(index.tip(), 5);
+        index.insert_lqc(id, entry).unwrap();
+        assert_eq!(index.at(5), Some(next[0].0));
 
         // A base that is not connected starts a fresh range above every ordinal used so far.
         let unrelated = records(Sha256::hash(&[b"elsewhere"]), 2);
         store(&mut index, &unrelated, 30);
         let (id, entry) = lqc(b"jump", unrelated[1].0, 9, 32);
         index.insert_lqc(id, entry).unwrap();
-        let mut dropped = index.rebase(unrelated[0].0, Some(View::new(8)));
+        let mut dropped = index.rebase(unrelated[0].0, Some(View::new(8)), |_| false);
         dropped.sort_unstable();
 
         // Dropped are the four records left of the old chain, its three L-QCs and its cut entry.
@@ -1278,21 +1419,21 @@ mod tests {
         }
     }
 
-    /// Appends every queued part and cuts it durably, returning the records connected.
-    async fn flush(proofs: &mut TestProofs) -> Vec<D> {
+    /// Appends every queued part and cuts it durably.
+    async fn flush(proofs: &mut TestProofs) {
         while let Some(job) = proofs.start_append() {
             let Finished::Appended = proofs.finish(job.run().await.unwrap()) else {
                 panic!("the append must return Finished::Appended");
             };
         }
         let Some(job) = proofs.start_cut().unwrap() else {
-            return Vec::new();
+            return;
         };
         let Finished::Cut(durability) = proofs.finish(job.run().await.unwrap()) else {
             panic!("the cut must return Finished::Cut");
         };
         let end = durability.await.unwrap();
-        proofs.mark_durable(end).unwrap().connected
+        proofs.mark_durable(end).unwrap();
     }
 
     /// Reads the part at `stored`, opening its segment when needed.
@@ -1311,22 +1452,24 @@ mod tests {
     fn a_record_connects_only_once_it_is_durable() {
         deterministic::Runner::default().start(|context| async move {
             let chain = records(base(), 3);
-            let mut proofs = TestProofs::open(context, config(), base(), None)
+            let mut proofs = TestProofs::open(context, config(), base(), None, |_| false)
                 .await
                 .unwrap();
-            proofs.insert_lqc(&prove(chain[2].0));
+            proofs.insert_lqc(&prove(chain[2].0), None);
             for (commitment, record) in [&chain[0], &chain[2]] {
                 proofs.insert_record(*commitment, View::zero(), record.clone());
             }
-            assert!(flush(&mut proofs).await.is_empty());
+            flush(&mut proofs).await;
+            assert_eq!(proofs.index().tip(), 0);
 
             // The record that fills the gap is stored, but its cut has not started.
             proofs.insert_record(chain[1].0, View::zero(), chain[1].1.clone());
             let append = proofs.start_append().unwrap();
             proofs.finish(append.run().await.unwrap());
-            assert!(proofs.known(&chain[1].0));
-            assert_eq!(proofs.index().ordinal(&chain[0].0), None);
-            assert_eq!(flush(&mut proofs).await, commitments(&chain));
+            assert!(proofs.known_record(&chain[1].0));
+            assert_eq!(proofs.index().tip(), 0);
+            flush(&mut proofs).await;
+            assert_eq!(connected(proofs.index()), commitments(&chain));
         });
     }
 
@@ -1334,14 +1477,15 @@ mod tests {
     fn parts_survive_reopen_and_reconnect() {
         deterministic::Runner::default().start(|context| async move {
             let chain = records(base(), 3);
-            let mut proofs = TestProofs::open(context.child("first"), config(), base(), None)
-                .await
-                .unwrap();
+            let mut proofs =
+                TestProofs::open(context.child("first"), config(), base(), None, |_| false)
+                    .await
+                    .unwrap();
 
             // Records stored newest first connect once flushed, and duplicates are refused.
             let proof = prove(chain[2].0);
-            assert!(proofs.insert_lqc(&proof));
-            assert!(!proofs.insert_lqc(&proof));
+            assert!(proofs.insert_lqc(&proof, None));
+            assert!(!proofs.insert_lqc(&proof, None));
             for (commitment, record) in chain.iter().rev() {
                 assert!(proofs.insert_record(*commitment, View::zero(), record.clone()));
                 assert!(!proofs.insert_record(*commitment, View::zero(), record.clone()));
@@ -1353,10 +1497,9 @@ mod tests {
             };
             assert!(proofs.insert_cut(chain[2].0, cut.clone()));
             assert!(!proofs.insert_cut(chain[2].0, cut.clone()));
-            let connected = flush(&mut proofs).await;
-            assert_eq!(connected, commitments(&chain));
+            flush(&mut proofs).await;
+            assert_eq!(connected(proofs.index()), commitments(&chain));
             let entry = *proofs.index().record(&chain[1].0).unwrap();
-            assert!(proofs.durable(entry.stored));
             assert_eq!(
                 read(&mut proofs, entry.stored).await,
                 Part::Record(chain[1].1.clone())
@@ -1364,9 +1507,10 @@ mod tests {
             drop(proofs);
 
             // Reopening rebuilds the chain and the cut entry from rows alone.
-            let mut proofs = TestProofs::open(context.child("second"), config(), base(), None)
-                .await
-                .unwrap();
+            let mut proofs =
+                TestProofs::open(context.child("second"), config(), base(), None, |_| false)
+                    .await
+                    .unwrap();
             assert_eq!(proofs.index().tip(), 3);
             let (index, row) = proofs.index().cut_of(&lqc).unwrap();
             assert_eq!(index, 5);
@@ -1378,15 +1522,21 @@ mod tests {
             );
 
             // Rebasing drops the older records from disk, durably once the caller cuts.
-            proofs.rebase(chain[1].0, Some(lqc)).unwrap();
+            proofs.rebase(chain[1].0, Some(lqc), |_| false);
             assert!(proofs.index().record(&chain[0].0).is_none());
             if let Some(job) = proofs.start_reclaim() {
                 proofs.finish(job.run().await.unwrap());
             }
             drop(proofs);
-            let proofs = TestProofs::open(context.child("third"), config(), chain[1].0, Some(lqc))
-                .await
-                .unwrap();
+            let proofs = TestProofs::open(
+                context.child("third"),
+                config(),
+                chain[1].0,
+                Some(lqc),
+                |_| false,
+            )
+            .await
+            .unwrap();
             assert_eq!(proofs.index().tip(), 1);
             assert_eq!(proofs.index().ordinal(&chain[2].0), Some(1));
 
@@ -1395,13 +1545,89 @@ mod tests {
         });
     }
 
+    /// Any number of L-QCs can prove one history to one output.
+    #[test]
+    fn one_cut_entry_serves_every_l_qc_with_the_same_end() {
+        deterministic::Runner::default().start(|context| async move {
+            let chain = records(base(), 1);
+            let history = chain[0].0;
+            let mut proofs =
+                TestProofs::open(context.child("proofs"), config(), base(), None, |_| false)
+                    .await
+                    .unwrap();
+            let proof = prove(history);
+            assert!(proofs.insert_lqc(&proof, None));
+            assert!(proofs.insert_record(history, View::zero(), chain[0].1.clone()));
+            let entry = |lqc, height| CutEntry {
+                lqc,
+                boundary: vec![tip(0, height), tip(1, 1)],
+            };
+            let other = CertificateId::new(Sha256::hash(&[b"other"]));
+            assert!(proofs.insert_cut(history, entry(proof.id(), 1)));
+            for _ in 0..2 {
+                assert!(!proofs.insert_cut(history, entry(other, 1)));
+                flush(&mut proofs).await;
+                assert_eq!(proofs.pending_cuts(), 0);
+            }
+            assert!(proofs.insert_cut(history, entry(other, 2)));
+        });
+    }
+
+    /// A prune can drop an L-QC whose cut entry is not durable yet.
+    #[test]
+    fn a_cut_entry_goes_with_the_l_qc_it_belongs_to() {
+        for crash in [false, true] {
+            deterministic::Runner::default().start(|context| async move {
+                let chain = records(base(), 2);
+                let mut proofs =
+                    TestProofs::open(context.child("first"), config(), base(), None, |_| false)
+                        .await
+                        .unwrap();
+                let [early, late] = [0, 1].map(|at| prove(chain[at].0));
+                for (proof, (commitment, record)) in [&early, &late].into_iter().zip(&chain) {
+                    assert!(proofs.insert_lqc(proof, None));
+                    assert!(proofs.insert_record(*commitment, View::zero(), record.clone()));
+                }
+                flush(&mut proofs).await;
+
+                // The entry is queued, and then the prune drops its L-QC and reclaims the segment.
+                let cut = CutEntry {
+                    lqc: early.id(),
+                    boundary: vec![tip(0, 1), tip(1, 1)],
+                };
+                assert!(proofs.insert_cut(chain[0].0, cut));
+                let floor = Some(late.id());
+                proofs.rebase(chain[1].0, floor, |_| false);
+                assert!(proofs.index().lqc(&early.id()).is_none());
+                let job = proofs.start_reclaim().unwrap();
+                proofs.finish(job.run().await.unwrap());
+                flush(&mut proofs).await;
+                if crash {
+                    drop(proofs);
+                    proofs = TestProofs::open(
+                        context.child("second"),
+                        config(),
+                        chain[1].0,
+                        floor,
+                        |_| false,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(proofs.index().lqc(&early.id()).is_none());
+                }
+                assert_eq!(proofs.index().cuts_at_most(u64::MAX).count(), 0);
+            });
+        }
+    }
+
     #[test]
     fn reinserting_a_known_record_updates_its_view() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let mut proofs = TestProofs::open(context.child("first"), config(), base(), None)
-                .await
-                .unwrap();
+            let mut proofs =
+                TestProofs::open(context.child("first"), config(), base(), None, |_| false)
+                    .await
+                    .unwrap();
             let chain = records(base(), 2);
             let unproven = records(Sha256::hash(&[b"unproven"]), 3);
 
@@ -1409,7 +1635,7 @@ mod tests {
             let floor_proof = prove(chain[0].0);
             let floor_id = floor_proof.id();
             assert!(proofs.insert_record(chain[0].0, View::new(9), chain[0].1.clone()));
-            assert!(proofs.insert_lqc(&floor_proof));
+            assert!(proofs.insert_lqc(&floor_proof, None));
 
             // 1. Durable record: stored with view 0, then updated to view 12 after flush.
             assert!(proofs.insert_record(unproven[0].0, View::zero(), unproven[0].1.clone()));
@@ -1440,11 +1666,38 @@ mod tests {
             );
 
             // Rebasing to the view-9 floor must retain all three newer records.
-            proofs.rebase(chain[0].0, Some(floor_id)).unwrap();
+            proofs.rebase(chain[0].0, Some(floor_id), |_| false);
             assert!(proofs.index().record(&unproven[0].0).is_some());
             assert!(proofs.index().record(&unproven[1].0).is_some());
             assert!(proofs.index().record(&unproven[2].0).is_some());
         });
+    }
+
+    #[test]
+    fn detached_lqc_never_indexes_a_cut_entry() {
+        let chain = records(base(), 2);
+        let mut index = Index::new(base());
+        store(&mut index, &chain, 0);
+        let (early, early_entry) = lqc(b"early", chain[0].0, 1, 10);
+        let (late, late_entry) = lqc(b"late", chain[1].0, 2, 11);
+        assert!(index.insert_lqc(early, early_entry).unwrap());
+        assert!(index.insert_lqc(late, late_entry).unwrap());
+
+        // Rebase past early while keeping it only because a payment block names it.
+        index.rebase(chain[1].0, Some(View::new(2)), |id| *id == early);
+        assert!(index.lqc(&early).is_some());
+        assert!(index.ordinal(&chain[0].0).is_none());
+
+        // A late cut entry for the detached L-QC must be rejected so it is not left orphaned.
+        assert!(!index.insert_cut(
+            1,
+            CutRow {
+                lqc: early,
+                history: chain[0].0,
+                stored: stored(20),
+            },
+        ));
+        assert!(index.cut_of(&early).is_none());
     }
 
     #[test]
@@ -1464,17 +1717,11 @@ mod tests {
         assert_eq!(index.unconnected().count(), 0);
         assert_eq!(index.connected_at(3), &[late]);
 
-        // An L-QC of a connected history is indexed at once, and levels come in ordinal order.
+        // An L-QC of a connected history is indexed at once, and the highest ordinal stays newest.
         let (early, early_entry) = lqc(b"early", chain[0].0, 4, 4);
         index.insert_lqc(early, early_entry).unwrap();
-        assert_eq!(
-            index
-                .connected_from(0)
-                .map(|(ordinal, ids)| (ordinal, ids.to_vec()))
-                .collect::<Vec<_>>(),
-            vec![(1, vec![early]), (3, vec![late])]
-        );
-        assert_eq!(index.connected_from(2).count(), 1);
+        assert_eq!(index.connected_at(1), &[early]);
+        assert_eq!(index.newest_connected(), Some((3, &[late][..])));
     }
 
     #[test]
@@ -1506,7 +1753,7 @@ mod tests {
         }
         assert_eq!(index.ordinal(&chain[3].0), Some(2));
 
-        let mut dropped = index.drop_obsolete(Some(View::new(2)));
+        let mut dropped = index.drop_obsolete(Some(View::new(2)), |_| false);
         dropped.sort_unstable();
 
         // Dropped are the record below the base and the L-QC on it. The repair and its target

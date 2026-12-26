@@ -9,7 +9,7 @@
 use super::{
     capability::{Capabilities, Capability, ChainCommand, ObservedBlock, ValidatorCommand},
     da::{DaChoice, DaState},
-    durability::SignRequest,
+    durability::{Cursor, SignRequest},
     producer::ProducerState,
     signing::{ReservationBook, ReservationError},
     verification::Observation,
@@ -21,7 +21,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Anchor, Artifact, ArtifactId, BlockRef, ChainId, ChainLimits, CodecConfig, Context,
-            DaCertificate, LeaderBlock, PathLimits, SignedTransactionBlock,
+            DaCertificate, LeaderBlock, LqcProof, PathLimits, SignedTransactionBlock,
         },
     },
     types::{Epoch, Height, Participant, View},
@@ -109,6 +109,9 @@ pub(crate) struct ChainState<S: Scheme, D: Digest> {
     pub(super) signing: ReservationBook<Arc<[SignRequest<S, D>]>>,
     /// Work issued since the reducer last took it.
     pub(super) capabilities: Capabilities<S, D>,
+    /// The signing floor as the L-QC the next payment names, with the cursor that makes every
+    /// local signature it may carry durable.
+    pub(super) reference: Option<(LqcProof<S, D>, Cursor)>,
 }
 
 impl<S: Scheme, D: Digest> ChainState<S, D> {
@@ -157,6 +160,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             producer,
             signing: ReservationBook::new(profile.resources().max_outbox_effects()),
             capabilities: Vec::new(),
+            reference: None,
         }
     }
 

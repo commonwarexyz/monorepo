@@ -186,8 +186,8 @@ async fn write_changes<S: Scheme>(
 type TestConfig<S> = EngineConfig<
     Sha256,
     S,
-    MockApplication,
-    MockApplication,
+    MockApplication<S>,
+    MockApplication<S>,
     RecordingReporter<S, D>,
     Sequential,
     Sequential,
