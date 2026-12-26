@@ -490,7 +490,13 @@ macro_rules! keyed_state {
         /// Read every key of the plan, and on a sweep prove the state with
         /// the module's `prove`.
         async fn read_back(db: &Self::Db, plan: &FoldPlan) -> Option<StateFold> {
-            let read = observed(plan.height, db.get_many(&plan.keys()).await);
+            let read = observed(
+                plan.height,
+                Ok(db
+                    .get_many(&plan.keys())
+                    .await
+                    .unwrap_or_else(|error| read_failed(error))),
+            );
             let proved = if plan.sweep {
                 prove(db, plan).await
             } else {
@@ -979,6 +985,14 @@ fn observed<E>(
     let read = plant::observed(height, read);
     let _ = height;
     read
+}
+
+/// Panics on a database error a read-back meets: it reads the node's own
+/// durable state, and a storage failure there, a stored page that fails
+/// validation included, is fatal. A read the closed form calls absent is not
+/// an error.
+fn read_failed(error: impl std::fmt::Display) -> ! {
+    panic!("read-back failed to read the database: {error}")
 }
 
 /// What an append-only read-back read through the database's own reads;
@@ -1521,7 +1535,7 @@ mod any_backend {
         let (proof, ops) = db
             .proof(floor, max_ops)
             .await
-            .map_err(|error| error.to_string())?;
+            .unwrap_or_else(|error| read_failed(error));
         if ops.len() as u64 != count {
             return Err(format!("{} operations proved of {count}", ops.len()));
         }
@@ -1655,7 +1669,10 @@ mod current_backend {
                     ));
                 }
                 (Err(qmdb::Error::KeyNotFound), None) => {}
-                (Err(error), _) => return Err(format!("the proof of {key} failed: {error}")),
+                (Err(error @ qmdb::Error::KeyNotFound), Some(_)) => {
+                    return Err(format!("the proof of {key} failed: {error}"));
+                }
+                (Err(error), _) => read_failed(error),
             }
         }
         Ok(())
@@ -1802,7 +1819,7 @@ mod immutable_backend {
                 let (proof, ops) = db
                     .proof(Location::new(start), NZU64!(count))
                     .await
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 proven(
                     &proof,
                     start,
@@ -1822,7 +1839,7 @@ mod immutable_backend {
                     immutable::fixed::Operation::Commit(..) => None,
                 })?;
                 let values = observed(plan.height, read_through(db.get_many(&keys).await))
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 Ok((proved, values))
             };
             let read = match first {
@@ -1976,7 +1993,7 @@ mod keyless_backend {
                 let (proof, ops) = db
                     .proof(Location::new(start), NZU64!(count))
                     .await
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 proven(
                     &proof,
                     start,
@@ -1992,7 +2009,7 @@ mod keyless_backend {
                     .map(|height| Location::new(2 * height - 1))
                     .collect();
                 let values = observed(plan.height, read_through(db.get_many(&locations).await))
-                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                    .unwrap_or_else(|error| read_failed(error));
                 Ok((proved, values))
             };
             let read = match first {

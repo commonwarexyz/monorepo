@@ -4,9 +4,9 @@
 //! An engine is spawned as a single supervised task. Every actor it starts is a
 //! descendant of that task, so aborting the task crashes the whole node at
 //! once, and rebuilding it on the same storage partitions is a restart. The
-//! task ends when the marshal actor, the stateful actor or the Simplex engine
-//! ends, as one does when it stops on a storage failure, so the whole node
-//! stops with it.
+//! task ends when the marshal actor, the stateful actor, the Simplex engine or
+//! the database resolver ends, as one does when it stops on a storage failure,
+//! so the whole node stops with it.
 //!
 //! Every part that owns storage runs under [`storage_io::wrap`], and the task
 //! and the database resolver, which reads the databases, under
@@ -593,7 +593,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&snapshot_context);
     let (database_resolver, database_sync) =
         qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, _, _>::new(
-            storage_io::task(context.child("database_resolver"), &partition_prefix),
+            storage_io::resolver(context.child("database_resolver"), &partition_prefix),
             qmdb_resolver::Config {
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(identity.clone()),
@@ -626,7 +626,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         );
         Some(intended.clone())
     });
-    database_resolver.start((database_sender, database_receiver));
+    let serving = database_resolver.start((database_sender, database_receiver));
 
     let (stateful_actor, stateful_mailbox) = StatefulActor::new(
         storage("stateful"),
@@ -721,11 +721,13 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     );
 
     // The supervised subtree stays alive until the node is crashed or one of
-    // these actors ends.
+    // these actors ends; the database resolver ends on a storage failure while
+    // it serves a peer.
     select! {
         _ = marshal => {},
         _ = stateful => {},
         _ = simplex => {},
+        _ = serving => {},
     }
 }
 

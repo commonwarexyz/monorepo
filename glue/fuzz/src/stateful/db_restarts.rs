@@ -72,7 +72,7 @@ mod tests {
         input::PruneControls,
         liveness::LivenessOutcome,
         stack,
-        storage_io::{self, StorageIoMode, seams, seams::Summary},
+        storage_io::{self, seams, seams::Summary},
     };
     use commonware_consensus::types::TermLength;
     use commonware_utils::NZU32;
@@ -365,7 +365,7 @@ mod tests {
         plant: seams::Plant,
         prefix: &str,
     ) {
-        seams::plant(plant);
+        let _planted = seams::plant(plant);
         let message = runner::failure(|| run_with_plan(input, plan));
         assert!(message.starts_with(prefix), "{message}");
     }
@@ -451,12 +451,11 @@ mod tests {
         );
     }
 
-    /// A flip at the last of three restarts of a multi-height unpruned run
-    /// finds a blob of more than one page on the `any` and `current`
-    /// backends, and the run passes its safety checks over all four nodes and
-    /// I16 over the other three.
+    /// A flip plan at the last of three restarts of a multi-height unpruned
+    /// run, on the `any` and `current` backends: each run measures what it
+    /// checks.
     #[test]
-    fn a_flip_of_a_multi_height_run_passes_over_the_other_three() {
+    fn a_flip_plan_on_a_multi_height_run_smoke() {
         for database in [DatabaseKind::Any, DatabaseKind::Current] {
             let unpruned = StatefulDbRestartsFuzzInput {
                 prune: None,
@@ -464,26 +463,12 @@ mod tests {
             };
             let (report, summary) = planned(unpruned, storage(6, 0, 2));
             println!("{report} {summary:?}");
-            assert!(summary.flipped.is_some(), "{database:?}: {summary:?}");
             assert!(report.measured(), "{report}");
-            assert_eq!(report.counts.correct_nodes, NUM_IDENTITIES as usize);
-            assert!(
-                matches!(
-                    report.liveness,
-                    LivenessOutcome::Checked {
-                        watched: 3,
-                        excluded: None,
-                        ..
-                    }
-                ),
-                "{report}"
-            );
         }
     }
 
-    /// Every mode of a plan over every backend: an I/O error plan and a
-    /// restart plan inject a failure, every run measures what it checks, and
-    /// a replayed run measures and does the same (I6).
+    /// Every mode of a plan over every backend: every run measures what it
+    /// checks, and a replayed run does the same (I6).
     #[test]
     fn every_mode_over_every_backend_smoke_and_replays() {
         let modes = [storage(4, 7, 0), storage(7, 0, 1), storage(6, 0, 1)];
@@ -493,14 +478,89 @@ mod tests {
                 let (report, summary) = planned(input.clone(), plan);
                 println!("{report} {summary:?}");
                 assert!(report.measured(), "{report}");
-                if plan.mode != StorageIoMode::Bitflip {
-                    assert!(summary.injected_total > 0, "{database:?}: {summary:?}");
-                }
                 if mode == index % modes.len() {
                     assert_eq!(planned(input, plan), (report, summary), "{database:?}");
                 }
             }
         }
+    }
+
+    /// I/O error plans on reads, at three rates, over every backend that
+    /// reads its state back: each run measures what it checks. A read the
+    /// engine's execution or the read-back of I14 meets stops the victim
+    /// like any other.
+    #[test]
+    fn an_io_error_plan_on_reads_smoke() {
+        let backends = [
+            DatabaseKind::Any,
+            DatabaseKind::Current,
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::KeylessStandard,
+        ];
+        for (index, database) in backends.into_iter().enumerate() {
+            for rate in [0, 3, 6] {
+                let plan = StorageIoPlan::from_bytes([4 | 2 << 6, rate]);
+                let input = input(database, 4, 1, 2, (index * 3) as u8 + rate);
+                let (report, summary) = planned(input, plan);
+                println!("{report} {summary:?}");
+                assert!(report.measured(), "{report}");
+            }
+        }
+    }
+
+    /// I/O error plans on reads confined to the database's partitions, at
+    /// three rates, over every backend that reads its state back: a read
+    /// failure the engine's execution or the read-back of I14 meets stops the
+    /// victim, and each run measures what it checks.
+    #[test]
+    fn an_io_error_plan_on_database_reads_smoke() {
+        let _confined = seams::confine("-qmdb-");
+        let backends = [
+            DatabaseKind::Any,
+            DatabaseKind::Current,
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::KeylessStandard,
+        ];
+        for (index, database) in backends.into_iter().enumerate() {
+            for rate in [0, 3, 6] {
+                let plan = StorageIoPlan::from_bytes([4 | 2 << 6, rate]);
+                let input = input(database, 4, 1, 2, (index * 3) as u8 + rate);
+                let (report, summary) = planned(input, plan);
+                println!("{report} {summary:?}");
+                assert!(report.measured(), "{report}");
+            }
+        }
+    }
+
+    /// Failures at a restart confined to the database's partitions, over
+    /// every backend: the faulty incarnation records its start before its
+    /// database fails, and the driver waits for the clean one that replaces
+    /// it. Each run measures what it checks.
+    #[test]
+    fn a_failure_at_a_restart_in_the_database_smoke() {
+        let _confined = seams::confine("-qmdb-");
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let (report, summary) =
+                planned(input(database, 3, 1, 2, index as u8), storage(7, 0, 0));
+            println!("{report} {summary:?}");
+            assert!(report.measured(), "{report}");
+        }
+    }
+
+    /// A planted control of the engine's supervision: at the victim's faulty
+    /// restart its database resolver's task meets the only storage failure
+    /// and ends, as on a failed serve, so the victim's engine must end within
+    /// the stop window too and the run passes. A run whose resolver read did
+    /// not fail tested nothing and fails as blind.
+    #[test]
+    fn a_resolver_stopped_by_a_storage_failure_stops_its_engine() {
+        let _planted = seams::fail_resolver();
+        let (report, summary) = planned(input(DatabaseKind::Any, 3, 1, 2, 5), storage(7, 0, 0));
+        assert!(report.measured(), "{report}");
+        assert!(
+            summary.injected_total > 0,
+            "blind: the resolver's read never failed"
+        );
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

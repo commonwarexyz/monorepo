@@ -37,10 +37,13 @@
 //! binary's panic hook aborts before any unwinding, so [`scope`] installs,
 //! once per process, a hook in front of it. Every task spawned through the
 //! victim's [`StorageFaultContext`] is a victim task, and an injected failure
-//! is delivered to the poll of the victim task that receives it. The hook lets
-//! a panic unwind into the runtime only when it comes from a poll that
-//! received an injected failure, or from any victim task once the victim runs
-//! on a flipped blob ([`StorageFaultController::set_replay`]).
+//! is delivered to the poll of the victim task that receives it and to the
+//! victim's current incarnation; a swallowed failure is not delivered. The
+//! hook lets a panic unwind into the runtime only when it comes from a victim
+//! task after a failure was delivered to its incarnation, since one task's
+//! failure can stop the victim through another task or a later poll, or from
+//! any victim task once the victim runs on a flipped blob
+//! ([`StorageFaultController::set_replay`]).
 //! A failed [`Blob::start_sync`] or [`Blob::start_read_many`] delivers its
 //! failure when its handle is awaited. Every other panic goes to the previous
 //! hook, which in a fuzz binary aborts; [`take_stray_panic`] reports it to a
@@ -375,6 +378,7 @@ pub(crate) struct StorageFaultController {
     swallow: AtomicBool,
     swallow_next: AtomicBool,
     replay: AtomicBool,
+    delivered: AtomicBool,
     injected: AtomicUsize,
     injected_total: AtomicUsize,
     failed_ops: AtomicU8,
@@ -401,6 +405,7 @@ impl StorageFaultController {
             swallow: AtomicBool::new(false),
             swallow_next: AtomicBool::new(false),
             replay: AtomicBool::new(false),
+            delivered: AtomicBool::new(false),
             injected: AtomicUsize::new(0),
             injected_total: AtomicUsize::new(0),
             failed_ops: AtomicU8::new(0),
@@ -510,10 +515,12 @@ impl StorageFaultController {
     }
 
     /// Forgets what the victim's previous incarnation received: its injected
-    /// failures, the operations they failed, and its accepted panics. A driver
-    /// calls it whenever the victim's engine is crashed or about to be built
-    /// again, so no failure of one incarnation excuses a return of the next.
+    /// and delivered failures, the operations they failed, and its accepted
+    /// panics. A driver calls it whenever the victim's engine is crashed or
+    /// about to be built again, so no failure of one incarnation excuses a
+    /// panic or a return of the next.
     pub(crate) fn begin_incarnation(&self) {
+        self.delivered.store(false, Ordering::Relaxed);
         self.injected.store(0, Ordering::Relaxed);
         self.failed_ops.store(0, Ordering::Relaxed);
         self.accepted_panics.store(0, Ordering::Relaxed);
@@ -550,6 +557,10 @@ impl StorageFaultController {
         {
             return None;
         }
+        #[cfg(test)]
+        if !seams::may_fail(partition) {
+            return None;
+        }
         let rate = u64::from(self.rate.load(Ordering::Relaxed));
         if self.draw(100) >= rate {
             return None;
@@ -571,9 +582,11 @@ impl StorageFaultController {
         )))))
     }
 
-    /// Delivers `error` to the victim poll running on this thread, if any, so
-    /// the hook accepts a panic before that poll ends, and returns it.
+    /// Delivers `error` to the victim's current incarnation and to the victim
+    /// poll running on this thread, if any, and returns it: from then on the
+    /// hook accepts a panic of any victim task of the incarnation.
     fn deliver(&self, error: Error) -> Error {
+        self.delivered.store(true, Ordering::Relaxed);
         VICTIM_POLL.with(|poll| {
             if poll.get().is_some() {
                 poll.set(Some(true));
@@ -641,6 +654,22 @@ pub(crate) fn task(
     StorageFaultContext::new(context, victim(prefix))
 }
 
+/// The context of the database resolver of the node whose partitions start
+/// with `prefix`: a [`task`] context. In tests, a planted seam makes its own
+/// task read the victim's storage first.
+pub(crate) fn resolver(
+    context: deterministic::Context,
+    prefix: &str,
+) -> StorageFaultContext<deterministic::Context> {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut context = task(context, prefix);
+    #[cfg(test)]
+    {
+        context.resolver = seams::planted(seams::Plant::FailResolver);
+    }
+    context
+}
+
 /// Spawns `f` on `context` as the root task of the node whose partitions start
 /// with `prefix`: a victim task when `prefix` is the victim's of the [`scope`]
 /// in force, so what the root does with the node's storage stops it on a
@@ -703,8 +732,11 @@ fn install_hook() {
                 return previous(info);
             };
             let poll = VICTIM_POLL.try_with(Cell::get).ok().flatten();
-            let replay = poll.is_some() && controller.replay.load(Ordering::Relaxed);
-            if poll == Some(true) || replay {
+            // A failure one victim task receives can stop the victim through
+            // another, or through the same task in a later poll.
+            let excused = controller.delivered.load(Ordering::Relaxed)
+                || controller.replay.load(Ordering::Relaxed);
+            if poll == Some(true) || (poll.is_some() && excused) {
                 controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os(REPORT_ENV).is_some() {
                     eprintln!("storage_io: victim stopped on a storage failure: {info}");
@@ -765,12 +797,21 @@ impl<F: Future> Future for VictimTask<F> {
 pub(crate) struct StorageFaultContext<E> {
     inner: E,
     controller: Option<Arc<StorageFaultController>>,
+    /// Whether the next task spawned through this context, and not through
+    /// its children, does the read of [`seams::Plant::FailResolver`] first.
+    #[cfg(test)]
+    resolver: bool,
 }
 
 impl<E> StorageFaultContext<E> {
     /// Wraps `inner`; give `controller` only to the victim's contexts.
     pub(crate) const fn new(inner: E, controller: Option<Arc<StorageFaultController>>) -> Self {
-        Self { inner, controller }
+        Self {
+            inner,
+            controller,
+            #[cfg(test)]
+            resolver: false,
+        }
     }
 
     fn fault(&self, partition: &str, op: Ops) -> Result<(), Error> {
@@ -791,16 +832,13 @@ impl<E: Supervisor> Supervisor for StorageFaultContext<E> {
     }
 
     fn child(&self, label: &'static str) -> Self {
-        Self {
-            inner: self.inner.child(label),
-            controller: self.controller.clone(),
-        }
+        Self::new(self.inner.child(label), self.controller.clone())
     }
 
     fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {
         Self {
             inner: self.inner.with_attribute(key, value),
-            controller: self.controller,
+            ..self
         }
     }
 }
@@ -873,18 +911,21 @@ impl<E: Spawner> Spawner for StorageFaultContext<E> {
         T: Send + 'static,
     {
         let Some(controller) = self.controller else {
-            return self.inner.spawn(move |inner| {
-                f(Self {
-                    inner,
-                    controller: None,
-                })
-            });
+            return self.inner.spawn(move |inner| f(Self::new(inner, None)));
         };
+        #[cfg(test)]
+        if self.resolver {
+            return self.inner.spawn(move |inner| VictimTask {
+                inner: Box::pin(async move {
+                    if let Err(error) = seams::resolver_read(&controller) {
+                        panic!("failed to serve snapshot: {error}");
+                    }
+                    f(Self::new(inner, Some(controller))).await
+                }),
+            });
+        }
         self.inner.spawn(move |inner| VictimTask {
-            inner: Box::pin(f(Self {
-                inner,
-                controller: Some(controller),
-            })),
+            inner: Box::pin(f(Self::new(inner, Some(controller)))),
         })
     }
 
@@ -1212,12 +1253,13 @@ pub(crate) const UNEXPECTED_EXIT: &str = "STORAGE-IO violated: unexpected engine
 /// - An I/O error plan arms the controller once from that event on
 ///   ([`StorageFaultController::arm_once`]): the first failure drawn is the
 ///   only one, so a victim that swallows or retries it meets no other that
-///   would stop it. At each event boundary, before each crash of the victim
-///   and at GST, a failure injected into the running victim must stop its
+///   would stop it. At each event boundary, after each restart of the victim,
+///   before each crash of the victim and at GST, a failure injected into the
+///   running victim must stop its
 ///   engine within [`STOP_WINDOW`]. Once it stops, the plan is spent and
 ///   disarmed, and the victim restarts on its durable storage after a downtime
-///   drawn from the controller's stream, unless its crash is due and restarts
-///   it anyway.
+///   drawn from the controller's stream; a crash of the victim due at that
+///   event then restarts it once more.
 /// - A restart plan turns the victim's crash at that event into a faulty
 ///   restart: the first open, read or scan its draw at the plan's rate hits
 ///   fails, and then the victim's engine must stop within [`STOP_WINDOW`]. The
@@ -1281,6 +1323,8 @@ impl StorageFaults {
         events: &mut [RestartEvent],
         partitions: impl FnOnce(&str) -> Vec<String>,
     ) -> (Self, Option<Scope>) {
+        #[cfg(test)]
+        seams::clear();
         if plan.is_mild() || events.is_empty() {
             return (Self::none(), None);
         }
@@ -1329,6 +1373,14 @@ impl StorageFaults {
         self.flipped.as_ref().map(|_| self.victim)
     }
 
+    /// The identities of `nodes` that I16 watches: all but [`Self::unwatched`].
+    pub(crate) fn watched(&self, nodes: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        nodes
+            .into_iter()
+            .filter(|node| self.unwatched() != Some(*node))
+            .collect()
+    }
+
     /// Whether the plan's one-time fault of `mode` is due at a crash of
     /// `node` at the current event.
     fn due(&self, node: usize, mode: StorageIoMode) -> bool {
@@ -1346,10 +1398,13 @@ impl StorageFaults {
         let Some(controller) = &self.controller else {
             return;
         };
+        // The plan injects one failure per run: once one is injected, the
+        // victim must stop on it and nothing arms the plan again.
         if self.plan.mode == StorageIoMode::IoError
             && !self.spent
             && !self.down
             && !controller.is_armed()
+            && controller.injected_total() == 0
             && index >= self.step
         {
             controller.arm_once(self.plan.ops, self.plan.rate);
@@ -1505,10 +1560,10 @@ impl StorageFaults {
     }
 
     /// Runs a restart schedule as [`super::runner::paced_restarts`] does, with
-    /// the plan's faults: each event is judged at its boundary
-    /// ([`Self::check_engines`]), a crash of the victim goes through
-    /// [`Self::restart`], and an event whose victim is down for good does
-    /// nothing. Ends the plan at GST, after the last event: the engines are
+    /// the plan's faults: each event is judged at its boundary and after its
+    /// restart ([`Self::check_engines`]), a crash of the victim goes through
+    /// [`Self::restart`], the plan injects nothing while another identity is
+    /// down, and an event whose victim is down for good does nothing. Ends the plan at GST, after the last event: the engines are
     /// judged once more and nothing fails or is excused from then on.
     pub(crate) async fn paced_restarts<B, M, EC>(
         &mut self,
@@ -1545,8 +1600,18 @@ impl StorageFaults {
             if event.victim == self.victim {
                 self.restart(context, cluster, node, event.downtime).await;
             } else {
+                // Nothing fails while another identity is down, so the
+                // victim does not stop beside it.
+                let armed = controller.is_armed();
+                controller.disarm();
                 runner::restart_observed_with(context, cluster, node, event.downtime).await;
+                if armed && !self.spent && controller.injected_total() == 0 {
+                    controller.arm_once(self.plan.ops, self.plan.rate);
+                }
             }
+            // An end during the restart, or a failure injected into the
+            // restarted victim, is judged now, before the next event.
+            self.check_engines(context, cluster, nodes).await;
         }
         self.check_engines(context, cluster, nodes).await;
         controller.disarm();
@@ -1588,7 +1653,7 @@ impl StorageFaults {
         controller.disarm();
         self.await_stop(context, node, &controller).await;
         self.judge_return(node, &controller);
-        let starts = node.observations.starts();
+        let mut starts = node.observations.starts();
         node.stop(context).await;
         controller.begin_incarnation();
         if flip {
@@ -1608,8 +1673,14 @@ impl StorageFaults {
         }
         context.sleep(downtime).await;
         if faulty {
-            self.faulty_restart(context, cluster, node, &controller)
-                .await;
+            // A faulty incarnation may record its start before it fails; the
+            // wait below is for the clean one that replaced it.
+            if let Some(clean) = self
+                .faulty_restart(context, cluster, node, &controller)
+                .await
+            {
+                starts = clean;
+            }
         } else {
             if armed && !self.spent {
                 controller.arm_once(self.plan.ops, self.plan.rate);
@@ -1629,14 +1700,16 @@ impl StorageFaults {
     /// Restarts the crashed victim `node` with its opens, reads and scans
     /// failing at the plan's rate. When a failure was injected, its engine
     /// must end within [`STOP_WINDOW`] after a panic the hook accepted; the
-    /// victim is then crashed and restarted without faults.
+    /// victim is then crashed and restarted without faults, and the count of
+    /// its starts before that clean restart is returned.
     async fn faulty_restart<B, M, EC>(
         &mut self,
         context: &deterministic::Context,
         cluster: &Cluster<M>,
         node: &mut CorrectEngine<B, M, EC>,
         controller: &StorageFaultController,
-    ) where
+    ) -> Option<usize>
+    where
         B: Backend,
         M: Marshal,
         MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
@@ -1667,7 +1740,7 @@ impl StorageFaults {
         ));
         if injected == 0 {
             self.judge_return(node, controller);
-            return;
+            return None;
         }
         assert!(
             finished,
@@ -1678,7 +1751,9 @@ impl StorageFaults {
         self.judge_return(node, controller);
         node.stop(context).await;
         controller.begin_incarnation();
+        let starts = node.observations.starts();
         node.resume(context, cluster).await;
+        Some(starts)
     }
 
     /// Fails the run when an engine ended after GST, but for a victim that
@@ -1750,6 +1825,10 @@ pub(crate) mod seams {
         SwallowRestartFailure,
         /// A task outside the victim panics at the first event boundary.
         StrayPanic,
+        /// The database resolver's task reads the victim's storage at its
+        /// first poll and panics on a failure, as a failed serve does; no
+        /// other victim operation fails ([`fail_resolver`]).
+        FailResolver,
     }
 
     /// What the plan of a run did.
@@ -1766,11 +1845,29 @@ pub(crate) mod seams {
     thread_local! {
         static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
         static LAST: RefCell<Option<Summary>> = const { RefCell::new(None) };
+        static CONFINED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Plants `plant` into the next run on this thread.
-    pub(crate) fn plant(plant: Plant) {
-        PLANT.set(Some(plant));
+    /// Plants `plant` into the next run on this thread; the guard restores
+    /// what was planted before when it drops, so a run that unwinds before
+    /// it takes the plant leaks nothing into the next test.
+    #[must_use = "the plant lasts until the guard drops"]
+    pub(crate) fn plant(plant: Plant) -> Planted {
+        Planted {
+            previous: PLANT.replace(Some(plant)),
+        }
+    }
+
+    /// The guard of [`plant`].
+    pub(crate) struct Planted {
+        previous: Option<Plant>,
+    }
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            PLANT.set(self.previous);
+        }
     }
 
     /// Takes the planted fault if it is `plant`.
@@ -1782,8 +1879,62 @@ pub(crate) mod seams {
         false
     }
 
+    /// Whether `plant` is planted, without taking it.
+    pub(super) fn planted(plant: Plant) -> bool {
+        PLANT.get() == Some(plant)
+    }
+
+    /// Plants [`Plant::FailResolver`] into the runs on this thread until the
+    /// returned guard drops; nothing takes it.
+    #[must_use = "the plant lasts until the guard drops"]
+    pub(crate) fn fail_resolver() -> Planted {
+        plant(Plant::FailResolver)
+    }
+
+    /// Confines the failures of the runs on this thread to partitions that
+    /// contain `infix` until the returned guard drops.
+    #[must_use = "the confinement lasts until the guard drops"]
+    pub(crate) fn confine(infix: &'static str) -> Confined {
+        Confined {
+            previous: CONFINED.replace(Some(infix)),
+        }
+    }
+
+    /// The guard of [`confine`].
+    pub(crate) struct Confined {
+        previous: Option<&'static str>,
+    }
+
+    impl Drop for Confined {
+        fn drop(&mut self) {
+            CONFINED.set(self.previous);
+        }
+    }
+
+    /// Whether a failure of `partition` may be drawn under the planted seams.
+    pub(super) fn may_fail(partition: &str) -> bool {
+        CONFINED.get().is_none_or(|infix| partition.contains(infix))
+            && (!planted(Plant::FailResolver) || RESOLVER_READ.get())
+    }
+
+    /// The read of [`Plant::FailResolver`] on `controller`'s prefix, the one
+    /// victim operation that may fail under it.
+    pub(super) fn resolver_read(
+        controller: &super::StorageFaultController,
+    ) -> Result<(), super::Error> {
+        RESOLVER_READ.set(true);
+        let read = controller.inject(controller.prefix(), super::Ops::READ);
+        RESOLVER_READ.set(false);
+        read
+    }
+
     pub(super) fn record(summary: Summary) {
         LAST.set(Some(summary));
+    }
+
+    /// Clears what [`last`] would take, at the start of each run.
+    pub(super) fn clear() {
+        LAST.set(None);
     }
 
     /// Takes what the plan of the last run on this thread that reached its
@@ -2238,15 +2389,15 @@ mod tests {
         });
     }
 
-    /// Under caught panics, the panic of a victim task in the poll that
-    /// received an injected failure unwinds into the runtime and is counted;
-    /// a victim panic without one, the panic of another victim task after a
-    /// failure, a later panic of the task that received the failure, and a
-    /// panic of a task the victim's context did not spawn are stray. Once
-    /// the controller accepts a replay, a panic of any victim task is
-    /// accepted, and a panic of another task stays stray.
+    /// Under caught panics, a victim panic before any delivered failure, a
+    /// victim panic after a swallowed one, and every panic of a task the
+    /// victim's context did not spawn are stray. Once a failure is delivered
+    /// to the victim's incarnation, a panic of any of its tasks, in any poll,
+    /// unwinds into the runtime and is counted, until the next incarnation.
+    /// Once the controller accepts a replay, a panic of any victim task is
+    /// accepted too.
     #[test]
-    fn only_a_panic_in_the_poll_that_received_a_failure_is_accepted() {
+    fn a_victim_panic_is_accepted_only_after_a_delivered_failure() {
         let controller = controller(&[]);
         let _scope = scope(controller.clone());
         let cfg = deterministic::Config::new().with_catch_panics(true);
@@ -2254,35 +2405,38 @@ mod tests {
             let victim =
                 StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
             let other = passthrough(context.child("other"));
+            let panics = |context: &StorageFaultContext<deterministic::Context>,
+                          message: &'static str| {
+                context.child("task").spawn(move |_| async move {
+                    panic!("{message}");
+                })
+            };
 
-            let stray = victim.child("task").spawn(|_| async move {
-                panic!("a victim panic without a storage failure");
-            });
-            assert!(stray.await.is_err());
+            assert!(
+                panics(&victim, "a victim panic without a storage failure")
+                    .await
+                    .is_err()
+            );
             assert_eq!(controller.accepted_panics(), 0);
             let message = take_stray_panic().expect("a stray panic");
             assert!(message.contains("without a storage failure"), "{message}");
 
             controller.arm(Ops::SCAN, 100);
-            let stopped = victim.child("task").spawn(|context| async move {
-                context.scan(VICTIM).await.expect("unable to scan");
-            });
-            assert!(stopped.await.is_err());
+            controller.set_swallow(true);
+            assert!(!is_io(victim.scan(VICTIM).await));
             assert_eq!(controller.injected(), 1);
-            assert_eq!(controller.accepted_panics(), 1);
-            assert_eq!(take_stray_panic(), None);
-
-            let helper = other.child("task").spawn(|_| async move {
-                panic!("a helper panic");
-            });
-            assert!(helper.await.is_err());
-            assert_eq!(controller.accepted_panics(), 1);
+            assert!(
+                panics(&victim, "a victim panic after a swallowed failure")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(controller.accepted_panics(), 0);
             let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("a helper panic"), "{message}");
+            assert!(message.contains("swallowed failure"), "{message}");
+            controller.set_swallow(false);
 
-            // A task that survives its failure excuses neither another
-            // victim task's panic nor its own panic in a later poll of the
-            // same incarnation.
+            // A task that survives its failure: its own later panic, and the
+            // panic of another victim task, stop the victim.
             let (failed_tx, failed_rx) = futures::channel::oneshot::channel();
             let (panic_tx, panic_rx) = futures::channel::oneshot::channel::<()>();
             let survivor = victim.child("task").spawn(|context| async move {
@@ -2293,34 +2447,46 @@ mod tests {
             });
             failed_rx.await.unwrap();
             assert_eq!(controller.injected(), 2);
-            let sibling = victim.child("task").spawn(|_| async move {
-                panic!("a panic of another victim task");
-            });
-            assert!(sibling.await.is_err());
+            assert!(
+                panics(&victim, "a panic of another victim task")
+                    .await
+                    .is_err()
+            );
             assert_eq!(controller.accepted_panics(), 1);
-            let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("another victim task"), "{message}");
-
             panic_tx.send(()).unwrap();
             assert!(survivor.await.is_err());
-            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(controller.accepted_panics(), 2);
+            assert_eq!(take_stray_panic(), None);
+
+            assert!(panics(&other, "a helper panic").await.is_err());
+            assert_eq!(controller.accepted_panics(), 2);
             let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("survived its failure"), "{message}");
+            assert!(message.contains("a helper panic"), "{message}");
 
             controller.disarm();
             controller.begin_incarnation();
+            assert!(
+                panics(&victim, "a panic of the next incarnation")
+                    .await
+                    .is_err()
+            );
             assert_eq!(controller.accepted_panics(), 0);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("next incarnation"), "{message}");
+
             controller.set_replay(true);
-            let replay = victim.child("task").spawn(|_| async move {
-                panic!("a checksum failure of the flipped page");
-            });
-            assert!(replay.await.is_err());
+            assert!(
+                panics(&victim, "a checksum failure of the flipped page")
+                    .await
+                    .is_err()
+            );
             assert_eq!(controller.accepted_panics(), 1);
             assert_eq!(take_stray_panic(), None);
-            let helper = other.child("task").spawn(|_| async move {
-                panic!("a helper panic during the replay");
-            });
-            assert!(helper.await.is_err());
+            assert!(
+                panics(&other, "a helper panic during the replay")
+                    .await
+                    .is_err()
+            );
             assert_eq!(controller.accepted_panics(), 1);
             let message = take_stray_panic().expect("a stray panic");
             assert!(message.contains("during the replay"), "{message}");
@@ -2527,6 +2693,98 @@ mod tests {
                 controller.disarm();
             }
         });
+    }
+
+    /// Three restart events of node 0.
+    fn events() -> Vec<RestartEvent> {
+        vec![
+            RestartEvent {
+                delay: Duration::from_millis(50),
+                victim: 0,
+                downtime: Duration::ZERO,
+            };
+            3
+        ]
+    }
+
+    /// A plan's victim takes over the event at its trigger step, and I16
+    /// watches every node until the plan flips a bit of the victim's storage,
+    /// then every node but the victim; an off plan changes neither.
+    #[test]
+    fn the_victim_of_a_flip_is_left_out_of_the_watched_nodes() {
+        let mut off_events = events();
+        let (off, scope) =
+            StorageFaults::arm(StorageIoPlan::OFF, &[], &mut off_events, |_| Vec::new());
+        assert!(scope.is_none());
+        assert_eq!(off_events, events());
+        assert_eq!(off.watched(0..4), [0, 1, 2, 3]);
+
+        let mut flip_events = events();
+        let (mut faults, _scope) = StorageFaults::arm(
+            plan(first(6, 0, 2), second(0, 4, 0)),
+            &[1, 2, 3],
+            &mut flip_events,
+            |_| Vec::new(),
+        );
+        assert_eq!(
+            flip_events
+                .iter()
+                .map(|event| event.victim)
+                .collect::<Vec<_>>(),
+            [0, 2, 0]
+        );
+        assert_eq!(faults.unwatched(), None);
+        assert_eq!(faults.watched(0..4), [0, 1, 2, 3]);
+        faults.flipped = Some(Flip {
+            partition: "engine-2-blocks-value".to_string(),
+            name: vec![0],
+            offset: 0,
+            mask: 1,
+        });
+        assert_eq!(faults.unwatched(), Some(2));
+        assert_eq!(faults.watched(0..4), [0, 1, 3]);
+    }
+
+    /// A plant a run never takes is gone once its guard drops, even when the
+    /// run unwinds first.
+    #[test]
+    fn a_plant_is_undone_when_its_guard_drops_on_unwind() {
+        let unwound = std::panic::catch_unwind(|| {
+            let _planted = seams::plant(seams::Plant::StrayPanic);
+            assert!(seams::planted(seams::Plant::StrayPanic));
+            panic!("a run that fails before it takes its plant");
+        });
+        assert!(unwound.is_err());
+        assert!(!seams::planted(seams::Plant::StrayPanic));
+    }
+
+    /// An I/O error plan arms from its trigger step on, and never again once
+    /// a failure was injected, also after a restart re-armed it and the
+    /// failure hit the restarted victim before the next step.
+    #[test]
+    fn an_io_error_plan_never_arms_again_after_an_injection() {
+        let mut events = events();
+        let (mut faults, _scope) = StorageFaults::arm(
+            plan(first(4, 0, 2), second(6, 1, 0)),
+            &[1, 2, 3],
+            &mut events,
+            |_| Vec::new(),
+        );
+        let controller = faults
+            .controller
+            .clone()
+            .expect("an armed plan has a controller");
+        faults.begin_step(0);
+        assert!(!controller.is_armed(), "armed before its trigger step");
+        faults.begin_step(1);
+        assert!(controller.is_armed());
+        assert!(controller.inject(VICTIM, Ops::READ).is_err());
+        assert!(!controller.is_armed());
+        faults.begin_step(2);
+        assert!(!controller.is_armed(), "armed again after an injection");
+        controller.begin_incarnation();
+        faults.begin_step(2);
+        assert!(!controller.is_armed(), "armed again in a new incarnation");
     }
 
     #[test]

@@ -263,11 +263,7 @@ async fn run<B: Backend>(
     };
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
     let blind: Option<String> = None;
-    let watched: Vec<usize> = correct
-        .iter()
-        .map(|node| node.engine)
-        .filter(|node| faults.unwatched() != Some(*node))
-        .collect();
+    let watched = faults.watched(correct.iter().map(|node| node.engine));
     let wait = if let Some(stall) = blind {
         WaitResult::Stalled(format!("{stall} {pipeline}"))
     } else {
