@@ -136,13 +136,15 @@
 //!
 //! All reads (by index or key) first read the index entry from the index journal to get the
 //! value location (offset and size), then read the value from the value blob. The index journal
-//! uses a page cache for caching, so hot entries are served from memory. Values are read directly
-//! from disk without caching to avoid polluting the page cache with large values.
+//! uses a page cache for caching, so hot entries are served from memory. Values are read from disk
+//! without the page cache, asking the OS not to cache them. The archive's [ValueCache] serves the
+//! values it holds from memory.
 //!
 //! # Reading While Writing
 //!
 //! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
 //! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
+//! Readers and prepared reads share the archive's value cache.
 //!
 //! [Archive::prepare_read_by_key] and [Archive::prepare_read_by_index] select a record without
 //! starting I/O. The returned future can read it even if the owner prunes it before the first poll.
@@ -169,6 +171,7 @@
 //!         Archive as _,
 //!         prunable::{Archive, Config},
 //!     },
+//!     journal::segmented::value_cache::ValueCache,
 //! };
 //! use commonware_utils::{NZUsize, NZU16, NZU64};
 //!
@@ -183,6 +186,7 @@
 //!         value_partition: "demo-value".into(),
 //!         compression: Some(3),
 //!         codec_config: (),
+//!         value_cache: Some(ValueCache::new(NZUsize!(1024))),
 //!         items_per_section: NZU64!(1024),
 //!         key_write_buffer: NZUsize!(1024 * 1024),
 //!         value_write_buffer: NZUsize!(1024 * 1024),
@@ -198,7 +202,7 @@
 //! });
 //! ```
 
-use crate::translator::Translator;
+use crate::{journal::segmented::value_cache::ValueCache, translator::Translator};
 use commonware_runtime::buffer::paged::CacheRef;
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -206,8 +210,7 @@ mod storage;
 pub use storage::{Archive, Reader};
 
 /// Configuration for [Archive] storage.
-#[derive(Clone)]
-pub struct Config<T: Translator, C> {
+pub struct Config<T: Translator, C, V> {
     /// Logic to transform keys into their index representation.
     ///
     /// [Archive] assumes that all internal keys are spread uniformly across the key space.
@@ -233,6 +236,11 @@ pub struct Config<T: Translator, C> {
     /// The [commonware_codec::Codec] configuration to use for the value stored in the archive.
     pub codec_config: C,
 
+    /// The cache the archive keeps the values it stores and reads in, or `None` to read every value
+    /// from storage. Either way, the archive asks the OS not to keep values in its page cache.
+    /// Archives of one value type can share a cache.
+    pub value_cache: Option<ValueCache<V>>,
+
     /// The number of indices per section. Only complete sections are deleted.
     ///
     /// Keep this value fixed for the life of the archive. [Archive::init] returns
@@ -251,6 +259,26 @@ pub struct Config<T: Translator, C> {
 
     /// The buffer size to use when replaying a [commonware_runtime::Blob].
     pub replay_buffer: NonZeroUsize,
+}
+
+// Written by hand because deriving it would require `V: Clone`.
+impl<T: Translator, C: Clone, V> Clone for Config<T, C, V> {
+    fn clone(&self) -> Self {
+        Self {
+            translator: self.translator.clone(),
+            metadata_partition: self.metadata_partition.clone(),
+            key_partition: self.key_partition.clone(),
+            key_page_cache: self.key_page_cache.clone(),
+            value_partition: self.value_partition.clone(),
+            compression: self.compression,
+            codec_config: self.codec_config.clone(),
+            value_cache: self.value_cache.clone(),
+            items_per_section: self.items_per_section,
+            key_write_buffer: self.key_write_buffer,
+            value_write_buffer: self.value_write_buffer,
+            replay_buffer: self.replay_buffer,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -312,12 +340,15 @@ mod tests {
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 
-    pub(super) fn test_config<T: Translator>(
+    const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
+
+    pub(super) fn test_config<T: Translator, V: Clone>(
         partition_prefix: &str,
         items_per_section: NonZeroU64,
         translator: T,
-    ) -> Config<T, ()> {
+    ) -> Config<T, (), V> {
         Config {
+            value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
             translator,
             metadata_partition: format!("{partition_prefix}-metadata"),
             key_partition: format!("{partition_prefix}-index"),
@@ -2835,7 +2866,7 @@ mod tests {
     type SectionArchive<E> = Archive<EightCap, E, U64, u64>;
 
     /// With four indices per section, pruning to 1 hides a prefix and pruning to 4 deletes it.
-    fn section_config() -> Config<EightCap, ()> {
+    fn section_config() -> Config<EightCap, (), u64> {
         test_config("sections", NZU64!(4), EightCap)
     }
 
@@ -3487,6 +3518,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the archive
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3519,6 +3551,7 @@ mod tests {
             // Initialize the archive again without compression.
             // Index journal replay succeeds (no compression), but value reads will fail.
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3556,6 +3589,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the archive
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3622,6 +3656,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the archive
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3682,6 +3717,7 @@ mod tests {
         executor.start(|context| async move {
             // Initialize the archive
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3794,6 +3830,7 @@ mod tests {
             // Initialize the archive
             let items_per_section = 256u64;
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: TwoCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3858,6 +3895,7 @@ mod tests {
 
             // Reinitialize the archive
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: TwoCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -3970,6 +4008,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -4022,6 +4061,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -4156,6 +4196,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: FourCap,
                 metadata_partition: "test-metadata".into(),
                 key_partition: "test-index".into(),
@@ -4612,7 +4653,12 @@ mod tests {
                 inner: context,
                 pending: gates.clone(),
             };
-            let cfg = test_config("prune", items, FourCap);
+            // A one-value cache holds only the last value appended, so a read of an earlier one
+            // reaches its blob.
+            let cfg = Config {
+                value_cache: Some(ValueCache::new(NZUsize!(1))),
+                ..test_config("prune", items, FourCap)
+            };
             let cache = cfg.key_page_cache.clone();
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
@@ -4700,7 +4746,12 @@ mod tests {
                 inner: context,
                 pending: gates.clone(),
             };
-            let cfg = test_config("close", NZU64!(4), FourCap);
+            // A one-value cache holds only the last value appended, so a read of an earlier one
+            // reaches its blob.
+            let cfg = Config {
+                value_cache: Some(ValueCache::new(NZUsize!(1))),
+                ..test_config("close", NZU64!(4), FourCap)
+            };
             let archive = Archive::init(context.child("storage"), cfg.clone())
                 .await
                 .expect("test archive must open");
@@ -4995,7 +5046,7 @@ mod tests {
     type DestroyContext = MutationFaultContext<deterministic::Context>;
     type DestroyArchive = Archive<FourCap, DestroyContext, FixedBytes<64>, i32>;
 
-    fn destroy_config() -> Config<FourCap, ()> {
+    fn destroy_config() -> Config<FourCap, (), i32> {
         test_config("destroy", NZU64!(DESTROY_SECTION_ITEMS), FourCap)
     }
 

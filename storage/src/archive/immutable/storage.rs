@@ -167,7 +167,7 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
 
 impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     /// See [Archive::init].
-    async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
+    async fn init(context: E, cfg: Config<V::Cfg, V>) -> Result<Self, Error> {
         // Initialize metadata
         let metadata = Metadata::<E, U64, Record>::init(
             context.child("metadata"),
@@ -202,6 +202,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
                 table_resize_chunk_size: cfg.freezer_table_resize_chunk_size,
                 table_replay_buffer: cfg.replay_buffer,
                 codec_config: cfg.codec_config,
+                value_cache: cfg.value_cache,
             },
             checkpoint,
         )
@@ -517,7 +518,7 @@ impl<E: Context, K: Array, V: CodecShared> std::fmt::Debug for Archive<E, K, V> 
 
 impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
     /// Initialize a new [Archive] with the given [Config].
-    pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
+    pub async fn init(context: E, cfg: Config<V::Cfg, V>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
 

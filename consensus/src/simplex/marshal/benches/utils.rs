@@ -37,7 +37,9 @@ use commonware_runtime::{
     tokio::{Config as RuntimeConfig, Context, Runner},
     utils::reschedule,
 };
-use commonware_storage::{archive::prunable, translator::EightCap};
+use commonware_storage::{
+    archive::prunable, journal::segmented::value_cache::ValueCache, translator::EightCap,
+};
 use commonware_utils::{
     NZU16, NZU64, NZUsize,
     channel::{mpsc, oneshot},
@@ -62,6 +64,9 @@ const WORKERS: NonZeroUsize = NZUsize!(8);
 
 /// Requests a mailbox holds before it overflows.
 const MAILBOX: usize = 1024;
+
+/// Values each archive's value cache holds.
+const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1_024);
 
 /// Namespace of the validators' signatures.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MARSHAL_BENCH";
@@ -357,9 +362,16 @@ pub struct Node {
     stored: u64,
 }
 
-/// Returns the configuration of a prunable archive in the partitions named after `name`.
-fn archive<C>(name: &str, codec_config: C, page_cache: CacheRef) -> prunable::Config<EightCap, C> {
+/// Returns the configuration of a prunable archive in the partitions named after `name`, that
+/// caches its values in `value_cache`.
+fn archive<C, V>(
+    name: &str,
+    codec_config: C,
+    page_cache: CacheRef,
+    value_cache: ValueCache<V>,
+) -> prunable::Config<EightCap, C, V> {
     prunable::Config {
+        value_cache: Some(value_cache),
         translator: EightCap,
         metadata_partition: format!("{name}-metadata"),
         key_partition: format!("{name}-key"),
@@ -374,10 +386,13 @@ fn archive<C>(name: &str, codec_config: C, page_cache: CacheRef) -> prunable::Co
     }
 }
 
-/// Opens the two prunable archives the actor stores finalized data in.
+/// Opens the two prunable archives the actor stores finalized data in, caching their values in
+/// `finalization_cache` and `block_cache`.
 async fn archives(
     context: &Context,
     page_cache: CacheRef,
+    finalization_cache: &ValueCache<Finalized>,
+    block_cache: &ValueCache<Arc<Block>>,
 ) -> (
     prunable::Archive<EightCap, Context, Digest, Finalized>,
     prunable::Archive<EightCap, Context, Digest, Arc<Block>>,
@@ -388,14 +403,17 @@ async fn archives(
             "finalizations",
             Scheme::certificate_codec_config_unbounded(),
             page_cache.clone(),
+            finalization_cache.clone(),
         ),
     )
     .await
     .expect("finalization archive must open");
-    let blocks =
-        prunable::Archive::init(context.child("blocks"), archive("blocks", (), page_cache))
-            .await
-            .expect("block archive must open");
+    let blocks = prunable::Archive::init(
+        context.child("blocks"),
+        archive("blocks", (), page_cache, block_cache.clone()),
+    )
+    .await
+    .expect("block archive must open");
     (certificates, blocks)
 }
 
@@ -405,7 +423,15 @@ impl Node {
     pub async fn start(context: &Context, stored: u64) -> (Self, Finalizer) {
         // Store the chain and make it durable, as marshal expects of the stores it is given.
         let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(8192));
-        let (mut certificates, mut blocks) = archives(context, page_cache.clone()).await;
+        let finalization_cache = ValueCache::new(VALUE_CACHE_SIZE);
+        let block_cache = ValueCache::new(VALUE_CACHE_SIZE);
+        let (mut certificates, mut blocks) = archives(
+            context,
+            page_cache.clone(),
+            &finalization_cache,
+            &block_cache,
+        )
+        .await;
         for height in 1..=stored {
             let (block, finalization) = finalized(height);
             let digest = block.digest();
@@ -428,6 +454,9 @@ impl Node {
             certificates,
             blocks,
             Config {
+                block_cache: Some(block_cache),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(finalization_cache),
                 provider,
                 epocher: FixedEpocher::new(NZU64!(1 << 40)),
                 start: Start::Genesis(genesis()),

@@ -15,6 +15,7 @@ use commonware_macros::boxed;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
     archive::{self, Archive as _, Identifier, Lookup, MultiArchive as _, prunable},
+    journal::segmented::value_cache::ValueCache,
     metadata::{self, Metadata},
     translator::TwoCap,
 };
@@ -43,13 +44,22 @@ pub(crate) const ARCHIVES: [&str; 5] =
     [VERIFIED, NOTARIZED, CERTIFIED, NOTARIZATIONS, FINALIZATIONS];
 
 /// Configuration parameters for prunable archives.
-pub(crate) struct Config {
+pub(crate) struct Config<V: Variant, S: Verifier> {
     pub partition_prefix: String,
     pub prunable_items_per_section: NonZero<u64>,
     pub replay_buffer: NonZeroUsize,
     pub key_write_buffer: NonZeroUsize,
     pub value_write_buffer: NonZeroUsize,
     pub key_page_cache: CacheRef,
+
+    /// Cache of the blocks in every epoch's block archives.
+    pub block_cache: Option<ValueCache<V::StoredBlock>>,
+
+    /// Cache of every epoch's notarizations.
+    pub notarization_cache: Option<ValueCache<Notarization<S, V::Commitment>>>,
+
+    /// Cache of every epoch's finalizations.
+    pub finalization_cache: Option<ValueCache<Finalization<S, V::Commitment>>>,
 }
 
 type BlockArchive<R, V> = prunable::Archive<
@@ -182,7 +192,7 @@ where
     context: R,
 
     /// Configuration for underlying prunable archives
-    cfg: Config,
+    cfg: Config<V, S>,
 
     /// Codec configuration for block type
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
@@ -216,7 +226,7 @@ where
     #[boxed]
     pub(crate) async fn init(
         context: R,
-        cfg: Config,
+        cfg: Config<V, S>,
         block_codec_config: <V::ApplicationBlock as Read>::Cfg,
         certificate_codec_config: <S::Certificate as Read>::Cfg,
     ) -> Self {
@@ -365,21 +375,24 @@ where
                 &self.cfg,
                 epoch,
                 VERIFIED,
-                self.block_codec_config.clone()
+                self.block_codec_config.clone(),
+                &self.cfg.block_cache,
             ),
             Self::init_archive(
                 &context,
                 &self.cfg,
                 epoch,
                 NOTARIZED,
-                self.block_codec_config.clone()
+                self.block_codec_config.clone(),
+                &self.cfg.block_cache,
             ),
             Self::init_archive(
                 &context,
                 &self.cfg,
                 epoch,
                 CERTIFIED,
-                self.block_codec_config.clone()
+                self.block_codec_config.clone(),
+                &self.cfg.block_cache,
             ),
             Self::init_archive(
                 &context,
@@ -387,6 +400,7 @@ where
                 epoch,
                 NOTARIZATIONS,
                 self.certificate_codec_config.clone(),
+                &self.cfg.notarization_cache,
             ),
             Self::init_archive(
                 &context,
@@ -394,6 +408,7 @@ where
                 epoch,
                 FINALIZATIONS,
                 self.certificate_codec_config.clone(),
+                &self.cfg.finalization_cache,
             ),
         );
         let mut cache = Cache {
@@ -416,7 +431,7 @@ where
     }
 
     /// Metadata, key, and value partitions of the `name` archive for `epoch`.
-    pub(crate) fn partitions(cfg: &Config, epoch: Epoch, name: &str) -> [String; 3] {
+    pub(crate) fn partitions(cfg: &Config<V, S>, epoch: Epoch, name: &str) -> [String; 3] {
         ["metadata", "key", "value"]
             .map(|kind| format!("{}-cache-{epoch}-{name}-{kind}", cfg.partition_prefix))
     }
@@ -424,10 +439,11 @@ where
     /// Helper to initialize an archive.
     async fn init_archive<T: CodecShared>(
         ctx: &R,
-        cfg: &Config,
+        cfg: &Config<V, S>,
         epoch: Epoch,
         name: &'static str,
         codec_config: T::Cfg,
+        value_cache: &Option<ValueCache<T>>,
     ) -> prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, T> {
         let start = ctx.current();
         let [metadata_partition, key_partition, value_partition] =
@@ -441,6 +457,7 @@ where
             items_per_section: cfg.prunable_items_per_section,
             compression: None,
             codec_config,
+            value_cache: value_cache.clone(),
             replay_buffer: cfg.replay_buffer,
             key_write_buffer: cfg.key_write_buffer,
             value_write_buffer: cfg.value_write_buffer,

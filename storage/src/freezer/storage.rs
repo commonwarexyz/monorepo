@@ -609,7 +609,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     /// See [Freezer::init].
     async fn init(
         context: E,
-        config: Config<V::Cfg>,
+        config: Config<V::Cfg, V>,
         checkpoint: Option<Checkpoint>,
     ) -> Result<Self, Error> {
         // Validate that initial_table_size is a power of 2
@@ -646,6 +646,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             replay_buffer: config.table_replay_buffer,
             compression: config.value_compression,
             codec_config: config.codec_config,
+            value_cache: config.value_cache,
         };
         let oversized_context = context.child("oversized");
         let restored = checkpoint
@@ -1119,7 +1120,7 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
     /// Passing `None` or an empty [Checkpoint] deletes any existing freezer data and starts empty.
     pub async fn init(
         context: E,
-        config: Config<V::Cfg>,
+        config: Config<V::Cfg, V>,
         checkpoint: Option<Checkpoint>,
     ) -> Result<Self, Error> {
         Ok(Self(Box::new(
@@ -1183,7 +1184,7 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
     ///
     /// Call after [Self::sync]. Buffered values cause
     /// [SectionNotFlushed](crate::journal::Error::SectionNotFlushed) because the reader reads
-    /// directly from the blob.
+    /// from the blob rather than the write buffer.
     pub(crate) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         Ok(self.0.oversized.capture_values(section)?)
     }
@@ -1236,6 +1237,7 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::segmented::value_cache::ValueCache;
     use commonware_codec::Copying;
     use commonware_macros::test_traced;
     use commonware_runtime::{
@@ -1246,6 +1248,8 @@ mod tests {
         NZU8, NZU16, NZU32, NZUsize, Widen,
         sequence::{FixedBytes, U64},
     };
+
+    const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 
     fn test_key(key: &str) -> FixedBytes<64> {
         let mut buf = [0u8; 64];
@@ -1287,7 +1291,7 @@ mod tests {
         is_send(freezer.destroy());
     }
 
-    fn resize_config(table_initial_size: u32) -> Config<()> {
+    fn resize_config<V>(table_initial_size: u32) -> Config<(), V> {
         Config {
             key_partition: "keys".into(),
             key_write_buffer: NZUsize!(1024),
@@ -1302,6 +1306,7 @@ mod tests {
             table_resize_chunk_size: NZU32!(2),
             table_replay_buffer: NZUsize!(1024),
             codec_config: (),
+            value_cache: None,
         }
     }
 
@@ -1395,6 +1400,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1469,6 +1475,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1528,6 +1535,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1594,6 +1602,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1640,6 +1649,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1692,6 +1702,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1736,6 +1747,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1782,6 +1794,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1835,6 +1848,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1874,6 +1888,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -1928,6 +1943,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
@@ -2020,6 +2036,7 @@ mod tests {
         executor.start(|context| async move {
             // A tiny value target so every put seals a section
             let cfg = super::super::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 key_partition: "test-key-index".into(),
                 key_write_buffer: NZUsize!(1024),
                 key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),

@@ -28,7 +28,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, Encode, Read};
+use commonware_codec::{Copying, Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
     certificate::{Provider, Roster, ScopeCfg, Scoped, Verifier},
@@ -85,6 +85,31 @@ struct Written {
 // The task that serves local height lookups and peer reads.
 type ReaderTask<E, V, FC, FB, T> =
     Reader<E, V, <FC as Certificates>::Reader, <FB as Blocks>::Reader, T>;
+
+// The configuration an actor of variant `V` takes.
+type ConfigFor<P, ES, T, V> = Config<
+    P,
+    ES,
+    T,
+    <V as Variant>::ApplicationBlock,
+    <V as Variant>::Block,
+    <V as Variant>::StoredBlock,
+    <V as Variant>::Commitment,
+>;
+
+/// Decode a certificate from the front of `value`, leaving a copy of the rest in `value`.
+///
+/// The certificate and the block that follows it keep no view of the delivery, so caching either
+/// does not keep the other alive.
+fn read_certificate<C: Read>(
+    value: &mut Bytes,
+    cfg: &C::Cfg,
+) -> Result<C, commonware_codec::Error> {
+    let mut certificate = Copying(value.as_ref());
+    let decoded = C::read_cfg(&mut certificate, cfg)?;
+    *value = Bytes::copy_from_slice(certificate.0);
+    Ok(decoded)
+}
 
 // A resolver delivery plus the peer-validity response channel. Local
 // annotations on the delivery decide how accepted data is used.
@@ -235,7 +260,7 @@ where
         context: E,
         finalizations_by_height: FC,
         mut finalized_blocks: FB,
-        config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
+        config: ConfigFor<P, ES, T, V>,
     ) -> (Self, Mailbox<P::Verifier, V, N>, Floor) {
         // Initialize cache
         let prunable_config = cache::Config {
@@ -245,6 +270,9 @@ where
             key_write_buffer: config.key_write_buffer,
             value_write_buffer: config.value_write_buffer,
             key_page_cache: config.page_cache.clone(),
+            block_cache: config.block_cache.clone(),
+            notarization_cache: config.notarization_cache.clone(),
+            finalization_cache: config.finalization_cache.clone(),
         };
         let mut cache = cache::Manager::init(
             context.child("cache"),
@@ -2089,7 +2117,7 @@ where
                 let certificate_codec_config = scoped.certificate_codec_config();
 
                 let Ok(finalization) =
-                    Finalization::read_cfg(&mut value, &certificate_codec_config)
+                    read_certificate::<Finalization<_, _>>(&mut value, &certificate_codec_config)
                 else {
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
@@ -2149,7 +2177,7 @@ where
                 };
                 let certificate_codec_config = scoped.certificate_codec_config();
                 let Ok(notarization) =
-                    Notarization::read_cfg(&mut value, &certificate_codec_config)
+                    read_certificate::<Notarization<_, _>>(&mut value, &certificate_codec_config)
                 else {
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
@@ -3451,5 +3479,34 @@ where
         )
         .unwrap_or_else(|e| panic!("failed to prune data below floor: {e}"));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_codec::types::lazy::Lazy;
+
+    #[test]
+    fn test_read_certificate_keeps_no_view_of_the_delivery() {
+        // A lazily decoded field, as certificates hold their signatures, followed by a block.
+        let mut encoded = 7u64.encode().to_vec();
+        encoded.extend_from_slice(&[0xAB; 1024]);
+        let delivery = Bytes::from(encoded);
+
+        // Decoding in place keeps a view of the whole delivery.
+        let mut value = delivery.clone();
+        let shared = Lazy::<u64>::read_cfg(&mut value, &()).unwrap();
+        drop(value);
+        assert!(!delivery.is_unique());
+        drop(shared);
+
+        // Neither the certificate that `read_certificate` decodes nor the block bytes after it
+        // keep the delivery.
+        let mut value = delivery.clone();
+        let certificate: Lazy<u64> = read_certificate(&mut value, &()).unwrap();
+        assert_eq!(certificate.get(), Some(&7));
+        assert_eq!(value.as_ref(), [0xAB; 1024]);
+        assert!(delivery.is_unique());
     }
 }

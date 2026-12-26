@@ -1187,17 +1187,21 @@ mod tests {
         #[values(Prepared::Cached, Prepared::Finalized, Prepared::Notarized)] target: Prepared,
     ) {
         runner().start(|mut context| async move {
-            // Start with a verified block and its notarization in the cache.
+            // Start with a verified block and its notarization in marshal's archives, and no value
+            // caches so that every read reaches storage.
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let [(one, first), (two, second)] = finalized_chain::<CodingHarness, 2>(&schemes);
             let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
             let prefix = "peer-reads";
-            let config = actor_config::<CodingHarness>(
+            let mut config = actor_config::<CodingHarness>(
                 prefix,
                 ConstantProvider::new(schemes[0].clone()),
                 NZUsize!(1),
             );
+            config.block_cache = None;
+            config.notarization_cache = None;
+            config.finalization_cache = None;
             let reads = Gates::default();
             let delayed = DelayedReadContext {
                 inner: context.child("delayed"),

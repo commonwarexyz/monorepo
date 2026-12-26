@@ -1,6 +1,9 @@
 //! Freezer conformance tests
 
-use crate::freezer::{Config, Error};
+use crate::{
+    freezer::{Config, Error},
+    journal::segmented::value_cache::ValueCache,
+};
 use commonware_conformance::conformance_tests;
 use commonware_runtime::{
     Supervisor as _,
@@ -26,6 +29,7 @@ impl StorageWorkload for FreezerWorkload {
         seed: u64,
     ) -> Result<(), Self::Error> {
         let config = Config {
+            value_cache: Some(ValueCache::new(NZUsize!(1024))),
             key_partition: format!("freezer-key-conformance-{seed}"),
             key_write_buffer: WRITE_BUFFER,
             key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),

@@ -97,11 +97,11 @@ mod tests {
                         self, B, BLOCKS_PER_EPOCH, Ctx, D, DeferredHarness, EmptyProvider,
                         InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, P, PAGE_CACHE_SIZE,
                         PAGE_SIZE, QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness,
-                        UNRELIABLE_LINK, Unheld, V, ValidatorHandle, answer_parent_request,
-                        default_leader, held_marshal, make_raw_block, opened_cache_epochs,
-                        parse_processed_height, proposed_without_marshal, seed_processed_height,
-                        setup_network_links, setup_network_with_participants, take_proposed,
-                        wait_until,
+                        UNRELIABLE_LINK, Unheld, V, VALUE_CACHE_SIZE, ValidatorHandle,
+                        answer_parent_request, default_leader, held_marshal, make_raw_block,
+                        opened_cache_epochs, parse_processed_height, proposed_without_marshal,
+                        seed_processed_height, setup_network_links,
+                        setup_network_with_participants, take_proposed, wait_until,
                     },
                     store::{Op, PacedStore, Recording},
                     strategy::{Gate, GatedStrategy},
@@ -156,6 +156,7 @@ mod tests {
     };
     use commonware_storage::{
         archive::{Archive as _, Identifier as ArchiveID, immutable, prunable},
+        journal::segmented::value_cache::ValueCache,
         translator::EightCap,
     };
     use commonware_utils::{
@@ -722,6 +723,7 @@ mod tests {
         let mut finalizations_by_height = immutable::Archive::init(
             context.child("seed_finalizations_by_height"),
             immutable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 metadata_partition: format!("{partition_prefix}-finalizations-by-height-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-table"
@@ -753,6 +755,7 @@ mod tests {
         let mut finalized_blocks = immutable::Archive::init(
             context.child("seed_finalized_blocks"),
             immutable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalized_blocks-freezer-table"
@@ -810,6 +813,9 @@ mod tests {
         cache::Manager::init(
             context.child("seed_cache"),
             cache::Config {
+                block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition_prefix: format!("{partition_prefix}-cache"),
                 prunable_items_per_section: NZU64!(10),
                 replay_buffer: NZUsize!(1024),
@@ -842,6 +848,108 @@ mod tests {
             .await
             .unwrap();
         synced.await.expect("seeded notarized block must sync");
+    }
+
+    // Verifies that an epoch's block archives keep their blocks in the configured block cache.
+    #[test_traced("WARN")]
+    fn test_block_cache_covers_epoch_archives() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            let block_cache = ValueCache::new(NZUsize!(16));
+            let cache = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("storage"),
+                cache::Config {
+                    block_cache: Some(block_cache.clone()),
+                    notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    partition_prefix: "block-cache-cache".into(),
+                    prunable_items_per_section: NZU64!(10),
+                    replay_buffer: NZUsize!(1024),
+                    key_write_buffer: NZUsize!(1024),
+                    value_write_buffer: NZUsize!(1024),
+                    key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                },
+                (),
+                (),
+            )
+            .await;
+
+            let block = make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100);
+            let (_cache, synced) = cache
+                .put_notarized(
+                    Round::new(Epoch::zero(), View::new(1)),
+                    block.digest(),
+                    &ready(block),
+                )
+                .await
+                .unwrap();
+            synced.await.expect("notarized block must sync");
+            assert_eq!(block_cache.stats().appended, 1);
+        });
+    }
+
+    // Verifies that the finalized-blocks store keeps the blocks the actor finalizes in its cache
+    // and serves reads of them.
+    #[test_traced("WARN")]
+    fn test_block_cache_keeps_finalized_blocks() {
+        const PARTITION_PREFIX: &str = "block-cache-finalized";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let block_cache = ValueCache::new(NZUsize!(16));
+            let (finalizations_by_height, finalized_blocks) =
+                prunable_finalized_stores_cached::<Arc<B>>(
+                    &context,
+                    PARTITION_PREFIX,
+                    &block_cache,
+                )
+                .await;
+            let (actor, mut mailbox, _) = Actor::init(
+                context.child("actor"),
+                finalizations_by_height,
+                finalized_blocks,
+                test_config(
+                    PARTITION_PREFIX,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                ),
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let buffer = RecordingBuffer::default();
+            let _actor_handle =
+                actor.start(application.clone(), buffer.clone(), (resolver_rx, resolver));
+
+            // Finalize a block the buffer serves.
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let block = make_raw_block(genesis.digest(), Height::new(1), 100);
+            buffer.insert(block.clone());
+            let finalization = StandardHarness::make_finalization(
+                Proposal::new(round, View::zero(), block.digest()),
+                &schemes,
+                QUORUM,
+            );
+            StandardHarness::report_finalization(&mut mailbox, finalization).await;
+            while !application.blocks().contains_key(&Height::new(1)) {
+                reschedule().await;
+            }
+
+            // Genesis and the block entered the cache when stored, so no read has missed.
+            let before = block_cache.stats();
+            assert_eq!((before.appended, before.filled, before.misses), (2, 0, 0));
+
+            // The cache serves a read of the finalized block.
+            let stored = mailbox
+                .get_block(Height::new(1))
+                .await
+                .expect("finalized block stored");
+            assert_eq!(stored.digest(), block.digest());
+            let stats = block_cache.stats();
+            assert_eq!((stats.hits, stats.misses), (before.hits + 1, 0));
+        });
     }
 
     // Verifies that a validator whose finalized-blocks archive is missing
@@ -2127,6 +2235,9 @@ mod tests {
         executor.start(|context| async move {
             let prefix = "test-cache";
             let make_cfg = || cache::Config {
+                block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition_prefix: prefix.to_string(),
                 prunable_items_per_section: NZU64!(10),
                 replay_buffer: NonZeroUsize::new(1024).unwrap(),
@@ -2361,6 +2472,9 @@ mod tests {
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let prefix = "test-cache-far-epoch";
             let make_cfg = || cache::Config {
+                block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition_prefix: prefix.to_string(),
                 prunable_items_per_section: NZU64!(10),
                 replay_buffer: NonZeroUsize::new(1024).unwrap(),
@@ -2487,6 +2601,9 @@ mod tests {
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let prefix = "test-cache-skipped-epoch";
             let make_cfg = || cache::Config {
+                block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition_prefix: prefix.to_string(),
                 prunable_items_per_section: NZU64!(10),
                 replay_buffer: NonZeroUsize::new(1024).unwrap(),
@@ -2579,6 +2696,9 @@ mod tests {
                 );
                 let prefix = "test-cache-interrupted-destroy";
                 let make_cfg = || cache::Config {
+                    block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     partition_prefix: prefix.to_string(),
                     prunable_items_per_section: NZU64!(10),
                     replay_buffer: NonZeroUsize::new(1024).unwrap(),
@@ -2685,6 +2805,9 @@ mod tests {
     fn test_cache_prune_stopped_inside_epoch_destroy_finishes_after_restart() {
         let prefix = "test-cache-interrupted-prune";
         let make_cfg = || cache::Config {
+            block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
             partition_prefix: prefix.to_string(),
             prunable_items_per_section: NZU64!(10),
             replay_buffer: NonZeroUsize::new(1024).unwrap(),
@@ -2807,6 +2930,9 @@ mod tests {
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let prefix = "test-cache-notarizations";
             let make_cfg = || cache::Config {
+                block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition_prefix: prefix.to_string(),
                 prunable_items_per_section: NZU64!(10),
                 replay_buffer: NonZeroUsize::new(1024).unwrap(),
@@ -8294,6 +8420,9 @@ mod tests {
         Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
+            block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start,
@@ -8313,6 +8442,7 @@ mod tests {
         let finalizations_by_height = immutable::Archive::init(
             context.child("finalizations_by_height"),
             immutable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 metadata_partition: format!("{partition_prefix}-finalizations-by-height-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-table"
@@ -8343,6 +8473,7 @@ mod tests {
         let finalized_blocks = immutable::Archive::init(
             context.child("finalized_blocks"),
             immutable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalized_blocks-freezer-table"
@@ -10710,6 +10841,9 @@ mod tests {
                 finalizations,
                 blocks,
                 Config {
+                    block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     provider: ConstantProvider::new(schemes[0].clone()),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     start: Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
@@ -11893,6 +12027,9 @@ mod tests {
             let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(10));
             let partition_prefix = "stale-finalized-test".to_string();
             let config = Config {
+                block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 provider: EmptyProvider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 start: Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
@@ -11912,6 +12049,7 @@ mod tests {
             let finalizations_by_height = prunable::Archive::init(
                 context.child("finalizations_by_height"),
                 prunable::Config {
+                    value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     translator: EightCap,
                     metadata_partition: format!("{partition_prefix}-fbh-metadata"),
                     key_partition: format!("{partition_prefix}-fbh-key"),
@@ -11930,6 +12068,7 @@ mod tests {
             let finalized_blocks = prunable::Archive::init(
                 context.child("finalized_blocks"),
                 prunable::Config {
+                    value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     translator: EightCap,
                     metadata_partition: format!("{partition_prefix}-fb-metadata"),
                     key_partition: format!("{partition_prefix}-fb-key"),
@@ -12116,11 +12255,22 @@ mod tests {
         context: &deterministic::Context,
         partition_prefix: &str,
     ) -> (Finalizations, FinalizedBlocks<T>) {
+        let block_cache = ValueCache::new(VALUE_CACHE_SIZE);
+        prunable_finalized_stores_cached(context, partition_prefix, &block_cache).await
+    }
+
+    /// Initialize prunable finalized stores whose blocks are cached in `block_cache`.
+    async fn prunable_finalized_stores_cached<T: crate::Block<Digest = D> + Read<Cfg = ()>>(
+        context: &deterministic::Context,
+        partition_prefix: &str,
+        block_cache: &ValueCache<T>,
+    ) -> (Finalizations, FinalizedBlocks<T>) {
         with_certificate_storage(
             context,
             partition_prefix,
             context.child("finalizations_by_height"),
             NZU64!(10),
+            block_cache,
         )
         .await
     }
@@ -12131,6 +12281,7 @@ mod tests {
         partition_prefix: &str,
         certificates: E,
         items_per_section: NonZeroU64,
+        block_cache: &ValueCache<T>,
     ) -> (Finalizations<E>, FinalizedBlocks<T>)
     where
         T: crate::Block<Digest = D> + Read<Cfg = ()>,
@@ -12140,6 +12291,7 @@ mod tests {
         let finalizations_by_height = prunable::Archive::init(
             certificates,
             prunable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 translator: EightCap,
                 metadata_partition: format!("{partition_prefix}-fbh-metadata"),
                 key_partition: format!("{partition_prefix}-fbh-key"),
@@ -12158,6 +12310,7 @@ mod tests {
         let finalized_blocks = prunable::Archive::init(
             context.child("finalized_blocks"),
             prunable::Config {
+                value_cache: Some(block_cache.clone()),
                 translator: EightCap,
                 metadata_partition: format!("{partition_prefix}-fb-metadata"),
                 key_partition: format!("{partition_prefix}-fb-key"),
@@ -12203,8 +12356,11 @@ mod tests {
         partition_prefix: &str,
         provider: P,
         max_pending_acks: NonZeroUsize,
-    ) -> Config<P, FixedEpocher, Sequential, B, Digested<B>, D> {
+    ) -> Config<P, FixedEpocher, Sequential, B, Digested<B>, Arc<B>, D> {
         Config {
+            block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start: Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
@@ -12271,6 +12427,9 @@ mod tests {
                 finalizations,
                 blocks,
                 Config {
+                    block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     provider: ConstantProvider::new(schemes[0].clone()),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     start: Start::Genesis(ready(genesis)),
@@ -12382,6 +12541,9 @@ mod tests {
                 finalizations,
                 blocks,
                 Config {
+                    block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     provider: ConstantProvider::new(schemes[0].clone()),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     start: Start::Genesis(ready(genesis)),
@@ -12936,8 +13098,14 @@ mod tests {
                 inner: context.child("certificates"),
                 pending: pending.clone(),
             };
-            let (certificates, blocks) =
-                with_certificate_storage(&context, prefix, certificates, NZU64!(1)).await;
+            let (certificates, blocks) = with_certificate_storage(
+                &context,
+                prefix,
+                certificates,
+                NZU64!(1),
+                &ValueCache::new(VALUE_CACHE_SIZE),
+            )
+            .await;
             let pace = Duration::from_millis(100);
             let blocks = PacedStore {
                 inner: blocks,
@@ -13038,8 +13206,14 @@ mod tests {
             inner: context.child("certificates"),
             pending: finalized,
         };
-        let (certificates, blocks) =
-            with_certificate_storage(context, prefix, certificates, NZU64!(10)).await;
+        let (certificates, blocks) = with_certificate_storage(
+            context,
+            prefix,
+            certificates,
+            NZU64!(10),
+            &ValueCache::new(VALUE_CACHE_SIZE),
+        )
+        .await;
         let blocks = PacedStore {
             inner: blocks,
             context: context.child("blocks"),
@@ -13568,12 +13742,15 @@ mod tests {
                         .expect("buffer must have served the finalized block"),
                 );
             }
+            // The finalized-blocks store's cache holds every block it stored, so a staged block
+            // has a second owner.
             assert!(
-                handed[..2].iter().all(|block| block.upgrade().is_some()),
+                handed[..2].iter().all(|block| block.strong_count() >= 2),
                 "staging must retain two blocks without evicting either on overflow"
             );
-            assert!(
-                handed[2].upgrade().is_none(),
+            assert_eq!(
+                handed[2].strong_count(),
+                1,
                 "staging must stop at twice the pending-ack capacity"
             );
             assert_eq!(application.pending_ack_heights(), vec![Height::zero()]);
@@ -13596,7 +13773,7 @@ mod tests {
                     reschedule().await;
                 }
                 assert!(
-                    handed.iter().all(|block| block.upgrade().is_none()),
+                    handed.iter().all(|block| block.strong_count() <= 1),
                     "floor transition must release skipped staged blocks"
                 );
                 for block in &chain[..3] {
@@ -15132,7 +15309,7 @@ mod tests {
         partition_prefix: &str,
         provider: P,
         floor: Finalization<S, D>,
-    ) -> Config<P, FixedEpocher, Sequential, B, Digested<B>, D> {
+    ) -> Config<P, FixedEpocher, Sequential, B, Digested<B>, Arc<B>, D> {
         Config {
             epocher: FixedEpocher::new(NZU64!(100)),
             start: Start::Floor(floor),
@@ -15250,7 +15427,7 @@ mod tests {
         partition_prefix: &str,
         provider: P,
         floor: Finalization<S, D>,
-    ) -> Config<P, FixedEpocher, Sequential, B, Digested<B>, D> {
+    ) -> Config<P, FixedEpocher, Sequential, B, Digested<B>, Arc<B>, D> {
         Config {
             epocher: FixedEpocher::new(REPROPOSAL_EPOCH_LENGTH),
             ..configured_floor_config(partition_prefix, provider, floor)
@@ -15315,10 +15492,13 @@ mod tests {
 
     /// Rebuilds `config` with `epocher` in place of its fixed-length epocher.
     fn with_epocher<P: Provider<Scope = Epoch, Verifier = S>, ES: Epocher>(
-        config: Config<P, FixedEpocher, Sequential, B, Digested<B>, D>,
+        config: Config<P, FixedEpocher, Sequential, B, Digested<B>, Arc<B>, D>,
         epocher: ES,
-    ) -> Config<P, ES, Sequential, B, Digested<B>, D> {
+    ) -> Config<P, ES, Sequential, B, Digested<B>, Arc<B>, D> {
         Config {
+            block_cache: config.block_cache,
+            notarization_cache: config.notarization_cache,
+            finalization_cache: config.finalization_cache,
             provider: config.provider,
             epocher,
             start: config.start,

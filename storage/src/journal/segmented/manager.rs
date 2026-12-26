@@ -214,7 +214,8 @@ impl<B: Blob> BufferFactory<B> for LiveFactory {
     }
 }
 
-/// Factory for creating [`Write`] buffers without caching.
+/// Factory for creating [`Write`] buffers that use no page cache and ask the OS not to cache
+/// their I/O.
 #[derive(Clone)]
 pub struct WriteFactory {
     /// The capacity of the write buffer.
@@ -225,7 +226,9 @@ impl<B: Blob> BufferFactory<B> for WriteFactory {
     type Buffer = Write<Arc<B>>;
 
     async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
-        Ok(Write::new(Arc::new(blob), size, self.capacity))
+        let mut writer = Write::new(Arc::new(blob), size, self.capacity);
+        writer.bypass_os_cache();
+        Ok(writer)
     }
 }
 

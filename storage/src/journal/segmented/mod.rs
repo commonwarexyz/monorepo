@@ -8,6 +8,7 @@ pub mod glob;
 mod manager;
 pub mod oversized;
 mod prefix;
+pub mod value_cache;
 pub mod variable;
 
 pub(crate) use prefix::PrunedPrefix;
