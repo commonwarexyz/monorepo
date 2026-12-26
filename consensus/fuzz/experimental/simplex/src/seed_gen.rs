@@ -42,7 +42,9 @@ use commonware_consensus_fuzz_core::{
     },
     fault_envelope::{Axes, PLAN_SLOT_BYTES},
     fault_profile::FaultProfileExt,
-    framing::{ConfigTuple, FramedInput, PlanExtension, SlottedFramedInput, catalog},
+    framing::{
+        ConfigExtension, ConfigTuple, FramedInput, PlanExtension, SlottedFramedInput, catalog,
+    },
     gray_failure::{Direction, GrayFailureInput, GrayKind, StartTrigger},
     hetero::HeteroExt,
     knobs::KnobsExt,
@@ -198,7 +200,11 @@ const fn quieted(i: usize, selector: u8) -> u8 {
 fn knobs(i: usize) -> KnobsExt {
     KnobsExt {
         raw: [
-            quieted(i, pick(&[0, 10, 11, 12, 13, 14, 15], i)) | (pick(&[0, 1, 2, 3], i) << 4),
+            if quiet(i) {
+                0
+            } else {
+                pick(&[0, 10, 11, 12, 13, 14, 15], i)
+            } | (pick(&[0, 1, 2, 3], i) << 4),
             byte(i),
             byte(i * 7),
             byte(i * 13),
@@ -272,11 +278,13 @@ fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
     std::array::from_fn(|b| byte(i * 37 + b * 11))
 }
 
-/// A compound plan slot: [`slot`], but a cut alone for a [`quiet`] seed. The
-/// compound decoder arms the axes `1 + slot[0] % 7`, at least one, so a quiet
-/// seed takes the cut, the one axis that leaves its progress gaps judged.
+/// A compound plan slot: [`slot`], but a cut alone for every 24th seed. The
+/// compound decoder arms the axes `1 + slot[0] % 7`, at least one, so that
+/// [`quiet`] seed takes the cut, the one axis that leaves its progress gaps
+/// judged. The other quiet seeds keep the all-zero slot (clogs alone), which
+/// keeps the degraded links of a connected input that a cut drops.
 fn compound_slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
-    if quiet(i) {
+    if i % 24 == 0 {
         let mut slot = [0; PLAN_SLOT_BYTES];
         slot[0] = Axes::THIRD - 1;
         return slot;
@@ -326,18 +334,13 @@ fn decoded<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8]) -> Result<T, String>
     decode_input::<T>(data).ok_or_else(|| "the decoder refuses the input".to_string())
 }
 
-/// The parameters of a decoded framed input: its extensions; and its raw
-/// bytes: its tape.
-fn framed_summary<T: ConfigTuple + Debug>(framed: &FramedInput<T>) -> SeedSummary {
-    SeedSummary::new(format!("{:?}", framed.extensions), framed.tape.clone(), [])
-}
-
-fn slotted_summary<T: ConfigTuple + Debug, P: PlanExtension + Debug>(
-    framed: &SlottedFramedInput<T, P>,
-) -> SeedSummary {
+/// The summary of a framed seed: the resolved run input `input` and `extra`,
+/// the decoded values the runner reads beside it, as the parameters, and the
+/// runtime tape as the raw bytes.
+fn resolved(input: &FuzzInput, extra: impl Debug) -> SeedSummary {
     SeedSummary::new(
-        format!("{:?} {:?}", framed.extensions, framed.plan),
-        framed.tape.clone(),
+        format!("{} {extra:?}", params_of(input)),
+        input.runtime_tape().to_vec(),
         [],
     )
 }
@@ -380,8 +383,8 @@ fn liveness(input: &FuzzInput) -> &'static str {
 /// A standard seed, summarized with the labels of the standard decoder.
 fn inspect_standard(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedInput<catalog::Standard> = decoded(data)?;
-    let input = framed.clone().into_fuzz_input();
-    let summary = framed_summary(&framed);
+    let input = framed.into_fuzz_input();
+    let summary = resolved(&input, ());
     Ok(SeedSummary {
         axes: profiled("exp_simplex_cert_mock", data),
         ..summary
@@ -391,30 +394,32 @@ fn inspect_standard(data: &[u8]) -> Result<SeedSummary, String> {
 
 fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: ClogInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input().0;
+    let (input, ext) = framed.into_fuzz_input();
     Ok(SeedSummary {
         axes: profiled("exp_simplex_cert_mock_clog", data),
-        ..slotted_summary(&framed)
+        ..resolved(&input, &ext.plan)
     }
     .with([liveness(&input)]))
 }
 
 fn inspect_slow(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: SlowInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input().0;
+    let (input, ext) = framed.into_fuzz_input();
+    let plan = ext.plan_for(input.configuration.n as usize);
     Ok(SeedSummary {
         axes: profiled("exp_simplex_cert_mock_slow", data),
-        ..slotted_summary(&framed)
+        ..resolved(&input, plan)
     }
     .with([liveness(&input)]))
 }
 
 fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: CompoundInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input().0;
+    let (input, ext) = framed.into_fuzz_input();
+    let plans = ext.plans_for(input.configuration.n as usize);
     Ok(SeedSummary {
         axes: profiled("exp_simplex_cert_mock_compound", data),
-        ..slotted_summary(&framed)
+        ..resolved(&input, plans)
     }
     .with([liveness(&input)]))
 }
@@ -422,31 +427,33 @@ fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
 fn inspect_n7(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: N7AuditInput = decoded(data)?;
     let reject_cert = framed.extensions.5.reject_cert;
-    let mut input = framed.clone().into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
     crate::arm_reject_cert::<SimplexCertificateMockAttributable>(&mut input, reject_cert);
     Ok(SeedSummary {
         axes: profiled("exp_simplex_cert_mock_attributable_n7_audit", data),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     }
     .with([liveness(&input)]))
 }
 
 fn inspect_chaos(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: ChaosInput = decoded(data)?;
+    let mut input = framed.into_fuzz_input();
+    crate::chaos::runner::pin_input(&mut input);
     Ok(SeedSummary {
         axes: profiled("exp_simplex_cert_mock_chaos", data),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     })
 }
 
 fn inspect_audit<P: Simplex>(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: AuditInput = decoded(data)?;
     let reject_cert = framed.extensions.5.reject_cert;
-    let mut input = framed.clone().into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
     crate::arm_reject_cert::<P>(&mut input, reject_cert);
     Ok(SeedSummary {
         axes: modes::<P>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     }
     .with([liveness(&input)]))
 }
@@ -454,20 +461,20 @@ fn inspect_audit<P: Simplex>(data: &[u8]) -> Result<SeedSummary, String> {
 fn inspect_notarize_omission(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: NotarizeOmissionInput = decoded(data)?;
     let victim = framed.extensions.1.victim;
-    let input = framed.clone().into_fuzz_input();
+    let input = framed.into_fuzz_input();
     Ok(SeedSummary {
         axes: modes::<SimplexCertificateMock>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, victim)
     }
     .with_axis(format!("notarize_omission_victim_{victim}")))
 }
 
 fn inspect_fast(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FastInput = decoded(data)?;
-    let input = fast(framed.clone());
+    let input = fast(framed);
     Ok(SeedSummary {
         axes: modes::<SimplexCertificateMock>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     }
     .with([if input.slow_certifiers {
         "fast_slow_certifiers"
@@ -478,16 +485,17 @@ fn inspect_fast(data: &[u8]) -> Result<SeedSummary, String> {
 
 fn inspect_campaign(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: CampaignInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input();
+    let input = framed.into_fuzz_input();
     Ok(SeedSummary {
         axes: modes::<SimplexCertificateMock>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     })
 }
 
 fn inspect_campaign_clog(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: CampaignClogInput = decoded(data)?;
-    let summary = slotted_summary(&framed);
+    let (input, ext) = framed.clone().into_fuzz_input();
+    let summary = resolved(&input, &ext.plan);
     let axes = reach_axes(|| {
         clogged(framed).run(|input| record_modes::<SimplexCertificateMock>(&input));
     });
@@ -505,48 +513,48 @@ fn strategy_modes<P: Simplex>(input: &FuzzInput) -> BTreeSet<String> {
 
 fn inspect_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: TwinsMutatorInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input();
+    let input = framed.into_fuzz_input();
     Ok(SeedSummary {
         axes: strategy_modes::<SimplexCertificateMock>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     })
 }
 
 fn inspect_vrf_chaos(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: VrfChaosInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
+    crate::chaos::runner::pin_input(&mut input);
     Ok(SeedSummary {
         axes: modes::<SimplexBls12381ThresholdVrf>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     })
 }
 
 fn inspect_vrf_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: VrfTwinsMutatorInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input();
+    let input = framed.into_fuzz_input();
     Ok(SeedSummary {
         axes: strategy_modes::<SimplexBls12381ThresholdVrf>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     })
 }
 
 fn inspect_vrf_audit(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: VrfAuditInput = decoded(data)?;
-    let input = framed.clone().into_fuzz_input();
+    let input = framed.into_fuzz_input();
     Ok(SeedSummary {
         axes: modes::<SimplexBls12381ThresholdVrf>(&input),
-        ..framed_summary(&framed)
+        ..resolved(&input, ())
     })
 }
 
 fn inspect_storage_copy(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedInput<catalog::StorageCopy> = decoded(data)?;
-    let summary = framed_summary(&framed);
     let input = storage_copy::FuzzInput::from_framed(framed);
     let plan = input.plan % (storage_copy::PLAN_MAX + 1);
     Ok(SeedSummary {
         axes: modes::<SimplexCertificateMock>(&input.base),
-        ..summary
+        ..resolved(&input.base, plan)
     }
     .with_axis(format!("storage_copy_view_{}", plan % 8))
     .with_axis(format!("storage_copy_delay_{}", plan / 8)))
@@ -554,12 +562,12 @@ fn inspect_storage_copy(data: &[u8]) -> Result<SeedSummary, String> {
 
 fn inspect_ghost(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedInput<catalog::Ghost> = decoded(data)?;
-    let summary = framed_summary(&framed);
     let input = ghost::GhostInput::from_framed(framed);
     let plan = input.plan;
+    let effective = ghost::effective(&input);
     Ok(SeedSummary {
-        axes: modes::<SimplexCertificateMock>(&ghost::effective(&input)),
-        ..summary
+        axes: modes::<SimplexCertificateMock>(&effective),
+        ..resolved(&effective, plan)
     }
     .with_axis(format!("ghost_identity_{}", plan.ghost))
     .with([
@@ -578,8 +586,8 @@ fn inspect_ghost(data: &[u8]) -> Result<SeedSummary, String> {
 
 fn inspect_twin_config(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedInput<catalog::TwinConfig> = decoded(data)?;
-    let summary = framed_summary(&framed);
     let input = TwinConfigInput::from_framed(framed);
+    let summary = resolved(&input.inner, input.plan);
     let primary = ConfigPlan::from_bytes(ConfigPlan::PRIMARY_BYTES);
     let matches = ConfigPlan {
         scenario: primary.scenario,
@@ -624,13 +632,11 @@ fn mallory_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
 }
 
 fn inspect_mallory(data: &[u8]) -> Result<SeedSummary, String> {
-    let header = FramedInput::<catalog::Campaign>::decode_header_only(data);
     let input = MalloryFuzzInput::decode_raw(data).0;
     let schedule = Schedule::decode(&input.raw_bytes);
     Ok(SeedSummary {
-        params: format!("{:?} {schedule:?}", header.extensions),
-        raw_bytes: input.tape.clone(),
         axes: modes::<SimplexCertificateMock>(&input),
+        ..resolved(&input, &schedule)
     }
     .with_axis(format!("mallory_role_{:?}", schedule.role())))
 }
@@ -720,7 +726,7 @@ fn blackout_summary(data: &[u8], max_blackouts: usize) -> Option<SeedSummary> {
                 ..input.clone()
             }
         ),
-        data.to_vec(),
+        input.raw_bytes.clone(),
         [if input.absent {
             "blackout_absent"
         } else {
@@ -770,7 +776,7 @@ fn flood_summary(data: &[u8]) -> Option<SeedSummary> {
                     ..input.clone()
                 }
             ),
-            data.to_vec(),
+            input.raw_bytes.clone(),
             [if input.optimistic_views.get() == 0 {
                 "flood_lookahead_zero"
             } else {
@@ -808,7 +814,7 @@ fn floor_summary(data: &[u8]) -> Option<SeedSummary> {
                 input.required_above_floor,
                 params_of(&input.base)
             ),
-            raw_bytes: data.to_vec(),
+            raw_bytes: input.base.runtime_tape().to_vec(),
             axes,
         }
         .with([floor_mode])
@@ -836,7 +842,7 @@ fn evidence_summary(data: &[u8]) -> Option<SeedSummary> {
                     ..input.clone()
                 }
             ),
-            data.to_vec(),
+            input.raw_bytes.clone(),
             [
                 if input.track_historical_votes {
                     "evidence_track_historical"
@@ -863,7 +869,7 @@ fn proposal_switch_summary(data: &[u8]) -> Option<SeedSummary> {
     if !PROPOSAL_SWITCH_EXTRA.contains(&extra) {
         return None;
     }
-    let mut summary = SeedSummary::new(format!("{:?}", input.steps), data.to_vec(), []);
+    let mut summary = SeedSummary::new(format!("{:?}", input.steps), input.raw_bytes, []);
     for step in &input.steps {
         summary = summary
             .with_axis(format!("proposal_switch_op_{:?}", step.op))
@@ -1297,6 +1303,9 @@ const FLOOR_AXES: &[&str] = &[
     mode::HANDOFF_WAIT,
     mode::HANDOFF_STAGE,
     mode::HANDOFF_VOTE,
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::PARTITION_ADAPTIVE,
 ];
 
 const EVIDENCE_AXES: &[&str] = &[
@@ -2173,9 +2182,9 @@ fn storage_copy_ext(i: usize) -> catalog::StorageCopy {
 fn twin_config_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
     framed(name, count, |i| {
         let raw_slot = if i % 4 == 0 {
-            [0; 6]
+            [0; TwinConfigExt::LEN]
         } else {
-            let bytes = keyed(name, "twin-config", i, 6);
+            let bytes = keyed(name, "twin-config", i, TwinConfigExt::LEN);
             std::array::from_fn(|b| bytes[b])
         };
         (
@@ -2191,7 +2200,9 @@ mod tests {
     use super::*;
     use commonware_consensus_fuzz_core::{
         reach::audit,
-        seed_gen::{DEFAULT_COUNT, Verify, check_batch, fuzz_target_names},
+        seed_gen::{
+            BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
+        },
     };
     use std::path::PathBuf;
 
@@ -2200,6 +2211,37 @@ mod tests {
             .iter()
             .find(|target| target.name == name)
             .expect("a registered target")
+    }
+
+    /// Counts the panic reports in the `.rs` files under `dir` and lists the
+    /// files where one is printed with a macro other than `eprintln!`.
+    fn scan_panic_reports(dir: &std::path::Path, found: &mut usize, on_stdout: &mut Vec<PathBuf>) {
+        let needle = concat!("\"Panicked", " with raw_bytes");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan_panic_reports(&path, found, on_stdout);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices(needle) {
+                    *found += 1;
+                    if !text[..at].trim_end().ends_with("eprintln!(") {
+                        on_stdout.push(path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fuzz entries print their panic reports to stderr, so a panicking
+    /// seed under `--json --verify execute` leaves stdout as JSON lines.
+    #[test]
+    fn panic_reports_go_to_stderr() {
+        let (mut found, mut on_stdout) = (0, Vec::new());
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        scan_panic_reports(&src, &mut found, &mut on_stdout);
+        assert!(found > 0, "no panic report under {}", src.display());
+        assert!(on_stdout.is_empty(), "{on_stdout:?}");
     }
 
     #[test]
@@ -2222,25 +2264,40 @@ mod tests {
         }
     }
 
-    /// Every batch decodes to distinct parameters and raw bytes, lies in the
-    /// size bounds and reaches every required axis.
+    /// Every batch of every upload size, and the largest batch, decodes to
+    /// distinct parameters and raw bytes, lies in the size bounds and reaches
+    /// every required axis.
     #[test]
     fn seed_gen_batches_pass_the_decode_checks() {
+        for count in BATCH_COUNTS.chain([MAX_COUNT]) {
+            for target in &TARGETS {
+                let name = format!("{} at {count}", target.name);
+                let seeds = (target.generate)(count);
+                assert_eq!(seeds.len(), count, "{name}");
+                let report = check_batch(target, &seeds, Verify::Decode);
+                assert!(report.passed(), "{name}: {:?}", report.failures);
+                assert_eq!(report.unique_params, count, "{name}");
+                assert_eq!(report.unique_raw_bytes, count, "{name}");
+                assert!(report.missing_axes.is_empty(), "{name}");
+                for seed in &seeds {
+                    assert!(
+                        (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
+                        "{name}"
+                    );
+                    assert!(seed.len() >= target.shortest(), "{name}");
+                }
+            }
+        }
+    }
+
+    /// An inspector returns for an input of any length, even one too short to
+    /// hold its prefix or plan slot.
+    #[test]
+    fn seed_gen_inspectors_take_short_inputs() {
         for target in &TARGETS {
-            let seeds = (target.generate)(DEFAULT_COUNT);
-            assert_eq!(seeds.len(), DEFAULT_COUNT, "{}", target.name);
-            let report = check_batch(target, &seeds, Verify::Decode);
-            assert!(report.passed(), "{}: {:?}", target.name, report.failures);
-            assert_eq!(report.unique_params, DEFAULT_COUNT, "{}", target.name);
-            assert_eq!(report.unique_raw_bytes, DEFAULT_COUNT, "{}", target.name);
-            assert!(report.missing_axes.is_empty(), "{}", target.name);
-            for seed in &seeds {
-                assert!(
-                    (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
-                    "{}",
-                    target.name
-                );
-                assert!(seed.len() >= target.shortest(), "{}", target.name);
+            for len in [0, 1, 4, 5, 16, 20, 21, 32] {
+                let _ = (target.inspect)(&vec![0; len]);
+                let _ = (target.inspect)(&vec![0xff; len]);
             }
         }
     }

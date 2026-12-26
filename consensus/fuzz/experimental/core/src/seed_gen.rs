@@ -24,6 +24,12 @@
 //!     [--append-manifest]
 //! ```
 //!
+//! A run writes nothing when a check fails, and follows no link in the output
+//! tree: it checks the output directory, every target directory and the
+//! manifest before it writes anything, and a link at any of them is an error.
+//! `--count` takes 1 to [`MAX_COUNT`]; an empty `--out` or target name, or an
+//! argument that is not UTF-8, is a usage error.
+//!
 //! The exit codes are those of [`crate::reach::audit`]: [`EXIT_OK`],
 //! [`EXIT_VERIFY`] for a failed check, [`EXIT_USAGE`] for a bad command line or
 //! a file system error.
@@ -47,6 +53,10 @@ pub const DEFAULT_COUNT: usize = 24;
 /// The batch sizes of a seed upload: `--strict-count` refuses others, and a
 /// batch smaller than the first is not checked for its axes.
 pub const BATCH_COUNTS: RangeInclusive<usize> = 20..=30;
+
+/// The most seeds `--count` takes: a bound on the memory and the time of one
+/// run that leaves room for batches above [`BATCH_COUNTS`].
+pub const MAX_COUNT: usize = 64;
 
 /// The fewest bytes of a seed.
 pub const MIN_SEED_BYTES: usize = 64;
@@ -195,7 +205,7 @@ impl SeedTarget {
     /// the prefix and [`MIN_TAPE_LEN`] tape bytes of a framed target.
     pub fn shortest(&self) -> usize {
         self.prefix_len.map_or(self.min_bytes, |prefix| {
-            self.min_bytes.max(prefix + MIN_TAPE_LEN)
+            self.min_bytes.max(prefix.saturating_add(MIN_TAPE_LEN))
         })
     }
 }
@@ -251,11 +261,15 @@ impl SeedRng {
     }
 
     /// A value in `range`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` is empty.
     pub fn in_range(&mut self, range: RangeInclusive<usize>) -> usize {
         let (start, end) = (*range.start(), *range.end());
         assert!(start <= end, "an empty range");
-        let width = (end - start) as u64 + 1;
-        start + (self.next_u64() % width) as usize
+        let width = (end - start) as u128 + 1;
+        start + (u128::from(self.next_u64()) % width) as usize
     }
 
     /// `len` bytes of the stream.
@@ -279,12 +293,18 @@ pub fn pick<T: Copy>(values: &[T], index: usize) -> T {
 
 /// The value of `range` for seed `index` of `count`: the first value for the
 /// first seed, the last for the last, evenly in between.
+///
+/// # Panics
+///
+/// Panics if `range` is empty.
 pub fn spread(index: usize, count: usize, range: RangeInclusive<usize>) -> usize {
     let (start, end) = (*range.start(), *range.end());
+    assert!(start <= end, "an empty range");
     if count <= 1 {
         return start;
     }
-    start + (end - start) * index.min(count - 1) / (count - 1)
+    let step = (end - start) as u128 * index.min(count - 1) as u128 / (count - 1) as u128;
+    start + step as usize
 }
 
 /// The runtime tape of seed `index` of `count` of a framed target whose
@@ -668,20 +688,75 @@ pub fn execute_batch(
     }
 }
 
+/// `path` without trailing separators, which would make the file system
+/// resolve a final link.
+fn normalized(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// An error unless `path` is absent or a directory that is not a link. Links
+/// above it are resolved as usual.
+fn refuse_linked_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(normalized(path)) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other("a link or a file, not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the manifest at `path` exists: an error unless it is absent or a
+/// regular file.
+fn manifest_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(normalized(path)) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::other("a link or a directory, not a file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks every path a run writes under `out` for the targets `names` before
+/// it writes any: the output directory, each target directory and the
+/// manifest. Returns the first path that fails with its error.
+fn check_output(out: &Path, names: &[&str]) -> Result<(), (PathBuf, io::Error)> {
+    refuse_linked_dir(out).map_err(|error| (out.to_path_buf(), error))?;
+    for name in names {
+        let dir = out.join(name);
+        refuse_linked_dir(&dir).map_err(|error| (dir, error))?;
+    }
+    let manifest = out.join(MANIFEST);
+    manifest_exists(&manifest).map_err(|error| (manifest, error))?;
+    Ok(())
+}
+
+/// Writes `bytes` to a new file at `path`, which must not exist: a link left
+/// there is never followed.
+fn create_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
+}
+
 /// Writes `seeds` into `dir` as [`seed_name`] files, after removing every
-/// `seed-*` file a run left there. Other files and directories stay.
+/// `seed-*` file or link a run left there (a link, not its target). Other
+/// files and directories stay. A `dir` that is a link is an error.
 pub fn write_seeds(dir: &Path, seeds: &[Vec<u8>]) -> io::Result<()> {
+    refuse_linked_dir(dir)?;
     fs::create_dir_all(dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let stale = entry.file_type()?.is_file()
+        let kind = entry.file_type()?;
+        let stale = (kind.is_file() || kind.is_symlink())
             && entry.file_name().to_string_lossy().starts_with("seed-");
         if stale {
             fs::remove_file(entry.path())?;
         }
     }
     for (index, seed) in seeds.iter().enumerate() {
-        fs::write(dir.join(seed_name(index, seeds.len())), seed)?;
+        create_file(&dir.join(seed_name(index, seeds.len())), seed)?;
     }
     Ok(())
 }
@@ -697,11 +772,16 @@ pub fn manifest_line(report: &BatchReport) -> String {
 
 /// Writes `<out>/manifest.txt`: one [`manifest_line`] per report, sorted by
 /// target. With `append` the lines of an earlier manifest stay, but those of
-/// the targets of `reports`.
+/// the targets of `reports`. Creates `out` when it is missing; an `out` that
+/// is a link, or a manifest path that is a link or a directory, is an error.
+/// The new manifest replaces the old one in one rename.
 pub fn write_manifest(out: &Path, reports: &[BatchReport], append: bool) -> io::Result<()> {
+    refuse_linked_dir(out)?;
+    fs::create_dir_all(out)?;
     let path = out.join(MANIFEST);
+    let existing = manifest_exists(&path)?;
     let mut lines: BTreeMap<String, String> = BTreeMap::new();
-    if append && path.is_file() {
+    if append && existing {
         for line in fs::read_to_string(&path)?.lines() {
             if let Some(target) = line.split_whitespace().next() {
                 lines.insert(target.to_string(), line.to_string());
@@ -716,7 +796,13 @@ pub fn write_manifest(out: &Path, reports: &[BatchReport], append: bool) -> io::
         text.push_str(line);
         text.push('\n');
     }
-    fs::write(path, text)
+    // A new file renamed over the manifest: a failed write keeps the old one.
+    let next = out.join(format!(".{MANIFEST}.next"));
+    if fs::symlink_metadata(&next).is_ok() {
+        fs::remove_file(&next)?;
+    }
+    create_file(&next, text.as_bytes())?;
+    fs::rename(&next, &path)
 }
 
 /// The names of the fuzz targets in `dir`: its `.rs` files.
@@ -774,13 +860,21 @@ fn parse(args: &[String]) -> Result<Options, String> {
         };
         match arg.as_str() {
             "--list-targets" => options.list_targets = true,
-            "--out" => options.out = Some(PathBuf::from(value("--out")?)),
-            "--target" => options.targets.extend(
-                value("--target")?
-                    .split(',')
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string),
-            ),
+            "--out" => {
+                let out = value("--out")?;
+                if out.is_empty() {
+                    return Err("--out takes a directory, not an empty path".to_string());
+                }
+                options.out = Some(PathBuf::from(out));
+            }
+            "--target" => {
+                for name in value("--target")?.split(',') {
+                    if name.is_empty() {
+                        return Err("--target takes target names, not an empty one".to_string());
+                    }
+                    options.targets.push(name.to_string());
+                }
+            }
             "--count" => {
                 let count = value("--count")?;
                 options.count = count
@@ -807,8 +901,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if options.count == 0 {
-        return Err("--count must be at least 1".to_string());
+    if !(1..=MAX_COUNT).contains(&options.count) {
+        return Err(format!(
+            "--count takes 1..={MAX_COUNT} seeds, not {}",
+            options.count
+        ));
     }
     if options.strict_count && !BATCH_COUNTS.contains(&options.count) {
         return Err(format!(
@@ -875,6 +972,7 @@ pub fn run(
         }
     }
     let mut reports = Vec::with_capacity(selected.len());
+    let mut batches = Vec::with_capacity(selected.len());
     for target in selected {
         let seeds = (target.generate)(options.count);
         let mut report = check_batch(target, &seeds, options.verify);
@@ -888,12 +986,6 @@ pub fn run(
         if options.verify == Verify::Execute {
             execute_batch(target, &seeds, options.max_seed_secs, &mut report, err);
         }
-        if let Some(dir) = &options.out {
-            let dir = dir.join(target.name);
-            if let Err(error) = write_seeds(&dir, &seeds) {
-                return usage(err, &format!("{}: {error}", dir.display()));
-            }
-        }
         for failure in &report.failures {
             let _ = writeln!(err, "seed_gen: {}: {failure}", target.name);
         }
@@ -906,31 +998,50 @@ pub fn run(
             return usage(err, &error.to_string());
         }
         reports.push(report);
+        batches.push((target.name, seeds));
+    }
+    if !reports.iter().all(BatchReport::passed) {
+        return EXIT_VERIFY;
     }
     if let Some(dir) = &options.out {
+        let names: Vec<&str> = batches.iter().map(|(name, _)| *name).collect();
+        if let Err((path, error)) = check_output(dir, &names) {
+            return usage(err, &format!("{}: {error}", path.display()));
+        }
+        for (name, seeds) in &batches {
+            let dir = dir.join(name);
+            if let Err(error) = write_seeds(&dir, seeds) {
+                return usage(err, &format!("{}: {error}", dir.display()));
+            }
+        }
         if let Err(error) = write_manifest(dir, &reports, options.append_manifest) {
             return usage(err, &format!("{}: {error}", dir.join(MANIFEST).display()));
         }
     }
-    if reports.iter().all(BatchReport::passed) {
-        EXIT_OK
-    } else {
-        EXIT_VERIFY
-    }
+    EXIT_OK
 }
 
-/// The `main` of a seed generator over `targets`.
+/// [`run`] on the process's stdout and stderr, each locked for one write at a
+/// time, so that a target's worker threads can write and panic while a run
+/// executes it.
+fn run_on_stdio(args: &[String], targets: &[SeedTarget]) -> i32 {
+    run(args, targets, &mut io::stdout(), &mut io::stderr())
+}
+
+/// The `main` of a seed generator over `targets`: an argument that is not
+/// UTF-8 is a usage error.
 pub fn main(targets: &[SeedTarget]) -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
+    let code = match std::env::args_os()
         .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let code = run(
-        &args,
-        targets,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    );
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<String>, _>>()
+    {
+        Ok(args) => run_on_stdio(&args, targets),
+        Err(arg) => {
+            eprint!("seed_gen: {arg:?} is not UTF-8\n{USAGE}");
+            EXIT_USAGE
+        }
+    };
     ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX))
 }
 
@@ -1102,21 +1213,167 @@ mod tests {
     #[test]
     fn the_command_line_rejects_bad_arguments() {
         let targets = [target("ok")];
+        let above = (MAX_COUNT + 1).to_string();
         for args in [
             &["--bogus"][..],
             &["--count"],
             &["--count", "zero"],
             &["--count", "0"],
+            &["--count", above.as_str()],
+            &["--count", "18446744073709551615"],
             &["--verify", "maybe"],
             &["--max-seed-secs", "soon"],
             &["--verify", "none"],
             &["--count", "12", "--strict-count"],
             &["--target", "missing"],
+            &["--target", ""],
+            &["--target", ","],
+            &["--target", "ok,"],
+            &["--out", ""],
         ] {
             let (code, _, err) = run_args(args, &targets);
             assert_eq!(code, EXIT_USAGE, "{args:?}");
             assert!(err.contains("usage: seed_gen"), "{args:?}: {err}");
         }
+        let largest = ["--count".to_string(), MAX_COUNT.to_string()];
+        assert_eq!(parse(&largest).unwrap().count, MAX_COUNT);
+    }
+
+    /// A run with a failed check writes no seed and leaves the manifest of an
+    /// earlier run as it was.
+    #[test]
+    fn a_failed_check_writes_nothing() {
+        let out = scratch("failed");
+        let path = out.to_str().unwrap();
+        let (code, _, err) = run_args(&["--out", path], &[target("ok")]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let manifest = fs::read_to_string(out.join(MANIFEST)).unwrap();
+        let bad = SeedTarget {
+            inspect: same_params,
+            ..target("bad")
+        };
+        let late = SeedTarget {
+            execute: panics_on_seed_four,
+            ..target("late")
+        };
+        for (verify, targets) in [
+            ("decode", [target("ok"), bad]),
+            ("execute", [target("ok"), bad]),
+            ("execute", [target("ok"), late]),
+        ] {
+            let (code, _, _) = run_args(&["--out", path, "--verify", verify], &targets);
+            assert_eq!(code, EXIT_VERIFY, "{verify}");
+            assert!(!out.join(targets[1].name).exists(), "{verify}");
+            assert_eq!(
+                fs::read_to_string(out.join(MANIFEST)).unwrap(),
+                manifest,
+                "{verify}"
+            );
+        }
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// The keyed stream and [`spread`] take a range of every width.
+    #[test]
+    fn the_keyed_stream_takes_every_width() {
+        let mut rng = SeedRng::new("width", 0);
+        let _ = rng.in_range(0..=usize::MAX);
+        let _ = rng.in_range(1..=usize::MAX);
+        assert_eq!(rng.in_range(7..=7), 7);
+        assert_eq!(spread(1, 2, 0..=usize::MAX), usize::MAX);
+        assert_eq!(spread(1, 3, 0..=usize::MAX), usize::MAX / 2);
+    }
+
+    /// A link in the output tree is never followed: a stale seed link is
+    /// replaced by a file; a linked, dangling or slash-ended output directory,
+    /// target directory or manifest is an error before any write; and the
+    /// files outside `--out` stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn the_writer_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("links");
+        let (out, outside) = (root.join("out"), root.join("outside"));
+        fs::create_dir_all(out.join("ok")).unwrap();
+        fs::create_dir_all(outside.join("ok")).unwrap();
+        let sentinel = outside.join("sentinel");
+        let old_seed = outside.join("ok").join("seed-00");
+        fs::write(&sentinel, b"kept").unwrap();
+        fs::write(&old_seed, b"old").unwrap();
+        let outside_files = || {
+            let mut files: Vec<_> = [&outside, &outside.join("ok")]
+                .iter()
+                .flat_map(|dir| fs::read_dir(dir).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            files.sort();
+            files
+        };
+        let before = outside_files();
+        let path = out.to_str().unwrap();
+
+        symlink(&sentinel, out.join("ok").join("seed-00")).unwrap();
+        symlink(&sentinel, out.join("ok").join("seed-99")).unwrap();
+        let (code, _, err) = run_args(&["--out", path], &[target("ok")]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            fs::symlink_metadata(out.join("ok").join("seed-00"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(fs::symlink_metadata(out.join("ok").join("seed-99")).is_err());
+
+        let linked_root = root.join("linked-root");
+        symlink(&outside, &linked_root).unwrap();
+        let slashed = format!("{}/", linked_root.display());
+        symlink(&outside, out.join("linked")).unwrap();
+        symlink(root.join("missing"), out.join("dangling")).unwrap();
+        for (args, name) in [
+            ([linked_root.to_str().unwrap()], "ok"),
+            ([slashed.as_str()], "ok"),
+            ([path], "linked"),
+            ([path], "dangling"),
+        ] {
+            let (code, _, err) = run_args(&["--out", args[0]], &[target(name)]);
+            assert_eq!(code, EXIT_USAGE, "{args:?} {name}: {err}");
+            assert!(err.contains("a link or a file"), "{err}");
+        }
+
+        let kept = fs::read(out.join("ok").join("seed-03")).unwrap();
+        fs::write(out.join("ok").join("seed-03"), b"untouched").unwrap();
+        fs::remove_file(out.join(MANIFEST)).unwrap();
+        symlink(&sentinel, out.join(MANIFEST)).unwrap();
+        for extra in [&[][..], &["--append-manifest"]] {
+            let args = [&["--out", path][..], extra].concat();
+            let (code, _, err) = run_args(&args, &[target("ok")]);
+            assert_eq!(code, EXIT_USAGE, "{err}");
+            assert!(err.contains("a link or a directory"), "{err}");
+        }
+        assert_eq!(
+            fs::read(out.join("ok").join("seed-03")).unwrap(),
+            b"untouched"
+        );
+        assert_ne!(kept, b"untouched");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"kept");
+        assert_eq!(fs::read(&old_seed).unwrap(), b"old");
+        assert_eq!(outside_files(), before);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The manifest writer creates a missing output directory.
+    #[test]
+    fn the_manifest_writer_creates_its_directory() {
+        let out = scratch("manifest-dir").join("nested");
+        write_manifest(&out, &[], false).unwrap();
+        assert_eq!(fs::read_to_string(out.join(MANIFEST)).unwrap(), "");
+        fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "an empty range")]
+    fn spread_refuses_an_empty_range() {
+        let (start, end) = (5, 4);
+        let _ = spread(0, 2, start..=end);
     }
 
     #[test]
@@ -1248,6 +1505,53 @@ mod tests {
         assert!(out.ends_with(
             "\"exec_min_ms\":null,\"exec_median_ms\":null,\"exec_max_ms\":null,\"liveness_checked\":null,\"liveness_safety_only\":null}\n"
         ));
+    }
+
+    /// A panicking seed fails the check, and stdout still holds one JSON
+    /// object per target and nothing else.
+    #[test]
+    fn a_panicking_seed_leaves_json_lines() {
+        let late = SeedTarget {
+            execute: panics_on_seed_four,
+            ..target("late")
+        };
+        let (code, out, err) = run_args(&["--json", "--verify", "execute"], &[target("ok"), late]);
+        assert_eq!(code, EXIT_VERIFY);
+        assert!(err.contains("seed_gen: late/seed-04 panicked"), "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        for (line, name) in lines.iter().zip(["ok", "late"]) {
+            let start = format!("{{\"target\":\"{name}\",");
+            assert!(line.starts_with(&start) && line.ends_with('}'), "{line}");
+        }
+    }
+
+    /// Writes to stderr from a worker thread, which panics on seed 4.
+    fn writes_from_a_worker(seed: &[u8]) {
+        let index = seed[0];
+        let worker = std::thread::spawn(move || {
+            let _ = writeln!(io::stderr(), "worker of seed {index}");
+            assert_ne!(index, 4, "planted worker panic");
+        });
+        if let Err(payload) = worker.join() {
+            panic::resume_unwind(payload);
+        }
+    }
+
+    /// A worker thread of a target may write to the process's stderr, and
+    /// panic, while a run on the process's stdout and stderr executes it.
+    #[test]
+    fn a_worker_thread_writes_during_a_run() {
+        let target = SeedTarget {
+            execute: writes_from_a_worker,
+            ..target("worker")
+        };
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let args = ["--count", "8", "--verify", "execute"].map(String::from);
+            let _ = done.send(run_on_stdio(&args, &[target]));
+        });
+        assert_eq!(wait.recv_timeout(Duration::from_secs(60)), Ok(EXIT_VERIFY));
     }
 
     fn checks_liveness(_: &[u8]) {

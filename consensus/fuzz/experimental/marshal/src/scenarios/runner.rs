@@ -520,13 +520,13 @@ where
             .partition(|(_, baseline, _)| *baseline < MAX_REQUIRED);
         if measurable.is_empty() {
             // The check is skipped, never silently: report the reason on
-            // stdout so an ordinary `#[test]` run surfaces it.
+            // stderr so an ordinary `#[test]` run surfaces it.
             let skipped: Vec<(usize, u64)> = at_ceiling
                 .iter()
                 .map(|(idx, baseline, _)| (*idx, *baseline))
                 .collect();
             if cfg!(not(fuzzing)) {
-                println!(
+                eprintln!(
                     "scenario liveness skipped: scenario={:?} marshal={marshal} \
                      byzantine={byzantine} skipped={skipped:?} reason=\"every honest node \
                      already at the single-epoch delivery ceiling ({MAX_REQUIRED})\"",
@@ -644,7 +644,7 @@ where
 
         // The checks are not vacuous: report how many nodes were checked and
         // how many blocks were delivered at the measurement point, and require
-        // both counts to be nonzero. The report goes to stdout so an ordinary
+        // both counts to be nonzero. The report goes to stderr so an ordinary
         // `#[test]` run surfaces it, and names the marshal variant so it is
         // identifiable per configuration; fuzz runs stay silent.
         let nodes_checked = honest_apps.len();
@@ -653,7 +653,7 @@ where
             .map(|(_, app)| app.delivered().len())
             .sum();
         if cfg!(not(fuzzing)) {
-            println!(
+            eprintln!(
                 "scenario measurement point: scenario={:?} marshal={marshal} \
                  byzantine={byzantine} nodes_checked={nodes_checked} \
                  blocks_delivered={blocks_delivered}",

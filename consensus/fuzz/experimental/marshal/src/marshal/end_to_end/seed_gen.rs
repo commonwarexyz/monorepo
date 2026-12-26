@@ -13,15 +13,15 @@
 //! before the run, and the decoded values no label names.
 
 use super::{
-    FramedCloggedDisrupter, FramedCloggedTwins, FramedCompoundDisrupter, FramedCrashedDisrupter,
-    FramedMultiEpoch, FramedRingCloggedDisrupter, FramedRingCloggedTwins,
+    Crash, FramedCloggedDisrupter, FramedCloggedTwins, FramedCompoundDisrupter,
+    FramedCrashedDisrupter, FramedMultiEpoch, FramedRingCloggedDisrupter, FramedRingCloggedTwins,
     FramedRingCompoundDisrupter, FramedSlowedDisrupter, HeightOffset, MarshalDisrupterInput,
     MarshalTwinsInput, NotarizationBlockSplitScenarioInput, RingDisrupterInput, RingTwinsInput,
     app::ApplicationChoice,
     compound,
     framing::{
-        MarshalClogExt, MarshalCompoundExt, MarshalConfigTuple, MarshalCrashExt, MarshalFramed,
-        MarshalPlanExt, MarshalSlottedFramed, MarshalSlowExt,
+        FramedInput, MarshalClogExt, MarshalCompoundExt, MarshalConfigExt, MarshalConfigTuple,
+        MarshalCrashExt, MarshalFramed, MarshalPlanExt, MarshalSlottedFramed, MarshalSlowExt,
     },
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_compound, fuzz_marshal_coding_disrupter,
     fuzz_marshal_coding_gray_failure, fuzz_marshal_coding_rollback, fuzz_marshal_coding_twins,
@@ -36,9 +36,12 @@ use super::{
     fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_multi_epoch,
     fuzz_marshal_standard_rollback, fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins,
     fuzz_marshal_standard_twins_ring, fuzz_marshal_standard_twins_ring_clog, gray,
-    input::{MarshalDisrupterExt, MarshalTwinsExt},
+    input::{MarshalDisrupterExt, MarshalTwinsExt, NotarizationSplitExt},
     modes,
-    multi_epoch::{MAX_BOUNDARIES, MAX_EPOCH_LENGTH, MIN_EPOCH_LENGTH, MarshalMultiEpochExt},
+    multi_epoch::{
+        MAX_BOUNDARIES, MAX_EPOCH_LENGTH, MIN_EPOCH_LENGTH, MarshalMultiEpochExt,
+        MarshalMultiEpochInput,
+    },
     poison_tape, rollback,
     scenario::{
         DropRule, MAX_ACTIONS, MAX_ADVANCE_MILLIS, MAX_LATENCY_MILLIS, PreGstAction, Role,
@@ -58,7 +61,8 @@ use crate::{
 use commonware_consensus::simplex::ForwardPolicy;
 use commonware_consensus_fuzz_core::{
     N4F1C3, SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
-    fault_envelope::PLAN_SLOT_BYTES,
+    fault_envelope::{CRASH_TAG, FaultEnvelope, PLAN_SLOT_BYTES},
+    framing::MIN_TAPE_LEN,
     gray_failure::{Direction, GrayFailureInput, GrayKind, StartTrigger},
     ingress,
     network::ByzantinePolicy,
@@ -220,7 +224,7 @@ fn framed<C: MarshalConfigTuple, P: MarshalPlanExt>(
 ) -> Vec<Vec<u8>> {
     (0..count)
         .map(|i| {
-            let mut out = vec![0u8; C::LEN];
+            let mut out = vec![0u8; MarshalFramed::<C>::PREFIX_LEN];
             extensions(i).encode_into(&mut out);
             if slotted {
                 let mut canonical = [0u8; PLAN_SLOT_BYTES];
@@ -256,30 +260,51 @@ fn decoded<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8]) -> Result<T, String>
     decode_input::<T>(data).ok_or_else(|| "the decoder refuses the input".to_string())
 }
 
-/// The parameters of a framed seed: its extensions; and its raw bytes: its
-/// tape.
-fn frame_summary<C: MarshalConfigTuple + Debug>(data: &[u8]) -> SeedSummary {
-    let frame = MarshalFramed::<C>::decode(data);
-    SeedSummary::new(format!("{:?}", frame.extensions), frame.tape, [])
+/// The summary of a framed seed: the resolved run parameters `params` and
+/// `extra`, the decoded values the runner reads beside them, and the frame's
+/// tape as the raw bytes.
+fn resolved(params: String, extra: impl Debug, tape: Vec<u8>) -> SeedSummary {
+    SeedSummary::new(format!("{params} {extra:?}"), tape, [])
 }
 
-/// [`frame_summary`] for a seed with the plan slot of `P`, whose plan is
-/// part of its parameters.
-fn slotted_summary<C: MarshalConfigTuple + Debug, P: MarshalPlanExt + Debug>(
-    data: &[u8],
-) -> SeedSummary {
-    let frame = MarshalSlottedFramed::<C, P>::decode(data);
-    SeedSummary::new(
-        format!("{:?} {:?}", frame.extensions, frame.plan),
-        frame.tape,
-        [],
+/// The tape of a framed seed.
+fn frame_tape<C: MarshalConfigTuple>(data: &[u8]) -> Vec<u8> {
+    MarshalFramed::<C>::decode(data).tape
+}
+
+/// The tape of a slotted seed, after its slot.
+fn slotted_tape<C: MarshalConfigTuple, P: MarshalPlanExt>(data: &[u8]) -> Vec<u8> {
+    MarshalSlottedFramed::<C, P>::decode(data).tape
+}
+
+/// The parameters of a Twins input: every decoded value but the tape.
+fn twins_params(input: &MarshalTwinsInput) -> String {
+    format!(
+        "{:?}",
+        MarshalTwinsInput {
+            raw_bytes: Vec::new(),
+            ..input.clone()
+        }
     )
 }
 
-type DisrupterConfig = (MarshalDisrupterExt,);
-type TwinsConfig = (MarshalTwinsExt,);
-type MultiEpochConfig = (MarshalMultiEpochExt, MarshalDisrupterExt);
-type ScenarioPrefixConfig = (MarshalScenarioPrefixExt,);
+/// The parameters of a fault envelope around an input whose parameters are
+/// `inner`: the axes, the plans and the crash of the third axis, as the
+/// compound runner draws it, without the envelope's tail bytes.
+fn envelope_params<I>(envelope: &FaultEnvelope<I>, inner: String) -> String {
+    let crash = envelope
+        .third(CRASH_TAG)
+        .and_then(|stream| Crash::draw(&stream));
+    format!(
+        "{inner} {:?} {:?} {:?} {crash:?}",
+        envelope.axes, envelope.clogs, envelope.slow
+    )
+}
+
+type DisrupterConfig = <MarshalDisrupterInput as FramedInput>::Config;
+type TwinsConfig = <MarshalTwinsInput as FramedInput>::Config;
+type MultiEpochConfig = <MarshalMultiEpochInput as FramedInput>::Config;
+type ScenarioPrefixConfig = <MarshalScenarioPrefixInput as FramedInput>::Config;
 
 /// Records the modes and armed faults of a disrupter run of `input`, as the
 /// reach audit decoders do.
@@ -338,7 +363,7 @@ fn inspect_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
     let input: MarshalDisrupterInput = decoded(data)?;
     Ok(SeedSummary {
         axes: reach_axes(|| record_disrupter(&input)),
-        ..frame_summary::<DisrupterConfig>(data)
+        ..resolved(params_of(&input), (), frame_tape::<DisrupterConfig>(data))
     }
     .with(disrupter_values(&input, forged(data))))
 }
@@ -347,122 +372,126 @@ fn inspect_ring_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
     let input: RingDisrupterInput = decoded(data)?;
     Ok(SeedSummary {
         axes: reach_axes(|| record_disrupter(&input.base)),
-        ..frame_summary::<DisrupterConfig>(data)
+        ..resolved(
+            params_of(&input.base),
+            (),
+            frame_tape::<DisrupterConfig>(data),
+        )
     }
     .with(disrupter_values(&input.base, forged(data))))
 }
 
 fn inspect_poison_tape(data: &[u8]) -> Result<SeedSummary, String> {
     let input: poison_tape::FuzzInput = decoded(data)?;
+    // The runner replaces the configuration's tape with the whole-input tape.
+    let base = MarshalDisrupterInput {
+        raw_bytes: input.raw_bytes,
+        ..input.base
+    };
     Ok(SeedSummary {
-        axes: reach_axes(|| record_disrupter(&input.base)),
-        ..frame_summary::<DisrupterConfig>(data)
+        axes: reach_axes(|| record_disrupter(&base)),
+        ..resolved(params_of(&base), (), base.raw_bytes.clone())
     }
-    .with(disrupter_values(&input.base, forged(data))))
+    .with(disrupter_values(&base, forged(data))))
 }
 
 fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedCloggedDisrupter = decoded(data)?;
-    let axes = reach_axes(|| {
-        framed
-            .clone()
-            .into_inner()
-            .run(|input| record_disrupter(&input))
-    });
-    let input: MarshalDisrupterInput = MarshalDisrupterInput::decode(&frame_only(data));
-    Ok(SeedSummary {
-        axes,
-        ..slotted_summary::<DisrupterConfig, MarshalClogExt>(data)
-    }
-    .with(disrupter_values(&input, forged(data))))
+    let clogged = decoded::<FramedCloggedDisrupter>(data)?.into_inner();
+    let summary = resolved(
+        params_of(&clogged.inner),
+        &clogged.plan,
+        slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
+    );
+    let input = clogged.inner.clone();
+    let axes = reach_axes(|| clogged.run(|input| record_disrupter(&input)));
+    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 fn inspect_slow(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedSlowedDisrupter = decoded(data)?;
-    let axes = reach_axes(|| framed.into_inner().run(|input| record_disrupter(&input)));
-    let input = MarshalDisrupterInput::decode(&frame_only(data));
-    Ok(SeedSummary {
-        axes,
-        ..slotted_summary::<DisrupterConfig, MarshalSlowExt>(data)
-    }
-    .with(disrupter_values(&input, forged(data))))
+    let slowed = decoded::<FramedSlowedDisrupter>(data)?.into_inner();
+    let summary = resolved(
+        params_of(&slowed.inner),
+        &slowed.plan,
+        slotted_tape::<DisrupterConfig, MarshalSlowExt>(data),
+    );
+    let input = slowed.inner.clone();
+    let axes = reach_axes(|| slowed.run(|input| record_disrupter(&input)));
+    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedCrashedDisrupter = decoded(data)?;
-    let axes = reach_axes(|| framed.into_inner().run(|input| record_disrupter(&input)));
-    let input = MarshalDisrupterInput::decode(&frame_only(data));
-    Ok(SeedSummary {
-        axes,
-        ..slotted_summary::<DisrupterConfig, MarshalCrashExt>(data)
-    }
-    .with(disrupter_values(&input, forged(data))))
+    let crashed = decoded::<FramedCrashedDisrupter>(data)?.into_inner();
+    let summary = resolved(
+        params_of(&crashed.inner),
+        &crashed.crash,
+        slotted_tape::<DisrupterConfig, MarshalCrashExt>(data),
+    );
+    let input = crashed.inner.clone();
+    let axes = reach_axes(|| crashed.run(|input| record_disrupter(&input)));
+    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 /// The labels of a compound seed for the stack `coding`, as the reach audit
 /// decoder of the compound targets records them.
 fn inspect_compound(data: &[u8], coding: bool) -> Result<SeedSummary, String> {
-    let framed: FramedCompoundDisrupter = decoded(data)?;
+    let envelope = decoded::<FramedCompoundDisrupter>(data)?.into_inner();
+    let summary = resolved(
+        envelope_params(&envelope, params_of(&envelope.inner)),
+        (),
+        slotted_tape::<DisrupterConfig, MarshalCompoundExt>(data),
+    );
+    let input = envelope.inner.clone();
     let axes = reach_axes(|| {
-        let _ = compound::run(framed.into_inner(), coding, |input| {
+        let _ = compound::run(envelope, coding, |input| {
             record_disrupter(&input);
         });
     });
-    let input = MarshalDisrupterInput::decode(&frame_only(data));
-    Ok(SeedSummary {
-        axes,
-        ..slotted_summary::<DisrupterConfig, MarshalCompoundExt>(data)
-    }
-    .with(disrupter_values(&input, forged(data))))
+    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 fn inspect_ring_clog(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedRingCloggedDisrupter = decoded(data)?;
-    let axes = reach_axes(|| {
-        framed
-            .into_inner()
-            .run(|input| record_disrupter(&input.base));
-    });
-    let input = MarshalDisrupterInput::decode(&frame_only(data));
-    Ok(SeedSummary {
-        axes,
-        ..slotted_summary::<DisrupterConfig, MarshalClogExt>(data)
-    }
-    .with(disrupter_values(&input, forged(data))))
+    let clogged = decoded::<FramedRingCloggedDisrupter>(data)?.into_inner();
+    let summary = resolved(
+        params_of(&clogged.inner.base),
+        &clogged.plan,
+        slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
+    );
+    let input = clogged.inner.base.clone();
+    let axes = reach_axes(|| clogged.run(|input| record_disrupter(&input.base)));
+    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 fn inspect_ring_compound(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedRingCompoundDisrupter = decoded(data)?;
+    let envelope = decoded::<FramedRingCompoundDisrupter>(data)?.into_inner();
+    let summary = resolved(
+        envelope_params(&envelope, params_of(&envelope.inner.base)),
+        (),
+        slotted_tape::<DisrupterConfig, MarshalCompoundExt>(data),
+    );
+    let input = envelope.inner.base.clone();
     let axes = reach_axes(|| {
         let _ = compound::run_with(
-            framed.into_inner(),
+            envelope,
             false,
             |input| &mut input.base,
             |input| record_disrupter(&input.base),
         );
     });
-    let input = MarshalDisrupterInput::decode(&frame_only(data));
-    Ok(SeedSummary {
-        axes,
-        ..slotted_summary::<DisrupterConfig, MarshalCompoundExt>(data)
-    }
-    .with(disrupter_values(&input, forged(data))))
-}
-
-/// The disrupter frame of a slotted disrupter seed: its extensions and tape
-/// without the slot.
-fn frame_only(data: &[u8]) -> Vec<u8> {
-    let frame = MarshalSlottedFramed::<DisrupterConfig, MarshalClogExt>::decode(data);
-    let mut out = vec![0u8; DisrupterConfig::LEN];
-    frame.extensions.encode_into(&mut out);
-    out.extend_from_slice(&frame.tape);
-    out
+    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedMultiEpoch = decoded(data)?;
     let envelope = framed.into_inner();
     let input = envelope.inner.clone();
+    let inner = MarshalMultiEpochInput {
+        base: MarshalDisrupterInput {
+            raw_bytes: Vec::new(),
+            ..input.base.clone()
+        },
+        ..input.clone()
+    };
+    let params = envelope_params(&envelope, format!("{inner:?}"));
     let axes = reach_axes(|| {
         let _ = compound::run_with(
             envelope,
@@ -477,7 +506,11 @@ fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
         .forged_run();
     Ok(SeedSummary {
         axes,
-        ..slotted_summary::<MultiEpochConfig, MarshalCompoundExt>(data)
+        ..resolved(
+            params,
+            (),
+            slotted_tape::<MultiEpochConfig, MarshalCompoundExt>(data),
+        )
     }
     .with(disrupter_values(&input.base, forged))
     .with([if input.prune_completed_epochs {
@@ -519,7 +552,7 @@ fn inspect_twins(data: &[u8]) -> Result<SeedSummary, String> {
     let input: MarshalTwinsInput = decoded(data)?;
     let summary = SeedSummary {
         axes: reach_axes(|| record_twins(&input)),
-        ..frame_summary::<TwinsConfig>(data)
+        ..resolved(twins_params(&input), (), frame_tape::<TwinsConfig>(data))
     };
     Ok(with_values(summary, twins_values(&input)))
 }
@@ -528,40 +561,38 @@ fn inspect_ring_twins(data: &[u8]) -> Result<SeedSummary, String> {
     let input: RingTwinsInput = decoded(data)?;
     let summary = SeedSummary {
         axes: reach_axes(|| record_twins(&input.base)),
-        ..frame_summary::<TwinsConfig>(data)
+        ..resolved(
+            twins_params(&input.base),
+            (),
+            frame_tape::<TwinsConfig>(data),
+        )
     };
     Ok(with_values(summary, twins_values(&input.base)))
 }
 
-/// The Twins frame of a slotted Twins seed: its extensions and tape without
-/// the slot.
-fn twins_frame_only(data: &[u8]) -> Vec<u8> {
-    let frame = MarshalSlottedFramed::<TwinsConfig, MarshalClogExt>::decode(data);
-    let mut out = vec![0u8; TwinsConfig::LEN];
-    frame.extensions.encode_into(&mut out);
-    out.extend_from_slice(&frame.tape);
-    out
-}
-
 fn inspect_twins_clog(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedCloggedTwins = decoded(data)?;
-    let axes = reach_axes(|| framed.into_inner().run(|input| record_twins(&input)));
-    let input = MarshalTwinsInput::decode(&twins_frame_only(data));
-    let summary = SeedSummary {
-        axes,
-        ..slotted_summary::<TwinsConfig, MarshalClogExt>(data)
-    };
+    let clogged = decoded::<FramedCloggedTwins>(data)?.into_inner();
+    let summary = resolved(
+        twins_params(&clogged.inner),
+        &clogged.plan,
+        slotted_tape::<TwinsConfig, MarshalClogExt>(data),
+    );
+    let input = clogged.inner.clone();
+    let axes = reach_axes(|| clogged.run(|input| record_twins(&input)));
+    let summary = SeedSummary { axes, ..summary };
     Ok(with_values(summary, twins_values(&input)))
 }
 
 fn inspect_ring_twins_clog(data: &[u8]) -> Result<SeedSummary, String> {
-    let framed: FramedRingCloggedTwins = decoded(data)?;
-    let axes = reach_axes(|| framed.into_inner().run(|input| record_twins(&input.base)));
-    let input = MarshalTwinsInput::decode(&twins_frame_only(data));
-    let summary = SeedSummary {
-        axes,
-        ..slotted_summary::<TwinsConfig, MarshalClogExt>(data)
-    };
+    let clogged = decoded::<FramedRingCloggedTwins>(data)?.into_inner();
+    let summary = resolved(
+        twins_params(&clogged.inner.base),
+        &clogged.plan,
+        slotted_tape::<TwinsConfig, MarshalClogExt>(data),
+    );
+    let input = clogged.inner.base.clone();
+    let axes = reach_axes(|| clogged.run(|input| record_twins(&input.base)));
+    let summary = SeedSummary { axes, ..summary };
     Ok(with_values(summary, twins_values(&input)))
 }
 
@@ -574,9 +605,16 @@ fn inspect_scenario_prefix(data: &[u8]) -> Result<SeedSummary, String> {
             reach::record(mode::DEGRADED_ACTIVE);
         }
     });
+    let params = format!(
+        "{:?}",
+        MarshalScenarioPrefixInput {
+            raw_bytes: Vec::new(),
+            ..input.clone()
+        }
+    );
     Ok(SeedSummary {
         axes,
-        ..frame_summary::<ScenarioPrefixConfig>(data)
+        ..resolved(params, (), frame_tape::<ScenarioPrefixConfig>(data))
     }
     .with([if input.config == N4F1C3 {
         "scenario_byzantine"
@@ -633,7 +671,7 @@ fn split_action(kind: usize, rng: &mut SeedRng) -> PreGstAction {
 
 /// The prefix of a split-scenario seed: its header extension; the action
 /// count and actions follow.
-const SPLIT_PREFIX: usize = 3;
+const SPLIT_PREFIX: usize = NotarizationSplitExt::LEN;
 
 /// Split-scenario seeds: every template and forwarding policy, armed and
 /// disarmed omission lanes, keyed actions of every kind, and a keyed tape
@@ -646,7 +684,7 @@ fn split_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
                 .map(|step| split_action(i + step, &mut rng))
                 .collect();
             let mut input = NotarizationBlockSplitScenarioInput {
-                raw_bytes: vec![0; 8],
+                raw_bytes: vec![0; MIN_TAPE_LEN],
                 template: pick(
                     &[
                         ScenarioTemplate::SplitNotarization,
@@ -672,7 +710,8 @@ fn split_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
                 ),
             };
             let header = input.encode().len() - input.raw_bytes.len();
-            let total = spread(i, count, MIN_SEED_BYTES..=CONSTRUCTED_MAX_BYTES).max(header + 8);
+            let total =
+                spread(i, count, MIN_SEED_BYTES..=CONSTRUCTED_MAX_BYTES).max(header + MIN_TAPE_LEN);
             input.raw_bytes = SeedRng::new(name, i).bytes(total - header);
             input.encode()
         })
@@ -822,7 +861,7 @@ fn store_summary(data: &[u8]) -> Option<SeedSummary> {
     }
     let mut summary = SeedSummary::new(
         format!("{:?} {}", extra, input.unbuffered),
-        data.to_vec(),
+        input.raw_bytes.clone(),
         [if input.unbuffered {
             "store_unbuffered"
         } else {
@@ -842,7 +881,7 @@ fn ancestry_summary(data: &[u8]) -> Option<SeedSummary> {
             "{} {} {:?} {:?} {:?}",
             input.top, input.initial, input.plan, input.ops, input.bound
         ),
-        data.to_vec(),
+        input.raw_bytes.clone(),
         [if input.bound.is_some() {
             "ancestry_bounded"
         } else {
@@ -931,7 +970,7 @@ const MULTI_EPOCH_AXES: &[&str] = &joined::<35, 8, 43>(
     ],
 );
 
-const TWINS_AXES: &[&str] = &[
+const TWINS_LIST: [&str; 31] = [
     mode::HANDOFF_WAIT,
     mode::HANDOFF_STAGE,
     mode::HANDOFF_VOTE,
@@ -965,23 +1004,9 @@ const TWINS_AXES: &[&str] = &[
     "twins_trailing_3",
 ];
 
-const TWINS_CLOG_AXES: &[&str] = &[
-    mode::HANDOFF_WAIT,
-    mode::HANDOFF_STAGE,
-    mode::HANDOFF_VOTE,
-    mode::TERM_1,
-    mode::TERM_MULTI,
-    mode::LOOKAHEAD_INSIDE,
-    mode::LOOKAHEAD_ABOVE,
-    mode::FORWARDING_SILENT_VOTERS,
-    mode::STRATEGY_SMALL,
-    mode::STRATEGY_HEADER,
-    "twins_sustained",
-    "twins_sampled",
-    "twins_floor_start",
-    "twins_genesis_start",
-    fault::CLOG_ACTIVE,
-];
+const TWINS_AXES: &[&str] = &TWINS_LIST;
+
+const TWINS_CLOG_AXES: &[&str] = &joined::<31, 1, 32>(TWINS_LIST, [fault::CLOG_ACTIVE]);
 
 const SPLIT_AXES: &[&str] = &[
     "split_template_SplitNotarization",
@@ -1114,10 +1139,19 @@ const ANCESTRY_AXES: &[&str] = &[
     "ancestry_op_Prefix",
 ];
 
-const DISRUPTER_PREFIX: usize = DisrupterConfig::LEN;
-const SLOTTED_DISRUPTER_PREFIX: usize = DisrupterConfig::LEN + PLAN_SLOT_BYTES;
-const TWINS_PREFIX: usize = TwinsConfig::LEN;
-const SLOTTED_TWINS_PREFIX: usize = TwinsConfig::LEN + PLAN_SLOT_BYTES;
+// The prefix of each framed input, from the frame its decoder reads: the
+// tape starts here.
+const DISRUPTER_PREFIX: usize = MarshalFramed::<DisrupterConfig>::PREFIX_LEN;
+const TWINS_PREFIX: usize = MarshalFramed::<TwinsConfig>::PREFIX_LEN;
+const SCENARIO_PREFIX: usize = MarshalFramed::<ScenarioPrefixConfig>::PREFIX_LEN;
+const CLOG_PREFIX: usize = MarshalSlottedFramed::<DisrupterConfig, MarshalClogExt>::PREFIX_LEN;
+const SLOW_PREFIX: usize = MarshalSlottedFramed::<DisrupterConfig, MarshalSlowExt>::PREFIX_LEN;
+const CRASH_PREFIX: usize = MarshalSlottedFramed::<DisrupterConfig, MarshalCrashExt>::PREFIX_LEN;
+const COMPOUND_PREFIX: usize =
+    MarshalSlottedFramed::<DisrupterConfig, MarshalCompoundExt>::PREFIX_LEN;
+const TWINS_CLOG_PREFIX: usize = MarshalSlottedFramed::<TwinsConfig, MarshalClogExt>::PREFIX_LEN;
+const MULTI_EPOCH_PREFIX: usize =
+    MarshalSlottedFramed::<MultiEpochConfig, MarshalCompoundExt>::PREFIX_LEN;
 
 /// A constructed target of `prefix_len` prefix bytes.
 const fn constructed(
@@ -1217,7 +1251,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog",
         "RingCloggedTwins",
-        SLOTTED_TWINS_PREFIX,
+        TWINS_CLOG_PREFIX,
         TWINS_CLOG_AXES,
         |count| {
             slotted::<_, MarshalClogExt>(
@@ -1259,7 +1293,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_coding_cert_mock_compound",
         "Compound",
-        SLOTTED_DISRUPTER_PREFIX,
+        COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
             slotted::<_, MarshalCompoundExt>(
@@ -1278,7 +1312,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
         "CloggedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        CLOG_PREFIX,
         CLOG_AXES,
         |count| {
             slotted::<_, MarshalClogExt>(
@@ -1299,7 +1333,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
         "CrashedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        CRASH_PREFIX,
         CRASH_AXES,
         |count| {
             slotted::<_, MarshalCrashExt>(
@@ -1394,7 +1428,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_app_cert_mock_twins_clog",
         "CloggedTwins",
-        SLOTTED_TWINS_PREFIX,
+        TWINS_CLOG_PREFIX,
         TWINS_CLOG_AXES,
         |count| {
             slotted::<_, MarshalClogExt>(
@@ -1413,7 +1447,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog",
         "RingCloggedTwins",
-        SLOTTED_TWINS_PREFIX,
+        TWINS_CLOG_PREFIX,
         TWINS_CLOG_AXES,
         |count| {
             slotted::<_, MarshalClogExt>(
@@ -1450,7 +1484,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring_clog",
         "RingCloggedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        CLOG_PREFIX,
         CLOG_AXES,
         |count| {
             slotted::<_, MarshalClogExt>(
@@ -1513,7 +1547,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_compound",
         "Compound",
-        SLOTTED_DISRUPTER_PREFIX,
+        COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
             slotted::<_, MarshalCompoundExt>(
@@ -1533,7 +1567,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
         "CloggedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        CLOG_PREFIX,
         CLOG_AXES,
         |count| {
             slotted::<_, MarshalClogExt>(
@@ -1556,7 +1590,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
         "CrashedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        CRASH_PREFIX,
         CRASH_AXES,
         |count| {
             slotted::<_, MarshalCrashExt>(
@@ -1577,7 +1611,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound",
         "RingCompoundDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
             slotted::<_, MarshalCompoundExt>(
@@ -1617,7 +1651,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
         "SlowedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        SLOW_PREFIX,
         SLOW_AXES,
         |count| {
             slotted::<_, MarshalSlowExt>(
@@ -1678,7 +1712,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
         "MultiEpoch",
-        MultiEpochConfig::LEN + PLAN_SLOT_BYTES,
+        MULTI_EPOCH_PREFIX,
         MULTI_EPOCH_AXES,
         |count| {
             slotted::<_, MarshalCompoundExt>(
@@ -1785,7 +1819,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
         "CrashedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        CRASH_PREFIX,
         CRASH_AXES,
         |count| {
             slotted::<_, MarshalCrashExt>(
@@ -1806,7 +1840,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
         "RingCompoundDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
             slotted::<_, MarshalCompoundExt>(
@@ -1846,7 +1880,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
         "SlowedDisrupter",
-        SLOTTED_DISRUPTER_PREFIX,
+        SLOW_PREFIX,
         SLOW_AXES,
         |count| {
             slotted::<_, MarshalSlowExt>(
@@ -1900,7 +1934,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_scenario_standard_deferred_cert_mock",
         "ScenarioPrefix",
-        ScenarioPrefixConfig::LEN,
+        SCENARIO_PREFIX,
         SCENARIO_PREFIX_AXES,
         |count| {
             plain(
@@ -1920,7 +1954,7 @@ pub const TARGETS: [SeedTarget; 42] = [
     constructed(
         "exp_marshal_scenario_standard_inline_cert_mock",
         "ScenarioPrefix",
-        ScenarioPrefixConfig::LEN,
+        SCENARIO_PREFIX,
         SCENARIO_PREFIX_AXES,
         |count| {
             plain(
@@ -1944,7 +1978,9 @@ mod tests {
     use super::{super::reach_audit, *};
     use commonware_consensus_fuzz_core::{
         reach::audit,
-        seed_gen::{DEFAULT_COUNT, Verify, check_batch, fuzz_target_names},
+        seed_gen::{
+            BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
+        },
     };
     use std::path::PathBuf;
 
@@ -1953,6 +1989,75 @@ mod tests {
             .iter()
             .find(|target| target.name == name)
             .expect("a registered target")
+    }
+
+    /// Counts the panic reports in the `.rs` files under `dir` and lists the
+    /// files where one is printed with a macro other than `eprintln!`.
+    fn scan_panic_reports(dir: &std::path::Path, found: &mut usize, on_stdout: &mut Vec<PathBuf>) {
+        let needle = concat!("\"Panicked", " with raw_bytes");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan_panic_reports(&path, found, on_stdout);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices(needle) {
+                    *found += 1;
+                    if !text[..at].trim_end().ends_with("eprintln!(") {
+                        on_stdout.push(path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The registry's prefix of every framed target is where its decoder's
+    /// tape starts: the tape an inspector reports, or for a poison-tape target
+    /// its frame's tape, is the seed past the prefix. The split header is the
+    /// encoder's, and the action count follows it.
+    #[test]
+    fn seed_gen_prefixes_match_the_decoders() {
+        const SPLIT: &str = "exp_marshal_e2e_standard_deferred_cert_mock_scenarios";
+        for target in &TARGETS {
+            let Some(prefix) = target.prefix_len else {
+                continue;
+            };
+            for seed in (target.generate)(DEFAULT_COUNT) {
+                if target.name == SPLIT {
+                    let input = NotarizationBlockSplitScenarioInput::decode(&seed);
+                    assert_eq!(usize::from(seed[prefix]), input.actions.len());
+                    continue;
+                }
+                let tape = if target.name.ends_with("_poison_tape") {
+                    // The runner reads the whole input as its tape; the
+                    // frame's own tape starts at the prefix.
+                    decoded::<poison_tape::FuzzInput>(&seed)
+                        .unwrap()
+                        .base
+                        .raw_bytes
+                } else {
+                    (target.inspect)(&seed).unwrap().raw_bytes
+                };
+                assert_eq!(tape, seed[prefix..], "{}", target.name);
+            }
+        }
+        let seeds = (target(SPLIT).generate)(DEFAULT_COUNT);
+        let mut input = NotarizationBlockSplitScenarioInput::decode(&seeds[0]);
+        input.actions.clear();
+        input.raw_bytes = vec![0; MIN_TAPE_LEN];
+        // The header, a zero action count and the tape.
+        assert_eq!(input.encode().len(), SPLIT_PREFIX + 1 + MIN_TAPE_LEN);
+    }
+
+    /// The fuzz entries print their panic reports to stderr, so a panicking
+    /// seed under `--json --verify execute` leaves stdout as JSON lines.
+    #[test]
+    fn panic_reports_go_to_stderr() {
+        let (mut found, mut on_stdout) = (0, Vec::new());
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        scan_panic_reports(&src, &mut found, &mut on_stdout);
+        assert!(found > 0, "no panic report under {}", src.display());
+        assert!(on_stdout.is_empty(), "{on_stdout:?}");
     }
 
     #[test]
@@ -1975,25 +2080,40 @@ mod tests {
         }
     }
 
-    /// Every batch decodes to distinct parameters and raw bytes, lies in the
-    /// size bounds and reaches every required axis.
+    /// Every batch of every upload size, and the largest batch, decodes to
+    /// distinct parameters and raw bytes, lies in the size bounds and reaches
+    /// every required axis.
     #[test]
     fn seed_gen_batches_pass_the_decode_checks() {
+        for count in BATCH_COUNTS.chain([MAX_COUNT]) {
+            for target in &TARGETS {
+                let name = format!("{} at {count}", target.name);
+                let seeds = (target.generate)(count);
+                assert_eq!(seeds.len(), count, "{name}");
+                let report = check_batch(target, &seeds, Verify::Decode);
+                assert!(report.passed(), "{name}: {:?}", report.failures);
+                assert_eq!(report.unique_params, count, "{name}");
+                assert_eq!(report.unique_raw_bytes, count, "{name}");
+                assert!(report.missing_axes.is_empty(), "{name}");
+                for seed in &seeds {
+                    assert!(
+                        (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
+                        "{name}"
+                    );
+                    assert!(seed.len() >= target.shortest(), "{name}");
+                }
+            }
+        }
+    }
+
+    /// An inspector returns for an input of any length, even one too short to
+    /// hold its prefix or plan slot.
+    #[test]
+    fn seed_gen_inspectors_take_short_inputs() {
         for target in &TARGETS {
-            let seeds = (target.generate)(DEFAULT_COUNT);
-            assert_eq!(seeds.len(), DEFAULT_COUNT, "{}", target.name);
-            let report = check_batch(target, &seeds, Verify::Decode);
-            assert!(report.passed(), "{}: {:?}", target.name, report.failures);
-            assert_eq!(report.unique_params, DEFAULT_COUNT, "{}", target.name);
-            assert_eq!(report.unique_raw_bytes, DEFAULT_COUNT, "{}", target.name);
-            assert!(report.missing_axes.is_empty(), "{}", target.name);
-            for seed in &seeds {
-                assert!(
-                    (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
-                    "{}",
-                    target.name
-                );
-                assert!(seed.len() >= target.shortest(), "{}", target.name);
+            for len in [0, 1, 4, 5, 16, 20, 21, 32] {
+                let _ = (target.inspect)(&vec![0; len]);
+                let _ = (target.inspect)(&vec![0xff; len]);
             }
         }
     }

@@ -311,7 +311,7 @@ pub fn fuzz_floor_audit<P: simplex::Simplex>(input: FloorFuzzInput) {
         with_fault_summary(|| run::<P>(input))
     }));
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {raw_bytes:?}");
+        eprintln!("Panicked with raw_bytes: {raw_bytes:?}");
         panic::resume_unwind(payload);
     }
 }
