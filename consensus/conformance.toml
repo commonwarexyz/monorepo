@@ -16,7 +16,7 @@ hash = "bdf2d3f650700fa3072c79bc06ed3890f89278e427d4d444c4f4d2647a6f539a"
 
 ["commonware_consensus::multimmit::epoch::tests::conformance::EpochBoundary"]
 n_cases = 4
-hash = "4170ea2a018861327f7226bc37e490d53052c46b2f3a06b5196d20a19e76007a"
+hash = "f29f13d726b29f6f7b77ef5540fcfced0592509851e76daaf322d0ff38971643"
 
 ["commonware_consensus::multimmit::machine::durability::codec::tests::OrdinaryCarryFnDsa1024Conformance"]
 n_cases = 128

@@ -27,8 +27,8 @@
 //! # Namespaces
 //!
 //! Each deployment chooses a globally unique base namespace. [`Namespace`] appends a distinct
-//! suffix for each kind of message, such as `_VOTE` or `_DA_VOTE`. A signature for one kind
-//! cannot authenticate another.
+//! suffix for each kind of message, such as `_VOTE` or `_DA`. No suffix ends
+//! with another, so a signature for one kind cannot authenticate another, even under another base.
 //!
 //! # Signed messages
 //!
@@ -93,9 +93,12 @@ pub(crate) use generic::{CertificateVotes, DaRecoveryError};
 pub use generic::{Error, Generic};
 
 // The three roles share signing keys. Distinct suffixes bind each signature to its message kind.
+//
+// No suffix may end with another. Otherwise two bases that differ by the extra prefix would derive
+// the same namespace for two kinds of message.
 const TRANSACTION_BLOCK_SUFFIX: &[u8] = b"_TRANSACTION_BLOCK";
 const LEADER_BLOCK_SUFFIX: &[u8] = b"_LEADER_BLOCK";
-const DA_VOTE_SUFFIX: &[u8] = b"_DA_VOTE";
+const DA_VOTE_SUFFIX: &[u8] = b"_DA";
 const VOTE_SUFFIX: &[u8] = b"_VOTE";
 const NOVOTE_SUFFIX: &[u8] = b"_NOVOTE";
 const NULLIFY_SUFFIX: &[u8] = b"_NULLIFY";
