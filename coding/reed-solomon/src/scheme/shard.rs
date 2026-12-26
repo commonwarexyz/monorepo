@@ -33,22 +33,19 @@ impl<D: Digest> Shard<D> {
     }
 
     /// Bind the cached digest to its root and configuration only after verifying inclusion.
-    pub(super) fn verify<H: Hasher<Digest = D>>(
+    pub(super) fn checked<H: Hasher<Digest = D>>(
         &self,
         config: &Config,
         root: &D,
         digest: D,
-    ) -> Result<CheckedShard<H>, Error> {
-        self.proof
-            .verify_element_inclusion::<H>(u32::from(self.index), &digest, root)
-            .map_err(|_| Error::InvalidProof)?;
-        Ok(CheckedShard {
+    ) -> CheckedShard<H> {
+        CheckedShard {
             config: *config,
             root: *root,
             index: self.index,
             data: self.data.clone(),
             digest,
-        })
+        }
     }
 }
 

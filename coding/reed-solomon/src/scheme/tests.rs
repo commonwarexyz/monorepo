@@ -231,6 +231,40 @@ fn shard_buffers() {
     }
 }
 
+#[test]
+fn check_many_independent_proofs() {
+    // The three broken paths have the same shard sizes and metadata as the valid ones.
+    let cfg = config(4, 5);
+    let (root, shards) = Code::encode(&cfg, &b"independent checks"[..], &Sequential).unwrap();
+    let mut short = shards[8].clone();
+    short.proof.siblings.pop();
+    let mut long = shards[0].clone();
+    long.proof.siblings.push(root);
+    let mut corrupt = shards[1].clone();
+    corrupt.proof.siblings[0] = root;
+    let requests = [
+        (8, &shards[8]),
+        (1, &corrupt),
+        (1, &shards[1]),
+        (8, &short),
+        (0, &long),
+        (3, &shards[3]),
+        (8, &shards[8]),
+    ];
+
+    // Compare the entire checked context, including the digest reused by decode.
+    explore(|strategy| {
+        let checks = SimdCode::check_many(&cfg, &root, &requests, strategy);
+        assert_eq!(checks.len(), requests.len());
+        for (result, (index, shard)) in checks.into_iter().zip(requests) {
+            let scalar = SimdCode::check(&cfg, &root, index, shard, strategy);
+            let context =
+                |s: CheckedShard<SimdSha256>| (s.config, s.root, s.index, s.data, s.digest);
+            assert_eq!(result.map(context), scalar.map(context));
+        }
+    });
+}
+
 /// The checked digest belongs to the complete configuration and root. A
 /// matching shard count alone does not authorize another threshold or root.
 #[test]
