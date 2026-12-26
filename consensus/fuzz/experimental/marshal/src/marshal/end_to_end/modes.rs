@@ -7,11 +7,13 @@
 use super::{
     channel_cut, crash, hetero,
     input::{MarshalDisrupterInput, MarshalTwinsInput},
+    storage_io,
 };
 use commonware_consensus_fuzz_core::{
     clog, gray_failure,
     reach::{self, labels},
     rollback, sizes, slow,
+    storage_io::StorageIoMode,
 };
 
 /// Records the modes of a disrupter run of `input`: four validators, the first
@@ -80,6 +82,13 @@ pub(crate) fn record_armed_faults() {
     }
     if rollback::armed().is_some() {
         reach::record(fault::ROLLBACK_ACTIVE);
+    }
+    let storage = storage_io::armed();
+    if !storage.is_mild() {
+        reach::record(fault::STORAGE_IO_ACTIVE);
+        if storage.mode == StorageIoMode::Bitflip {
+            reach::record(fault::STORAGE_IO_BITFLIP);
+        }
     }
 }
 

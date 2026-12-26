@@ -1137,6 +1137,22 @@ mod tests {
         (report, restarts)
     }
 
+    /// Every forced storage plan runs through the compound path of both
+    /// stacks without a panic, and repeats.
+    #[test]
+    fn storage_io_compound_crash_runs_pass_and_repeat() {
+        for coding in [false, true] {
+            for plan in super::super::storage_io::seams::plans() {
+                let _forced = super::super::storage_io::seams::force(plan);
+                assert_eq!(
+                    crash_run(coding, Vec::new()),
+                    crash_run(coding, Vec::new()),
+                    "coding={coding} plan={plan}"
+                );
+            }
+        }
+    }
+
     const PENDING: u8 = 0b0_0001;
     const RECOVERED: u8 = 0b0_0010;
     const RESOLVER: u8 = 0b0_0100;

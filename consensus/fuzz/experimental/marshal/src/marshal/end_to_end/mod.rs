@@ -66,6 +66,7 @@ mod ring;
 pub mod rollback;
 mod runner;
 mod scenario;
+pub(crate) mod storage_io;
 pub(crate) mod trace_oracle;
 mod trusted;
 pub mod twins;
