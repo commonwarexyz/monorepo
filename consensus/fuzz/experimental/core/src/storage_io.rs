@@ -2179,11 +2179,7 @@ mod tests {
             assert!(message.contains("failed to sync"), "{message}");
             controller.set_swallow(false);
 
-            let delivered = victim
-                .scan(VICTIM)
-                .await
-                .err()
-                .expect("an injected failure");
+            let delivered = victim.scan(VICTIM).await.expect_err("an injected failure");
             assert!(
                 panic_in_other(format!("io error: {delivered}"))
                     .await

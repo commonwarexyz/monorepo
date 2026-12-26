@@ -879,11 +879,7 @@ impl Faults {
             move |context| async move {
                 context.sleep(STOP_WINDOW / 4).await;
                 controller.arm_once(Ops::SCAN, 100);
-                let error = context
-                    .scan(&marshal)
-                    .await
-                    .err()
-                    .expect("a planted failure");
+                let error = context.scan(&marshal).await.expect_err("a planted failure");
                 wrapper.spawn(move |_| async move {
                     panic!("a planted wrapper stop: {error}");
                 });
