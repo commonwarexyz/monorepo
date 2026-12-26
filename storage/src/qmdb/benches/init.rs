@@ -45,7 +45,8 @@ fn cases() -> &'static [(u64, u64)] {
 
 /// Populate, optionally prune, and sync a database (used in setup phase).
 #[boxed]
-async fn populate_and_sync<F: Family, C: DbAny<Family = F, Key = Digest>>(
+async fn populate_and_sync<F: Family, C: DbAny<Family = F, Key = Digest, Merkleized: Clone>>(
+    ctx: &Context,
     db: C,
     elements: u64,
     operations: u64,
@@ -53,6 +54,7 @@ async fn populate_and_sync<F: Family, C: DbAny<Family = F, Key = Digest>>(
     make_value: impl Fn(&mut TestRng) -> C::Value,
 ) -> C {
     let db = gen_random_kv::<F, _>(
+        ctx,
         db,
         elements,
         operations,
@@ -130,8 +132,9 @@ fn bench_fixed_value_init(c: &mut Criterion) {
                     if !initialized {
                         commonware_runtime::tokio::Runner::new(cfg.clone()).start(
                             |ctx| async move {
-                                dispatch_fixed!(ctx, variant, |db| {
+                                dispatch_fixed!(ctx.child("storage"), variant, |db| {
                                     populate_and_sync(
+                                        &ctx,
                                         db,
                                         elements,
                                         operations,
@@ -194,8 +197,9 @@ fn bench_var_value_init(c: &mut Criterion) {
                     if !initialized {
                         commonware_runtime::tokio::Runner::new(cfg.clone()).start(
                             |ctx| async move {
-                                dispatch_var!(ctx, variant, |db| {
+                                dispatch_var!(ctx.child("storage"), variant, |db| {
                                     populate_and_sync(
+                                        &ctx,
                                         db,
                                         elements,
                                         operations,
