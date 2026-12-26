@@ -3,7 +3,7 @@
 use super::{
     config::{Config, ConfigError, Limits},
     input::{Bridge, Feed, Message},
-    ledger::{Inputs, Ledger, Services, Stores},
+    ledger::{Fatal, Inputs, Ledger, Services, Stores},
     mailbox::Mailbox,
     relay::{Relay, Staged},
     store::{
@@ -12,7 +12,7 @@ use super::{
         meta::{Ack, Meta, State},
         proofs::{self, Proofs},
     },
-    types::{Error, LqcVerifier, Update},
+    types::{LqcVerifier, Update},
     wire::Key,
 };
 use crate::{
@@ -35,6 +35,7 @@ use commonware_runtime::{Handle, Spawner};
 use commonware_storage::Context;
 use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::{num::NonZeroUsize, sync::Arc};
+use tracing::{error, warn};
 
 /// Binds the indexed stream to the genesis, epoch profile, and adopted checkpoint.
 /// Bump the version when the traversal rule or commitment layout changes.
@@ -82,9 +83,7 @@ pub enum OpenError {
 
 impl From<StoreError> for OpenError {
     fn from(error: StoreError) -> Self {
-        Self::Storage(super::types::Failure::from(super::types::Cause::Storage(
-            error,
-        )))
+        Self::Storage(error.into())
     }
 }
 
@@ -321,12 +320,16 @@ where
     }
 
     /// Starts marshal after the bridge is attached to the network resolver.
+    ///
+    /// The task ends quietly once the mailbox or the application is gone, or when the runtime
+    /// interrupts it. It owns the stores, so it panics with the cause when one fails or stored
+    /// state contradicts itself.
     pub fn start<R, V, A>(
         self,
         resolver: R,
         verifier: V,
         application: A,
-    ) -> (Mailbox<H, S, B>, ServiceHandle)
+    ) -> (Mailbox<H, S, B>, Handle<()>)
     where
         R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
         V: LqcVerifier<H, S> + Clone,
@@ -363,53 +366,20 @@ where
                         application,
                         buffer,
                     },
-                )?;
-                match ledger.run().await {
-                    Err(Error::Closed) => Ok(()),
-                    result => result,
+                );
+                let stopped = match ledger {
+                    Ok(ledger) => ledger.run().await,
+                    Err(fatal) => Err(fatal),
+                };
+                match stopped {
+                    Ok(()) => {}
+                    Err(Fatal::Closed) => warn!("a dependency stopped, stopping marshal"),
+                    Err(fatal) => {
+                        error!(%fatal, "marshal failed");
+                        panic!("marshal failed: {fatal}");
+                    }
                 }
             });
-        (
-            mailbox,
-            ServiceHandle {
-                task,
-                stopping: false,
-            },
-        )
-    }
-}
-
-/// Stops a running marshal and reports how it stopped.
-pub struct ServiceHandle {
-    task: Handle<Result<(), Error>>,
-    stopping: bool,
-}
-
-impl ServiceHandle {
-    /// Stops marshal.
-    pub fn abort(&mut self) {
-        self.stopping = true;
-        self.task.abort();
-    }
-
-    /// Waits until marshal stops and returns the failure that stopped it, if any.
-    pub async fn join(mut self) -> Result<(), Error> {
-        self.wait().await
-    }
-
-    /// Waits for marshal to stop while keeping the handle, so the caller can still abort if
-    /// another task finishes first. Once this resolves, the result is consumed.
-    pub async fn wait(&mut self) -> Result<(), Error> {
-        match (&mut self.task).await {
-            Ok(result) => result,
-            Err(commonware_runtime::Error::Closed | commonware_runtime::Error::Aborted)
-                if self.stopping =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(Error::Failed(super::types::Failure::from(
-                super::types::Cause::Task(error),
-            ))),
-        }
+        (mailbox, task)
     }
 }

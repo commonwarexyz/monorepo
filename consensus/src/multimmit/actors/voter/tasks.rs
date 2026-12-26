@@ -1,7 +1,7 @@
 //! Worker and completion-permit accounting for the voter's asynchronous tasks.
 //!
 //! A [`TaskPermit`] holds one worker slot and its completion reservation. Completion, failure,
-//! cancellation, and a caught panic all end the same permit. Advancing the generation or shutting
+//! and cancellation all end the same permit. Advancing the generation or shutting
 //! down discards every permit, so a late completion cannot touch new capacity. Local signing and
 //! aggregation each keep a reserved crypto slot that bulk verification cannot take.
 
@@ -233,7 +233,7 @@ impl TaskReservations {
         })
     }
 
-    /// Returns the reservation of a task that completed, failed, was cancelled, or panicked.
+    /// Returns the reservation of a task that completed, failed, or was cancelled.
     pub(crate) fn finish(&mut self, permit: TaskPermit) -> Result<(), TaskError> {
         if permit.generation != self.generation {
             return Err(TaskError::StaleGeneration);

@@ -8,11 +8,11 @@
 //! 1. Call [`open`](fn@open) and attach the returned [`Bridge`] to the network resolver as
 //!    both consumer and producer.
 //! 2. Get the engine's block broadcaster from [`Service::relay`] before calling [`Service::start`].
-//!    Startup returns the [`Mailbox`] and [`ServiceHandle`].
+//!    Startup returns the [`Mailbox`] and the task's [`Handle`](commonware_runtime::Handle).
 //! 3. Use the mailbox as a [`Reporter`](crate::Reporter) for consensus activity. Producers
 //!    stage their blocks with [`Mailbox::stage_block`] before broadcasting them.
 //! 4. Acknowledge each [`Update`] once the application has durably applied it.
-//! 5. To stop the service, call [`ServiceHandle::abort`] and await [`ServiceHandle::join`].
+//! 5. To stop the service, abort its handle and await it.
 //!
 //! Blocks arrive in [`OutputIndex`] order. Each index counts the active chains' emitted heights
 //! plus prior outputs on departed chains. [`Update::Boundary`] marks the end of each tip-history
@@ -57,7 +57,8 @@
 //! - [`Mailbox::prune`] drops what the newest floor at or below an index makes obsolete, keeping
 //!   that floor servable and every block the engine may still verify.
 //!
-//! A storage failure stops marshal, and no store is used after a failed mutation.
+//! Marshal owns its stores, so its task panics with the cause when one fails. An interrupted
+//! operation stops it quietly, and so does an application that is gone.
 
 pub mod boundary;
 mod config;
@@ -86,7 +87,7 @@ pub use mailbox::Mailbox;
 pub use relay::Relay;
 #[cfg(test)]
 pub(crate) use service::ordering_commitment;
-pub use service::{OpenError, Service, ServiceHandle, open};
+pub use service::{OpenError, Service, open};
 pub use types::{
     Custody, Error, Failure, Floor, LqcVerifier, MarshalProgress, OutputIndex, Update,
 };

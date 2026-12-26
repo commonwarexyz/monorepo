@@ -42,7 +42,7 @@ use commonware_utils::{probability, test_rng};
 use rstest::rstest;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU32, NonZeroU64},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::Arc,
     time::Duration,
 };
@@ -2126,6 +2126,29 @@ fn larger_smoke_topology_reaches_finality() {
         cluster
             .wait_finalized_all(1, Duration::from_secs(240))
             .await;
+    });
+}
+
+/// Mailbox size tunes throughput only. The committee is large enough that its observation credits
+/// exceed any mailbox here, and slow storage keeps the voters behind their peers.
+#[test_traced]
+fn a_small_mailbox_keeps_a_large_committee_live() {
+    DeterministicRunner::timed(Duration::from_secs(300)).start(|context| async move {
+        let mut cluster = Cluster::<Suite>::new(
+            &context,
+            ClusterOptions {
+                mailbox_size: NonZeroUsize::MIN,
+                ..ClusterOptions::new(904, 17)
+            },
+        )
+        .await;
+        cluster.set_storage_sync_interval(Duration::from_millis(20));
+        cluster.start_all().await;
+        cluster.produce();
+        cluster.wait_finalized_all(1, Duration::from_secs(60)).await;
+        cluster.crash(0).await;
+        cluster.restart(0).await;
+        cluster.wait_finalized_all(3, Duration::from_secs(60)).await;
     });
 }
 

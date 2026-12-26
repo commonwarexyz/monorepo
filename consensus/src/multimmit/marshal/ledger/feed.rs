@@ -7,14 +7,14 @@
 //! history, each authenticated by the one after it, until they meet the stored chain.
 
 use super::{
-    Error, Event, Ledger, PartKey, Verify, failed,
+    Event, Fatal, Ledger, PartKey, Verify,
     order::{Feed, Target},
 };
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
         marshal::{
-            types::{Cause, LqcVerifier, Update},
+            types::{LqcVerifier, Update},
             wire::Key,
         },
         order::{FinalSweep, SweepFact},
@@ -57,12 +57,8 @@ where
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
     /// Takes what consensus reported.
-    pub(super) fn on_feed(&mut self) -> Result<(), Error> {
-        let fed = self
-            .feed
-            .lane
-            .take()
-            .ok_or_else(|| failed(Cause::Backlog))?;
+    pub(super) fn on_feed(&mut self) -> Result<(), Fatal> {
+        let fed = self.feed.lane.take().ok_or(Fatal::Backlog)?;
         for (view, commitment, record) in fed.records {
             if self
                 .proofs
@@ -201,7 +197,7 @@ where
     /// The target is the strongest durable L-QC at the highest connected ordinal at or above the
     /// queued one. The index keeps L-QCs by their history's ordinal, so choosing reads only the
     /// L-QCs at that ordinal. Their facts and their record are read first when not in memory.
-    pub(super) fn drive_feed(&mut self) -> Result<(), Error> {
+    pub(super) fn drive_feed(&mut self) -> Result<(), Fatal> {
         if self
             .install
             .as_ref()

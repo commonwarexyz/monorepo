@@ -499,7 +499,7 @@ where
             .remove(&job)
             .expect("the dispatched job must still be recorded");
         let _ = self.finish_task(permit).at(&root)?;
-        Err((root, Fatal::VerificationClosed))
+        Err((root, Fatal::Closed))
     }
 
     /// Queues `pending` until worker capacity frees.

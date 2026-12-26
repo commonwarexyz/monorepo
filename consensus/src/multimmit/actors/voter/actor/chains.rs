@@ -4,11 +4,14 @@ use super::{DigestOf, Fatal, VoterTypes, live::Live};
 use crate::{
     Reporter as _,
     multimmit::{
-        actors::voter::{
-            chain_plane,
-            config::chain_validation_parallelism,
-            da_recovery::{self, DaUpdate, ReceiptUpdate},
-            telemetry::metrics::Metrics,
+        actors::{
+            util::Tether,
+            voter::{
+                chain_plane,
+                config::chain_validation_parallelism,
+                da_recovery::{self, DaUpdate, ReceiptUpdate},
+                telemetry::metrics::Metrics,
+            },
         },
         config::{Profile, Role},
         machine::{
@@ -134,6 +137,7 @@ impl<T: VoterTypes> ChainTasks<T> {
     ///
     /// Every validator runs one plane per producer chain, and a producer runs one DA recovery task
     /// for its own chain.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &T::Context,
         profile: &Profile<<T::Hasher as Hasher>::Digest>,
@@ -142,6 +146,7 @@ impl<T: VoterTypes> ChainTasks<T> {
         automaton: &T::Automaton,
         metrics: &Metrics,
         mailbox_size: NonZeroUsize,
+        tether: &Tether,
     ) -> Self {
         let Role::Validator(participant) = profile.role() else {
             return Self::default();
@@ -175,6 +180,7 @@ impl<T: VoterTypes> ChainTasks<T> {
                         latency: metrics.da_recovery_latency.clone(),
                         fallbacks: metrics.da_recovery_fallbacks.clone(),
                         mailbox_size,
+                        tether: tether.clone(),
                     },
                 );
                 Task {
@@ -203,6 +209,7 @@ impl<T: VoterTypes> ChainTasks<T> {
                         invalid: metrics.invalid_blocks.clone(),
                         unavailable: metrics.unavailable_validations.clone(),
                         mailbox_size,
+                        tether: tether.clone(),
                     },
                 )
             })

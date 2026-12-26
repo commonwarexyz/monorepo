@@ -5,7 +5,7 @@
 //! resolver and submits the initial producer wake, returning the [`Live`] voter.
 
 use super::{
-    AtRoot as _, ConfigOf, DigestOf, Failure, Planes, VoterTypes,
+    AtRoot as _, ConfigOf, DigestOf, Failure, Fatal, Planes, VoterTypes,
     app::AppExecutor,
     chains::ChainTasks,
     crypto::CryptoExecutor,
@@ -116,6 +116,7 @@ where
             snapshot_tasks: context.child("driver"),
             flushes,
             hooks: hooks.clone(),
+            tether: config.tether.clone(),
         };
         let (persistence, persistence_mailbox) =
             persistence::Actor::new(driver_context.child("journal"), persistence_config);
@@ -136,14 +137,16 @@ where
             &config.automaton,
             &metrics,
             config.mailbox_size,
+            &config.tether,
         );
         let crypto = CryptoExecutor::new(
             scheme,
             config.critical_strategy,
+            config.tether.clone(),
             driver_context.child("crypto"),
             &metrics,
         );
-        let app = AppExecutor::new(config.automaton, epoch);
+        let app = AppExecutor::new(config.automaton, epoch, config.tether);
         let telemetry = Telemetry::new(metrics, epoch, initial_view, (!recovered).then_some(now));
         let live = Live {
             context: driver_context,
@@ -216,8 +219,9 @@ where
                 break;
             }
             live.persistence.flush().at(live.telemetry.round_span())?;
-            let output = live.persistence.output().recv().await;
-            let output = output.unwrap_or_else(|| live.persistence_closed());
+            let Some(output) = live.persistence.output().recv().await else {
+                return Err((live.round_span(), Fatal::Closed));
+            };
             live.persisted(output)?;
         }
         let span = live.round_span();

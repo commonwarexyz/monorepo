@@ -423,7 +423,14 @@ let _stopped = running.join().await;
 ```
 
 `ready()` waits for startup or recovery to become durable. Use `inspect()` for diagnostics.
-To stop, call `abort()` and wait for `join()`. An aborted root task returns a runtime error.
+To stop, call `abort()` and wait for `join()`. It returns once every task and every job on a compute
+pool has dropped its signing material and storage handles, so the partition can be sealed or
+reopened at once. An aborted engine returns a runtime error.
+
+The task that finds a failure panics with its cause: a failed store, a broken invariant, a crashed
+worker, or an application that rejects a block it built. A task stops quietly when another task,
+the network, or the application is gone, or when the runtime interrupts its storage operation. The
+engine stops with the first actor that ends.
 
 The [multilog example] passes both Marshal and the application to `Reporters::from`. Marshal uses
 `Activity::CertificateRecorded` to decide which bodies the engine can release. Missing a
@@ -446,7 +453,7 @@ and the application's acknowledgements.
 
 The `Mailbox` accepts these reports without blocking consensus. Under pressure it can drop
 placement hints and older proofs. If queued history records exceed their byte budget, Marshal
-stops. Marshal retrieves missing links from other Marshals by commitment.
+panics. Marshal retrieves missing links from other Marshals by commitment.
 
 The correct nodes must therefore report every record of the finalized history between them. A
 node reports a record as soon as it has the leader block that commits to it and that leader's
@@ -459,7 +466,9 @@ until an L-QC proves it.
 #### Stores
 
 One task owns the state. Storage operations, reads, certificate checks, and peer requests run
-as jobs and return events to that task. A failed storage mutation stops the service.
+as jobs and return events to that task. It panics with the cause when a store fails or stored state
+contradicts itself, and stops quietly when an operation is interrupted or the application or the
+resolver is gone.
 
 - **Blocks** indexes complete blocks by `BlockRef`. One segmented log holds blocks staged locally
   or received through subscriptions and broadcast. A separate log handles bulk fetches, so
@@ -1092,8 +1101,9 @@ the transition waits before changing state.
 The journal appends contiguous cursor ranges in order. One sync can cover several ranges.
 Each `Input::Persisted` must match the oldest issued batch's generation, barrier ID, and last
 cursor. Ignore a duplicate of the last acknowledgement or a result from an older generation.
-Any other mismatch is an invariant error. A failed append, sync, checkpoint, or prune stops
-the engine. Discard the failed storage instance.
+Any other mismatch is an invariant error. The persistence actor owns the journal and the
+checkpoints, so it panics with the cause when an append, sync, checkpoint, or prune fails, and the
+engine ends with it. An operation the runtime interrupts stops the actor quietly.
 
 #### What can leave the node
 
@@ -1344,6 +1354,10 @@ Ingress and voter lanes bound items and bytes. Each ingress lane divides its bud
 rotates among peers, network planes, and data chains. Each decode reserves one maximum-size
 frame. Per-plane concurrency is the smallest of the group size, lane item limit, and number
 of full frames the byte budget can hold, with room for at least one.
+
+Between them, the queue from ingress to the voter holds at most one verification batch of
+artifacts, plus one when a proposal brings its parent. Further traffic waits in the lanes, where
+each peer's share bounds its bytes.
 
 Consensus and certificate decodes together use at most the recommended critical worker count
 minus one. Saturation pauses new reads while control messages and completions continue.

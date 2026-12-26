@@ -32,7 +32,8 @@
 //! earlier section is covered once the snapshot is durable. The prune waits until no append is
 //! pending. The voter holds back authority-producing input until its appends drain.
 //!
-//! Any storage error is terminal. The actor reports it once as [`Output::Failed`] and stops.
+//! The actor owns its stores, so it panics with the cause when one of them fails. An operation the
+//! runtime interrupted stops it quietly. Either way the voter sees the output close.
 
 mod actor;
 mod hooks;
@@ -47,7 +48,7 @@ pub(crate) use actor::{Actor, Config};
 pub(crate) use hooks::{Hooks, NoHooks};
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) use mailbox::Flusher;
-pub(crate) use mailbox::{Admission, CheckpointOrigin, Durable, Error, Flushes, Mailbox, Output};
+pub(crate) use mailbox::{Admission, CheckpointOrigin, Closed, Durable, Flushes, Mailbox, Output};
 #[cfg(test)]
 pub(crate) use test_gates::{JournalPoint, TestGates};
 

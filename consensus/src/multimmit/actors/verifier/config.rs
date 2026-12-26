@@ -1,6 +1,9 @@
 //! Verifier actor configuration.
 
-use crate::multimmit::scheme::{Generic, Scheme};
+use crate::multimmit::{
+    actors::util::Tether,
+    scheme::{Generic, Scheme},
+};
 use std::num::NonZeroUsize;
 
 /// Configuration for the verifier actor.
@@ -15,4 +18,6 @@ pub(crate) struct Config<S: Scheme, T, C> {
     pub(crate) critical_strategy: C,
     /// Control mailbox capacity.
     pub(crate) mailbox_size: NonZeroUsize,
+    /// Held by every job the verifier offloads.
+    pub(crate) tether: Tether,
 }

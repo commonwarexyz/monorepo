@@ -3,7 +3,7 @@
 use super::lanes::{Group, LaneId};
 use crate::{
     multimmit::{
-        actors::util::offload,
+        actors::util::{Tether, offload},
         scheme::Scheme,
         types::{Artifact, CodecConfig},
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Decoded, EnvelopeConfig, Plane},
@@ -46,8 +46,6 @@ pub(super) enum IngressOutcome<P, S: Scheme, D: Digest> {
     },
     /// A frame dropped before reaching a lane.
     Invalid { reason: InvalidIngress },
-    /// The decode worker panicked.
-    Panicked,
 }
 
 /// Finds the signing evidence an artifact from a peer still needs, if its scheme can need any.
@@ -74,6 +72,7 @@ pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
     pub(super) receiver: R,
     plane: Plane,
     config: EnvelopeConfig<CodecConfig>,
+    tether: Tether,
     strategy: St,
     evidence: Option<Evidence<R::Name, S, H::Digest>>,
     pub(super) jobs: IngressResults<R::Name, S, H::Digest>,
@@ -93,9 +92,9 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
         receiver: R,
         plane: Plane,
         config: EnvelopeConfig<CodecConfig>,
+        tether: Tether,
         strategy: St,
         capacity: usize,
-        evidence: Option<Evidence<R::Name, S, H::Digest>>,
     ) -> Self {
         Self {
             parked: Parked::new(receiver.capacity()),
@@ -103,12 +102,22 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
             receiver,
             plane,
             config,
+            tether,
             strategy,
-            evidence,
+            evidence: None,
             jobs: Pool::default(),
             closed: false,
             capacity,
         }
+    }
+
+    /// Attaches what `evidence` repairs about each decoded artifact to its group.
+    pub(super) fn with_evidence(
+        mut self,
+        evidence: Option<Evidence<R::Name, S, H::Digest>>,
+    ) -> Self {
+        self.evidence = evidence;
+        self
     }
 
     /// Submits at most one decode job, or returns the next completed one.
@@ -146,10 +155,11 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
                 let received_at = self.context.current();
                 let config = self.config.clone();
                 let plane = self.plane;
+                let tether = self.tether.clone();
                 let strategy = self.strategy.clone();
                 let evidence = self.evidence.clone();
                 self.jobs.push(async move {
-                    let (_, outcome) = offload(strategy, weight, Span::none(), move |_| {
+                    let (_, outcome) = offload(tether, strategy, weight, Span::none(), move |_| {
                         let mut outcome =
                             prepare::<H, S, _>(plane, peer, bytes, &config, received_at);
                         if let (Some(evidence), IngressOutcome::Ready { peer, group, .. }) =
@@ -160,7 +170,7 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
                         outcome
                     })
                     .await;
-                    outcome.unwrap_or(IngressOutcome::Panicked)
+                    outcome
                 });
                 ControlFlow::Continue(())
             },

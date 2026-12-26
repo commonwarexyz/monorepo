@@ -2,14 +2,16 @@
 //! worker failures.
 
 use super::{
-    Actor, CertificateRequest, Config, Mailbox, Message, ResolveRequest, ResolverKey,
-    actor::{CodecCompletion, State, decode_delivery},
+    Actor, CertificateRequest, Config, Mailbox, Message, ResolveRequest, ResolverKey, actor::State,
     mailbox::ControlOverflow,
 };
 use crate::{
     Epochable as _,
     multimmit::{
-        actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
+        actors::{
+            util::Tether,
+            voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
+        },
         machine::{CertificateJob, Generation, Refusal, ResolutionJob, ViewRequirement},
         mocks::{
             Committee, FnDsa, Mock, RecordingBlocker,
@@ -203,12 +205,14 @@ fn resolver_responses_are_prioritized() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
         let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(
@@ -344,6 +348,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                     strategy: Sequential,
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     mailbox_size: NonZeroUsize::new(8).unwrap(),
+                    tether: Tether::default(),
                 },
             );
             let voter_context = context.child("voter");
@@ -356,6 +361,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
             ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
                 &voter_context,
                 &context,
+                NonZeroUsize::new(8).unwrap(),
                 NonZeroUsize::new(8).unwrap(),
             );
             let task = actor.start(voter.into_endpoints().resolutions, network);
@@ -475,12 +481,14 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
                     strategy: strategy.clone(),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     mailbox_size: NonZeroUsize::MIN,
+                    tether: Tether::default(),
                 },
             );
             let voter_context = context.child("voter");
             let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
                 &voter_context,
                 &context,
+                NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
             );
             let task = actor.start(voter.into_endpoints().resolutions, network);
@@ -602,6 +610,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
                 strategy: strategy.clone(),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -614,6 +623,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
         ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, network);
@@ -729,6 +739,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_millis(100)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -741,6 +752,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
         ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
@@ -1096,28 +1108,6 @@ fn control_overflow_resumes_after_backpressure() {
     ));
 }
 
-#[test]
-fn panicked_decode_is_an_invalid_response() {
-    let strategies = [
-        mocks::inline(NonZeroUsize::MIN),
-        Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
-            .expect("compute pool must start"),
-    ];
-    for strategy in strategies {
-        let (response, _verdict) = oneshot::channel();
-        let (_, completion) = futures::executor::block_on(decode_delivery::<_, FnDsa, Digest>(
-            strategy,
-            Span::none(),
-            response,
-            || panic!("malformed proof"),
-        ));
-        assert!(
-            matches!(completion, CodecCompletion::Decoded { proofs: None, .. }),
-            "a panicked decode must complete without proofs"
-        );
-    }
-}
-
 /// Answers a resolver request for `key` with `value`, checking the request.
 fn resolver_value_response(request: impl AsRef<[u8]>, key: ResolverKey, value: Bytes) -> Bytes {
     let mut request = Copying(request.as_ref());
@@ -1187,6 +1177,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
@@ -1199,6 +1190,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
         ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
@@ -1284,12 +1276,14 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
         let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
@@ -1377,6 +1371,7 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
                 strategy: Sequential,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 mailbox_size: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         actor.preflight = Some(check);
@@ -1384,6 +1379,7 @@ fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
         let (voter, mut inbox) = VoterMailbox::<Ed25519PublicKey, _, _>::new(
             &voter_context,
             &context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         actor.start(voter.into_endpoints().resolutions, channel);
