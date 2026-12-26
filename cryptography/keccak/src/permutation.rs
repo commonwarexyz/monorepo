@@ -1,4 +1,4 @@
-use commonware_simd::{ArmV9, Operation, Simd};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C};
 
 /// Number of 64-bit words of a Keccak state.
 pub const WORDS: usize = 25;
@@ -55,6 +55,13 @@ trait Words: Copy {
     /// Returns `a & !b`.
     fn andnot(self, a: Self::Word, b: Self::Word) -> Self::Word;
 
+    // Keep scalar words in their rotated layouts while combining a row.
+    #[inline(always)]
+    fn chi(self, b: &[Self::Word; WORDS], i: usize, j: usize, k: usize) -> Self::Word {
+        let unmasked = self.andnot(b[k], self.align(b[j], adjustment(j, k)));
+        self.xor(b[i], self.align(unmasked, adjustment(k, i)))
+    }
+
     /// Returns `a` rotated left by `N` bits.
     fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word;
 
@@ -99,6 +106,72 @@ impl<S: Simd> Words for Vectors<S> {
     #[inline(always)]
     fn rotate_left<const N: u32>(self, a: S::U64) -> S::U64 {
         self.0.u64_rotate_left::<N>(a)
+    }
+}
+
+/// One or two states use the 64-bit lanes of a 128-bit AVX-512VL register.
+#[derive(Clone, Copy)]
+struct Narrow<S>(S);
+
+impl<S: X86V4C> Words for Narrow<S> {
+    type Word = S::U32x4;
+
+    #[inline(always)]
+    fn constant(self, a: u64) -> Self::Word {
+        self.0
+            .u32x4_load(&[a as u32, (a >> 32) as u32, a as u32, (a >> 32) as u32])
+    }
+
+    #[inline(always)]
+    fn xor(self, a: Self::Word, b: Self::Word) -> Self::Word {
+        self.0.u32x4_xor(a, b)
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: Self::Word, b: Self::Word, c: Self::Word) -> Self::Word {
+        self.0.u32x4_ternary::<0x96>(a, b, c)
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: Self::Word, b: Self::Word) -> Self::Word {
+        self.0.u32x4_ternary::<0x30>(a, b, b)
+    }
+
+    #[inline(always)]
+    fn chi(self, b: &[Self::Word; WORDS], i: usize, j: usize, k: usize) -> Self::Word {
+        self.0.u32x4_ternary::<0xd2>(b[i], b[j], b[k])
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word {
+        self.0.u32x4_rotate_left64::<N>(a)
+    }
+}
+
+#[inline(always)]
+pub(super) fn permute_narrow<S: X86V4C>(
+    simd: S,
+    first: &mut [u64; WORDS],
+    mut second: Option<&mut [u64; WORDS]>,
+) {
+    // Put corresponding words of both states in the same register.
+    let words = Narrow(simd);
+    let mut a = [words.constant(0); WORDS];
+    for (i, vector) in a.iter_mut().enumerate() {
+        let lo = first[i];
+        let hi = second.as_ref().map_or(0, |s| s[i]);
+        *vector = simd.u32x4_load(&[lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
+    }
+    rounds(words, &mut a);
+
+    // Return only the active lanes.
+    for (i, vector) in a.into_iter().enumerate() {
+        let mut v = [0; 4];
+        simd.u32x4_store(vector, &mut v);
+        first[i] = u64::from(v[0]) | u64::from(v[1]) << 32;
+        if let Some(s) = &mut second {
+            s[i] = u64::from(v[2]) | u64::from(v[3]) << 32;
+        }
     }
 }
 
@@ -286,6 +359,22 @@ const fn adjustment(from: usize, to: usize) -> u32 {
     (SHIFT[from] + 64 - SHIFT[to]) % 64
 }
 
+// Chi uses the next two words in the same row. Constant indices allow immediate
+// rotations and keep the compiler from copying the state for a runtime row loop.
+macro_rules! chi_rows {
+    ($i:ident, $j:ident, $k:ident, $body:block) => {
+        chi_rows!($i, $j, $k, $body,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+        );
+    };
+    ($i:ident, $j:ident, $k:ident, $body:block, $($word:literal),*) => { $({
+        const $i: usize = $word;
+        const $j: usize = ($i / 5) * 5 + ($i + 1) % 5;
+        const $k: usize = ($i / 5) * 5 + ($i + 2) % 5;
+        $body
+    })* };
+}
+
 /// One round of `Keccak-f[1600]` (FIPS 202, Section 3.3).
 #[inline(always)]
 fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
@@ -325,15 +414,9 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     );
 
     // Chi updates each row with `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`.
-    for row in (0..WORDS).step_by(5) {
-        for x in 0..5 {
-            let i = row + x;
-            let j = row + (x + 1) % 5;
-            let k = row + (x + 2) % 5;
-            let unmasked = words.andnot(b[k], words.align(b[j], adjustment(j, k)));
-            a[i] = words.xor(b[i], words.align(unmasked, adjustment(k, i)));
-        }
-    }
+    chi_rows!(I, J, K, {
+        a[I] = words.chi(&b, I, J, K);
+    });
 
     // Iota XORs the round constant into word `(0, 0)`.
     a[0] = words.xor(a[0], words.constant(constant));
@@ -356,6 +439,126 @@ fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     for (word, shift) in a.iter_mut().zip(SHIFT) {
         *word = words.align(*word, shift);
     }
+}
+
+/// Keeps the scalar state rotated between blocks. An empty slice requests one
+/// permutation without input for padding or squeezing.
+///
+/// ```text
+/// state ^ first block -> rotate -> rounds -> restore state
+///                                     ^  |
+///                                     |  v
+///                               ^ next rotated block
+/// ```
+#[inline(never)]
+pub(super) fn arm_blocks<S: Neon, const RATE: usize>(
+    simd: S,
+    state: &mut [u64; WORDS],
+    blocks: &[[u8; RATE]],
+) {
+    const { assert!(RATE.is_multiple_of(8) && RATE <= 8 * WORDS) };
+
+    // Combine the first block with the canonical state before rotating the lanes.
+    let mut lanes = *state;
+    let mut blocks = blocks.iter();
+    if let Some(block) = blocks.next() {
+        for (word, bytes) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *word ^= u64::from_le_bytes(*bytes);
+        }
+    }
+    for (word, shift) in lanes.iter_mut().zip(SHIFT) {
+        *word = word.rotate_right(shift);
+    }
+
+    // Each additional block enters the rotated state directly.
+    loop {
+        for &[first, second] in ROUND_CONSTANTS.as_chunks::<2>().0 {
+            arm_round(simd, &mut lanes, first);
+            arm_round(simd, &mut lanes, second);
+        }
+
+        let Some(block) = blocks.next() else {
+            break;
+        };
+        let data = block.as_chunks::<8>().0;
+        macro_rules! absorb {
+            ($($i:literal),*) => { $(
+                if $i < RATE / 8 {
+                    lanes[$i] = simd.xor_rotated_u64::<{ SHIFT[$i] }>(
+                        lanes[$i], u64::from_le_bytes(data[$i]),
+                    );
+                }
+            )* };
+        }
+        absorb!(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24
+        );
+    }
+
+    // Return the canonical state for partial input and output.
+    for (word, shift) in lanes.iter_mut().zip(SHIFT) {
+        *word = word.rotate_left(shift);
+    }
+    *state = lanes;
+}
+
+/// EOR and BIC rotate their second operand to the right. Each rotation
+/// below is an immediate, including the change of layout between lanes.
+#[inline(always)]
+fn arm_round<S: Neon>(simd: S, a: &mut [u64; WORDS], constant: u64) {
+    const fn right(from: usize, to: usize) -> u32 {
+        adjustment(to, from)
+    }
+
+    // Compute two independent parities, then align both to the column's first word.
+    let mut c = [0; 5];
+    macro_rules! parity {
+        ($($x:literal),*) => { $({
+            let top = simd.xor_rotated_u64::<{ right($x + 5, $x) }>(a[$x], a[$x + 5]);
+            let top = simd.xor_rotated_u64::<{ right($x + 10, $x) }>(top, a[$x + 10]);
+            let bottom = simd.xor_rotated_u64::<{ right($x + 20, $x + 15) }>(
+                a[$x + 15], a[$x + 20],
+            );
+            c[$x] = simd.xor_rotated_u64::<{ right($x + 15, $x) }>(top, bottom);
+        })* };
+    }
+    parity!(0, 1, 2, 3, 4);
+
+    // Each correction includes the one-bit left rotation of the next parity.
+    let mut d = c;
+    macro_rules! correct {
+        ($($x:literal),*) => { $({
+            const PREV: usize = ($x + 4) % 5;
+            const NEXT: usize = ($x + 1) % 5;
+            d[$x] = simd.xor_rotated_u64::<{ (right(NEXT, PREV) + 63) % 64 }>(c[PREV], c[NEXT]);
+        })* };
+    }
+    correct!(0, 2, 4, 1, 3);
+
+    // Visit rho and pi in destination row order so chi can reuse each row's registers.
+    let mut b = [0; WORDS];
+    macro_rules! rho_pi {
+        ($($i:literal),*) => { $({
+            const TO: usize = RHO_PI[$i].0;
+            const ROT: u32 = (adjustment($i, TO) + RHO_PI[$i].1) % 64;
+            b[TO] = simd.xor_rotated_u64::<{ right(($i + 4) % 5, $i) }>(
+                a[$i], d[$i % 5],
+            ).rotate_left(ROT);
+        })* };
+    }
+    rho_pi!(
+        0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15, 21
+    );
+
+    // Chi combines words in the orientation of the destination.
+    chi_rows!(I, J, K, {
+        let mask = simd.andnot_rotated_u64::<{ right(J, K) }>(b[K], b[J]);
+        a[I] = simd.xor_rotated_u64::<{ right(K, I) }>(b[I], mask);
+    });
+
+    // Word zero keeps its canonical orientation for iota.
+    a[0] ^= constant;
 }
 
 /// Permutes one state in place.
