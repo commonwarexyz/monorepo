@@ -607,6 +607,34 @@ resolver dependencies directly.
 Any change to a consumed interface that alters its contract is a change to this feature's
 dependencies and must be re-audited against this document.
 
+### 5.4 Seed generation — `glue/fuzz/src/seed_gen.rs`
+
+`glue/fuzz/examples/glue_seed_gen.rs` writes and checks the seeds of every Glue fuzz target through
+`commonware_consensus_fuzz_core::seed_gen`: 24 per target by default, under
+`<out>/<target>/seed-NN`, with `<out>/manifest.txt`. It builds only with `stateful-all`; without
+that feature it exits with the usage code 2.
+
+```text
+cargo run --release -p commonware-glue-fuzz --example glue_seed_gen -- \
+    [--list-targets] [--out <dir>] [--target <name>] [--count <N>] [--strict-count] \
+    [--verify none|decode|execute] [--max-seed-secs <S>] [--json] [--append-manifest]
+```
+
+- `TARGETS` lists every target of §5.2 and `transfers_invariants` once; a test compares it with
+  `glue/fuzz/fuzz_targets/`.
+- A framed seed is a typed input encoded with its own `encode` (`encode_with_slot` on the clogged
+  and multi-epoch targets), its tape keyed by the target name and the seed index. Every field steps
+  through its values: four seeds for each `DatabaseKind`, three for each `SetShape`, every term,
+  restart count, pruning mode, Twins fault lane and probe event kind.
+- A clogged or multi-epoch seed's plan slot is all zero for every twelfth seed, else the first
+  keyed slot whose plans reach the seed's case: clogs or none, a heal at GST or none. The slow
+  plan of a non-empty slot is never empty (§7.7), so no seed has a clog-only or plan-free slot.
+- A rollback seed's tape is the first keyed tape whose `RollbackPlan` reaches the seed's crash and
+  confinement case.
+- The `transfers_invariants` seeds are keyed candidates that `transfers::FuzzInput` decodes,
+  chosen to reach empty and populated accounts and the `Verify`, `Build` and `Bulk` blocks.
+  `glue/fuzz/src/transfers.rs` holds that harness; its fuzz target only wraps `transfers::fuzz`.
+
 ## 6. Adversary model (normative)
 
 Each target has a confined fault model. A1–A4 define the Twins adversary: one compromised identity
