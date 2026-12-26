@@ -184,8 +184,7 @@ pub(crate) mod tests;
 #[derive(Debug, Error)]
 pub enum ExecutionError {
     /// The batch's ancestry no longer supports the read or seal. A competing finalization can
-    /// invalidate the chain. Dropping an unapplied ancestor can also prevent a descendant from
-    /// sealing.
+    /// invalidate the chain.
     #[error("stale execution: batch ancestry is no longer available")]
     Stale,
 

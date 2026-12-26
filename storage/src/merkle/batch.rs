@@ -905,7 +905,6 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
                 parent_peaks: Arc::clone(&self.parent.tip_peaks),
             }),
             tip_peaks,
-            base_size: self.parent.base_size,
             pruning_boundary: base.pruning_boundary(),
             ancestors,
             strategy: self.parent.strategy.clone(),
@@ -1083,10 +1082,6 @@ pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     /// Peak digests of the state after this batch's changes.
     pub(super) tip_peaks: Arc<[D]>,
 
-    /// Number of committed nodes when the batch chain was forked. Inherited unchanged
-    /// by all descendants.
-    pub(crate) base_size: Position<F>,
-
     /// Pruning boundary of the base when this batch was merkleized, or of the [`Mem`] a batch
     /// created from it represents. A child rejects updates to leaves below it.
     pruning_boundary: Location<F>,
@@ -1119,7 +1114,6 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
                 parent_peaks: Arc::clone(&peaks),
             }),
             tip_peaks: peaks,
-            base_size: mem.size(),
             pruning_boundary: mem.pruning_boundary(),
             ancestors: Vec::new(),
             strategy,
@@ -1260,11 +1254,6 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
         UnmerkleizedBatch::new(Arc::clone(self))
     }
 
-    /// Number of nodes in the committed Mem when the batch chain was forked.
-    pub const fn base_size(&self) -> Position<F> {
-        self.base_size
-    }
-
     /// The appended nodes of this batch and its retained ancestors that `mem` has not applied,
     /// in root-to-tip order.
     ///
@@ -1367,17 +1356,16 @@ mod tests {
         let hasher: H = Standard::new(ForwardFold);
         for &n in &[1u64, 2, 10, 100, 199] {
             let reference = build_reference::<F>(&hasher, n);
-            let base = Mem::<F, D>::new();
+            let mut base = Mem::<F, D>::new();
             let mut batch = base.new_batch();
             for i in 0..n {
                 let element = hasher.digest(&i.to_be_bytes());
                 batch = batch.add(&hasher, &element);
             }
             let merkleized = batch.merkleize(&base, &hasher);
-            let mut result = Mem::<F, D>::new();
-            result.apply_batch(&merkleized).unwrap();
+            base.apply_batch(&merkleized).unwrap();
             assert_eq!(
-                mem_root(&result, &hasher),
+                mem_root(&base, &hasher),
                 mem_root(&reference, &hasher),
                 "root mismatch for n={n}"
             );

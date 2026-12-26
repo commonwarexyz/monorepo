@@ -1297,8 +1297,7 @@ async fn build_chain(context: &deterministic::Context, blocks: u64) -> (Block, V
     let mut parent = genesis.clone();
     let mut chain = Vec::with_capacity(blocks as usize);
 
-    // QMDB descendants retain uncommitted ancestry by weak reference after
-    // merkleization, so keep the complete speculative chain alive here.
+    // Each block builds on the speculative batch of the one before.
     let mut speculative = Vec::with_capacity(blocks as usize);
 
     for height in 1..=blocks {

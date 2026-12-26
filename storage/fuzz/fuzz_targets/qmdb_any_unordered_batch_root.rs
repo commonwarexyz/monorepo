@@ -316,7 +316,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 let floor = a.bounds().inactivity_floor;
                 let (b, b_walk) = merkleize(&db, batch, floor, &input.child_plan, &mut model).await;
 
-                // Applying A consumes its last strong reference. B retains only a Weak parent.
+                // Applying A consumes its last strong reference. B keeps A's diff and tip, not A.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
                 let batch = apply_mutations(b.new_batch(), &input.grandchild);
@@ -410,8 +410,12 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 let (c, c_walk) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
 
-                // Applying A consumes its last strong reference. B retains only a Weak parent.
+                // Applying A consumes its last strong reference. B keeps A's diff and tip, not A.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
+
+                // B is never applied. Dropping it must leave C and D unchanged, because each took
+                // what it needs from its parent when it was merkleized.
+                drop(b);
 
                 let batch = apply_mutations(c.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);

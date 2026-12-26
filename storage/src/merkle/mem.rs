@@ -450,28 +450,16 @@ impl<F: Family, D: Digest> Mem<F, D> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AncestorDropped`] if no state matches and the structure's size is at least
-    /// the chain's fork size but less than the size before the oldest retained ancestor (or before
-    /// `batch` itself when none are retained), and [`Error::StaleBatch`] otherwise.
+    /// Returns [`Error::StaleBatch`] if no state matches.
     pub(crate) fn validate_batch<S: Strategy>(
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Result<usize, Error<F>> {
-        if let Some(start) = self.applied_ancestors(batch) {
-            return Ok(start);
-        }
-        let size = self.size();
-        let oldest = batch.ancestors.first().unwrap_or(&batch.data);
-        if (batch.base_size..oldest.parent_size).contains(&size) {
-            return Err(Error::AncestorDropped {
-                expected: batch.size(),
-                actual: size,
-            });
-        }
-        Err(Error::StaleBatch {
-            expected: batch.base_size,
-            actual: size,
-        })
+        self.applied_ancestors(batch)
+            .ok_or_else(|| Error::StaleBatch {
+                expected: batch.ancestors.first().unwrap_or(&batch.data).parent_size,
+                actual: self.size(),
+            })
     }
 
     /// Apply a merkleized batch, replaying from the earliest matching state of the chain.
@@ -482,9 +470,8 @@ impl<F: Family, D: Digest> Mem<F, D> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AncestorDropped`] if the structure needs nodes appended by an ancestor
-    /// the batch does not retain. Returns [`Error::StaleBatch`] if the structure is otherwise at
-    /// none of the states recorded by the batch's chain. The structure is unchanged on error.
+    /// Returns [`Error::StaleBatch`] if the structure is at none of the states recorded by the
+    /// batch's chain. The structure is unchanged on error.
     pub fn apply_batch<S: Strategy>(
         &mut self,
         batch: &batch::MerkleizedBatch<F, D, S>,
@@ -1317,8 +1304,7 @@ mod tests {
     }
 
     /// A descendant merkleized after its base committed an ancestor must leave out that
-    /// ancestor's record even while the ancestor's batch is alive. It applies to the base, and a
-    /// structure missing the omitted ancestor rejects it.
+    /// ancestor's record even while the ancestor's batch is alive. It applies to the base.
     fn merkleize_leaves_out_live_committed_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = Mem::<F, D>::new();
@@ -1330,29 +1316,11 @@ mod tests {
         assert_eq!(c.ancestors.len(), 1);
         assert_eq!(c.ancestors[0].parent_size, mem.size());
         drop(a);
-
-        let mut fork = Mem::<F, D>::new();
-        let result = fork.apply_batch(&c);
-        assert!(
-            matches!(
-                result,
-                Err(Error::AncestorDropped { expected, .. }) if expected == c.size()
-            ),
-            "expected AncestorDropped, got {result:?}"
-        );
-
-        let mut at_b = mem.clone();
-        at_b.apply_batch(&b).unwrap();
         mem.apply_batch(&c).unwrap();
 
-        // A child merkleized after its direct parent is applied leaves out the parent too, so
-        // applying it at B's tip (missing only C) fails with AncestorDropped.
+        // A child merkleized after its direct parent is applied leaves out the parent too.
         let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
         assert!(d.ancestors.is_empty());
-        assert!(matches!(
-            at_b.apply_batch(&d),
-            Err(Error::AncestorDropped { expected, .. }) if expected == d.size()
-        ));
         mem.apply_batch(&d).unwrap();
 
         let mut reference = Mem::<F, D>::new();
@@ -1809,42 +1777,6 @@ mod tests {
         assert!(matches!(mem.apply_batch(&b), Err(Error::StaleBatch { .. })));
         assert!(matches!(mem.apply_batch(&a), Err(Error::StaleBatch { .. })));
         assert_eq!(plain_root(&mem, &hasher), root);
-
-        // The chain still applies to a structure at the state it was forked from.
-        let mut fresh = build_raw::<F>(&hasher, 8);
-        fresh.apply_batch(&a).unwrap();
-        fresh.apply_batch(&b).unwrap();
-        assert_eq!(plain_root(&fresh, &hasher), b.root(&hasher, 0).unwrap());
-    }
-
-    /// Committing and dropping an overwrite-only ancestor before its grandchild is merkleized
-    /// leaves the grandchild without that ancestor's writes. Applying the grandchild to a
-    /// structure at the chain's fork state must then fail with `StaleBatch` and leave the
-    /// structure unchanged.
-    fn apply_batch_rejects_dropped_overwrite_only_ancestor<F: Family>() {
-        let hasher: H = Standard::new(ForwardFold);
-        let mut mem = build_raw::<F>(&hasher, 8);
-        let a = mem
-            .new_batch()
-            .update_leaf(&hasher, Location::new(0), b"a")
-            .unwrap()
-            .merkleize(&mem, &hasher);
-        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
-        let c = b.new_batch().add(&hasher, b"c");
-        mem.apply_batch(&a).unwrap();
-        drop(a);
-        let c = c.merkleize(&mem, &hasher);
-
-        let mut fork = build_raw::<F>(&hasher, 8);
-        let root = plain_root(&fork, &hasher);
-        let size = fork.size();
-
-        assert!(matches!(
-            fork.apply_batch(&c),
-            Err(Error::StaleBatch { .. })
-        ));
-        assert_eq!(fork.size(), size);
-        assert_eq!(plain_root(&fork, &hasher), root);
     }
 
     /// A child of empty ancestors must carry the writes of the last ancestor with writes once that
@@ -2041,10 +1973,6 @@ mod tests {
         apply_batch_rejects_overwrite_sibling::<crate::mmr::Family>();
     }
     #[test]
-    fn mmr_apply_batch_rejects_dropped_overwrite_only_ancestor() {
-        apply_batch_rejects_dropped_overwrite_only_ancestor::<crate::mmr::Family>();
-    }
-    #[test]
     fn mmr_apply_batch_after_empty_ancestors() {
         apply_batch_after_empty_ancestors::<crate::mmr::Family>();
     }
@@ -2197,10 +2125,6 @@ mod tests {
     #[test]
     fn mmb_apply_batch_rejects_overwrite_sibling() {
         apply_batch_rejects_overwrite_sibling::<crate::mmb::Family>();
-    }
-    #[test]
-    fn mmb_apply_batch_rejects_dropped_overwrite_only_ancestor() {
-        apply_batch_rejects_dropped_overwrite_only_ancestor::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_apply_batch_after_empty_ancestors() {

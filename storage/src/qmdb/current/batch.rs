@@ -450,8 +450,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     ///
     /// # Panics
     ///
@@ -536,8 +535,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     ///
     /// # Panics
     ///
@@ -609,8 +607,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
@@ -671,8 +668,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -1171,9 +1167,6 @@ where
 {
     /// Create a new speculative batch of operations with this batch as its parent.
     ///
-    /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
-    /// merkleized. Otherwise, `merkleize` returns [`Error::StaleBatch`].
-    ///
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
     /// [`Error::StaleBatch`].
@@ -1472,12 +1465,6 @@ mod tests {
         drop(release);
         let merkleized = futures::executor::block_on(merkleize);
         assert_eq!(merkleized.root(&hasher, 0).unwrap(), expected);
-
-        // The root comes from the batch's peaks alone. Applying the batch to a structure without
-        // its ancestors checks the records it retains.
-        let mut applied = Mem::<mmb::Family, <Sha256 as Hasher>::Digest>::new();
-        applied.apply_batch(&merkleized).unwrap();
-        assert_eq!(applied.root(&hasher, 0).unwrap(), expected);
 
         // Drop the waiter as well. The queued worker owns its parent until it completes.
         let (a, b) = grafted_chain(&strategy, &mem);

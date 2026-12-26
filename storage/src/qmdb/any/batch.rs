@@ -44,12 +44,7 @@ use core::{
         Range,
     },
 };
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    iter, mem,
-    sync::{Arc, Weak},
-};
+use std::{borrow::Cow, collections::BTreeMap, iter, mem, sync::Arc};
 use tracing::debug;
 
 type DiffVec<K, F> = Vec<(K, DiffEntry<F>)>;
@@ -591,14 +586,11 @@ pub struct MerkleizedBatch<F: Family, H: Hasher, U: update::Update, S: Strategy>
     /// Sorted by key with no duplicates; queried via `lookup_sorted` (binary search).
     pub(crate) diff: Arc<DiffVec<U::Key, F>>,
 
-    /// The parent batch in the chain, if any.
-    parent: Option<Weak<Self>>,
-
     /// Total active keys after this batch.
     pub(crate) total_active_keys: usize,
 
     /// Arc refs to the diffs of the ancestors the database had not applied when this batch was
-    /// merkleized, collected during `finish()`. Reads consult them (see `read_diffs`), and
+    /// merkleized, taken from its parent at that time. Reads consult them (see `read_diffs`), and
     /// `apply_batch` applies the ones still unapplied. 1:1 with `bounds.ancestors` (same length,
     /// same ordering).
     pub(crate) ancestor_diffs: Vec<Arc<DiffVec<U::Key, F>>>,
@@ -612,16 +604,12 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> Clone for MerkleizedB
         Self {
             journal_batch: Arc::clone(&self.journal_batch),
             diff: Arc::clone(&self.diff),
-            parent: self.parent.clone(),
             total_active_keys: self.total_active_keys,
             ancestor_diffs: self.ancestor_diffs.clone(),
             bounds: self.bounds.clone(),
         }
     }
 }
-
-/// Strong ref to an ancestor [`MerkleizedBatch`] collected during merkleize.
-type AncestorBatch<F, H, U, S> = Arc<MerkleizedBatch<F, H, U, S>>;
 
 /// Result of merkleizing a batch.
 type MerkleizeResult<F, H, U, S> = Result<Arc<MerkleizedBatch<F, H, U, S>>, crate::qmdb::Error<F>>;
@@ -640,12 +628,12 @@ where
     Operation<F, U>: Codec,
 {
     journal_batch: authenticated::UnmerkleizedBatch<F, H, Operation<F, U>, S>,
-    parent: Option<Weak<MerkleizedBatch<F, H, U, S>>>,
-    ancestors: Vec<AncestorBatch<F, H, U, S>>,
-    /// The parent's diff when it is not empty and the database is at the parent's tip. The key
-    /// index then holds exactly these locations for the keys the parent changed. The merkleized
-    /// batch does not retain it.
-    applied_parent: Option<Arc<DiffVec<U::Key, F>>>,
+    /// The parent batch, or `None` for a batch created from the database.
+    parent: Option<Arc<MerkleizedBatch<F, H, U, S>>>,
+    /// The diffs of the ancestors the database had not applied, newest first.
+    ancestor_diffs: Vec<Arc<DiffVec<U::Key, F>>>,
+    /// The tips of those ancestors, in the same order.
+    ancestors: Vec<Commitment<F, H::Digest>>,
     base_state: Commitment<F, H::Digest>,
     db_state: Commitment<F, H::Digest>,
     base_inactivity_floor_loc: Location<F>,
@@ -683,14 +671,14 @@ where
 type PrepareResult<'a, F, E, C, I, H, U, const N: usize, S> =
     Result<Prepared<'a, F, E, C, I, H, U, N, S>, crate::qmdb::Error<F>>;
 
-/// Look up a key in the ancestor chain (immediate parent first).
-fn resolve_in_ancestors<'a, F: Family, H: Hasher, U: update::Update, S: Strategy>(
-    ancestors: &'a [Arc<MerkleizedBatch<F, H, U, S>>],
-    key: &U::Key,
+/// Look up a key in the ancestors' diffs (immediate parent first).
+fn resolve_in_ancestors<'a, F: Family, K: Ord>(
+    ancestors: &'a [Arc<DiffVec<K, F>>],
+    key: &K,
 ) -> Option<&'a DiffEntry<F>> {
-    for batch in ancestors {
+    for diff in ancestors {
         // A floor scan can be disjoint from an entire pending batch.
-        let diff = batch.diff.as_slice();
+        let diff = diff.as_slice();
         if let [first, .., last] = diff
             && (key < &first.0 || key > &last.0)
         {
@@ -705,11 +693,7 @@ fn resolve_in_ancestors<'a, F: Family, H: Hasher, U: update::Update, S: Strategy
 
 /// A database candidate is live unless a nearer diff shadows it. An ancestor
 /// candidate must be the newest write of its key.
-fn is_live<F: Family, H: Hasher, U: update::Update, S: Strategy>(
-    ancestors: &[AncestorBatch<F, H, U, S>],
-    loc: Location<F>,
-    key: &U::Key,
-) -> bool {
+fn is_live<F: Family, K: Ord>(ancestors: &[Arc<DiffVec<K, F>>], loc: Location<F>, key: &K) -> bool {
     resolve_in_ancestors(ancestors, key).is_none_or(|entry| entry.loc() == Some(loc))
 }
 
@@ -857,34 +841,6 @@ where
     (results, pending)
 }
 
-/// Resolve `loc` to an op within the in-memory ancestor region
-/// `[db_size, ancestors[0].journal_batch.size())`, walked parent-first.
-///
-/// # Panics
-///
-/// Panics if `loc` cannot be located in the chain: either it falls outside the region (including
-/// when `ancestors` is empty), or the ancestor spans are non-contiguous (a bookkeeping invariant
-/// violation).
-fn read_op_from_ancestors<F: Family, H: Hasher, U: update::Update, S: Strategy>(
-    ancestors: &[Arc<MerkleizedBatch<F, H, U, S>>],
-    loc: u64,
-    db_size: u64,
-) -> &Operation<F, U> {
-    // ancestors is ordered parent-first: [parent, grandparent, ...].
-    // Each batch's items span [next_batch.size(), this_batch.size()).
-    // The last ancestor's base is db_size.
-    for (i, batch) in ancestors.iter().enumerate() {
-        let batch_base = ancestors
-            .get(i + 1)
-            .map_or(db_size, |b| b.journal_batch.size());
-        let batch_end = batch.journal_batch.size();
-        if loc >= batch_base && loc < batch_end {
-            return &batch.journal_batch.items()[(loc - batch_base) as usize];
-        }
-    }
-    unreachable!("location {loc} not found in ancestor chain (db_size={db_size})")
-}
-
 /// Read helpers on [`Merkleizer`].
 ///
 /// # Operation-location model
@@ -906,7 +862,7 @@ fn read_op_from_ancestors<F: Family, H: Hasher, U: update::Update, S: Strategy>(
 /// Callers must pass locations in the regions a method serves. `peek_uncommitted` serves the
 /// ancestor and batch regions. `read_ops` and `read_live` serve the database and ancestor regions
 /// and require strictly ascending locations. Passing any other location may panic (via `batch_ops`
-/// indexing or the ancestor-chain walk) or make the `reader` return an error. In-memory locations
+/// indexing or the parent's chunk lookup) or make the `reader` return an error. In-memory locations
 /// resolve synchronously, and only database locations await the `reader`.
 impl<F: Family, H, U, S: Strategy> Merkleizer<F, H, U, S>
 where
@@ -923,7 +879,16 @@ where
         if loc >= self.base_state.size {
             return &batch_ops[(*loc - *self.base_state.size) as usize];
         }
-        read_op_from_ancestors(&self.ancestors, *loc, *self.db_state.size)
+        self.ancestor_op(loc)
+    }
+
+    /// The operation at `loc` in the ancestor region. The parent holds the operations of every
+    /// ancestor the database had not applied when this batch's merkleization began.
+    fn ancestor_op(&self, loc: Location<F>) -> &Operation<F, U> {
+        self.parent
+            .as_ref()
+            .expect("an ancestor location requires a parent")
+            .op_at(loc)
     }
 
     /// Read operations at strictly ascending locations in the database and ancestor regions.
@@ -944,9 +909,7 @@ where
 
         // The remaining locations lie in the ancestors and resolve in memory. Appending their
         // operations keeps the result in input order.
-        ops.extend(in_memory.iter().map(|loc| {
-            read_op_from_ancestors(&self.ancestors, **loc, *self.db_state.size).clone()
-        }));
+        ops.extend(in_memory.iter().map(|loc| self.ancestor_op(*loc).clone()));
         Ok(ops)
     }
 
@@ -969,7 +932,8 @@ where
             let Operation::Update(update) = op else {
                 unreachable!("location does not reference update operation. loc={loc}");
             };
-            (loc >= size || is_live(&self.ancestors, loc, update.key())).then_some((update, loc))
+            (loc >= size || is_live(&self.ancestor_diffs, loc, update.key()))
+                .then_some((update, loc))
         });
         Ok(live)
     }
@@ -1055,10 +1019,10 @@ where
     ///     skip on disk    replace on apply
     /// ```
     fn superseded_at(&self, key: &U::Key) -> Option<Location<F>> {
-        self.ancestors
+        self.ancestor_diffs
             .iter()
             .rev()
-            .find_map(|a| lookup_sorted(&a.diff, key))
+            .find_map(|diff| lookup_sorted(diff, key))
             .and_then(DiffEntry::parent_loc)
     }
 
@@ -1118,7 +1082,16 @@ where
         // Extra slack (*3/2) avoids re-allocations when index collisions cause more than one
         // location per key.
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
-        if self.ancestors.is_empty() && self.applied_parent.is_none() {
+
+        // A parent with no unapplied batch in its chain is the database's own state, so the key
+        // index holds exactly its diff's locations for the keys it changed. An empty diff resolves
+        // no key, so the index answers alone.
+        let applied_parent = self
+            .parent
+            .as_ref()
+            .filter(|parent| self.ancestor_diffs.is_empty() && !parent.diff.is_empty())
+            .map(|parent| parent.diff.as_slice());
+        if self.ancestor_diffs.is_empty() && applied_parent.is_none() {
             db.index
                 .get_many(mutations.keys(), |_, loc| locations.push(*loc));
         } else {
@@ -1126,10 +1099,10 @@ where
             // leave out of its own, probed together below.
             let mut probes = Vec::with_capacity(mutations.len());
             let mut ancestors = DiffCursors::new(
-                self.ancestors
+                self.ancestor_diffs
                     .iter()
-                    .map(|a| a.diff.as_slice())
-                    .chain(self.applied_parent.as_ref().map(|diff| diff.as_slice())),
+                    .map(|diff| diff.as_slice())
+                    .chain(applied_parent),
             );
             for (key, value) in mutations {
                 match ancestors.resolve(key) {
@@ -1138,7 +1111,7 @@ where
                     // parent's are in the index, where an ordered create finds the collision
                     // siblings that may precede the key.
                     Some(DiffEntry::Deleted { .. }) => {
-                        if U::SIBLINGS && value.is_some() && self.applied_parent.is_some() {
+                        if U::SIBLINGS && value.is_some() && applied_parent.is_some() {
                             probes.push((key, None));
                         }
                     }
@@ -1236,7 +1209,7 @@ where
         let ancestors: &[_] = if T::INCLUDES_ANCESTORS {
             &[]
         } else {
-            &self.ancestors
+            &self.ancestor_diffs
         };
 
         // Keep every immediate parent location, including in-memory updates.
@@ -1447,15 +1420,11 @@ where
             diff = job.await;
         }
 
-        let ancestor_diffs: Vec<_> = self.ancestors.iter().map(|a| Arc::clone(&a.diff)).collect();
-        let ancestors: Vec<_> = self.ancestors.iter().map(|a| a.commitment()).collect();
-
         let batch = Arc::new(MerkleizedBatch {
             journal_batch: journal,
             diff: Arc::new(diff),
-            parent: self.parent,
             total_active_keys: total_active_keys as usize,
-            ancestor_diffs,
+            ancestor_diffs: self.ancestor_diffs,
             bounds: chain::Bounds {
                 base: self.base_state,
                 db: self.db_state,
@@ -1463,25 +1432,22 @@ where
                     size: commit_loc + 1,
                     root,
                 },
-                ancestors,
+                ancestors: self.ancestors,
                 inactivity_floor: floor,
             },
         });
 
         // Reads take each retained diff entry's value from the operation chunks the journal batch
-        // collected when it was merkleized above (see [`MerkleizedBatch::update_at`]). The
-        // ancestors whose diffs this batch retains stayed alive in `self.ancestors` across that
-        // collection, so the chunks reach back at least to the oldest of them.
-        if let Some(oldest) = self.ancestors.last() {
-            let (base, _) = batch
-                .chunks()
-                .last()
-                .expect("a batch retains its own operations");
-            assert!(
-                base <= *oldest.bounds.base.size,
-                "retained diffs must have retained operations"
-            );
-        }
+        // holds (see [`MerkleizedBatch::update_at`]). It holds one chunk per retained diff, and the
+        // oldest of them builds on the database's state, so the chunks must start there.
+        let (base, _) = batch
+            .chunks()
+            .last()
+            .expect("a batch retains its own operations");
+        assert_eq!(
+            base, *batch.bounds.db.size,
+            "retained diffs must pair with retained operations"
+        );
         Ok(batch)
     }
 }
@@ -1739,8 +1705,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain
-    /// or an unapplied ancestor was dropped.
+    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     ///
     /// # Panics
     ///
@@ -1925,8 +1890,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain
-    /// or an unapplied ancestor was dropped.
+    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     ///
     /// # Panics
     ///
@@ -2028,32 +1992,39 @@ where
     {
         let base_state = self.base.base_state();
         let db_state = db.commitment();
-        let parent = self.base.parent();
+        let parent = match self.base {
+            Base::Db(_) => None,
+            Base::Child(parent) => Some(parent),
+        };
         let (db, ancestors) = chain::merkleizable(
             db,
             db_state,
             base_state,
-            parent.map(|parent| (parent, &parent.bounds)),
-            |parent| parent.ancestors(),
+            parent.as_ref().map(|parent| &parent.bounds),
         )?;
+
+        // The parent retains the diff of each ancestor the database had not applied when it was
+        // merkleized, newest first, so this batch's retained diffs are the parent's own and the
+        // first of those.
+        let ancestor_diffs = parent.as_ref().map_or_else(Vec::new, |parent| {
+            iter::once(&parent.diff)
+                .chain(&parent.ancestor_diffs)
+                .take(ancestors.len())
+                .cloned()
+                .collect()
+        });
 
         // A batch built on the database merkleizes only against the database at that state, so the
         // database's floor and active keys are the ones the batch builds on.
-        let (base_inactivity_floor_loc, base_active_keys) = parent.map_or_else(
+        let (base_inactivity_floor_loc, base_active_keys) = parent.as_ref().map_or_else(
             || (db.inactivity_floor_loc, db.active_keys),
             |parent| (parent.bounds.inactivity_floor, parent.total_active_keys),
         );
-
-        // A parent with no unapplied batch in its chain is the database's own state. An empty diff
-        // resolves no key, so the index answers alone.
-        let applied_parent = parent
-            .filter(|parent| ancestors.is_empty() && !parent.diff.is_empty())
-            .map(|parent| Arc::clone(&parent.diff));
         let merkleizer = Merkleizer {
             journal_batch: self.journal_batch,
-            parent: parent.map(Arc::downgrade),
+            parent,
+            ancestor_diffs,
             ancestors,
-            applied_parent,
             base_state,
             db_state,
             base_inactivity_floor_loc,
@@ -2307,8 +2278,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain
-    /// or an unapplied ancestor was dropped.
+    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     pub async fn merkleize<E, C, I, const N: usize>(
         self,
         db: &Db<F, E, C, I, H, update::Unordered<K, V>, S, N>,
@@ -2451,8 +2421,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain
-    /// or an unapplied ancestor was dropped.
+    /// Returns [`crate::qmdb::Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     pub async fn merkleize<E, C, I, const N: usize>(
         self,
         db: &Db<F, E, C, I, H, update::Ordered<K, V>, S, N>,
@@ -2684,17 +2653,26 @@ where
                 .prev
                 .extend(updated.iter().map(|(key, ..)| (key.clone(), None)));
 
-            let mut shadow = Shadow::new(m.ancestors.iter().map(|a| a.diff.as_slice()));
-            for batch in &m.ancestors {
+            // The parent holds the operations of each ancestor whose diff this batch retains, one
+            // chunk per diff in the same order.
+            let chunks = m
+                .parent
+                .iter()
+                .flat_map(|parent| parent.chunks())
+                .take(m.ancestor_diffs.len());
+            let mut shadow = Shadow::new(m.ancestor_diffs.iter().map(|diff| diff.as_slice()));
+            for (diff, (base, items)) in zip_eq(&m.ancestor_diffs, chunks) {
                 let (mut ui, mut ci, mut di) = (0, 0, 0);
-                for (key, loc) in shadow.updates(&batch.diff) {
+                for (key, loc) in shadow.updates(diff) {
                     if sorted_contains_by(&updated, &mut ui, key, |(k, ..)| k)
                         || sorted_contains_by(&created, &mut ci, key, |(k, ..)| k)
                         || sorted_contains_by(&deleted, &mut di, key, |(k, _)| k)
                     {
                         continue;
                     }
-                    let data = batch.update_at(loc);
+                    let Operation::Update(data) = &items[(*loc - base) as usize] else {
+                        unreachable!("an active diff entry must reference an update");
+                    };
                     neighbors.next.push(data.key.clone());
                     neighbors.next.push(data.next_key.clone());
                     neighbors
@@ -2866,8 +2844,8 @@ where
         let mut shadow = Shadow {
             seen: Some(written),
         };
-        for batch in &self.ancestors {
-            for (key, loc) in shadow.updates(&batch.diff) {
+        for diff in &self.ancestor_diffs {
+            for (key, loc) in shadow.updates(diff) {
                 neighbors.prev.push((key.clone(), Some(Prev::Memory(loc))));
             }
         }
@@ -2981,48 +2959,45 @@ where
 
     /// Find a cyclic neighbor in the diffs `read_diffs` yields, if one owns the query's span.
     fn find_cyclic_neighbor<const NEXT: bool>(&self, key: &K, db_size: Location<F>) -> Option<&K> {
-        // Diffs and their operation chunks are both visited newest first, so one cursor over the
-        // chunks serves every diff.
-        let mut chunks = self.chunks();
-        let find = |diff: &DiffSlice<K, F>| {
-            let end = diff.partition_point(|(candidate, _)| {
-                if NEXT {
-                    candidate <= key
-                } else {
-                    candidate < key
-                }
-            });
-
-            // Search below the query first, wrapping only when that side has no active entry.
-            // An earlier key cannot own the span past a later active key in this layer.
-            let loc = diff[..end]
-                .iter()
-                .rev()
-                .chain(diff[end..].iter().rev())
-                .find_map(|(_, entry)| entry.loc())?;
-
-            // Each diff's locations fall in its own chunk. A diff with no active entry returns
-            // before advancing the cursor, so skip ahead to the chunk holding this location.
-            let (base, items) = chunks
-                .find(|(base, _)| *loc >= *base)
-                .expect("retained diff must have retained operations");
-            let Operation::Update(data) = &items[(*loc - base) as usize] else {
-                unreachable!("an active diff entry must reference an update");
-            };
-
-            // Successor queries use [start, end). Predecessor queries use (start, end].
-            // Match the cyclic owner before the public methods suppress linear wraparound.
-            let bounds = if NEXT {
-                (Included(&data.key), Excluded(&data.next_key))
-            } else {
-                (Excluded(&data.key), Included(&data.next_key))
-            };
-            contains_cyclic(bounds, key).then_some(if NEXT { &data.next_key } else { &data.key })
-        };
-
         // Membership changes emit affected predecessors and created keys, so the newest
-        // matching layer owns the query's span in the final batch view.
-        self.read_diffs(db_size).find_map(find)
+        // matching layer owns the query's span in the final batch view. Each diff's locations
+        // fall in the chunk paired with it.
+        self.read_diffs(db_size)
+            .zip(self.chunks())
+            .find_map(|(diff, (base, items))| {
+                let end = diff.partition_point(|(candidate, _)| {
+                    if NEXT {
+                        candidate <= key
+                    } else {
+                        candidate < key
+                    }
+                });
+
+                // Search below the query first, wrapping only when that side has no active entry.
+                // An earlier key cannot own the span past a later active key in this layer.
+                let loc = diff[..end]
+                    .iter()
+                    .rev()
+                    .chain(diff[end..].iter().rev())
+                    .find_map(|(_, entry)| entry.loc())?;
+
+                let Operation::Update(data) = &items[(*loc - base) as usize] else {
+                    unreachable!("an active diff entry must reference an update");
+                };
+
+                // Successor queries use [start, end). Predecessor queries use (start, end].
+                // Match the cyclic owner before the public methods suppress linear wraparound.
+                let bounds = if NEXT {
+                    (Included(&data.key), Excluded(&data.next_key))
+                } else {
+                    (Excluded(&data.key), Included(&data.next_key))
+                };
+                contains_cyclic(bounds, key).then_some(if NEXT {
+                    &data.next_key
+                } else {
+                    &data.key
+                })
+            })
     }
 }
 
@@ -3070,8 +3045,11 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     }
 
     /// The operation chunks this batch holds, newest first, each with the location of its first
-    /// operation: this batch's own operations, then its ancestors'. The ancestors' chunks can
-    /// include those of applied ancestors beyond the retained ones.
+    /// operation: this batch's own operations, then its retained ancestors'.
+    ///
+    /// Every merkleized batch appends a commit, so each retained diff has a chunk, and the chunks
+    /// pair one for one with the diffs [`read_diffs`](Self::read_diffs) yields. The chunks can
+    /// outnumber those diffs once the database applies an ancestor.
     fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, U>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())
@@ -3088,20 +3066,20 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     /// The batch retains the operations of every ancestor whose diff it retains, so the update
     /// stays readable after its ancestor batch is dropped.
     fn update_at(&self, loc: Location<F>) -> &U {
-        let (base, items) = self
-            .chunks()
-            .find(|(base, _)| *loc >= *base)
-            .expect("retained diff must have retained operations");
-        let Operation::Update(update) = &items[(*loc - base) as usize] else {
+        let Operation::Update(update) = self.op_at(loc) else {
             unreachable!("an active diff entry must reference an update");
         };
         update
     }
 
-    /// Iterate over reachable ancestor batches (parent first, then grandparent, etc.). Stops at
-    /// the first dropped ancestor.
-    pub(crate) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, H, U, S> {
-        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
+    /// The operation at `loc`, which must lie in an operation chunk this batch holds (see
+    /// [`chunks`](Self::chunks)).
+    fn op_at(&self, loc: Location<F>) -> &Operation<F, U> {
+        let (base, items) = self
+            .chunks()
+            .find(|(base, _)| *loc >= *base)
+            .expect("location must lie in a held operation chunk");
+        &items[(*loc - base) as usize]
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -3115,9 +3093,6 @@ where
     Operation<F, U>: Codec,
 {
     /// Create a new speculative batch of operations with this batch as its parent.
-    ///
-    /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
-    /// merkleized. Otherwise, `merkleize` returns [`crate::qmdb::Error::StaleBatch`].
     ///
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`crate::qmdb::Error::StaleRead`], and merkleizing it
@@ -3319,7 +3294,6 @@ where
         Arc::new(MerkleizedBatch {
             journal_batch: self.log.to_merkleized_batch(),
             diff: Arc::new(Vec::new()),
-            parent: None,
             total_active_keys: self.active_keys,
             ancestor_diffs: Vec::new(),
             bounds: chain::Bounds::from_db(self.commitment(), self.inactivity_floor_loc),
@@ -6498,6 +6472,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let child = c.new_batch();
+            let held_root = c.new_batch().merkleize(&db).await.unwrap().root();
             drop(a);
             drop(b);
 
@@ -6525,21 +6500,17 @@ pub(crate) mod tests {
             assert_eq!(child.get_many(&keys, &db).await.unwrap(), expected);
 
             // Staging and expansion also read the retained diffs and operations. Merkleizing
-            // returns `StaleBatch` until the dropped ancestors are applied, because it reaches
-            // ancestors through weak links, which fail once their handles are dropped.
+            // takes the dropped ancestors from the parent, so a child reaches the root computed
+            // while every handle was held.
             let (staged, values) = child.stage(&keys, &db).await.unwrap();
             assert_eq!(values, expected);
             let (staged, _, values) = staged.expand(&keys, &db).await.unwrap();
             assert_eq!(values, expected);
             let slots = vec![Slot::Keep; staged.len()];
-            assert!(matches!(
-                staged.merkleize(slots, vec![], &db).await,
-                Err(crate::qmdb::Error::StaleBatch)
-            ));
-            assert!(matches!(
-                c.new_batch().merkleize(&db).await,
-                Err(crate::qmdb::Error::StaleBatch)
-            ));
+            let staged = staged.merkleize(slots, vec![], &db).await.unwrap();
+            assert_eq!(staged.root(), held_root);
+            let plain = c.new_batch().merkleize(&db).await.unwrap();
+            assert_eq!(plain.root(), held_root);
             let child = c.new_batch();
 
             // Applying the chain lands the same values the reads reported.
@@ -6782,7 +6753,7 @@ pub(crate) mod tests {
 
                             // A clone replaces the fourth batch, so the fifth is built on the
                             // clone. The clone shares the original's diff and operations and
-                            // keeps its link to the third batch.
+                            // the ones it retains from the third batch.
                             if cloned && n == 4 {
                                 held.push(Arc::new((*batch).clone()));
                             } else {
@@ -6791,16 +6762,13 @@ pub(crate) mod tests {
                         }
                         let leaf = held.pop().unwrap();
 
-                        // The leaf retains the diff of each batch the database had not applied,
-                        // which leaves out the batch from `to_batch`. An applied oldest batch's
-                        // operations stay retained without its diff.
+                        // The leaf retains the diff and the operations of each batch the
+                        // database had not applied, which leaves out the batch from `to_batch`
+                        // and an applied oldest batch.
                         let diffs = leaf.ancestor_diffs.len();
                         let chunks = leaf.journal_batch.ancestor_items.len();
                         assert_eq!(diffs, leaf.bounds.ancestors.len());
-                        match oldest {
-                            Oldest::Pending => assert_eq!(chunks, diffs),
-                            Oldest::Detached | Oldest::Applied => assert_eq!(chunks, diffs + 1),
-                        }
+                        assert_eq!(chunks, diffs);
 
                         // Reads stay exact with every handle held, after the held handles are
                         // dropped, and after the leaf is applied.
@@ -9968,9 +9936,9 @@ pub(crate) mod tests {
     );
 
     /// Staging a key through a dropped, unapplied grandparent reads it from the grandparent's diff,
-    /// and the parent retains that diff with the grandparent's operations. Merkleizing a child of
-    /// the parent returns `StaleBatch` until the database applies the grandparent. Applying the
-    /// parent applies both, and expanding the key then reads it from the database. Both slots must
+    /// and the parent retains that diff with the grandparent's operations. A child of the parent
+    /// merkleizes to the root it reaches while the grandparent is held. Applying the parent
+    /// applies both, and expanding the key then reads it from the database. Both slots must
     /// resolve to the grandparent's location, writing the key through both slots must merkleize to
     /// the same root as writing it twice, and the later write must win.
     macro_rules! staged_expand_after_applying_dropped_grandparent {
@@ -10016,16 +9984,25 @@ pub(crate) mod tests {
                         .unwrap();
 
                     // Drop the unapplied grandparent and stage the key through its retained diff.
+                    let held_root = parent
+                        .new_batch()
+                        .merkleize_with(&db, &mut Hold)
+                        .await
+                        .unwrap()
+                        .root();
                     drop(grandparent);
                     let (staged, values) = parent.new_batch().stage(&[&key], &db).await.unwrap();
                     assert_eq!(values, vec![Some(v(11))]);
                     assert_eq!(staged.resolved_locs(), [Some(grandparent_loc)]);
-                    assert!(
-                        matches!(
-                            parent.new_batch().merkleize_with(&db, &mut Hold).await,
-                            Err(crate::qmdb::Error::StaleBatch)
-                        ),
-                        "a child must not merkleize while a dropped ancestor is unapplied"
+                    let child = parent
+                        .new_batch()
+                        .merkleize_with(&db, &mut Hold)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        child.root(),
+                        held_root,
+                        "a child must merkleize the same while a dropped ancestor is unapplied"
                     );
 
                     // Apply the parent along with the grandparent from its retained diff, and
@@ -10509,11 +10486,11 @@ pub(crate) mod tests {
                                 }
                             }
 
-                            // Drop applied handles, except the one the next batch builds on.
+                            // Drop every handle but the one the next batch builds on.
                             if rng.random_bool(0.3) {
-                                let dropped = applied.min(held.len() - 1);
+                                let dropped = held.len() - 1;
                                 held.drain(..dropped);
-                                applied -= dropped;
+                                applied = applied.saturating_sub(dropped);
                             }
                         }
                         db.destroy().await.unwrap();

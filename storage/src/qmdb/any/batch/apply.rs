@@ -182,7 +182,10 @@ where
         &self,
         batch: &MerkleizedBatch<F, H, U, S>,
     ) -> Result<(), crate::qmdb::Error<F>> {
-        batch.bounds.validate_apply_to(self.commitment())
+        batch
+            .bounds
+            .validate_apply_to(self.commitment())
+            .map(|_| ())
     }
 
     /// Apply a batch to the database.
@@ -215,7 +218,7 @@ where
     {
         let _timer = self.metrics.apply_batch_timer();
         self.metrics.apply_batch_calls.inc();
-        self.validate_batch(&batch)?;
+        let pending = batch.bounds.validate_apply_to(self.commitment())?;
         let db_size = *self.log.size();
 
         // The journal append and the in-memory index application touch disjoint state (the log vs
@@ -229,10 +232,6 @@ where
         let mut bitmap = self.bitmap;
 
         // Size the job by the entries that still need to be published.
-        let pending = batch
-            .bounds
-            .ancestors
-            .partition_point(|state| state.size > db_size);
         let work_hint = batch.diff.len()
             + batch.ancestor_diffs[..pending]
                 .iter()

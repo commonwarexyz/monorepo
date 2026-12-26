@@ -384,22 +384,11 @@ pub enum Error<F: Family> {
 
     /// The structure is at none of the states recorded by the batch's chain, so applying the
     /// batch would combine it with a different history.
-    #[error("stale batch: no matching chain state (size {actual}, fork size {expected})")]
+    #[error("stale batch: no matching chain state (size {actual}, earliest size {expected})")]
     StaleBatch {
-        /// The base size when the batch chain was forked.
+        /// The size of the earliest state the batch applies at.
         expected: Position<F>,
         /// The current structure size.
-        actual: Position<F>,
-    },
-
-    /// The structure needs changes from an ancestor that this batch does not retain (for example,
-    /// because the base had already applied that ancestor when the batch was merkleized). Apply
-    /// this batch only to a structure that already includes the missing ancestor's changes.
-    #[error("ancestor dropped: expected size {expected}, actual size {actual}")]
-    AncestorDropped {
-        /// The size the structure would have after applying the batch and its ancestors.
-        expected: Position<F>,
-        /// The structure's size when the batch was rejected.
         actual: Position<F>,
     },
 
