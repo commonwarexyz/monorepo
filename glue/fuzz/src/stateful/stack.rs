@@ -3,7 +3,15 @@
 //!
 //! An engine is spawned as a single supervised task. Every actor it starts is a
 //! descendant of that task, so aborting the task crashes the whole node at
-//! once, and rebuilding it on the same storage partitions is a restart.
+//! once, and rebuilding it on the same storage partitions is a restart. The
+//! task ends when the marshal actor, the stateful actor or the Simplex engine
+//! ends, as one does when it stops on a storage failure, so the whole node
+//! stops with it.
+//!
+//! Every part that owns storage runs under [`storage_io::wrap`], and the task
+//! and the database resolver, which reads the databases, under
+//! [`storage_io::task`]: the storage faults of a run's plan reach the victim
+//! node there and nowhere else.
 //!
 //! The marshal variant selects dissemination, the marshal actor's block type,
 //! and the wrapper Simplex drives; the stateful actor's mailbox is erased
@@ -27,8 +35,7 @@ use super::{
     backend::{Backend, Databases, Runtime},
     invariants::{EngineObservations, ObservingReporter, Startup},
     marshal::{ErasedApplication, ErasedReporter, Marshal},
-    sizes,
-    yielding_sync::{self, YieldingSyncContext},
+    sizes, storage_io,
 };
 use commonware_codec::{FixedSize as _, Read};
 use commonware_consensus::{
@@ -56,14 +63,13 @@ use commonware_glue::stateful::{
     db::{Publisher, SyncEngineConfig, p2p as qmdb_resolver},
     probe::{Config as ProbeConfig, Probe},
 };
+use commonware_macros::select;
 use commonware_p2p::{
     Receiver as ReceiverTrait, Sender as SenderTrait,
     simulated::{Oracle, Sender},
 };
 use commonware_parallel::Sequential;
-use commonware_runtime::{
-    Handle, Quota, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
-};
+use commonware_runtime::{Handle, Quota, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{archive::prunable, mmr, translator::TwoCap};
 use commonware_utils::{FuzzRng, NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
 use rand::RngExt as _;
@@ -216,6 +222,46 @@ pub(super) const SYNC_CONFIG: SyncEngineConfig = SyncEngineConfig {
     max_outstanding_requests: NZUsize!(8),
 };
 
+/// The names of marshal's finalization and block archives ([`archive_config`]).
+const ARCHIVES: [&str; 2] = ["finalizations", "blocks"];
+
+/// The archives of marshal's cache of one epoch.
+const CACHE_ARCHIVES: [&str; 5] = [
+    "verified",
+    "notarized",
+    "certified",
+    "notarizations",
+    "finalizations",
+];
+
+/// The partitions of one archive named `name` under `prefix`.
+const ARCHIVE_PARTITIONS: [&str; 3] = ["metadata", "key", "value"];
+
+/// Every storage partition of the engine whose partitions start with
+/// `prefix`, over backend `B`, in epoch zero: the Simplex voter journal,
+/// marshal's archives, its epoch cache and its application metadata, the
+/// startup plan's metadata, and the database's ([`Backend::partitions`]).
+pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<String> {
+    let mut partitions = vec![
+        format!("{prefix}-simplex"),
+        format!("{prefix}-application-metadata"),
+        format!("{prefix}-cache-metadata"),
+        format!("{prefix}-state_sync_metadata"),
+    ];
+    for name in ARCHIVES {
+        for kind in ARCHIVE_PARTITIONS {
+            partitions.push(format!("{prefix}-{name}-{kind}"));
+        }
+    }
+    for name in CACHE_ARCHIVES {
+        for kind in ARCHIVE_PARTITIONS {
+            partitions.push(format!("{prefix}-cache-cache-0-{name}-{kind}"));
+        }
+    }
+    partitions.extend(B::partitions(prefix));
+    partitions
+}
+
 /// Prunable archive configuration for marshal's finalization and block stores.
 pub(crate) fn archive_config<C>(
     prefix: &str,
@@ -324,8 +370,9 @@ impl Provider for MarshalProvider {
 
 /// Spawn one engine as a supervised task.
 ///
-/// The task never returns, so the whole node stays alive until the handle is
-/// aborted; aborting it takes every descendant actor down with it.
+/// The task returns only when one of the actors that own the node's storage
+/// ends, so the whole node stays alive until the handle is aborted or such an
+/// actor stops; either takes every descendant actor down with it.
 pub(super) fn spawn_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     context: deterministic::Context,
     oracle: Oracle<PublicKey, deterministic::Context>,
@@ -352,7 +399,8 @@ where
     FS: SenderTrait<Name = PublicKey>,
     EC: ElectorConfig,
 {
-    context.spawn(move |context| async move {
+    let prefix = config.partition_prefix.clone();
+    storage_io::spawn_root(context, &prefix, move |context| async move {
         run_engine::<B, M, _, _, _, _, _, _, _>(context, oracle, config, channels).await;
     })
 }
@@ -445,8 +493,9 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         channels.broadcast,
     );
 
-    // Every part that owns storage syncs through the driver's suspension.
-    let storage = |label| YieldingSyncContext::new(context.child(label), yielding_sync::turns());
+    // Every part that owns storage syncs through the driver's suspension, under
+    // the node's storage faults.
+    let storage = |label| storage_io::wrap(context.child(label), &partition_prefix);
 
     // Marshal archives.
     let finalizations_by_height = prunable::Archive::init(
@@ -464,7 +513,14 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 
     // The startup plan decides between marshal reconciliation and peer state
     // sync. A node that syncs discovers its floor through its probe first.
-    let mut plan = SyncPlan::init(storage("stateful_startup"), partition_prefix.clone(), ()).await;
+    // The plan appends its suffix to the prefix it is given as is: the dash
+    // keeps its partition among the node's (`{prefix}-...`).
+    let mut plan = SyncPlan::init(
+        storage("stateful_startup"),
+        format!("{partition_prefix}-"),
+        (),
+    )
+    .await;
     let resumed = plan.floor().is_some();
     let should_state_sync = plan.should_sync(state_sync);
     assert!(
@@ -537,7 +593,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&snapshot_context);
     let (database_resolver, database_sync) =
         qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, _, _>::new(
-            context.child("database_resolver"),
+            storage_io::task(context.child("database_resolver"), &partition_prefix),
             qmdb_resolver::Config {
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(identity.clone()),
@@ -612,13 +668,13 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     let reporter = commonware_consensus::Reporters::<_, super::multi_epoch::Boundary<M>>::from((
         reporter, boundary,
     ));
-    marshal_actor.start(reporter, buffer, resolver);
+    let marshal = marshal_actor.start(reporter, buffer, resolver);
     // A syncing node consumed its floor above; every node serves floors from
     // here on.
     if let Some(probe) = probe {
         probe.attach(marshal_mailbox.clone());
     }
-    stateful_actor.start();
+    let stateful = stateful_actor.start();
 
     #[cfg(feature = "stateful-cert-mock-multi-epoch")]
     if let Some(epochs) = epochs {
@@ -646,7 +702,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         .await;
     }
 
-    start_simplex::<M, EC>(
+    let simplex = start_simplex::<M, EC>(
         storage("engine"),
         &oracle,
         identity,
@@ -664,8 +720,13 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         channels.simplex_resolver,
     );
 
-    // Park so the supervised subtree stays alive until the node is crashed.
-    std::future::pending::<()>().await
+    // The supervised subtree stays alive until the node is crashed or one of
+    // these actors ends.
+    select! {
+        _ = marshal => {},
+        _ = stateful => {},
+        _ = simplex => {},
+    }
 }
 
 /// What differs between the Simplex engines of one node: the epoch's scheme,

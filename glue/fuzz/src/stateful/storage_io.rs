@@ -1,0 +1,2505 @@
+//! Storage faults of the database-adapter restart targets: storage I/O errors
+//! and a bit flip in a closed blob, on every storage partition of one victim
+//! node.
+//!
+//! [`StorageIoPlan::draw`] draws a run's plan from its tape through a stream of
+//! its own (each byte XOR [`GLUE_STORAGE_IO_TAG`]), so the input's wire layout
+//! is unchanged; a [`StorageFaultController`] carries the plan's fault state
+//! through the run, and a [`StorageFaultContext`] fails the victim's storage
+//! operations while the controller is armed. The victim's storage is every
+//! partition named by its prefix `engine-{victim}`, or by that prefix and a
+//! dash: the Simplex voter journal, the marshal archives and metadata, the
+//! startup plan, the Stateful actor's metadata, and every partition of its
+//! database.
+//!
+//! A plan has one of four modes:
+//!
+//! - [`StorageIoMode::Off`]: no fault; the run is the one it would be without
+//!   the plan.
+//! - [`StorageIoMode::IoError`]: from a drawn restart step on, the first of the
+//!   victim's operations of a drawn class that its draw at a drawn rate hits
+//!   fails. The victim must stop on it; the driver restarts it on its durable
+//!   storage.
+//! - [`StorageIoMode::Bitflip`]: at the victim's first crash from a drawn step
+//!   on, one bit of a non-final page of one of its closed blobs flips. A
+//!   victim whose voter journal flipped stays down; any other victim restarts,
+//!   and must stop on the flipped page or keep state the checks accept.
+//! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a
+//!   drawn step on, the first of its opens, reads and scans that its draw at a
+//!   drawn rate hits fails. The victim must stop if one failed; the driver then
+//!   restarts it without faults.
+//!
+//! # Victim tasks and panics
+//!
+//! The engine stops on a storage failure by panicking in one of its tasks, so
+//! a run with an armed plan runs its runtime with caught panics. A fuzz
+//! binary's panic hook aborts before any unwinding, so [`scope`] installs,
+//! once per process, a hook in front of it. Every task spawned through the
+//! victim's [`StorageFaultContext`] is a victim task, and an injected failure
+//! is delivered to the poll of the victim task that receives it. The hook lets
+//! a panic unwind into the runtime only when it comes from a poll that
+//! received an injected failure, or from any victim task once the victim runs
+//! on a flipped blob ([`StorageFaultController::set_replay`]).
+//! A failed [`Blob::start_sync`] or [`Blob::start_read_many`] delivers its
+//! failure when its handle is awaited. Every other panic goes to the previous
+//! hook, which in a fuzz binary aborts; [`take_stray_panic`] reports it to a
+//! driver whose previous hook returns. Outside a [`scope`] the hook only
+//! forwards.
+//!
+//! # The engine's storage stack
+//!
+//! [`wrap`] puts [`StorageFaultContext`] outermost, over the suspended syncs of
+//! [`super::yielding_sync`]. Each storage call of the engine is faulted once,
+//! before it reaches the suspension: a failed write, including the durability
+//! pass of a synced write, writes nothing, and a failed sync fails before its
+//! suspension. Without a controller in force for the node, every call
+//! forwards ([`passthrough`]).
+
+use super::{
+    NUM_IDENTITIES, PAGE_SIZE, Scheme,
+    app::Block,
+    backend::Backend,
+    invariants::EngineObservations,
+    marshal::Marshal,
+    runner::{
+        self, Cluster, CorrectEngine, DELAY_MS_PER_HEIGHT, MAX_RESTART_DOWNTIME, MAX_RESTART_WAIT,
+        REPORT_ENV, RestartEvent, draw_downtime, wait_for_progress,
+    },
+    stack::ElectorConfig,
+    yielding_sync::{self, YieldingSyncContext},
+};
+use commonware_consensus::simplex::marshal::{
+    ancestry::BlockProvider, core::Mailbox as MarshalMailbox,
+};
+use commonware_runtime::{
+    Blob, BlobVersion, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, Name, ReadOptions,
+    Spawner, Storage, Supervisor, WriteOptions,
+    buffer::paged::CHECKSUM_SIZE,
+    deterministic, reschedule,
+    signal::Signal,
+    telemetry::metrics::{Metric, Registered},
+};
+use commonware_utils::{
+    FuzzRng,
+    sync::{Mutex, Once},
+};
+use rand::{RngExt as _, TryCryptoRng, TryRng};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    future::Future,
+    io,
+    num::NonZeroU16,
+    ops::RangeInclusive,
+    panic,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, SystemTime},
+};
+
+/// Mixed into every byte of the stream a plan and its controller's draws come
+/// from, so that stream, the runtime's seed, and other tagged streams do not
+/// read the same bytes alike.
+pub(crate) const GLUE_STORAGE_IO_TAG: u8 = 0x5d;
+
+/// The failure rates a plan picks from, in percent.
+pub(crate) const RATES: [u8; 8] = [5, 10, 20, 35, 50, 75, 100, 100];
+
+/// How many executor turns [`flip_closed_blob_in`] waits, one at a time, for
+/// an aborted task to release a blob.
+const RELEASE_PASSES: u32 = 64;
+
+/// A set of storage operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ops(u8);
+
+impl Ops {
+    /// No operation.
+    pub(crate) const NONE: Self = Self(0);
+    /// [`Storage::open_versioned`].
+    pub(crate) const OPEN: Self = Self(1 << 0);
+    /// [`Blob::read_at`] (also through [`Blob::read_many`]), [`Blob::read_at_buf`]
+    /// and [`Blob::start_read_many`].
+    pub(crate) const READ: Self = Self(1 << 1);
+    /// [`Blob::write_at`].
+    pub(crate) const WRITE: Self = Self(1 << 2);
+    /// [`Blob::sync`], [`Blob::start_sync`] and [`Blob::write_at`] with
+    /// [`WriteOptions::SYNC`].
+    pub(crate) const SYNC: Self = Self(1 << 3);
+    /// [`Blob::resize`].
+    pub(crate) const RESIZE: Self = Self(1 << 4);
+    /// [`Storage::remove`], also each removal of [`Storage::start_remove_many`],
+    /// which removes at once rather than when its handle is awaited.
+    pub(crate) const REMOVE: Self = Self(1 << 5);
+    /// [`Storage::scan`].
+    pub(crate) const SCAN: Self = Self(1 << 6);
+    /// Every operation.
+    pub(crate) const ALL: Self = Self(0x7f);
+
+    /// The operations of both sets.
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every operation of `other` is in the set.
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The operation's names, in declaration order.
+    const NAMES: [(Self, &'static str); 7] = [
+        (Self::OPEN, "open"),
+        (Self::READ, "read"),
+        (Self::WRITE, "write"),
+        (Self::SYNC, "sync"),
+        (Self::RESIZE, "resize"),
+        (Self::REMOVE, "remove"),
+        (Self::SCAN, "scan"),
+    ];
+}
+
+/// The operations joined by `+` in declaration order, `all` for every one and
+/// `none` for the empty set.
+impl fmt::Display for Ops {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::ALL {
+            return f.write_str("all");
+        }
+        if *self == Self::NONE {
+            return f.write_str("none");
+        }
+        let mut first = true;
+        for (op, name) in Self::NAMES {
+            if self.contains(op) {
+                if !first {
+                    f.write_str("+")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The operation classes of [`StorageIoMode::IoError`], by class selector.
+pub(crate) const OP_CLASSES: [Ops; 8] = [
+    Ops::READ,
+    Ops::SYNC,
+    Ops::WRITE,
+    Ops::READ.union(Ops::SYNC),
+    Ops::RESIZE.union(Ops::REMOVE),
+    Ops::OPEN.union(Ops::SCAN),
+    Ops::READ.union(Ops::WRITE).union(Ops::SYNC),
+    Ops::ALL,
+];
+
+/// The operations [`StorageIoMode::IoErrorOnRestart`] fails: what a restart's
+/// replay does.
+pub(crate) const RESTART_OPS: Ops = Ops::OPEN.union(Ops::READ).union(Ops::SCAN);
+
+/// What a plan does to the victim's storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageIoMode {
+    /// No fault: mode selector `0..=3`.
+    Off,
+    /// I/O errors from the trigger step on: mode selector `4..=5`.
+    IoError,
+    /// A bit flip in a closed blob at a crash: mode selector `6`.
+    Bitflip,
+    /// I/O errors during a restart: mode selector `7`.
+    IoErrorOnRestart,
+}
+
+/// The storage faults of a run (see the module documentation). The default
+/// plan is [`StorageIoPlan::OFF`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StorageIoPlan {
+    /// What the plan does.
+    pub(crate) mode: StorageIoMode,
+    /// The operations that fail.
+    pub(crate) ops: Ops,
+    /// The failure rate of each of them, in percent.
+    pub(crate) rate: u8,
+    /// Which identity is the victim ([`Self::victim`]).
+    pub(crate) victim_select: u8,
+    /// The first restart step the plan acts at.
+    pub(crate) trigger_step: u8,
+    /// The bit a flip toggles in its byte.
+    pub(crate) bit: u8,
+}
+
+impl Default for StorageIoPlan {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl StorageIoPlan {
+    /// The plan of [`StorageIoMode::Off`].
+    pub(crate) const OFF: Self = Self {
+        mode: StorageIoMode::Off,
+        ops: Ops::NONE,
+        rate: 0,
+        victim_select: 0,
+        trigger_step: 0,
+        bit: 0,
+    };
+
+    /// Whether the plan is the default one: no fault.
+    pub(crate) fn is_mild(&self) -> bool {
+        *self == Self::OFF
+    }
+
+    /// Draws the plan of a run from its `tape`: the first two bytes of the
+    /// tape's tagged stream ([`Self::from_bytes`]). The empty tape draws
+    /// [`Self::OFF`].
+    pub(crate) fn draw(tape: &[u8]) -> Self {
+        if tape.is_empty() {
+            return Self::OFF;
+        }
+        Self::from_bytes(plan_bytes(&mut stream(tape)))
+    }
+
+    /// The plan two bytes select:
+    ///
+    /// ```text
+    /// Byte 0: [ mode (3b: 0..2) | op class (3b: 3..5) | victim select (2b: 6..7) ]
+    /// Byte 1: [ rate (3b: 0..2) | trigger step (3b: 3..5) | bit select (2b: 6..7) ]
+    /// ```
+    ///
+    /// The mode selector picks [`StorageIoMode`]: `0..=3` off, `4..=5` I/O
+    /// errors, `6` bit flip, `7` I/O errors on restart. The op class indexes
+    /// [`OP_CLASSES`] and the rate [`RATES`]. An I/O error plan uses the op
+    /// class and the rate, a restart plan [`RESTART_OPS`] and the rate, and a
+    /// bit flip plan the bit select. An off plan ignores every other field.
+    pub(crate) const fn from_bytes(bytes: [u8; 2]) -> Self {
+        let [first, second] = bytes;
+        let rate = RATES[(second & 0x07) as usize];
+        let victim_select = first >> 6;
+        let trigger_step = (second >> 3) & 0x07;
+        let mode = match first & 0x07 {
+            0..=3 => return Self::OFF,
+            4 | 5 => StorageIoMode::IoError,
+            6 => StorageIoMode::Bitflip,
+            _ => StorageIoMode::IoErrorOnRestart,
+        };
+        let (ops, rate, bit) = match mode {
+            StorageIoMode::Off => return Self::OFF,
+            StorageIoMode::IoError => (OP_CLASSES[((first >> 3) & 0x07) as usize], rate, 0),
+            StorageIoMode::Bitflip => (Ops::NONE, 0, second >> 6),
+            StorageIoMode::IoErrorOnRestart => (RESTART_OPS, rate, 0),
+        };
+        Self {
+            mode,
+            ops,
+            rate,
+            victim_select,
+            trigger_step,
+            bit,
+        }
+    }
+
+    /// The index of the victim among the four identities.
+    pub(crate) const fn victim(&self) -> usize {
+        self.victim_select as usize % NUM_IDENTITIES as usize
+    }
+}
+
+/// The storage fault vector, without spaces: `storage_io=default`,
+/// `storage_io=io[ops=read+sync,rate=20%,victim=2,step=3]`,
+/// `storage_io=bitflip[victim=1,step=2,bit=3]` or
+/// `storage_io=restart_io[rate=50%,victim=0,step=1]`.
+impl fmt::Display for StorageIoPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ops,
+            rate,
+            trigger_step: step,
+            bit,
+            ..
+        } = *self;
+        let victim = self.victim();
+        match self.mode {
+            StorageIoMode::Off => f.write_str("storage_io=default"),
+            StorageIoMode::IoError => write!(
+                f,
+                "storage_io=io[ops={ops},rate={rate}%,victim={victim},step={step}]"
+            ),
+            StorageIoMode::Bitflip => {
+                write!(
+                    f,
+                    "storage_io=bitflip[victim={victim},step={step},bit={bit}]"
+                )
+            }
+            StorageIoMode::IoErrorOnRestart => write!(
+                f,
+                "storage_io=restart_io[rate={rate}%,victim={victim},step={step}]"
+            ),
+        }
+    }
+}
+
+/// The tagged stream of `tape`.
+fn stream(tape: &[u8]) -> FuzzRng {
+    FuzzRng::new(tape.iter().map(|byte| byte ^ GLUE_STORAGE_IO_TAG).collect())
+}
+
+/// The plan's two bytes, the first of `stream`.
+fn plan_bytes(stream: &mut FuzzRng) -> [u8; 2] {
+    let mut bytes = [0u8; 2];
+    stream.fill(&mut bytes[..]);
+    bytes
+}
+
+/// The fault state of one run: the victim's partition prefix, whether and how
+/// its operations fail, the stream the failures are drawn from, and what was
+/// injected into the victim's current incarnation.
+pub(crate) struct StorageFaultController {
+    prefix: String,
+    armed: AtomicBool,
+    ops: AtomicU8,
+    rate: AtomicU8,
+    rng: Mutex<FuzzRng>,
+    once: AtomicBool,
+    swallow: AtomicBool,
+    swallow_next: AtomicBool,
+    replay: AtomicBool,
+    injected: AtomicUsize,
+    injected_total: AtomicUsize,
+    failed_ops: AtomicU8,
+    accepted_panics: AtomicUsize,
+    #[cfg(test)]
+    partitions: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl StorageFaultController {
+    /// A disarmed controller for the node whose partitions start with
+    /// `prefix`, whose draws continue the tagged stream of `tape` after the
+    /// plan's two bytes ([`StorageIoPlan::draw`]), so they draw nothing from
+    /// the runtime's stream.
+    pub(crate) fn new(prefix: String, tape: &[u8]) -> Self {
+        let mut rng = stream(tape);
+        plan_bytes(&mut rng);
+        Self {
+            prefix,
+            armed: AtomicBool::new(false),
+            ops: AtomicU8::new(0),
+            rate: AtomicU8::new(0),
+            rng: Mutex::new(rng),
+            once: AtomicBool::new(false),
+            swallow: AtomicBool::new(false),
+            swallow_next: AtomicBool::new(false),
+            replay: AtomicBool::new(false),
+            injected: AtomicUsize::new(0),
+            injected_total: AtomicUsize::new(0),
+            failed_ops: AtomicU8::new(0),
+            accepted_panics: AtomicUsize::new(0),
+            #[cfg(test)]
+            partitions: Mutex::new(std::collections::BTreeSet::new()),
+        }
+    }
+
+    /// The victim's partition prefix.
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Whether `partition` belongs to the victim: it is the prefix, or the
+    /// prefix followed by a dash.
+    pub(crate) fn matches(&self, partition: &str) -> bool {
+        partition
+            .strip_prefix(self.prefix.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    }
+
+    /// Fails each of the victim's operations in `ops` at `rate` percent from
+    /// now on.
+    #[cfg(test)]
+    pub(crate) fn arm(&self, ops: Ops, rate: u8) {
+        self.once.store(false, Ordering::Relaxed);
+        self.arm_ops(ops, rate);
+    }
+
+    /// Fails the first of the victim's operations in `ops` that its draw at
+    /// `rate` percent hits, then disarms: a victim that swallows or retries
+    /// that failure meets no other.
+    pub(crate) fn arm_once(&self, ops: Ops, rate: u8) {
+        self.once.store(true, Ordering::Relaxed);
+        self.arm_ops(ops, rate);
+    }
+
+    fn arm_ops(&self, ops: Ops, rate: u8) {
+        self.ops.store(ops.0, Ordering::Relaxed);
+        self.rate.store(rate, Ordering::Relaxed);
+        // Release pairs with the Acquire of `is_armed`, so an armed reader sees
+        // `ops` and `rate`.
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Fails no operation from now on.
+    pub(crate) fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+
+    /// While `swallow` is set, a failure the controller draws is counted as
+    /// injected and the operation goes on as if it had not failed: a planted
+    /// control of the checks that an injected failure stops the victim.
+    pub(crate) fn set_swallow(&self, swallow: bool) {
+        self.swallow.store(swallow, Ordering::Relaxed);
+    }
+
+    /// Swallows the next failure the controller draws, as [`Self::set_swallow`]
+    /// does, and no other: a planted control of the one-shot arming of
+    /// [`Self::arm_once`].
+    #[cfg(test)]
+    pub(crate) fn swallow_next(&self) {
+        self.swallow_next.store(true, Ordering::Relaxed);
+    }
+
+    /// While `replay` is set, the hook of [`scope`] lets the panic of any
+    /// victim task unwind: the victim replays a blob whose bit flipped, and
+    /// a read of it may fail anywhere.
+    pub(crate) fn set_replay(&self, replay: bool) {
+        self.replay.store(replay, Ordering::Relaxed);
+    }
+
+    /// Whether operations can fail now.
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    /// The failures injected into the victim's current incarnation: since the
+    /// controller was made or last began an incarnation
+    /// ([`Self::begin_incarnation`]). A swallowed failure counts too.
+    pub(crate) fn injected(&self) -> usize {
+        self.injected.load(Ordering::Relaxed)
+    }
+
+    /// The failures injected over the whole run.
+    pub(crate) fn injected_total(&self) -> usize {
+        self.injected_total.load(Ordering::Relaxed)
+    }
+
+    /// The operations that failed in the victim's current incarnation.
+    pub(crate) fn failed_ops(&self) -> Ops {
+        Ops(self.failed_ops.load(Ordering::Relaxed))
+    }
+
+    /// The panics of victim tasks the [`scope`] hook let unwind into the
+    /// runtime in the victim's current incarnation.
+    pub(crate) fn accepted_panics(&self) -> usize {
+        self.accepted_panics.load(Ordering::Relaxed)
+    }
+
+    /// Every partition the victim's contexts opened, scanned or removed a blob
+    /// of, in order.
+    #[cfg(test)]
+    pub(crate) fn partitions(&self) -> Vec<String> {
+        self.partitions.lock().iter().cloned().collect()
+    }
+
+    /// Forgets what the victim's previous incarnation received: its injected
+    /// failures, the operations they failed, and its accepted panics. A driver
+    /// calls it whenever the victim's engine is crashed or about to be built
+    /// again, so no failure of one incarnation excuses a return of the next.
+    pub(crate) fn begin_incarnation(&self) {
+        self.injected.store(0, Ordering::Relaxed);
+        self.failed_ops.store(0, Ordering::Relaxed);
+        self.accepted_panics.store(0, Ordering::Relaxed);
+    }
+
+    /// A draw below `bound` from the controller's stream; zero for a zero
+    /// bound.
+    pub(crate) fn draw(&self, bound: u64) -> u64 {
+        if bound == 0 {
+            return 0;
+        }
+        self.rng.lock().random_range(0..bound)
+    }
+
+    /// The failure of `op` on `partition`, delivered to the poll running now
+    /// (see [`Self::deliver`]).
+    fn inject(&self, partition: &str, op: Ops) -> Result<(), Error> {
+        match self.draw_failure(partition, op) {
+            Some(error) => Err(self.deliver(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// The failure of `op` on `partition`, when the controller is armed for it
+    /// and its draw at the armed rate hits; counted, and `None` when it is
+    /// swallowed. Draws only for an armed operation on a victim partition.
+    fn draw_failure(&self, partition: &str, op: Ops) -> Option<Error> {
+        if !self.is_armed()
+            || !self.matches(partition)
+            || !Ops(self.ops.load(Ordering::Relaxed)).contains(op)
+        {
+            return None;
+        }
+        let rate = u64::from(self.rate.load(Ordering::Relaxed));
+        if self.draw(100) >= rate {
+            return None;
+        }
+        // A one-shot plan takes its shot by disarming; a concurrent draw that
+        // hit too finds it taken.
+        if self.once.load(Ordering::Relaxed) && !self.armed.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.injected.fetch_add(1, Ordering::Relaxed);
+        self.injected_total.fetch_add(1, Ordering::Relaxed);
+        self.failed_ops.fetch_or(op.0, Ordering::Relaxed);
+        if self.swallow.load(Ordering::Relaxed) || self.swallow_next.swap(false, Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(Error::Io(Arc::new(io::Error::other(format!(
+            "storage_io: injected {op} failure on {partition}"
+        )))))
+    }
+
+    /// Delivers `error` to the victim poll running on this thread, if any, so
+    /// the hook accepts a panic before that poll ends, and returns it.
+    fn deliver(&self, error: Error) -> Error {
+        VICTIM_POLL.with(|poll| {
+            if poll.get().is_some() {
+                poll.set(Some(true));
+            }
+        });
+        error
+    }
+
+    /// Records that the victim's contexts used `partition`.
+    #[cfg(test)]
+    fn record(&self, partition: &str) {
+        let mut partitions = self.partitions.lock();
+        if !partitions.contains(partition) {
+            partitions.insert(partition.to_string());
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<StorageFaultController>>> = const { RefCell::new(None) };
+    static VICTIM_POLL: Cell<Option<bool>> = const { Cell::new(None) };
+    static STRAY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The controller of the [`scope`] in force on this thread, if any.
+pub(crate) fn current() -> Option<Arc<StorageFaultController>> {
+    CURRENT.with(|current| current.borrow().clone())
+}
+
+/// The controller of the [`scope`] in force on this thread when `prefix` is
+/// its victim's partition prefix.
+pub(crate) fn victim(prefix: &str) -> Option<Arc<StorageFaultController>> {
+    current().filter(|controller| controller.prefix == prefix)
+}
+
+/// The storage stack of the part of the node whose partitions start with
+/// `prefix`, over `context`: [`StorageFaultContext`], with the controller of
+/// the [`scope`] in force when `prefix` is its victim's, over
+/// [`YieldingSyncContext`] with the suspension turns in force
+/// ([`yielding_sync::turns`]). See the module documentation.
+pub(crate) fn wrap(
+    context: deterministic::Context,
+    prefix: &str,
+) -> StorageFaultContext<YieldingSyncContext<deterministic::Context>> {
+    StorageFaultContext::new(
+        YieldingSyncContext::new(context, yielding_sync::turns()),
+        victim(prefix),
+    )
+}
+
+/// A [`StorageFaultContext`] over `inner` without a controller: every call
+/// forwards.
+pub(crate) const fn passthrough<E>(inner: E) -> StorageFaultContext<E> {
+    StorageFaultContext::new(inner, None)
+}
+
+/// A task context of the node whose partitions start with `prefix`: tasks it
+/// spawns are victim tasks when `prefix` is the victim's of the [`scope`] in
+/// force, so a storage failure such a task receives through a victim blob
+/// lets it stop.
+pub(crate) fn task(
+    context: deterministic::Context,
+    prefix: &str,
+) -> StorageFaultContext<deterministic::Context> {
+    StorageFaultContext::new(context, victim(prefix))
+}
+
+/// Spawns `f` on `context` as the root task of the node whose partitions start
+/// with `prefix`: a victim task when `prefix` is the victim's of the [`scope`]
+/// in force, so what the root does with the node's storage stops it on a
+/// failure too. `f` receives the unwrapped context.
+pub(crate) fn spawn_root<F, Fut, T>(
+    context: deterministic::Context,
+    prefix: &str,
+    f: F,
+) -> Handle<T>
+where
+    F: FnOnce(deterministic::Context) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    task(context, prefix).spawn(move |context| f(context.inner))
+}
+
+/// The first panic since the [`scope`] began that the hook did not let unwind,
+/// with its message; taking it clears it.
+pub(crate) fn take_stray_panic() -> Option<String> {
+    STRAY.with(|stray| stray.borrow_mut().take())
+}
+
+/// Puts `controller` in force on this thread until the returned guard drops,
+/// and installs the panic hook of the module documentation if this process has
+/// none yet. The guard restores the previous controller, also when the thread
+/// unwinds.
+#[must_use = "the controller is in force until the guard drops"]
+pub(crate) fn scope(controller: Arc<StorageFaultController>) -> Scope {
+    install_hook();
+    STRAY.with(|stray| stray.borrow_mut().take());
+    let previous = CURRENT.with(|current| current.borrow_mut().replace(controller));
+    Scope { previous }
+}
+
+/// Guard of [`scope`]: restores the previous controller on drop.
+pub(crate) struct Scope {
+    previous: Option<Arc<StorageFaultController>>,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CURRENT.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+/// Installs, once per process, the hook in front of the one in force (see the
+/// module documentation).
+fn install_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let controller = CURRENT
+                .try_with(|current| current.try_borrow().ok().and_then(|c| c.clone()))
+                .ok()
+                .flatten();
+            let Some(controller) = controller else {
+                return previous(info);
+            };
+            let poll = VICTIM_POLL.try_with(Cell::get).ok().flatten();
+            let replay = poll.is_some() && controller.replay.load(Ordering::Relaxed);
+            if poll == Some(true) || replay {
+                controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
+                if std::env::var_os(REPORT_ENV).is_some() {
+                    eprintln!("storage_io: victim stopped on a storage failure: {info}");
+                }
+                return;
+            }
+            let _ = STRAY.try_with(|stray| {
+                if let Ok(mut stray) = stray.try_borrow_mut() {
+                    stray.get_or_insert_with(|| info.to_string());
+                }
+            });
+            previous(info);
+        }));
+    });
+}
+
+/// Marks this thread as running a victim poll that has received no injected
+/// failure yet, until dropped; restores the previous mark, also when the poll
+/// unwinds.
+struct VictimPoll {
+    previous: Option<bool>,
+}
+
+impl VictimPoll {
+    fn enter() -> Self {
+        Self {
+            previous: VICTIM_POLL.with(|poll| poll.replace(Some(false))),
+        }
+    }
+}
+
+impl Drop for VictimPoll {
+    fn drop(&mut self) {
+        VICTIM_POLL.with(|poll| poll.set(self.previous));
+    }
+}
+
+/// A task spawned through a victim's [`StorageFaultContext`]: each poll runs
+/// under [`VictimPoll`].
+struct VictimTask<F> {
+    inner: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for VictimTask<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let _poll = VictimPoll::enter();
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+/// Context wrapper of the victim node: with a controller, its armed operations
+/// on the victim's partitions fail before they reach the wrapped storage, and
+/// the tasks it spawns are victim tasks (see the module documentation).
+/// Without one every call forwards.
+#[derive(Clone)]
+pub(crate) struct StorageFaultContext<E> {
+    inner: E,
+    controller: Option<Arc<StorageFaultController>>,
+}
+
+impl<E> StorageFaultContext<E> {
+    /// Wraps `inner`; give `controller` only to the victim's contexts.
+    pub(crate) const fn new(inner: E, controller: Option<Arc<StorageFaultController>>) -> Self {
+        Self { inner, controller }
+    }
+
+    fn fault(&self, partition: &str, op: Ops) -> Result<(), Error> {
+        match &self.controller {
+            Some(controller) => {
+                #[cfg(test)]
+                controller.record(partition);
+                controller.inject(partition, op)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl<E: Supervisor> Supervisor for StorageFaultContext<E> {
+    fn name(&self) -> Name {
+        self.inner.name()
+    }
+
+    fn child(&self, label: &'static str) -> Self {
+        Self {
+            inner: self.inner.child(label),
+            controller: self.controller.clone(),
+        }
+    }
+
+    fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {
+        Self {
+            inner: self.inner.with_attribute(key, value),
+            controller: self.controller,
+        }
+    }
+}
+
+impl<E: Clock> Clock for StorageFaultContext<E> {
+    fn current(&self) -> SystemTime {
+        self.inner.current()
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<E> {
+        self.inner.sleep(duration)
+    }
+
+    fn sleep_until(
+        &self,
+        deadline: SystemTime,
+    ) -> impl Future<Output = ()> + Send + 'static + use<E> {
+        self.inner.sleep_until(deadline)
+    }
+}
+
+impl<E: Metrics> Metrics for StorageFaultContext<E> {
+    fn register<N: Into<String>, H: Into<String>, M: Metric>(
+        &self,
+        name: N,
+        help: H,
+        metric: M,
+    ) -> Registered<M> {
+        self.inner.register(name, help, metric)
+    }
+
+    fn encode(&self) -> String {
+        self.inner.encode()
+    }
+}
+
+impl<E: TryRng> TryRng for StorageFaultContext<E> {
+    type Error = E::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        self.inner.try_next_u32()
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.inner.try_next_u64()
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.inner.try_fill_bytes(dest)
+    }
+}
+
+impl<E: TryCryptoRng> TryCryptoRng for StorageFaultContext<E> {}
+
+impl<E: Spawner> Spawner for StorageFaultContext<E> {
+    fn shared(mut self, blocking: bool) -> Self {
+        self.inner = self.inner.shared(blocking);
+        self
+    }
+
+    fn dedicated(mut self) -> Self {
+        self.inner = self.inner.dedicated();
+        self
+    }
+
+    fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
+    where
+        F: FnOnce(Self) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let Some(controller) = self.controller else {
+            return self.inner.spawn(move |inner| {
+                f(Self {
+                    inner,
+                    controller: None,
+                })
+            });
+        };
+        self.inner.spawn(move |inner| VictimTask {
+            inner: Box::pin(f(Self {
+                inner,
+                controller: Some(controller),
+            })),
+        })
+    }
+
+    async fn stop(self, value: i32, timeout: Option<Duration>) -> Result<(), Error> {
+        self.inner.stop(value, timeout).await
+    }
+
+    fn stopped(&self) -> Signal {
+        self.inner.stopped()
+    }
+}
+
+impl<E: Storage> Storage for StorageFaultContext<E> {
+    type Blob = StorageFaultBlob<E::Blob>;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.fault(partition, Ops::OPEN)?;
+        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let fault = self
+            .controller
+            .clone()
+            .filter(|controller| controller.matches(partition))
+            .map(|controller| (controller, Arc::from(partition)));
+        Ok((StorageFaultBlob { inner, fault }, len, version))
+    }
+
+    async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+        self.fault(partition, Ops::REMOVE)?;
+        self.inner.remove(partition, name).await
+    }
+
+    async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+        self.fault(partition, Ops::SCAN)?;
+        self.inner.scan(partition).await
+    }
+}
+
+/// Blob of a [`StorageFaultContext`]: on a victim partition its armed
+/// operations fail before they reach the wrapped blob, so a failed write
+/// writes nothing and a failed sync syncs nothing.
+pub(crate) struct StorageFaultBlob<B> {
+    inner: B,
+    fault: Option<(Arc<StorageFaultController>, Arc<str>)>,
+}
+
+impl<B> StorageFaultBlob<B> {
+    fn fault(&self, op: Ops) -> Result<(), Error> {
+        match &self.fault {
+            Some((controller, partition)) => controller.inject(partition, op),
+            None => Ok(()),
+        }
+    }
+}
+
+// A started sync draws its failure when it starts and delivers it when its
+// handle is awaited; a started read draws and delivers when its handle is
+// awaited, after the wrapped storage's read completed (in this stack it may
+// complete before the handle exists), so an abandoned read injects nothing and
+// a read the storage failed keeps its error. Either way the poll that receives
+// the error is the one that acts on it.
+
+impl<B: Blob> Blob for StorageFaultBlob<B> {
+    async fn read_at_buf(
+        &self,
+        offset: u64,
+        len: usize,
+        bufs: impl Into<IoBufsMut> + Send,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        self.fault(Ops::READ)?;
+        self.inner.read_at_buf(offset, len, bufs, options).await
+    }
+
+    async fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        self.fault(Ops::READ)?;
+        self.inner.read_at(offset, len, options).await
+    }
+
+    async fn write_at(
+        &self,
+        offset: u64,
+        bufs: impl Into<IoBufs> + Send,
+        options: WriteOptions,
+    ) -> Result<(), Error> {
+        // An empty write changes nothing and is no durability barrier, so it
+        // cannot fail.
+        let bufs = bufs.into();
+        if !bufs.is_empty() {
+            self.fault(Ops::WRITE)?;
+            // A synced write is also a sync: the storage persists a clean
+            // section's pages this way without calling `sync`.
+            if options.contains(WriteOptions::SYNC) {
+                self.fault(Ops::SYNC)?;
+            }
+        }
+        self.inner.write_at(offset, bufs, options).await
+    }
+
+    async fn resize(&self, len: u64) -> Result<(), Error> {
+        self.fault(Ops::RESIZE)?;
+        self.inner.resize(len).await
+    }
+
+    async fn sync(&self) -> Result<(), Error> {
+        self.fault(Ops::SYNC)?;
+        self.inner.sync().await
+    }
+
+    async fn start_sync(&self) -> Handle<()> {
+        if let Some((controller, partition)) = &self.fault
+            && let Some(error) = controller.draw_failure(partition, Ops::SYNC)
+        {
+            let controller = controller.clone();
+            return Handle::from_future(async move { Err(controller.deliver(error)) });
+        }
+        self.inner.start_sync().await
+    }
+
+    async fn start_read_many(
+        &self,
+        ranges: &[(u64, usize)],
+        options: ReadOptions,
+    ) -> Handle<Vec<IoBufsMut>> {
+        let reads = self.inner.start_read_many(ranges, options).await;
+        let Some((controller, partition)) = self.fault.clone() else {
+            return reads;
+        };
+        // The wrapped storage may have read already: its error keeps its
+        // cause, and only a non-empty read it completed can fail as injected.
+        let empty = ranges.is_empty();
+        Handle::from_future(async move {
+            let bufs = reads.await?;
+            if !empty && let Some(error) = controller.draw_failure(&partition, Ops::READ) {
+                return Err(controller.deliver(error));
+            }
+            Ok(bufs)
+        })
+    }
+}
+
+/// Where [`flip_closed_blob_in`] flipped a bit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Flip {
+    /// The blob's partition.
+    pub(crate) partition: String,
+    /// The blob's name.
+    pub(crate) name: Vec<u8>,
+    /// The offset of the flipped byte in the blob.
+    pub(crate) offset: u64,
+    /// The bit toggled in that byte.
+    pub(crate) mask: u8,
+}
+
+/// The size of a physical page of blobs whose logical pages hold `page_size`
+/// bytes: a logical page and its checksum record.
+pub(crate) const fn physical_page_size(page_size: NonZeroU16) -> u64 {
+    page_size.get() as u64 + CHECKSUM_SIZE
+}
+
+/// Toggles bit `bit % 8` of one byte in a non-final physical page, of logical
+/// size `page_size`, of one blob of `partitions` that holds more than one
+/// physical page, and syncs it. The blob, the page and the byte are drawn from
+/// `controller`'s stream. Returns `None`, changing nothing, when no blob of the
+/// partitions holds more than one page.
+///
+/// Call it on the raw runtime context after every task that owned these blobs
+/// was aborted and its handle awaited. A blob such a task still holds is opened
+/// again after one executor turn, at most [`RELEASE_PASSES`] times.
+///
+/// # Panics
+///
+/// Panics when a blob is still open after that, or when the runtime fails a
+/// scan, an open, a read, a write or a sync.
+pub(crate) async fn flip_closed_blob_in(
+    context: &deterministic::Context,
+    partitions: &[String],
+    page_size: NonZeroU16,
+    controller: &StorageFaultController,
+    bit: u8,
+) -> Option<Flip> {
+    let physical = physical_page_size(page_size);
+    let mut candidates = Vec::new();
+    for partition in partitions {
+        let names = match context.scan(partition).await {
+            Ok(names) => names,
+            Err(Error::PartitionMissing(_)) => continue,
+            Err(error) => panic!("storage_io: unable to scan {partition}: {error}"),
+        };
+        for name in names {
+            let (blob, len) = open_released(context, partition, &name).await;
+            drop(blob);
+            if len > physical {
+                candidates.push((partition.clone(), name, len));
+            }
+        }
+    }
+    let count = u64::try_from(candidates.len()).expect("blob count fits in u64");
+    if count == 0 {
+        return None;
+    }
+    let index = usize::try_from(controller.draw(count)).expect("index fits in usize");
+    let (partition, name, len) = candidates.swap_remove(index);
+    let final_page = (len - 1) / physical;
+    let page = controller.draw(final_page);
+    let offset = page * physical + controller.draw(physical);
+    let mask = 1u8 << (bit % 8);
+    let (blob, _) = open_released(context, &partition, &name).await;
+    let read = blob
+        .read_at(offset, 1, ReadOptions::DONT_CACHE)
+        .await
+        .unwrap_or_else(|error| panic!("storage_io: unable to read {partition}: {error}"))
+        .coalesce();
+    let byte = read.as_ref()[0] ^ mask;
+    blob.write_at(offset, vec![byte], WriteOptions::default())
+        .await
+        .unwrap_or_else(|error| panic!("storage_io: unable to write {partition}: {error}"));
+    blob.sync()
+        .await
+        .unwrap_or_else(|error| panic!("storage_io: unable to sync {partition}: {error}"));
+    Some(Flip {
+        partition,
+        name,
+        offset,
+        mask,
+    })
+}
+
+/// [`flip_closed_blob_in`] with the logical page size of every paged blob of
+/// the node ([`PAGE_SIZE`]).
+pub(crate) async fn flip_closed_blob(
+    context: &deterministic::Context,
+    partitions: &[String],
+    controller: &StorageFaultController,
+    bit: u8,
+) -> Option<Flip> {
+    flip_closed_blob_in(context, partitions, PAGE_SIZE, controller, bit).await
+}
+
+/// Opens blob `name` of `partition`, waiting one executor turn at a time, at
+/// most [`RELEASE_PASSES`] times, while an aborted task still holds it.
+async fn open_released(
+    context: &deterministic::Context,
+    partition: &str,
+    name: &[u8],
+) -> (<deterministic::Context as Storage>::Blob, u64) {
+    let mut passes = 0;
+    loop {
+        match context
+            .open_versioned(
+                partition,
+                name,
+                BlobVersion::new(0)..=BlobVersion::new(u16::MAX),
+            )
+            .await
+        {
+            Ok((blob, len, _)) => return (blob, len),
+            Err(Error::BlobAlreadyOpen(..)) => {
+                assert!(
+                    passes < RELEASE_PASSES,
+                    "storage_io: blob {name:02x?} of partition {partition} still open after \
+                     {passes} executor passes: it has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            Err(error) => {
+                panic!("storage_io: unable to open blob {name:02x?} of {partition}: {error}")
+            }
+        }
+    }
+}
+
+/// How long the victim's engine may take to stop after a failure was injected
+/// into it, and how long a replay of a flipped blob is watched.
+pub(crate) const STOP_WINDOW: Duration = Duration::from_secs(1);
+
+/// The interval at which the driver polls the victim's engine during
+/// [`STOP_WINDOW`], and the wait after a window for a failure injected at its
+/// end.
+const STOP_POLL: Duration = Duration::from_millis(10);
+
+/// The simulated time a plan adds to the restart phase at most: one stop
+/// window and its last wait, one restart downtime, and one wait for the
+/// restarted victim's new start. A plan acts once: the first stop, faulty
+/// restart or flip spends it.
+pub(crate) const STORAGE_IO_EXTRA: Duration = Duration::from_millis(
+    (STOP_WINDOW.as_millis()
+        + 2 * STOP_POLL.as_millis()
+        + MAX_RESTART_DOWNTIME.as_millis()
+        + MAX_RESTART_WAIT.as_millis()) as u64,
+);
+
+/// The prefix of the failure of a victim that kept running after a failure
+/// was injected into its running engine.
+pub(crate) const LIVE_FAILURE_SWALLOWED: &str = "STORAGE-IO violated: live failure swallowed";
+
+/// The prefix of the failure of a victim that kept running after a failure
+/// was injected into its restart.
+pub(crate) const RESTART_FAILURE_SWALLOWED: &str = "STORAGE-IO violated: restart failure swallowed";
+
+/// The prefix of the failure of a panic the hook did not let unwind.
+pub(crate) const STRAY_PANIC: &str = "STORAGE-IO violated: stray panic";
+
+/// The prefix of the failure of an engine that ended without a storage
+/// failure that excuses it.
+pub(crate) const UNEXPECTED_EXIT: &str = "STORAGE-IO violated: unexpected engine exit";
+
+/// The storage faults of one run of the database-adapter restart driver, on
+/// one victim identity's partitions:
+///
+/// - The plan acts at restart event `trigger_step % events`, whose victim the
+///   plan's victim takes over before the run's mode is decided, so every plan
+///   meets a crash and a restart of its victim, and the victim counts as
+///   restarted under I16.
+/// - An I/O error plan arms the controller once from that event on
+///   ([`StorageFaultController::arm_once`]): the first failure drawn is the
+///   only one, so a victim that swallows or retries it meets no other that
+///   would stop it. At each event boundary, before each crash of the victim
+///   and at GST, a failure injected into the running victim must stop its
+///   engine within [`STOP_WINDOW`]. Once it stops, the plan is spent and
+///   disarmed, and the victim restarts on its durable storage after a downtime
+///   drawn from the controller's stream, unless its crash is due and restarts
+///   it anyway.
+/// - A restart plan turns the victim's crash at that event into a faulty
+///   restart: the first open, read or scan its draw at the plan's rate hits
+///   fails, and then the victim's engine must stop within [`STOP_WINDOW`]. The
+///   victim then restarts without faults.
+/// - A bit flip plan flips one bit in a non-final page of one of the victim's
+///   closed blobs at that crash. A victim whose Simplex voter journal flipped
+///   stays down for the rest of the run, so a journal that lost votes cannot
+///   make it vote twice. Any other victim restarts, and a panic of any of its
+///   tasks is accepted from then to the end of the run
+///   ([`StorageFaultController::set_replay`]), since a flipped page may be read
+///   at any time; a victim whose engine stops on such a panic stays down. On a
+///   run whose plan flipped a bit, the other three nodes, a quorum, are held to
+///   I16 without the victim, and every check of the run covers all four
+///   nodes' records.
+///
+/// The victim's crash and its restarts begin a new incarnation of the
+/// controller ([`StorageFaultController::begin_incarnation`]), so nothing one
+/// incarnation received excuses a panic or a return of the next. A return is
+/// excused only for the victim, after the hook accepted, in that incarnation,
+/// a panic of one of its tasks. Any other return of an engine, and any panic
+/// the hook did not let unwind ([`take_stray_panic`]), fails the run. GST ends
+/// the plan's failures: nothing fails from then on, and only the end of a
+/// victim on a flipped blob is excused. An off plan changes nothing in the
+/// run.
+pub(crate) struct StorageFaults {
+    plan: StorageIoPlan,
+    controller: Option<Arc<StorageFaultController>>,
+    victim: usize,
+    step: usize,
+    current: usize,
+    partitions: Vec<String>,
+    spent: bool,
+    down: bool,
+    flipped: Option<Flip>,
+}
+
+impl StorageFaults {
+    /// The faults of an off plan: every call forwards.
+    pub(crate) const fn none() -> Self {
+        Self {
+            plan: StorageIoPlan::OFF,
+            controller: None,
+            victim: 0,
+            step: 0,
+            current: 0,
+            partitions: Vec::new(),
+            spent: true,
+            down: false,
+            flipped: None,
+        }
+    }
+
+    /// The faults of `plan` on a run whose tape is `tape`, whose restart
+    /// schedule `events` the plan's victim takes event `trigger_step % events`
+    /// of, and whose victim's storage is `partitions` (`stack::partitions`),
+    /// with the scope that puts its controller in force for the engines built
+    /// while it lives. An off plan, or a run without restarts, has neither.
+    pub(crate) fn arm(
+        plan: StorageIoPlan,
+        tape: &[u8],
+        events: &mut [RestartEvent],
+        partitions: impl FnOnce(&str) -> Vec<String>,
+    ) -> (Self, Option<Scope>) {
+        if plan.is_mild() || events.is_empty() {
+            return (Self::none(), None);
+        }
+        let victim = plan.victim();
+        let step = usize::from(plan.trigger_step) % events.len();
+        events[step].victim = victim;
+        let prefix = format!("engine-{victim}");
+        let partitions = partitions(&prefix);
+        let controller = Arc::new(StorageFaultController::new(prefix, tape));
+        let scope = scope(controller.clone());
+        let faults = Self {
+            plan,
+            controller: Some(controller),
+            victim,
+            step,
+            current: 0,
+            partitions,
+            spent: false,
+            down: false,
+            flipped: None,
+        };
+        (faults, Some(scope))
+    }
+
+    /// The plan.
+    pub(crate) const fn plan(&self) -> StorageIoPlan {
+        self.plan
+    }
+
+    /// The identity that stays down for the rest of the run, if a flip took
+    /// it.
+    pub(crate) fn down_for_good(&self) -> Option<usize> {
+        self.down.then_some(self.victim)
+    }
+
+    /// The failures injected over the run so far.
+    pub(crate) fn injected_total(&self) -> usize {
+        self.controller
+            .as_ref()
+            .map_or(0, |controller| controller.injected_total())
+    }
+
+    /// The identity I16 does not watch: the victim of a plan that flipped a
+    /// bit of its storage.
+    pub(crate) fn unwatched(&self) -> Option<usize> {
+        self.flipped.as_ref().map(|_| self.victim)
+    }
+
+    /// Whether the plan's one-time fault of `mode` is due at a crash of
+    /// `node` at the current event.
+    fn due(&self, node: usize, mode: StorageIoMode) -> bool {
+        self.controller.is_some()
+            && self.plan.mode == mode
+            && node == self.victim
+            && !self.spent
+            && self.current >= self.step
+    }
+
+    /// Starts restart event `index`: an I/O error plan arms the controller
+    /// from its step on, until it is spent.
+    fn begin_step(&mut self, index: usize) {
+        self.current = index;
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        if self.plan.mode == StorageIoMode::IoError
+            && !self.spent
+            && !self.down
+            && !controller.is_armed()
+            && index >= self.step
+        {
+            controller.arm_once(self.plan.ops, self.plan.rate);
+            #[cfg(test)]
+            if seams::take(seams::Plant::SwallowLiveFailure) {
+                controller.set_swallow(true);
+            }
+            note(format!("arm node={} {}", self.victim, self.plan));
+        }
+    }
+
+    /// Fails the run on a panic the hook did not let unwind; nothing without a
+    /// plan.
+    pub(crate) fn check_stray_panic(&self) {
+        if self.controller.is_none() {
+            return;
+        }
+        if let Some(stray) = take_stray_panic() {
+            panic!("{STRAY_PANIC}: {stray}");
+        }
+    }
+
+    /// Requires a failure injected into the current incarnation of the running
+    /// victim `node` to stop its engine within [`STOP_WINDOW`]; nothing for
+    /// another node, an engine that ended, or no injected failure.
+    async fn await_stop<B, M, EC>(
+        &self,
+        context: &deterministic::Context,
+        node: &mut CorrectEngine<B, M, EC>,
+        controller: &StorageFaultController,
+    ) where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        let injected = controller.injected();
+        if node.engine != self.victim || injected == 0 || node.is_finished() {
+            return;
+        }
+        let deadline = context.current() + STOP_WINDOW;
+        while !node.is_finished() && context.current() < deadline {
+            context.sleep(STOP_POLL).await;
+        }
+        assert!(
+            node.is_finished(),
+            "{LIVE_FAILURE_SWALLOWED}: engine{} kept running {STOP_WINDOW:?} after {injected} \
+             injected failures of {} ({})",
+            node.engine,
+            controller.failed_ops(),
+            self.plan,
+        );
+    }
+
+    /// Judges an end of `node`'s engine, if it ended, and reports whether it
+    /// did. A panic the hook did not accept fails the run first, so an end it
+    /// caused is reported as that panic. Only the victim's end after a panic
+    /// the hook accepted in its current incarnation is excused; it spends and
+    /// disarms the plan. Any other end fails the run.
+    fn judge_return<B, M, EC>(
+        &mut self,
+        node: &mut CorrectEngine<B, M, EC>,
+        controller: &StorageFaultController,
+    ) -> bool
+    where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        if !node.is_finished() {
+            return false;
+        }
+        self.check_stray_panic();
+        let accepted = controller.accepted_panics();
+        assert!(
+            node.engine == self.victim && accepted > 0,
+            "{UNEXPECTED_EXIT}: engine{} ended without a storage failure that stopped it ({})",
+            node.engine,
+            self.plan,
+        );
+        note(format!(
+            "stop node={} ops={} injected={} accepted={accepted}",
+            node.engine,
+            controller.failed_ops(),
+            controller.injected(),
+        ));
+        self.spent = true;
+        controller.disarm();
+        true
+    }
+
+    /// Judges the engines at an event boundary: a stray panic fails the run, a
+    /// failure injected into the running victim must stop its engine within
+    /// [`STOP_WINDOW`], and every end is judged ([`Self::judge_return`]). The
+    /// victim's excused end restarts it after a downtime drawn from the
+    /// controller's stream, or leaves it down for good after a flip.
+    async fn check_engines<B, M, EC>(
+        &mut self,
+        context: &deterministic::Context,
+        cluster: &Cluster<M>,
+        nodes: &mut [CorrectEngine<B, M, EC>],
+    ) where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        #[cfg(test)]
+        if seams::take(seams::Plant::StrayPanic) {
+            let planted = Spawner::spawn(context.child("stray"), |_| async move {
+                panic!("a planted panic outside the victim");
+            });
+            assert!(
+                planted.await.is_err(),
+                "the runtime catches the planted panic"
+            );
+        }
+        self.check_stray_panic();
+        for node in nodes.iter_mut() {
+            if self.down_for_good() == Some(node.engine) {
+                continue;
+            }
+            self.await_stop(context, node, &controller).await;
+            if !self.judge_return(node, &controller) {
+                continue;
+            }
+            node.stop(context).await;
+            controller.begin_incarnation();
+            if self.flipped.is_some() {
+                self.go_down();
+                continue;
+            }
+            let byte = u8::try_from(controller.draw(256)).expect("a draw below 256 fits a byte");
+            let downtime = draw_downtime(byte);
+            context.sleep(downtime).await;
+            let starts = node.observations.starts();
+            node.resume(context, cluster).await;
+            wait_for_progress(context, MAX_RESTART_WAIT, || {
+                node.observations.starts() > starts
+            })
+            .await;
+        }
+    }
+
+    /// Leaves the victim, stopped on a flipped blob, down for good.
+    fn go_down(&mut self) {
+        self.down = true;
+        note(format!("down node={}", self.victim));
+    }
+
+    /// Runs a restart schedule as [`super::runner::paced_restarts`] does, with
+    /// the plan's faults: each event is judged at its boundary
+    /// ([`Self::check_engines`]), a crash of the victim goes through
+    /// [`Self::restart`], and an event whose victim is down for good does
+    /// nothing. Ends the plan at GST, after the last event: the engines are
+    /// judged once more and nothing fails or is excused from then on.
+    pub(crate) async fn paced_restarts<B, M, EC>(
+        &mut self,
+        context: &deterministic::Context,
+        cluster: &Cluster<M>,
+        nodes: &mut [CorrectEngine<B, M, EC>],
+        observations: &[EngineObservations],
+        events: Vec<RestartEvent>,
+    ) where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        let Some(controller) = self.controller.clone() else {
+            runner::paced_restarts(context, cluster, nodes, observations, events).await;
+            return;
+        };
+        for (index, event) in events.into_iter().enumerate() {
+            self.begin_step(index);
+            let heights =
+                1 + (event.delay.as_millis() as u64).saturating_sub(50) / DELAY_MS_PER_HEIGHT;
+            let target = observations[event.victim].max_applied() + heights;
+            wait_for_progress(context, MAX_RESTART_WAIT, || {
+                observations[event.victim].max_applied() >= target
+            })
+            .await;
+            self.check_engines(context, cluster, nodes).await;
+            if self.down_for_good() == Some(event.victim) {
+                note(format!("skip restart node={}: down for good", event.victim));
+                continue;
+            }
+            let node = &mut nodes[event.victim];
+            if event.victim == self.victim {
+                self.restart(context, cluster, node, event.downtime).await;
+            } else {
+                runner::restart_observed_with(context, cluster, node, event.downtime).await;
+            }
+        }
+        self.check_engines(context, cluster, nodes).await;
+        controller.disarm();
+        self.check_stray_panic();
+        note(format!(
+            "gst {} injected={} flip={:?} down={:?}",
+            self.plan,
+            self.injected_total(),
+            self.flipped,
+            self.down_for_good(),
+        ));
+    }
+
+    /// Crashes the victim `node` and restarts it after `downtime`, with the
+    /// plan's fault when it is due: a flip of one of its closed blobs, or a
+    /// faulty restart. Before the crash the plan stops injecting, a failure
+    /// already injected into its running engine must stop it first
+    /// ([`Self::await_stop`]), and an end it made is judged; an I/O error plan
+    /// that is not spent is armed again for the restart.
+    async fn restart<B, M, EC>(
+        &mut self,
+        context: &deterministic::Context,
+        cluster: &Cluster<M>,
+        node: &mut CorrectEngine<B, M, EC>,
+        downtime: Duration,
+    ) where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        let controller = self
+            .controller
+            .clone()
+            .expect("a plan's victim has a controller");
+        let flip = self.due(node.engine, StorageIoMode::Bitflip);
+        let faulty = self.due(node.engine, StorageIoMode::IoErrorOnRestart);
+        let armed = controller.is_armed();
+        controller.disarm();
+        self.await_stop(context, node, &controller).await;
+        self.judge_return(node, &controller);
+        let starts = node.observations.starts();
+        node.stop(context).await;
+        controller.begin_incarnation();
+        if flip {
+            self.spent = true;
+            self.flipped =
+                flip_closed_blob(context, &self.partitions, &controller, self.plan.bit).await;
+            note(format!("flip node={} {:?}", node.engine, self.flipped));
+            let journal = format!("{}-simplex", controller.prefix());
+            if self
+                .flipped
+                .as_ref()
+                .is_some_and(|flipped| flipped.partition == journal)
+            {
+                self.go_down();
+                return;
+            }
+        }
+        context.sleep(downtime).await;
+        if faulty {
+            self.faulty_restart(context, cluster, node, &controller)
+                .await;
+        } else {
+            if armed && !self.spent {
+                controller.arm_once(self.plan.ops, self.plan.rate);
+            }
+            // A victim on a flipped blob may stop on it at any time.
+            if flip && self.flipped.is_some() {
+                controller.set_replay(true);
+            }
+            node.resume(context, cluster).await;
+        }
+        wait_for_progress(context, MAX_RESTART_WAIT, || {
+            node.observations.starts() > starts || node.is_finished()
+        })
+        .await;
+    }
+
+    /// Restarts the crashed victim `node` with its opens, reads and scans
+    /// failing at the plan's rate. When a failure was injected, its engine
+    /// must end within [`STOP_WINDOW`] after a panic the hook accepted; the
+    /// victim is then crashed and restarted without faults.
+    async fn faulty_restart<B, M, EC>(
+        &mut self,
+        context: &deterministic::Context,
+        cluster: &Cluster<M>,
+        node: &mut CorrectEngine<B, M, EC>,
+        controller: &StorageFaultController,
+    ) where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        self.spent = true;
+        controller.begin_incarnation();
+        controller.arm_once(RESTART_OPS, self.plan.rate);
+        #[cfg(test)]
+        if seams::take(seams::Plant::SwallowRestartFailure) {
+            controller.set_swallow(true);
+        }
+        node.resume(context, cluster).await;
+        let deadline = context.current() + STOP_WINDOW;
+        while !node.is_finished() && context.current() < deadline {
+            context.sleep(STOP_POLL).await;
+        }
+        controller.disarm();
+        controller.set_swallow(false);
+        context.sleep(STOP_POLL).await;
+        self.check_stray_panic();
+        let finished = node.is_finished();
+        let injected = controller.injected();
+        note(format!(
+            "restart node={} ops={} injected={injected} finished={finished}",
+            node.engine,
+            controller.failed_ops(),
+        ));
+        if injected == 0 {
+            self.judge_return(node, controller);
+            return;
+        }
+        assert!(
+            finished,
+            "{RESTART_FAILURE_SWALLOWED}: engine{} kept running {STOP_WINDOW:?} after \
+             {injected} injected failures of its opens, reads and scans ({})",
+            node.engine, self.plan,
+        );
+        self.judge_return(node, controller);
+        node.stop(context).await;
+        controller.begin_incarnation();
+        node.resume(context, cluster).await;
+    }
+
+    /// Fails the run when an engine ended after GST, but for a victim that
+    /// stopped on a panic accepted on its flipped blob, which stays down, or
+    /// on a panic the hook did not let unwind; nothing without a plan. The
+    /// driver calls it after its post-GST wait, before the end-of-run checks.
+    pub(crate) async fn check_end<B, M, EC>(
+        &mut self,
+        context: &deterministic::Context,
+        nodes: &mut [CorrectEngine<B, M, EC>],
+    ) where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        self.check_stray_panic();
+        for node in nodes {
+            if self.down_for_good() == Some(node.engine) || !node.is_finished() {
+                continue;
+            }
+            assert!(
+                node.engine == self.victim
+                    && self.flipped.is_some()
+                    && controller.accepted_panics() > 0,
+                "{UNEXPECTED_EXIT}: engine{} ended after GST ({})",
+                node.engine,
+                self.plan,
+            );
+            node.stop(context).await;
+            controller.begin_incarnation();
+            self.go_down();
+        }
+        #[cfg(test)]
+        seams::record(seams::Summary {
+            plan: self.plan,
+            injected_total: self.injected_total(),
+            flipped: self.flipped.clone(),
+            down: self.down_for_good(),
+            partitions: controller.partitions(),
+        });
+    }
+}
+
+/// Records `line` on standard error with the fuzz log on.
+fn note(line: String) {
+    if std::env::var_os(REPORT_ENV).is_some() {
+        eprintln!("storage_io: {line}");
+    }
+}
+
+/// Test seams of the storage faults: planted faults of the driver and what the
+/// last run's plan did.
+#[cfg(test)]
+pub(crate) mod seams {
+    use super::{Flip, StorageIoPlan};
+    use std::cell::{Cell, RefCell};
+
+    /// A fault planted into the next run on this thread.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Plant {
+        /// The I/O error plan's injected failures are swallowed: the victim
+        /// runs on.
+        SwallowLiveFailure,
+        /// The restart plan's injected failures are swallowed.
+        SwallowRestartFailure,
+        /// A task outside the victim panics at the first event boundary.
+        StrayPanic,
+    }
+
+    /// What the plan of a run did.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Summary {
+        pub(crate) plan: StorageIoPlan,
+        pub(crate) injected_total: usize,
+        pub(crate) flipped: Option<Flip>,
+        pub(crate) down: Option<usize>,
+        /// Every partition the victim's contexts used.
+        pub(crate) partitions: Vec<String>,
+    }
+
+    thread_local! {
+        static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
+        static LAST: RefCell<Option<Summary>> = const { RefCell::new(None) };
+    }
+
+    /// Plants `plant` into the next run on this thread.
+    pub(crate) fn plant(plant: Plant) {
+        PLANT.set(Some(plant));
+    }
+
+    /// Takes the planted fault if it is `plant`.
+    pub(super) fn take(plant: Plant) -> bool {
+        if PLANT.get() == Some(plant) {
+            PLANT.set(None);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn record(summary: Summary) {
+        LAST.set(Some(summary));
+    }
+
+    /// Takes what the plan of the last run on this thread that reached its
+    /// end did.
+    pub(crate) fn last() -> Option<Summary> {
+        LAST.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stateful::{
+        framing::{ConfigExtension as _, PROBE_TAPE_TAG, TAPE_PAD_TAG},
+        input::{
+            DatabaseExt, DbSyncExt, ProbeHeaderExt, PruneExt, RestartsExt, RunBaseExt,
+            StateSyncExt, TwinsExt,
+        },
+    };
+    use commonware_runtime::Runner as _;
+    use std::collections::BTreeSet;
+
+    const VICTIM: &str = "engine-2";
+
+    /// The byte 0 of a plan of `mode`, `class` and `victim` selectors.
+    const fn first(mode: u8, class: u8, victim: u8) -> u8 {
+        mode | class << 3 | victim << 6
+    }
+
+    /// The byte 1 of a plan of `rate`, `step` and `bit` selectors.
+    const fn second(rate: u8, step: u8, bit: u8) -> u8 {
+        rate | step << 3 | bit << 6
+    }
+
+    fn plan(first: u8, second: u8) -> StorageIoPlan {
+        StorageIoPlan::from_bytes([first, second])
+    }
+
+    fn controller(tape: &[u8]) -> Arc<StorageFaultController> {
+        Arc::new(StorageFaultController::new(VICTIM.to_string(), tape))
+    }
+
+    fn is_io(result: Result<impl Sized, Error>) -> bool {
+        matches!(result, Err(Error::Io(_)))
+    }
+
+    #[test]
+    fn the_empty_tape_and_the_off_selectors_are_off() {
+        assert_eq!(StorageIoPlan::draw(&[]), StorageIoPlan::OFF);
+        assert_eq!(StorageIoPlan::default(), StorageIoPlan::OFF);
+        assert!(StorageIoPlan::OFF.is_mild());
+        assert_eq!(plan(0, 0), StorageIoPlan::OFF);
+        for mode in 0..=3 {
+            assert_eq!(plan(first(mode, 7, 3), 0xff), StorageIoPlan::OFF, "{mode}");
+        }
+    }
+
+    #[test]
+    fn the_mode_selector_splits_as_specified() {
+        let modes: Vec<_> = (0..8).map(|mode| plan(first(mode, 0, 0), 0).mode).collect();
+        assert_eq!(
+            modes,
+            [
+                StorageIoMode::Off,
+                StorageIoMode::Off,
+                StorageIoMode::Off,
+                StorageIoMode::Off,
+                StorageIoMode::IoError,
+                StorageIoMode::IoError,
+                StorageIoMode::Bitflip,
+                StorageIoMode::IoErrorOnRestart,
+            ]
+        );
+    }
+
+    /// Every field of a plan comes from its selector, and each mode keeps
+    /// only the fields it uses.
+    #[test]
+    fn every_selector_picks_its_field() {
+        for class in 0..8 {
+            for rate in 0..8 {
+                for step in 0..8 {
+                    for select in 0..4 {
+                        let io = plan(first(4, class, select), second(rate, step, 3));
+                        assert_eq!(
+                            io,
+                            StorageIoPlan {
+                                mode: StorageIoMode::IoError,
+                                ops: OP_CLASSES[class as usize],
+                                rate: RATES[rate as usize],
+                                victim_select: select,
+                                trigger_step: step,
+                                bit: 0,
+                            }
+                        );
+                        let restart = plan(first(7, class, select), second(rate, step, 3));
+                        assert_eq!(restart.ops, RESTART_OPS);
+                        assert_eq!(restart.rate, RATES[rate as usize]);
+                        assert_eq!(
+                            (restart.victim_select, restart.trigger_step, restart.bit),
+                            (select, step, 0)
+                        );
+                        let flip = plan(first(6, class, select), second(rate, step, select));
+                        assert_eq!(
+                            flip,
+                            StorageIoPlan {
+                                mode: StorageIoMode::Bitflip,
+                                ops: Ops::NONE,
+                                rate: 0,
+                                victim_select: select,
+                                trigger_step: step,
+                                bit: select,
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(OP_CLASSES[7], Ops::ALL);
+        assert_eq!(
+            Ops::NAMES
+                .iter()
+                .fold(Ops::NONE, |all, (op, _)| all.union(*op)),
+            Ops::ALL
+        );
+    }
+
+    #[test]
+    fn the_victim_is_one_of_the_four_identities() {
+        let victims: Vec<_> = (0..4)
+            .map(|select| plan(first(4, 0, select), 0).victim())
+            .collect();
+        assert_eq!(victims, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_vector_names_every_field_without_spaces() {
+        let io = plan(first(4, 3, 2), second(2, 3, 0));
+        assert_eq!(
+            io.to_string(),
+            "storage_io=io[ops=read+sync,rate=20%,victim=2,step=3]"
+        );
+        let all = plan(first(5, 7, 0), second(7, 0, 0));
+        assert_eq!(
+            all.to_string(),
+            "storage_io=io[ops=all,rate=100%,victim=0,step=0]"
+        );
+        let flip = plan(first(6, 0, 1), second(0, 2, 3));
+        assert_eq!(
+            flip.to_string(),
+            "storage_io=bitflip[victim=1,step=2,bit=3]"
+        );
+        let restart = plan(first(7, 0, 0), second(4, 1, 0));
+        assert_eq!(
+            restart.to_string(),
+            "storage_io=restart_io[rate=50%,victim=0,step=1]"
+        );
+        assert_eq!(StorageIoPlan::OFF.to_string(), "storage_io=default");
+        assert_eq!(Ops::NONE.to_string(), "none");
+        assert_eq!(RESTART_OPS.to_string(), "open+read+scan");
+        for plan in [io, all, flip, restart] {
+            assert!(!plan.to_string().contains(' '));
+        }
+    }
+
+    /// A plan is the first two bytes of the tape's stream under its own tag,
+    /// which no other stream or extension of the database-adapter inputs
+    /// uses, and the controller draws from the same stream after them.
+    #[test]
+    fn the_plan_and_the_controller_draw_from_the_tagged_stream() {
+        let tape: Vec<u8> = (0..64u8).map(|byte| byte.wrapping_mul(37)).collect();
+        let mut tagged = FuzzRng::new(tape.iter().map(|byte| byte ^ GLUE_STORAGE_IO_TAG).collect());
+        let mut bytes = [0u8; 4];
+        tagged.fill(&mut bytes[..]);
+        assert_eq!(StorageIoPlan::draw(&tape), plan(bytes[0], bytes[1]));
+        let draws = controller(&tape);
+        let mut rest = FuzzRng::new(tape.iter().map(|byte| byte ^ GLUE_STORAGE_IO_TAG).collect());
+        rest.fill(&mut [0u8; 2][..]);
+        for _ in 0..16 {
+            assert_eq!(draws.draw(1_000), rest.random_range(0..1_000u64));
+        }
+
+        let mut tags = vec![
+            RunBaseExt::FALLBACK_TAG,
+            DatabaseExt::FALLBACK_TAG,
+            PruneExt::<false>::FALLBACK_TAG,
+            RestartsExt::FALLBACK_TAG,
+            TwinsExt::FALLBACK_TAG,
+            StateSyncExt::FALLBACK_TAG,
+            DbSyncExt::FALLBACK_TAG,
+            ProbeHeaderExt::FALLBACK_TAG,
+            TAPE_PAD_TAG,
+            PROBE_TAPE_TAG,
+            super::super::stack::PIPELINE_TAG,
+            super::super::sizes::SIZES_TAG,
+        ];
+        tags.push(PruneExt::<true>::FALLBACK_TAG);
+        #[cfg(feature = "stateful-cert-mock-rollback-db")]
+        tags.push(super::super::rollback::ROLLBACK_TAG);
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        tags.push(super::super::multi_epoch::MultiEpochExt::FALLBACK_TAG);
+        #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+        tags.extend([
+            <super::super::net_faults::NetFaultsExt as crate::stateful::framing::PlanExtension>::FALLBACK_TAG,
+            commonware_consensus_fuzz_core::clog::PLAN_TAG,
+            commonware_consensus_fuzz_core::slow::PLAN_TAG,
+        ]);
+        assert!(!tags.contains(&GLUE_STORAGE_IO_TAG), "{tags:02x?}");
+    }
+
+    #[test]
+    fn a_controller_matches_its_prefix_and_its_dashed_partitions() {
+        let controller = controller(&[]);
+        assert_eq!(controller.prefix(), VICTIM);
+        for partition in ["engine-2", "engine-2-simplex", "engine-2-qmdb-log-journal"] {
+            assert!(controller.matches(partition), "{partition}");
+        }
+        for partition in ["engine-1", "engine-20", "engine-2simplex", "engine", ""] {
+            assert!(!controller.matches(partition), "{partition}");
+        }
+    }
+
+    /// Failures follow the stream of the tape at the armed rate, and a call
+    /// that cannot fail draws nothing from it.
+    #[test]
+    fn the_failures_are_drawn_from_the_tape_at_the_armed_rate() {
+        let tape: Vec<u8> = (0..64).collect();
+        let (plain, interleaved) = (controller(&tape), controller(&tape));
+        plain.arm(Ops::READ, 50);
+        interleaved.arm(Ops::READ, 50);
+        let mut plain_hits = Vec::new();
+        let mut interleaved_hits = Vec::new();
+        for _ in 0..1_000 {
+            plain_hits.push(plain.inject("engine-2-simplex", Ops::READ).is_err());
+            assert!(interleaved.inject("engine-2-simplex", Ops::WRITE).is_ok());
+            assert!(interleaved.inject("engine-20-simplex", Ops::READ).is_ok());
+            interleaved_hits.push(interleaved.inject("engine-2-simplex", Ops::READ).is_err());
+        }
+        assert_eq!(plain_hits, interleaved_hits);
+        let hits = plain_hits.iter().filter(|hit| **hit).count();
+        assert!((350..=650).contains(&hits), "{hits}");
+        assert_eq!(plain.injected(), hits);
+
+        let other = controller(&[0xff; 64]);
+        other.arm(Ops::READ, 50);
+        let other_hits: Vec<_> = (0..1_000)
+            .map(|_| other.inject(VICTIM, Ops::READ).is_err())
+            .collect();
+        assert_ne!(other_hits, plain_hits);
+
+        plain.disarm();
+        assert!(plain.inject(VICTIM, Ops::READ).is_ok());
+        plain.arm(Ops::READ, 100);
+        plain.set_swallow(true);
+        assert!(plain.inject(VICTIM, Ops::READ).is_ok());
+        assert_eq!(plain.injected(), hits + 1);
+        plain.set_swallow(false);
+        assert!((0..100).all(|_| plain.inject(VICTIM, Ops::READ).is_err()));
+        assert_eq!(plain.failed_ops(), Ops::READ);
+        plain.begin_incarnation();
+        assert_eq!(plain.injected(), 0);
+        assert_eq!(plain.failed_ops(), Ops::NONE);
+        assert_eq!(plain.accepted_panics(), 0);
+        assert_eq!(plain.injected_total(), hits + 101);
+    }
+
+    /// Armed operations of the victim's context fail on its partitions only,
+    /// a failed write writes nothing, a context without the controller never
+    /// fails, and the controller records every partition the victim's context
+    /// used.
+    #[test]
+    fn the_wrapper_fails_only_armed_operations_on_the_victim_partitions() {
+        deterministic::Runner::default().start(|context| async move {
+            let controller = controller(&[7; 8]);
+            let victim =
+                StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
+            let other = passthrough(context.child("other"));
+            let journal = "engine-2-simplex";
+
+            let (blob, _) = victim.open(journal, b"a").await.unwrap();
+            blob.write_at(0, vec![1; 8], WriteOptions::default())
+                .await
+                .unwrap();
+            blob.sync().await.unwrap();
+
+            controller.arm(Ops::WRITE, 100);
+            assert!(is_io(
+                blob.write_at(0, vec![2; 8], WriteOptions::default()).await
+            ));
+            assert_eq!(controller.injected(), 1);
+            let read = blob.read_at(0, 8, ReadOptions::DONT_CACHE).await.unwrap();
+            assert_eq!(read.coalesce().as_ref(), &[1; 8]);
+            blob.sync().await.unwrap();
+            let (elsewhere, _) = victim.open("engine-20-simplex", b"a").await.unwrap();
+            elsewhere
+                .write_at(0, vec![3; 8], WriteOptions::default())
+                .await
+                .unwrap();
+            let (unwrapped, _) = other.open(journal, b"b").await.unwrap();
+            unwrapped
+                .write_at(0, vec![4; 8], WriteOptions::default())
+                .await
+                .unwrap();
+
+            controller.arm(Ops::ALL, 100);
+            assert!(is_io(victim.open("engine-2", b"c").await));
+            assert!(is_io(victim.scan(journal).await));
+            assert!(is_io(victim.remove(journal, Some(b"a")).await));
+            assert!(is_io(blob.read_at(0, 8, ReadOptions::DONT_CACHE).await));
+            assert!(is_io(blob.resize(0).await));
+            assert!(is_io(blob.sync().await));
+            assert!(is_io(blob.start_sync().await.await));
+            assert_eq!(controller.injected(), 8);
+            assert_eq!(controller.failed_ops(), Ops::ALL);
+            elsewhere.sync().await.unwrap();
+            victim.scan("engine-20-simplex").await.unwrap();
+            unwrapped.sync().await.unwrap();
+            unwrapped
+                .read_at(0, 8, ReadOptions::DONT_CACHE)
+                .await
+                .unwrap();
+            assert_eq!(other.scan(journal).await.unwrap().len(), 2);
+
+            controller.disarm();
+            blob.sync().await.unwrap();
+            assert_eq!(controller.injected(), 8);
+            assert_eq!(
+                controller.partitions(),
+                ["engine-2", "engine-2-simplex", "engine-20-simplex"]
+            );
+        });
+    }
+
+    /// Writes `bytes` to blob `name` of `partition` and syncs it.
+    async fn write(context: &deterministic::Context, partition: &str, name: &[u8], bytes: &[u8]) {
+        let (blob, _) = context.open(partition, name).await.unwrap();
+        blob.write_at(0, bytes.to_vec(), WriteOptions::default())
+            .await
+            .unwrap();
+        blob.sync().await.unwrap();
+    }
+
+    async fn read_all(context: &deterministic::Context, partition: &str, name: &[u8]) -> Vec<u8> {
+        let (blob, len) = context.open(partition, name).await.unwrap();
+        blob.read_at(0, len as usize, ReadOptions::DONT_CACHE)
+            .await
+            .unwrap()
+            .coalesce()
+            .as_ref()
+            .to_vec()
+    }
+
+    /// A flip toggles one bit of a non-final page of a blob with more than
+    /// one page, in any of the partitions it is given and in no other, and
+    /// changes nothing when no blob of them has two pages.
+    #[test]
+    fn a_flip_toggles_one_bit_in_a_non_final_page_of_the_partitions() {
+        deterministic::Runner::default().start(|context| async move {
+            let controller = controller(&[9; 16]);
+            let physical = physical_page_size(PAGE_SIZE);
+            let partitions = ["engine-2-a".to_string(), "engine-2-b".to_string()];
+            assert_eq!(
+                flip_closed_blob(&context, &partitions, &controller, 0).await,
+                None,
+                "a missing partition has no blob",
+            );
+            let big = |len: u64, salt: u8| -> Vec<u8> {
+                (0..len).map(|i| (i % 251) as u8 ^ salt).collect()
+            };
+            let small = vec![0x5a; physical as usize];
+            write(&context, "engine-2-a", b"small", &small).await;
+            assert_eq!(
+                flip_closed_blob(&context, &partitions, &controller, 0).await,
+                None,
+                "a blob of one page cannot flip",
+            );
+            let blobs = [
+                ("engine-2-a", &b"big"[..], big(3 * physical + 5, 1)),
+                ("engine-2-b", &b"big"[..], big(2 * physical, 2)),
+                ("engine-3-b", &b"big"[..], big(4 * physical, 3)),
+            ];
+            for (partition, name, bytes) in &blobs {
+                write(&context, partition, name, bytes).await;
+            }
+            let mut flipped = BTreeSet::new();
+            for bit in 0..16 {
+                let mut before = Vec::new();
+                for (partition, name, _) in &blobs {
+                    before.push(read_all(&context, partition, name).await);
+                }
+                let flip = flip_closed_blob(&context, &partitions, &controller, bit)
+                    .await
+                    .expect("a blob has two pages");
+                assert!(partitions.contains(&flip.partition), "{flip:?}");
+                assert_eq!(flip.name, b"big");
+                assert_eq!(flip.mask, 1 << (bit % 8));
+                for ((partition, name, _), before) in blobs.iter().zip(&before) {
+                    let after = read_all(&context, partition, name).await;
+                    let changed: Vec<usize> = (0..before.len())
+                        .filter(|i| before[*i] != after[*i])
+                        .collect();
+                    if *partition != flip.partition {
+                        assert!(changed.is_empty(), "{partition} changed");
+                        continue;
+                    }
+                    assert_eq!(changed, [flip.offset as usize]);
+                    assert_eq!(before[changed[0]] ^ after[changed[0]], flip.mask);
+                    let final_page = (before.len() as u64 - 1) / physical;
+                    assert!(flip.offset < final_page * physical, "{flip:?}");
+                }
+                flipped.insert(flip.partition);
+            }
+            assert_eq!(flipped.len(), 2, "both partitions are drawn");
+            assert_eq!(read_all(&context, "engine-2-a", b"small").await, small);
+        });
+    }
+
+    /// Under caught panics, the panic of a victim task in the poll that
+    /// received an injected failure unwinds into the runtime and is counted;
+    /// a victim panic without one, the panic of another victim task after a
+    /// failure, a later panic of the task that received the failure, and a
+    /// panic of a task the victim's context did not spawn are stray. Once
+    /// the controller accepts a replay, a panic of any victim task is
+    /// accepted, and a panic of another task stays stray.
+    #[test]
+    fn only_a_panic_in_the_poll_that_received_a_failure_is_accepted() {
+        let controller = controller(&[]);
+        let _scope = scope(controller.clone());
+        let cfg = deterministic::Config::new().with_catch_panics(true);
+        deterministic::Runner::new(cfg).start(|context| async move {
+            let victim =
+                StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
+            let other = passthrough(context.child("other"));
+
+            let stray = victim.child("task").spawn(|_| async move {
+                panic!("a victim panic without a storage failure");
+            });
+            assert!(stray.await.is_err());
+            assert_eq!(controller.accepted_panics(), 0);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("without a storage failure"), "{message}");
+
+            controller.arm(Ops::SCAN, 100);
+            let stopped = victim.child("task").spawn(|context| async move {
+                context.scan(VICTIM).await.expect("unable to scan");
+            });
+            assert!(stopped.await.is_err());
+            assert_eq!(controller.injected(), 1);
+            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+
+            let helper = other.child("task").spawn(|_| async move {
+                panic!("a helper panic");
+            });
+            assert!(helper.await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("a helper panic"), "{message}");
+
+            // A task that survives its failure excuses neither another
+            // victim task's panic nor its own panic in a later poll of the
+            // same incarnation.
+            let (failed_tx, failed_rx) = futures::channel::oneshot::channel();
+            let (panic_tx, panic_rx) = futures::channel::oneshot::channel::<()>();
+            let survivor = victim.child("task").spawn(|context| async move {
+                assert!(context.scan(VICTIM).await.is_err());
+                failed_tx.send(()).unwrap();
+                let _ = panic_rx.await;
+                panic!("a later panic of the task that survived its failure");
+            });
+            failed_rx.await.unwrap();
+            assert_eq!(controller.injected(), 2);
+            let sibling = victim.child("task").spawn(|_| async move {
+                panic!("a panic of another victim task");
+            });
+            assert!(sibling.await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("another victim task"), "{message}");
+
+            panic_tx.send(()).unwrap();
+            assert!(survivor.await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("survived its failure"), "{message}");
+
+            controller.disarm();
+            controller.begin_incarnation();
+            assert_eq!(controller.accepted_panics(), 0);
+            controller.set_replay(true);
+            let replay = victim.child("task").spawn(|_| async move {
+                panic!("a checksum failure of the flipped page");
+            });
+            assert!(replay.await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+            let helper = other.child("task").spawn(|_| async move {
+                panic!("a helper panic during the replay");
+            });
+            assert!(helper.await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("during the replay"), "{message}");
+        });
+    }
+
+    /// A root spawned for the victim's prefix is a victim task, its children
+    /// spawned through a [`task`] context too, and a root of another prefix
+    /// is not.
+    #[test]
+    fn the_victim_root_and_its_task_contexts_are_victim_tasks() {
+        let controller = controller(&[]);
+        let observed = controller.clone();
+        let _scope = scope(controller.clone());
+        let cfg = deterministic::Config::new().with_catch_panics(true);
+        deterministic::Runner::new(cfg).start(|context| async move {
+            controller.arm(Ops::SCAN, 100);
+            let root = spawn_root(context.child("root"), VICTIM, |context| async move {
+                let storage = wrap(context.child("storage"), VICTIM);
+                storage.scan(VICTIM).await.expect("unable to scan");
+            });
+            assert!(root.await.is_err());
+            assert_eq!(observed.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+
+            let child = spawn_root(context.child("root"), VICTIM, |context| async move {
+                let helper = task(context.child("helper"), VICTIM).spawn(|_| async move {
+                    let storage = wrap(context.child("storage"), VICTIM);
+                    storage.scan(VICTIM).await.expect("unable to scan");
+                });
+                let _ = helper.await;
+            });
+            assert!(child.await.is_ok());
+            assert_eq!(observed.accepted_panics(), 2);
+            assert_eq!(take_stray_panic(), None);
+
+            let other = spawn_root(context.child("root"), "engine-1", |_| async move {
+                panic!("a panic of another node's root");
+            });
+            assert!(other.await.is_err());
+            assert_eq!(observed.accepted_panics(), 2);
+            assert!(take_stray_panic().is_some());
+            assert!(!is_io(
+                wrap(context.child("storage"), "engine-1")
+                    .scan(VICTIM)
+                    .await
+            ));
+        });
+    }
+
+    /// Runs `body` on a deterministic runtime with caught panics, inside a
+    /// suspended-sync scope and a [`scope`] of `controller`, so [`wrap`]
+    /// builds the engine's full stack.
+    fn with_engine_scopes<F, Fut>(controller: &Arc<StorageFaultController>, body: F)
+    where
+        F: FnOnce(deterministic::Context) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let _faults = scope(controller.clone());
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let cfg = deterministic::Config::new().with_catch_panics(true);
+        deterministic::Runner::new(cfg).start(body);
+    }
+
+    /// In the engine's stack, a synced write is faulted once as a write and
+    /// as a sync, before any byte reaches the suspension: it writes nothing.
+    /// An empty write is not faulted.
+    #[test]
+    fn a_failed_synced_write_of_the_engine_stack_writes_nothing() {
+        let controller = controller(&[]);
+        let armed = controller.clone();
+        with_engine_scopes(&controller, |context| async move {
+            let stack = wrap(context.child("victim"), VICTIM);
+            let (blob, _) = stack.open(VICTIM, b"a").await.unwrap();
+            blob.write_at(0, vec![1; 8], WriteOptions::SYNC)
+                .await
+                .unwrap();
+
+            armed.arm(Ops::WRITE.union(Ops::SYNC), 100);
+            blob.write_at(8, Vec::<u8>::new(), WriteOptions::SYNC)
+                .await
+                .unwrap();
+            assert_eq!(armed.injected(), 0);
+            armed.disarm();
+
+            for ops in [Ops::SYNC, Ops::WRITE] {
+                armed.begin_incarnation();
+                armed.arm(ops, 100);
+                assert!(is_io(
+                    blob.write_at(0, vec![2; 8], WriteOptions::SYNC).await
+                ));
+                assert_eq!(armed.injected(), 1);
+                assert_eq!(armed.failed_ops(), ops);
+                armed.disarm();
+                let read = blob.read_at(0, 8, ReadOptions::DONT_CACHE).await.unwrap();
+                assert_eq!(read.coalesce().as_ref(), &[1; 8]);
+            }
+        });
+    }
+
+    /// In the engine's stack, a started sync that fails delivers its failure
+    /// to the task that awaits its handle, whose panic is accepted.
+    #[test]
+    fn a_failed_start_sync_of_the_engine_stack_reaches_its_awaiting_task() {
+        let controller = controller(&[]);
+        let armed = controller.clone();
+        let observed = controller.clone();
+        with_engine_scopes(&controller, |context| async move {
+            let stack = wrap(context.child("victim"), VICTIM);
+            let engine = stack.child("engine").spawn(|context| async move {
+                let (blob, _) = context.open(VICTIM, b"a").await.unwrap();
+                blob.write_at(0, vec![1; 8], WriteOptions::default())
+                    .await
+                    .unwrap();
+                armed.arm(Ops::SYNC, 100);
+                let sync = blob.start_sync().await;
+                context.sleep(Duration::from_millis(1)).await;
+                sync.await.expect("unable to sync");
+            });
+            assert!(engine.await.is_err());
+            assert_eq!(observed.injected(), 1);
+            assert_eq!(observed.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+        });
+    }
+
+    /// In the engine's stack, a started read draws its failure when its
+    /// handle is awaited: an abandoned read injects nothing, an awaited one
+    /// delivers its failure to the awaiting poll, whose panic is accepted, a
+    /// read the storage fails keeps the storage's error, and an empty one
+    /// draws nothing.
+    #[test]
+    fn a_started_read_of_the_engine_stack_fails_when_awaited() {
+        let controller = controller(&[]);
+        let armed = controller.clone();
+        let observed = controller.clone();
+        with_engine_scopes(&controller, |context| async move {
+            let stack = wrap(context.child("victim"), VICTIM);
+            let engine = stack.child("engine").spawn(|context| async move {
+                let (blob, _) = context.open(VICTIM, b"a").await.unwrap();
+                blob.write_at(0, vec![1; 8], WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+                armed.arm(Ops::READ, 100);
+                drop(
+                    blob.start_read_many(&[(0, 8)], ReadOptions::DONT_CACHE)
+                        .await,
+                );
+                let past_end = blob
+                    .start_read_many(&[(0, 9)], ReadOptions::DONT_CACHE)
+                    .await;
+                assert!(matches!(past_end.await, Err(Error::BlobInsufficientLength)));
+                let empty = blob.start_read_many(&[], ReadOptions::DONT_CACHE).await;
+                assert!(empty.await.unwrap().is_empty());
+                assert_eq!(armed.injected(), 0);
+                let read = blob
+                    .start_read_many(&[(0, 8)], ReadOptions::DONT_CACHE)
+                    .await;
+                context.sleep(Duration::from_millis(1)).await;
+                read.await.expect("unable to read");
+            });
+            assert!(engine.await.is_err());
+            assert_eq!(observed.injected(), 1);
+            assert_eq!(observed.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+        });
+    }
+
+    /// A plan armed once fails the first operation its draw hits and then
+    /// disarms, also when that failure is swallowed; a plan armed for every
+    /// draw fails the next operation too, after `swallow_next` swallowed one.
+    #[test]
+    fn a_plan_armed_once_injects_one_failure() {
+        deterministic::Runner::default().start(|context| async move {
+            let controller = controller(&[]);
+            let victim =
+                StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
+            let (blob, _) = victim.open(VICTIM, b"a").await.unwrap();
+
+            controller.arm_once(Ops::WRITE, 100);
+            assert!(is_io(
+                blob.write_at(0, vec![1; 8], WriteOptions::default()).await
+            ));
+            assert!(!controller.is_armed());
+            blob.write_at(0, vec![1; 8], WriteOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(controller.injected(), 1);
+
+            for once in [true, false] {
+                controller.begin_incarnation();
+                if once {
+                    controller.arm_once(Ops::WRITE, 100);
+                } else {
+                    controller.arm(Ops::WRITE, 100);
+                }
+                controller.swallow_next();
+                blob.write_at(0, vec![2; 8], WriteOptions::default())
+                    .await
+                    .unwrap();
+                let second = blob.write_at(0, vec![3; 8], WriteOptions::default()).await;
+                assert_eq!(is_io(second), !once, "once={once}");
+                assert_eq!(controller.injected(), if once { 1 } else { 2 });
+                controller.disarm();
+            }
+        });
+    }
+
+    #[test]
+    fn a_scope_puts_its_controller_in_force_until_it_drops() {
+        assert!(current().is_none());
+        let outer = controller(&[]);
+        {
+            let _outer = scope(outer.clone());
+            assert!(victim(VICTIM).is_some_and(|c| Arc::ptr_eq(&c, &outer)));
+            assert!(victim("engine-2-simplex").is_none());
+            assert!(victim("engine-1").is_none());
+            let inner = Arc::new(StorageFaultController::new("engine-1".to_string(), &[]));
+            {
+                let _inner = scope(inner.clone());
+                assert!(victim("engine-1").is_some());
+                assert!(victim(VICTIM).is_none());
+            }
+            assert!(current().is_some_and(|c| Arc::ptr_eq(&c, &outer)));
+        }
+        assert!(current().is_none());
+    }
+}
