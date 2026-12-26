@@ -33,7 +33,7 @@ impl Batch {
         Self::new::<H>(H::Digest::EMPTY.as_ref().len(), count)
     }
 
-    fn fits(&self, count: usize) -> bool {
+    const fn fits(&self, count: usize) -> bool {
         count >= self.layout.min_width().get()
     }
 
