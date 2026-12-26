@@ -1814,7 +1814,7 @@ where
             #[cfg(test)]
             seams::push(seams::Event::CheckAllBlocks);
             if let Some(faults) = &faults {
-                faults.settle().await;
+                faults.end().await;
                 faults.check();
             }
 
@@ -3242,7 +3242,7 @@ where
         // The end-of-run checks of every branch below.
         let finish = async |honest_apps: Vec<(usize, Application<CodingB<P>>)>| {
             if let Some(faults) = &faults {
-                faults.settle().await;
+                faults.end().await;
                 faults.check();
             }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
@@ -4949,6 +4949,18 @@ mod tests {
         super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipMarshal);
         super::storage_io::seams::plant(super::storage_io::seams::Plant::ExitInWindow);
         storage_run(0, input, crash, super::storage_io::seams::plans()[2]);
+    }
+
+    /// An I/O error plan whose one failure fails a sync whose handle is
+    /// dropped unawaited owes no stop; the run passes and repeats.
+    #[test]
+    fn storage_io_a_dropped_sync_receipt_owes_no_stop() {
+        let run = || {
+            let (input, crash) = storage_case();
+            super::storage_io::seams::plant(super::storage_io::seams::Plant::DroppedSync);
+            storage_run(0, input, crash, super::storage_io::seams::plans()[0])
+        };
+        assert_eq!(run(), run());
     }
 
     /// A panic outside the victim fails a run with a storage plan.

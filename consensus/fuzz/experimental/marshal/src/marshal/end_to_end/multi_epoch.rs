@@ -2120,10 +2120,22 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                     .into_iter()
                     .map(|(height, _)| height)
                     .collect();
+                #[cfg(test)]
+                storage_io::seams::stray_panic_for(
+                    &context,
+                    storage_io::seams::Plant::StrayInEndChecks,
+                )
+                .await;
                 check_epoch_certificates::<P>(
                     *idx, &mailbox, &heights, &epocher, &provider, &stack,
                 )
                 .await;
+            }
+            // A reader that fails in the reads above drops its reply, which
+            // they skip: its stop or stray panic is judged here.
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
             }
             let state = context.auditor().state();
             let up: Vec<usize> = honest
@@ -2895,6 +2907,21 @@ mod tests {
         };
         let _forced = seams::force(seams::plans()[1]);
         assert_eq!(run(), run());
+    }
+
+    /// A panic outside the victim during the end checks' reads fails a run
+    /// with a storage plan.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: stray panic")]
+    fn storage_io_multi_epoch_rejects_a_stray_panic_during_the_end_checks() {
+        use super::super::storage_io::seams;
+        seams::plant(seams::Plant::StrayInEndChecks);
+        let _forced = seams::force(seams::plans()[0]);
+        crash::Crashed {
+            inner: input(2, 3, 2, false, vec![9; 16]),
+            crash: Some(boundary_crash()),
+        }
+        .run(run_multi_epoch::<Mock>);
     }
 
     /// A boundary crash of node 1 under pruning, after it delivered a few

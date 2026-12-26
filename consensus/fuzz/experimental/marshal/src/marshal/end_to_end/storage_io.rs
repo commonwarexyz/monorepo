@@ -14,9 +14,10 @@
 //!
 //! - An I/O error plan arms the controller once when the victim first starts
 //!   ([`Faults::started`]): the first failure drawn at the plan's rate on its
-//!   operations is the only one, and it must stop the victim within
-//!   [`STOP_WINDOW`] of the poll that sees it, at most [`STOP_POLL`] after
-//!   the injection. A panic that carries the failure counts as that stop: the
+//!   operations is the only one, and once it reaches an operation it must
+//!   stop the victim within [`STOP_WINDOW`] of the poll that sees it, at most
+//!   [`STOP_POLL`] after it. A failed sync reaches the victim only when its
+//!   handle is awaited, so a handle dropped unawaited owes no stop. A panic that carries the failure counts as that stop: the
 //!   actor hands the syncs of verified and certified blocks to the Marshal
 //!   application wrapper, whose panic is the node's stop on them. The plan stops injecting at the crash, which waits for
 //!   that verdict and fails the run with [`LIVE_FAILURE_SWALLOWED`] on a late
@@ -380,14 +381,20 @@ impl Faults {
 
     /// Takes the storage-owning `tasks` of the victim's first incarnation.
     /// An I/O error plan arms once and watches the victim: once a failure
-    /// was injected, it must stop within [`STOP_WINDOW`] of the first poll
-    /// that sees the failure, at most [`STOP_POLL`] after it.
+    /// reached one of its operations, it must stop within [`STOP_WINDOW`] of
+    /// the first poll that sees the failure, at most [`STOP_POLL`] after it.
     pub(crate) fn started(&self, context: &deterministic::Context, tasks: Tasks) {
         *self.tasks.lock() = Some(tasks);
         if self.plan.mode != StorageIoMode::IoError {
             return;
         }
-        self.controller.arm_once(self.plan.ops, self.plan.rate);
+        #[cfg(test)]
+        let dropped_sync = self.plant_dropped_sync(context);
+        #[cfg(not(test))]
+        let dropped_sync = false;
+        if !dropped_sync {
+            self.controller.arm_once(self.plan.ops, self.plan.rate);
+        }
         #[cfg(test)]
         self.plant_live(context);
         note(format!(
@@ -409,6 +416,11 @@ impl Faults {
                     context.sleep(STOP_POLL).await;
                 }
                 *first_failure.lock() = Some(context.current());
+                // A failed sync reaches the victim only when its handle is
+                // awaited; a dropped handle owes no stop.
+                while controller.observed() == 0 {
+                    context.sleep(STOP_POLL).await;
+                }
                 let deadline = context.current() + STOP_WINDOW;
                 loop {
                     let stopped = stopped(&controller, &tasks);
@@ -429,9 +441,9 @@ impl Faults {
     pub(crate) async fn before_crash(&self, context: &deterministic::Context) {
         self.controller.disarm();
         let injected = self.controller.injected();
-        if injected > 0 {
+        if self.controller.observed() > 0 {
             // The watch decides at most a poll and a window after the
-            // injection.
+            // failure reached the victim.
             let stopped = loop {
                 if let Some(stopped) = *self.live.lock() {
                     break stopped;
@@ -452,8 +464,9 @@ impl Faults {
         }
         self.check();
         note(format!(
-            "crash node={} injected={injected} accepted={} carried={}",
+            "crash node={} injected={injected} observed={} accepted={} carried={}",
             self.victim,
+            self.controller.observed(),
             self.controller.accepted_panics(),
             self.controller.carried_panics()
         ));
@@ -774,16 +787,26 @@ impl Faults {
         *self.corrupted_watch.lock() = Some(watch);
     }
 
-    /// Settles the watch of a corrupted incarnation before the run's end
-    /// checks read [`Self::down`]: a victim that stopped is aborted and down,
-    /// and one that did not stays up unwatched.
+    /// Settles the watch of a corrupted incarnation before end checks read
+    /// [`Self::down`]: a victim that stopped is aborted and down, and one that
+    /// did not stays up and watched, so a stop in a later read is recorded.
     pub(crate) async fn settle(&self) {
-        let Some(watch) = self.corrupted_watch.lock().take() else {
+        if self.controller.accepted_panics() == 0 {
             return;
-        };
-        if self.controller.accepted_panics() > 0 {
+        }
+        let watch = self.corrupted_watch.lock().take();
+        if let Some(watch) = watch {
             let _ = watch.await;
-        } else {
+        }
+    }
+
+    /// Ends the watch of a corrupted incarnation after the run's last read of
+    /// the victim: [`Self::settle`], then a victim still up stays up
+    /// unwatched.
+    pub(crate) async fn end(&self) {
+        self.settle().await;
+        let watch = self.corrupted_watch.lock().take();
+        if let Some(watch) = watch {
             watch.abort();
         }
     }
@@ -816,6 +839,30 @@ impl Faults {
                 panic!("a planted stop of the victim");
             },
         );
+    }
+
+    /// Plants, for [`seams::Plant::DroppedSync`], a sync of a victim blob
+    /// whose failure is drawn and whose handle is dropped unawaited, as a
+    /// receipt whose receiver closed would be; it takes the plan's one shot.
+    #[cfg(test)]
+    fn plant_dropped_sync(&self, context: &deterministic::Context) -> bool {
+        use commonware_runtime::{Blob as _, Storage as _};
+        if !seams::take(seams::Plant::DroppedSync) {
+            return false;
+        }
+        let controller = self.controller.clone();
+        let partition = format!("{}-planted", self.marshal);
+        storage_io::wrap_context(context.child("planted_sync"), &self.marshal).spawn(
+            move |context| async move {
+                let (blob, _) = context
+                    .open(&partition, b"receipt")
+                    .await
+                    .expect("a planted blob");
+                controller.arm_once(Ops::SYNC, 100);
+                drop(blob.start_sync().await);
+            },
+        );
+        true
     }
 
     /// Plants a failure delivered to a task of the victim under `parent` a
@@ -1025,6 +1072,12 @@ pub(crate) mod seams {
         FlipJournal,
         /// The flip draws its blob from the Marshal partitions only.
         FlipMarshal,
+        /// The I/O error plan's one failure fails a sync whose handle is
+        /// dropped unawaited.
+        DroppedSync,
+        /// A task outside the victim panics during the multi-epoch end
+        /// checks' reads.
+        StrayInEndChecks,
         /// A task outside the victim panics before the crash.
         StrayPanic,
     }
@@ -1107,7 +1160,12 @@ pub(crate) mod seams {
     /// Spawns a task outside the victim that panics, when
     /// [`Plant::StrayPanic`] is planted.
     pub(crate) async fn stray_panic(context: &deterministic::Context) {
-        if !take(Plant::StrayPanic) {
+        stray_panic_for(context, Plant::StrayPanic).await;
+    }
+
+    /// Spawns a task outside the victim that panics, when `plant` is planted.
+    pub(crate) async fn stray_panic_for(context: &deterministic::Context, plant: Plant) {
+        if !take(plant) {
             return;
         }
         let planted = context.child("stray").spawn(|_| async move {
