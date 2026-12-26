@@ -1075,8 +1075,9 @@ mod tests {
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_quasi::{QuasiBlake3Q16, TreeLayout as QuasiTreeLayout};
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W512};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, WotsCBlake3W512};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1759,6 +1760,102 @@ mod tests {
             wots_c::fixture::<WotsCBlake3W512, TreeLayout<4, 8>, _>,
             RoundRobin::default(),
             |_| Sequential,
+        );
+    }
+
+    /// Checks that an online committee reaches consensus using slot-major WOTS+C notarizations,
+    /// Deterministic QUASI finalizations/nullifications, and transitions cleanly to fallback
+    /// beyond the 64-view one-time horizon.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_wots_c_quasi() {
+        all_online::<_, _, RoundRobin, _>(
+            |ctx, ns, n| {
+                wots_c::quasi::fixture::<
+                    WotsCBlake3W16,
+                    TreeLayout<64, 0>,
+                    QuasiBlake3Q16,
+                    QuasiTreeLayout<128, 0>,
+                    PrivateKey,
+                    _,
+                >(ctx, ns, Epoch::new(333), n)
+            },
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks view timeouts, nullifications and continued progress under slot-major WOTS+C + QUASI.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_one_offline_wots_c_quasi() {
+        one_offline::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                wots_c::quasi::fixture::<
+                    WotsCBlake3W16,
+                    TreeLayout<64, 0>,
+                    QuasiBlake3Q16,
+                    QuasiTreeLayout<128, 0>,
+                    PrivateKey,
+                    _,
+                >(ctx, ns, Epoch::new(333), n)
+            },
+            RoundRobin::default(),
+        );
+    }
+
+    /// Checks crash recovery after nullifying under slot-major WOTS+C + QUASI.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_crash_after_nullify_wots_c_quasi() {
+        all_crash_after_nullify::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                wots_c::quasi::fixture::<
+                    WotsCBlake3W16,
+                    TreeLayout<32, 0>,
+                    QuasiBlake3Q16,
+                    QuasiTreeLayout<64, 0>,
+                    PrivateKey,
+                    _,
+                >(ctx, ns, Epoch::new(333), n)
+            },
+            RoundRobin::default(),
+        );
+    }
+
+    /// Checks dishonest leader rejection and fallback safety under slot-major WOTS+C + QUASI.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_dishonest_leader_wots_c_quasi() {
+        dishonest_leader_certification_rejected(|ctx, ns, n| {
+            wots_c::quasi::fixture::<
+                WotsCBlake3W16,
+                TreeLayout<32, 0>,
+                QuasiBlake3Q16,
+                QuasiTreeLayout<64, 0>,
+                PrivateKey,
+                _,
+            >(ctx, ns, Epoch::new(333), n)
+        });
+    }
+
+    /// Checks Byzantine impersonator rejection under slot-major WOTS+C + QUASI.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_impersonator_wots_c_quasi() {
+        impersonator::<_, _, RoundRobin>(
+            0,
+            |ctx, ns, n| {
+                wots_c::quasi::fixture::<
+                    WotsCBlake3W16,
+                    TreeLayout<32, 0>,
+                    QuasiBlake3Q16,
+                    QuasiTreeLayout<64, 0>,
+                    PrivateKey,
+                    _,
+                >(ctx, ns, Epoch::new(333), n)
+            },
+            RoundRobin::default(),
         );
     }
 
