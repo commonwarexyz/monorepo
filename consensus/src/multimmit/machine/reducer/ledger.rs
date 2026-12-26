@@ -4,7 +4,7 @@ use crate::{
     multimmit::{
         machine::durability::{DurableState, EffectId},
         scheme::Scheme,
-        types::ArtifactId,
+        types::{ArtifactId, CertificateId},
     },
     types::Height,
 };
@@ -45,5 +45,11 @@ impl<S: Scheme, D: Digest> DurableLedger<S, D> {
             safe_ordered_heights,
             carry_full: false,
         }
+    }
+
+    /// Returns whether durable state holds the V-QC `id`.
+    pub(super) fn pins_vqc(&self, id: &CertificateId<D>) -> bool {
+        self.artifact_references
+            .contains_key(&ArtifactId::new(id.get()))
     }
 }

@@ -453,13 +453,6 @@ fn retired_vqc_provider_indexes_match_retained_artifacts() {
         let verification = observe(&mut machine, artifact);
         let admitted = machine.verify(&verification, true, Until::CursorAdvance);
         machine.drain_persisting(admitted);
-        for (certificate, id) in &machine.store.vqcs {
-            assert!(
-                machine.store.artifacts[id]
-                    .provisions
-                    .contains(&Dependency::Vqc(*certificate))
-            );
-        }
         for (dependency, providers) in &machine.dependencies.providers {
             for id in providers {
                 assert!(machine.store.artifacts[id].provisions.contains(dependency));
@@ -470,12 +463,10 @@ fn retired_vqc_provider_indexes_match_retained_artifacts() {
     // The first V-QC and its indexes are retired.
     let (id, certificate) = first.unwrap();
     assert!(!machine.store.artifacts.contains_key(&id));
-    assert!(!machine.store.vqcs.contains_key(&certificate));
-    assert!(
-        !machine
-            .dependencies
-            .providers
-            .contains_key(&Dependency::Vqc(certificate))
+    assert!(!machine.views.holds_parent(&certificate));
+    assert_eq!(
+        machine.dependencies.providers.len(),
+        machine.dependencies.available.len()
     );
 }
 
@@ -810,8 +801,10 @@ fn maximum_verified_batch_resumes_at_real_item_boundaries() {
 
     // One maximum-size cohort verifies into a single completion, and a filler barrier supplies a
     // persistence acknowledgement to enqueue beside it.
-    let artifacts = (1..=batch_items)
-        .map(|view| leader_artifact(&machine, view as u64))
+    let artifacts = (1..=batch_items as u64)
+        .map(|view| {
+            Artifact::Nullification(symbolic_nullification(&machine, View::new(view), view))
+        })
         .collect::<Vec<_>>();
     let observed = machine.step(cohort::<Sha256, _>(artifacts)).unwrap();
     let [Capability::Verify(verification)] = observed.capabilities() else {

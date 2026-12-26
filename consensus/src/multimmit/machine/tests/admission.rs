@@ -1,22 +1,23 @@
 //! Artifact verification, dependency, and ingress-bound tests.
 
 use super::fixtures::{
-    Harness, RecoveredVoteSigning, TEST_RESOURCES, TestConfig, TestMachine, active_machine,
-    attestation, da_run_headers, digest, leader, leader_artifact, no_vote, observe,
-    recover_vote_signing, retention_for, role_attestation, start_profile, symbolic_da_certificate,
-    view_messages, view_vote, vote_artifact, vqc,
+    Harness, TEST_RESOURCES, TestConfig, TestMachine, active_machine, admit, attestation,
+    da_run_headers, digest, durable_effect, leader, leader_artifact, leader_extending_view_one_vqc,
+    lqc, no_vote, nullify, observe, resigned, retention_for, role_attestation, start_profile,
+    symbolic_da_certificate, symbolic_nullification, view_messages, view_one_vqc, view_vote,
+    vote_artifact, vqc, vqc_variant,
 };
 use crate::{
     Epochable as _,
     multimmit::{
         config::{
-            Error as ConfigError, HEIGHT_WINDOW_PIPELINES, LeaderSchedule, Profile, ResourceLimits,
-            Role, Tuning,
+            EARLY_ARTIFACTS_PER_SIGNER, Error as ConfigError, HEIGHT_WINDOW_PIPELINES, Profile,
+            ResourceLimits, Role, Tuning,
         },
         machine::{
             artifact::Dependency,
             capability::{Capability, CryptoJob},
-            durability::{Change, SignRequest, SigningCompletion, Snapshot},
+            durability::{Change, SignRequest, Snapshot},
             input::{Input, ObservationStatus, Rejection, StepError, StepStatus},
             job::{Generation, Issued},
             reducer::{InputPass, machine::Machine},
@@ -27,15 +28,15 @@ use crate::{
         },
         mocks::{FnDsa, keys},
         types::{
-            Artifact, ArtifactId, CertificateId, ChainProposal, DaAttestation, DaVote, Extension,
+            Artifact, ArtifactId, CertificateId, DaAttestation, DaVote, DigestedLeader, Extension,
             LeaderBlock, PathLimits, Position, SignedLeaderBlock, SignedTransactionBlock,
-            TransactionBlockHeader, ViewMessage, Vote, VoteBody,
+            TransactionBlockHeader, ViewMessage, Vote, VoteBody, Vqc,
         },
     },
-    types::{Epoch, Participant, Round, View},
+    types::{Epoch, Participant, Round, View, ViewDelta},
 };
 use commonware_codec::types::lazy::Lazy;
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::{Sha256, certificate::Attestation, sha256::Digest};
 use commonware_utils::NZUsize;
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
@@ -193,158 +194,7 @@ fn authenticated_vote_waits_for_exact_leader() {
 }
 
 #[test]
-fn dependency_overflow_releases_the_dropped_proposal_claim() {
-    let limits = ResourceLimits::new(
-        NonZeroUsize::new(16 * 1024).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-        2,
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::MIN,
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
-    );
-    let profile = Harness::validator(5)
-        .participants(6)
-        .resources(limits)
-        .profile();
-    let (mut machine, _) = start_profile(profile);
-
-    // A leader block with a missing parent fills the only dependency waiter slot.
-    let with_parent = |machine: &TestMachine, view, label: &[u8]| {
-        let base = leader(machine, view);
-        LeaderBlock::new(
-            base.round(),
-            CertificateId::new(digest(label)),
-            base.history(),
-            base.proposals().to_vec(),
-            machine.profile().codec(),
-        )
-        .unwrap()
-    };
-    let filler_artifact = Artifact::LeaderBlock(SignedLeaderBlock::new(
-        with_parent(&machine, 2, b"filler parent"),
-        attestation(0),
-    ));
-    let filler = observe(&mut machine, filler_artifact);
-    machine.verify(&filler, true, Until::CursorAdvance);
-    assert_eq!(machine.inspect().waiting_artifacts(), 1);
-
-    // A view 1 leader block with another missing parent overflows and is rejected at observation.
-    let dropped_artifact = Artifact::LeaderBlock(SignedLeaderBlock::new(
-        with_parent(&machine, 1, b"dropped parent"),
-        attestation(0),
-    ));
-    let dropped = machine
-        .step(cohort::<Sha256, _>(vec![dropped_artifact]))
-        .unwrap();
-    assert!(matches!(
-        dropped.status(),
-        StepStatus::Observed(results)
-            if matches!(results[0].status(), ObservationStatus::Rejected(_))
-    ));
-    assert!(dropped.capabilities().is_empty());
-    assert_eq!(machine.inspect().waiting_artifacts(), 1);
-    assert_eq!(machine.inspect().dropped_artifacts(), 0);
-
-    // The rejected block claimed nothing, so the valid view 1 leader block still draws a vote.
-    let valid_artifact =
-        Artifact::LeaderBlock(SignedLeaderBlock::new(leader(&machine, 1), attestation(0)));
-    let valid = observe(&mut machine, valid_artifact);
-    let voted = machine.verify(&valid, true, Until::CursorAdvance);
-    assert!(matches!(
-        voted.persist_job().events()[0].change(),
-        Change::OutboxQueued { effect, .. }
-            if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(_)))
-    ));
-}
-
-#[test]
-fn dependency_overflow_cannot_leave_a_vote_in_the_vqc_pool() {
-    let limits = ResourceLimits::new(
-        NonZeroUsize::new(16 * 1024).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-        2,
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::MIN,
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
-    );
-    let profile = Harness::observer()
-        .participants(6)
-        .resources(limits)
-        .profile();
-    let (mut machine, _) = start_profile(profile);
-
-    // A leader block with a missing parent fills the only dependency waiter slot.
-    let base = leader(&machine, 2);
-    let filler = LeaderBlock::new(
-        base.round(),
-        CertificateId::new(digest(b"missing filler parent")),
-        base.history(),
-        base.proposals().to_vec(),
-        machine.profile().codec(),
-    )
-    .unwrap();
-    let filler = observe(
-        &mut machine,
-        Artifact::LeaderBlock(SignedLeaderBlock::new(filler, attestation(0))),
-    );
-    machine.verify(&filler, true, Until::CursorAdvance);
-    assert_eq!(machine.inspect().waiting_artifacts(), 1);
-
-    // A vote that would wait for the unseen view 1 leader block overflows and is rejected.
-    let proposed = leader(&machine, 1);
-    let overflow = Artifact::Vote(view_vote(&machine, &proposed, 0));
-    let overflow = machine.step(cohort::<Sha256, _>(vec![overflow])).unwrap();
-    assert!(matches!(
-        overflow.status(),
-        StepStatus::Observed(results)
-            if matches!(results[0].status(), ObservationStatus::Rejected(_))
-    ));
-    assert!(overflow.capabilities().is_empty());
-    assert_eq!(machine.inspect().waiting_artifacts(), 1);
-
-    // The rejected vote never reaches the V-QC pool, so the four remaining view messages cannot
-    // aggregate a V-QC once the leader block verifies.
-    let proposal = observe(
-        &mut machine,
-        Artifact::LeaderBlock(SignedLeaderBlock::new(
-            proposed.clone(),
-            attestation(
-                LeaderSchedule::round_robin(6)
-                    .unwrap()
-                    .leader(View::new(1))
-                    .get(),
-            ),
-        )),
-    );
-    machine.verify(&proposal, true, Until::CursorAdvance);
-
-    let messages = vec![
-        Artifact::Vote(view_vote(&machine, &proposed, 1)),
-        Artifact::Vote(view_vote(&machine, &proposed, 2)),
-        Artifact::NoVote(no_vote(&machine, View::new(1), 3)),
-        Artifact::NoVote(no_vote(&machine, View::new(1), 4)),
-    ];
-    let observed = machine.step(cohort::<Sha256, _>(messages)).unwrap();
-    let [Capability::Verify(job)] = observed.capabilities() else {
-        panic!("view messages must be verified together");
-    };
-    let verified = machine.step(Input::Verified(job.all_valid())).unwrap();
-    assert!(
-        verified
-            .capabilities()
-            .iter()
-            .all(|effect| !matches!(effect, Capability::Crypto(CryptoJob::AggregateVqc(_))))
-    );
-}
-
-#[test]
-fn parent_rejection_precedes_child_authentication() {
+fn a_child_of_a_rejected_parent_waits_in_its_signers_share() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile);
     let parent_leader = leader(&machine, 1);
@@ -375,8 +225,8 @@ fn parent_rejection_precedes_child_authentication() {
     .unwrap();
     let child = Artifact::LeaderBlock(SignedLeaderBlock::new(child, attestation(0)));
 
-    // The parent and child verify in one job. Rejecting the parent also drops the child that
-    // waits on it.
+    // The parent and child verify in one job. No copy of the rejected parent can be valid, but the
+    // child costs only its signer's own share until its view retires.
     let observed = machine
         .step(cohort::<Sha256, _>(vec![parent, child]))
         .unwrap();
@@ -399,12 +249,12 @@ fn parent_rejection_precedes_child_authentication() {
             invalid: 1,
         }
     );
-    assert_eq!(machine.inspect().cached_artifacts(), 0);
-    assert_eq!(machine.inspect().waiting_artifacts(), 0);
+    assert_eq!(machine.inspect().cached_artifacts(), 1);
+    assert_eq!(machine.inspect().waiting_artifacts(), 1);
 }
 
 #[test]
-fn invalid_dependency_bound_is_completion_order_independent() {
+fn invalid_parents_settle_the_same_in_every_completion_order() {
     let run = |target: usize, completion_order: [usize; 3]| {
         let limits = ResourceLimits::new(
             NonZeroUsize::new(16 * 1024).unwrap(),
@@ -479,8 +329,8 @@ fn invalid_dependency_bound_is_completion_order_independent() {
     ];
     for target in 0..2 {
         let expected = run(target, orders[0]);
-        assert_eq!(expected.waiting_artifacts(), 0);
-        assert_eq!(expected.cached_artifacts(), 0);
+        assert_eq!(expected.waiting_artifacts(), 1);
+        assert_eq!(expected.cached_artifacts(), 1);
         for order in orders.iter().skip(1) {
             assert_eq!(run(target, *order), expected);
         }
@@ -488,226 +338,178 @@ fn invalid_dependency_bound_is_completion_order_independent() {
 }
 
 #[test]
-fn dependency_rejection_saturation_preserves_observed_valid_parents() {
-    let run = |completion_order: [usize; 4]| {
-        let limits = ResourceLimits::new(
-            NonZeroUsize::new(16 * 1024).unwrap(),
-            NonZeroUsize::new(32).unwrap(),
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(5).unwrap(),
-            2,
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::MIN,
-            NonZeroUsize::new(32).unwrap(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        let profile = Harness::observer()
-            .participants(6)
-            .resources(limits)
-            .profile();
-        let (mut machine, _) = start_profile(profile);
-        let proposed = leader(&machine, 2);
-        let message_sets = [[3, 4], [3, 5], [4, 5]]
-            .map(|nonvoters| view_messages(&machine, &proposed, &[0, 1, 2], &nonvoters));
-        let mut parents = message_sets
-            .into_iter()
-            .map(|messages| {
-                let artifact = Artifact::Vqc(vqc(&machine, proposed.clone(), &messages));
-                let Dependency::Vqc(dependency) = artifact
-                    .provisions::<Sha256>()
-                    .into_iter()
-                    .find(|dependency| matches!(dependency, Dependency::Vqc(_)))
-                    .unwrap()
-                else {
-                    unreachable!("a V-QC artifact must provide a V-QC dependency");
-                };
-                (dependency, artifact)
-            })
-            .collect::<Vec<_>>();
-        parents.sort_unstable_by_key(|(dependency, _)| *dependency);
-        let (valid_parent, valid_artifact) = parents.pop().unwrap();
-        let mut jobs = parents
-            .into_iter()
-            .map(|(_, artifact)| observe(&mut machine, artifact))
-            .collect::<Vec<_>>();
-        jobs.push(observe(&mut machine, valid_artifact));
+fn forged_certificates_do_not_drop_early_votes() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let block = leader(&machine, 1);
+    for coins in 0..100 {
+        let forged = vqc_variant(&machine, &block, coins);
+        let job = observe(&mut machine, forged);
+        let rejected = machine.verify(&job, false, Until::CursorAdvance);
+        machine.drain_persisting(rejected);
+    }
+    assert_eq!(machine.inspect().cached_artifacts(), 0);
 
-        let base = leader(&machine, 3);
+    // An honest vote that overtakes its leader block waits and becomes ready with the block.
+    let vote = Artifact::Vote(view_vote(&machine, &block, 2));
+    let id = vote.id::<Sha256>();
+    admit(&mut machine, vote);
+    assert_eq!(machine.inspect().waiting_artifacts(), 1);
+    let block = leader_artifact(&machine, 1);
+    admit(&mut machine, block);
+    assert!(machine.inspect().ready_artifacts().contains(&id));
+}
+
+#[test]
+fn a_retired_vqc_lives_only_while_something_names_it() {
+    let (mut machine, _) = Harness::validator(0)
+        .participants(6)
+        .retention(ViewDelta::new(2))
+        .start();
+    let retired = (1..=8)
+        .map(|view| {
+            let block = leader(&machine, view);
+            vqc_variant(&machine, &block, 0)
+        })
+        .collect::<Vec<_>>();
+    for view in 1..=12 {
+        let block = leader(&machine, view);
+        let exit = vqc_variant(&machine, &block, 1);
+        admit(&mut machine, exit);
+    }
+    let current = machine.view();
+    assert_eq!(current, View::new(13));
+    let cached = machine.inspect().cached_artifacts();
+    let parents = machine.views.retained_parents();
+
+    for certificate in retired {
+        // Nothing names it, so it is not worth verifying.
+        assert_eq!(
+            observation(&mut machine, certificate.clone()),
+            ObservationStatus::Rejected(Rejection::RetiredView)
+        );
+
+        // A proposal that names it brings it along. The proposal is forged, so both leave.
+        let base = leader(&machine, current.get());
         let child = LeaderBlock::new(
             base.round(),
-            valid_parent,
+            certificate.id::<Sha256>().certificate(),
             base.history(),
             base.proposals().to_vec(),
             machine.profile().codec(),
         )
         .unwrap();
-        jobs.push(observe(
-            &mut machine,
-            Artifact::LeaderBlock(SignedLeaderBlock::new(child, attestation(0))),
-        ));
-
-        for index in completion_order {
-            machine.verify(&jobs[index], index >= 2, Until::CursorAdvance);
-        }
-        machine.inspect()
-    };
-
-    let parent_first = run([2, 3, 0, 1]);
-    let saturation_first = run([0, 1, 3, 2]);
-    assert_eq!(saturation_first, parent_first);
-    assert_eq!(parent_first.waiting_artifacts(), 0);
-    assert_eq!(parent_first.ready_artifacts().len(), 2);
-}
-
-/// With one dependency waiter, rejecting every provider of a waiting artifact settles it the same
-/// way whether it completes before or after those rejections, and nothing stays waiting or cached.
-#[test]
-fn dependency_rejection_saturation_rechecks_failed_providers() {
-    let run = |completion_order: [usize; 4]| {
-        let limits = ResourceLimits::new(
-            NonZeroUsize::new(16 * 1024).unwrap(),
-            NonZeroUsize::new(32).unwrap(),
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(5).unwrap(),
-            2,
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::MIN,
-            NonZeroUsize::new(32).unwrap(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        let profile = Harness::observer()
-            .participants(6)
-            .resources(limits)
-            .profile();
-        let (mut machine, _) = start_profile(profile);
-        let proposed = leader(&machine, 2);
-        let message_sets = [[3, 4], [3, 5], [4, 5]]
-            .map(|nonvoters| view_messages(&machine, &proposed, &[0, 1, 2], &nonvoters));
-        let parents = message_sets
-            .into_iter()
-            .map(|messages| Artifact::Vqc(vqc(&machine, proposed.clone(), &messages)))
-            .collect::<Vec<_>>();
-        let jobs = parents
-            .iter()
-            .cloned()
-            .map(|artifact| observe(&mut machine, artifact))
-            .collect::<Vec<_>>();
-        let child = Artifact::Vote(view_vote(&machine, &proposed, 5));
+        let child = Artifact::LeaderBlock(SignedLeaderBlock::new(child, attestation(1)));
         let child = observe(&mut machine, child);
-        let jobs = [&jobs[0], &jobs[1], &jobs[2], &child];
-
-        for index in completion_order {
-            machine.verify(jobs[index], index == 3, Until::CursorAdvance);
+        let certificate = observe(&mut machine, certificate);
+        for (job, valid) in [(certificate, true), (child, false)] {
+            let step = machine.verify(&job, valid, Until::CursorAdvance);
+            machine.drain_persisting(step);
         }
-        machine.inspect()
-    };
-
-    let child_before_provider_failure = run([0, 3, 1, 2]);
-    let provider_failure_before_child = run([0, 1, 2, 3]);
-    assert_eq!(child_before_provider_failure, provider_failure_before_child);
-    assert_eq!(child_before_provider_failure.waiting_artifacts(), 0);
-    assert_eq!(child_before_provider_failure.cached_artifacts(), 0);
+        machine.assert_artifact_indices();
+        assert_eq!(machine.inspect().cached_artifacts(), cached);
+        assert_eq!(machine.views.retained_parents(), parents);
+    }
 }
 
 #[test]
-fn dependency_capacity_is_reserved_by_observation_order() {
-    let limits = ResourceLimits::new(
-        NonZeroUsize::new(16 * 1024).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::new(4).unwrap(),
-        2,
-        NonZeroUsize::new(8).unwrap(),
-        NonZeroUsize::MIN,
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
-    );
-    let profile = Harness::observer()
-        .participants(6)
-        .resources(limits)
-        .profile();
-    let (mut machine, _) = start_profile(profile);
-    let proposed = leader(&machine, 2);
-    let messages = vec![
-        ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
-        ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
-        ViewMessage::Vote(view_vote(&machine, &proposed, 2)),
-        ViewMessage::NoVote(no_vote(&machine, View::new(2), 3)),
-        ViewMessage::NoVote(no_vote(&machine, View::new(2), 4)),
-    ];
-    let parent = Artifact::Vqc(vqc(&machine, proposed, &messages));
-    let Dependency::Vqc(parent_id) = parent
-        .provisions::<Sha256>()
-        .into_iter()
-        .find(|dependency| matches!(dependency, Dependency::Vqc(_)))
-        .unwrap()
-    else {
-        unreachable!("a V-QC artifact must provide a V-QC dependency");
-    };
-    let parent = observe(&mut machine, parent);
-
-    let first = leader(&machine, 3);
-    let first_history = first.history();
-    let first = LeaderBlock::new(
-        first.round(),
-        parent_id,
-        first.history(),
-        first.proposals().to_vec(),
-        machine.profile().codec(),
+fn a_same_view_flood_of_certificates_keeps_one_vote_per_signer() {
+    // The certificates carry conflicting votes for a leader block nobody has seen.
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let codec = machine.profile().codec();
+    let seen = leader(&machine, 1);
+    let unseen = LeaderBlock::new(
+        seen.round(),
+        CertificateId::new(digest(b"unseen")),
+        seen.history(),
+        seen.proposals().to_vec(),
+        codec,
     )
     .unwrap();
-    let first = Artifact::LeaderBlock(SignedLeaderBlock::new(first, attestation(0)));
-    let first_id = first.id::<Sha256>();
-    let first = observe(&mut machine, first);
-
-    let mut proposals = leader(&machine, 3).proposals().to_vec();
-    let proposal = &proposals[0];
-    proposals[0] = ChainProposal::new(
-        proposal.anchor().chain(),
-        proposal.anchor().clone(),
-        vec![digest(b"equivocal proposal")],
-        machine.profile().codec().pipeline_depth(),
-    )
-    .unwrap();
-    let second = LeaderBlock::new(
-        Round::new(machine.profile().protocol().epoch(), View::new(3)),
-        parent_id,
-        first_history,
-        proposals,
-        machine.profile().codec(),
-    )
-    .unwrap();
-    let second = machine
-        .step(cohort::<Sha256, _>(vec![Artifact::LeaderBlock(
-            SignedLeaderBlock::new(second, attestation(0)),
-        )]))
+    let mut flood = |label: u8, coins| {
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        extensions[0] = Extension::new(vec![digest(&[label])], 1).unwrap();
+        let conflicting = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&unseen),
+            vec![Position::new(0); codec.chains()],
+            extensions,
+            codec,
+        )
         .unwrap();
-    assert!(matches!(
-        second.status(),
-        StepStatus::Observed(results)
-            if matches!(results[0].status(), ObservationStatus::Rejected(_))
-    ));
-    assert!(second.capabilities().is_empty());
+        let mut messages = view_messages(&machine, &seen, &[0, 1, 2, 3], &[]);
+        messages.push(ViewMessage::Vote(Vote::new(conflicting, attestation(4))));
+        let base = vqc(&machine, seen.clone(), &messages);
+        let variant = Vqc::new(
+            base.leader().clone(),
+            base.tally().clone(),
+            base.novoters().clone(),
+            base.conflicting_votes().to_vec(),
+            keys::bundle(coins, messages.len()),
+            codec,
+        )
+        .unwrap();
+        admit(&mut machine, Artifact::Vqc(variant));
+        machine.finality.retained_votes()
+    };
 
-    machine.verify(&first, true, Until::CursorAdvance);
-    machine.verify(&parent, true, Until::CursorAdvance);
-    assert!(machine.inspect().ready_artifacts().contains(&first_id));
+    // An honest signer has one vote, however many certificates repeat it.
+    let held = flood(0, 0);
+    assert!((1..40).all(|coins| flood(0, coins) == held));
+
+    // A faulty signer that signs without end keeps one more.
+    assert!((1..40).all(|label| flood(label, 0) == held + 1));
 }
 
 #[test]
-fn recovery_does_not_apply_the_remote_dependency_ceiling_to_local_votes() {
+fn a_resigned_block_does_not_take_the_slot_of_a_conflicting_one() {
+    let (mut machine, _) = Harness::validator(5).participants(6).start();
+    let signed = |label: &str, coins| {
+        let machine = Machine::<Sha256, FnDsa>::new(Harness::observer().participants(6).profile());
+        let header = da_run_headers(&machine, 1, 1, label).remove(0);
+        Artifact::TransactionBlock(SignedTransactionBlock::new(
+            header,
+            Attestation {
+                signer: Participant::new(1),
+                signature: Lazy::from(keys::signature(coins)),
+            },
+        ))
+    };
+
+    // Copies that verify together and one that arrives later add nothing.
+    let pending = [1, 2].map(|coins| observe(&mut machine, signed("block", coins)));
+    for job in pending {
+        machine.verify(&job, true, Until::CursorAdvance);
+    }
+    assert_eq!(machine.inspect().cached_artifacts(), 1);
+    assert_eq!(
+        observation(&mut machine, signed("block", 3)),
+        ObservationStatus::Duplicate
+    );
+
+    // The producer's second header still proves it faulty.
+    let (_, effects) = admit(&mut machine, signed("fork", 1));
+    assert!(effects.has(
+        |effect| matches!(effect, Capability::Quarantine(participants) if participants.contains(&Participant::new(1)))
+    ));
+}
+
+#[test]
+fn recovery_does_not_apply_a_signers_share_to_local_votes() {
     let role = Role::Validator(Participant::new(0));
     let profile = Harness::builder(role)
         .participants(6)
-        .resources(
-            TEST_RESOURCES
-                .with_max_inflight_verifications(NZUsize!(3))
-                .with_max_dependency_waiters(NZUsize!(1)),
-        )
+        .resources(TEST_RESOURCES.with_max_inflight_verifications(NZUsize!(3)))
         .profile();
     let machine = Machine::new(profile.clone());
-    let votes = [leader(&machine, 1), leader(&machine, 2)]
-        .map(|leader| Arc::new(Artifact::Vote(view_vote(&machine, &leader, 0))));
+    let count = EARLY_ARTIFACTS_PER_SIGNER + 1;
+    let votes = (1..=count as u64)
+        .map(|view| {
+            Arc::new(Artifact::Vote(view_vote(
+                &machine,
+                &leader(&machine, view),
+                0,
+            )))
+        })
+        .collect::<Vec<_>>();
     let mut durable = machine.durable.state.clone();
     for vote in votes {
         durable.local.insert(vote.id::<Sha256>(), vote);
@@ -717,109 +519,99 @@ fn recovery_does_not_apply_the_remote_dependency_ceiling_to_local_votes() {
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, snapshot).unwrap();
     restored.step(Input::RecoveryComplete).unwrap();
 
-    assert_eq!(restored.inspect().waiting_artifacts(), 2);
-    assert_eq!(restored.dependencies.slots, 0);
+    assert_eq!(restored.inspect().waiting_artifacts(), count);
 }
 
 #[test]
-fn recovered_vote_completion_survives_remote_dependency_capacity() {
-    let RecoveredVoteSigning {
-        mut machine,
-        sign,
-        leader: proposed,
-        signer,
-    } = recover_vote_signing(
-        TEST_RESOURCES
-            .with_max_inflight_verifications(NZUsize!(3))
-            .with_max_dependency_waiters(NZUsize!(1)),
-    );
-
-    // A remote leader block with a missing parent fills the only dependency waiter slot.
-    let base = leader(&machine, 2);
-    let waiting = LeaderBlock::new(
-        base.round(),
-        CertificateId::new(digest(b"unavailable remote parent")),
-        base.history(),
-        base.proposals().to_vec(),
-        machine.profile().codec(),
-    )
-    .unwrap();
-    let waiting = observe(
-        &mut machine,
-        Artifact::LeaderBlock(SignedLeaderBlock::new(waiting, attestation(0))),
-    );
-    machine.verify(&waiting, true, Until::CursorAdvance);
-    assert_eq!(machine.dependencies.slots, 1);
-
-    // The recovered local vote still waits beside it without taking a slot.
-    let vote = Artifact::Vote(view_vote(&machine, &proposed, signer.get()));
-    let vote_id = vote.id::<Sha256>();
-    let parked = machine
-        .step(Input::SigningCompleted(SigningCompletion::new(
-            sign.issued(),
-            vec![Arc::new(vote)],
-        )))
+fn a_signer_over_its_share_displaces_only_its_own_votes() {
+    // One faulty voter names a leader block nobody has seen, once per view. No L-QC forms, so the
+    // views leave by nullification and stay retained.
+    let (mut machine, _) = Harness::observer()
+        .participants(6)
+        .resources(
+            TEST_RESOURCES
+                .with_max_cached_artifacts(NZUsize!(256))
+                .with_max_future_artifacts(NZUsize!(32))
+                .with_max_future_view_distance(8),
+        )
+        .retention(ViewDelta::new(24))
+        .start();
+    let faulty = 5;
+    let unseen = |machine: &TestMachine, view: u64| {
+        let base = leader(machine, view);
+        let block = LeaderBlock::new(
+            base.round(),
+            CertificateId::new(digest(&view.to_be_bytes())),
+            base.history(),
+            base.proposals().to_vec(),
+            machine.profile().codec(),
+        )
         .unwrap();
-    machine.settle(parked, Until::CursorAdvance);
-
-    assert_eq!(machine.dependencies.slots, 1);
-    assert_eq!(machine.inspect().waiting_artifacts(), 2);
-    assert!(machine.store.artifacts.contains_key(&vote_id));
-}
-
-#[test]
-fn recovered_vote_survives_remote_dependency_rejection_saturation() {
-    let RecoveredVoteSigning {
-        mut machine,
-        sign,
-        leader: proposed,
-        signer,
-    } = recover_vote_signing(
-        TEST_RESOURCES
-            .with_max_inflight_verifications(NZUsize!(3))
-            .with_max_dependency_waiters(NZUsize!(1)),
-    );
-
-    // Two rejected parent V-QCs saturate the remote dependency rejections.
-    let parent_leader = leader(&machine, 2);
-    let message_sets = [[3, 4], [3, 5]]
-        .map(|nonvoters| view_messages(&machine, &parent_leader, &[0, 1, 2], &nonvoters));
-    for messages in message_sets {
-        let parent = Artifact::Vqc(vqc(&machine, parent_leader.clone(), &messages));
-        let verification = observe(&mut machine, parent);
-        machine.verify(&verification, false, Until::CursorAdvance);
+        Artifact::Vote(view_vote(machine, &block, faulty))
+    };
+    let views = 3 * EARLY_ARTIFACTS_PER_SIGNER as u64;
+    for view in 1..=views {
+        let vote = unseen(&machine, view);
+        let job = observe(&mut machine, vote);
+        machine.verify(&job, true, Until::CursorAdvance);
+        let exit = symbolic_nullification(&machine, View::new(view), view);
+        let job = observe(&mut machine, Artifact::Nullification(exit));
+        let step = machine.verify(&job, true, Until::CursorAdvance);
+        machine.drain_persisting(step);
+        assert!(machine.inspect().waiting_artifacts() <= EARLY_ARTIFACTS_PER_SIGNER);
     }
-    assert!(machine.dependencies.rejections_saturated);
 
-    // The recovered local vote still waits for its leader block and readies once it verifies.
-    let vote = Artifact::Vote(view_vote(&machine, &proposed, signer.get()));
-    let vote_id = vote.id::<Sha256>();
-    let parked = machine
-        .step(Input::SigningCompleted(SigningCompletion::new(
-            sign.issued(),
-            vec![Arc::new(vote)],
-        )))
-        .unwrap();
-    machine.settle(parked, Until::CursorAdvance);
-    assert_eq!(machine.inspect().waiting_artifacts(), 1);
-    assert!(machine.store.artifacts.contains_key(&vote_id));
+    // Every honest signer still has its whole share: a vote that arrives before its leader block
+    // waits for it and becomes ready with it.
+    let current = leader(&machine, views + 1);
+    let mut votes = Vec::new();
+    for signer in 0..5 {
+        let vote = Artifact::Vote(view_vote(&machine, &current, signer));
+        votes.push(vote.id::<Sha256>());
+        let job = observe(&mut machine, vote);
+        machine.verify(&job, true, Until::CursorAdvance);
+    }
+    let block = Artifact::LeaderBlock(SignedLeaderBlock::new(current, attestation(0)));
+    let job = observe(&mut machine, block);
+    machine.verify(&job, true, Until::CursorAdvance);
+    let ready = machine.inspect();
+    assert!(votes.iter().all(|id| ready.ready_artifacts().contains(id)));
 
-    let leader = Artifact::LeaderBlock(SignedLeaderBlock::new(
-        proposed,
-        attestation(
-            LeaderSchedule::round_robin(6)
-                .unwrap()
-                .leader(View::new(1))
-                .get(),
-        ),
-    ));
-    let verification = observe(&mut machine, leader);
-    machine.verify(&verification, true, Until::CursorAdvance);
-    assert!(machine.inspect().ready_artifacts().contains(&vote_id));
+    // A vote the share would drop again is not worth another verification. A vote still waiting is
+    // a repeat.
+    let displaced = unseen(&machine, 1);
+    assert_eq!(
+        observation(&mut machine, displaced),
+        ObservationStatus::Rejected(Rejection::PositionFull)
+    );
+    for view in (views + 2..)
+        .map(View::new)
+        .take(EARLY_ARTIFACTS_PER_SIGNER / 2)
+    {
+        for artifact in [
+            Artifact::NoVote(no_vote(&machine, view, 4)),
+            Artifact::Nullify(nullify(&machine, view, 4)),
+        ] {
+            assert_eq!(
+                admit(&mut machine, artifact).0,
+                ObservationStatus::Scheduled
+            );
+        }
+    }
+    let farthest = Artifact::NoVote(no_vote(&machine, View::new(views + 9), 4));
+    assert_eq!(
+        observation(&mut machine, farthest),
+        ObservationStatus::Rejected(Rejection::PositionFull)
+    );
+    let waiting = unseen(&machine, views);
+    assert_eq!(
+        observation(&mut machine, waiting),
+        ObservationStatus::Duplicate
+    );
 }
 
 #[test]
-fn invalid_parent_vqc_releases_waiting_proposal_claim() {
+fn a_child_of_an_invalid_parent_does_not_delay_the_vote() {
     let profile = Harness::validator(5).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
     let parent_leader = leader(&machine, 1);
@@ -855,12 +647,10 @@ fn invalid_parent_vqc_releases_waiting_proposal_claim() {
     machine.verify(&blocked, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
 
-    // Rejecting the parent V-QC drops the waiting block and releases its proposal claim.
+    // Rejecting the parent V-QC leaves the block waiting, and it claims no proposal slot.
     let invalid_parent = observe(&mut machine, parent);
     machine.verify(&invalid_parent, false, Until::CursorAdvance);
-    assert_eq!(machine.inspect().waiting_artifacts(), 0);
-    assert_eq!(machine.inspect().dropped_artifacts(), 0);
-    assert!(machine.inspect().pools().is_empty());
+    assert_eq!(machine.inspect().waiting_artifacts(), 1);
 
     // The valid view 1 leader block then draws a vote.
     let valid_artifact = leader_artifact(&machine, 1);
@@ -1178,4 +968,187 @@ fn a_position_holds_one_da_vote_per_signer_for_a_verified_header() {
             .ready_artifacts()
             .contains(&da_vote(&header, 4).id::<Sha256>())
     );
+}
+
+/// Leaves every view below `target` by a nullification.
+fn nullify_to(machine: &mut TestMachine, target: u64) {
+    for view in machine.inspect().view().get()..target {
+        let exit = symbolic_nullification(machine, View::new(view), 0);
+        admit(machine, Artifact::Nullification(exit));
+    }
+    assert_eq!(machine.inspect().view(), View::new(target));
+}
+
+#[test]
+fn retired_messages_are_verified_at_most_once() {
+    let verifications = |machine: &mut TestMachine, view: u64| {
+        let proposed = leader(machine, view);
+        let round = View::new(view);
+        [
+            leader_artifact(machine, view),
+            Artifact::Vote(view_vote(machine, &proposed, 2)),
+            Artifact::NoVote(no_vote(machine, round, 1)),
+            Artifact::Nullify(nullify(machine, round, 3)),
+        ]
+        .map(|artifact| {
+            (0..4)
+                .filter(|_| admit(machine, artifact.clone()).0 == ObservationStatus::Scheduled)
+                .count()
+        })
+    };
+
+    // Views left by nullification. Views one to three are below the retention floor, where nothing
+    // reads any of these messages. View five is still retained.
+    let retaining = |retention| {
+        Harness::observer()
+            .participants(6)
+            .retention(ViewDelta::new(retention))
+            .start()
+            .0
+    };
+    let mut machine = retaining(2);
+    nullify_to(&mut machine, 6);
+    let recorded = machine.views.recorded_views();
+    assert_eq!(machine.retired_view(), View::new(3));
+    assert_eq!(verifications(&mut machine, 1), [0; 4]);
+    assert_eq!(verifications(&mut machine, 3), [0; 4]);
+    assert_eq!(machine.views.recorded_views(), recorded);
+    assert_eq!(verifications(&mut machine, 5), [1; 4]);
+
+    // An L-QC retires its view at once, but equivocation claims and finality pools read proposals,
+    // votes and abstentions down to the retention floor. Only a nullify share has no reader left.
+    let mut machine = retaining(16);
+    let finalized = leader(&machine, 20);
+    let votes = (0..5)
+        .map(|signer| view_vote(&machine, &finalized, signer))
+        .collect::<Vec<_>>();
+    let proof = Artifact::Lqc(lqc(&machine, finalized, &votes));
+    admit(&mut machine, proof);
+    assert_eq!(machine.retired_view(), View::new(20));
+    assert_eq!(machine.retention_floor(), View::new(4));
+    assert_eq!(verifications(&mut machine, 4), [0; 4]);
+    assert_eq!(verifications(&mut machine, 5), [1, 1, 1, 0]);
+    assert_eq!(verifications(&mut machine, 19), [1, 1, 1, 0]);
+
+    // A late contradiction still proves its signer faulty.
+    let conflict = Artifact::NoVote(no_vote(&machine, View::new(19), 2));
+    let (_, effects) = admit(&mut machine, conflict);
+    assert!(
+        effects.has(|effect| matches!(effect, Capability::Quarantine(faulty)
+        if faulty == &[Participant::new(2)]))
+    );
+}
+
+#[test]
+fn a_forged_copy_neither_blocks_nor_replaces_an_honest_one() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let share = [1, 2, 3].map(|coins| resigned(&machine, View::new(1), 1, coins));
+    let certificate = [1, 2, 3].map(|coins| {
+        Artifact::Nullification(symbolic_nullification(&machine, View::new(3), coins))
+    });
+    for (held, copies) in [share, certificate].into_iter().enumerate() {
+        // A forged copy arrives first, and two valid ones arrive while it is still unverified. None
+        // of them can speak for the others yet.
+        let [forged, first, second] = copies.clone().map(|copy| observe(&mut machine, copy));
+        machine.verify(&forged, false, Until::CursorAdvance);
+        machine.verify(&first, true, Until::CursorAdvance);
+        machine.verify(&second, true, Until::CursorAdvance);
+
+        // The machine holds one copy, and every other one is a repeat.
+        assert_eq!(machine.inspect().cached_artifacts(), held + 1);
+        for copy in copies {
+            assert_eq!(
+                observation(&mut machine, copy),
+                ObservationStatus::Duplicate
+            );
+        }
+    }
+}
+
+#[test]
+fn a_vote_only_a_certificate_vouched_for_is_still_admitted() {
+    // Aggregating an L-QC needs the signer's own vote, which a V-QC does not carry.
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    let proposed = leader(&machine, 1);
+    let messages = view_messages(&machine, &proposed, &[0, 1, 2, 3, 4], &[]);
+    let certificate = Artifact::Vqc(vqc(&machine, proposed.clone(), &messages));
+    admit(&mut machine, certificate);
+    let mut assembles = false;
+    for signer in 0..5 {
+        let vote = Artifact::Vote(view_vote(&machine, &proposed, signer));
+        let (status, effects) = admit(&mut machine, vote.clone());
+        assert_eq!(status, ObservationStatus::Scheduled);
+        assembles |=
+            effects.has(|effect| matches!(effect, Capability::Crypto(CryptoJob::AggregateLqc(_))));
+        assert_eq!(
+            observation(&mut machine, vote),
+            ObservationStatus::Duplicate
+        );
+    }
+    assert!(assembles, "the raw votes must complete an L-QC");
+}
+
+#[test]
+fn a_displaced_parent_returns_when_a_proposal_names_it() {
+    let (mut machine, _) = Harness::validator(5).participants(6).start();
+    let parent = view_one_vqc(&machine);
+    admit(&mut machine, Artifact::Vqc(parent.clone()));
+    assert_eq!(machine.inspect().view(), View::new(2));
+
+    // The node exits view one with another V-QC first, so nothing pins the one the next leader
+    // builds on, and a flood of variants displaces it.
+    let (mut machine, _) = Harness::validator(5).participants(6).start();
+    let proposed = leader(&machine, 1);
+    let first = vqc_variant(&machine, &proposed, 1);
+    admit(&mut machine, first);
+    admit(&mut machine, Artifact::Vqc(parent.clone()));
+    for coins in 2..20 {
+        let variant = vqc_variant(&machine, &proposed, coins);
+        admit(&mut machine, variant);
+        machine.assert_artifact_indices();
+    }
+    let id = parent.id::<Sha256>();
+    assert!(!machine.views.holds_parent(&id));
+
+    // The proposal waits for it. The next copy is admitted, stays, and lets the node vote.
+    let (block, _) = leader_extending_view_one_vqc(&machine, 2, &parent);
+    let owner = machine.profile().protocol().leader(View::new(2));
+    let block = Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(owner.get())));
+    admit(&mut machine, block);
+    assert_eq!(machine.inspect().waiting_artifacts(), 1);
+    let (status, effects) = admit(&mut machine, Artifact::Vqc(parent));
+    assert_eq!(status, ObservationStatus::Scheduled);
+    assert!(effects.iter().any(|effect| matches!(
+        durable_effect(effect).and_then(EffectExt::sign_one),
+        Some(SignRequest::Vote(vote)) if vote.round().view() == View::new(2)
+    )));
+    for coins in 20..40 {
+        let variant = vqc_variant(&machine, &proposed, coins);
+        admit(&mut machine, variant);
+    }
+    assert!(machine.views.holds_parent(&id));
+}
+
+#[test]
+fn an_evicted_future_certificate_leaves_no_record() {
+    let resources = TEST_RESOURCES.with_max_future_artifacts(NZUsize!(4));
+    let (mut machine, _) = Harness::observer()
+        .participants(6)
+        .resources(resources)
+        .start();
+    let baseline = machine.views.retained_records();
+    let ahead = [5, 6].map(|view| leader(&machine, view));
+    for coins in 0..40 {
+        for block in &ahead {
+            let certificate = vqc_variant(&machine, block, coins);
+            admit(&mut machine, certificate);
+            machine.assert_artifact_indices();
+        }
+    }
+
+    // Each certificate the index or durable state still holds has one record and one parent.
+    let durable = machine.inspect().retained_artifact_references();
+    assert_eq!(machine.inspect().future_artifacts(), 4);
+    assert!(durable <= ahead.len());
+    assert!(machine.views.retained_records() <= baseline + 2 * (4 + durable));
 }

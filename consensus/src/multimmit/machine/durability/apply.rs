@@ -999,16 +999,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Clears the future mark on every indexed artifact at or below `view`.
     fn release_future_through(&mut self, view: View) {
-        while let Some((future, id)) = self.store.future.first().copied() {
-            if future > view {
-                break;
-            }
-            self.store.future.pop_first();
-            self.store
-                .artifacts
-                .get_mut(&id)
-                .expect("future index must reference a retained artifact")
-                .future = false;
+        for id in self.store.release_future(view) {
             self.note_retirement_candidate(id);
         }
     }

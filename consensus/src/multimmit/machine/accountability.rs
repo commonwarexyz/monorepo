@@ -1,39 +1,126 @@
-//! Identifies faulty participants from conflicting verified claims.
+//! What each participant verifiably stated, and the faults conflicting statements prove.
+//!
+//! Signatures are randomized, so one statement has any number of valid encodings with distinct
+//! identifiers. This ledger recognizes a statement by its meaning. It learns only from verified
+//! artifacts, so a forged copy can neither stand in for an honest one nor block it.
 //!
 //! Each faulty participant is reported once through
 //! [`Capability::Quarantine`](super::Capability::Quarantine). The voter executes it by blocking the
 //! participant at the network layer.
 
-use super::util::retire_prefix;
+use super::{
+    artifact::{Dependency, leader_digest},
+    util::retire_prefix,
+};
 use crate::{
     Viewable as _,
     multimmit::{
         algebra::CertificateDerivations,
         scheme::Scheme,
-        types::{Artifact, BlockRef, ChainId, TransactionBlockHeader, VoteBody},
+        types::{Artifact, ArtifactId, BlockRef, ChainId, TransactionBlockHeader, VoteBody},
     },
     types::{Attributable as _, Height, Participant, View},
 };
 use commonware_cryptography::{Digest, Hasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// The first authenticated claims of one signer in one view.
+/// How a signed statement stands against what its signer already stated in the view.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// No verified artifact of the signer carries this statement yet.
+    New,
+    /// A verified artifact already carries it.
+    Repeat,
+    /// The signer already made two other statements of its kind, which prove it faulty.
+    Excess,
+}
+
+/// One verified statement.
+#[derive(Clone, Debug)]
+struct Statement<D: Digest, T> {
+    value: T,
+    /// The artifact whose own signature carries the statement.
+    ///
+    /// It is `None` while only a certificate vouches for the statement, because certificate
+    /// assembly may still need the signer's own copy.
+    carrier: Option<ArtifactId<D>>,
+}
+
+/// The first statement of one kind a signer made in a view, and the first that contradicts it.
+///
+/// An honest signer makes one. Two prove the signer faulty, so further ones are not kept.
+#[derive(Clone, Debug)]
+struct Statements<D: Digest, T>([Option<Statement<D, T>>; 2]);
+
+impl<D: Digest, T> Default for Statements<D, T> {
+    fn default() -> Self {
+        Self([None, None])
+    }
+}
+
+impl<D: Digest, T> Statements<D, T> {
+    /// Returns where a signed copy of the statement `same` selects stands.
+    fn standing(&self, same: impl Fn(&T) -> bool) -> Standing {
+        match self.0.iter().flatten().find(|held| same(&held.value)) {
+            Some(held) if held.carrier.is_some() => Standing::Repeat,
+            Some(_) => Standing::New,
+            None if self.0.iter().all(Option::is_some) => Standing::Excess,
+            None => Standing::New,
+        }
+    }
+
+    /// Records the statement `same` selects, carried by the artifact `carrier` when it has its own
+    /// signature, and builds it with `make` only when it is not held yet.
+    ///
+    /// Returns where that copy stood and whether the statement contradicts another one.
+    fn record(
+        &mut self,
+        same: impl Fn(&T) -> bool,
+        make: impl FnOnce() -> T,
+        carrier: Option<ArtifactId<D>>,
+    ) -> (Standing, bool) {
+        let standing = self.standing(&same);
+        let conflict = self.0.iter().flatten().any(|held| !same(&held.value));
+        if standing == Standing::New {
+            if let Some(held) = self.0.iter_mut().flatten().find(|held| same(&held.value)) {
+                held.carrier = carrier;
+            } else if let Some(free) = self.0.iter_mut().find(|held| held.is_none()) {
+                *free = Some(Statement {
+                    value: make(),
+                    carrier,
+                });
+            }
+        }
+        (standing, conflict)
+    }
+
+    /// Forgets that the artifact `id` carries its statement, so another copy is new again.
+    fn release(&mut self, id: ArtifactId<D>) {
+        for held in self.0.iter_mut().flatten() {
+            if held.carrier == Some(id) {
+                held.carrier = None;
+            }
+        }
+    }
+}
+
+/// The verified statements of one signer in one view.
 #[derive(Clone, Debug)]
 struct ViewClaims<D: Digest> {
-    /// The digest of the leader block the signer proposed.
-    leader: Option<D>,
-    /// The vote body the signer signed.
-    vote: Option<VoteBody<D>>,
-    /// Whether the signer signed a no-vote.
-    novote: bool,
+    /// The leader blocks the signer proposed, by digest.
+    leaders: Statements<D, D>,
+    /// The bodies the signer voted for, with `None` for an abstention.
+    messages: Statements<D, Option<VoteBody<D>>>,
+    /// The signer's nullify share. Every share of a view states the same thing.
+    nullify: Statements<D, ()>,
 }
 
 impl<D: Digest> Default for ViewClaims<D> {
     fn default() -> Self {
         Self {
-            leader: None,
-            vote: None,
-            novote: false,
+            leaders: Statements::default(),
+            messages: Statements::default(),
+            nullify: Statements::default(),
         }
     }
 }
@@ -139,13 +226,16 @@ impl<D: Digest> ProducerEvidence<D> {
     }
 }
 
-/// Bounded evidence retained only long enough to compare live authenticated claims.
+/// The verified statements of every participant, retained only while state still reads their view.
+///
+/// It decides whether a signed view message or proposal says anything new, both before
+/// verification and at the verdict, because copies verified together pass the first check.
 ///
 /// Quarantine requires two claims by one participant that cannot both be honest. For one view,
 /// these are two leader blocks, two votes, or a vote and a no-vote. For one producer chain, they
 /// are two headers at one height or a header that does not extend its neighbor.
 pub(super) struct AccountabilityState<D: Digest> {
-    /// The first claims of each signer in each retained view.
+    /// The statements of each signer in each retained view.
     views: BTreeMap<(View, Participant), ViewClaims<D>>,
     producers: ProducerEvidence<D>,
     /// Participants already reported as faulty.
@@ -162,14 +252,62 @@ impl<D: Digest> AccountabilityState<D> {
         }
     }
 
-    /// Records one verified artifact and the votes in its verified transcript, and returns the
-    /// participants they newly prove faulty.
+    /// Returns where the signed view statement `artifact` makes stands.
+    ///
+    /// `provisions` are the artifact's own. They carry a proposal's leader digest. Any artifact
+    /// other than a view message or a proposal is new.
+    pub(super) fn standing<S: Scheme>(
+        &self,
+        artifact: &Artifact<S, D>,
+        provisions: &[Dependency<D>],
+    ) -> Standing {
+        let Some(claims) = artifact
+            .view()
+            .zip(artifact.signer())
+            .and_then(|slot| self.views.get(&slot))
+        else {
+            return Standing::New;
+        };
+        match artifact {
+            Artifact::LeaderBlock(_) => leader_digest(provisions).map_or(Standing::New, |digest| {
+                claims.leaders.standing(|held| *held == digest)
+            }),
+            Artifact::Vote(vote) => claims
+                .messages
+                .standing(|held| held.as_ref() == Some(vote.body())),
+            Artifact::NoVote(_) => claims.messages.standing(Option::is_none),
+            Artifact::Nullify(_) => claims.nullify.standing(|()| true),
+            _ => Standing::New,
+        }
+    }
+
+    /// Forgets that the dropped artifact `id` carries its statement, so a later copy is admitted.
+    pub(super) fn release<S: Scheme>(&mut self, id: ArtifactId<D>, artifact: &Artifact<S, D>) {
+        let Some(claims) = artifact
+            .view()
+            .zip(artifact.signer())
+            .and_then(|slot| self.views.get_mut(&slot))
+        else {
+            return;
+        };
+        claims.leaders.release(id);
+        claims.messages.release(id);
+        claims.nullify.release(id);
+    }
+
+    /// Records the verified artifact `id` and the votes in its verified transcript.
+    ///
+    /// Returns where the artifact's own statement stood before, and the participants it newly
+    /// proves faulty.
     pub(super) fn observe<H: Hasher<Digest = D>, S: Scheme>(
         &mut self,
+        id: ArtifactId<D>,
         artifact: &Artifact<S, D>,
+        provisions: &[Dependency<D>],
         derivations: Option<&CertificateDerivations<S, D>>,
-    ) -> Vec<Participant> {
+    ) -> (Standing, Vec<Participant>) {
         let mut proven = BTreeSet::new();
+        let mut standing = Standing::New;
         match artifact {
             Artifact::TransactionBlock(block) => {
                 if self.producers.observe::<H>(block.header()) {
@@ -177,40 +315,51 @@ impl<D: Digest> AccountabilityState<D> {
                 }
             }
             Artifact::LeaderBlock(block) => {
-                let signer = block.signer();
-                let digest = block.block().digest::<H>();
-                let claims = self.views.entry((block.view(), signer)).or_default();
-                if claims.leader.is_some_and(|prior| prior != digest) {
-                    proven.insert(signer);
+                let digest =
+                    leader_digest(provisions).unwrap_or_else(|| block.block().digest::<H>());
+                let claims = self.claims(block.view(), block.signer());
+                let (held, conflict) =
+                    claims
+                        .leaders
+                        .record(|held| *held == digest, || digest, Some(id));
+                standing = held;
+                if conflict {
+                    proven.insert(block.signer());
                 }
-                claims.leader.get_or_insert(digest);
             }
             Artifact::Vote(vote) => {
-                self.observe_vote(vote.signer(), vote.body(), &mut proven);
+                let body = Some(vote.body());
+                standing = self.message(vote.view(), vote.signer(), body, Some(id), &mut proven);
             }
             Artifact::NoVote(novote) => {
-                self.observe_novote(novote.signer(), novote.view(), &mut proven);
+                standing =
+                    self.message(novote.view(), novote.signer(), None, Some(id), &mut proven);
+            }
+            Artifact::Nullify(share) => {
+                let claims = self.claims(share.view(), share.signer());
+                standing = claims.nullify.record(|()| true, || (), Some(id)).0;
             }
             Artifact::Vqc(certificate) => {
                 for signer in certificate.novoters().iter() {
-                    self.observe_novote(signer, certificate.view(), &mut proven);
+                    self.message(certificate.view(), signer, None, None, &mut proven);
                 }
             }
             Artifact::DaVote(_)
             | Artifact::DaCertificate(_)
-            | Artifact::Nullify(_)
             | Artifact::Nullification(_)
             | Artifact::Lqc(_) => {}
         }
         if let Some(derivations) = derivations {
             for vote in derivations.votes() {
-                self.observe_vote(vote.signer, &vote.body, &mut proven);
+                let body = Some(&vote.body);
+                self.message(vote.body.view(), vote.signer, body, None, &mut proven);
             }
         }
-        proven
+        let proven = proven
             .into_iter()
             .filter(|participant| self.faulted.insert(*participant))
-            .collect()
+            .collect();
+        (standing, proven)
     }
 
     /// Records a proven fault found elsewhere, such as two DA shares verified off-thread, and
@@ -229,30 +378,29 @@ impl<D: Digest> AccountabilityState<D> {
         self.producers.retire(floors);
     }
 
-    fn observe_vote(
-        &mut self,
-        signer: Participant,
-        body: &VoteBody<D>,
-        proven: &mut BTreeSet<Participant>,
-    ) {
-        let claims = self.views.entry((body.view(), signer)).or_default();
-        if claims.novote || claims.vote.as_ref().is_some_and(|prior| prior != body) {
-            proven.insert(signer);
-        }
-        claims.vote.get_or_insert_with(|| body.clone());
+    fn claims(&mut self, view: View, signer: Participant) -> &mut ViewClaims<D> {
+        self.views.entry((view, signer)).or_default()
     }
 
-    fn observe_novote(
+    /// Records a vote for `body`, or an abstention without one, and notes `signer` in `proven` when
+    /// it contradicts another.
+    fn message(
         &mut self,
-        signer: Participant,
         view: View,
+        signer: Participant,
+        body: Option<&VoteBody<D>>,
+        carrier: Option<ArtifactId<D>>,
         proven: &mut BTreeSet<Participant>,
-    ) {
-        let claims = self.views.entry((view, signer)).or_default();
-        if claims.vote.is_some() {
+    ) -> Standing {
+        let (standing, conflict) = self.claims(view, signer).messages.record(
+            |held| held.as_ref() == body,
+            || body.cloned(),
+            carrier,
+        );
+        if conflict {
             proven.insert(signer);
         }
-        claims.novote = true;
+        standing
     }
 }
 

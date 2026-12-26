@@ -12,7 +12,7 @@ use crate::{
     multimmit::{
         config::Role,
         machine::{
-            artifact::{Dependency, IdentifiedArtifact},
+            artifact::{Dependency, IdentifiedArtifact, leader_digest},
             capability::{Capabilities, Capability, ResolverCommand},
             durability::{
                 Change, Cursor, DomainEvent, DurableEffect, EffectId, ReplayError, SignRequest,
@@ -714,11 +714,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Artifact::LeaderBlock(block) = artifact else {
             return;
         };
-        let leader = provisions.iter().find_map(|provision| match provision {
-            Dependency::Leader { digest, .. } => Some(*digest),
-            Dependency::Vqc(_) => None,
-        });
-        if let Some(leader) = leader {
+        if let Some(leader) = leader_digest(provisions) {
             self.report_history(LeaderHistory::new(block.block(), leader));
         }
     }

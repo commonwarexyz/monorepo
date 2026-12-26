@@ -119,20 +119,21 @@ pub(crate) enum Rejection {
     ArtifactTooLarge,
     /// Uncertified traffic is too far ahead of the current view.
     FutureView,
+    /// No retained state reads an artifact of this kind from so old a view.
+    RetiredView,
     /// A producer block or DA vote is too far above its chain's certified height.
     FutureHeight,
     /// A DA vote this node cannot use, because it does not recover the vote's chain's
     /// certificates or holds no verified producer block for the vote's header.
     Unsolicited,
-    /// The chain position already holds its limit of this artifact kind. The limit is the
-    /// signer's one DA vote, or the maximum number of verified producer blocks.
+    /// The chain position or view already holds its limit of this artifact kind. The limit is the
+    /// signer's one DA vote, the maximum number of verified producer blocks, or the two conflicting
+    /// statements that prove a signer faulty.
     PositionFull,
     /// The bounded future-view index is full.
     FutureArtifactsFull,
     /// The artifact cache is full.
     ArtifactCacheFull,
-    /// The bounded set of dependency-bearing observations is full.
-    DependencyWaitersFull,
     /// No verification job slot is available.
     VerificationJobsFull,
     /// The observation cohort exceeds the configured batch bound.
@@ -145,10 +146,7 @@ impl Rejection {
     pub(crate) const fn is_capacity(&self) -> bool {
         matches!(
             self,
-            Self::FutureArtifactsFull
-                | Self::ArtifactCacheFull
-                | Self::DependencyWaitersFull
-                | Self::VerificationJobsFull
+            Self::FutureArtifactsFull | Self::ArtifactCacheFull | Self::VerificationJobsFull
         )
     }
 }
@@ -182,7 +180,7 @@ impl<D: Digest> ObservationResult<D> {
 pub(crate) enum ObservationStatus {
     /// A verification request was emitted.
     Scheduled,
-    /// The exact artifact or an equivalent certificate fact was already retained.
+    /// A verified artifact already states the same, or this exact artifact is retained.
     Duplicate,
     /// The artifact failed a bounded pre-verification check.
     Rejected(Rejection),

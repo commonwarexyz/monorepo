@@ -10,16 +10,14 @@ use crate::{
             verification::{Observation, VerificationTicket},
         },
         scheme::Scheme,
-        types::{
-            Artifact, ArtifactId, BlockRef, CertificateId, ChainId, DaVote, TransactionBlockHeader,
-        },
+        types::{Artifact, ArtifactId, BlockRef, ChainId, DaVote, TransactionBlockHeader},
     },
     types::{Attributable as _, Height, Participant, View},
 };
 use commonware_cryptography::Digest;
 use core::ops::Bound;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -55,8 +53,23 @@ pub(crate) struct ArtifactEntry<S: Scheme, D: Digest> {
     pub(crate) future: bool,
     /// Set once the view state observed the artifact, so promotion does not observe it again.
     pub(crate) view_observed: bool,
-    /// Set while the artifact holds one of the bounded dependency-waiter slots.
-    pub(crate) dependency_slot: bool,
+}
+
+impl<S: Scheme, D: Digest> ArtifactEntry<S, D> {
+    /// Returns the signer whose share of early slots the artifact takes.
+    ///
+    /// A verified message from a peer is early while it waits on a dependency or belongs to a
+    /// future view. An unverified one takes no share, because anyone can forge its signer.
+    fn early(&self) -> Option<Participant> {
+        let held = match self.state {
+            ArtifactState::Waiting(_) => true,
+            ArtifactState::Ready => self.future,
+            ArtifactState::Pending(_) | ArtifactState::Dropped => false,
+        };
+        (held && self.local_exposure.is_none())
+            .then(|| self.artifact.signer())
+            .flatten()
+    }
 }
 
 /// Where an artifact entering the store sits against the retention floors.
@@ -75,6 +88,14 @@ pub(crate) type VoteSlotKey = (ChainId, Height, Participant);
 /// Returns the slot `vote` takes: its chain position and signer.
 pub(crate) fn vote_slot_key<S: Scheme, D: Digest>(vote: &DaVote<S, D>) -> VoteSlotKey {
     (vote.header().chain(), vote.header().height(), vote.signer())
+}
+
+/// A signer's first retained data-availability vote at one chain position, and one that names
+/// another header. An honest signer votes for one header, so two suffice as evidence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VoteSlot<D: Digest> {
+    pub(crate) first: ArtifactId<D>,
+    pub(crate) conflicting: Option<ArtifactId<D>>,
 }
 
 /// The verified producer blocks retained at one chain position, in verification order.
@@ -99,16 +120,16 @@ pub(crate) struct ArtifactStore<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) swept_floors: Vec<Option<Height>>,
     /// Retained artifacts whose state changed in a way that may make them retirable.
     pub(in crate::multimmit::machine) retirement_pending: Vec<ArtifactId<D>>,
-    /// Ready V-QCs by certificate identifier.
-    pub(in crate::multimmit::machine) vqcs: BTreeMap<CertificateId<D>, ArtifactId<D>>,
     /// Retained artifacts above the current view, by view.
     pub(in crate::multimmit::machine) future: BTreeSet<(View, ArtifactId<D>)>,
+    /// Verified messages from peers that cannot act yet, by signer. It bounds how many one signer
+    /// holds, so a faulty signer competes only with itself.
+    pub(in crate::multimmit::machine) early: BTreeMap<Participant, BTreeSet<(View, ArtifactId<D>)>>,
     /// Verified producer blocks by chain position. It bounds the forks retained at one height.
     pub(in crate::multimmit::machine) verified_blocks:
         BTreeMap<(ChainId, Height), VerifiedBlocks<D>>,
-    /// The data-availability vote each signer holds at a chain position above the durable
-    /// certified tip.
-    pub(in crate::multimmit::machine) vote_slots: BTreeMap<VoteSlotKey, ArtifactId<D>>,
+    /// The data-availability votes from peers each signer holds at a chain position.
+    pub(in crate::multimmit::machine) vote_slots: BTreeMap<VoteSlotKey, VoteSlot<D>>,
     /// Artifacts promoted to [`ArtifactState::Ready`] since the last drain, in promotion order.
     ///
     /// Admission telemetry needs the set of newly ready artifacts. Tracking promotions as they
@@ -130,8 +151,8 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
             swept_view: None,
             swept_floors: Vec::new(),
             retirement_pending: Vec::new(),
-            vqcs: BTreeMap::new(),
             future: BTreeSet::new(),
+            early: BTreeMap::new(),
             verified_blocks: BTreeMap::new(),
             vote_slots: BTreeMap::new(),
             newly_ready: Vec::new(),
@@ -191,9 +212,23 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
                 }
             }
             Artifact::DaVote(vote) => {
-                let key = vote_slot_key(vote);
-                if self.vote_slots.get(&key) == Some(&id) {
-                    self.vote_slots.remove(&key);
+                if let Entry::Occupied(mut slot) = self.vote_slots.entry(vote_slot_key(vote)) {
+                    let VoteSlot { first, conflicting } = *slot.get();
+                    if conflicting == Some(id) {
+                        slot.get_mut().conflicting = None;
+                    } else if first == id {
+                        match conflicting {
+                            Some(first) => {
+                                slot.insert(VoteSlot {
+                                    first,
+                                    conflicting: None,
+                                });
+                            }
+                            None => {
+                                slot.remove();
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -202,7 +237,92 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
             let view = view.expect("a future artifact must have a view");
             self.future.remove(&(view, id));
         }
+        if let Some((signer, view)) = entry.early().zip(view) {
+            remove_indexed(&mut self.early, &signer, &(view, id));
+        }
         Some(entry)
+    }
+
+    /// Changes the retained artifact `id` and keeps the early index in step.
+    ///
+    /// Every change to an entry's state, future mark or local exposure goes through here.
+    pub(super) fn update<T>(
+        &mut self,
+        id: ArtifactId<D>,
+        change: impl FnOnce(&mut ArtifactEntry<S, D>) -> T,
+    ) -> T {
+        let entry = self
+            .artifacts
+            .get_mut(&id)
+            .expect("an updated artifact must be retained");
+        let before = entry.early();
+        let output = change(entry);
+        let after = entry.early();
+        if before != after
+            && let Some(view) = entry.artifact.view()
+        {
+            if let Some(signer) = before {
+                remove_indexed(&mut self.early, &signer, &(view, id));
+            }
+            if let Some(signer) = after {
+                self.early.entry(signer).or_default().insert((view, id));
+            }
+        }
+        output
+    }
+
+    /// Clears the future mark on every indexed artifact at or below `view` and returns them.
+    pub(in crate::multimmit::machine) fn release_future(
+        &mut self,
+        view: View,
+    ) -> Vec<ArtifactId<D>> {
+        let mut released = Vec::new();
+        while let Some((future, id)) = self.future.first().copied() {
+            if future > view {
+                break;
+            }
+            self.future.pop_first();
+            self.update(id, |entry| entry.future = false);
+            released.push(id);
+        }
+        released
+    }
+
+    /// Returns the early artifact `signer` loses once it holds more than `limit` in `current`.
+    ///
+    /// The oldest one from a view already left goes first, then the one farthest ahead, so the
+    /// messages of the current view stay longest.
+    pub(super) fn surplus_early(
+        &self,
+        signer: Participant,
+        current: View,
+        limit: usize,
+    ) -> Option<ArtifactId<D>> {
+        let held = self.early.get(&signer).filter(|held| held.len() > limit)?;
+        held.first()
+            .filter(|(view, _)| *view < current)
+            .or_else(|| held.last())
+            .map(|(_, id)| *id)
+    }
+
+    /// Returns whether `signer`, holding `limit` early artifacts, would lose `arriving` first if it
+    /// became one more, by the order of [`Self::surplus_early`].
+    pub(super) fn exceeds_share(
+        &self,
+        signer: Participant,
+        current: View,
+        limit: usize,
+        arriving: (View, ArtifactId<D>),
+    ) -> bool {
+        let Some(held) = self.early.get(&signer).filter(|held| held.len() >= limit) else {
+            return false;
+        };
+        let oldest = held.first().map_or(arriving, |first| arriving.min(*first));
+        if oldest.0 < current {
+            arriving == oldest
+        } else {
+            held.last() < Some(&arriving)
+        }
     }
 
     /// Records the verified producer block `id` at `position`.
@@ -243,19 +363,42 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
             })
     }
 
-    /// Records `id` as the data-availability vote held at `key`.
-    pub(super) fn claim_vote_slot(&mut self, key: VoteSlotKey, id: ArtifactId<D>) {
-        let previous = self.vote_slots.insert(key, id);
-        debug_assert!(previous.is_none(), "a vote slot must be free when claimed");
+    /// Returns the retained vote in `vote`'s slot that names another header, and whether the slot
+    /// has room for `vote`.
+    ///
+    /// `late` votes, at or below the certified tip, may add one conflicting header as evidence.
+    pub(super) fn vote_slot(
+        &self,
+        vote: &DaVote<S, D>,
+        late: bool,
+    ) -> (Option<&Arc<Artifact<S, D>>>, bool) {
+        let Some(slot) = self.vote_slots.get(&vote_slot_key(vote)) else {
+            return (None, true);
+        };
+        let conflicting = [Some(slot.first), slot.conflicting]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.artifacts.get(&id))
+            .map(|entry| &entry.artifact)
+            .find(|held| {
+                matches!(held.as_ref(), Artifact::DaVote(held) if held.header() != vote.header())
+            });
+        let free = late && slot.conflicting.is_none() && conflicting.is_some();
+        (conflicting, free)
     }
 
-    /// Drops the ready V-QC index entries a forgotten artifact `id` provided.
-    pub(super) fn forget_vqcs(&mut self, id: ArtifactId<D>, provisions: &[Dependency<D>]) {
-        for provision in provisions {
-            if let Dependency::Vqc(certificate) = provision
-                && self.vqcs.get(certificate) == Some(&id)
-            {
-                self.vqcs.remove(certificate);
+    /// Records `id` in the vote slot `key`, which must have room.
+    pub(super) fn claim_vote_slot(&mut self, key: VoteSlotKey, id: ArtifactId<D>) {
+        match self.vote_slots.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(VoteSlot {
+                    first: id,
+                    conflicting: None,
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                let previous = slot.get_mut().conflicting.replace(id);
+                debug_assert!(previous.is_none(), "a vote slot must be free when claimed");
             }
         }
     }

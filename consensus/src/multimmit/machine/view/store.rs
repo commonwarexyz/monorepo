@@ -49,9 +49,9 @@ pub(super) type StickyMessage<S, D> = (ArtifactId<D>, MessageRecord<S, D>);
 /// A verified nullify share at its earliest observation.
 pub(super) type NullifyRecord<S, D> = Observed<Held<NullifyKind, S, D>>;
 
-/// A view's verified nullifications by artifact.
-pub(super) type NullificationRecords<S, D> =
-    ObservedList<ArtifactId<D>, Held<NullificationKind, S, D>>;
+/// The verified nullification held for a view, with its artifact id. Any other proves the same.
+pub(super) type NullificationRecord<S, D> =
+    (ArtifactId<D>, Observed<Held<NullificationKind, S, D>>);
 
 /// A view's verified V-QCs by certificate and artifact, so equal observations order by
 /// certificate.
@@ -214,10 +214,12 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     ) {
         match self.entry_mut(view).leaders.entry(digest) {
             Entry::Vacant(entry) => {
+                let parent = source.get().parent();
                 entry.insert(Observed {
                     observation,
                     value: source,
                 });
+                self.name(parent);
             }
             Entry::Occupied(mut entry) => {
                 if observation < entry.get().observation {
@@ -342,17 +344,24 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         }
     }
 
-    /// Records a verified nullification at its earliest observation.
+    /// Records the first verified nullification of a view, at its earliest observation.
     pub(super) fn observe_nullification(
         &mut self,
         id: ArtifactId<D>,
         observation: Observation,
         certificate: Held<NullificationKind, S, D>,
     ) {
-        self.entry_mut(certificate.get().view())
-            .nullification
-            .records
-            .upsert_min(id, observation, || certificate);
+        let track = &mut self.entry_mut(certificate.get().view()).nullification;
+        match &mut track.records {
+            Some((held, record)) if *held == id => {
+                record.observation = record.observation.min(observation);
+            }
+            Some(_) => {}
+            None => {
+                let value = certificate;
+                track.records = Some((id, Observed { observation, value }));
+            }
+        }
     }
 
     /// Records a verified V-QC and retains its block as a proposal parent.
@@ -371,9 +380,6 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         let leader = validated.leader();
         let id = self.retain_parent(&certificate, validated)?;
         let view = certificate.get().view();
-        if view <= self.retired_transitions && self.vqc_forwarded(view) {
-            return Ok(());
-        }
         self.record_leader(observation, certificate.widen(), (view, leader));
         self.entry_mut(view)
             .vqc
@@ -403,19 +409,41 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 }
             }
         }
-        let validated = validate_vqc::<H, S, D>(certificate.get(), self.config)
-            .map_err(|_| ViewError::Certificate)?;
+        self.retain_vqc::<H>(artifact, None)
+    }
+
+    /// Retains the block a V-QC certifies as a proposal parent, validating it unless `validated`
+    /// already holds the result.
+    pub(crate) fn retain_vqc<H: Hasher<Digest = D>>(
+        &mut self,
+        artifact: &Arc<Artifact<S, D>>,
+        validated: Option<ValidatedVqc<D>>,
+    ) -> Result<CertificateId<D>, ViewError> {
+        let certificate = Held::<VqcKind, S, D>::try_new(artifact).ok_or(ViewError::Certificate)?;
+        let validated = match validated {
+            Some(validated) => validated,
+            None => validate_vqc::<H, S, D>(certificate.get(), self.config)
+                .map_err(|_| ViewError::Certificate)?,
+        };
         self.retain_parent(&certificate, validated)
     }
 
-    /// Retains the block a validated V-QC certifies as a proposal parent.
-    pub(crate) fn retain_validated_vqc_parent(
-        &mut self,
-        artifact: &Arc<Artifact<S, D>>,
-        validated: ValidatedVqc<D>,
-    ) -> Result<CertificateId<D>, ViewError> {
-        let certificate = Held::<VqcKind, S, D>::try_new(artifact).ok_or(ViewError::Certificate)?;
-        self.retain_parent(&certificate, validated)
+    /// Drops the proposal parent `id` of `view` with its V-QC record.
+    ///
+    /// The leader block the V-QC designated stays with its view, because a late finality fact still
+    /// reports that leader's history.
+    pub(super) fn drop_parent(&mut self, view: View, id: CertificateId<D>) {
+        self.parents.remove(&id);
+        if let Entry::Occupied(mut ids) = self.parents_by_view.entry(view) {
+            ids.get_mut().retain(|held| *held != id);
+            if ids.get().is_empty() {
+                ids.remove();
+            }
+        }
+        if let Some(entry) = self.views.get_mut(&view) {
+            entry.vqc.records.remove((id, ArtifactId::new(id.get())));
+            self.refresh_view(view);
+        }
     }
 
     fn retain_parent(
@@ -469,6 +497,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         }
 
         self.parents.insert(id, record);
+        self.changed_parents.insert(certificate.view());
         let ids = self.parents_by_view.entry(certificate.view()).or_default();
         let index = ids.binary_search(&id).unwrap_or_else(|index| index);
         ids.insert(index, id);

@@ -150,12 +150,12 @@ fn assert_profile_resource_bounds(
 ) {
     let resources = profile.resources();
     assert!(inspection.cached_artifacts() <= resources.max_cached_artifacts());
-    assert!(inspection.waiting_artifacts() <= resources.max_dependency_waiters());
+    assert!(inspection.waiting_artifacts() <= profile.max_waiting_artifacts());
     assert!(inspection.future_artifacts() <= resources.max_future_artifacts());
     assert!(inspection.verification_jobs().len() <= resources.max_inflight_verifications());
     assert!(inspection.local_artifacts() <= resources.max_cached_artifacts());
     assert!(inspection.outbox().len() <= resources.max_outbox_effects());
-    assert!(inspection.resolution_jobs() <= resources.max_dependency_waiters());
+    assert!(inspection.resolution_jobs() <= resources.max_proof_requests());
     assert!(inspection.pools().len() <= resources.max_finality_pools());
     assert!(inspection.finality().len() <= resources.max_finality_pools());
     assert!(inspection.retained_artifact_references() <= resources.max_cached_artifacts());
@@ -1132,7 +1132,7 @@ async fn wait_served(
 fn duplicated_reordered_certificates_converge_after_healing() {
     let executor = DeterministicRunner::new(
         DeterministicConfig::new()
-            .with_seed(102)
+            .with_seed(3)
             .with_timeout(Some(Duration::from_secs(600))),
     );
     executor.start(|context| async move {
@@ -1145,7 +1145,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
                 extras: 1,
                 latency: Duration::from_millis(200),
                 jitter: Duration::from_millis(150),
-                ..ClusterOptions::new(102, 6)
+                ..ClusterOptions::new(3, 6)
             },
         )
         .await;

@@ -541,7 +541,7 @@ fn crash_recovery_rejects_mismatched_old_resolution_completions_as_stale() {
                 machine.durable.state.generation,
                 key,
                 crate::multimmit::machine::ViewRequirement::Exit,
-                machine.profile().resources().max_dependency_waiters(),
+                machine.profile().resources().max_proof_requests(),
             )
             .unwrap()
             .unwrap()
@@ -557,7 +557,7 @@ fn crash_recovery_rejects_mismatched_old_resolution_completions_as_stale() {
                 restored.durable.state.generation,
                 key,
                 crate::multimmit::machine::ViewRequirement::Exit,
-                restored.profile().resources().max_dependency_waiters(),
+                restored.profile().resources().max_proof_requests(),
             )
             .unwrap()
             .unwrap()

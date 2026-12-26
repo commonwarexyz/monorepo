@@ -241,6 +241,7 @@ covered a different certificate.
 - `multimmit::machine::tests::crypto::inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips`
 - `multimmit::machine::tests::view::local_vqc_emits_quorum_then_grows_to_the_full_sticky_transcript`
 - `multimmit::machine::tests::proposal::proposal_accepts_exact_lower_parent_with_complete_gap`
+- `multimmit::machine::tests::floors::a_node_votes_on_the_anchor_an_lqc_proves`
 - `multimmit::machine::tests::durability::replay_requires_the_views_first_vqc_forwarding_before_a_current_lqc_floor`
 - `multimmit::actors::voter::egress::tests::previously_broadcast_parent_is_omitted_from_proposal`
 - `multimmit::actors::voter::egress::tests::updated_broadcast_parent_is_attached_to_proposal`
@@ -466,6 +467,11 @@ replay before beginning a new generation. See [Resource bounds].
 - `multimmit::machine::tests::capacity::a_deep_pipeline_producer_holds_at_most_its_height_window`
 - `multimmit::actors::voter::chain_plane::tests::cancelled_validations_hold_capacity_until_reaped`
 - `multimmit::machine::tests::admission::ingress_bounds_apply_before_verification`
+- `multimmit::machine::tests::admission::a_same_view_flood_of_certificates_keeps_one_vote_per_signer`
+- `multimmit::machine::tests::admission::a_retired_vqc_lives_only_while_something_names_it`
+- `multimmit::machine::tests::admission::an_evicted_future_certificate_leaves_no_record`
+- `multimmit::machine::tests::admission::a_resigned_block_does_not_take_the_slot_of_a_conflicting_one`
+- `multimmit::machine::tests::admission::forged_certificates_do_not_drop_early_votes`
 - `multimmit::actors::ingress::tests::unit::frame_credit_limits_data_and_reserves_a_critical_worker`
 - `multimmit::machine::tests::view::memory_plateaus_while_finality_stalls`
 - `multimmit::machine::tests::producer::recovered_chain_signing_reservations_use_global_capacity`

@@ -92,6 +92,29 @@ fn full_publication_outbox_does_not_block_view_certificate_assembly() {
     assert_eq!(machine.live_snapshot_for_test().outbox().len(), 1);
 }
 
+/// The caller checks for one free artifact slot before each drive. A scan left over from another
+/// view and the scan of the driven view must therefore not both issue a job in one drive.
+#[test]
+fn a_drive_that_finishes_another_views_scan_issues_one_job() {
+    let (mut machine, _) = Harness::observer().participants(6).start();
+    for view in [1, 2] {
+        for signer in 0..3 {
+            let share = Artifact::Nullify(nullify(&machine, View::new(view), signer));
+            record_view_fact(&mut machine, Observation::new(view, signer), share);
+        }
+    }
+    let generation = machine.generation();
+    let mut issued = Vec::new();
+    for (view, budget) in [(2, 1), (1, 1_000), (1, 1_000)] {
+        machine
+            .views
+            .drive_view_certificates::<Sha256>(generation, View::new(view), budget)
+            .unwrap();
+        issued.push(machine.views.certificate_reservations());
+    }
+    assert_eq!(issued, [0, 1, 2]);
+}
+
 #[test]
 fn locally_assembled_vqc_forwards_and_exits_in_one_work_quantum() {
     let profile = Harness::observer().participants(6).profile();
@@ -2095,7 +2118,6 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
             .all(|effect| !matches!(effect, Capability::Resolver(ResolverCommand::Resolve(_))))
     );
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
-    assert_eq!(machine.dependencies.slots, 1);
     assert!(machine.store.artifacts.contains_key(&orphan_id));
 
     // Two nullifications advance the view and retire the waiting proposal.
@@ -2119,7 +2141,6 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
     assert_eq!(machine.inspect().view(), View::new(3));
     assert_eq!(machine.retired_view(), View::new(1));
     assert_eq!(machine.inspect().waiting_artifacts(), 0);
-    assert_eq!(machine.dependencies.slots, 0);
     assert!(!machine.store.artifacts.contains_key(&orphan_id));
 }
 

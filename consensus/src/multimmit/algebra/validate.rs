@@ -62,10 +62,6 @@ pub(crate) struct ValidatedVqc<D: Digest> {
 }
 
 impl<D: Digest> ValidatedVqc<D> {
-    pub(crate) const fn id(&self) -> CertificateId<D> {
-        self.id
-    }
-
     pub(crate) const fn leader(&self) -> D {
         self.leader
     }
