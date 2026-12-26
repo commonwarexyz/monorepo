@@ -385,6 +385,7 @@ pub struct StorageFaultController {
     failed_ops: AtomicU8,
     accepted_panics: AtomicUsize,
     carried_panics: AtomicUsize,
+    observed: AtomicUsize,
     accept_victim_panics: AtomicBool,
     accept_after_delivery: AtomicBool,
     delivered: AtomicBool,
@@ -425,6 +426,7 @@ impl StorageFaultController {
             failed_ops: AtomicU8::new(0),
             accepted_panics: AtomicUsize::new(0),
             carried_panics: AtomicUsize::new(0),
+            observed: AtomicUsize::new(0),
             accept_victim_panics: AtomicBool::new(false),
             accept_after_delivery: AtomicBool::new(false),
             delivered: AtomicBool::new(false),
@@ -574,6 +576,14 @@ impl StorageFaultController {
         self.accepted_panics.load(Ordering::Relaxed)
     }
 
+    /// The failures of the victim's current incarnation that reached an operation: delivered
+    /// errors and swallowed draws. A failed [`Blob::start_sync`] draws when it starts but reaches
+    /// its caller only when its handle is awaited, so a handle dropped unawaited counts in
+    /// [`Self::injected`] and not here.
+    pub fn observed(&self) -> usize {
+        self.observed.load(Ordering::Relaxed)
+    }
+
     /// The panics outside victim tasks the [`scope`] hook let unwind in the victim's current
     /// incarnation because they carry a delivered failure
     /// ([`Self::set_accept_carried_failures`]); [`Self::accepted_panics`] does not count them.
@@ -581,9 +591,9 @@ impl StorageFaultController {
         self.carried_panics.load(Ordering::Relaxed)
     }
 
-    /// Forgets what the victim's previous incarnation received: its injected failures, whether
-    /// one was delivered and the errors delivered, the operations they failed, and its accepted
-    /// and carried panics. A driver calls it whenever the victim's engine is crashed or about to
+    /// Forgets what the victim's previous incarnation received: its injected and observed
+    /// failures, whether one was delivered and the errors delivered, the operations they failed,
+    /// and its accepted and carried panics. A driver calls it whenever the victim's engine is crashed or about to
     /// be built again, so no failure of one incarnation excuses a return of the next.
     pub fn begin_incarnation(&self) {
         self.injected.store(0, Ordering::Relaxed);
@@ -592,6 +602,7 @@ impl StorageFaultController {
         self.failed_ops.store(0, Ordering::Relaxed);
         self.accepted_panics.store(0, Ordering::Relaxed);
         self.carried_panics.store(0, Ordering::Relaxed);
+        self.observed.store(0, Ordering::Relaxed);
     }
 
     /// A draw below `bound` from the controller's stream; zero for a zero bound.
@@ -636,6 +647,7 @@ impl StorageFaultController {
         self.failed_ops.fetch_or(op.0, Ordering::Relaxed);
         if self.swallow.load(Ordering::Relaxed) || self.swallow_next.swap(false, Ordering::Relaxed)
         {
+            self.observed.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         Some(Error::Io(Arc::new(io::Error::other(format!(
@@ -649,6 +661,7 @@ impl StorageFaultController {
     /// [`Self::set_accept_carried_failures`], and returns it.
     fn deliver(&self, error: Error) -> Error {
         self.delivered.store(true, Ordering::Relaxed);
+        self.observed.fetch_add(1, Ordering::Relaxed);
         if let Error::Io(io) = &error {
             self.carried.lock().push(io.to_string());
         }
@@ -1762,6 +1775,32 @@ mod tests {
             assert_eq!(observed.injected(), 1);
             assert_eq!(observed.accepted_panics(), 1);
             assert_eq!(take_stray_panic(), None);
+        });
+    }
+
+    /// A failed sync counts as observed only when its handle is awaited: a
+    /// handle dropped unawaited stays injected and unobserved, and a swallowed
+    /// failure counts as observed at once.
+    #[test]
+    fn a_failed_sync_is_observed_when_its_handle_is_awaited() {
+        let controller = controller(&[]);
+        let _scope = scope(controller.clone());
+        deterministic::Runner::default().start(|context| async move {
+            let victim =
+                StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
+            let (blob, _) = victim.open(VICTIM, b"a").await.unwrap();
+            controller.arm(Ops::SYNC, 100);
+            drop(blob.start_sync().await);
+            assert_eq!((controller.injected(), controller.observed()), (1, 0));
+            let sync = blob.start_sync().await;
+            assert_eq!((controller.injected(), controller.observed()), (2, 0));
+            assert!(is_io(sync.await));
+            assert_eq!((controller.injected(), controller.observed()), (2, 1));
+            controller.set_swallow(true);
+            assert!(!is_io(blob.start_sync().await.await));
+            assert_eq!((controller.injected(), controller.observed()), (3, 2));
+            controller.begin_incarnation();
+            assert_eq!((controller.injected(), controller.observed()), (0, 0));
         });
     }
 
