@@ -26,7 +26,7 @@ use crate::{
     },
     translator::{Translator as _, TwoCap},
 };
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
@@ -44,7 +44,9 @@ use core::{
         Range,
     },
 };
-use std::{borrow::Cow, collections::BTreeMap, iter, mem, sync::Arc};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::{borrow::Cow, iter, mem, sync::Arc};
 use tracing::debug;
 
 type DiffVec<K, F> = Vec<(K, DiffEntry<F>)>;
@@ -349,6 +351,18 @@ fn merge_by<T>(a: Vec<T>, b: Vec<T>, less: impl Fn(&T, &T) -> bool) -> Vec<T> {
     merged
 }
 
+/// After matching existing keys by location, emit the remaining puts in key order.
+/// The mutation table's iteration order must never affect the operation log.
+fn creates<K: Key, V: Send>(
+    mutations: AHashMap<K, Option<V>>,
+    strategy: &impl Strategy,
+) -> Vec<(K, V)> {
+    let mut created = Vec::with_capacity(mutations.len());
+    created.extend(mutations.into_iter().filter_map(|(k, v)| Some((k, v?))));
+    strategy.sort_unstable_by(&mut created, |a, b| a.0.cmp(&b.0));
+    created
+}
+
 /// Where this batch's inherited state comes from.
 enum Base<F: Family, H: Hasher, U: update::Update, S: Strategy> {
     /// Created from the DB via `db.new_batch()`, at this state.
@@ -392,7 +406,7 @@ where
     metadata: Option<U::Value>,
 
     /// Pending mutations. `Some(value)` for upsert, `None` for delete.
-    mutations: BTreeMap<U::Key, Option<U::Value>>,
+    mutations: AHashMap<U::Key, Option<U::Value>>,
 
     /// The DB state or parent batch this batch was created from.
     base: Base<F, H, U, S>,
@@ -658,7 +672,7 @@ where
     /// The database the batch was validated against.
     db: Compatible<'a, Db<F, E, C, I, H, U, S, N>>,
     /// Pending mutations. `Some(value)` for upsert, `None` for delete.
-    mutations: BTreeMap<U::Key, Option<U::Value>>,
+    mutations: AHashMap<U::Key, Option<U::Value>>,
     /// Metadata for this batch's commit.
     metadata: Option<U::Value>,
     /// Merkleization state, including the retained ancestor chain.
@@ -1070,7 +1084,7 @@ where
     /// already has its successor in the ancestor.
     fn gather_existing_locations<E, C, I, const N: usize>(
         &self,
-        mutations: &BTreeMap<U::Key, Option<U::Value>>,
+        mutations: &AHashMap<U::Key, Option<U::Value>>,
         db: Compatible<'_, Db<F, E, C, I, H, U, S, N>>,
     ) -> Vec<Location<F>>
     where
@@ -1104,7 +1118,12 @@ where
                     .map(|diff| diff.as_slice())
                     .chain(applied_parent),
             );
-            for (key, value) in mutations {
+            // Each ancestor cursor advances in key order. With no ancestor the index
+            // probes above can run in any order because locations are sorted below.
+            let mut ordered: Vec<_> = mutations.iter().collect();
+            db.strategy()
+                .sort_unstable_by(&mut ordered, |a, b| a.0.cmp(b.0));
+            for (key, value) in ordered {
                 match ancestors.resolve(key) {
                     // A later put recreates the key, even if the index still holds an older write.
                     // Pending ancestors hold the neighbors their deletes rewrote. An applied
@@ -1592,13 +1611,13 @@ where
     /// chain.
     #[allow(clippy::type_complexity)]
     fn resolve_update_parts(
-        mut mutations: BTreeMap<U::Key, Option<U::Value>>,
+        mut mutations: AHashMap<U::Key, Option<U::Value>>,
         keys: Vec<U::Key>,
         mut resolutions: Vec<StagedResolution<F, U>>,
         mut slots: Vec<Slot<U::Value>>,
         unstaged: Vec<(U::Key, Option<U::Value>)>,
         strategy: &S,
-    ) -> (BTreeMap<U::Key, Option<U::Value>>, StagedUpdates<F, U>)
+    ) -> (AHashMap<U::Key, Option<U::Value>>, StagedUpdates<F, U>)
     where
         U: update::Parts,
     {
@@ -2395,10 +2414,8 @@ where
         }
 
         // A key absent from the parent is a create even if an ancestor deleted it.
-        for (key, value) in mutations {
-            if let Some(value) = value {
-                walked.push_create(update::Unordered(key, value));
-            }
+        for (key, value) in creates(mutations, db.strategy()) {
+            walked.push_create(update::Unordered(key, value));
         }
 
         // Advance the floor and emit any deferred decisions.
@@ -2574,13 +2591,10 @@ where
 
         // Keep creates in key order for candidate lookups and operation emission,
         // including keys re-created after an ancestor deleted them.
-        let mut created = Vec::with_capacity(mutations.len());
-        for (key, value) in mutations {
-            if let Some(value) = value {
-                neighbors.next.push(key.clone());
-                created.push((key, value));
-            }
-        }
+        let created = creates(mutations, db.strategy());
+        neighbors
+            .next
+            .extend(created.iter().map(|(key, _)| key.clone()));
 
         // Look up prev_translated_key for created/deleted keys, including staged deletes. The
         // bucket before a key usually holds one location.
@@ -3110,7 +3124,7 @@ where
     pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, U, S> {
         UnmerkleizedBatch {
             journal_batch: self.journal_batch.new_batch(),
-            mutations: BTreeMap::new(),
+            mutations: AHashMap::new(),
             metadata: None,
             base: Base::Child(Arc::clone(self)),
         }
@@ -3271,7 +3285,7 @@ where
     pub fn new_batch(&self) -> UnmerkleizedBatch<F, H, U, S> {
         UnmerkleizedBatch {
             journal_batch: self.log.new_batch(),
-            mutations: BTreeMap::new(),
+            mutations: AHashMap::new(),
             metadata: None,
             base: Base::Db(self.commitment()),
         }
@@ -3406,6 +3420,48 @@ pub(crate) mod tests {
     type AnyOrdered = AnyOrderedOf<sha256::Digest>;
     type CurrentUnordered = CurrentUnorderedOf<sha256::Digest>;
     type CurrentOrdered = CurrentOrderedOf<sha256::Digest>;
+
+    /// The mutation table must not leak insertion order into the operation log, even when
+    /// reads mix a pending parent with colliding index entries and brand new keys.
+    #[test]
+    fn mutation_order_preserves_log_and_root() {
+        deterministic::Runner::default().start(|context| async move {
+            let key = |i: u64| colliding_digest((i % 16) as u8, i);
+            let value = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+            let seed: Vec<_> = (0..64).map(|i| (key(i), Some(value(i)))).collect();
+            let pending: Vec<_> = (32..96)
+                .map(|i| (key(i), (i % 3 != 0).then(|| value(i + 100))))
+                .collect();
+            let writes: Vec<_> = (0..256)
+                .map(|i| (key(i), (i % 5 != 0).then(|| value(i + 200))))
+                .collect();
+
+            macro_rules! check {
+                ($db:ty, $name:literal) => {{
+                    let db =
+                        <$db>::init(context.child($name), fixed_db_config::<OneCap>($name), None)
+                            .await
+                            .unwrap();
+                    let initial = build(&db, db.new_batch(), &seed).await;
+                    let db = db.apply_batch(initial).await.unwrap();
+                    let parent = build(&db, db.new_batch(), &pending).await;
+                    for base in [None, Some(&parent)] {
+                        let new_batch = || base.map_or_else(|| db.new_batch(), |p| p.new_batch());
+                        let forward = build(&db, new_batch(), &writes).await;
+                        let mut reversed = new_batch();
+                        for &(k, v) in writes.iter().rev() {
+                            reversed = reversed.write(k, Some(value(999))).write(k, v);
+                        }
+                        let reversed = reversed.merkleize(&db).await.unwrap();
+                        assert_same(&db, &forward, &reversed);
+                    }
+                    db.destroy().await.unwrap();
+                }};
+            }
+            check!(AnyUnordered, "unordered");
+            check!(AnyOrdered, "ordered");
+        });
+    }
 
     /// A tagged value that counts the clones of its original. A decoded value starts a new
     /// count.
