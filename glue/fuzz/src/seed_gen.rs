@@ -21,9 +21,9 @@ use crate::{
         fuzz_stateful_cert_mock_multi_epoch, fuzz_stateful_cert_mock_restarts,
         fuzz_stateful_cert_mock_restarts_db, fuzz_stateful_cert_mock_restarts_db_clog,
         fuzz_stateful_cert_mock_rollback_db, fuzz_stateful_cert_mock_state_sync,
-        fuzz_stateful_cert_mock_twins, fuzz_stateful_cert_mock_twins_coding,
-        fuzz_stateful_cert_mock_twins_coding_db, fuzz_stateful_cert_mock_twins_db,
-        fuzz_stateful_db_sync, fuzz_stateful_probe,
+        fuzz_stateful_cert_mock_torn_crash_db, fuzz_stateful_cert_mock_twins,
+        fuzz_stateful_cert_mock_twins_coding, fuzz_stateful_cert_mock_twins_coding_db,
+        fuzz_stateful_cert_mock_twins_db, fuzz_stateful_db_sync, fuzz_stateful_probe,
         input::{
             DbRestartsLayout, DbSyncLayout, ProbeHeaderExt, RestartsLayout, RollbackDbLayout,
             StateSyncLayout, TwinsDbLayout, TwinsLayout,
@@ -847,7 +847,7 @@ const MULTI_EPOCH_PREFIX: usize = StatefulMultiEpochClogFuzzInput::PREFIX_LEN;
 const PROBE_PREFIX: usize = ProbeHeaderExt::LEN;
 
 /// Every Glue fuzz target.
-pub const TARGETS: [SeedTarget; 13] = [
+pub const TARGETS: [SeedTarget; 14] = [
     constructed(
         "stateful_cert_mock_multi_epoch",
         "GlueMultiEpochClog",
@@ -884,6 +884,24 @@ pub const TARGETS: [SeedTarget; 13] = [
         },
         inspect_db_restarts,
         |data| run(data, fuzz_stateful_cert_mock_restarts_db),
+    ),
+    // The restart count is the number of whole-cluster crashes.
+    constructed(
+        "stateful_cert_mock_torn_crash_db",
+        "GlueDbRestarts",
+        DB_RESTARTS_PREFIX,
+        CONSTRUCTED_MAX_BYTES,
+        DB_RESTARTS_AXES,
+        |count| {
+            framed(
+                "stateful_cert_mock_torn_crash_db",
+                count,
+                DB_RESTARTS_PREFIX,
+                |i, tape| db_restarts(i, tape).encode(),
+            )
+        },
+        inspect_db_restarts,
+        |data| run(data, fuzz_stateful_cert_mock_torn_crash_db),
     ),
     constructed(
         "stateful_cert_mock_restarts",
