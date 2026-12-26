@@ -35,6 +35,7 @@
 use super::{
     PublicKey,
     invariants::EngineObservations,
+    knobs::{ClusterSettings, WindowScale},
     runner::{self, Outcome, RestartEvent},
     stack::{
         CERTIFICATION_TIMEOUT, FETCH_TIMEOUT, LEADER_TIMEOUT, PROBE_RETRY, RESOLVER_TIMEOUT,
@@ -221,11 +222,13 @@ pub(super) const fn multi_epoch_post_gst_window(
 }
 
 /// The Phase 2 window of a run in `mode`: `progress`, the target's post-GST
-/// recovery window, under [`HealMode::Progress`], and [`SAFETY_TAIL_WINDOW`]
-/// under [`HealMode::SafetyOnly`].
-pub(super) const fn phase_window(mode: HealMode, progress: Duration) -> Duration {
+/// recovery window at the stack's timers, stretched by the run's settings
+/// (`scale`, [`super::knobs::ClusterSettings::window_scale`]) under
+/// [`HealMode::Progress`], and [`SAFETY_TAIL_WINDOW`] under
+/// [`HealMode::SafetyOnly`].
+pub(super) fn phase_window(mode: HealMode, scale: WindowScale, progress: Duration) -> Duration {
     match mode {
-        HealMode::Progress => progress,
+        HealMode::Progress => scale.scale_window(progress),
         HealMode::SafetyOnly(_) => SAFETY_TAIL_WINDOW,
     }
 }
@@ -258,6 +261,10 @@ pub enum LivenessSkip {
     /// fetch, so no sync settings guarantee the joiner catches up: it is
     /// waited for, but only the safety invariants judge it.
     SyncInProgress,
+    /// The run's engine settings hold an aggressive value: a timer, a fetch
+    /// or resolver delay, or a view retention outside the liveness-safe
+    /// values (`knobs.rs`).
+    AggressiveKnobs,
 }
 
 impl fmt::Display for LivenessSkip {
@@ -269,6 +276,7 @@ impl fmt::Display for LivenessSkip {
             Self::EmptyWatchSet => f.write_str("empty-watch-set"),
             Self::SkippedRun => f.write_str("skipped-run"),
             Self::SyncInProgress => f.write_str("sync-in-progress"),
+            Self::AggressiveKnobs => f.write_str("aggressive-knobs"),
         }
     }
 }
@@ -362,6 +370,20 @@ pub(super) const fn classify_prune_mode(
         HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
     } else {
         HealMode::Progress
+    }
+}
+
+/// The mode of a run in `mode` under the engine settings `settings`: a run
+/// whose settings are not liveness-safe checks safety only
+/// ([`LivenessSkip::AggressiveKnobs`]); any other run keeps `mode`, and a
+/// liveness-safe run keeps its progress check in a window
+/// [`phase_window`] stretches.
+pub(super) fn apply_settings(mode: HealMode, settings: &ClusterSettings) -> HealMode {
+    match mode {
+        HealMode::Progress if !settings.is_liveness_safe() => {
+            HealMode::SafetyOnly(LivenessSkip::AggressiveKnobs)
+        }
+        mode => mode,
     }
 }
 
@@ -1072,9 +1094,9 @@ mod tests {
         );
     }
 
-    /// Phase 2 waits the target's post-GST window under progress and the
-    /// safety tail under either safety-only reason, also when the target's
-    /// window is longer.
+    /// Phase 2 waits the target's post-GST window, stretched by the run's
+    /// scale, under progress, and the safety tail under every safety-only
+    /// reason, also when the target's window is longer.
     #[test]
     fn a_safety_only_phase_waits_the_safety_tail() {
         for progress in [
@@ -1082,12 +1104,25 @@ mod tests {
             post_gst_window(TermLength::ONE, 2),
             multi_epoch_post_gst_window(TermLength::new(NZU32!(4)), 15, 4),
         ] {
-            assert_eq!(phase_window(HealMode::Progress, progress), progress);
-            for reason in [LivenessSkip::PruneEnabled, LivenessSkip::DegradedNetwork] {
-                assert_eq!(
-                    phase_window(HealMode::SafetyOnly(reason), progress),
-                    SAFETY_TAIL_WINDOW
-                );
+            assert_eq!(
+                phase_window(HealMode::Progress, WindowScale::DEFAULT, progress),
+                progress
+            );
+            assert_eq!(
+                phase_window(HealMode::Progress, WindowScale::new(true, 150), progress),
+                progress * 3 / 2
+            );
+            for reason in [
+                LivenessSkip::PruneEnabled,
+                LivenessSkip::DegradedNetwork,
+                LivenessSkip::AggressiveKnobs,
+            ] {
+                for scale in [WindowScale::DEFAULT, WindowScale::new(true, 200)] {
+                    assert_eq!(
+                        phase_window(HealMode::SafetyOnly(reason), scale, progress),
+                        SAFETY_TAIL_WINDOW
+                    );
+                }
             }
         }
         assert!(

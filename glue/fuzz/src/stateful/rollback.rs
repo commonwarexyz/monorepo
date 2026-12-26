@@ -45,6 +45,7 @@ use super::{
     },
     input::{DatabaseKind, PruneControls, StatefulRollbackDbFuzzInput},
     invariants::EngineObservations,
+    knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy},
     marshal::{Marshal, Standard},
     network::{
@@ -202,7 +203,9 @@ impl Roles {
 
 /// The leader of each view of a run whose engines use the round-robin elector
 /// with `term_length`, as an index of `participants`. The elector is built
-/// here as each engine builds its own, in the epoch the engines run.
+/// here as each engine builds its own, in the epoch the engines run; a leader
+/// depends only on the term length, so a node's own lookahead and term stall
+/// timeout do not move it.
 pub(super) fn leaders(
     participants: &[PublicKey],
     term_length: TermLength,
@@ -591,8 +594,9 @@ impl Reportable for RollbackReport {
 pub fn fuzz_stateful_cert_mock_rollback_db(input: StatefulRollbackDbFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
     let controls = format!(
-        "{input:?} {} rollback={}",
+        "{input:?} {} {} rollback={}",
         input.pipeline(),
+        ClusterSettings::draw(&raw_bytes),
         RollbackPlan::draw(&raw_bytes)
     );
     runner::report_input(&controls, &raw_bytes, || run_stateful_rollback_db(input));
@@ -616,8 +620,13 @@ pub fn run_stateful_rollback_db(input: StatefulRollbackDbFuzzInput) -> RollbackR
 fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let plan = RollbackPlan::draw(&input.raw_bytes);
     let pipeline = input.pipeline();
-    let mode = HealMode::Progress;
-    let window = liveness::rollback_post_gst_window(input.term_length, input.required_heights);
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(HealMode::Progress, &settings);
+    let window = liveness::phase_window(
+        mode,
+        settings.window_scale(),
+        liveness::rollback_post_gst_window(input.term_length, input.required_heights),
+    );
     let crash_phase = if plan.crash {
         STAGE_DEADLINE + plan.stage_delay + plan.down + runner::MAX_RESTART_WAIT
     } else {
@@ -632,23 +641,28 @@ fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&input.raw_bytes);
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config)
-            .start(|context| run::<B>(context, input, plan, pipeline, mode, window, trace))
+        deterministic::Runner::new(config).start(|context| {
+            run::<B>(
+                context, input, plan, pipeline, settings, mode, window, trace,
+            )
+        })
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<B: Backend>(
     mut context: deterministic::Context,
     input: StatefulRollbackDbFuzzInput,
     plan: RollbackPlan,
     pipeline: PipelineConfig,
+    settings: ClusterSettings,
     mode: HealMode,
     window: Duration,
     trace: TraceStorage,
 ) -> RollbackReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
     let term_length = input.term_length;
-    let elector = round_robin(term_length, pipeline.optimistic_views);
+    let settings = settings.nodes(pipeline, term_length);
     let prune = input.prune.map(PruneControls::config);
 
     let target = target_view(&plan, term_length);
@@ -667,7 +681,7 @@ async fn run<B: Backend>(
         .collect();
     let mut nodes = Vec::with_capacity(observations.len());
     for (index, node) in observations.iter().enumerate() {
-        let mut config = NodeConfig::new(elector.clone(), prune, pipeline);
+        let mut config = NodeConfig::round_robin(term_length, prune, pipeline, settings[index]);
         config.rollback = partition.filter(index, roles, &plan);
         nodes.push(
             CorrectEngine::<B, Standard, _>::start(&context, &cluster, index, config, node.clone())
@@ -764,7 +778,7 @@ async fn run<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::NAMESPACE;
+    use crate::stateful::{NAMESPACE, knobs};
     use commonware_codec::Encode as _;
     use commonware_consensus::simplex::types::{
         Certificate, Finalize, Notarize, Nullification, Nullify, Proposal,
@@ -1295,6 +1309,7 @@ mod tests {
     #[test]
     fn a_declined_candidate_fails_the_trace_oracle() {
         use crate::stateful::trace_oracle::plant::{self, Candidate};
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::arm(Candidate::Declined);
         let message =
             runner::failure(|| run_stateful_rollback_db(input(DatabaseKind::Any, 3, 2, None, 7)));
@@ -1327,6 +1342,7 @@ mod tests {
             liveness::LivenessOutcome,
         };
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let unpruned = input(DatabaseKind::Any, 2, 2, None, 7);
         let healthy = run_stateful_rollback_db(unpruned.clone());
         assert!(healthy.measured(), "{healthy}");

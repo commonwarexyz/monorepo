@@ -17,18 +17,22 @@ use super::{
     app::{Block, CorrectApp},
     backend::Backend,
     invariants::{self, Counts, EngineObservations, RetentionWindow},
+    knobs::NodeSettings,
     liveness::LivenessOutcome,
     marshal::Marshal,
     stack::{
-        ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, register_channels, spawn_engine,
+        ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, node_elector, register_channels,
+        spawn_engine,
     },
 };
 use commonware_consensus::{
-    Handoff,
-    simplex::marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
-    types::View,
+    simplex::{
+        elector::RoundRobin,
+        marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
+    },
+    types::{TermLength, View},
 };
-use commonware_cryptography::Digestible;
+use commonware_cryptography::{Digestible, Sha256};
 use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_p2p::simulated::{
     Config as NetworkConfig, Link, Network as SimulatedNetwork, Oracle,
@@ -388,8 +392,10 @@ pub(super) struct NodeConfig<EC> {
     pub(super) elector: EC,
     /// Periodic marshal and database pruning, or none.
     pub(super) prune: Option<PruneConfig>,
-    /// Early handoff decision returned by `Application::prepare`.
-    pub(super) handoff: Handoff<()>,
+    /// The node's own settings: its knobs, the lookahead `elector` was built
+    /// with, and the early handoff decision returned by
+    /// `Application::prepare`.
+    pub(super) settings: NodeSettings,
     /// Whether the workload writes the branch key.
     pub(super) branch_key: bool,
     /// Sync engine tuning.
@@ -408,14 +414,19 @@ pub(super) struct NodeConfig<EC> {
 }
 
 impl<EC> NodeConfig<EC> {
-    /// A node that never state syncs, with pruning `prune`, the early
-    /// handoff decision and branch key of `pipeline`, and the sync tuning of
-    /// the run's size plan.
-    pub(super) fn new(elector: EC, prune: Option<PruneConfig>, pipeline: PipelineConfig) -> Self {
+    /// A node that never state syncs, with pruning `prune`, the branch key of
+    /// `pipeline`, its own `settings`, an `elector` built for them
+    /// ([`node_elector`]), and the sync tuning of the run's size plan.
+    pub(super) fn new(
+        elector: EC,
+        prune: Option<PruneConfig>,
+        pipeline: PipelineConfig,
+        settings: NodeSettings,
+    ) -> Self {
         Self {
             elector,
             prune,
-            handoff: pipeline.handoff,
+            settings,
             branch_key: pipeline.branch_key,
             sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
@@ -424,6 +435,24 @@ impl<EC> NodeConfig<EC> {
             #[cfg(feature = "stateful-cert-mock-multi-epoch")]
             epochs: None,
         }
+    }
+}
+
+impl NodeConfig<RoundRobin<Sha256>> {
+    /// [`NodeConfig::new`] with the round-robin elector of `settings` over
+    /// the run's `term_length` ([`node_elector`]).
+    pub(super) fn round_robin(
+        term_length: TermLength,
+        prune: Option<PruneConfig>,
+        pipeline: PipelineConfig,
+        settings: NodeSettings,
+    ) -> Self {
+        Self::new(
+            node_elector(term_length, &settings),
+            prune,
+            pipeline,
+            settings,
+        )
     }
 }
 
@@ -583,7 +612,7 @@ where
         application: CorrectApp::<B, M>::new(
             cluster.genesis.clone(),
             observations.clone(),
-            config.handoff,
+            config.settings.handoff,
             config.branch_key,
         ),
         observations: observations.clone(),
@@ -592,6 +621,7 @@ where
         state_sync: config.state_sync,
         #[cfg(feature = "stateful-cert-mock-multi-epoch")]
         epochs: config.epochs.clone(),
+        knobs: config.settings.knobs,
     };
     #[cfg(feature = "stateful-cert-mock-rollback-db")]
     if let Some(filter) = &config.rollback {
@@ -981,6 +1011,7 @@ pub(super) fn failure<T>(run: impl FnOnce() -> T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus::Handoff;
     use commonware_runtime::Runner as _;
 
     #[test]

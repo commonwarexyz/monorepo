@@ -362,9 +362,10 @@ impl Reportable for NetFaultsReport {
 pub fn fuzz_stateful_cert_mock_restarts_db_clog(input: StatefulDbRestartsClogFuzzInput) {
     let raw_bytes = input.inner.raw_bytes.clone();
     let controls = format!(
-        "{:?} {} clogs={:?} slow={:?} heal_at_gst={}",
+        "{:?} {} {} clogs={:?} slow={:?} heal_at_gst={}",
         input.inner,
         input.inner.pipeline(),
+        super::knobs::ClusterSettings::draw(&raw_bytes),
         input.clogs,
         input.slow,
         input.heal_at_gst,
@@ -543,6 +544,7 @@ pub(super) mod tests {
             },
         },
         input::{DatabaseKind, DbRestartsLayout, PruneControls},
+        knobs::{self, ClusterSettings},
     };
     use commonware_consensus::types::TermLength;
     use commonware_consensus_fuzz_core::{
@@ -659,6 +661,7 @@ pub(super) mod tests {
     /// gate's fallback, and still ends as drawn when it persists past GST.
     #[test]
     fn a_clog_starts_at_the_first_applied_height() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let report = NetFaults {
             inner: inner(DatabaseKind::Any, 4, 1, 3),
             clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, 2_000)]),
@@ -1095,6 +1098,7 @@ pub(super) mod tests {
     fn a_run_without_plans_is_the_database_adapter_run() {
         use crate::stateful::liveness::LivenessOutcome;
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
             for prune_disabled in [false, true] {
                 let mut base = inner(database, 3, 2, index as u8);
@@ -1131,7 +1135,27 @@ pub(super) mod tests {
     /// others apply heights, I15 checked, and every held receiver reporting a
     /// capacity of 2, its release paced or not (`unpaced`): the release frees
     /// more blocks than the mailbox holds.
+    /// R28 under per-node settings: a run without plans whose nodes run
+    /// mixed handoff decisions and stretched timers
+    /// ([`ClusterSettings::MIXED`]) is the database-adapter run under the
+    /// same settings.
+    #[test]
+    fn a_run_without_plans_matches_under_mixed_settings() {
+        let _knobs = knobs::force(ClusterSettings::MIXED);
+        let mut base = inner(DatabaseKind::Any, 3, 2, 1);
+        base.prune = None;
+        let (report, _) = run(NetFaults {
+            inner: base.clone(),
+            clogs: ClogPlan::default(),
+            slow: SlowPlan::default(),
+            heal_at_gst: true,
+        });
+        println!("{report}");
+        assert_eq!(report.run, run_stateful_db_restarts(base), "{report}");
+    }
+
     fn planted_run(unpaced: bool) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let input = NetFaults {
             inner: inner(DatabaseKind::Any, 8, 1, 3),
             clogs: ClogPlan::new(vec![clog(2, Dir::Receive, 0, 2_000)]),
@@ -1215,6 +1239,7 @@ pub(super) mod tests {
             liveness::LivenessOutcome,
         };
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let input = degraded(true);
         let plan = input.slow.clone();
         let report = run_stateful_db_restarts_clog(input);

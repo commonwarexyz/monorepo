@@ -6,7 +6,8 @@
 //! crash/restart schedule with storage retained, and the same chain,
 //! database-state, verdict, panic, and reproducibility predicates, under the
 //! storage fault plan the tape draws ([`StorageIoPlan::draw`]), which is off
-//! in half the inputs and in the empty one. The selection is dispatched
+//! in half the inputs and in the empty one, and the engine settings it draws
+//! ([`ClusterSettings::draw`]). The selection is dispatched
 //! statically here, so each backend runs its own monomorphized stateful actor
 //! and adapter; consensus above them is shared, since the block type does not
 //! vary with the backend.
@@ -14,6 +15,7 @@
 use super::{
     backend::{Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard},
     input::{DatabaseKind, StatefulDbRestartsFuzzInput},
+    knobs::ClusterSettings,
     restarts,
     runner::{self, RunReport},
     storage_io::StorageIoPlan,
@@ -26,9 +28,10 @@ const TARGET: &str = "glue-stateful-db-restarts";
 pub fn fuzz_stateful_cert_mock_restarts_db(input: StatefulDbRestartsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
     let controls = format!(
-        "{input:?} {} {}",
+        "{input:?} {} {} {}",
         input.pipeline(),
-        StorageIoPlan::draw(&raw_bytes)
+        StorageIoPlan::draw(&raw_bytes),
+        ClusterSettings::draw(&raw_bytes)
     );
     runner::report_input(&controls, &raw_bytes, || run_stateful_db_restarts(input));
 }
@@ -70,6 +73,7 @@ mod tests {
     use crate::stateful::{
         NUM_IDENTITIES,
         input::PruneControls,
+        knobs,
         liveness::LivenessOutcome,
         stack,
         storage_io::{self, seams, seams::Summary},
@@ -108,6 +112,7 @@ mod tests {
     /// Runs one fixed input and asserts the checks were not vacuous: at least
     /// one restart executed and every comparison count is non-zero.
     fn measured(input: StatefulDbRestartsFuzzInput) -> RunReport {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let database = input.database;
         let report = run_stateful_db_restarts(input);
         println!("{report}");
@@ -155,6 +160,7 @@ mod tests {
     /// I16 liveness).
     #[test]
     fn any_matches_the_restart_target() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let pruned = input(DatabaseKind::Any, 3, 2, 2, 21);
         let unpruned = StatefulDbRestartsFuzzInput {
             prune: None,
@@ -251,6 +257,7 @@ mod tests {
         height: u64,
         departure: impl Fn(&str) -> bool,
     ) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_stateful_db_restarts(input)
         }))
@@ -351,6 +358,7 @@ mod tests {
     /// Runs `input` under `plan` and returns what it measured and what the
     /// plan did.
     fn planned(input: StatefulDbRestartsFuzzInput, plan: StorageIoPlan) -> (RunReport, Summary) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let report = run_with_plan(input, plan);
         let summary = seams::last().expect("a planned run records what its plan did");
         assert_eq!(summary.plan, plan);
@@ -365,6 +373,7 @@ mod tests {
         plant: seams::Plant,
         prefix: &str,
     ) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::plant(plant);
         let message = runner::failure(|| run_with_plan(input, plan));
         assert!(message.starts_with(prefix), "{message}");
@@ -564,6 +573,70 @@ mod tests {
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.
+    /// An aggressive view retention, 2 views in Simplex and marshal, on
+    /// pruned runs over `any` and `current` that restart one identity, which
+    /// leaves a quorum that never crashes and so would check I16: the run
+    /// checks safety only, every safety check passes, and a replay measures
+    /// the same (I6).
+    #[test]
+    fn a_tight_view_retention_on_pruned_restarts_checks_safety_only() {
+        use crate::stateful::{
+            knobs::{EngineKnobs, GlueKnob, HeteroPlan, Pick},
+            liveness::LivenessSkip,
+        };
+        use commonware_consensus::types::ViewDelta;
+        let knobs = EngineKnobs::DEFAULT.with(GlueKnob::ViewRetention, Pick::Aggressive(1));
+        assert_eq!(knobs.view_retention(), ViewDelta::new(2));
+        let _knobs = knobs::force(ClusterSettings::new(knobs, HeteroPlan::DEFAULT));
+        for database in [DatabaseKind::Any, DatabaseKind::Current] {
+            let pruned = input(database, 4, 1, 1, 3);
+            assert!(pruned.prune.is_some());
+            let report = run_with_plan(pruned.clone(), StorageIoPlan::OFF);
+            println!("{report}");
+            assert_eq!(
+                report.liveness,
+                LivenessOutcome::Skipped(LivenessSkip::AggressiveKnobs),
+                "{report}"
+            );
+            assert_eq!(report, run_with_plan(pruned, StorageIoPlan::OFF));
+        }
+    }
+
+    /// Mixed per-node lookaheads and handoff decisions over stretched
+    /// liveness-safe timers ([`ClusterSettings::MIXED`]) on an unpruned run
+    /// with restarts: every safety check passes and a replay measures the
+    /// same (I6). Its liveness outcome is printed, not asserted.
+    #[test]
+    fn mixed_node_settings_smoke_and_replay() {
+        let _knobs = knobs::force(ClusterSettings::MIXED);
+        let unpruned = StatefulDbRestartsFuzzInput {
+            prune: None,
+            ..input(DatabaseKind::Any, 3, 3, 2, 11)
+        };
+        let report = run_with_plan(unpruned.clone(), StorageIoPlan::OFF);
+        println!("{report}");
+        assert_eq!(report, run_with_plan(unpruned, StorageIoPlan::OFF));
+    }
+
+    /// A planted-fault control of I16 under stretched windows: a node
+    /// isolated at GST on a liveness-safe run whose settings stretch its
+    /// window to 200 percent ([`ClusterSettings::SLOW`]) fails with
+    /// `I16 violated:`, not at the runtime deadline, whose panic names no
+    /// invariant.
+    #[test]
+    fn a_stall_under_stretched_windows_fails_i16_before_the_runtime_deadline() {
+        use crate::stateful::backend::plant::{self, Reported};
+        assert_eq!(ClusterSettings::SLOW.window_scale().pct(), 200);
+        let _knobs = knobs::force(ClusterSettings::SLOW);
+        let unpruned = StatefulDbRestartsFuzzInput {
+            prune: None,
+            ..input(DatabaseKind::Any, 2, 1, 1, 0)
+        };
+        let _planted = plant::report(Reported::StallAfterGst(0));
+        let message = runner::failure(|| run_with_plan(unpruned, StorageIoPlan::OFF));
+        assert!(message.starts_with("I16 violated:"), "{message}");
+    }
+
     #[test]
     fn debug_elides_the_tape() {
         let mut input = input(DatabaseKind::KeylessCompact, 1, 1, 1, 0);

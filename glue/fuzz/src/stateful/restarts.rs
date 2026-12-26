@@ -35,10 +35,11 @@ use super::{
     backend::{Any, Backend},
     input::{PruneControls, StatefulRestartsFuzzInput},
     invariants::EngineObservations,
+    knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
-    stack::{self, PipelineConfig, round_robin},
+    stack::{self, PipelineConfig},
     storage_io::{self, StorageFaults, StorageIoPlan},
     trace_oracle, yielding_sync,
 };
@@ -53,7 +54,11 @@ const TARGET: &str = "glue-stateful-restarts";
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_restarts(input: StatefulRestartsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_restarts(input));
 }
 
@@ -140,14 +145,19 @@ fn execute_planned<B: Backend>(
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
     let (net_persistent, net_any, drain) = (false, false, Duration::ZERO);
     let restarted = liveness::prune_vulnerable(&events);
-    let mode = liveness::classify_prune_mode(
-        net_persistent,
-        net_any,
-        input.prune.is_some(),
-        restarted.len(),
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(
+        liveness::classify_prune_mode(
+            net_persistent,
+            net_any,
+            input.prune.is_some(),
+            restarted.len(),
+        ),
+        &settings,
     );
     let window = liveness::phase_window(
         mode,
+        settings.window_scale(),
         liveness::post_gst_window(input.term_length, input.required_heights),
     );
     let latest_gst = runner::latest_restart_phase(
@@ -175,7 +185,7 @@ fn execute_planned<B: Backend>(
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start(|context| {
             run::<B>(
-                context, target, input, schedule, pipeline, mode, window, trace,
+                context, target, input, schedule, pipeline, settings, mode, window, trace,
             )
         })
     })
@@ -195,12 +205,13 @@ async fn run<B: Backend>(
     input: StatefulRestartsFuzzInput,
     schedule: Schedule,
     pipeline: PipelineConfig,
+    settings: ClusterSettings,
     mode: HealMode,
     window: Duration,
     trace: TraceStorage,
 ) -> RunReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
-    let elector = round_robin(input.term_length, pipeline.optimistic_views);
+    let nodes = settings.nodes(pipeline, input.term_length);
     let prune = input.prune.map(PruneControls::config);
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
@@ -213,7 +224,7 @@ async fn run<B: Backend>(
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), prune, pipeline),
+                NodeConfig::round_robin(input.term_length, prune, pipeline, nodes[index]),
                 node.clone(),
             )
             .await,
@@ -372,7 +383,7 @@ pub(super) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::input::MAX_RESTARTS;
+    use crate::stateful::{input::MAX_RESTARTS, knobs};
     use commonware_consensus::types::TermLength;
     use commonware_utils::NZU32;
 
@@ -407,6 +418,7 @@ mod tests {
 
     /// Runs one fixed input and asserts the checks were not vacuous.
     fn measured(input: StatefulRestartsFuzzInput) -> RunReport {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let report = run_stateful_restarts(input);
         println!("{report}");
         assert!(
@@ -505,6 +517,7 @@ mod tests {
     /// Runs `input`, which must fail I14 at a correct engine that applied
     /// height 2 and read `departure`.
     fn assert_fold_fails(input: StatefulRestartsFuzzInput, departure: &str) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_stateful_restarts(input)
         }))
@@ -559,6 +572,7 @@ mod tests {
         input: StatefulRestartsFuzzInput,
         planted: crate::stateful::backend::plant::Reported,
     ) -> String {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = crate::stateful::backend::plant::report(planted);
         runner::failure(|| run_stateful_restarts(input))
     }
@@ -579,6 +593,7 @@ mod tests {
             optimistic_views: ViewDelta::zero(),
             branch_key: true,
         };
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = crate::stateful::backend::plant::sibling(2);
         let message = runner::failure(|| execute_with_pipeline::<Any>(TARGET, unpruned, pipeline));
         assert!(
@@ -653,6 +668,7 @@ mod tests {
         input: StatefulRestartsFuzzInput,
         planted: crate::stateful::trace_oracle::plant::Candidate,
     ) -> String {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = crate::stateful::trace_oracle::plant::arm(planted);
         runner::failure(|| run_stateful_restarts(input))
     }
@@ -770,6 +786,7 @@ mod tests {
     fn pipeline_modes_smoke_and_live_equivalence() {
         use commonware_consensus::{Handoff, types::ViewDelta};
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let sample = input(4, 4, 1, 9);
         let drawn = sample.pipeline();
         assert_eq!(
@@ -795,6 +812,7 @@ mod tests {
     fn unpruned_recovery_checks_i16_and_detects_post_gst_stall() {
         use crate::stateful::{backend::plant::Reported, liveness::LivenessOutcome};
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let mut unpruned = input(2, 1, 1, 0);
         unpruned.prune = None;
         let healthy = run_stateful_restarts(unpruned.clone());
@@ -835,6 +853,7 @@ mod tests {
         victims: &[usize],
         planted: Option<crate::stateful::backend::plant::Reported>,
     ) -> RunReport {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let restarts = u8::try_from(victims.len()).expect("a short schedule");
         let input = input(2, 1, restarts, 0);
         let pipeline = input.pipeline();

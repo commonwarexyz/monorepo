@@ -50,11 +50,12 @@ use super::{
     framing::{ConfigExtension, FramedInner, FramedInput, framed_arbitrary},
     input::{PruneControls, PruneExt},
     invariants::EngineObservations,
+    knobs::{ClusterSettings, EngineKnobs},
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::{Marshal, Standard},
     net_faults::{self, NetFaults, NetFaultsReport},
     runner::{self, CorrectEngine, NodeConfig, Reportable, RestartEvent, RunReport},
-    stack::{PipelineConfig, SimplexConfig, round_robin, start_simplex},
+    stack::{PipelineConfig, SimplexConfig, start_simplex},
     storage_io, trace_oracle, yielding_sync,
 };
 use bytes::Bytes;
@@ -473,7 +474,7 @@ impl<M: Marshal> Reporter for Boundary<M> {
 
 /// What the orchestrator drives: the elector, the automaton every epoch's
 /// engine shares, the node's marshal and the boundaries it delivers, the
-/// genesis payload, and the node's journal prefix and page cache.
+/// genesis payload, the node's journal prefix and page cache, and its knobs.
 pub(super) struct Consensus<M: Marshal, EC> {
     pub(super) elector: EC,
     pub(super) automaton: M::Automaton,
@@ -482,6 +483,8 @@ pub(super) struct Consensus<M: Marshal, EC> {
     pub(super) genesis: M::Payload,
     pub(super) partition_prefix: String,
     pub(super) page_cache: CacheRef,
+    /// The node's knobs, which every epoch's engine runs with.
+    pub(super) knobs: EngineKnobs,
 }
 
 /// The epoch orchestrator of one start of a node (see the module
@@ -569,6 +572,7 @@ pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
                 epoch,
                 floor,
                 page_cache: consensus.page_cache.clone(),
+                knobs: consensus.knobs,
             },
             vote,
             certificate,
@@ -831,9 +835,10 @@ pub fn fuzz_stateful_cert_mock_multi_epoch(input: StatefulMultiEpochClogFuzzInpu
     let input = with_network_faults(input);
     let raw_bytes = input.inner.raw_bytes.clone();
     let controls = format!(
-        "{:?} {} clogs={:?} slow={:?} heal_at_gst={}",
+        "{:?} {} {} clogs={:?} slow={:?} heal_at_gst={}",
         input.inner,
         input.inner.pipeline(),
+        ClusterSettings::draw(&raw_bytes),
         input.clogs,
         input.slow,
         input.heal_at_gst,
@@ -886,16 +891,21 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
         NUM_IDENTITIES as usize,
     );
     let restarted = liveness::prune_vulnerable(&events);
-    let mode = liveness::classify_prune_mode(
-        net_faults::persistent_degraded(),
-        net_faults::any_armed(),
-        input.prune.is_some(),
-        restarted.len(),
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(
+        liveness::classify_prune_mode(
+            net_faults::persistent_degraded(),
+            net_faults::any_armed(),
+            input.prune.is_some(),
+            restarted.len(),
+        ),
+        &settings,
     );
     // The longest post-GST window any run of this input waits: under
     // Progress, the one for the last height with a scheme.
     let window = liveness::phase_window(
         mode,
+        settings.window_scale(),
         liveness::multi_epoch_post_gst_window(
             input.term_length,
             u8::try_from(input.ceiling_height()).expect("the ceiling height fits in u8"),
@@ -911,8 +921,11 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&entropy);
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config)
-            .start(|context| run(context, input, events, restarted, pipeline, mode, trace))
+        deterministic::Runner::new(config).start(|context| {
+            run(
+                context, input, events, restarted, pipeline, settings, mode, trace,
+            )
+        })
     })
 }
 
@@ -923,11 +936,12 @@ async fn run(
     events: Vec<RestartEvent>,
     restarted: BTreeSet<usize>,
     pipeline: PipelineConfig,
+    settings: ClusterSettings,
     mode: HealMode,
     trace: TraceStorage,
 ) -> (RunReport, Measured) {
     let cluster = runner::setup::<Any, Standard>(&mut context).await;
-    let elector = round_robin(input.term_length, pipeline.optimistic_views);
+    let nodes = settings.nodes(pipeline, input.term_length);
     let prune = input.prune.map(PruneControls::config);
     let target = input.target_height();
     #[cfg(test)]
@@ -953,7 +967,7 @@ async fn run(
     for (index, node) in observations.iter().enumerate() {
         let config = NodeConfig {
             epochs: Some(epochs[index].clone()),
-            ..NodeConfig::new(elector.clone(), prune, pipeline)
+            ..NodeConfig::round_robin(input.term_length, prune, pipeline, nodes[index])
         };
         correct.push(
             CorrectEngine::<Any, Standard, _>::start(
@@ -1021,6 +1035,7 @@ async fn run(
             .map_or(MAX_EPOCHS, |info| info.epoch().get());
         let window = liveness::phase_window(
             mode,
+            settings.window_scale(),
             liveness::multi_epoch_post_gst_window(
                 input.term_length,
                 u8::try_from(heal.target).expect("a post-GST target fits in u8"),
@@ -1225,7 +1240,9 @@ mod tests {
             MIN_TAPE_LEN,
             tests::{Framed, boundary_reach_and_locality, extension_round_trips, framed_contract},
         },
+        knobs,
         net_faults::tests::plan_slot_contract,
+        stack::round_robin,
     };
     use commonware_consensus::{
         simplex::{
@@ -1601,6 +1618,7 @@ mod tests {
     /// recorded payload lost fails where an engine reads one.
     #[test]
     fn lost_boundary_payloads_fail_the_fallback() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::use_anchors_only();
         let _lost = seams::lose_anchors();
         let message = runner::failure(|| {
@@ -1622,6 +1640,25 @@ mod tests {
     }
 
     /// I6: a replayed input measures the same.
+    /// Mixed per-node lookaheads and handoff decisions over stretched
+    /// liveness-safe timers ([`ClusterSettings::MIXED`]) across two epoch
+    /// boundaries with restarts and two-view terms: every safety check
+    /// passes and a replay measures the same (I6). Its liveness outcome is
+    /// printed, not asserted.
+    #[test]
+    fn mixed_node_settings_smoke_and_replay() {
+        let _knobs = knobs::force(ClusterSettings::MIXED);
+        let run = || {
+            run_stateful_multi_epoch(connected(StatefulMultiEpochFuzzInput {
+                term_length: TermLength::new(NZU32!(2)),
+                ..input(3, 2, 2, 2, None, 25)
+            }))
+        };
+        let first = run();
+        println!("{first}");
+        assert_eq!(first, run());
+    }
+
     #[test]
     fn replay_is_reproducible() {
         let first = run_stateful_multi_epoch(connected(input(3, 2, 2, 2, None, 21)));
@@ -1633,6 +1670,7 @@ mod tests {
     /// fails the run by name before the runtime times out.
     #[test]
     fn a_node_cut_off_before_the_boundary_fails_i16() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::report(Reported::StallAfterGst(2));
         let message =
             runner::failure(|| run_stateful_multi_epoch(connected(input(2, 2, 1, 0, None, 5))));
@@ -1647,6 +1685,7 @@ mod tests {
     /// GST.
     #[test]
     fn a_node_cut_off_past_the_target_fails_i16() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::report(Reported::StallAfterGst(2));
         let message =
             runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 1, None, 5))));
@@ -1660,6 +1699,7 @@ mod tests {
     /// the checked run.
     #[test]
     fn a_missing_epoch_entry_fails_i18() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::forget(Epoch::new(1));
         let message =
             runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 9))));
@@ -1670,6 +1710,7 @@ mod tests {
     /// epoch 0 verifies under epoch 1's scheme.
     #[test]
     fn one_namespace_for_every_epoch_fails_i19() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::share_namespace();
         let message =
             runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 13))));
@@ -1682,6 +1723,7 @@ mod tests {
     /// excluded; a never-crashed node isolated at GST fails I16.
     #[test]
     fn a_pruned_single_victim_run_checks_the_three_node_quorum() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let inner = input(MAX_EPOCH_LENGTH, 3, 2, 1, Some(AGGRESSIVE_PRUNE), 5);
         let events = runner::restart_schedule(
             &mut FuzzRng::new(inner.raw_bytes.clone()),
@@ -1725,6 +1767,7 @@ mod tests {
     /// Persisting past GST, the run skips I16 as `DegradedNetwork`.
     #[test]
     fn a_temporary_degraded_network_checks_i16() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let faults = |heal_at_gst| {
             let mut classes = [[2; NODES]; NODES];
             for (node, row) in classes.iter_mut().enumerate() {

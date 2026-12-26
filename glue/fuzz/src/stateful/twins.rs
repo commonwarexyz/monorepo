@@ -31,6 +31,7 @@ use super::{
     backend::{Any, Backend},
     input::StatefulTwinsFuzzInput,
     invariants::EngineObservations,
+    knobs::{ClusterSettings, NodeSettings},
     liveness::{self, LivenessOutcome, LivenessSkip, WaitResult},
     marshal::Marshal,
     network::{
@@ -41,8 +42,8 @@ use super::{
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::{
         CERTIFICATION_TIMEOUT, EngineChannels, EngineConfig, FETCH_TIMEOUT, LEADER_TIMEOUT,
-        PipelineConfig, SKIP_TIMEOUT, SYNC_CONFIG, TERM_STALL_TIMEOUT, register_channels,
-        round_robin, spawn_engine,
+        PipelineConfig, SKIP_TIMEOUT, SYNC_CONFIG, TERM_STALL_TIMEOUT, node_elector,
+        register_channels, spawn_engine,
     },
 };
 use commonware_consensus::{
@@ -97,6 +98,29 @@ fn twins_liveness_checked(prefix: Option<u8>, handoff: Handoff<()>) -> bool {
     prefix.is_some() && !matches!(handoff, Handoff::Vote(()))
 }
 
+/// Why a run with `prefix`, pipeline configuration `pipeline` and engine
+/// settings `settings` does not check post-prefix progress, or `None` when it
+/// does: [`LivenessSkip::SafetyOnlyTarget`] when [`twins_liveness_checked`]
+/// says so, or when the settings give any identity's node `Handoff::Vote`,
+/// and otherwise [`LivenessSkip::AggressiveKnobs`] when the settings are not
+/// liveness-safe.
+fn twins_liveness_skip(
+    prefix: Option<u8>,
+    pipeline: PipelineConfig,
+    settings: &ClusterSettings,
+    term_length: TermLength,
+) -> Option<LivenessSkip> {
+    if !twins_liveness_checked(prefix, pipeline.handoff)
+        || settings.assigns_vote(pipeline, term_length)
+    {
+        Some(LivenessSkip::SafetyOnlyTarget)
+    } else if !settings.is_liveness_safe() {
+        Some(LivenessSkip::AggressiveKnobs)
+    } else {
+        None
+    }
+}
+
 /// The longest one scripted round takes when its partition keeps its leader
 /// from a quorum: the leader timeout, the certification timeout and a fetch,
 /// plus the skip timeout for a single-view term or the term stall timeout for
@@ -132,7 +156,11 @@ fn twins_post_prefix_window(rounds: u8, term_length: TermLength, required_height
 #[cfg(feature = "stateful-cert-mock-twins")]
 pub fn fuzz_stateful_cert_mock_twins(input: StatefulTwinsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_twins(input));
 }
 
@@ -149,7 +177,11 @@ pub fn run_stateful_twins(input: StatefulTwinsFuzzInput) -> RunReport {
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
 pub fn fuzz_stateful_cert_mock_twins_coding(input: StatefulTwinsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_twins_coding(input));
 }
 
@@ -167,7 +199,11 @@ pub fn run_stateful_twins_coding(input: StatefulTwinsFuzzInput) -> RunReport {
 #[cfg(feature = "stateful-cert-mock-twins-db")]
 pub fn fuzz_stateful_cert_mock_twins_db(input: StatefulTwinsDbFuzzInput) {
     let raw_bytes = input.twins.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_twins_db(input));
 }
 
@@ -185,7 +221,11 @@ pub fn run_stateful_twins_db(input: StatefulTwinsDbFuzzInput) -> RunReport {
 #[cfg(feature = "stateful-cert-mock-twins-coding-db")]
 pub fn fuzz_stateful_cert_mock_twins_coding_db(input: StatefulTwinsDbFuzzInput) {
     let raw_bytes = input.twins.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || {
         run_stateful_twins_coding_db(input)
     });
@@ -250,30 +290,42 @@ where
     MarshalMailbox<super::Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
 {
     let entropy = input.raw_bytes.clone();
-    let window = input
-        .prefix
-        .filter(|_| twins_liveness_checked(input.prefix, pipeline.handoff))
-        .map(|rounds| twins_post_prefix_window(rounds, input.term_length, input.required_heights));
+    let settings = ClusterSettings::draw(&entropy);
+    let window = match (
+        input.prefix,
+        twins_liveness_skip(input.prefix, pipeline, &settings, input.term_length),
+    ) {
+        (Some(rounds), None) => Ok(settings
+            .window_scale()
+            .scale_window(twins_post_prefix_window(
+                rounds,
+                input.term_length,
+                input.required_heights,
+            ))),
+        (_, Some(reason)) => Err(reason),
+        (None, None) => Err(LivenessSkip::SafetyOnlyTarget),
+    };
     let mut config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
-    if let Some(window) = window {
+    if let Ok(window) = window {
         // A named I16 failure comes before the runtime times out.
         config = config.with_timeout(Some(window + liveness::DEADLINE_MARGIN));
     }
     let _sizes = super::sizes::arm(&entropy);
     deterministic::Runner::new(config)
-        .start(|context| run::<B, M>(context, target, input, entropy, pipeline, window))
+        .start(|context| run::<B, M>(context, target, input, entropy, pipeline, settings, window))
 }
 
 /// Runs one twins scenario. A run with a `window` checks post-prefix progress
-/// within it; one without checks safety only and ends at [`RUN_TIMEOUT`] at
-/// the latest.
+/// within it; one with a skip reason checks safety only, reports the reason
+/// and ends at [`RUN_TIMEOUT`] at the latest.
 async fn run<B, M>(
     mut context: deterministic::Context,
     target: &'static str,
     input: StatefulTwinsFuzzInput,
     entropy: Vec<u8>,
     pipeline: PipelineConfig,
-    window: Option<Duration>,
+    settings: ClusterSettings,
+    window: Result<Duration, LivenessSkip>,
 ) -> RunReport
 where
     B: Backend,
@@ -302,10 +354,12 @@ where
         );
     };
     let term_length = input.term_length;
-    let elector = Scripted::new(
-        round_robin(term_length, pipeline.optimistic_views),
-        scenario.clone(),
-    );
+    // Each correct node runs its own settings, and both halves of the
+    // compromised identity the run's.
+    let nodes = settings.nodes(pipeline, term_length);
+    let compromised_node = settings.cluster_node(pipeline);
+    let elector =
+        |node: &NodeSettings| Scripted::new(node_elector(term_length, node), scenario.clone());
 
     let observations: Vec<EngineObservations> = (0..NUM_ENGINES)
         .map(|_| EngineObservations::new())
@@ -322,7 +376,7 @@ where
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), None, pipeline),
+                NodeConfig::new(elector(&nodes[index]), None, pipeline, nodes[index]),
                 node.clone(),
             )
             .await,
@@ -427,13 +481,13 @@ where
         EngineConfig {
             identity: identity.clone(),
             scheme: scheme.clone(),
-            elector: elector.clone(),
+            elector: elector(&compromised_node),
             genesis: cluster.genesis.clone(),
             partition_prefix: format!("engine-{compromised}-primary"),
             application: CorrectApp::<B, M>::new(
                 cluster.genesis.clone(),
                 observations[compromised].clone(),
-                pipeline.handoff,
+                compromised_node.handoff,
                 pipeline.branch_key,
             ),
             observations: observations[compromised].clone(),
@@ -442,6 +496,7 @@ where
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-multi-epoch")]
             epochs: None,
+            knobs: compromised_node.knobs,
         },
         primary_channels,
     ));
@@ -454,14 +509,14 @@ where
         EngineConfig {
             identity,
             scheme,
-            elector,
+            elector: elector(&compromised_node),
             genesis: cluster.genesis.clone(),
             partition_prefix: format!("engine-{compromised}-secondary"),
             application: FaultyApp::new(
                 CorrectApp::<B, M>::new(
                     cluster.genesis.clone(),
                     observations[SECONDARY_ENGINE].clone(),
-                    pipeline.handoff,
+                    compromised_node.handoff,
                     pipeline.branch_key,
                 ),
                 schedule,
@@ -472,6 +527,7 @@ where
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-multi-epoch")]
             epochs: None,
+            knobs: compromised_node.knobs,
         },
         secondary_channels,
     ));
@@ -487,7 +543,7 @@ where
     let required = tests::unreachable_or(required);
     let waiters = runner::waiters(&context, &correct, required, scripted_through);
     let wait = match window {
-        Some(window) => {
+        Ok(window) => {
             let started = context.current();
             let reached = select! {
                 _ = context.sleep(window) => false,
@@ -524,12 +580,12 @@ where
                 ))
             }
         }
-        None => WaitResult::Completed {
+        Err(reason) => WaitResult::Completed {
             outcome: select! {
                 _ = context.sleep(RUN_TIMEOUT) => Outcome::Timeout,
                 _ = join_all(waiters) => Outcome::Suffix,
             },
-            liveness: LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
+            liveness: LivenessOutcome::Skipped(reason),
         },
     };
 
@@ -556,7 +612,7 @@ where
 mod tests {
     use super::*;
     use crate::stateful::{
-        MAX_REQUIRED_HEIGHTS, MAX_TERM_LENGTH, app::FaultArming, stack::HANDOFF_DECISIONS,
+        MAX_REQUIRED_HEIGHTS, MAX_TERM_LENGTH, app::FaultArming, knobs, stack::HANDOFF_DECISIONS,
     };
     use commonware_consensus::types::{TermLength, ViewDelta};
     use commonware_utils::NZU32;
@@ -716,6 +772,7 @@ mod tests {
 
                 /// Runs one fixed input and asserts the checks were not vacuous.
                 fn measured(input: StatefulTwinsFuzzInput) -> RunReport {
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
                     let report = $run(input);
                     println!("{report}");
                     assert!(
@@ -753,6 +810,7 @@ mod tests {
                     use crate::stateful::stack::LOOKAHEAD_OVERHANG;
                     use commonware_consensus::{Handoff, types::ViewDelta};
 
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
                     let max_lookahead =
                         ViewDelta::new(u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG);
                     for handoff in [Handoff::Stage(()), Handoff::Vote(())] {
@@ -840,6 +898,7 @@ mod tests {
                 /// and repeats what it measured.
                 #[test]
                 fn a_checked_run_passes_and_repeats() {
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
                     for handoff in [Handoff::Wait, Handoff::Stage(())] {
                         let run = || {
                             execute_with_pipeline::<Any, $marshal>(
@@ -862,6 +921,7 @@ mod tests {
                 /// `Wait` and the `Stage` handoff.
                 #[test]
                 fn a_checked_run_without_post_prefix_progress_fails() {
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
                     for handoff in [Handoff::Wait, Handoff::Stage(())] {
                         let payload = without_post_prefix_progress(|| {
                             execute_with_pipeline::<Any, $marshal>(
@@ -882,6 +942,7 @@ mod tests {
                 #[test]
                 fn a_stalled_checked_run_fails_safety_first() {
                     use crate::stateful::backend::plant::{self, Workload};
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
                     let _workload = plant::arm(Workload::DebitOnly(2));
                     let payload = without_post_prefix_progress(|| {
                         execute_with_pipeline::<Any, $marshal>(
@@ -893,6 +954,71 @@ mod tests {
                     .expect_err("the run must fail I14");
                     let message = message(payload);
                     assert!(message.starts_with("I14 violated:"), "{message}");
+                }
+
+                /// A checked run whose per-node settings give a correct node
+                /// `Handoff::Vote` checks safety only: without post-prefix
+                /// progress it passes and reports
+                /// [`LivenessSkip::SafetyOnlyTarget`].
+                #[test]
+                fn a_vote_given_to_a_correct_node_checks_safety_only() {
+                    use crate::stateful::knobs::{
+                        EngineKnobs, HANDOFF, HeteroMode, HeteroPlan, Pattern,
+                    };
+                    let every_node =
+                        HeteroPlan::new(HeteroMode::LivenessSafe, HANDOFF, Pattern::AllDistinct, 0);
+                    let settings = ClusterSettings::new(EngineKnobs::DEFAULT, every_node);
+                    let input = input(0, false, ALL_FAULTS, 1, 2, 0);
+                    assert!(settings.assigns_vote(pipeline(Handoff::Wait), input.term_length));
+                    let _knobs = knobs::force(settings);
+                    let report = without_post_prefix_progress(|| {
+                        execute_with_pipeline::<Any, $marshal>(
+                            $target,
+                            input,
+                            pipeline(Handoff::Wait),
+                        )
+                    })
+                    .expect("a safety-only run without progress passes");
+                    assert_eq!(
+                        report.liveness,
+                        LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
+                        "{report}"
+                    );
+                }
+
+                /// A checked run whose correct nodes run their own
+                /// lookaheads and timers, under the `Wait` and the `Stage`
+                /// handoff, passes every safety check and repeats what it
+                /// measured (I6). Its liveness outcome is printed, not
+                /// asserted.
+                #[test]
+                fn mixed_node_timers_smoke_and_replay() {
+                    use crate::stateful::knobs::{
+                        EngineKnobs, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS,
+                    };
+                    let plan = HeteroPlan::new(
+                        HeteroMode::LivenessSafe,
+                        LOOKAHEAD | TIMERS,
+                        Pattern::AllDistinct,
+                        0,
+                    );
+                    let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
+                    let _knobs = knobs::force(settings);
+                    for handoff in [Handoff::Wait, Handoff::Stage(())] {
+                        assert!(
+                            !settings.assigns_vote(pipeline(handoff), TermLength::new(NZU32!(2)))
+                        );
+                        let run = || {
+                            execute_with_pipeline::<Any, $marshal>(
+                                $target,
+                                input(0, false, ALL_FAULTS, 1, 2, 0),
+                                pipeline(handoff),
+                            )
+                        };
+                        let first = run();
+                        println!("{first}");
+                        assert_eq!(first, run(), "replaying an input changed what it measured");
+                    }
                 }
 
                 /// A run whose script has no bound, and a run under the `Vote`
@@ -949,6 +1075,7 @@ mod tests {
     /// application was read back.
     #[test]
     fn the_applied_state_is_read_back() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let mut reports = Vec::new();
         #[cfg(feature = "stateful-cert-mock-twins")]
         reports.push(run_stateful_twins(input(0, false, ALL_FAULTS, 1, 1, 0)));

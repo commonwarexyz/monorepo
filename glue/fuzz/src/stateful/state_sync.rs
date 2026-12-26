@@ -37,13 +37,18 @@ use super::{
     backend::Any,
     input::{PruneControls, StatefulStateSyncFuzzInput},
     invariants::EngineObservations,
+    knobs::{ClusterSettings, NodeSettings},
     liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, Watch},
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
-    stack::{PipelineConfig, SYNC_CONFIG, round_robin},
+    stack::{PipelineConfig, SYNC_CONFIG},
     trace_oracle, yielding_sync,
 };
-use commonware_consensus::types::View;
+use commonware_consensus::{
+    simplex::elector::RoundRobin,
+    types::{TermLength, View},
+};
+use commonware_cryptography::Sha256;
 use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_macros::select;
 use commonware_runtime::{
@@ -62,7 +67,11 @@ const JOINER: usize = NUM_IDENTITIES as usize - 1;
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_state_sync(input));
 }
 
@@ -99,9 +108,14 @@ fn execute_with_schedule(
 ) -> RunReport {
     let mut restarted = liveness::prune_vulnerable(&events);
     restarted.insert(JOINER);
-    let mode = liveness::classify_prune_mode(false, false, input.prune.is_some(), restarted.len());
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(
+        liveness::classify_prune_mode(false, false, input.prune.is_some(), restarted.len()),
+        &settings,
+    );
     let window = liveness::phase_window(
         mode,
+        settings.window_scale(),
         liveness::state_sync_post_gst_window(input.term_length, input.required_heights),
     );
     let latest_gst = liveness::LEAD_IN_TIMEOUT
@@ -126,8 +140,11 @@ fn execute_with_schedule(
         restarted,
     };
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config)
-            .start(|context| run(context, input, schedule, pipeline, mode, window, trace))
+        deterministic::Runner::new(config).start(|context| {
+            run(
+                context, input, schedule, pipeline, settings, mode, window, trace,
+            )
+        })
     })
 }
 
@@ -139,45 +156,53 @@ struct Schedule {
     restarted: BTreeSet<usize>,
 }
 
-/// The serving nodes' and the joiner's configurations. Both sync with batches
-/// of `sync_batch`, unless the run's size plan takes a small fetch batch or
+/// Every node's configuration, the serving nodes' and at [`JOINER`] the
+/// joiner's, each with its own `settings`. All sync with batches of
+/// `sync_batch`, unless the run's size plan takes a small fetch batch or
 /// applies one operation at a time; only the joiner requests peer state sync.
-fn node_configs<EC: Clone>(
-    elector: EC,
+fn node_configs(
+    term_length: TermLength,
     prune: Option<PruneConfig>,
     pipeline: PipelineConfig,
     sync_batch: NonZeroU64,
-) -> (NodeConfig<EC>, NodeConfig<EC>) {
+    settings: [NodeSettings; NUM_IDENTITIES as usize],
+) -> Vec<NodeConfig<RoundRobin<Sha256>>> {
     let sync = super::sizes::sync_config(SyncEngineConfig {
         fetch_batch_size: sync_batch,
         apply_batch_size: sync_batch,
         ..SYNC_CONFIG
     });
-    let serving = NodeConfig {
-        sync,
-        ..NodeConfig::new(elector.clone(), prune, pipeline)
-    };
-    let joining = NodeConfig {
-        sync,
-        state_sync: true,
-        ..NodeConfig::new(elector, prune, pipeline)
-    };
-    (serving, joining)
+    settings
+        .into_iter()
+        .enumerate()
+        .map(|(index, settings)| NodeConfig {
+            sync,
+            state_sync: index == JOINER,
+            ..NodeConfig::round_robin(term_length, prune, pipeline, settings)
+        })
+        .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut context: deterministic::Context,
     input: StatefulStateSyncFuzzInput,
     schedule: Schedule,
     pipeline: PipelineConfig,
+    settings: ClusterSettings,
     mode: HealMode,
     window: Duration,
     trace: TraceStorage,
 ) -> RunReport {
     let cluster = runner::setup::<Any, Standard>(&mut context).await;
-    let elector = round_robin(input.term_length, pipeline.optimistic_views);
     let prune = input.prune.map(PruneControls::config);
-    let (serving, joining) = node_configs(elector, prune, pipeline, input.sync_batch);
+    let configs = node_configs(
+        input.term_length,
+        prune,
+        pipeline,
+        input.sync_batch,
+        settings.nodes(pipeline, input.term_length),
+    );
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
         .map(|_| EngineObservations::new())
@@ -191,7 +216,7 @@ async fn run(
                 &context,
                 &cluster,
                 index,
-                serving.clone(),
+                configs[index].clone(),
                 node.clone(),
             )
             .await,
@@ -225,7 +250,7 @@ async fn run(
             &context,
             &cluster,
             JOINER,
-            joining,
+            configs[JOINER].clone(),
             observations[JOINER].clone(),
         )
         .await,
@@ -421,7 +446,7 @@ async fn joiner_crash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::MAX_JOINER_CRASH_STEPS;
+    use crate::stateful::{MAX_JOINER_CRASH_STEPS, knobs};
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus::types::TermLength;
     use commonware_utils::{NZU32, NZU64};
@@ -455,6 +480,7 @@ mod tests {
     /// Runs one fixed input and asserts the checks were not vacuous: the
     /// joiner synced and then applied heights on its own.
     fn synced(input: StatefulStateSyncFuzzInput) -> RunReport {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let report = run_stateful_state_sync(input);
         println!("{report}");
         assert!(
@@ -539,22 +565,24 @@ mod tests {
         let pipeline = input.pipeline();
         let configs = || {
             node_configs(
-                round_robin(input.term_length, pipeline.optimistic_views),
+                input.term_length,
                 None,
                 pipeline,
                 input.sync_batch,
+                ClusterSettings::DEFAULT.nodes(pipeline, input.term_length),
             )
         };
-        let (serving, joining) = configs();
-        assert!(joining.state_sync && !serving.state_sync);
-        for sync in [serving.sync, joining.sync] {
+        let nodes = configs();
+        assert!(nodes[JOINER].state_sync);
+        assert!(nodes[..JOINER].iter().all(|node| !node.state_sync));
+        for sync in nodes.iter().map(|node| node.sync) {
             assert_eq!(sync.fetch_batch_size, NZU64!(16));
             assert_eq!(sync.apply_batch_size, NZU64!(16));
         }
         let _sizes = super::super::sizes::force(super::super::sizes::Sizes::SMALLEST);
-        let (serving, joining) = configs();
-        assert!(joining.state_sync);
-        for sync in [serving.sync, joining.sync] {
+        let nodes = configs();
+        assert!(nodes[JOINER].state_sync);
+        for sync in nodes.iter().map(|node| node.sync) {
             assert_eq!(sync.fetch_batch_size, NZU64!(1));
             assert_eq!(sync.apply_batch_size, NZU64!(1));
         }
@@ -587,6 +615,25 @@ mod tests {
     }
 
     /// I6: a replayed input fails, or passes, identically.
+    /// Mixed per-node lookaheads and handoff decisions over stretched
+    /// liveness-safe timers ([`ClusterSettings::MIXED`]) on a late-joiner run
+    /// with restarts and two-view terms: every safety check passes and a
+    /// replay measures the same (I6). Its liveness outcome is printed, not
+    /// asserted.
+    #[test]
+    fn mixed_node_settings_smoke_and_replay() {
+        let _knobs = knobs::force(ClusterSettings::MIXED);
+        let run = || {
+            run_stateful_state_sync(StatefulStateSyncFuzzInput {
+                term_length: TermLength::new(NZU32!(2)),
+                ..input(3, 3, 4, 1, None, 9)
+            })
+        };
+        let first = run();
+        println!("{first}");
+        assert_eq!(first, run());
+    }
+
     #[test]
     fn replay_is_reproducible() {
         let first = run_stateful_state_sync(input(3, 3, 2, 2, None, 5));
@@ -616,6 +663,7 @@ mod tests {
         // The handoff applies at most one acknowledgement window before the
         // sync records its completion, so the joiner crashes after one more
         // applied height, which comes after the completion.
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _sizes = sizes::force(sizes::Sizes::default());
         let window = u8::try_from(sizes::MAX_PENDING_ACKS.get()).expect("a small window");
         let mut input = input(window + 2, 4, 8, 0, None, 7);
@@ -639,6 +687,7 @@ mod tests {
     #[test]
     fn a_resumed_sync_below_its_floor_fails_single_sync() {
         use crate::stateful::backend::plant;
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let mut input = input(3, 4, 1, 0, None, 7);
         input.joiner_crash = Some(10);
         let _planted = plant::report(plant::Reported::FloorBelow);
@@ -656,6 +705,7 @@ mod tests {
     #[test]
     fn a_resolver_payload_measured_over_its_limit_fails_payload_limits() {
         use crate::stateful::backend::plant;
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::report(plant::Reported::PayloadOver);
         let message = runner::failure(|| run_stateful_state_sync(input(3, 4, 16, 0, None, 0)));
         assert!(
@@ -670,6 +720,7 @@ mod tests {
     #[test]
     fn a_declined_candidate_fails_the_trace_oracle() {
         use crate::stateful::trace_oracle::plant::{self, Candidate};
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::arm(Candidate::Declined);
         let message = runner::failure(|| run_stateful_state_sync(input(3, 4, 16, 0, None, 0)));
         assert!(
@@ -786,6 +837,7 @@ mod tests {
             sizes,
         };
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _sizes = sizes::force(sizes::Sizes::default());
         let unpruned = StatefulStateSyncFuzzInput {
             joiner_crash: Some(APPLIED_STEPS + STEPS_PER_APPLIED_HEIGHT),
@@ -831,6 +883,7 @@ mod tests {
             }),
             0,
         );
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let pipeline = input.pipeline();
         let _planted = crate::stateful::backend::plant::report(planted);
         let report = execute_with_schedule(input, pipeline, None, events);
