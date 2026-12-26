@@ -477,12 +477,7 @@ fn encode<H: Hasher, S: Strategy>(
     shards.extend(recoveries);
 
     // Commit to the shards in index order.
-    let mut builder = Builder::<H>::new(n);
-    let shard_hashes = H::hash_many(&shards, strategy);
-    for hash in &shard_hashes {
-        builder.add(hash);
-    }
-    let tree = builder.build();
+    let tree = Builder::<H>::from_digests(H::hash_many(&shards, strategy)).build();
     let root = tree.root();
 
     // Move each payload into its chunk without copying it.
@@ -497,8 +492,6 @@ fn encode<H: Hasher, S: Strategy>(
 
 /// Inputs shared by the decode helpers.
 struct DecodeCtx<'a, H: Hasher, S: Strategy> {
-    /// Total number of shards (`k + m`).
-    n: usize,
     /// Minimum shards required to decode (the number of original shards).
     k: usize,
     /// Number of recovery shards (`n - k`).
@@ -974,11 +967,7 @@ fn verify_commitment<H: Hasher, S: Strategy>(
     recoveries: &[&[u8]],
 ) -> Result<(), Error> {
     let &DecodeCtx {
-        n,
-        k,
-        root,
-        strategy,
-        ..
+        k, root, strategy, ..
     } = ctx;
     let (missing_indices, missing_payloads): (Vec<_>, Vec<_>) = shard_digests
         .iter()
@@ -1002,15 +991,11 @@ fn verify_commitment<H: Hasher, S: Strategy>(
         shard_digests[i] = Some(digest);
     }
 
-    let mut builder = Builder::<H>::new(n);
-    shard_digests
+    let digests = shard_digests
         .into_iter()
         .map(|digest| digest.expect("digest must be present for every shard"))
-        .for_each(|digest| {
-            builder.add(&digest);
-        });
-    let tree = builder.build();
-    if tree.root() != *root {
+        .collect();
+    if Builder::<H>::from_digests(digests).build_root() != *root {
         return Err(Error::Inconsistent);
     }
 
@@ -1131,7 +1116,6 @@ fn decode<'a, H: Hasher, S: Strategy>(
     }
 
     let ctx = DecodeCtx {
-        n,
         k,
         m,
         shard_len,

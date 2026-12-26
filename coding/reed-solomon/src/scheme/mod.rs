@@ -32,7 +32,7 @@ pub use shard::{CheckedShard, Shard};
 /// satisfy [Plan::supports].
 ///
 /// Bound the configuration and payload length before use. Encoding and
-/// decoding hold a full codeword and the Merkle tree in memory.
+/// decoding hold a full codeword in memory. Encoding also retains the proof levels.
 pub struct ReedSolomon<H>(PhantomData<H>);
 
 impl<H> Clone for ReedSolomon<H> {
@@ -192,11 +192,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shards.extend(generated);
 
         // Bind positions by building the tree in wire order.
-        let mut builder = Builder::<H>::new(k + m);
-        for digest in H::hash_many(&shards, strategy) {
-            builder.add(&digest);
-        }
-        let tree = builder.build();
+        let tree = Builder::<H>::from_digests(H::hash_many(&shards, strategy)).build();
 
         // Attach each proof to the shard at the corresponding leaf index.
         let mut output = Vec::with_capacity(k + m);
@@ -323,15 +319,16 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
 
         // Merge digests in wire order and verify the full codeword before releasing the payload.
         let mut recovered = digests.into_iter();
-        let mut builder = Builder::<H>::new(k + m);
-        for slot in supplied {
-            let digest = slot.map_or_else(
-                || recovered.next().expect("each shard must have a digest"),
-                |shard| shard.digest,
-            );
-            builder.add(&digest);
-        }
-        if builder.build().root() != *root {
+        let leaves = supplied
+            .into_iter()
+            .map(|slot| {
+                slot.map_or_else(
+                    || recovered.next().expect("each shard must have a digest"),
+                    |shard| shard.digest,
+                )
+            })
+            .collect();
+        if Builder::<H>::from_digests(leaves).build_root() != *root {
             return Err(Error::Inconsistent);
         }
         data
