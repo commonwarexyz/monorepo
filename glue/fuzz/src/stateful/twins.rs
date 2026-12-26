@@ -8,6 +8,11 @@
 //! the run has no suffix. Crashes belong to the restart driver, which runs a
 //! cluster of four correct nodes.
 //!
+//! A run with a suffix and a handoff other than `Vote` checks post-prefix
+//! progress (I16): every correct node must apply its required heights past the
+//! script within a window derived from the stack's timers, or the run fails
+//! after the end-of-run safety checks. Every other run checks safety only.
+//!
 //! The driver runs once over the standard marshal and, as a separate target,
 //! once over the coding marshal, where blocks reach marshal as erasure-coded
 //! shards and the stateful actor is driven through `Marshaled` rather than
@@ -21,12 +26,12 @@
 ))]
 use super::input::StatefulTwinsDbFuzzInput;
 use super::{
-    NUM_IDENTITIES, RUN_TIMEOUT,
+    MAX_PREFIX_ROUNDS, NUM_IDENTITIES, RUN_TIMEOUT,
     app::{Block, CorrectApp, FaultSchedule, FaultyApp},
     backend::{Any, Backend},
     input::StatefulTwinsFuzzInput,
     invariants::EngineObservations,
-    liveness::{LivenessOutcome, LivenessSkip},
+    liveness::{self, LivenessOutcome, LivenessSkip, WaitResult},
     marshal::Marshal,
     network::{
         Scripted, TwinsScript, backfill_forwarder, backfill_router, broadcast_forwarder,
@@ -35,17 +40,21 @@ use super::{
     },
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::{
-        EngineChannels, EngineConfig, PipelineConfig, SYNC_CONFIG, register_channels, round_robin,
-        spawn_engine,
+        CERTIFICATION_TIMEOUT, EngineChannels, EngineConfig, FETCH_TIMEOUT, LEADER_TIMEOUT,
+        PipelineConfig, SKIP_TIMEOUT, SYNC_CONFIG, TERM_STALL_TIMEOUT, register_channels,
+        round_robin, spawn_engine,
     },
 };
-use commonware_consensus::simplex::marshal::{
-    ancestry::BlockProvider, core::Mailbox as MarshalMailbox,
+use commonware_consensus::{
+    Handoff,
+    simplex::marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
+    types::TermLength,
 };
 use commonware_macros::select;
 use commonware_runtime::{Clock, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::FuzzRng;
 use futures::future::join_all;
+use std::{fmt::Write as _, time::Duration};
 
 /// Label the standard-marshal driver reports under.
 #[cfg(feature = "stateful-cert-mock-twins")]
@@ -68,6 +77,56 @@ const SECONDARY_ENGINE: usize = NUM_IDENTITIES as usize;
 
 /// Engines in the cluster: one per identity plus the compromised half.
 const NUM_ENGINES: usize = SECONDARY_ENGINE + 1;
+
+/// Prefix of the I16 failure of a run whose correct nodes miss their
+/// post-prefix heights.
+const NO_POST_PREFIX_PROGRESS: &str = "I16 violated: glue twins: no post-prefix progress";
+
+/// How many post-GST recovery windows the post-prefix window holds: one for
+/// the recovery and one for the leader terms of the `f = 1` compromised
+/// identity.
+const POST_PREFIX_RECOVERIES: u32 = 2;
+
+/// Whether a run with `prefix` and `handoff` checks post-prefix progress
+/// (I16). A bounded prefix is followed by a synchronous suffix in which both
+/// halves address every identity and the three correct identities form a
+/// quorum on loss-free links. Under `Handoff::Vote` an incoming leader's early
+/// vote on a parent the compromised identity leaves uncertified can cost the
+/// term, so those runs check safety only.
+fn twins_liveness_checked(prefix: Option<u8>, handoff: Handoff<()>) -> bool {
+    prefix.is_some() && !matches!(handoff, Handoff::Vote(()))
+}
+
+/// The longest one scripted round takes when its partition keeps its leader
+/// from a quorum: the leader timeout, the certification timeout and a fetch,
+/// plus the skip timeout for a single-view term or the term stall timeout for
+/// a longer one.
+const fn scripted_round_budget(term_length: TermLength) -> Duration {
+    let stall = if term_length.get() == 1 {
+        SKIP_TIMEOUT
+    } else {
+        TERM_STALL_TIMEOUT
+    };
+    stall
+        .saturating_add(LEADER_TIMEOUT)
+        .saturating_add(CERTIFICATION_TIMEOUT)
+        .saturating_add(FETCH_TIMEOUT)
+}
+
+/// The window of a checked run whose script has `rounds` rounds (brought into
+/// `1..=MAX_PREFIX_ROUNDS`, as [`TwinsScript::select`] does): one
+/// [`scripted_round_budget`] per round, then [`POST_PREFIX_RECOVERIES`] times
+/// the post-GST recovery window of `required_heights` heights
+/// ([`liveness::post_gst_window`]).
+fn twins_post_prefix_window(rounds: u8, term_length: TermLength, required_heights: u8) -> Duration {
+    let rounds = rounds.clamp(1, MAX_PREFIX_ROUNDS);
+    scripted_round_budget(term_length)
+        .saturating_mul(u32::from(rounds))
+        .saturating_add(
+            liveness::post_gst_window(term_length, required_heights)
+                .saturating_mul(POST_PREFIX_RECOVERIES),
+        )
+}
 
 /// libFuzzer entry point over the standard marshal.
 #[cfg(feature = "stateful-cert-mock-twins")]
@@ -191,18 +250,30 @@ where
     MarshalMailbox<super::Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
 {
     let entropy = input.raw_bytes.clone();
-    let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    let window = input
+        .prefix
+        .filter(|_| twins_liveness_checked(input.prefix, pipeline.handoff))
+        .map(|rounds| twins_post_prefix_window(rounds, input.term_length, input.required_heights));
+    let mut config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    if let Some(window) = window {
+        // A named I16 failure comes before the runtime times out.
+        config = config.with_timeout(Some(window + liveness::DEADLINE_MARGIN));
+    }
     let _sizes = super::sizes::arm(&entropy);
     deterministic::Runner::new(config)
-        .start(|context| run::<B, M>(context, target, input, entropy, pipeline))
+        .start(|context| run::<B, M>(context, target, input, entropy, pipeline, window))
 }
 
+/// Runs one twins scenario. A run with a `window` checks post-prefix progress
+/// within it; one without checks safety only and ends at [`RUN_TIMEOUT`] at
+/// the latest.
 async fn run<B, M>(
     mut context: deterministic::Context,
     target: &'static str,
     input: StatefulTwinsFuzzInput,
     entropy: Vec<u8>,
     pipeline: PipelineConfig,
+    window: Option<Duration>,
 ) -> RunReport
 where
     B: Backend,
@@ -411,23 +482,69 @@ where
     // script's last round keeps a run from finishing before every scripted
     // round has been traversed.
     let scripted_through = scenario.scripted_through(term_length);
-    let waiters = runner::waiters(
-        &context,
-        &correct,
-        usize::from(input.required_heights),
-        scripted_through,
-    );
-    let outcome = select! {
-        _ = context.sleep(RUN_TIMEOUT) => Outcome::Timeout,
-        _ = join_all(waiters) => Outcome::Suffix,
+    let required = usize::from(input.required_heights);
+    #[cfg(test)]
+    let required = tests::unreachable_or(required);
+    let waiters = runner::waiters(&context, &correct, required, scripted_through);
+    let wait = match window {
+        Some(window) => {
+            let started = context.current();
+            let reached = select! {
+                _ = context.sleep(window) => false,
+                _ = join_all(waiters) => true,
+            };
+            if reached {
+                WaitResult::Completed {
+                    outcome: Outcome::Suffix,
+                    liveness: LivenessOutcome::Checked {
+                        watched: correct.len(),
+                        target: u64::from(input.required_heights),
+                        elapsed: context
+                            .current()
+                            .duration_since(started)
+                            .unwrap_or(Duration::ZERO),
+                        excluded: None,
+                    },
+                }
+            } else {
+                let mut nodes = String::new();
+                for node in &correct {
+                    let _ = write!(
+                        nodes,
+                        " node{}={{max_applied={}}}",
+                        node.engine,
+                        node.observations.max_applied()
+                    );
+                }
+                WaitResult::Stalled(format!(
+                    "{NO_POST_PREFIX_PROGRESS} within {window:?}: scripted_through={} \
+                     required={}{nodes} {pipeline}",
+                    scripted_through.get(),
+                    input.required_heights,
+                ))
+            }
+        }
+        None => WaitResult::Completed {
+            outcome: select! {
+                _ = context.sleep(RUN_TIMEOUT) => Outcome::Timeout,
+                _ = join_all(waiters) => Outcome::Suffix,
+            },
+            liveness: LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
+        },
     };
 
     // Measurement point. Both halves of the compromised identity are excluded.
+    // A stalled wait fails only after the safety checks, so a stalled run that
+    // also breaks a safety invariant fails with that invariant.
+    if matches!(wait, WaitResult::Stalled(_)) {
+        let _ = runner::check_invariants(&correct, &observations, &cluster.genesis, None);
+    }
+    let (outcome, liveness) = wait.finish();
     runner::measure(
         target,
         pipeline,
         outcome,
-        LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
+        liveness,
         &correct,
         &observations,
         &cluster.genesis,
@@ -438,9 +555,112 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::{MAX_REQUIRED_HEIGHTS, MAX_TERM_LENGTH, app::FaultArming};
-    use commonware_consensus::types::TermLength;
+    use crate::stateful::{
+        MAX_REQUIRED_HEIGHTS, MAX_TERM_LENGTH, app::FaultArming, stack::HANDOFF_DECISIONS,
+    };
+    use commonware_consensus::types::{TermLength, ViewDelta};
     use commonware_utils::NZU32;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Makes the post-prefix height count of each later run on this
+        /// thread unreachable, as a run whose correct nodes stop applying
+        /// heights after the script.
+        static UNREACHABLE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// `required`, or a count no run reaches while [`UNREACHABLE`] is set.
+    pub(super) fn unreachable_or(required: usize) -> usize {
+        if UNREACHABLE.get() {
+            usize::MAX
+        } else {
+            required
+        }
+    }
+
+    /// Runs `run` with [`UNREACHABLE`] set and returns what it returns, or
+    /// the panic it fails with.
+    fn without_post_prefix_progress<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+        UNREACHABLE.set(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        UNREACHABLE.set(false);
+        result
+    }
+
+    /// The message of a failed run.
+    fn message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .expect("a panic carries a string message")
+    }
+
+    /// The pipeline of a checked run under `handoff`: no lookahead.
+    const fn pipeline(handoff: Handoff<()>) -> PipelineConfig {
+        PipelineConfig {
+            handoff,
+            optimistic_views: ViewDelta::zero(),
+            branch_key: true,
+        }
+    }
+
+    #[test]
+    fn liveness_is_checked_with_a_prefix_and_without_a_vote_handoff() {
+        for prefix in std::iter::once(None).chain((0..=u8::MAX).map(Some)) {
+            for handoff in HANDOFF_DECISIONS {
+                assert_eq!(
+                    twins_liveness_checked(prefix, handoff),
+                    prefix.is_some() && handoff != Handoff::Vote(()),
+                    "{prefix:?} {handoff:?}"
+                );
+            }
+        }
+    }
+
+    /// The window holds one round budget per scripted round, 3.25 s for a
+    /// single-view term and 4.25 s for a longer one, on top of twice the
+    /// post-GST recovery window of the required heights.
+    #[test]
+    fn post_prefix_window_covers_every_round_and_two_recoveries() {
+        let term = |views: u32| TermLength::new(NZU32!(views));
+        assert_eq!(
+            twins_post_prefix_window(1, term(1), 1),
+            Duration::from_millis(28_750)
+        );
+        assert_eq!(
+            twins_post_prefix_window(
+                MAX_PREFIX_ROUNDS,
+                term(MAX_TERM_LENGTH),
+                MAX_REQUIRED_HEIGHTS
+            ),
+            Duration::from_millis(138_500)
+        );
+        for views in 1..=MAX_TERM_LENGTH {
+            let round = if views == 1 {
+                Duration::from_millis(3_250)
+            } else {
+                Duration::from_millis(4_250)
+            };
+            for heights in 1..=MAX_REQUIRED_HEIGHTS {
+                let window = |rounds| twins_post_prefix_window(rounds, term(views), heights);
+                let recoveries = liveness::post_gst_window(term(views), heights) * 2;
+                assert_eq!(window(1), round + recoveries, "{views} {heights}");
+                for rounds in 2..=MAX_PREFIX_ROUNDS {
+                    assert_eq!(window(rounds), window(rounds - 1) + round);
+                }
+                assert_eq!(window(0), window(1));
+                assert_eq!(window(MAX_PREFIX_ROUNDS + 1), window(MAX_PREFIX_ROUNDS));
+                assert_eq!(window(u8::MAX), window(MAX_PREFIX_ROUNDS));
+                if heights > 1 {
+                    assert!(
+                        window(1) > twins_post_prefix_window(1, term(views), heights - 1),
+                        "{views} {heights}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Every deviation the faulty application may take.
     const ALL_FAULTS: FaultArming = FaultArming {
@@ -613,6 +833,95 @@ mod tests {
                     let first = $run(input(2, false, ALL_FAULTS, 2, 3, 11));
                     let second = $run(input(2, false, ALL_FAULTS, 2, 3, 11));
                     assert_eq!(first, second, "replaying an input changed what it measured");
+                }
+
+                /// I6 on a run that checks post-prefix progress, under the
+                /// `Wait` and the `Stage` handoff: the run passes the check
+                /// and repeats what it measured.
+                #[test]
+                fn a_checked_run_passes_and_repeats() {
+                    for handoff in [Handoff::Wait, Handoff::Stage(())] {
+                        let run = || {
+                            execute_with_pipeline::<Any, $marshal>(
+                                $target,
+                                input(0, false, ALL_FAULTS, 1, 1, 0),
+                                pipeline(handoff),
+                            )
+                        };
+                        let first = run();
+                        assert!(
+                            matches!(first.liveness, LivenessOutcome::Checked { .. }),
+                            "{first}"
+                        );
+                        assert_eq!(first, run(), "replaying an input changed what it measured");
+                    }
+                }
+
+                /// A planted-fault control of I16: correct nodes that cannot
+                /// reach their post-prefix count fail a checked run, under the
+                /// `Wait` and the `Stage` handoff.
+                #[test]
+                fn a_checked_run_without_post_prefix_progress_fails() {
+                    for handoff in [Handoff::Wait, Handoff::Stage(())] {
+                        let payload = without_post_prefix_progress(|| {
+                            execute_with_pipeline::<Any, $marshal>(
+                                $target,
+                                input(0, false, ALL_FAULTS, 1, 1, 0),
+                                pipeline(handoff),
+                            )
+                        })
+                        .expect_err("a checked run without progress must fail");
+                        let message = message(payload);
+                        assert!(message.starts_with(NO_POST_PREFIX_PROGRESS), "{message}");
+                    }
+                }
+
+                /// The safety checks run before a stalled checked run fails:
+                /// with a workload fault (I14) planted on the same stalled run,
+                /// it fails with I14.
+                #[test]
+                fn a_stalled_checked_run_fails_safety_first() {
+                    use crate::stateful::backend::plant::{self, Workload};
+                    let _workload = plant::arm(Workload::DebitOnly(2));
+                    let payload = without_post_prefix_progress(|| {
+                        execute_with_pipeline::<Any, $marshal>(
+                            $target,
+                            input(0, false, ALL_FAULTS, 1, 1, 0),
+                            pipeline(Handoff::Wait),
+                        )
+                    })
+                    .expect_err("the run must fail I14");
+                    let message = message(payload);
+                    assert!(message.starts_with("I14 violated:"), "{message}");
+                }
+
+                /// A run whose script has no bound, and a run under the `Vote`
+                /// handoff, check safety only: without post-prefix progress
+                /// they pass and report the skip.
+                #[test]
+                fn unchecked_runs_check_safety_only() {
+                    let whole = StatefulTwinsFuzzInput {
+                        prefix: None,
+                        ..input(0, false, ALL_FAULTS, 1, 1, 0)
+                    };
+                    for (input, handoff) in [
+                        (whole, Handoff::Wait),
+                        (input(0, false, ALL_FAULTS, 1, 1, 0), Handoff::Vote(())),
+                    ] {
+                        let report = without_post_prefix_progress(|| {
+                            execute_with_pipeline::<Any, $marshal>(
+                                $target,
+                                input,
+                                pipeline(handoff),
+                            )
+                        })
+                        .expect("a safety-only run without progress passes");
+                        assert_eq!(
+                            report.liveness,
+                            LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
+                            "{report}"
+                        );
+                    }
                 }
             }
         };

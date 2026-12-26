@@ -50,6 +50,7 @@ use super::{
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
     runner::{self, Reportable},
+    storage_io,
     torn_crash::{self, Phase, TornCrash},
     yielding_sync::{self, YieldingSyncContext},
 };
@@ -844,13 +845,17 @@ async fn run<S: Shape>(
     // complete in the poll that starts them.
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     if let Some(carry) = carry {
-        let context = YieldingSyncContext::new(context, yielding_sync::turns());
+        let context =
+            storage_io::passthrough(YieldingSyncContext::new(context, yielding_sync::turns()));
         return Phase::Done(recover::<S>(&context, page_cache, carry).await);
     }
     let mut crash_context = context.child("torn_crash");
-    let crashing =
-        YieldingSyncContext::new(context.child("crashing"), yielding_sync::SYNC_SUSPEND_TURNS);
-    let context = YieldingSyncContext::new(context, yielding_sync::turns());
+    let crashing = storage_io::passthrough(YieldingSyncContext::new(
+        context.child("crashing"),
+        yielding_sync::SYNC_SUSPEND_TURNS,
+    ));
+    let context =
+        storage_io::passthrough(YieldingSyncContext::new(context, yielding_sync::turns()));
     let mut rng = FuzzRng::new(entropy);
     let sync_config = SyncEngineConfig {
         fetch_batch_size: input.sync.fetch_batch_size,

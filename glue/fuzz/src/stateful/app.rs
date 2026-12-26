@@ -679,7 +679,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
 mod tests {
     use super::*;
     use crate::stateful::{
-        PAGE_CACHE_SIZE, PAGE_SIZE, backend::Any, marshal::Standard,
+        PAGE_CACHE_SIZE, PAGE_SIZE, backend::Any, marshal::Standard, storage_io,
         yielding_sync::YieldingSyncContext,
     };
     use commonware_consensus::simplex::marshal::ancestry;
@@ -696,7 +696,9 @@ mod tests {
     #[test]
     fn correct_and_faulty_prepare_match_handoff_and_respect_a2_a3() {
         deterministic::Runner::default().start(|context| async move {
-            let runtime = |name: &'static str| YieldingSyncContext::new(context.child(name), 0);
+            let runtime = |name: &'static str| {
+                storage_io::passthrough(YieldingSyncContext::new(context.child(name), 0))
+            };
             let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
             let set = Single::<<Any as Backend>::Db>::init(
                 runtime("db"),

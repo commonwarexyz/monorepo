@@ -64,7 +64,8 @@
 //!   over a database backend the input selects under either marshal.
 //! - `restarts` is the environment driver: four correct engines, crashed and
 //!   restarted on a schedule.
-//! - `db_restarts` runs the restart driver over every database backend.
+//! - `db_restarts` runs the restart driver over every database backend, with
+//!   a storage fault plan drawn from the tape.
 //! - `cluster_torn_crash` runs the database-adapter restart cluster through one
 //!   to three crashes of the whole runtime, each tearing every node's unsynced
 //!   writes, then recovers all four nodes on what the storage kept.
@@ -97,6 +98,9 @@
 //!   scattered subset of each, and resumes the driver on what the storage kept.
 //! - `yielding_sync` wraps every engine's storage so the restart drivers can
 //!   crash a node while a sync is in flight.
+//! - `storage_io` fails one victim node's storage operations, or flips a bit
+//!   in one of its closed blobs, on the database-adapter restart targets, and
+//!   checks that the victim stops on the failure.
 
 // A target-specific feature deliberately leaves shared generic support unused.
 #![cfg_attr(not(feature = "stateful-all"), allow(dead_code))]
@@ -139,6 +143,7 @@ pub(crate) mod sizes;
 pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;
+mod storage_io;
 mod torn_crash;
 mod trace_oracle;
 #[cfg(any(

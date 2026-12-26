@@ -22,6 +22,13 @@
 //! one height above its baseline at GST, at most
 //! [`liveness::SAFETY_TAIL_WINDOW`], so the end-of-run checks see its state
 //! after the restart.
+//!
+//! The database-adapter targets also draw a storage fault plan from the tape
+//! ([`storage_io::StorageFaults`]): its victim takes over one restart event
+//! and counts as restarted, and its faults hit that identity's storage alone.
+//! After a flip of one of the victim's blobs, the other three nodes are held
+//! to I16 without it. An off plan, the restart target's always, changes
+//! nothing.
 
 use super::{
     NUM_IDENTITIES,
@@ -31,7 +38,8 @@ use super::{
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
-    stack::{PipelineConfig, round_robin},
+    stack::{self, PipelineConfig, round_robin},
+    storage_io::{self, StorageFaults, StorageIoPlan},
     trace_oracle, yielding_sync,
 };
 use commonware_consensus::types::View;
@@ -70,17 +78,34 @@ pub(super) fn execute<B: Backend>(
     execute_with_pipeline::<B>(target, input, pipeline)
 }
 
+/// [`execute`] under the storage fault plan `plan`: the database-adapter
+/// targets' run, under the plan their tape draws ([`StorageIoPlan::draw`]).
+pub(super) fn execute_with_plan<B: Backend>(
+    target: &'static str,
+    input: StatefulRestartsFuzzInput,
+    plan: StorageIoPlan,
+) -> RunReport {
+    let pipeline = input.pipeline();
+    let events = schedule(&input);
+    execute_planned::<B>(target, input, pipeline, events, plan)
+}
+
 pub(super) fn execute_with_pipeline<B: Backend>(
     target: &'static str,
     input: StatefulRestartsFuzzInput,
     pipeline: PipelineConfig,
 ) -> RunReport {
-    let events = runner::restart_schedule(
+    let events = schedule(&input);
+    execute_with_schedule::<B>(target, input, pipeline, events)
+}
+
+/// The restart schedule the input draws.
+fn schedule(input: &StatefulRestartsFuzzInput) -> Vec<RestartEvent> {
+    runner::restart_schedule(
         &mut FuzzRng::new(input.raw_bytes.clone()),
         input.restarts,
         NUM_IDENTITIES as usize,
-    );
-    execute_with_schedule::<B>(target, input, pipeline, events)
+    )
 }
 
 /// [`execute_with_pipeline`] with the restart schedule `events` in place of
@@ -91,6 +116,21 @@ fn execute_with_schedule<B: Backend>(
     pipeline: PipelineConfig,
     events: Vec<RestartEvent>,
 ) -> RunReport {
+    execute_planned::<B>(target, input, pipeline, events, StorageIoPlan::OFF)
+}
+
+/// [`execute_with_schedule`] under the storage fault plan `plan`, whose victim
+/// takes over one of `events` before the run's mode is decided.
+fn execute_planned<B: Backend>(
+    target: &'static str,
+    input: StatefulRestartsFuzzInput,
+    pipeline: PipelineConfig,
+    mut events: Vec<RestartEvent>,
+    plan: StorageIoPlan,
+) -> RunReport {
+    let (faults, _scope) =
+        StorageFaults::arm(plan, &input.raw_bytes, &mut events, stack::partitions::<B>);
+    let planned = !faults.plan().is_mild();
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     let (net_persistent, net_any, drain) = (
         super::net_faults::persistent_degraded(),
@@ -112,15 +152,26 @@ fn execute_with_schedule<B: Backend>(
     );
     let latest_gst = runner::latest_restart_phase(
         u8::try_from(events.len()).expect("a schedule has at most MAX_RESTARTS events"),
-    ) + drain;
+    ) + drain
+        + if planned {
+            storage_io::STORAGE_IO_EXTRA
+        } else {
+            Duration::ZERO
+        };
     let entropy = input.raw_bytes.clone();
+    // A victim stops on a storage failure by panicking in one of its tasks.
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
-        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)))
+        .with_catch_panics(planned);
     // Every engine restarts, so its syncs wait and a crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&entropy);
-    let schedule = Schedule { events, restarted };
+    let schedule = Schedule {
+        events,
+        restarted,
+        faults,
+    };
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start(|context| {
             run::<B>(
@@ -130,10 +181,11 @@ fn execute_with_schedule<B: Backend>(
     })
 }
 
-/// A restart schedule and its distinct victims.
+/// A restart schedule, its distinct victims, and its storage faults.
 struct Schedule {
     events: Vec<RestartEvent>,
     restarted: BTreeSet<usize>,
+    faults: StorageFaults,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,9 +226,24 @@ async fn run<B: Backend>(
 
     // Phases 0 and 1: the scheduler paces and executes restarts one at a time,
     // so at most one correct identity is ever down.
-    let Schedule { events, restarted } = schedule;
-    runner::note_restarts(format!("{events:?}"));
-    runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
+    let Schedule {
+        events,
+        mut restarted,
+        mut faults,
+    } = schedule;
+    if faults.plan().is_mild() {
+        runner::note_restarts(format!("{events:?}"));
+    } else {
+        runner::note_restarts(format!("{events:?} {}", faults.plan()));
+    }
+    faults
+        .paced_restarts(&context, &cluster, &mut correct, &observations, events)
+        .await;
+    // A victim on a flipped blob may stop on it at any time: the other three,
+    // a quorum, are held to I16 without it.
+    if let Some(unwatched) = faults.unwatched() {
+        restarted.remove(&unwatched);
+    }
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
     // A heal at GST that leaves a node blind fails I16, raised after the
@@ -196,7 +263,7 @@ async fn run<B: Backend>(
     };
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
     let blind: Option<String> = None;
-    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let watched = faults.watched(correct.iter().map(|node| node.engine));
     let wait = if let Some(stall) = blind {
         WaitResult::Stalled(format!("{stall} {pipeline}"))
     } else {
@@ -257,6 +324,7 @@ async fn run<B: Backend>(
         &watched,
         commonware_consensus_fuzz_core::ingress::Sample::Required,
     );
+    faults.check_end(&context, &mut correct).await;
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();

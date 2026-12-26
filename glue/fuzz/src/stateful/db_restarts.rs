@@ -2,18 +2,21 @@
 //! class the glue `Stateful` actor supports.
 //!
 //! The structured input selects one adapter class; the rest of the run is the
-//! restart driver, unchanged: four correct identities over the real stack, a
-//! bounded crash/restart schedule with storage retained, and the same chain,
-//! database-state, verdict, panic, and reproducibility predicates. The
-//! selection is dispatched statically here, so each backend runs its own
-//! monomorphized stateful actor and adapter; consensus above them is shared,
-//! since the block type does not vary with the backend.
+//! restart driver: four correct identities over the real stack, a bounded
+//! crash/restart schedule with storage retained, and the same chain,
+//! database-state, verdict, panic, and reproducibility predicates, under the
+//! storage fault plan the tape draws ([`StorageIoPlan::draw`]), which is off
+//! in half the inputs and in the empty one. The selection is dispatched
+//! statically here, so each backend runs its own monomorphized stateful actor
+//! and adapter; consensus above them is shared, since the block type does not
+//! vary with the backend.
 
 use super::{
     backend::{Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard},
     input::{DatabaseKind, StatefulDbRestartsFuzzInput},
     restarts,
     runner::{self, RunReport},
+    storage_io::StorageIoPlan,
 };
 
 /// Label this driver reports under.
@@ -22,7 +25,11 @@ const TARGET: &str = "glue-stateful-db-restarts";
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_restarts_db(input: StatefulDbRestartsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        StorageIoPlan::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_db_restarts(input));
 }
 
@@ -31,23 +38,45 @@ pub fn fuzz_stateful_cert_mock_restarts_db(input: StatefulDbRestartsFuzzInput) {
 ///
 /// A run is fully determined by its input bytes.
 pub fn run_stateful_db_restarts(input: StatefulDbRestartsFuzzInput) -> RunReport {
+    let plan = StorageIoPlan::draw(&input.raw_bytes);
+    run_with_plan(input, plan)
+}
+
+/// [`run_stateful_db_restarts`] under the storage fault plan `plan` in place
+/// of the one the tape draws.
+pub(super) fn run_with_plan(input: StatefulDbRestartsFuzzInput, plan: StorageIoPlan) -> RunReport {
     let (database, controls) = input.into_controls();
     match database {
-        DatabaseKind::Any => restarts::execute::<Any>(TARGET, controls),
-        DatabaseKind::Current => restarts::execute::<Current>(TARGET, controls),
-        DatabaseKind::ImmutableStandard => restarts::execute::<ImmutableStandard>(TARGET, controls),
-        DatabaseKind::ImmutableCompact => restarts::execute::<ImmutableCompact>(TARGET, controls),
-        DatabaseKind::KeylessStandard => restarts::execute::<KeylessStandard>(TARGET, controls),
-        DatabaseKind::KeylessCompact => restarts::execute::<KeylessCompact>(TARGET, controls),
+        DatabaseKind::Any => restarts::execute_with_plan::<Any>(TARGET, controls, plan),
+        DatabaseKind::Current => restarts::execute_with_plan::<Current>(TARGET, controls, plan),
+        DatabaseKind::ImmutableStandard => {
+            restarts::execute_with_plan::<ImmutableStandard>(TARGET, controls, plan)
+        }
+        DatabaseKind::ImmutableCompact => {
+            restarts::execute_with_plan::<ImmutableCompact>(TARGET, controls, plan)
+        }
+        DatabaseKind::KeylessStandard => {
+            restarts::execute_with_plan::<KeylessStandard>(TARGET, controls, plan)
+        }
+        DatabaseKind::KeylessCompact => {
+            restarts::execute_with_plan::<KeylessCompact>(TARGET, controls, plan)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::{NUM_IDENTITIES, input::PruneControls};
+    use crate::stateful::{
+        NUM_IDENTITIES,
+        input::PruneControls,
+        liveness::LivenessOutcome,
+        stack,
+        storage_io::{self, seams, seams::Summary},
+    };
     use commonware_consensus::types::TermLength;
     use commonware_utils::NZU32;
+    use std::collections::BTreeSet;
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..96u8)
@@ -121,12 +150,11 @@ mod tests {
     }
 
     /// The `any` backend behind the boundary measures exactly what the
-    /// restart target measures for the same controls, both pruned and unpruned
-    /// (including pipeline configuration and I16 liveness).
+    /// restart target measures for the same controls under an off storage
+    /// plan, both pruned and unpruned (including pipeline configuration and
+    /// I16 liveness).
     #[test]
     fn any_matches_the_restart_target() {
-        use crate::stateful::liveness::LivenessOutcome;
-
         let pruned = input(DatabaseKind::Any, 3, 2, 2, 21);
         let unpruned = StatefulDbRestartsFuzzInput {
             prune: None,
@@ -135,7 +163,7 @@ mod tests {
         for controls in [pruned, unpruned] {
             let unpruned_case = controls.prune.is_none();
             let direct = crate::stateful::run_stateful_restarts(controls.clone().into_controls().1);
-            let dispatched = run_stateful_db_restarts(controls);
+            let dispatched = run_with_plan(controls, StorageIoPlan::OFF);
             assert_eq!(
                 direct,
                 RunReport {
@@ -312,6 +340,227 @@ mod tests {
                     && found.ends_with("did not verify against the root")
             });
         }
+    }
+
+    /// A plan of `mode` selector, `class` selector, victim 2, rate 100% and
+    /// trigger step `step`.
+    fn storage(mode: u8, class: u8, step: u8) -> StorageIoPlan {
+        StorageIoPlan::from_bytes([mode | class << 3 | 2 << 6, 6 | step << 3])
+    }
+
+    /// Runs `input` under `plan` and returns what it measured and what the
+    /// plan did.
+    fn planned(input: StatefulDbRestartsFuzzInput, plan: StorageIoPlan) -> (RunReport, Summary) {
+        let report = run_with_plan(input, plan);
+        let summary = seams::last().expect("a planned run records what its plan did");
+        assert_eq!(summary.plan, plan);
+        (report, summary)
+    }
+
+    /// Runs `input` under `plan` with `plant`, which must fail the run with a
+    /// message starting with `prefix`.
+    fn planted_failure(
+        input: StatefulDbRestartsFuzzInput,
+        plan: StorageIoPlan,
+        plant: seams::Plant,
+        prefix: &str,
+    ) {
+        let _planted = seams::plant(plant);
+        let message = runner::failure(|| run_with_plan(input, plan));
+        assert!(message.starts_with(prefix), "{message}");
+    }
+
+    /// Every partition a victim's engine uses is one of the partitions a
+    /// flip draws from, all named by the victim's prefix, for every backend.
+    /// The plan is armed for every operation at a rate of zero, so nothing
+    /// fails.
+    #[test]
+    fn the_victim_partitions_list_every_partition_its_engine_uses() {
+        let armed = StorageIoPlan {
+            rate: 0,
+            ..storage(4, 7, 0)
+        };
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let (report, summary) = planned(input(database, 3, 1, 2, index as u8), armed);
+            assert!(report.measured(), "{report}");
+            assert_eq!(summary.injected_total, 0);
+            let listed: BTreeSet<String> = match database {
+                DatabaseKind::Any => stack::partitions::<Any>("engine-2"),
+                DatabaseKind::Current => stack::partitions::<Current>("engine-2"),
+                DatabaseKind::ImmutableStandard => {
+                    stack::partitions::<ImmutableStandard>("engine-2")
+                }
+                DatabaseKind::ImmutableCompact => stack::partitions::<ImmutableCompact>("engine-2"),
+                DatabaseKind::KeylessStandard => stack::partitions::<KeylessStandard>("engine-2"),
+                DatabaseKind::KeylessCompact => stack::partitions::<KeylessCompact>("engine-2"),
+            }
+            .into_iter()
+            .collect();
+            // Every engine opens its voter journal, so an empty record is a
+            // broken recording, not a pass.
+            assert!(
+                summary.partitions.iter().any(|p| p == "engine-2-simplex"),
+                "{database:?}: {:?}",
+                summary.partitions
+            );
+            for partition in &summary.partitions {
+                assert!(listed.contains(partition), "{database:?}: {partition}");
+            }
+            for partition in &listed {
+                assert!(
+                    partition.starts_with("engine-2-"),
+                    "{database:?}: {partition}"
+                );
+            }
+        }
+    }
+
+    /// A planted control of the stop check: the I/O error plan's failure is
+    /// swallowed, so the victim runs on, and the run fails only on it.
+    #[test]
+    fn a_swallowed_live_failure_fails_the_run() {
+        planted_failure(
+            input(DatabaseKind::Any, 3, 1, 2, 5),
+            storage(4, 7, 0),
+            seams::Plant::SwallowLiveFailure,
+            storage_io::LIVE_FAILURE_SWALLOWED,
+        );
+    }
+
+    /// A planted control of the restart stop check: the restart plan's
+    /// failure is swallowed, so the restarted victim runs on.
+    #[test]
+    fn a_swallowed_restart_failure_fails_the_run() {
+        planted_failure(
+            input(DatabaseKind::Any, 3, 1, 2, 5),
+            storage(7, 0, 0),
+            seams::Plant::SwallowRestartFailure,
+            storage_io::RESTART_FAILURE_SWALLOWED,
+        );
+    }
+
+    /// A planted control of the stray-panic check: a task outside the victim
+    /// panics at the first event boundary.
+    #[test]
+    fn a_stray_panic_fails_the_run() {
+        planted_failure(
+            input(DatabaseKind::Any, 3, 1, 2, 5),
+            storage(6, 0, 0),
+            seams::Plant::StrayPanic,
+            storage_io::STRAY_PANIC,
+        );
+    }
+
+    /// A flip plan at the last of three restarts of a multi-height unpruned
+    /// run, on the `any` and `current` backends: each run measures what it
+    /// checks.
+    #[test]
+    fn a_flip_plan_on_a_multi_height_run_smoke() {
+        for database in [DatabaseKind::Any, DatabaseKind::Current] {
+            let unpruned = StatefulDbRestartsFuzzInput {
+                prune: None,
+                ..input(database, 6, 1, 3, 7)
+            };
+            let (report, summary) = planned(unpruned, storage(6, 0, 2));
+            println!("{report} {summary:?}");
+            assert!(report.measured(), "{report}");
+        }
+    }
+
+    /// Every mode of a plan over every backend: every run measures what it
+    /// checks, and a replayed run does the same (I6).
+    #[test]
+    fn every_mode_over_every_backend_smoke_and_replays() {
+        let modes = [storage(4, 7, 0), storage(7, 0, 1), storage(6, 0, 1)];
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            for (mode, plan) in modes.into_iter().enumerate() {
+                let input = input(database, 4, 1, 2, (index * 3 + mode) as u8);
+                let (report, summary) = planned(input.clone(), plan);
+                println!("{report} {summary:?}");
+                assert!(report.measured(), "{report}");
+                if mode == index % modes.len() {
+                    assert_eq!(planned(input, plan), (report, summary), "{database:?}");
+                }
+            }
+        }
+    }
+
+    /// I/O error plans on reads, at three rates, over every backend that
+    /// reads its state back: each run measures what it checks. A read the
+    /// engine's execution or the read-back of I14 meets stops the victim
+    /// like any other.
+    #[test]
+    fn an_io_error_plan_on_reads_smoke() {
+        let backends = [
+            DatabaseKind::Any,
+            DatabaseKind::Current,
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::KeylessStandard,
+        ];
+        for (index, database) in backends.into_iter().enumerate() {
+            for rate in [0, 3, 6] {
+                let plan = StorageIoPlan::from_bytes([4 | 2 << 6, rate]);
+                let input = input(database, 4, 1, 2, (index * 3) as u8 + rate);
+                let (report, summary) = planned(input, plan);
+                println!("{report} {summary:?}");
+                assert!(report.measured(), "{report}");
+            }
+        }
+    }
+
+    /// I/O error plans on reads confined to the database's partitions, at
+    /// three rates, over every backend that reads its state back: a read
+    /// failure the engine's execution or the read-back of I14 meets stops the
+    /// victim, and each run measures what it checks.
+    #[test]
+    fn an_io_error_plan_on_database_reads_smoke() {
+        let _confined = seams::confine("-qmdb-");
+        let backends = [
+            DatabaseKind::Any,
+            DatabaseKind::Current,
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::KeylessStandard,
+        ];
+        for (index, database) in backends.into_iter().enumerate() {
+            for rate in [0, 3, 6] {
+                let plan = StorageIoPlan::from_bytes([4 | 2 << 6, rate]);
+                let input = input(database, 4, 1, 2, (index * 3) as u8 + rate);
+                let (report, summary) = planned(input, plan);
+                println!("{report} {summary:?}");
+                assert!(report.measured(), "{report}");
+            }
+        }
+    }
+
+    /// Failures at a restart confined to the database's partitions, over
+    /// every backend: the faulty incarnation records its start before its
+    /// database fails, and the driver waits for the clean one that replaces
+    /// it. Each run measures what it checks.
+    #[test]
+    fn a_failure_at_a_restart_in_the_database_smoke() {
+        let _confined = seams::confine("-qmdb-");
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let (report, summary) =
+                planned(input(database, 3, 1, 2, index as u8), storage(7, 0, 0));
+            println!("{report} {summary:?}");
+            assert!(report.measured(), "{report}");
+        }
+    }
+
+    /// A planted control of the engine's supervision: at the victim's faulty
+    /// restart its database resolver's task meets the only storage failure
+    /// and ends, as on a failed serve, so the victim's engine must end within
+    /// the stop window too and the run passes. A run whose resolver read did
+    /// not fail tested nothing and fails as blind.
+    #[test]
+    fn a_resolver_stopped_by_a_storage_failure_stops_its_engine() {
+        let _planted = seams::fail_resolver();
+        let (report, summary) = planned(input(DatabaseKind::Any, 3, 1, 2, 5), storage(7, 0, 0));
+        assert!(report.measured(), "{report}");
+        assert!(
+            summary.injected_total > 0,
+            "blind: the resolver's read never failed"
+        );
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.
