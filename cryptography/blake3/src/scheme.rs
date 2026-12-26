@@ -126,21 +126,26 @@ impl Hasher for Blake3 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        // Keep a kernel group together so only the last group can be short.
-        if messages.len() > 1
-            && messages
-                .iter()
-                .all(|m| m.as_ref().len() == 4 * crate::CHUNK_LEN)
-            && let Some(width) = dispatch(crate::simd::FourChunkWidth)
+        // Planning and hashing must see the same slices, even when AsRef changes on a later call.
+        if let [message] = messages {
+            return vec![Self::hash_across(&[message.as_ref()], strategy)];
+        }
+        let messages: Vec<_> = messages.iter().map(AsRef::as_ref).collect();
+
+        // Keep four-chunk groups intact. Independent trees can split at any message.
+        if let Some(first) = messages.first()
+            && let Some(width) = dispatch(crate::simd::BatchWidth(first.len()))
+            && messages.iter().all(|m| m.len() == first.len())
         {
-            return hash_many_bytes(messages, width, strategy, crate::hash_many);
+            return hash_many_bytes(&messages, width, strategy, crate::hash_slices);
         }
 
+        // Mixed runs and large messages can split inside a message at a chunk boundary.
         blake3::hash_many::<Self, _>(
-            messages,
+            &messages,
             |batch| {
                 let mut out = vec![[0; crate::OUT_LEN]; batch.len()];
-                crate::hash_many(batch, &mut out);
+                crate::hash_slices(batch, &mut out);
                 out.into_iter().map(Digest).collect()
             },
             strategy,
@@ -196,7 +201,7 @@ impl Hasher for Blake3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BLOCK_LEN, CHUNK_LEN};
+    use crate::{BLOCK_LEN, CHUNK_LEN, simd::BatchWidth};
     use commonware_cryptography::{
         test,
         transcript::{Transcript, Version},
@@ -271,6 +276,31 @@ mod tests {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
         test::secret_hasher::<Blake3>();
         test::hash_strided::<Blake3>();
+    }
+
+    #[test]
+    fn independent_tree_batch_widths() {
+        // The single-chunk and wide subtree paths retain their own scheduling.
+        for len in [CHUNK_LEN, 16 * CHUNK_LEN, 16 * CHUNK_LEN + 1] {
+            assert_eq!(EmulatedX86V4C.execute(BatchWidth(len)), None);
+            assert_eq!(EmulatedArmV9.execute(BatchWidth(len)), None);
+        }
+        assert_eq!(EmulatedArmV9.execute(BatchWidth(4 * CHUNK_LEN)), None);
+
+        // Only profiles that combine independent trees request whole messages.
+        for len in [
+            CHUNK_LEN + 1,
+            4 * CHUNK_LEN - 1,
+            4 * CHUNK_LEN + 1,
+            16 * CHUNK_LEN - 1,
+        ] {
+            let one = Some(NonZeroUsize::MIN);
+            assert_eq!(EmulatedX86V4C.execute(BatchWidth(len)), one);
+            assert_eq!(EmulatedArmV9.execute(BatchWidth(len)), one);
+            assert_eq!(EmulatedX86V3.execute(BatchWidth(len)), None);
+            assert_eq!(EmulatedNeon.execute(BatchWidth(len)), None);
+            assert_eq!(EmulatedScalar.execute(BatchWidth(len)), None);
+        }
     }
 
     #[test]

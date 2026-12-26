@@ -59,8 +59,8 @@ commonware_macros::stability_scope!(ALPHA {
     mod scheme;
     pub use scheme::Blake3;
     use simd::{
-        hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_64_as_ref,
-        hash_many_equal_single_chunk, hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,
+        hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_equal_single_chunk,
+        hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,
     };
     use tree::{
         ChunkState, MAX_STACK_DEPTH, Output, compress_subtree_non_root, derive_context_key,
@@ -372,58 +372,48 @@ commonware_macros::stability_scope!(ALPHA {
     /// Panics if inputs.len() != outputs.len().
     pub fn hash_many<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[u8; OUT_LEN]]) {
         assert_eq!(inputs.len(), outputs.len());
+
+        // Borrow once per input so the length check and the kernel see the same bytes.
+        let mut refs = [&[][..]; 64];
+        for (batch, out) in inputs.chunks(refs.len()).zip(outputs.chunks_mut(refs.len())) {
+            for (slot, input) in refs.iter_mut().zip(batch) {
+                *slot = input.as_ref();
+            }
+            hash_slices(&refs[..batch.len()], out);
+        }
+    }
+
+    fn hash_slices(inputs: &[&[u8]], mut outputs: &mut [[u8; OUT_LEN]]) {
         #[cfg(test)]
         tests::record(tests::Kernel::Batch(inputs.len()));
 
-        let mut i = 0usize;
-        while i < inputs.len() {
-            let first = inputs[i].as_ref();
-            let len = first.len();
-
-            // Try runs of full blocks and four-chunk messages before gathering shorter inputs.
-            if len == BLOCK_LEN && inputs.len() - i >= 8 {
-                let done = hash_many_64_as_ref(&inputs[i..], &mut outputs[i..]);
-                if done > 0 {
-                    i += done;
-                    continue;
-                }
-            }
-            if len == 4 * CHUNK_LEN && inputs.len() - i >= 2 {
-                let done = hash_many_4k_as_ref(&inputs[i..], &mut outputs[i..]);
-                if done > 0 {
-                    i += done;
-                    continue;
-                }
-            }
-
-            // Group adjacent messages with the same length so all lanes use the same final block
-            // length.
-            if len <= CHUNK_LEN && inputs.len() - i >= 4 {
-                let max_take = (inputs.len() - i).min(64);
-                let mut ptrs = [&[][..]; 64];
-                ptrs[0] = first;
-                let mut take = 1usize;
-                while take < max_take {
-                    let s = inputs[i + take].as_ref();
-                    if s.len() != len {
-                        break;
-                    }
-                    ptrs[take] = s;
-                    take += 1;
-                }
-                if take >= 4 {
-                    hash_many_equal_single_chunk(&ptrs[..take], len, &mut outputs[i..i + take]);
-                    i += take;
-                    continue;
-                }
-                for k in 0..take {
-                    outputs[i + k] = hash(ptrs[k]).0;
-                }
-                i += take;
+        // Equal lengths let every lane use the same chunk counter and final block size.
+        for run in inputs.chunk_by(|a, b| a.len() == b.len()) {
+            let (out, rest) = outputs.split_at_mut(run.len());
+            outputs = rest;
+            let len = run[0].len();
+            if len <= CHUNK_LEN && run.len() >= 4 {
+                hash_many_equal_single_chunk(run, len, out);
                 continue;
             }
-            outputs[i] = hash(first).0;
-            i += 1;
+            if run.len() >= 2 && simd::independent_tree_len(len) {
+                commonware_simd::dispatch(simd::Trees { inputs: run, outputs: out });
+                continue;
+            }
+
+            // The four-chunk kernel can leave a single message or decline the whole run.
+            let done = if len == 4 * CHUNK_LEN && run.len() >= 2 {
+                hash_many_4k_as_ref(run, out)
+            } else {
+                0
+            };
+            hash_each(&run[done..], &mut out[done..]);
+        }
+    }
+
+    fn hash_each(inputs: &[&[u8]], outputs: &mut [[u8; OUT_LEN]]) {
+        for (input, digest) in inputs.iter().zip(outputs) {
+            *digest = hash(input).0;
         }
     }
 
@@ -983,12 +973,20 @@ commonware_macros::stability_scope!(ALPHA {
         use crate::compress::HashSingleChunkOp;
         use blake3::hazmat::HasherExt as _;
         use commonware_cryptography::Hasher as _;
-        use commonware_parallel::{Rayon, mocks::Explorer, rayon::ThreadPoolBuilder};
+        use commonware_parallel::{
+            Rayon,
+            mocks::{Explorer, explore},
+            rayon::ThreadPoolBuilder,
+        };
         use commonware_simd::{
             ArmV9, Operation, Simd, check_consistent, dispatch, emulated::EmulatedX86V4C,
         };
         use commonware_utils::NZUsize;
-        use core::{array, cell::RefCell};
+        use core::{
+            array,
+            cell::RefCell,
+            sync::atomic::{AtomicBool, Ordering::Relaxed},
+        };
         use std::{
             io::{ErrorKind, Read as _, Seek as _, SeekFrom},
             sync::Arc,
@@ -1000,6 +998,7 @@ commonware_macros::stability_scope!(ALPHA {
         pub(super) enum Kernel {
             Batch(usize),
             Subtree(u64, usize),
+            IndependentTrees,
         }
 
         thread_local! {
@@ -1034,8 +1033,11 @@ commonware_macros::stability_scope!(ALPHA {
         #[test]
         fn four_chunk_batches_keep_kernel_groups_together() {
             // Only the eight-message kernel groups four-chunk inputs.
-            assert_eq!(EmulatedX86V4C.execute(simd::FourChunkWidth), Some(NZUsize!(8)));
-            if dispatch(simd::FourChunkWidth).is_none() {
+            assert_eq!(
+                EmulatedX86V4C.execute(simd::BatchWidth(4 * CHUNK_LEN)),
+                Some(NZUsize!(8))
+            );
+            if dispatch(simd::BatchWidth(4 * CHUNK_LEN)).is_none() {
                 return;
             }
 
@@ -1047,6 +1049,74 @@ commonware_macros::stability_scope!(ALPHA {
             });
             assert_eq!(calls[0], Batch(6));
             assert_eq!(calls[1..], [Batch(8); 7]);
+        }
+
+        #[test]
+        fn independent_trees_split_at_each_message() {
+            // A cut inside a tree would call the subtree kernel instead of hashing a whole batch.
+            const LEN: usize = 3 * CHUNK_LEN + 1;
+            if dispatch(simd::BatchWidth(LEN)).is_none() {
+                return;
+            }
+            let data = pattern(LEN + 16);
+            let messages: [_; 16] = array::from_fn(|i| &data[i..i + LEN]);
+            let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+            let calls = kernels(8, |strategy| {
+                assert_eq!(Blake3::hash_many(&messages[..8], strategy), expected[..8]);
+            });
+            assert_eq!(calls, [Batch(1); 8]);
+
+            // A whole batch fills at least one vector of independent trees.
+            let calls = kernels(1, |strategy| {
+                assert_eq!(Blake3::hash_many(&messages, strategy), expected);
+            });
+            assert!(calls.contains(&Kernel::IndependentTrees));
+        }
+
+        #[test]
+        fn hash_many_keeps_the_slices_it_measured() {
+            struct Message<'a> {
+                bytes: &'a [u8],
+                seen: AtomicBool,
+            }
+
+            impl AsRef<[u8]> for Message<'_> {
+                fn as_ref(&self) -> &[u8] {
+                    if self.seen.swap(true, Relaxed) {
+                        &[]
+                    } else {
+                        self.bytes
+                    }
+                }
+            }
+
+            // Cross a gather boundary, then mix equal runs, empty inputs and splittable trees.
+            let data = pattern(17 * CHUNK_LEN);
+            let mut slices: Vec<_> = (0..65).map(|i| &data[i..i + 3 * CHUNK_LEN + 1]).collect();
+            for (count, len) in [
+                (1, 0), (9, 4 * CHUNK_LEN), (8, BLOCK_LEN), (3, CHUNK_LEN + 1),
+                (2, 16 * CHUNK_LEN), (5, 2 * CHUNK_LEN - 1), (1, 0),
+            ] {
+                slices.extend((0..count).map(|i| &data[i..i + len]));
+            }
+
+            // Each schedule gets fresh views of the same overlapping messages.
+            for inputs in [&slices[..65], &slices[..]] {
+                let messages = || {
+                    inputs.iter().map(|&bytes| Message {
+                        bytes,
+                        seen: AtomicBool::new(false),
+                    }).collect::<Vec<_>>()
+                };
+                let expected: Vec<_> = inputs.iter().map(|m| *blake3::hash(m).as_bytes()).collect();
+                let mut out = vec![[0xa5; OUT_LEN]; inputs.len()];
+                hash_many(&messages(), &mut out);
+                assert_eq!(out, expected);
+
+                // The scheduler may cut the mixed input inside a message.
+                let digests = explore(|s| Blake3::hash_many(&messages(), s));
+                assert_eq!(digests.into_iter().map(|d| d.0).collect::<Vec<_>>(), expected);
+            }
         }
 
         #[test]

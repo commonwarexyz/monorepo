@@ -7803,13 +7803,455 @@ pub(crate) fn hash_many_64_as_ref<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[
     dispatch(HashMany64AsRefOp { inputs, outputs })
 }
 
+/// Reserve exact four-chunk messages and full vectors of chunks for their own kernels.
+#[inline]
+pub(super) const fn independent_tree_len(len: usize) -> bool {
+    len > crate::CHUNK_LEN && len < MAX_LANES * crate::CHUNK_LEN && len != 4 * crate::CHUNK_LEN
+}
+
+/// A vector of equal-length trees uses the same chunk counter and flags in every lane.
+///
+/// The stack holds one left subtree per set bit in the number of completed chunks.
+/// The final chunk folds every pending subtree, with the root flag on the last merge.
+///
+/// ```text
+///     chunk    0       1       2       3       4
+///              +---+---+       +---+---+       |
+///                  +-------+-------+           |
+///                          +---------root------+
+/// ```
+#[inline(always)]
+fn tree_roots<V: Copy>(
+    len: usize,
+    key: [V; 8],
+    mut load: impl FnMut(usize, usize) -> [V; 16],
+    mut compress: impl FnMut(&mut [V; 8], &[V; 16], u32, u32, u32),
+) -> [V; 8] {
+    #[cfg(test)]
+    crate::tests::record(crate::tests::Kernel::IndependentTrees);
+
+    // At most fifteen chunks precede the final one, so four left children suffice.
+    const LEVELS: usize = MAX_LANES.ilog2() as usize;
+    let chunks = len.div_ceil(crate::CHUNK_LEN);
+    debug_assert!((2..=MAX_LANES).contains(&chunks));
+    let mut left = [key; LEVELS];
+    let mut depth = 0;
+    for chunk in 0..chunks {
+        // Compress the chunk in every lane, including its final partial block.
+        let base = chunk * crate::CHUNK_LEN;
+        let bytes = (len - base).min(crate::CHUNK_LEN);
+        let mut cv = key;
+        for offset in (0..bytes).step_by(crate::BLOCK_LEN) {
+            let n = (bytes - offset).min(crate::BLOCK_LEN);
+            let flags = if offset == 0 { CHUNK_START } else { 0 }
+                | if offset + n == bytes { CHUNK_END } else { 0 };
+            let block = load(base + offset, n);
+            compress(&mut cv, &block, chunk as u32, n as u32, flags);
+        }
+
+        // Merge complete pairs first. The right edge also absorbs any larger left subtrees.
+        let last = chunk + 1 == chunks;
+        let merges = if last {
+            depth
+        } else {
+            (chunk + 1).trailing_zeros() as usize
+        };
+        for _ in 0..merges {
+            depth -= 1;
+            let mut block = [key[0]; 16];
+            block[..8].copy_from_slice(&left[depth]);
+            block[8..].copy_from_slice(&cv);
+            cv = key;
+            let flags = PARENT | if last && depth == 0 { ROOT } else { 0 };
+            compress(&mut cv, &block, 0, crate::BLOCK_LEN as u32, flags);
+        }
+        if last {
+            return cv;
+        }
+        left[depth] = cv;
+        depth += 1;
+    }
+    unreachable!()
+}
+
+/// One vector can hold several complete trees when too few inputs remain to fill it.
+///
+/// ```text
+/// message    A    B    C
+/// lanes      A0 B0 C0 | A1 B1 C1 | A2 B2 C2
+/// parents    A01 B01 C01         | A2 B2 C2
+/// roots      A012 B012 C012
+/// ```
+#[inline(never)]
+fn packed_trees<S: X86V4C>(simd: S, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+    simd.execute(
+        #[inline(always)]
+        move |simd: S| {
+            // Each column contains the same chunk index from every message.
+            let count = inputs.len();
+            let len = inputs[0].len();
+            let last = (len - 1) / crate::CHUNK_LEN;
+            let end = (len - 1) % crate::CHUNK_LEN / crate::BLOCK_LEN;
+            let n = (len - 1) % crate::BLOCK_LEN + 1;
+            let mut rows = [inputs[0]; 16];
+            let mut counters = [0; 16];
+            let mut mask = [0; 16];
+            for chunk in 0..=last {
+                for (i, message) in inputs.iter().enumerate() {
+                    let lane = chunk * count + i;
+                    rows[lane] = &message[chunk * crate::CHUNK_LEN..];
+                    counters[lane] = chunk as u32;
+                    if chunk == last {
+                        mask[lane] = u32::MAX;
+                    }
+                }
+            }
+
+            // Save the final column at its own end block. Reuse a complete chunk
+            // for subsequent loads in those lanes.
+            let key = splat_cv8(simd, &IV);
+            let iv = [key[0], key[1], key[2], key[3]];
+            let zero = simd.u32_splat(0);
+            let counter = simd.u32_load(&counters);
+            let mask = simd.u32_load(&mask);
+            let mut cv = key;
+            let mut saved = cv;
+            let full = simd.u32_splat(64);
+            for b in 0..16 {
+                let offset = 64 * b;
+                let mut size = full;
+                let flags = if b == 0 {
+                    CHUNK_START
+                } else if b == 15 {
+                    CHUNK_END
+                } else {
+                    0
+                };
+                let mut tags = simd.u32_splat(flags);
+                let block = if b == end {
+                    let mut block = [zero; 16];
+                    for (word, row) in block.iter_mut().zip(&rows) {
+                        let slice = &row[offset..row.len().min(offset + 64)];
+                        *word = simd.u8_as_u32(simd.u8_load_partial(slice));
+                    }
+                    rows[last * count..(last + 1) * count].fill(inputs[0]);
+                    size = simd.u32_select(mask, simd.u32_splat(n as u32), full);
+                    tags = simd.u32_select(mask, simd.u32_splat(flags | CHUNK_END), tags);
+                    block
+                } else {
+                    load_16_slices_64(simd, &rows, offset)
+                };
+                let m = transpose_16x16(simd, block);
+                compress_vec(simd, &mut cv, &iv, &m, counter, zero, size, tags);
+                if b == end {
+                    saved = cv;
+                }
+            }
+            for i in 0..8 {
+                cv[i] = simd.u32_select(mask, saved[i], cv[i]);
+            }
+
+            // Pair neighboring columns. An unpaired right edge skips this level.
+            let mut columns = last + 1;
+            while columns > 1 {
+                let pairs = columns / 2;
+                let mut index = [0; 16];
+                for j in 0..pairs {
+                    for i in 0..count {
+                        index[j * count + i] = (2 * j * count + i) as u32;
+                    }
+                }
+                let left = simd.u32_load(&index);
+                let right = simd.u32_add(left, simd.u32_splat(count as u32));
+                let mut m = [zero; 16];
+                for i in 0..8 {
+                    m[i] = simd.u32_permute(cv[i], left);
+                    m[i + 8] = simd.u32_permute(cv[i], right);
+                }
+                let flags = PARENT | if columns == 2 { ROOT } else { 0 };
+                let mut parent = key;
+                compress_vec(
+                    simd,
+                    &mut parent,
+                    &iv,
+                    &m,
+                    zero,
+                    zero,
+                    full,
+                    simd.u32_splat(flags),
+                );
+                if columns % 2 == 1 {
+                    let mut select = core::array::from_fn::<_, 16, _>(|i| i as u32);
+                    for i in 0..count {
+                        select[pairs * count + i] = (16 + 2 * pairs * count + i) as u32;
+                    }
+                    let select = simd.u32_load(&select);
+                    for i in 0..8 {
+                        parent[i] = simd.u32_permute2(parent[i], cv[i], select);
+                    }
+                }
+                cv = parent;
+                columns = columns.div_ceil(2);
+            }
+
+            // The first column now holds the roots in message order.
+            let mut roots = [[0; 32]; 16];
+            store_transpose_16x8(simd, &cv, roots.as_flattened_mut());
+            outputs.copy_from_slice(&roots[..count]);
+        },
+    );
+}
+
+/// Four two-chunk trees fit in two groups of four 128-bit rows.
+/// The second group stops when its shorter chunks end.
+#[inline(always)]
+fn two_chunk_rows<S: X86V4C>(simd: S, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+    let len = inputs[0].len();
+    let first = simd.u32_broadcast_u32x4(simd.u32x4_load(&IV));
+    let second = simd.u32_broadcast_u32x4(simd.u32x4_load(&IV[4..]));
+    let (mut a, mut b, mut c, mut d) = (first, second, first, second);
+    let seven = no_hoist(7);
+    let mut messages = [inputs[0]; 4];
+    messages[..inputs.len()].copy_from_slice(inputs);
+
+    // Compress each chunk at its own counter and mark both ends independently.
+    for offset in (0..crate::CHUNK_LEN).step_by(crate::BLOCK_LEN) {
+        let start = if offset == 0 { CHUNK_START } else { 0 };
+        let left = messages.map(
+            #[inline(always)]
+            |m| simd.u32_load_le(&m[offset..]),
+        );
+        let left = blocks_to_rows(simd, left);
+        let flags = start
+            | if offset + crate::BLOCK_LEN == crate::CHUNK_LEN {
+                CHUNK_END
+            } else {
+                0
+            };
+        let info = broadcast_quad_zmm(simd, &[0, 0, 64, flags]);
+        let pos = offset + crate::CHUNK_LEN;
+        if pos < len {
+            let n = (len - pos).min(64);
+            let flags = start | if pos + n == len { CHUNK_END } else { 0 };
+            let tail = broadcast_quad_zmm(simd, &[1, 0, n as u32, flags]);
+            let right = messages.map(
+                #[inline(always)]
+                |m| simd.u8_as_u32(simd.u8_load_partial(&m[pos..pos + n])),
+            );
+            let right = blocks_to_rows(simd, right);
+            (a, b, c, d) = compress_8_rowwise_zmm(simd, a, b, c, d, first, info, tail, left, right);
+        } else {
+            (a, b) = compress_4_rowwise_zmm(simd, a, b, first, info, left, seven);
+        }
+    }
+
+    // Each row holds a left child in (a, b) and its right child in (c, d).
+    let block = pack_msg_rowwise_zmm(simd, a, b, c, d);
+    let flags = broadcast_quad_zmm(simd, &[0, 0, 64, PARENT | ROOT]);
+    let (lo, hi) = compress_4_rowwise_zmm(simd, first, second, first, flags, block, seven);
+    let mut roots = [[0; 32]; 4];
+    store_four_digests(simd, lo, hi, roots.as_flattened_mut());
+    outputs.copy_from_slice(&roots[..outputs.len()]);
+}
+
+#[inline(always)]
+fn tree_block<S: X86V4C>(simd: S, inputs: &[&[u8]], offset: usize, n: usize) -> [S::U32; 16] {
+    let rows = if n == 64 {
+        load_16_slices_64(simd, inputs, offset)
+    } else {
+        load_padded_slices(simd, inputs, offset, n)
+    };
+    transpose_16x16(simd, rows)
+}
+
+#[inline(never)]
+fn tree_pairs_32<S: X86V4C>(simd: S, inputs: &[&[u8]; 32], outputs: &mut [[u8; 32]; 32]) {
+    simd.execute(
+        #[inline(always)]
+        move |simd: S| {
+            let key = splat_cv8(simd, &IV);
+            let zero = simd.u32_splat(0);
+            let mut m = Aligned64([0u32; 512]);
+
+            // Interleave the two groups of independent trees through the root.
+            let cv = tree_roots(
+                inputs[0].len(),
+                key.map(|v| [v, v]),
+                #[inline(always)]
+                |off, n| {
+                    let a = tree_block(simd, &inputs[..16], off, n);
+                    let b = tree_block(simd, &inputs[16..], off, n);
+                    core::array::from_fn(|i| [a[i], b[i]])
+                },
+                #[inline(always)]
+                |cv, block, counter, n, flags| {
+                    // The two-vector compressor reads transposed words from memory.
+                    let mut a = cv.map(|x| x[0]);
+                    let mut b = cv.map(|x| x[1]);
+                    for (i, w) in block.iter().enumerate() {
+                        simd.u32_store(w[0], &mut m.0[i * 16..i * 16 + 16]);
+                        simd.u32_store(w[1], &mut m.0[256 + i * 16..256 + i * 16 + 16]);
+                    }
+                    let t = simd.u32_splat(counter);
+                    compress_vec_2x(simd, &mut a, &mut b, &m.0, t, zero, t, zero, n, flags);
+                    *cv = core::array::from_fn(|i| [a[i], b[i]]);
+                },
+            );
+
+            // Return each half to the original message order.
+            store_transpose_16x8(simd, &cv.map(|x| x[0]), outputs[..16].as_flattened_mut());
+            store_transpose_16x8(simd, &cv.map(|x| x[1]), outputs[16..].as_flattened_mut());
+        },
+    )
+}
+
+/// A run of equal-length messages satisfying [independent_tree_len], with one output per input.
+pub(super) struct Trees<'a> {
+    pub inputs: &'a [&'a [u8]],
+    pub outputs: &'a mut [[u8; 32]],
+}
+
+impl<S: Simd> Operation<S> for Trees<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, _: S) {
+        crate::hash_each(self.inputs, self.outputs);
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        // Keep full pairs of vectors together, then choose a layout for the tail.
+        let len = self.inputs[0].len();
+        let chunks = len.div_ceil(crate::CHUNK_LEN);
+        let (groups, tail) = self.inputs.as_chunks::<32>();
+        let (outputs, rest) = self.outputs.as_chunks_mut::<32>();
+        for (src, dst) in groups.iter().zip(outputs) {
+            tree_pairs_32(simd, src, dst);
+        }
+
+        // Use rows for a few two-chunk messages, then pack chunks or trees into lanes.
+        for (src, dst) in tail.chunks(16).zip(rest.chunks_mut(16)) {
+            let count = src.len();
+            if chunks == 2 && (2..=4).contains(&count) {
+                two_chunk_rows(simd, src, dst);
+                continue;
+            }
+
+            // Packing chunks saves passes on short runs. Once only one tree fits,
+            // prefer a vector of independent trees at three quarters occupancy.
+            const DENSE: usize = 3 * MAX_LANES / 4;
+            let width = MAX_LANES / chunks;
+            if (width > 1 && count.div_ceil(width) < chunks) || (width == 1 && count < DENSE) {
+                for (batch, out) in src.chunks(width).zip(dst.chunks_mut(width)) {
+                    // One or two sparse trees fit the narrower row kernels.
+                    if batch.len() >= 3 || batch.len() * chunks >= DENSE {
+                        packed_trees(simd, batch, out);
+                    } else {
+                        crate::hash_each(batch, out);
+                    }
+                }
+                continue;
+            }
+
+            // Each remaining lane follows one message through its entire tree.
+            let mut refs = [src[0]; 16];
+            refs[..count].copy_from_slice(src);
+            let key = splat_cv8(simd, &IV);
+            let iv = [key[0], key[1], key[2], key[3]];
+            let zero = simd.u32_splat(0);
+            let cv = tree_roots(
+                len,
+                key,
+                #[inline(always)]
+                |offset, n| tree_block(simd, &refs, offset, n),
+                #[inline(always)]
+                |cv, block, counter, n, flags| {
+                    compress_vec(
+                        simd,
+                        cv,
+                        &iv,
+                        block,
+                        simd.u32_splat(counter),
+                        zero,
+                        simd.u32_splat(n),
+                        simd.u32_splat(flags),
+                    );
+                },
+            );
+            let mut roots = [[0; 32]; 16];
+            store_transpose_16x8(simd, &cv, roots.as_flattened_mut());
+            dst.copy_from_slice(&roots[..count]);
+        }
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        // Complete the group with valid inputs and store only live results.
+        let len = self.inputs[0].len();
+        for (src, dst) in self.inputs.chunks(4).zip(self.outputs.chunks_mut(4)) {
+            if src.len() < len.div_ceil(crate::CHUNK_LEN).min(4) {
+                crate::hash_each(src, dst);
+                continue;
+            }
+            let mut refs = [src[0]; 4];
+            refs[..src.len()].copy_from_slice(src);
+            let key = splat_cv8_u32x4(simd, &IV);
+            let iv = [key[0], key[1], key[2], key[3]];
+            let zero = simd.u32x4_load(&[0; 4]);
+            let cv = tree_roots(
+                len,
+                key,
+                #[inline(always)]
+                |offset, n| {
+                    if n == crate::BLOCK_LEN {
+                        let blocks = refs.map(
+                            #[inline(always)]
+                            |m| m[offset..offset + 64].try_into().unwrap(),
+                        );
+                        load_transpose_4x16(simd, blocks)
+                    } else {
+                        let mut tmp = [[0u8; 64]; 4];
+                        for (dst, m) in tmp.iter_mut().zip(refs) {
+                            dst[..n].copy_from_slice(&m[offset..offset + n]);
+                        }
+                        load_transpose_4x16(simd, tmp.each_ref())
+                    }
+                },
+                #[inline(always)]
+                |cv, block, counter, n, flags| {
+                    compress_4x_arm_v9(
+                        simd,
+                        cv,
+                        &iv,
+                        block,
+                        simd.u32x4_load(&[counter; 4]),
+                        zero,
+                        simd.u32x4_load(&[n; 4]),
+                        simd.u32x4_load(&[flags; 4]),
+                    );
+                },
+            );
+            let mut roots = [[0; 32]; 4];
+            store_transpose_4x8(simd, &cv, &mut roots);
+            dst.copy_from_slice(&roots[..dst.len()]);
+        }
+    }
+}
+
 /// Two vectors of sixteen chunks hold eight independent four-chunk trees.
 const FOUR_CHUNK_WIDTH: usize = 8;
 
-/// Only profiles with a four-chunk batch kernel need whole groups.
-pub(super) struct FourChunkWidth;
+/// Messages per scheduling unit for a uniform batch. None leaves the cuts to the subtree planner.
+pub(super) struct BatchWidth(pub usize);
 
-impl<S: Simd> Operation<S> for FourChunkWidth {
+impl<S: Simd> Operation<S> for BatchWidth {
     type Output = Option<NonZeroUsize>;
 
     #[inline(always)]
@@ -7822,7 +8264,19 @@ impl<S: Simd> Operation<S> for FourChunkWidth {
     where
         S: X86V4C,
     {
-        NonZeroUsize::new(FOUR_CHUNK_WIDTH)
+        if self.0 == 4 * crate::CHUNK_LEN {
+            NonZeroUsize::new(FOUR_CHUNK_WIDTH)
+        } else {
+            independent_tree_len(self.0).then_some(NonZeroUsize::MIN)
+        }
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        independent_tree_len(self.0).then_some(NonZeroUsize::MIN)
     }
 }
 
@@ -8336,7 +8790,7 @@ pub(crate) fn hash_many_equal_single_chunk(inputs: &[&[u8]], len: usize, outputs
     if inputs.is_empty() {
         return;
     }
-    if len == 64 && inputs.len() >= 32 {
+    if len == 64 && inputs.len() >= 8 {
         let done = hash_many_64_as_ref(inputs, outputs);
         if done == inputs.len() {
             return;
@@ -9834,6 +10288,56 @@ mod tests {
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn independent_trees_match_across_profiles() {
+        struct Run<'a>(&'a [&'a [u8]]);
+        impl<S: Simd> Operation<S> for &Run<'_> {
+            type Output = [[u8; 32]; 35];
+
+            fn portable(self, simd: S) -> Self::Output {
+                let mut out = [[0xa5; 32]; 35];
+                simd.execute(Trees {
+                    inputs: self.0,
+                    outputs: &mut out[1..1 + self.0.len()],
+                });
+                out
+            }
+        }
+
+        // Vary the final block across row, packed, single-vector and paired-vector groups.
+        // Odd chunk counts carry an unpaired right child through one or more levels.
+        for (len, counts) in [
+            (1025, &[2, 4, 5, 8, 9, 16, 33][..]),
+            (1088, &[3, 7, 15, 32]),
+            (2048, &[4, 8, 17]),
+            (2049, &[3, 5, 6, 11, 31]),
+            (3072, &[2, 4, 9, 32]),
+            (4095, &[3, 8, 15]),
+            (4097, &[2, 3, 10, 16]),
+            (6 * 1024, &[2, 9, 31]),
+            (7 * 1024 - 33, &[2, 11, 32]),
+            (8 * 1024, &[8, 9, 16]),
+            (8 * 1024 + 1, &[11, 12, 33]),
+            (12 * 1024, &[3, 11, 12]),
+            (16 * 1024 - 1, &[2, 16, 33]),
+        ] {
+            let data = pattern(len + 33);
+            let inputs: [_; 33] = array::from_fn(|i| &data[i..i + len]);
+            let digests = inputs.map(|message| *blake3::hash(message).as_bytes());
+
+            // Compare all live roots and the untouched guards on both sides.
+            for &count in counts {
+                let mut expected = [[0xa5; 32]; 35];
+                expected[1..1 + count].copy_from_slice(&digests[..count]);
+                assert_eq!(
+                    check_dispatch(&Run(&inputs[..count])),
+                    expected,
+                    "{count} messages of {len} bytes"
+                );
+            }
+        }
     }
 
     #[test]
