@@ -250,20 +250,22 @@ impl Parameters {
     ) -> Result<Self, Error> {
         self.codec_config = self
             .codec_config
-            .with_closing::<S, D>(first, self.payment_windows())
+            .with_closing::<S, D>(first, self.payment_windows().map(|(_, window)| window))
             .ok_or(Error::EncodedSizeOverflow)?;
         Ok(self)
     }
 
-    fn payment_windows(&self) -> impl Iterator<Item = usize> + '_ {
+    /// Closing reports encode one suffix per payment chain, in chain order.
+    pub(crate) fn payment_windows(&self) -> impl Iterator<Item = (ChainId, usize)> + '_ {
         self.codec_config
             .chain_ids()
-            .filter(|c| self.payment_chain(*c))
-            .map(|c| {
-                self.chain_limits
-                    .get(c)
-                    .expect("every chain must have path limits")
-                    .pipeline_window() as usize
+            .filter(|&chain| self.payment_chain(chain))
+            .map(|chain| {
+                let limits = self
+                    .chain_limits
+                    .get(chain)
+                    .expect("every chain must have path limits");
+                (chain, limits.pipeline_window() as usize)
             })
     }
 
@@ -273,7 +275,7 @@ impl Parameters {
         };
         let first = std::num::NonZeroU64::new(view.get()).expect("closing view must be positive");
         self.codec_config
-            .with_closing::<S, D>(first, self.payment_windows())
+            .with_closing::<S, D>(first, self.payment_windows().map(|(_, window)| window))
             == Some(self.codec_config)
     }
 

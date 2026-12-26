@@ -31,7 +31,7 @@ use crate::{
             CoreBootstrapError, CoreError, CoreState, Cursor, ReplayError, Snapshot,
             SnapshotCodecConfig,
         },
-        scheme::{Generic, Scheme},
+        scheme::{Error as SchemeError, Generic, Scheme},
         types::{Artifact, Context},
     },
 };
@@ -91,6 +91,9 @@ pub enum OpenError {
     /// Sealing must finish an unsigned producer reservation with the original signer.
     #[error("the epoch signer is required to complete a producer reservation")]
     SignerRequired,
+    /// The original signer could not complete an unsigned producer reservation.
+    #[error("epoch signer failed to complete a producer reservation: {0}")]
+    Signing(#[source] SchemeError),
     /// The supplied transfer budget cannot fit all outstanding choices.
     #[error("ordinary signing suffix exceeds transfer limit")]
     TransferLimit,

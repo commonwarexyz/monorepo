@@ -750,6 +750,54 @@ mod tests {
         }
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    #[test_traced]
+    fn fetch_includes_authenticated_responder() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let (mut oracle, mut schemes, peers, mut connections) =
+                setup_network_and_peers(&context, &[1, 2]).await;
+            add_link(&mut oracle, LINK.clone(), &peers, 0, 1).await;
+
+            let requester = schemes.remove(0).public_key();
+            let (consumer, mut deliveries) = Consumer::<Key, (PublicKey, Bytes)>::new();
+            let (engine, mut mailbox) = Engine::new_with_source(
+                context.child("requester"),
+                Config {
+                    peer_provider: oracle.manager(),
+                    blocker: oracle.control(requester.clone()),
+                    consumer,
+                    producer: Producer::<Key, Bytes>::default(),
+                    mailbox_size: MAILBOX_SIZE,
+                    me: Some(requester),
+                    fetch_timeout: NZDuration!(TIMEOUT),
+                    fetch_retry_delay: FETCH_RETRY_DELAY,
+                    priority_requests: false,
+                    priority_responses: false,
+                },
+            );
+            engine.start(connections.remove(0));
+
+            let key = Key(2);
+            let value = Bytes::from("relayed data");
+            let mut producer = Producer::default();
+            producer.insert(key.clone(), value.clone());
+            let signer = schemes.remove(0);
+            let responder = signer.public_key();
+            let _server = setup_and_spawn_actor(
+                &context,
+                oracle.manager(),
+                oracle.control(responder.clone()),
+                signer,
+                connections.remove(0),
+                dummy_consumer(),
+                producer,
+            );
+
+            mailbox.fetch(key.clone());
+            assert_eq!(deliveries.recv().await.unwrap(), (key, (responder, value)));
+        });
+    }
+
     /// Tests that fetching a key from another peer succeeds when data is available.
     /// This test sets up two peers, where Peer 1 requests data that Peer 2 has,
     /// and verifies that the data is correctly delivered to Peer 1's consumer.

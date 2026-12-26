@@ -168,12 +168,23 @@ impl<D: Digest> Consumer for Handler<D> {
         value: Self::Value,
     ) -> oneshot::Receiver<Outcome> {
         let (response, receiver) = oneshot::channel();
+        crate::repair::Repairable::deliver_to(self, delivery, value, response);
+        receiver
+    }
+}
+
+impl<D: Digest> crate::repair::Repairable for Handler<D> {
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        value: Bytes,
+        response: oneshot::Sender<Self::Outcome>,
+    ) {
         let _ = self.enqueue(Message::Deliver {
             delivery,
             value,
             response,
         });
-        receiver
     }
 }
 

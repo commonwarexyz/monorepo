@@ -319,6 +319,16 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
             .collect()
     }
 
+    /// Returns whether judging `certificate` needs public material this verifier lacks.
+    ///
+    /// Ask before verifying, since the material can arrive meanwhile. If the attempt then fails,
+    /// do not blame the supplier. Return `false` if the certificate is invalid whatever the
+    /// missing material holds. A verifier that wraps another forwards it.
+    #[commonware_macros::stability(ALPHA)]
+    fn lacks_evidence(&self, _certificate: &Self::Certificate) -> bool {
+        false
+    }
+
     /// Returns an upper bound on the encoded size of a certificate that decodes under
     /// [`Self::certificate_codec_config`] for a verifier over at most `participants` participants.
     fn max_certificate_size(participants: u32) -> usize;
@@ -485,6 +495,15 @@ pub trait Attester: Roster {
     ) -> Result<Self::Certificate, AssemblyError>
     where
         I: Iterator<Item = Attestation<Self>>;
+
+    /// Whether verification can require additional authenticated public material
+    /// after the committee is configured. Live consumers must resolve it before
+    /// attributing a failed verification to a peer. Wrappers must forward this
+    /// property even when the local instance only verifies.
+    #[commonware_macros::stability(ALPHA)]
+    fn requires_external_evidence() -> bool {
+        false
+    }
 
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
@@ -882,6 +901,55 @@ pub(crate) fn distinct_terms<P, S: Attester, D: Digest>(
         && Signers::try_from((participants, terms.iter().map(|term| term.signer))).is_ok()
 }
 
+/// Lists the decoded signatures in attestation order for a [Bundler].
+///
+/// Rejects unknown or repeated signers and malformed signatures. The caller
+/// supplies the corresponding terms in the same order at verification.
+#[commonware_macros::stability(ALPHA)]
+pub fn list_signatures<'a, P, S, I>(
+    participants: &Set<P>,
+    attestations: NonEmpty<I>,
+) -> Result<individual::Bundle<S::Signature>, AssemblyError>
+where
+    S: Attester<Signature: commonware_codec::FixedSize>,
+    I: Iterator<Item = &'a Attestation<S>>,
+{
+    individual::Bundle::assemble(participants, attestations)
+}
+
+/// Stages a standalone attestation or the unchecked signatures of a list bundle.
+///
+/// The caller must have verified each known attestation for its exact signer and
+/// subject. If this returns false, discard all entries staged by this call.
+/// Otherwise, verify every staged entry before accepting the claim.
+#[commonware_macros::stability(ALPHA)]
+pub fn stage_listed<'r, 'a, P, S, D>(
+    participants: &Set<P>,
+    claim: &'r Claim<'_, 'a, S, D>,
+    mut stage: impl FnMut(Participant, &S::Subject<'a, D>, &'r S::Signature) -> bool,
+) -> bool
+where
+    S: Bundler<
+            Signature: commonware_codec::FixedSize,
+            Bundle = individual::Bundle<<S as Attester>::Signature>,
+        >,
+    D: Digest,
+{
+    match claim {
+        Claim::Attestation {
+            subject,
+            attestation,
+        } => {
+            usize::from(attestation.signer) < participants.len()
+                && attestation
+                    .signature
+                    .get()
+                    .is_some_and(|signature| stage(attestation.signer, subject, signature))
+        }
+        Claim::Bundle { terms, bundle } => bundle.verify(participants, terms, stage),
+    }
+}
+
 /// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
 /// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
 pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
@@ -971,6 +1039,11 @@ impl<S: Verifier> Verifier for Scoped<S> {
     {
         self.verifier
             .verify_certificates(rng, certificates, strategy)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    fn lacks_evidence(&self, certificate: &Self::Certificate) -> bool {
+        self.verifier.lacks_evidence(certificate)
     }
 
     fn max_certificate_size(participants: u32) -> usize {
@@ -2426,6 +2499,11 @@ mod tests {
                 non_empty![@attestations.into_iter().map(Self::inner)],
                 strategy,
             )
+        }
+
+        #[commonware_macros::stability(ALPHA)]
+        fn requires_external_evidence() -> bool {
+            S::requires_external_evidence()
         }
 
         fn is_attributable() -> bool {

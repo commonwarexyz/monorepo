@@ -28,6 +28,8 @@ mod batch;
 mod checks;
 mod closing;
 #[cfg(not(target_arch = "wasm32"))]
+mod refresh;
+#[cfg(not(target_arch = "wasm32"))]
 mod sign;
 mod transcript;
 
@@ -98,6 +100,12 @@ pub enum Error {
     /// The role schemes do not agree on the local participant.
     #[error("role schemes disagree on the local participant")]
     Membership,
+    /// The service that issues one-time signing keys stopped.
+    #[error("signing service stopped")]
+    Stopped,
+    /// The epoch's one-time signing keys are spent.
+    #[error("no signing keys left in this epoch")]
+    Exhausted,
 }
 
 /// The outcome of an optimistic data-availability assembly that did not produce a certificate.
@@ -240,13 +248,25 @@ impl<S: Scheme> Generic<S> {
         if signer(da.me()) != me || signer(nullify.me()) != me {
             return Err(Error::Membership);
         }
-        Ok(Self {
+        let scheme = Self {
             parameters: Arc::clone(parameters),
             ordinary,
             da,
             nullify,
             suite_keys,
-        })
+        };
+        S::validate_roles(&scheme)?;
+        Ok(scheme)
+    }
+
+    /// Replaces the role handles under the same parameters and committee keys.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn with_roles(
+        self,
+        replace: impl FnOnce(S::Ordinary, S::Da, S::Nullify) -> (S::Ordinary, S::Da, S::Nullify),
+    ) -> Result<Self, Error> {
+        let (ordinary, da, nullify) = replace(self.ordinary, self.da, self.nullify);
+        Self::new(&self.parameters, ordinary, da, nullify, self.suite_keys)
     }
 
     /// Returns the canonical commitment to this suite identifier and its committee public keys.

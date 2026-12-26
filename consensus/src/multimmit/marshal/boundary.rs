@@ -27,17 +27,18 @@ use super::{
     Mailbox, OutputIndex,
     handoff::{Handoff, HandoffError, read_link},
     service::ordering_commitment,
+    wire::lqc_id,
 };
 use crate::{
-    Epochable,
+    Epochable, Viewable as _,
     multimmit::{
         algebra::FinalTips,
         config::Protocol,
         epoch::{Candidate, CandidateVerifier, Error as TransitionError},
         scheme::{Generic, Scheme},
         types::{
-            Artifact, Body, ChainId, DigestedLeader, FinalityFact, FinalityId, Lqc, LqcProof,
-            genesis_history,
+            Artifact, Body, CertificateId, ChainId, CodecConfig, DigestedLeader, FinalityFact,
+            FinalityId, Lqc, LqcProof, genesis_history,
         },
     },
     types::Epoch,
@@ -173,6 +174,18 @@ impl Consumer for Responses {
 
     fn deliver(&mut self, delivery: Delivery<U64, ()>, bytes: Bytes) -> oneshot::Receiver<Outcome> {
         let (verdict, receiver) = oneshot::channel();
+        crate::repair::Repairable::deliver_to(self, delivery, bytes, verdict);
+        receiver
+    }
+}
+
+impl crate::repair::Repairable for Responses {
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        bytes: Bytes,
+        verdict: oneshot::Sender<Self::Outcome>,
+    ) {
         let response = Response {
             key: delivery.key,
             bytes,
@@ -181,7 +194,6 @@ impl Consumer for Responses {
         if let Err(err) = self.0.try_send(response) {
             let _ = err.into_inner().verdict.send(Outcome::Unresolved);
         }
-        receiver
     }
 }
 
@@ -249,7 +261,8 @@ impl Client {
                 continue;
             }
             let result = request
-                .decode(response.bytes)
+                .answer()
+                .split(response.bytes)
                 .and_then(|(close, witness)| request.verify(close, witness, context, strategy));
             match result {
                 Ok(boundary) => {
@@ -257,6 +270,9 @@ impl Client {
                         .verdict
                         .send(Outcome::Resolved(Resolution::Complete));
                     return Ok(boundary);
+                }
+                Err(TransitionError::Missing) => {
+                    let _ = response.verdict.send(Outcome::Unresolved);
                 }
                 Err(_) => {
                     let _ = response.verdict.send(Outcome::Invalid);
@@ -266,12 +282,57 @@ impl Client {
     }
 }
 
+/// A closing L-QC and a successor L-QC that names it.
+pub(super) type Pair<S, N, D> = (Lqc<S, D>, Lqc<N, D>);
+
+/// Decides whether a pair of proofs answers a [Request], before checking any signature.
+#[derive(Clone, Copy)]
+pub(super) struct Answer<D: Digest> {
+    closing: (CodecConfig, usize),
+    witness: (CodecConfig, usize),
+    predecessor: Option<CertificateId<D>>,
+}
+
+impl<D: Digest> Answer<D> {
+    /// Bounds the two proofs independently.
+    pub(super) fn split(&self, bytes: Bytes) -> Result<(Bytes, Bytes), TransitionError> {
+        let bounds = (
+            RangeCfg::from(1..=self.closing.1),
+            RangeCfg::from(1..=self.witness.1),
+        );
+        <(Bytes, Bytes)>::decode_cfg(bytes, &bounds).map_err(|_| TransitionError::Proof)
+    }
+
+    /// Decodes a closing L-QC of the old epoch and a successor L-QC that names it.
+    pub(super) fn open<H: Hasher<Digest = D>, S: Scheme, N: Scheme>(
+        &self,
+        close: Bytes,
+        witness: Bytes,
+    ) -> Result<Pair<S, N, D>, TransitionError> {
+        if close.len() > self.closing.1 || witness.len() > self.witness.1 {
+            return Err(TransitionError::Proof);
+        }
+        let id = lqc_id::<H>(&close);
+        let closing =
+            Lqc::<S, D>::decode_cfg(close, &self.closing.0).map_err(|_| TransitionError::Proof)?;
+        let witness = Lqc::<N, D>::decode_cfg(witness, &self.witness.0)
+            .map_err(|_| TransitionError::Proof)?;
+        if !self.closing.0.closing(closing.view())
+            || closing.leader().predecessor() != self.predecessor
+            || witness.leader().predecessor() != Some(id)
+        {
+            return Err(TransitionError::Proof);
+        }
+        Ok((closing, witness))
+    }
+}
+
 /// The two authenticated committees known at the start of the old epoch. The
 /// next committee needs neither a preferred candidate nor an active engine.
 pub struct Request<'a, H: Hasher, S: Scheme, N: Scheme> {
     protocol: &'a Protocol<H::Digest>,
-    current: &'a Generic<S>,
-    next: Generic<N>,
+    pub(super) current: &'a Generic<S>,
+    pub(super) next: Generic<N>,
     sources: Vec<Option<ChainId>>,
     closing_limit: usize,
     witness_limit: usize,
@@ -364,12 +425,12 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
             .ok_or(TransitionError::Overflow)
     }
 
-    fn decode(&self, bytes: Bytes) -> Result<(Bytes, Bytes), TransitionError> {
-        let bounds = (
-            RangeCfg::from(1..=self.closing_limit),
-            RangeCfg::from(1..=self.witness_limit),
-        );
-        <(Bytes, Bytes)>::decode_cfg(bytes, &bounds).map_err(|_| TransitionError::Proof)
+    pub(super) fn answer(&self) -> Answer<H::Digest> {
+        Answer {
+            closing: (self.current.codec_config(), self.closing_limit),
+            witness: (self.next.codec_config(), self.witness_limit),
+            predecessor: self.protocol.predecessor(),
+        }
     }
 
     /// Authenticate a local or remote pair before requesting any ancestry.
@@ -381,22 +442,29 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
         rng: &mut impl CryptoRng,
         strategy: &impl Strategy,
     ) -> Result<Boundary<H, S>, TransitionError> {
-        if close.len() > self.closing_limit || witness.len() > self.witness_limit {
-            return Err(TransitionError::Proof);
-        }
-        let closing = Lqc::decode_cfg(close, &self.current.codec_config())
-            .map_err(|_| TransitionError::Proof)?;
-        let proof = Lqc::decode_cfg(witness.clone(), &self.next.codec_config())
-            .map_err(|_| TransitionError::Proof)?;
-        let closing = self.closing(closing, rng, strategy)?;
-        if proof.leader().predecessor() != Some(closing.verifier.id())
-            || self
-                .next
-                .verify_standalone_lqc::<H>(rng, &proof, strategy)
-                .is_none()
-        {
-            return Err(TransitionError::Proof);
-        }
+        let (closing, proof) = self.answer().open::<H, S, N>(close, witness.clone())?;
+        let unverified =
+            TransitionError::unverified::<H, N>(&self.next, || Artifact::Lqc(proof.clone()));
+        let closing = match self.closing(closing, rng, strategy) {
+            Ok(closing) => closing,
+            Err(TransitionError::Missing) => {
+                // A proven mismatch in the witness takes precedence over missing
+                // closing material so faulty suppliers remain attributable.
+                if unverified == TransitionError::Proof
+                    && self
+                        .next
+                        .verify_standalone_lqc::<H>(rng, &proof, strategy)
+                        .is_none()
+                {
+                    return Err(TransitionError::Proof);
+                }
+                return Err(TransitionError::Missing);
+            }
+            Err(err) => return Err(err),
+        };
+        self.next
+            .verify_standalone_lqc::<H>(rng, &proof, strategy)
+            .ok_or(unverified)?;
         Ok(Boundary { closing, witness })
     }
 

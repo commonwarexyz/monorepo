@@ -67,11 +67,54 @@ where
     R: P2pReceiver<Name = N>,
     N: Array,
 {
+    configure(context, config, backfill, None)
+}
+
+/// Starts backfill with a [dependency check](crate::wots_c::Preflight) for matched responses.
+///
+/// Use this when a proof can refer to verification material outside the
+/// response. Route the check to the committee for the requested round or
+/// height. A missing dependency retries the fetch without penalizing the peer.
+/// For self-contained proofs use [init].
+#[commonware_macros::stability(ALPHA)]
+pub fn init_with_preflight<E, C, B, D, S, R, N>(
+    context: E,
+    config: Config<N, C, B>,
+    backfill: (S, R),
+    check: crate::wots_c::Preflight<N, Key<D>>,
+) -> (HandlerReceiver<D>, Mailbox<D, N>)
+where
+    E: Rng + Spawner + Clock + Metrics,
+    C: Provider<Name = N>,
+    B: Blocker<Name = N>,
+    D: Digest,
+    S: Sender<Name = N>,
+    R: P2pReceiver<Name = N>,
+    N: Array,
+{
+    configure(context, config, backfill, Some(check))
+}
+
+fn configure<E, C, B, D, S, R, N>(
+    context: E,
+    config: Config<N, C, B>,
+    backfill: (S, R),
+    check: Option<crate::repair::Preflight<N, Key<D>>>,
+) -> (HandlerReceiver<D>, Mailbox<D, N>)
+where
+    E: Rng + Spawner + Clock + Metrics,
+    C: Provider<Name = N>,
+    B: Blocker<Name = N>,
+    D: Digest,
+    S: Sender<Name = N>,
+    R: P2pReceiver<Name = N>,
+    N: Array,
+{
     // Every handler entry is one message the network admitted on the backfill channel, and peer
     // requests are dropped once their ready queue is full, so each queue holds as many as the
     // channel.
     let (receiver, handler) = handler::init(context.child("handler"), backfill.1.capacity());
-    let (resolver_engine, resolver) = p2p::Engine::new(
+    let (_, resolver) = crate::repair::start(
         context.child("resolver"),
         p2p::Config {
             peer_provider: config.peer_provider,
@@ -85,7 +128,8 @@ where
             priority_requests: config.priority_requests,
             priority_responses: config.priority_responses,
         },
+        backfill,
+        check,
     );
-    resolver_engine.start(backfill);
     (receiver, resolver)
 }

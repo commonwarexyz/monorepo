@@ -117,11 +117,30 @@ impl<
 > Engine<E, S, L, B, D, A, R, F, T>
 {
     /// Create a new `simplex` consensus engine.
-    pub fn new(mut context: E, mut cfg: Config<S, L, B, D, A, R, F, T>) -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics on invalid configuration or a scheme requiring external evidence.
+    /// Construct refreshable WOTS+C engines with `new_with_refresh`.
+    pub fn new(context: E, cfg: Config<S, L, B, D, A, R, F, T>) -> Self {
+        #[cfg(not(any(
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED
+        )))]
+        assert!(
+            !S::requires_external_evidence(),
+            "refreshable schemes require Engine::new_with_refresh"
+        );
+        Self::build(context, cfg)
+    }
+
+    fn build(mut context: E, mut cfg: Config<S, L, B, D, A, R, F, T>) -> Self {
         // Schemes differ in cost, so learn apart from the other users of this strategy. What the
         // fork learns is freed with the engine.
         cfg.strategy = cfg.strategy.fork();
-
         // Ensure configuration is valid
         cfg.assert(&mut context);
         let skip_budget = match cfg.skip {
@@ -316,3 +335,90 @@ impl<
         }
     }
 }
+
+commonware_macros::stability_scope!(ALPHA {
+    use crate::{simplex::scheme::wots_c::refresh, wots_c};
+    use commonware_cryptography::PublicKey;
+    use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
+    use futures::FutureExt as _;
+    use std::sync::Arc;
+
+    type RefreshConfig<P, G, V, L, B, D, A, R, F, T> =
+        Config<refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>;
+
+    impl<E, P, G, V, L, B, D, A, R, F, T>
+        Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>
+    where
+        E: Clock + CryptoRng + Spawner + Storage + Metrics,
+        P: PublicKey,
+        G: EpochConfig,
+        V: Variant,
+        L: elector::Config<refresh::Scheme<P, G, V>>,
+        B: Blocker<Name = P>,
+        D: Digest,
+        A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
+        R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
+        F: Reporter<Activity = Activity<refresh::Scheme<P, G, V>, D>>,
+        T: Strategy,
+    {
+        /// Bind this engine to the refresh actor for its epoch before starting it.
+        /// Returns [wots_c::Error::Config] for a different epoch or catalog.
+        /// Start the actor first and supervise it alongside the engine.
+        pub fn new_with_refresh(
+            context: E,
+            cfg: RefreshConfig<P, G, V, L, B, D, A, R, F, T>,
+            mailbox: wots_c::Mailbox<P, G, V>,
+        ) -> Result<wots_c::WithRefresh<Self, wots_c::Mailbox<P, G, V>>, wots_c::Error> {
+            if cfg.epoch != mailbox.catalog().epoch
+                || !Arc::ptr_eq(cfg.scheme.catalog(), mailbox.catalog())
+            {
+                return Err(wots_c::Error::Config);
+            }
+            let scheme = cfg.scheme.clone();
+            let mut engine = Self::build(context, cfg);
+            engine.voter.refill = Some(Box::new(move || scheme.signing_ready().boxed()));
+            let resolver = &mut engine.resolver;
+            resolver.preflight = Some(refresh::Scheme::resolver::<D>(
+                &mailbox,
+                resolver.term_length(),
+            ));
+            Ok(wots_c::WithRefresh { engine, mailbox })
+        }
+    }
+
+    impl<E, P, G, V, L, B, D, A, R, F, T>
+        wots_c::WithRefresh<
+            Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>,
+            wots_c::Mailbox<P, G, V>,
+        >
+    where
+        E: Clock + CryptoRng + Spawner + Storage + Metrics,
+        P: PublicKey,
+        G: EpochConfig,
+        V: Variant,
+        L: elector::Config<refresh::Scheme<P, G, V>>,
+        B: Blocker<Name = P>,
+        D: Digest,
+        A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
+        R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
+        F: Reporter<Activity = Activity<refresh::Scheme<P, G, V>, D>>,
+        T: Strategy,
+    {
+        /// Start Simplex with manifest repair on both broadcasts and matched replies.
+        pub fn start(
+            self,
+            votes: (impl Sender<Name = P>, impl Receiver<Name = P>),
+            certificates: (impl Sender<Name = P>, impl Receiver<Name = P>),
+            resolver: (impl Sender<Name = P>, impl Receiver<Name = P>),
+        ) -> Handle<()> {
+            self.engine.start(
+                (votes.0, refresh::Scheme::votes::<D, _>(&self.mailbox, votes.1)),
+                (
+                    certificates.0,
+                    refresh::Scheme::certificates::<D, _>(&self.mailbox, certificates.1),
+                ),
+                resolver,
+            )
+        }
+    }
+});

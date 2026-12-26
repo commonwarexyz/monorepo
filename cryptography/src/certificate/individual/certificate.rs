@@ -1,17 +1,18 @@
 //! Certificates with a signer bitmap and one signature per set bit.
 
-use super::Bundle;
+use super::{Bundle, bundle::collect_signatures};
 use crate::{
     PublicKey, Signature,
-    certificate::{Signers, Subject},
+    certificate::{AssemblyError, Attestation, Attester, Signers, Subject},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{sync::Arc, vec::Vec};
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, Read, Write, types::lazy::Lazy};
+use commonware_codec::{Buf, CodecFixed, EncodeSize, Error, Read, Write, types::lazy::Lazy};
 use commonware_utils::{
     Faults, Widen,
-    ordered::{BiMap, Set},
+    iter::NonEmpty,
+    ordered::{BiMap, Quorum as _, Set},
 };
 use core::{fmt, num::NonZeroU32};
 #[cfg(feature = "std")]
@@ -21,7 +22,7 @@ use std::sync::Arc;
 // One Arc allocation holds both fields because they share a lifetime. Cloning a
 // certificate increments just one reference count.
 #[derive(PartialEq, Eq, Hash)]
-struct Inner<S: Signature> {
+struct Inner<S: CodecFixed<Cfg = ()> + Eq> {
     /// Bitmap of participant indices that contributed signatures.
     signers: Signers,
 
@@ -41,11 +42,11 @@ struct Inner<S: Signature> {
 ///   clone -------+            +-> bundle of lazy signatures
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Certificate<S: Signature> {
+pub struct Certificate<S: CodecFixed<Cfg = ()> + Eq> {
     inner: Arc<Inner<S>>,
 }
 
-impl<S: Signature> Certificate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> Certificate<S> {
     /// Returns the bundle if the bitmap spans the committee, the signature and signer
     /// counts match, and the signers meet the quorum required by `F`.
     pub(super) fn bundle_for<F: Faults>(&self, participants: &Set<impl Ord>) -> Option<&Bundle<S>> {
@@ -61,6 +62,34 @@ impl<S: Signature> Certificate<S> {
     /// Pairs signatures with signers in the order of [`Signers::iter`].
     pub fn new(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
         Self::from_bundle(signers, Bundle::new(signatures))
+    }
+
+    /// Assembles a quorum of distinct `participants` in signer index order, without verifying
+    /// their signatures.
+    pub fn assemble<F, P, T, I>(
+        participants: &Set<P>,
+        attestations: NonEmpty<I>,
+    ) -> Result<Self, AssemblyError>
+    where
+        F: Faults,
+        P: Ord,
+        T: Attester<Signature = S>,
+        I: Iterator<Item = Attestation<T>>,
+    {
+        // Require a quorum of distinct signers before sorting.
+        let (signers, mut entries) =
+            collect_signatures(participants, attestations, |signer, signature| {
+                (signer, signature)
+            })?;
+        let signers = signers.require(participants.quorum::<F>())?;
+
+        // The bitmap determines the order of signatures in the bundle.
+        entries.sort_unstable_by_key(|(signer, _)| *signer);
+        let signatures = entries
+            .into_iter()
+            .map(|(_, signature)| Lazy::from(signature))
+            .collect();
+        Ok(Self::new(signers, signatures))
     }
 
     fn from_bundle(signers: Signers, bundle: Bundle<S>) -> Self {
@@ -79,6 +108,13 @@ impl<S: Signature> Certificate<S> {
         self.inner.bundle.signatures()
     }
 
+    /// Bounds the signer bitmap and one signature per participant, saturating at `usize::MAX`.
+    pub fn max_encode_size(participants: u32) -> usize {
+        crate::certificate::max_individual_certificate_size(participants, S::SIZE)
+    }
+}
+
+impl<S: Signature> Certificate<S> {
     /// Checks the quorum required by `F` and verifies each signature on `subject`
     /// against the authenticated public keys in participant order.
     pub fn verify<F: Faults, T: Subject>(
@@ -101,15 +137,10 @@ impl<S: Signature> Certificate<S> {
                 .is_some_and(|key| key.verify(namespace, &message, signature))
         })
     }
-
-    /// Bounds the signer bitmap and one signature per participant, saturating at `usize::MAX`.
-    pub fn max_encode_size(participants: u32) -> usize {
-        crate::certificate::max_individual_certificate_size(participants, S::SIZE)
-    }
 }
 
 // Show signers and signatures as fields of Certificate. A derive would expose the inner field.
-impl<S: Signature> fmt::Debug for Certificate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq + fmt::Debug> fmt::Debug for Certificate<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Certificate")
             .field("signers", self.signers())
@@ -119,7 +150,10 @@ impl<S: Signature> fmt::Debug for Certificate<S> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Signature + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> for Certificate<S> {
+impl<S> arbitrary::Arbitrary<'_> for Certificate<S>
+where
+    S: CodecFixed<Cfg = ()> + Eq + for<'a> arbitrary::Arbitrary<'a>,
+{
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let signers = Signers::arbitrary(u)?;
         let signatures = (0..signers.count())
@@ -129,20 +163,20 @@ impl<S: Signature + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> f
     }
 }
 
-impl<S: Signature> Write for Certificate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> Write for Certificate<S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.inner.signers.write(writer);
         self.inner.bundle.write(writer);
     }
 }
 
-impl<S: Signature> EncodeSize for Certificate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> EncodeSize for Certificate<S> {
     fn encode_size(&self) -> usize {
         self.inner.signers.encode_size() + self.inner.bundle.encode_size()
     }
 }
 
-impl<S: Signature> Read for Certificate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> Read for Certificate<S> {
     type Cfg = usize;
 
     fn read_cfg(reader: &mut impl Buf, participants: &usize) -> Result<Self, Error> {

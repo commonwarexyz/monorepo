@@ -29,13 +29,13 @@ use crate::{
                 telemetry::{Correlation, PeerActivity, Telemetry, TraceContext, metrics::Metrics},
             },
         },
-        config::{Profile, Role, Tuning},
+        config::{Parameters, Profile, Role, Tuning},
         machine::{
             Capability, CertificateCompletion, CertificateJob, ChainCommand, CoreState, CoreTurn,
             Cursor, DaVotesOffer, DurableEffect, DurableJob, EffectId, Generation, Input, Issued,
             JobId, Lane, Observation, PersistJob, Publication, ResolutionCompletion, ResolutionJob,
-            ResolverCommand, SendRequest, SigningCompletion, TimerCommand, VerificationItem,
-            VerificationTicket, VerifyJob,
+            ResolverCommand, SendRequest, SignRequest, SigningCompletion, TimerCommand,
+            VerificationItem, VerificationTicket, VerifyJob,
         },
         mocks::{Committee, Fixture, FnDsa, MockApplication, RecordingRelay, RecordingReporter},
         scheme::Error as SchemeError,
@@ -44,10 +44,14 @@ use crate::{
         wire::Plane,
     },
     types::{Epoch, Height, Participant, Round, View},
+    wots_c::{self, Authority, Catalog, Initial},
 };
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{Hasher as _, Sha256, ed25519, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    Hasher as _, Sha256, Signer as _, ed25519, sha256::Digest as Sha256Digest,
+};
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
@@ -63,7 +67,7 @@ use commonware_runtime::{
     utils::reschedule,
 };
 use commonware_utils::{
-    NZU64,
+    NZU32, NZU64, NZUsize,
     channel::oneshot,
     sync::{Condvar, Mutex},
     test_rng,
@@ -333,6 +337,143 @@ fn ready_heartbeat_is_serviced_between_component_quanta() {
             first_quanta, 1,
             "a ready runtime source must be reconsidered after one component quantum"
         );
+    });
+}
+
+#[test]
+fn retired_timeout_cannot_consume_a_refilled_signing_key() {
+    type Forest = TreeLayout<2, 3>;
+    type Suite = crate::multimmit::scheme::wots_c::Scheme<ed25519::PublicKey, Forest>;
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut ctx| async move {
+        let namespace = b"_COMMONWARE_CONSENSUS_RETIRED_SIGNING_TEST";
+        let epoch = Epoch::new(7);
+        let authority = Authority::from_seed(1);
+        let initial = Initial::<Forest>::generate(&mut ctx, &Sequential);
+        let catalog = Catalog::with_generations(
+            wots_c::Protocol::Multimmit,
+            namespace,
+            epoch,
+            NZU32!(1),
+            vec![(
+                ed25519::PrivateKey::from_seed(1).public_key(),
+                initial.registration(&authority),
+            )],
+        )
+        .unwrap();
+        let config = wots_c::Config {
+            partition: "retirement".into(),
+            capacity: NZUsize!(2),
+            burst: NZUsize!(1),
+            interval: Duration::from_secs(1),
+            retry: Duration::from_millis(50),
+            lease: NZUsize!(1),
+            control_reserve: 2,
+        };
+        let (actor, _) = wots_c::Actor::open(ctx.child("signer"), config, catalog, Sequential)
+            .await
+            .unwrap();
+        let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
+        let parameters = Arc::new(
+            Parameters::new(
+                epoch,
+                namespace,
+                1,
+                vec![Participant::new(0)],
+                PathLimits::new(2, 0),
+            )
+            .unwrap(),
+        );
+        let scheme = Suite::signer(&parameters, session).unwrap();
+        let metrics_context = ctx.child("metrics");
+        let metrics = Metrics::new(&metrics_context, 1);
+        let mut crypto = CryptoExecutor::<TestTypes<Suite>>::new(
+            Arc::new(scheme),
+            Sequential,
+            ctx.child("crypto"),
+            &metrics,
+        );
+        let generation = Generation::new(1);
+        let mut tasks = TaskReservations::new(generation, TaskLimits::new(3, 5, 7)).unwrap();
+        let old = EffectId::from_cursor(Cursor::new(1));
+        let live = EffectId::from_cursor(Cursor::new(2));
+        let round = Round::new(epoch, View::new(1));
+        // Only the first key of the two-key timeout is available before the writer runs.
+        crypto
+            .sign(
+                &mut tasks,
+                Issued::new(old, generation),
+                Arc::from([
+                    SignRequest::NoVote { round },
+                    SignRequest::Nullify { round },
+                ]),
+                Span::none(),
+                &Span::none(),
+            )
+            .unwrap();
+        poll_fn(|cx| {
+            crypto.dispatch_ready(cx, &mut tasks, |_| true).unwrap();
+            assert!(crypto.poll_completed(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        crypto
+            .sign(
+                &mut tasks,
+                Issued::new(live, generation),
+                Arc::from([SignRequest::NoVote {
+                    round: Round::new(epoch, View::new(2)),
+                }]),
+                Span::none(),
+                &Span::none(),
+            )
+            .unwrap();
+        let _writer = actor.start_local();
+        let completed = poll_fn(|cx| {
+            crypto
+                .dispatch_ready(cx, &mut tasks, |id| id == live)
+                .unwrap();
+            crypto.poll_completed(cx)
+        })
+        .await;
+        let CryptoOutcome::Signed { id, artifact, .. } = completed.outcome.unwrap().unwrap() else {
+            panic!("only the live vote should be signed");
+        };
+        assert_eq!(id, live);
+        let Artifact::NoVote(vote) = artifact.as_ref() else {
+            panic!("expected novote")
+        };
+        let signature = vote.attestation().signature.get().unwrap();
+        // Slot zero stays burned. The retired pair must never receive slot one.
+        let catalog = crypto.scheme().ordinary().catalog();
+        assert!(catalog.manifest(signature.forest).is_none());
+        assert_eq!(signature.vote.slot, 1);
+
+        // Once the epoch's keys are spent, a job waits instead of stopping the voter.
+        let scheme = Arc::clone(crypto.scheme());
+        let spent = loop {
+            let reserved = crate::multimmit::scheme::Scheme::reserve(&scheme, 1, true);
+            if let Err(error) = reserved.unwrap().await {
+                break error;
+            }
+        };
+        assert!(matches!(spent, SchemeError::Exhausted));
+        crypto
+            .sign(
+                &mut tasks,
+                Issued::new(old, generation),
+                Arc::from([SignRequest::NoVote { round }]),
+                Span::none(),
+                &Span::none(),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            poll_fn(|cx| {
+                crypto.dispatch_ready(cx, &mut tasks, |_| true).unwrap();
+                assert!(crypto.poll_completed(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
     });
 }
 

@@ -600,6 +600,10 @@
 //! Counter signers save keys across skipped views. They can use those keys beyond the
 //! cutoff once a finalization covers the last view that requires WOTS+C.
 //!
+//! [scheme::wots_c::refresh] replaces a tree before its keys run out. The validator signs the new
+//! roots with a registered SLH-DSA key, and peers fetch them once per tree. Use
+//! [Engine::new_with_refresh] so that a vote is verified only after its roots arrive.
+//!
 //! ### [scheme::bls12381_threshold]
 //!
 //! [scheme::bls12381_threshold] employs threshold cryptography (BLS12-381 threshold signatures with a `2f+1` of `3f+1` quorum)

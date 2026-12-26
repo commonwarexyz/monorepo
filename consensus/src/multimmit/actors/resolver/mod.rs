@@ -43,7 +43,7 @@ mod metrics;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use actor::Actor;
+pub(crate) use actor::{Actor, usable_certificate};
 pub(crate) use config::Config;
 pub(crate) use key::ResolverKey;
 #[cfg(any(test, feature = "mocks"))]

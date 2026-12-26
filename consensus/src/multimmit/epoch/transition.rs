@@ -7,7 +7,8 @@ use crate::{
         config::{EpochState, Parameters, Protocol},
         scheme::{Generic, Scheme},
         types::{
-            Anchor, BlockRef, CertificateId, ChainId, EpochGenesis, Lqc, TransactionBlockHeader,
+            Anchor, Artifact, BlockRef, CertificateId, ChainId, EpochGenesis, Lqc,
+            TransactionBlockHeader,
         },
     },
     types::{Epoch, Participant},
@@ -32,7 +33,8 @@ pub enum Error {
     /// A quorum, report, anchor or chain link failed verification.
     #[error("invalid epoch proof")]
     Proof,
-    /// Transfer has yet to supply an authenticated ancestor or the full log.
+    /// Transfer has yet to supply an authenticated ancestor, the full log or the public
+    /// material that a signature needs.
     #[error("missing boundary data")]
     Missing,
     /// Transfer needs the header of this exact block. The bytes encode its `BlockRef<D>`,
@@ -45,6 +47,22 @@ pub enum Error {
     /// Two authenticated facts conflict.
     #[error("conflicting epoch decisions")]
     Conflict,
+}
+
+impl Error {
+    /// Returns the error to report if `artifact` fails verification under `scheme`.
+    ///
+    /// Decide before verifying, as [Generic::lacks_evidence] requires.
+    pub(crate) fn unverified<H: Hasher, S: Scheme>(
+        scheme: &Generic<S>,
+        artifact: impl FnOnce() -> Artifact<S, H::Digest>,
+    ) -> Self {
+        if scheme.lacks_evidence::<H>(artifact) {
+            Self::Missing
+        } else {
+            Self::Proof
+        }
+    }
 }
 
 /// Compact range of selected payment blocks above the frozen prefix on one chain.
@@ -215,9 +233,10 @@ impl<D: Digest> Candidate<D> {
             return Err(Error::Configuration);
         }
         let checkpoint = Checkpoint::from_active(protocol, scheme)?.digest::<H>();
+        let unverified = Error::unverified::<H, S>(scheme, || Artifact::Lqc(proof.clone()));
         let votes = scheme
             .authenticated_lqc_votes::<H>(rng, proof, strategy)
-            .ok_or(Error::Proof)?;
+            .ok_or_else(|| unverified.clone())?;
         let id = proof.id::<H>();
 
         // Each proposal anchors its chain's frozen tip at or above the genesis tip. The frozen
@@ -286,7 +305,7 @@ impl<D: Digest> Candidate<D> {
                         embedded.insert(block, cert.header().parent_ref());
                     }
                 })
-                .ok_or(Error::Proof)?;
+                .ok_or_else(|| unverified.clone())?;
         }
 
         // A height qualifies once n - 3f reports cover it.
@@ -526,9 +545,10 @@ impl<D: Digest> Selected<D> {
             return Err(Error::Missing);
         };
         let (candidate, genesis) = opening.prepared.get(&id).ok_or(Error::Missing)?;
+        let unverified = Error::unverified::<H, S>(scheme, || Artifact::Lqc(proof.clone()));
         scheme
             .verify_standalone_lqc::<H>(rng, proof, strategy)
-            .ok_or(Error::Proof)?;
+            .ok_or(unverified)?;
         let identities = scheme
             .participants()
             .iter()

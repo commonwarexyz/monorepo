@@ -55,6 +55,9 @@ pub enum ProposalPolicy {
 /// An invalid protocol, tuning, or engine configuration.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    /// The signing suite requires a matching live source of verification material.
+    #[error("engine requires a live role and matching refresh service")]
+    Refresh,
     /// The closing configuration and the epoch's initial chain facts disagree.
     #[error("invalid epoch configuration")]
     EpochConfiguration,

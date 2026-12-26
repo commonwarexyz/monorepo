@@ -12,9 +12,12 @@
 //! the original signature.
 //!
 //! If too few validators using [Scheme] have keys left, they cannot finalize
-//! the next epoch boundary. Use [fallback] to continue voting after exhaustion.
+//! the next epoch boundary. Use [fallback] to continue voting after exhaustion, or
+//! [refresh] to replace spent trees within the epoch.
 
 pub mod fallback;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod refresh;
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_wots_c::impl_certificate_wots_c;

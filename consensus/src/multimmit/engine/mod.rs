@@ -24,12 +24,14 @@ use crate::{
         },
         config::{Error as ConfigError, Profile, Protocol, Role, Tuning},
         machine::Inspection,
-        scheme::{Generic, Scheme},
+        scheme::{Generic, Scheme, wots_c::Scheme as Refresh},
         storage::{OpenError, Recovered, RecoveryConfig, recover, valid_partition_prefix},
         types::{Activity, Context},
     },
+    wots_c,
 };
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
@@ -451,7 +453,8 @@ where
     /// Validates `config`, recovers the engine's durable state, and builds its actors.
     ///
     /// Stores open and recover before any actor exists, so nothing accepts ingress until
-    /// [`Self::start`].
+    /// [`Self::start`]. All three roles must be self-contained. For refreshable
+    /// WOTS+C, use [`Self::open_with_refresh`] to bind the shared catalog.
     ///
     /// # Errors
     ///
@@ -461,6 +464,9 @@ where
         context: E,
         config: Config<H, S, A, R, F, T, C, B>,
     ) -> Result<Self, OpenError> {
+        if Generic::<S>::requires_external_evidence() {
+            return Err(ConfigError::Refresh.into());
+        }
         // Boxed so callers can await `open` without boxing a large future themselves.
         Box::pin(Self::open_with(context, config, Overrides::default())).await
     }
@@ -677,6 +683,73 @@ where
             .map_err(|_| ConfigError::EpochConfiguration)?;
     }
     Ok(profile)
+}
+
+type RefreshConfig<H, P, G, V, A, R, F, T, C, B> = Config<H, Refresh<P, G, V>, A, R, F, T, C, B>;
+
+impl<E, H, P, G, V, A, R, F, T, C, B> Engine<E, H, P, Refresh<P, G, V>, A, R, F, T, C, B>
+where
+    E: CryptoRng + Spawner + StorageContext,
+    H: Hasher,
+    P: PublicKey,
+    G: EpochConfig,
+    V: Variant,
+    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
+    F: Reporter<Activity = Activity<Refresh<P, G, V>, H::Digest>>,
+    T: Strategy,
+    C: Strategy,
+    B: Blocker<Name = P>,
+{
+    /// Bind the engine to the refresh actor's catalog before opening storage.
+    /// Start the actor first and supervise it alongside the engine. Configure
+    /// Marshal backfill separately with [Generic::marshal_preflight].
+    ///
+    /// Returns [OpenError::Config] for an unrelated mailbox or a job reservation.
+    /// Recovery errors are the same as for [Self::open].
+    pub async fn open_with_refresh(
+        context: E,
+        config: RefreshConfig<H, P, G, V, A, R, F, T, C, B>,
+        mailbox: wots_c::Mailbox<P, G, V>,
+    ) -> Result<wots_c::WithRefresh<Self, wots_c::Mailbox<P, G, V>>, OpenError> {
+        let role = config.scheme.ordinary();
+        if role.is_reserved() || !Arc::ptr_eq(role.catalog(), mailbox.catalog()) {
+            return Err(ConfigError::Refresh.into());
+        }
+        let engine = Box::pin(Self::open_with(context, config, Overrides::default())).await?;
+        Ok(wots_c::WithRefresh { engine, mailbox })
+    }
+}
+
+impl<E, H, P, G, V, A, R, F, T, C, B>
+    wots_c::WithRefresh<
+        Engine<E, H, P, Refresh<P, G, V>, A, R, F, T, C, B>,
+        wots_c::Mailbox<P, G, V>,
+    >
+where
+    E: CryptoRng + Spawner + StorageContext,
+    H: Hasher,
+    P: PublicKey,
+    G: EpochConfig,
+    V: Variant,
+    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
+    F: Reporter<Activity = Activity<Refresh<P, G, V>, H::Digest>>,
+    T: Strategy,
+    C: Strategy,
+    B: Blocker<Name = P>,
+{
+    /// Start Multimmit with manifest repair on all broadcasts and matched resolver replies.
+    pub fn start<Sn: Sender<Name = P>, Rx: Receiver<Name = P>>(
+        mut self,
+        planes: Planes<Sn, Rx>,
+    ) -> Running<H::Digest> {
+        let actors = &mut self.engine.actors;
+        let (evidence, preflight) = actors.resolver.scheme.repairs::<H>(&self.mailbox);
+        actors.ingress.evidence = Some(evidence);
+        actors.resolver.preflight = Some(preflight);
+        self.engine.start(planes)
+    }
 }
 
 #[cfg(test)]

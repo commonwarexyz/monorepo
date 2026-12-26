@@ -501,3 +501,19 @@ hash = "2ce8beed4a11c22fcb65c614f250f5758d71229a729a2fef13faf765b2d9a5ea"
 ["commonware_consensus::types::tests::conformance::CodecConformance<View>"]
 n_cases = 65536
 hash = "56ab85978136cb50f12ea89c8d25ce24451788172fe9d3d3c063f7ae6342d279"
+
+["commonware_consensus::wots_c::arbitrary::conformance::CodecConformance<Certificate<Forest>>"]
+n_cases = 32
+hash = "f7a7b2a280274ddfa7515b71840358d5093d2ec2a2f1ba6e730bbc63033ca699"
+
+["commonware_consensus::wots_c::arbitrary::conformance::CodecConformance<Manifest<Forest>>"]
+n_cases = 32
+hash = "abe4207917ea8bceba8784cf4d74912ea9e1ea719beda7e9cfc1b4ec0b03401b"
+
+["commonware_consensus::wots_c::arbitrary::conformance::CodecConformance<Registration<Forest>>"]
+n_cases = 32
+hash = "792cee8bf59e78edacaf6c9704425e63d42e459713857b7b34c15de414de325d"
+
+["commonware_consensus::wots_c::arbitrary::conformance::CodecConformance<Signature<Forest>>"]
+n_cases = 32
+hash = "02e53081bbe024f61e622fa019729a00e3aef9d5da35c16da88cb4bda0e243f2"

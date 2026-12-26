@@ -54,15 +54,21 @@ use core::{
     future::{Future, pending},
     panic,
 };
-use futures::TryFutureExt as _;
+use futures::{
+    FutureExt as _, TryFutureExt as _,
+    future::{BoxFuture, OptionFuture},
+};
 use rand_core::CryptoRng;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
     task::{self, Poll},
 };
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
+
+/// Waits until the signer has a key. Resolves to `false` once its refills have stopped.
+type Refill = Box<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// A successful verdict needs the original notarization for the application.
 struct Verdict<S: Verifier, D: Digest> {
@@ -184,6 +190,9 @@ pub struct Actor<
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
     last_signed: Option<(u64, View)>,
+    // Set only for a signer that replenishes its keys. Other signers are always ready.
+    pub(crate) refill: Option<Refill>,
+    waiting_to_sign: BTreeSet<View>,
 
     // Keep the entry proof for timeout retries and one recent notarization for
     // certification. A late verdict can fetch the original proof by its offset.
@@ -279,6 +288,8 @@ impl<
                 journal: None,
                 dirty_view: None,
                 last_signed: None,
+                refill: None,
+                waiting_to_sign: BTreeSet::new(),
                 entry: None,
                 recent: None,
                 pending: BTreeMap::new(),
@@ -741,9 +752,29 @@ impl<
         }
     }
 
+    /// Resolves once the signer has a key, or to `false` once its refills have stopped.
+    fn signing_ready(&self) -> impl Future<Output = bool> + Send + 'static {
+        let wait = OptionFuture::from(self.refill.as_ref().map(|wait| wait()));
+        async move { wait.await.unwrap_or(true) }
+    }
+
+    /// Check capacity before a round records its vote. On refill, reconsider
+    /// the view against current evidence, including any late certification.
+    fn can_sign(&mut self, view: View) -> bool {
+        if self.signing_ready().now_or_never() == Some(true) {
+            return true;
+        }
+        if self.state.tracks(view) {
+            self.waiting_to_sign.insert(view);
+        }
+        false
+    }
+
     /// Builds and records a notarize vote if the round provides a candidate.
     async fn prepare_notarize(mut self, view: View) -> (Self, Option<Notarize<S, D>>) {
-        // Construct a notarize vote
+        if !self.can_sign(view) {
+            return (self, None);
+        }
         let Some(notarize) = self.state.construct_notarize(view) else {
             return (self, None);
         };
@@ -757,7 +788,9 @@ impl<
 
     /// Builds and records a finalize vote if the round provides a candidate.
     async fn prepare_finalize(mut self, view: View) -> (Self, Option<Finalize<S, D>>) {
-        // Construct the finalize vote.
+        if !self.can_sign(view) {
+            return (self, None);
+        }
         let Some(finalize) = self.state.construct_finalize(view) else {
             return (self, None);
         };
@@ -1405,6 +1438,26 @@ impl<
 
                 // Wait for a timeout to fire or for a message to arrive
                 let (deadline, reason) = self.state.next_timeout();
+                self.waiting_to_sign.retain(|v| self.state.tracks(*v));
+                let pending_view = self.waiting_to_sign.first().copied();
+                let readiness = self.signing_ready();
+                let wait_for_key = async move {
+                    if !readiness.await {
+                        return false;
+                    }
+                    if pending_view.is_none() {
+                        pending().await
+                    }
+                    true
+                };
+                // A retry reuses the journaled vote and needs no fresh slot.
+                let retry = self.state.voted_nullify(self.state.current_view());
+                let timer = self.context.sleep_until(deadline);
+                let readiness = self.signing_ready();
+                let timeout = async move {
+                    timer.await;
+                    retry || readiness.await
+                };
                 let start = self.state.current_view();
                 let mut nullify = None;
                 let mut certification = None;
@@ -1414,7 +1467,19 @@ impl<
             on_stopped => {
                 debug!("context shutdown, stopping voter");
             },
-            _ = self.context.sleep_until(deadline) => {
+            ready = wait_for_key => {
+                if !ready {
+                    warn!("signing service closed, stopping voter");
+                    break;
+                }
+                view = pending_view.expect("only pending views wait for a key");
+                self.waiting_to_sign.remove(&view);
+            },
+            ready = timeout => {
+                if !ready {
+                    warn!("signing service closed, stopping voter");
+                    break;
+                }
                 // Process the timeout (the constructed nullify is staged for the broadcast phase)
                 let current_view = self.state.current_view();
                 let span = info_span!(

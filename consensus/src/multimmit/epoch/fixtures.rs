@@ -5,9 +5,10 @@ use crate::{
     multimmit::{
         config::Protocol,
         mocks::{Committee, Fixture},
+        scheme::{Generic, Scheme},
         types::{
-            Anchor, ChainProposal, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits,
-            Position, TipRecord, VoteBody, genesis_history, genesis_tip_commitment,
+            Anchor, ChainProposal, CodecConfig, DigestedLeader, Extension, LeaderBlock, Lqc,
+            PathLimits, Position, TipRecord, VoteBody, genesis_history, genesis_tip_commitment,
         },
     },
     types::{Participant, Round, View},
@@ -52,15 +53,21 @@ pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Prot
 /// Builds the leader block for `view`. A closing view yields a closing leader at the genesis
 /// tips, and any other view extends every genesis tip with an empty proposal.
 pub(crate) fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
-    let genesis = c.config.genesis();
-    if c.codec().closing(View::new(view)) {
+    leader_for(&c.config, view)
+}
+
+/// Builds the same proposal for suites whose signers require a running service.
+pub(crate) fn leader_for<S: Scheme>(protocol: &Protocol<D>, view: u64) -> LeaderBlock<S, D> {
+    let codec = protocol.codec_config();
+    let genesis = protocol.genesis();
+    if codec.closing(View::new(view)) {
         return LeaderBlock::closing::<Sha256>(
-            Round::new(c.config.epoch(), View::new(view)),
+            Round::new(protocol.epoch(), View::new(view)),
             genesis.vqc(),
-            c.codec().successor.then_some(genesis.vqc()),
+            codec.successor.then_some(genesis.vqc()),
             TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
                 .unwrap(),
-            c.codec(),
+            codec,
         )
         .unwrap();
     }
@@ -70,12 +77,12 @@ pub(crate) fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, 
         .map(|&tip| ChainProposal::new(tip.chain(), Anchor::Tip(tip), vec![], 0).unwrap())
         .collect();
     LeaderBlock::with_predecessor(
-        Round::new(c.config.epoch(), View::new(view)),
+        Round::new(protocol.epoch(), View::new(view)),
         genesis.vqc(),
-        c.codec().successor.then_some(genesis.vqc()),
+        codec.successor.then_some(genesis.vqc()),
         genesis_tip_commitment::<Sha256>(genesis),
         proposals,
-        c.codec(),
+        codec,
     )
     .unwrap()
 }
@@ -87,11 +94,19 @@ pub(crate) fn vote_body<S: Fixture>(
     leader: DigestedLeader<'_, S, D>,
     report: Option<&Bytes>,
 ) -> VoteBody<D> {
+    vote_body_for(c.codec(), leader, report)
+}
+
+pub(crate) fn vote_body_for<S: Scheme>(
+    codec: CodecConfig,
+    leader: DigestedLeader<'_, S, D>,
+    report: Option<&Bytes>,
+) -> VoteBody<D> {
     let mut body = VoteBody::for_leader(
         leader,
-        vec![Position::new(0); c.codec().chains()],
-        vec![Extension::empty(); c.codec().chains()],
-        c.codec(),
+        vec![Position::new(0); codec.chains()],
+        vec![Extension::empty(); codec.chains()],
+        codec,
     )
     .unwrap();
     if let Some(bytes) = report {
@@ -107,23 +122,32 @@ pub(crate) fn quorum<S: Fixture>(
     leader: LeaderBlock<S, D>,
     reports: &[Bytes],
 ) -> Lqc<S, D> {
+    quorum_for(&c.signers, &c.verifier, leader, reports)
+}
+
+/// Signs with the provided handles, including reserved one-time keys.
+pub(crate) fn quorum_for<S: Scheme>(
+    signers: &[Generic<S>],
+    verifier: &Generic<S>,
+    leader: LeaderBlock<S, D>,
+    reports: &[Bytes],
+) -> Lqc<S, D> {
+    let codec = verifier.codec_config();
     let subject = DigestedLeader::new::<Sha256>(&leader);
-    let votes = c
-        .signers
+    let votes = signers
         .iter()
-        .take(c.codec().view_quorum())
+        .take(codec.view_quorum())
         .enumerate()
         .map(|(i, signer)| {
             signer
-                .sign_vote(vote_body(c, subject, reports.get(i)))
+                .sign_vote(vote_body_for(codec, subject, reports.get(i)))
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let proof = c
-        .verifier
+    let proof = verifier
         .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader, &votes, &Sequential)
         .unwrap();
-    let decoded = Lqc::decode_cfg(proof.encode(), &c.codec()).unwrap();
+    let decoded = Lqc::decode_cfg(proof.encode(), &codec).unwrap();
     assert_eq!(proof, decoded);
     for (i, vote) in votes.iter().enumerate() {
         let expanded = decoded
@@ -131,7 +155,7 @@ pub(crate) fn quorum<S: Fixture>(
             .vote(
                 DigestedLeader::new::<Sha256>(decoded.leader()),
                 Participant::from_usize(i),
-                c.codec(),
+                codec,
             )
             .unwrap();
         assert_eq!(&expanded, vote.body());

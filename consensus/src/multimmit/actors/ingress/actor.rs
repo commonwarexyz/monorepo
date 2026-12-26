@@ -9,7 +9,7 @@ use super::{
     lanes::{Cohort, DropReason, Group, LaneId, Lanes},
     mailbox::Message,
     metrics::Metrics as ActorMetrics,
-    receiver::{IngressOutcome, IngressReceiver, InvalidIngress},
+    receiver::{Evidence, IngressOutcome, IngressReceiver, InvalidIngress},
 };
 use crate::{
     multimmit::{
@@ -77,6 +77,8 @@ where
     observation_capacity: usize,
     mailbox: mailbox::Receiver<Message>,
     pub(super) metrics: ActorMetrics,
+    /// Set when the scheme resolves signing evidence from its peers.
+    pub(crate) evidence: Option<Evidence<P, S, H::Digest>>,
     _types: PhantomData<(H, P, S)>,
 }
 
@@ -107,6 +109,7 @@ where
                 observation_capacity: config.observation_capacity.get(),
                 mailbox: receiver,
                 metrics,
+                evidence: None,
                 _types: PhantomData,
             },
             Mailbox::new(sender),
@@ -284,6 +287,7 @@ where
             },
             strategy,
             capacity,
+            self.evidence.clone(),
         )
     }
 }
@@ -409,8 +413,15 @@ where
                 } => {
                     metrics.decoded.get_or_create(&Traffic::from(plane)).inc();
                 }
-                IngressOutcome::Ready { peer, lane, group } => {
-                    metrics.decoded.get_or_create(&Traffic::from(plane)).inc();
+                IngressOutcome::Ready {
+                    peer,
+                    lane,
+                    mut group,
+                } => {
+                    let repair = group.repair.take();
+                    if repair.is_none() {
+                        metrics.decoded.get_or_create(&Traffic::from(plane)).inc();
+                    }
                     debug_assert_eq!(lane.plane(), plane, "a plane must fill only its own lanes");
                     if group
                         .da_vote_signers()
@@ -427,7 +438,18 @@ where
                         metrics.dropped_misattributed.inc();
                         continue;
                     }
-                    self.buffer(lane, peer, group, metrics);
+                    let Some(repair) = repair else {
+                        self.buffer(lane, peer, group, metrics);
+                        continue;
+                    };
+                    let member = self.participants.position(&peer).is_some();
+                    match plane {
+                        Plane::Data => self.data.park(peer, member, lane, group, repair),
+                        Plane::Consensus => self.consensus.park(peer, member, lane, group, repair),
+                        Plane::Certificate => {
+                            self.certificates.park(peer, member, lane, group, repair);
+                        }
+                    }
                 }
             }
         }
