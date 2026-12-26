@@ -27,7 +27,7 @@
 //! [Cache::get_or_insert_mut_with_prior_key] or
 //! [Cache::get_or_insert_mut_expected_with_prior_key], which return the key
 //! their slot held before, marks residents expected with
-//! [Cache::expect_returning_evicted], and removes with
+//! [Cache::expect_returning_evicted] or [Cache::expect_once], and removes with
 //! [Cache::remove_returning_slot] or [Cache::remove_at]. Evictions by
 //! [Cache::put], [Cache::get_or_insert_with], [Cache::try_get_or_insert_with],
 //! [Cache::get_or_insert_mut], [Cache::get_or_insert_mut_expected], and
@@ -194,6 +194,13 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     #[inline]
     pub const fn main_capacity(&self) -> usize {
         self.main.capacity
+    }
+
+    /// Returns the maximum number of entries Small can hold, which bounds how many entries
+    /// admitted to Small together survive until requested (see [Self::expect_once]).
+    #[inline]
+    pub const fn small_capacity(&self) -> usize {
+        self.small.capacity
     }
 
     /// Returns the number of entries currently in the cache.
@@ -412,7 +419,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let hash = self.hasher.hash_one(&key);
         let slot = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                self.expect_resident(slot);
+                self.expect_resident(slot, Expectation::Soon);
                 slot
             }
             None => {
@@ -439,10 +446,12 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let hash = self.hasher.hash_one(&key);
         let (slot, prior, evicted) = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                let evicted = self.expect_resident(slot).map(|freed| Evicted {
-                    slot: freed,
-                    key: self.slots[freed].key.clone(),
-                });
+                let evicted = self
+                    .expect_resident(slot, Expectation::Soon)
+                    .map(|freed| Evicted {
+                        slot: freed,
+                        key: self.slots[freed].key.clone(),
+                    });
                 (slot, Some(key), evicted)
             }
             None => {
@@ -470,7 +479,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return false;
         };
-        self.expect_resident(slot);
+        self.expect_resident(slot, Expectation::Soon);
         true
     }
 
@@ -486,11 +495,27 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return (false, None);
         };
-        let evicted = self.expect_resident(slot).map(|freed| Evicted {
-            slot: freed,
-            key: self.slots[freed].key.clone(),
-        });
+        let evicted = self
+            .expect_resident(slot, Expectation::Soon)
+            .map(|freed| Evicted {
+                slot: freed,
+                key: self.slots[freed].key.clone(),
+            });
         (true, evicted)
+    }
+
+    /// Like [Self::expect], for a resident `key` the caller expects to request once.
+    ///
+    /// Marking records no use and changes no slot's occupant. A Main resident moves immediately
+    /// before the Main CLOCK hand, as [Self::expect] moves it, and keeps its reference bit. A
+    /// Small resident keeps its place in Small. A missing key the caller expects to request once
+    /// needs no marking, since an insert admits it as a demand miss.
+    pub fn expect_once(&mut self, key: &K) -> bool {
+        let Some(slot) = self.find_slot(key) else {
+            return false;
+        };
+        self.expect_resident(slot, Expectation::Once);
+        true
     }
 
     /// Returns whether a resident `key` has recorded use that already gives it the survival bound
@@ -498,8 +523,9 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     ///
     /// A referenced Main resident is passed over once by Main's eviction sweep, so it outlasts a
     /// full sweep from now, as a newly expected entry does. A Small resident that earned promotion
-    /// leaves Small only by moving to Main ahead of the sweep. A caller that needs only that bound
-    /// can skip [Self::expect], and the exclusive access it requires, for such a key.
+    /// leaves Small only by moving to Main ahead of the sweep. A caller that needs only that bound,
+    /// or the weaker one [Self::expect_once] gives, can skip marking such a key, and the exclusive
+    /// access marking requires.
     pub fn is_referenced(&self, key: &K) -> bool {
         // A reference bit is never set inside the correlation window, so for a Small resident it
         // already means the resident earned promotion.
@@ -784,15 +810,16 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         }
     }
 
-    /// Moves the resident at `slot` immediately before the Main hand (see [Self::expect]).
-    /// Returns the slot of the Main resident evicted to make room, if any. The freed slot keeps
-    /// its key.
-    fn expect_resident(&mut self, slot: Slot) -> Option<Slot> {
+    /// Marks the resident at `slot` with `expectation` (see [Self::expect] and
+    /// [Self::expect_once]). Returns the slot of the Main resident evicted to make room, if any.
+    /// The freed slot keeps its key.
+    fn expect_resident(&mut self, slot: Slot, expectation: Expectation) -> Option<Slot> {
         let victim = match self.topology[slot].location() {
             Location::Main => {
                 self.main.unlink(&mut self.topology, slot);
                 None
             }
+            Location::Small if expectation == Expectation::Once => return None,
             Location::Small => {
                 self.small.unlink(&mut self.topology, slot);
                 self.slots[slot].state.reset();
@@ -970,6 +997,16 @@ enum Admission {
     Small,
     /// Admit immediately before the hand in the Main CLOCK ring.
     Main,
+}
+
+/// What a caller that marks a key expected expects of it (see [Cache::expect_resident]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Expectation {
+    /// A request soon, so the entry waits in Main (see [Cache::expect]).
+    Soon,
+    /// A single request soon, so a Small entry waits where a request would leave it (see
+    /// [Cache::expect_once]).
+    Once,
 }
 
 /// Storage action selected for one confirmed-miss insertion.
@@ -1667,6 +1704,57 @@ mod tests {
         let ExpectedEntry { prior, evicted, .. } =
             cache.get_or_insert_mut_expected_with_prior_key(7, || 0);
         assert_eq!((prior, evicted), (None, None));
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn test_expect_once_moves_only_main_residents() {
+        // The unreferenced Main resident the hand evicts next.
+        let next_victim = |cache: &Cache<u64, u64>| {
+            let mut slot = cache.main.hand.unwrap();
+            while cache.slots[slot].state.is_referenced() {
+                slot = cache.topology[slot].next;
+            }
+            cache.slots[slot].key
+        };
+        // Demand misses push keys through Small into Ghost, and their Ghost hits enter the full
+        // Main, each evicting the resident the hand selects.
+        let churn = |cache: &mut Cache<u64, u64>| {
+            for key in 2000..2040 {
+                cache.put(key, key);
+            }
+            for key in 2000..2030 {
+                cache.put(key, key);
+            }
+        };
+
+        // Expecting a Main resident once moves it to where the hand reaches it last, so it
+        // outlasts the churn.
+        let mut cache = Cache::new(NZUsize!(100));
+        fill_with_hot_main(&mut cache);
+        let key = next_victim(&cache);
+        assert!(cache.expect_once(&key));
+        assert!(!cache.expect_once(&5000));
+        churn(&mut cache);
+        cache.check_invariants();
+        assert_eq!(cache.get(&key).copied(), Some(key));
+
+        // Without the expectation, it is evicted.
+        let mut cache = Cache::new(NZUsize!(100));
+        fill_with_hot_main(&mut cache);
+        let key = next_victim(&cache);
+        churn(&mut cache);
+        assert!(!cache.contains(&key));
+
+        // A Small resident keeps its place, so it leaves Small as a demand miss would.
+        let mut cache = Cache::new(NZUsize!(100));
+        fill_with_hot_main(&mut cache);
+        let oldest = |cache: &Cache<u64, u64>| cache.slots[cache.small.tail.unwrap()].key;
+        let key = oldest(&cache);
+        assert!(cache.expect_once(&key));
+        assert_eq!(oldest(&cache), key);
+        cache.put(3000, 3000);
+        assert!(!cache.contains(&key));
         cache.check_invariants();
     }
 

@@ -221,8 +221,18 @@ impl<B: Blob> Sealed<B> {
         self.view().warm(ranges).await
     }
 
+    /// Like [Self::warm], for pages expected to be read once.
+    ///
+    /// Each call considers at most [CacheRef::warm_once_limit] pages. A missing page is admitted where a demand miss would admit it, normally Small, and a page
+    /// already in Small keeps its place, so the warm displaces no Main page that Small's own
+    /// admissions would not. Warmed pages stay cached until their first read only while the page
+    /// cache's Small section has room for them alongside the pages it admits in the meantime.
+    pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        self.view().warm_once(ranges).await
+    }
+
     /// Pair each `(offset, len)` byte range (ascending by offset) with the number of pages it adds
-    /// to a [Self::warm] of all the ranges.
+    /// to a [Self::warm] or [Self::warm_once] of all the ranges.
     ///
     /// A page shared by several ranges counts for the first of them. A range that adds no page is
     /// already covered by earlier ranges or held in memory, as a partial last page is. Pages count
