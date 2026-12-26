@@ -33,7 +33,11 @@
 //! also a later one of the task that received a failure, goes to the previous hook, which in a
 //! fuzz binary aborts; [`take_stray_panic`] reports it to a driver whose previous hook returns.
 //! While [`StorageFaultController::set_accept_victim_panics`] is set, the hook lets every victim
-//! task's panic unwind, for a victim restarted on storage that a flip corrupted. Outside a
+//! task's panic unwind, for a victim restarted on storage that a flip corrupted. With
+//! [`StorageFaultController::set_accept_after_delivery`], it does so from the first failure
+//! delivered to the victim to the end of its incarnation. With
+//! [`StorageFaultController::set_accept_carried_failures`], it also lets unwind, in that
+//! incarnation, a panic of any task whose message carries a delivered failure's exact error. Outside a
 //! [`scope`] the hook only forwards.
 //!
 //! # The engine's storage stack
@@ -381,6 +385,10 @@ pub struct StorageFaultController {
     failed_ops: AtomicU8,
     accepted_panics: AtomicUsize,
     accept_victim_panics: AtomicBool,
+    accept_after_delivery: AtomicBool,
+    delivered: AtomicBool,
+    accept_carried: AtomicBool,
+    carried: Mutex<Vec<String>>,
     opened: Mutex<BTreeSet<String>>,
     exempt: Mutex<Vec<(Ops, String)>>,
 }
@@ -416,6 +424,10 @@ impl StorageFaultController {
             failed_ops: AtomicU8::new(0),
             accepted_panics: AtomicUsize::new(0),
             accept_victim_panics: AtomicBool::new(false),
+            accept_after_delivery: AtomicBool::new(false),
+            delivered: AtomicBool::new(false),
+            accept_carried: AtomicBool::new(false),
+            carried: Mutex::new(Vec::new()),
             opened: Mutex::new(BTreeSet::new()),
             exempt: Mutex::new(Vec::new()),
         }
@@ -500,6 +512,37 @@ impl StorageFaultController {
         self.accept_victim_panics.store(accept, Ordering::Relaxed);
     }
 
+    /// While `accept` is set, once a failure that was not swallowed reached the victim in its
+    /// current incarnation, the [`scope`] hook lets the panic of every victim task unwind until
+    /// [`Self::begin_incarnation`]: a stack that caches a failed sync, or that hands a fatal
+    /// error to another task, stops in a later poll or another task than the one that received
+    /// the failure. A panic outside a victim task, and a victim panic before any delivery or
+    /// after a swallowed failure only, stay stray. Off by default.
+    pub fn set_accept_after_delivery(&self, accept: bool) {
+        self.accept_after_delivery.store(accept, Ordering::Relaxed);
+    }
+
+    /// While `accept` is set, the [`scope`] hook also lets unwind, until
+    /// [`Self::begin_incarnation`], the panic of any task whose message carries the exact error
+    /// of a failure delivered to the victim in its current incarnation: that error names a
+    /// victim partition, so only a part of the victim that awaits its storage outside a victim
+    /// task can carry it. An error that names a longer partition does not match, and a
+    /// swallowed failure delivers no error. Off by default.
+    pub fn set_accept_carried_failures(&self, accept: bool) {
+        self.accept_carried.store(accept, Ordering::Relaxed);
+    }
+
+    /// Whether `message` carries the exact error of a failure delivered in this incarnation,
+    /// not followed by more of a partition name.
+    fn carries_delivered(&self, message: &str) -> bool {
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        self.carried.lock().iter().any(|error| {
+            message
+                .match_indices(error.as_str())
+                .any(|(at, _)| !message[at + error.len()..].starts_with(is_name))
+        })
+    }
+
     /// Whether operations can fail now.
     pub fn is_armed(&self) -> bool {
         self.armed.load(Ordering::Acquire)
@@ -528,12 +571,14 @@ impl StorageFaultController {
         self.accepted_panics.load(Ordering::Relaxed)
     }
 
-    /// Forgets what the victim's previous incarnation received: its injected failures, the
-    /// operations they failed, and its accepted panics. A driver calls it whenever the victim's
-    /// engine is crashed or about to be built again, so no failure of one incarnation excuses a
-    /// return of the next.
+    /// Forgets what the victim's previous incarnation received: its injected failures, whether
+    /// one was delivered and the errors delivered, the operations they failed, and its accepted panics. A driver calls it
+    /// whenever the victim's engine is crashed or about to be built again, so no failure of one
+    /// incarnation excuses a return of the next.
     pub fn begin_incarnation(&self) {
         self.injected.store(0, Ordering::Relaxed);
+        self.delivered.store(false, Ordering::Relaxed);
+        self.carried.lock().clear();
         self.failed_ops.store(0, Ordering::Relaxed);
         self.accepted_panics.store(0, Ordering::Relaxed);
     }
@@ -588,8 +633,14 @@ impl StorageFaultController {
     }
 
     /// Delivers `error` to the victim poll running on this thread, if any, so the hook accepts
-    /// a panic before that poll ends, and returns it.
+    /// a panic before that poll ends, records the delivery for
+    /// [`Self::set_accept_after_delivery`] and its error for
+    /// [`Self::set_accept_carried_failures`], and returns it.
     fn deliver(&self, error: Error) -> Error {
+        self.delivered.store(true, Ordering::Relaxed);
+        if let Error::Io(io) = &error {
+            self.carried.lock().push(io.to_string());
+        }
         VICTIM_POLL.with(|poll| {
             if poll.get().is_some() {
                 poll.set(Some(true));
@@ -691,10 +742,15 @@ fn install_hook() {
             };
             let accepted = match VICTIM_POLL.try_with(Cell::get).ok().flatten() {
                 Some(received) => {
-                    received || controller.accept_victim_panics.load(Ordering::Relaxed)
+                    received
+                        || controller.accept_victim_panics.load(Ordering::Relaxed)
+                        || (controller.accept_after_delivery.load(Ordering::Relaxed)
+                            && controller.delivered.load(Ordering::Relaxed))
                 }
                 None => false,
-            };
+            } || (controller.accept_carried.load(Ordering::Relaxed)
+                && panic_message(info)
+                    .is_some_and(|message| controller.carries_delivered(message)));
             if accepted {
                 controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
@@ -710,6 +766,15 @@ fn install_hook() {
             previous(info);
         }));
     });
+}
+
+/// The message of the panic `info` describes, when it has one.
+fn panic_message<'a>(info: &'a panic::PanicHookInfo<'_>) -> Option<&'a str> {
+    let payload = info.payload();
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 /// Marks this thread as running a victim poll that has received no injected failure yet, until
@@ -1960,6 +2025,125 @@ mod tests {
             assert_eq!(controller.accepted_panics(), 1);
             let message = take_stray_panic().expect("a stray panic");
             assert!(message.contains("after the acceptance"), "{message}");
+        });
+    }
+
+    /// With acceptance after delivery, a victim panic before any delivery
+    /// and after a swallowed failure stays stray; after a delivered failure,
+    /// a panic of another victim task in a later poll is accepted until the
+    /// incarnation ends, and a panic outside the victim stays stray.
+    #[test]
+    fn after_a_delivery_every_victim_panic_of_the_incarnation_is_accepted() {
+        let controller = controller(&[]);
+        controller.set_accept_after_delivery(true);
+        let _scope = scope(controller.clone());
+        let cfg = deterministic::Config::new().with_catch_panics(true);
+        deterministic::Runner::new(cfg).start(|context| async move {
+            let victim =
+                StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
+            let other = StorageFaultContext::new(context.child("other"), None);
+            let panic_in = |context: &StorageFaultContext<deterministic::Context>, message| {
+                context.child("task").spawn(move |_| async move {
+                    panic!("{message}");
+                })
+            };
+
+            assert!(panic_in(&victim, "before a delivery").await.is_err());
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("before a delivery"), "{message}");
+
+            controller.arm(Ops::SCAN, 100);
+            controller.set_swallow(true);
+            assert!(!is_io(victim.scan(VICTIM).await));
+            assert!(
+                panic_in(&victim, "after a swallowed failure")
+                    .await
+                    .is_err()
+            );
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("after a swallowed failure"), "{message}");
+            assert_eq!(controller.accepted_panics(), 0);
+
+            controller.set_swallow(false);
+            let survivor = victim.child("task").spawn(|context| async move {
+                assert!(context.scan(VICTIM).await.is_err());
+            });
+            assert!(survivor.await.is_ok());
+            controller.disarm();
+            assert!(panic_in(&victim, "a later cached failure").await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+
+            assert!(panic_in(&other, "a helper panic").await.is_err());
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("a helper panic"), "{message}");
+
+            controller.begin_incarnation();
+            assert!(panic_in(&victim, "in the next incarnation").await.is_err());
+            assert_eq!(controller.accepted_panics(), 0);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("in the next incarnation"), "{message}");
+        });
+    }
+
+    /// With carried failures accepted, a panic outside the victim's tasks that
+    /// carries the exact error of a failure delivered in this incarnation is
+    /// accepted; one that carries another partition's error, a swallowed
+    /// failure's error or a previous incarnation's error stays stray.
+    #[test]
+    fn only_a_panic_carrying_a_failure_delivered_in_the_incarnation_is_accepted() {
+        let controller = controller(&[]);
+        controller.set_accept_carried_failures(true);
+        let _scope = scope(controller.clone());
+        let cfg = deterministic::Config::new().with_catch_panics(true);
+        deterministic::Runner::new(cfg).start(|context| async move {
+            let victim =
+                StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
+            let other = StorageFaultContext::new(context.child("other"), None);
+            let panic_in_other = |message: String| {
+                other.child("task").spawn(move |_| async move {
+                    panic!("failed to sync: {message}");
+                })
+            };
+            let error =
+                |partition: &str| format!("storage_io: injected scan failure on {partition}");
+            controller.arm(Ops::SCAN, 100);
+
+            controller.set_swallow(true);
+            assert!(!is_io(victim.scan(VICTIM).await));
+            assert!(panic_in_other(error(VICTIM)).await.is_err());
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("failed to sync"), "{message}");
+            controller.set_swallow(false);
+
+            let delivered = victim
+                .scan(VICTIM)
+                .await
+                .err()
+                .expect("an injected failure");
+            assert!(
+                panic_in_other(format!("io error: {delivered}"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+
+            for carried in [error(&format!("{VICTIM}-other")), error("bystander")] {
+                assert!(panic_in_other(carried.clone()).await.is_err());
+                let message = take_stray_panic().expect("a stray panic");
+                assert!(message.contains(&carried), "{message}");
+            }
+
+            controller.begin_incarnation();
+            assert!(
+                panic_in_other(format!("io error: {delivered}"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(controller.accepted_panics(), 0);
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("failed to sync"), "{message}");
         });
     }
 
