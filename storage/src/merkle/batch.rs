@@ -252,6 +252,34 @@ fn mark_dirty_subtree<F: Family>(
     }
 }
 
+/// Run `f` over `items` in whole groups of `unit`, using `strategy`. Each call also receives the
+/// matching range of `out`, which holds one slot per item.
+fn run_chunks<S: Strategy, T: Sync, U: Send>(
+    strategy: &S,
+    unit: usize,
+    items: &[T],
+    out: &mut [U],
+    f: impl Fn(&[T], &mut [U]) + Send + Sync,
+) {
+    let units = items.len().div_ceil(unit);
+    strategy.run_batches(units, NonZeroUsize::MIN, unit, |batches| {
+        // The ranges cover the units in order, so each takes its slots off the front.
+        let mut rest = &mut *out;
+        batches.map_collect_vec(
+            |ranges| {
+                ranges.into_iter().map(move |range| {
+                    let items = &items[unit * range.start..items.len().min(unit * range.end)];
+                    let out = rest
+                        .split_off_mut(..items.len())
+                        .expect("range ends within the level");
+                    (items, out)
+                })
+            },
+            |(items, out)| f(items, out),
+        );
+    });
+}
+
 /// Maximum internal nodes gathered on the stack before falling back to a heap scratch buffer.
 const STACK_NODES: usize = 16;
 
@@ -991,26 +1019,13 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         let unit = hasher
             .node_layout()
             .map_or(2, |layout| layout.width().get());
-        let units = positions.len().div_ceil(unit);
-        self.parent
-            .strategy
-            .run_batches(units, NonZeroUsize::MIN, unit, |batches| {
-                // The ranges cover the units in order, so each takes its digests off the front.
-                let mut rest = &mut *digests;
-                batches.map_collect_vec(
-                    |ranges| {
-                        ranges.into_iter().map(move |range| {
-                            let positions = &positions
-                                [unit * range.start..positions.len().min(unit * range.end)];
-                            let digests = rest
-                                .split_off_mut(..positions.len())
-                                .expect("range ends within the level");
-                            (positions, digests)
-                        })
-                    },
-                    |(positions, digests)| self.zip_nodes(base, hasher, positions, height, digests),
-                );
-            });
+        run_chunks(
+            &self.parent.strategy,
+            unit,
+            positions,
+            digests,
+            |positions, digests| self.zip_nodes(base, hasher, positions, height, digests),
+        );
         for (pos, digest) in positions.iter().zip(digests.iter()) {
             self.store_node(*pos, *digest);
         }
@@ -1047,10 +1062,10 @@ impl<F: Family, D: Digest> Replacements<F, D> {
         }
     }
 
-    #[cfg(feature = "std")]
-    fn iter(&self) -> impl Iterator<Item = (Position<F>, D)> + '_ {
-        let (positions, levels) = match self {
-            Self::ByPosition(map) => (Some(map), &[][..]),
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Position<F>, D)> + '_ {
+        let (positions, levels): (_, &[Vec<(Position<F>, D)>]) = match self {
+            Self::ByPosition(map) => (Some(map), &[]),
+            #[cfg(feature = "std")]
             Self::ByHeight(levels) => (None, levels.as_slice()),
         };
         positions
@@ -1257,29 +1272,9 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             parents.extend(first..end);
             let mut level = vec![(Position::new(0), D::EMPTY); parents.len()];
             if !parents.is_empty() {
-                self.strategy.run_batches(
-                    parents.len().div_ceil(2),
-                    NonZeroUsize::MIN,
-                    2,
-                    |batches| {
-                        let ids = parents.as_slice();
-                        let mut rest = level.as_mut_slice();
-                        batches.map_collect_vec(
-                            |ranges| {
-                                ranges.into_iter().map(move |r| {
-                                    let ids = &ids[2 * r.start..ids.len().min(2 * r.end)];
-                                    let slice = rest
-                                        .split_off_mut(..ids.len())
-                                        .expect("range within level");
-                                    (ids, slice)
-                                })
-                            },
-                            |(ids, out)| {
-                                hash_sorted_range(h, &children, previous, ids, out, &read, hasher)
-                            },
-                        );
-                    },
-                );
+                run_chunks(&self.strategy, 2, &parents, &mut level, |ids, out| {
+                    hash_sorted_range(h, &children, previous, ids, out, &read, hasher)
+                });
             }
             core::mem::swap(&mut children, &mut parents);
             levels.push(level);

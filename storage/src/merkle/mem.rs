@@ -422,78 +422,6 @@ impl<F: Family, D: Digest> Mem<F, D> {
         }
     }
 
-    /// Overwrites at each height are sorted and unique. Split the retained
-    /// destination between workers so each writes its own range at every
-    /// height. This also works when the deque wraps inside a worker's range.
-    #[cfg(feature = "std")]
-    fn overwrite_levels<S: Strategy>(&mut self, levels: &[Vec<(Position<F>, D)>], strategy: &S) {
-        if levels.is_empty() {
-            return;
-        }
-        let count = levels.iter().map(Vec::len).sum();
-        strategy.run_batches(count, core::num::NonZeroUsize::MIN, 1, |batches| {
-            if batches.is_whole() {
-                for level in levels {
-                    for &(pos, digest) in level {
-                        self.overwrite(pos, digest);
-                    }
-                }
-                return;
-            }
-
-            // A prune since the batch was built can have moved some writes
-            // below the boundary. Update any remaining pins before splitting.
-            let base = *self.pruning_boundary;
-            for level in levels {
-                for &(pos, digest) in level {
-                    if *pos >= base {
-                        break;
-                    }
-                    self.overwrite(pos, digest);
-                }
-            }
-
-            // Let the strategy price the changes, not the size of the tree.
-            // Map its contiguous ranges proportionally onto the retained nodes.
-            let len = self.nodes.len();
-            let (mut head, mut tail) = self.nodes.as_mut_slices();
-            batches.map_collect_vec(
-                |ranges| {
-                    let mut jobs = Vec::with_capacity(ranges.len());
-                    let mut start = 0;
-                    for range in ranges {
-                        let end = (range.end as u128 * len as u128 / count as u128) as usize;
-                        let n = end - start;
-                        let first = n.min(head.len());
-                        let a = head.split_off_mut(..first).expect("range within head");
-                        let b = tail.split_off_mut(..n - first).expect("range within tail");
-                        jobs.push((base + start as u64, a, b));
-                        start = end;
-                    }
-                    jobs
-                },
-                |(start, head, tail)| {
-                    let mid = start + head.len() as u64;
-                    for (begin, nodes) in [(start, head), (mid, tail)] {
-                        if nodes.is_empty() {
-                            continue;
-                        }
-                        let end = begin + nodes.len() as u64;
-                        for level in levels {
-                            let at = level.partition_point(|&(pos, _)| *pos < begin);
-                            for &(pos, digest) in &level[at..] {
-                                if *pos >= end {
-                                    break;
-                                }
-                                nodes[(*pos - begin) as usize] = digest;
-                            }
-                        }
-                    }
-                },
-            );
-        });
-    }
-
     /// Whether the structure has `size` nodes and the peaks `peaks`.
     pub(crate) fn is_at(&self, size: Position<F>, peaks: &[D]) -> bool {
         self.size() == size && self.peaks().eq(peaks.iter().copied())
@@ -553,16 +481,8 @@ impl<F: Family, D: Digest> Mem<F, D> {
             .iter()
             .chain(iter::once(&batch.data))
         {
-            match &data.overwrites {
-                batch::Replacements::ByPosition(nodes) => {
-                    for (&pos, &digest) in nodes {
-                        self.overwrite(pos, digest);
-                    }
-                }
-                #[cfg(feature = "std")]
-                batch::Replacements::ByHeight(levels) => {
-                    self.overwrite_levels(levels, batch.strategy())
-                }
+            for (pos, digest) in data.overwrites.iter() {
+                self.overwrite(pos, digest);
             }
             self.nodes.extend(&data.appended);
         }
@@ -1657,65 +1577,6 @@ mod tests {
                 assert_same_state(&hasher, &actual, &expected, root, &context);
             }
         }
-    }
-
-    // Compare against the generic batch after pruning into the pending
-    // updates. Both halves of the ring and the surviving pins must change.
-    #[cfg(feature = "std")]
-    fn apply_sorted_wrapped<F: Family>() {
-        use commonware_parallel::mocks::{self, Explorer};
-
-        let hasher: H = Standard::new(ForwardFold);
-        let n = 4097;
-        let mut actual = build_raw::<F>(&hasher, n);
-        let mut expected = build_raw::<F>(&hasher, n);
-        let strategy = Explorer::parallel(&mocks::inline(NZUsize!(7)));
-        let parent = batch::MerkleizedBatch::from_mem_with_strategy(&actual, strategy);
-        let mut reference = expected.new_batch();
-        let mut changes = Vec::new();
-        for i in (0..n).step_by(3).chain([n]) {
-            let loc = Location::new(i);
-            let digest = hasher.leaf_digest(F::location_to_position(loc), b"changed");
-            changes.push((i as usize, digest));
-            reference = if i < n {
-                reference.update_leaf_digest(loc, digest).unwrap()
-            } else {
-                reference.add_leaf_digest(digest)
-            };
-        }
-        let batch = parent.merkleize_sorted(&actual, &hasher, changes);
-        let reference = reference.merkleize(&expected, &hasher);
-
-        let cut = Location::new(513);
-        actual.prune(cut).unwrap();
-        let len = actual.nodes.len();
-        let mut ring = VecDeque::with_capacity(len);
-        // Advance the head while keeping the first node in the deque.
-        let prefix = ring.capacity() - len / 2;
-        ring.resize(prefix, D::EMPTY);
-        ring.push_back(actual.nodes.pop_front().unwrap());
-        ring.drain(..prefix);
-        ring.append(&mut actual.nodes);
-        actual.nodes = ring;
-        assert!(!actual.nodes.as_slices().1.is_empty());
-
-        actual.apply_batch(&batch).unwrap();
-        expected.apply_batch(&reference).unwrap();
-        expected.prune(cut).unwrap();
-        let root = reference.root(&hasher, 0).unwrap();
-        assert_same_state(&hasher, &actual, &expected, root, "wrapped");
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn apply_sorted_wrapped_mmb() {
-        apply_sorted_wrapped::<crate::mmb::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn apply_sorted_wrapped_mmr() {
-        apply_sorted_wrapped::<crate::mmr::Family>();
     }
 
     /// Assert `actual` is observably identical to `expected` and has the given root.
