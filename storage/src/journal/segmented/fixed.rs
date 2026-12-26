@@ -580,8 +580,8 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     /// section is replayed from position zero with a buffer of [Config::replay_buffer] bytes,
     /// allocated lazily as the recovery advances. Every backing blob read performed by the replay
     /// uses `read_options`, including reads after advancing to another section. Opening the
-    /// writers on the first [Recovery::next] reads each section's last page with the default
-    /// options.
+    /// writers on the first [Recovery::next] reads each section's last page with
+    /// [ReadOptions::DONT_CACHE] regardless of `read_options`.
     pub async fn preflight_floors(
         context: E,
         cfg: Config,
@@ -1777,7 +1777,7 @@ mod tests {
             assert_eq!((section, position, item), (1, 0, test_digest(1)));
             let reads = recordings.snapshot().reads;
             let (opened, replayed) = reads.split_at(2);
-            assert_eq!(opened, [ReadOptions::default(); 2]);
+            assert_eq!(opened, [ReadOptions::DONT_CACHE; 2]);
             assert!(!replayed.is_empty());
             assert!(
                 replayed

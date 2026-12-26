@@ -1,6 +1,6 @@
 use super::{
-    Layout, PartitionDirs, Pending, Unlinked, create_header, hold::Hold, open_partition_dir,
-    resolve_header, sync_dir, sync_open_dir,
+    Layout, PartitionDirs, Pending, Unlinked, create_header, direct::Access, hold::Hold,
+    open_partition_dir, resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
 use commonware_formatting::hex;
@@ -48,17 +48,19 @@ impl Config {
 /// the blob is removed or recreated. Creation failures are retained only when the header is
 /// complete.
 ///
-/// On Linux, reads with [crate::ReadOptions::DONT_CACHE] use direct I/O where they can. An open's
-/// first such read opens a second, read-only `O_DIRECT` descriptor on the blob's file. The open
-/// keeps the descriptor until it is dropped, so every open that served an uncached read holds two
-/// descriptors. [crate::Blob::read_at] returns the requested bytes as a view of an allocation that
-/// holds their superset aligned to 4096 bytes, so a caller that retains them retains the whole
-/// allocation.
+/// # Direct I/O
 ///
-/// A read that cannot use direct I/O falls back to a buffered read with the `RWF_DONTCACHE` hint.
-/// An open stops trying direct I/O once its filesystem rejects `O_DIRECT`. While opening the
-/// descriptor fails for another reason, such as the descriptor limit, uncached reads keep retrying
-/// the open on their blocking threads before reading buffered.
+/// On Linux, a blob's descriptor starts out using `O_DIRECT`, which moves whole
+/// [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It keeps doing so while every read
+/// passes [crate::ReadOptions::DONT_CACHE] and every write passes
+/// [crate::WriteOptions::DONT_CACHE] and covers whole pages of the file. A header that leaves the
+/// data unaligned to pages ([Layout::V0]) rules out such writes. A read may cover any range, and
+/// [crate::Blob::read_at] returns it as a view of the pages that hold it, so a caller that retains
+/// the bytes retains the whole allocation.
+///
+/// The first read or write that asks for anything else switches the blob to buffered I/O until it
+/// is reopened. From then on `DONT_CACHE` passes the `RWF_DONTCACHE` hint. A blob is buffered from
+/// the start if its filesystem or device rejects direct I/O.
 ///
 /// # Directory operations
 ///
@@ -83,7 +85,7 @@ impl Config {
 /// batch is reported through its [Removal] as [Error::Closed].
 ///
 /// The last owner closes the blob on the opening runtime's blocking pool, even if its name
-/// is still registered. Both descriptors retain the directory hold until they close. An open
+/// is still registered. The descriptor retains the directory hold until it closes. An open
 /// that cannot deliver its result closes on its worker. After shutdown, files close inline.
 ///
 /// # Shutdown
@@ -526,8 +528,12 @@ impl crate::Storage for Storage {
                     logical_size = file.metadata()?.len() - data_offset;
                 }
 
+                // The header needs no alignment, so only the blob's data uses direct I/O.
+                let access = Access::negotiate(&file)
+                    .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
+
                 // Construct the blob while still holding the partition's turn.
-                let blob = Self::Blob::new(file, data_offset, hold, generation);
+                let blob = Self::Blob::new(file, access, data_offset, hold, generation);
                 Ok((blob, logical_size, blob_version, wait, owed))
             })
             .await?;
