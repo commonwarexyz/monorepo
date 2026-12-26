@@ -22,6 +22,8 @@ pub mod proposal_switch;
 #[cfg(any(feature = "mocks", test))]
 pub mod reach_audit;
 pub mod rollback;
+#[cfg(any(feature = "mocks", test))]
+pub mod seed_gen;
 pub mod state_cov;
 pub mod storage_copy;
 mod trace_oracle;
@@ -5721,7 +5723,7 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
             }
         }
         Err(payload) => {
-            println!(
+            eprintln!(
                 "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {storage_io} {fault_profile}"
             );
             // The ByzzFuzz decision log is dumped by the panic hook
@@ -5753,7 +5755,7 @@ pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
             let _ = chaos::log::take();
         }
         Err(payload) => {
-            println!("Panicked with raw_bytes: {:?}", raw_bytes);
+            eprintln!("Panicked with raw_bytes: {:?}", raw_bytes);
             panic::resume_unwind(payload);
         }
     }
@@ -5803,7 +5805,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
         }))
     });
     if let Err(payload) = run_result {
-        println!(
+        eprintln!(
             "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {fault_profile}"
         );
         panic::resume_unwind(payload);
@@ -5875,7 +5877,7 @@ pub fn fuzz_audit_notarize_omission_with<P: simplex::Simplex>(mut input: FuzzInp
         })
     }));
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {:?}", raw_bytes);
+        eprintln!("Panicked with raw_bytes: {:?}", raw_bytes);
         panic::resume_unwind(payload);
     }
 }
@@ -5896,7 +5898,7 @@ pub fn fuzz_twins_audit<P: simplex::Simplex, M: FuzzMode>(input: FuzzInput) {
         let _ = run_twins::<P>(input, role, false, false, true, None, None);
     }));
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {:?}", raw_bytes);
+        eprintln!("Panicked with raw_bytes: {:?}", raw_bytes);
         panic::resume_unwind(payload);
     }
 }

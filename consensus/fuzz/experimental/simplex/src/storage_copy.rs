@@ -966,7 +966,7 @@ pub fn fuzz<M: Method>(input: FuzzInput) {
             }
         }
         Err(payload) => {
-            println!(
+            eprintln!(
                 "Panicked with raw_bytes: {:?} plan: {}",
                 input.base.raw_bytes, input.plan
             );

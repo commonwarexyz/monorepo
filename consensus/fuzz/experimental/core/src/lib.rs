@@ -24,6 +24,7 @@ pub mod network;
 pub mod progress;
 pub mod reach;
 pub mod rollback;
+pub mod seed_gen;
 pub mod simplex;
 pub mod simplex_audit;
 pub mod single_node_tear;

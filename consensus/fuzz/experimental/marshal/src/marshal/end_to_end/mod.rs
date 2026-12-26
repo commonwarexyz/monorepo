@@ -66,6 +66,8 @@ mod ring;
 pub mod rollback;
 mod runner;
 mod scenario;
+#[cfg(any(feature = "mocks", test))]
+pub mod seed_gen;
 pub(crate) mod trace_oracle;
 mod trusted;
 pub mod twins;
