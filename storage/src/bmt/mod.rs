@@ -43,6 +43,7 @@
 
 use alloc::{
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 use batch::Batch;
@@ -98,7 +99,7 @@ impl<H: Hasher> Builder<H> {
 
     /// Adds a leaf to the Binary Merkle Tree.
     ///
-    /// Returns the position that will be hashed with the leaf when building the tree.
+    /// When added, the leaf is hashed with its position.
     ///
     /// # Panics
     ///
@@ -109,8 +110,62 @@ impl<H: Hasher> Builder<H> {
         let position: u32 = self.leaves.len().try_into().expect("too many leaves");
         assert!(position < u32::MAX, "too many leaves");
 
-        self.leaves.push(*leaf);
+        let digest = H::hash(&[&position.to_be_bytes(), leaf.as_ref()]);
+        self.leaves.push(digest);
         position
+    }
+
+    /// Binds the digests to their positions in place. [Self::add] continues
+    /// from the end of the batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than `u32::MAX` digests.
+    pub fn from_digests(mut leaves: Vec<H::Digest>) -> Self {
+        // Check before narrowing any index to the position type.
+        assert!(u32::try_from(leaves.len()).is_ok(), "too many leaves");
+
+        // Reuse the input allocation for the position-bound leaves.
+        if let Some(batch) = Batch::new::<H>(u32::SIZE, leaves.len()) {
+            batch.hash::<H, _>(&mut Vec::new(), &mut leaves, |i, leaf| {
+                ((i as u32).to_be_bytes(), leaf)
+            });
+        } else {
+            for (i, digest) in leaves.iter_mut().enumerate() {
+                *digest = H::hash(&[&(i as u32).to_be_bytes(), digest.as_ref()]);
+            }
+        }
+        Self { leaves }
+    }
+
+    /// Returns the same count-bound root as [Self::build] without retaining proof levels.
+    pub fn build_root(self) -> H::Digest {
+        // Once a level has been hashed, its buffer can hold the next set of parents.
+        //
+        //    current         next
+        //    A B C D E   ->  F G H
+        //    I J         <-  F G H
+        //    I J         ->  H(I, J)
+        let count = self.leaves.len() as u32;
+        let mut current = self.leaves;
+        let mut next = Vec::new();
+        let mut scratch = Vec::new();
+        let groups = Batch::parents::<H>(current.len());
+        while current.len() > 2 {
+            next.clear();
+            next.reserve_exact(current.len().div_ceil(2));
+            batch::parents::<H>(groups.as_ref(), &mut scratch, &current, &mut next);
+            core::mem::swap(&mut current, &mut next);
+        }
+
+        // Finish the last pair directly and bind the original leaf count.
+        let top = match current.as_slice() {
+            [] => H::hash(&[]),
+            [one] => *one,
+            [left, right] => H::hash(&[left.as_ref(), right.as_ref()]),
+            _ => unreachable!(),
+        };
+        H::hash(&[&count.to_be_bytes(), top.as_ref()])
     }
 
     /// Builds the Binary Merkle Tree.
@@ -118,79 +173,7 @@ impl<H: Hasher> Builder<H> {
     /// It is valid to build a tree with no leaves, in which case
     /// just an "empty" node is included (no leaves will be provable).
     pub fn build(self) -> Tree<H::Digest> {
-        let empty = self.leaves.is_empty();
-        let mut levels = Vec::with_capacity(levels_in_tree(self.leaves.len() as u32));
-        let root = self.reduce(Some(&mut levels));
-        Tree {
-            empty,
-            levels: non_empty_vec![@levels],
-            root,
-        }
-    }
-
-    /// Returns the same count-bound root as [Self::build] without retaining proof levels.
-    pub fn build_root(self) -> H::Digest {
-        self.reduce(None)
-    }
-
-    fn reduce(self, mut levels: Option<&mut Vec<NonEmptyVec<H::Digest>>>) -> H::Digest {
-        // Bind each leaf to its position. The empty tree has one unprovable placeholder.
-        let mut current = self.leaves;
-        let count = current.len() as u32;
-        let mut scratch = Vec::new();
-        let positions = Batch::new::<H>(u32::SIZE);
-        if current.is_empty() {
-            current.push(H::hash(&[]));
-        } else if positions.has_layout() {
-            positions.hash::<H, _>(&mut scratch, &mut current, |i, leaf| {
-                ((i as u32).to_be_bytes(), leaf)
-            });
-        } else {
-            for (i, leaf) in current.iter_mut().enumerate() {
-                *leaf = H::hash(&[&(i as u32).to_be_bytes(), leaf.as_ref()]);
-            }
-        }
-
-        // Duplicate the last child of each odd level. A root-only build alternates
-        // between two buffers, reusing the children once their parents are ready.
-        let parents = Batch::new::<H>(H::Digest::EMPTY.as_ref().len());
-        let mut next = Vec::new();
-        while current.len() > 1 {
-            if parents.has_layout() {
-                next.resize(current.len().div_ceil(2), H::Digest::EMPTY);
-                parents.hash::<H, _>(&mut scratch, &mut next, |i, _| {
-                    let left = current[2 * i];
-                    (left, current.get(2 * i + 1).copied().unwrap_or(left))
-                });
-            } else {
-                // Borrow the children directly when the hasher prefers pairs.
-                next.clear();
-                next.reserve(current.len().div_ceil(2));
-                let mut pairs = current
-                    .chunks(2)
-                    .map(|pair| [pair[0].as_ref(), pair.last().unwrap().as_ref()]);
-                while let Some(left) = pairs.next() {
-                    if let Some(right) = pairs.next() {
-                        let (a, b) = H::hash_pair(&left, &right, &Sequential);
-                        next.push(a);
-                        next.push(b);
-                    } else {
-                        next.push(H::hash(&left));
-                    }
-                }
-            }
-            core::mem::swap(&mut current, &mut next);
-            if let Some(levels) = &mut levels {
-                levels.push(non_empty_vec![@core::mem::take(&mut next)]);
-            }
-        }
-
-        // Finalize with the original count, including zero for the empty tree.
-        let root = H::hash(&[&count.to_be_bytes(), current[0].as_ref()]);
-        if let Some(levels) = levels {
-            levels.push(non_empty_vec![@current]);
-        }
-        root
+        Tree::new::<H>(self.leaves)
     }
 }
 
@@ -212,6 +195,46 @@ pub struct Tree<D: Digest> {
 }
 
 impl<D: Digest> Tree<D> {
+    /// Builds a Merkle Tree from a slice of position-hashed leaf digests.
+    fn new<H: Hasher<Digest = D>>(mut leaves: Vec<D>) -> Self {
+        // If no leaves, add an empty node.
+        //
+        // Because this node only includes a position, there is no way a valid proof
+        // can be generated that references it.
+        let mut empty = false;
+        let leaf_count = leaves.len() as u32;
+        if leaves.is_empty() {
+            leaves.push(H::hash(&[]));
+            empty = true;
+        }
+
+        // Create the first level
+        let mut levels = non_empty_vec![non_empty_vec![@leaves]];
+
+        // Construct the tree level-by-level
+        let mut current_level = levels.last();
+        while !current_level.is_singleton() {
+            let mut next_level = Vec::with_capacity(current_level.len().get().div_ceil(2));
+
+            batch::pairs::<H>(current_level, &mut next_level);
+
+            // Add the computed level to the tree
+            levels.push(non_empty_vec![@next_level]);
+            current_level = levels.last();
+        }
+
+        // Compute the finalized root: H(leaf_count || tree_root)
+        // This binds the root to the tree size, preventing malleability attacks.
+        let tree_root = levels.last().first();
+        let root = H::hash(&[&leaf_count.to_be_bytes(), tree_root.as_ref()]);
+
+        Self {
+            empty,
+            levels,
+            root,
+        }
+    }
+
     /// Returns the finalized root of the tree.
     ///
     /// The root incorporates the leaf count via `H(leaf_count || tree_root)`,
@@ -852,42 +875,72 @@ mod tests {
     type Wide = Hinted<4, 3, 80, 64>;
 
     #[test]
-    fn build_batches_and_root_only() {
-        // Nine leaves produce widths 9, 5, 3, 2, 1. The wide groups cover 8 + 4 + 3 slots.
-        for (count, slots, pairs) in [(0, 0, 0), (1, 0, 0), (2, 0, 1), (9, 15, 1)] {
+    fn owned_digests_match_incremental_construction() {
+        // Include inputs on both sides of a full group and each kind of odd edge.
+        for count in [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 19, 32, 33] {
             let leaves: Vec<_> = (0..count)
-                .map(|i: u32| Sha256::hash(&[&i.to_be_bytes()]))
+                .map(|i| Sha256::hash(&[&i.to_be_bytes()]))
                 .collect();
-            let builder = || {
-                let mut builder = Builder::<Wide>::new(leaves.len());
-                for (i, leaf) in leaves.iter().enumerate() {
-                    assert_eq!(builder.add(leaf), i as u32);
-                }
-                builder
-            };
-
-            // Both builds must take the same wide groups and pair tails.
-            HINTED_SLOTS.set(0);
-            HINTED_PAIRS.set(0);
-            let tree = builder().build();
-            assert_eq!(HINTED_SLOTS.replace(0), slots);
-            assert_eq!(HINTED_PAIRS.replace(0), pairs);
-            assert_eq!(builder().build_root(), tree.root());
-            assert_eq!(HINTED_SLOTS.get(), slots);
-            assert_eq!(HINTED_PAIRS.get(), pairs);
-
-            // The scalar verifier independently checks the position, siblings and count.
-            if leaves.is_empty() {
-                let empty = Sha256::hash(&[]);
-                assert_eq!(tree.root(), Sha256::hash(&[&0u32.to_be_bytes(), &empty]));
-                assert!(tree.proof(0).is_err());
+            let mut reference = Builder::<Sha256>::new(0);
+            for leaf in &leaves {
+                reference.add(leaf);
             }
+            let reference = reference.build();
+
+            // The first level reuses the caller's allocation, even without a full group.
+            let input = leaves.clone();
+            let address = input.as_ptr();
+            let builder = Builder::<Wide>::from_digests(input);
+            assert_eq!(builder.leaves.as_ptr(), address);
+            let tree = builder.build();
+            assert_eq!(tree.root(), reference.root());
+            assert_eq!(
+                Builder::<Wide>::from_digests(leaves.clone()).build_root(),
+                reference.root()
+            );
+
+            // Each proof binds the same position, sibling order and original leaf count.
             for (i, leaf) in leaves.iter().enumerate() {
-                tree.proof(i as u32)
-                    .unwrap()
+                let proof = tree.proof(i as u32).unwrap();
+                assert_eq!(proof, reference.proof(i as u32).unwrap());
+                proof
                     .verify_element_inclusion::<Sha256>(i as u32, leaf, &tree.root())
                     .unwrap();
             }
+
+            // Appending a leaf must continue the position sequence.
+            let split = leaves.len() / 2;
+            let mut partial = Builder::<Wide>::from_digests(leaves[..split].to_vec());
+            for (i, leaf) in leaves[split..].iter().enumerate() {
+                assert_eq!(partial.add(leaf), (split + i) as u32);
+            }
+            assert_eq!(partial.build_root(), reference.root());
+        }
+    }
+
+    #[test]
+    fn build_batches_and_root_only() {
+        // Nine leaves fill two groups. The root-only path can also pack the
+        // first four of five parents and reuse its scratch for three more.
+        for (count, build, root_only) in [
+            (0, (0, 0), (0, 0)),
+            (1, (0, 0), (0, 0)),
+            (3, (0, 1), (0, 1)),
+            (4, (4, 1), (4, 1)),
+            (9, (8, 4), (15, 1)),
+        ] {
+            let leaves: Vec<_> = (0..count)
+                .map(|i: u32| Sha256::hash(&[&i.to_be_bytes()]))
+                .collect();
+
+            // Count the wide and paired groups independently on each path.
+            HINTED_SLOTS.set(0);
+            HINTED_PAIRS.set(0);
+            let tree = Builder::<Wide>::from_digests(leaves.clone()).build();
+            assert_eq!((HINTED_SLOTS.replace(0), HINTED_PAIRS.replace(0)), build);
+            let root = Builder::<Wide>::from_digests(leaves).build_root();
+            assert_eq!(root, tree.root());
+            assert_eq!((HINTED_SLOTS.get(), HINTED_PAIRS.get()), root_only);
         }
     }
 

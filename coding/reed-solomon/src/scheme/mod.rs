@@ -32,7 +32,7 @@ pub use shard::{CheckedShard, Shard};
 /// satisfy [Plan::supports].
 ///
 /// Bound the configuration and payload length before use. Encoding and
-/// decoding hold a full codeword in memory. Encoding also retains the proof levels.
+/// decoding hold a full codeword and the Merkle tree in memory.
 pub struct ReedSolomon<H>(PhantomData<H>);
 
 impl<H> Clone for ReedSolomon<H> {
@@ -331,7 +331,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
             );
             builder.add(&digest);
         }
-        if builder.build_root() != *root {
+        if builder.build().root() != *root {
             return Err(Error::Inconsistent);
         }
         data
