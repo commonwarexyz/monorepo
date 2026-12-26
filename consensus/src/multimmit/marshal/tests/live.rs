@@ -219,8 +219,7 @@ pub(crate) fn exercise(input: &[u8]) {
         let size = blocks.iter().map(|b| b.encode_size()).max().unwrap();
         harness.limits.max_block_bytes = NZUsize!(size);
         harness.limits.max_staged_bytes = NZUsize!(size);
-        harness.limits.max_response_bytes = NZUsize!(size * (1 + schedule.index() % 3) + 9);
-        harness.limits.max_fetch_bytes = harness.limits.max_response_bytes;
+        harness.limits.max_fetch_bytes = NZUsize!(size * (1 + schedule.index() % 3));
         harness.limits.max_pending_acks = NZUsize!(1 + schedule.index() % 5);
         harness.limits.max_serving = NZUsize!(1 + schedule.index() % 3);
 

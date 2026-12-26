@@ -25,8 +25,9 @@
 //! Values are read through cloneable [`Reader`]s, off the owner. A position is readable once a
 //! cut covering it started. The log holds a snapshot of every segment whose journal is open and of
 //! the [`HELD_SNAPSHOTS`] closed segments read last, so uptime and history do not grow its open
-//! files. It opens a segment it does not hold through one [`OpenJob`] at a time, and every
-//! [`Reader`] it hands out pins its segment against eviction and reclamation until it is dropped.
+//! files. Looking for a [`Reader`] opens nothing. Whoever needs a segment the log does not hold
+//! starts its [`OpenJob`], one per segment at a time. Every [`Reader`]
+//! pins its segment against eviction and reclamation until it is dropped.
 
 use super::{Buffers, Error, record::DurableRecord};
 use bytes::BufMut;
@@ -229,16 +230,34 @@ impl<E: Context, V: CodecShared> Held<E, V> {
     }
 }
 
-/// How the value at a position can be read.
-pub(crate) enum Access<E: Context, V: CodecShared> {
-    /// Through this reader.
-    Ready(Reader<E, V>),
-    /// Once this job opens the segment and [`Log::finish_open`] installs it.
-    Open(OpenJob<E, V>),
-    /// Once the open already in flight is installed.
-    Opening,
-    /// Not until a cut covers the position.
-    Uncut,
+/// A read of one value that opens the value's segment first when the log does not hold it.
+pub(crate) enum ReadJob<E: Context, V: CodecShared> {
+    Held(Reader<E, V>),
+    Cold(OpenJob<E, V>),
+}
+
+/// A value read from a log, with the segment opened for it, if any, to hand back through
+/// [`Log::finish_open`].
+pub(crate) struct Loaded<E: Context, V: CodecShared> {
+    pub(crate) value: V,
+    pub(crate) opened: Option<Opened<E, V>>,
+}
+
+impl<E: Context, V: CodecShared> ReadJob<E, V> {
+    /// Reads the value at `(offset, size)`.
+    pub(crate) async fn run(self, (offset, size): (u64, u32)) -> Result<Loaded<E, V>, Error> {
+        let (reader, opened) = match self {
+            Self::Held(reader) => (reader, None),
+            Self::Cold(open) => {
+                let opened = open.run().await?;
+                (opened.reader(), Some(opened))
+            }
+        };
+        Ok(Loaded {
+            value: reader.get(offset, size).await?,
+            opened,
+        })
+    }
 }
 
 /// An open of one segment's values the log holds no snapshot of.
@@ -908,30 +927,37 @@ where
         reclaimed.segments
     }
 
-    /// Returns how the value at `position` can be read.
+    /// Returns a reader of the value at `position` when a cut covers it and its segment is held.
+    pub(crate) fn reader(&mut self, position: u64) -> Option<Reader<E, V>> {
+        if position >= self.captured {
+            return None;
+        }
+        let held = self.snapshots.get_mut(&(position / self.capacity))?;
+        self.uses += 1;
+        held.used = self.uses;
+        Some(Reader {
+            snapshot: held.snapshot.clone(),
+            _pin: Arc::clone(&held.pin),
+        })
+    }
+
+    /// Starts opening the segment holding `position`, or returns `None` when it is held or being
+    /// opened, or no cut covers the position yet.
     ///
     /// The position must belong to a retained segment.
-    pub(crate) fn access(&mut self, position: u64) -> Access<E, V> {
-        if position >= self.captured {
-            return Access::Uncut;
-        }
+    pub(crate) fn start_open(&mut self, position: u64) -> Option<OpenJob<E, V>> {
         let segment = self.segment(position);
-        if let Some(held) = self.snapshots.get_mut(&segment) {
-            self.uses += 1;
-            held.used = self.uses;
-            return Access::Ready(Reader {
-                snapshot: held.snapshot.clone(),
-                _pin: Arc::clone(&held.pin),
-            });
+        if position >= self.captured || self.snapshots.contains_key(&segment) {
+            return None;
         }
         debug_assert!(
             !self.open_journals.contains(&segment),
             "cold-opened segment {segment} must not have an open journal"
         );
         if !self.opening.insert(segment) {
-            return Access::Opening;
+            return None;
         }
-        Access::Open(OpenJob {
+        Some(OpenJob {
             segment,
             context: self
                 .context
@@ -939,6 +965,15 @@ where
                 .with_attribute("segment", segment),
             config: self.value_config(segment),
         })
+    }
+
+    /// Starts a read of the value at `position`, or returns `None` while an open in flight or a
+    /// missing cut keeps it from starting.
+    pub(crate) fn start_read(&mut self, position: u64) -> Option<ReadJob<E, V>> {
+        if let Some(reader) = self.reader(position) {
+            return Some(ReadJob::Held(reader));
+        }
+        self.start_open(position).map(ReadJob::Cold)
     }
 
     /// Installs an opened segment's snapshot.
@@ -1159,18 +1194,10 @@ mod tests {
 
     /// Returns a reader of the segment holding `position`, opening it when needed.
     async fn reader(log: &mut TestLog, position: u64) -> Reader<deterministic::Context, u64> {
-        match log.access(position) {
-            Access::Ready(reader) => reader,
-            Access::Open(job) => {
-                let opened = job.run().await.unwrap();
-                log.finish_open(opened);
-                let Access::Ready(reader) = log.access(position) else {
-                    panic!("an opened segment must be readable");
-                };
-                reader
-            }
-            Access::Opening | Access::Uncut => panic!("a cut position must be readable"),
+        if let Some(open) = log.start_open(position) {
+            log.finish_open(open.run().await.unwrap());
         }
+        log.reader(position).unwrap()
     }
 
     async fn read(log: &mut TestLog, position: u64, row: Row) -> u64 {
@@ -1198,7 +1225,7 @@ mod tests {
             assert_eq!(log.durable(), 0);
 
             // Nothing is readable before a cut covers it.
-            assert!(matches!(log.access(6), Access::Uncut));
+            assert!(log.start_read(6).is_none());
 
             // A cut makes every append durable and readable.
             cut(&mut log).await;
@@ -1355,15 +1382,14 @@ mod tests {
 
             // After a reopen, a second read of the closed segment waits on the first one's open.
             let (mut log, rows) = open(&context, 2).await;
-            let Access::Open(job) = log.access(0) else {
-                panic!("a closed segment must open on demand");
-            };
-            assert!(matches!(log.access(1), Access::Opening));
-            log.finish_open(job.run().await.unwrap());
-            let Access::Ready(reader) = log.access(1) else {
-                panic!("an opened segment must be shared");
-            };
+            assert!(log.reader(0).is_none());
+            let first = log.start_read(0).unwrap();
+            assert!(log.start_read(1).is_none());
+            let read = first.run(rows[0].1.value_location()).await.unwrap();
+            assert_eq!(read.value, 0);
+            log.finish_open(read.opened.unwrap());
             let (offset, size) = rows[1].1.value_location();
+            let reader = log.reader(1).unwrap();
             assert_eq!(reader.get(offset, size).await.unwrap(), 1);
         });
     }
@@ -1484,7 +1510,7 @@ mod tests {
 
             // The segments read last stay open.
             let (last, _) = rows[rows.len() - 1];
-            assert!(matches!(log.access(last), Access::Ready(_)));
+            assert!(log.reader(last).is_some());
         });
     }
 

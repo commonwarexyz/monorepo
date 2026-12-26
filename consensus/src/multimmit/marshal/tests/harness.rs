@@ -517,12 +517,16 @@ pub(super) struct Script<C: Fixture = S> {
     pub(super) views: Vec<Certified<C>>,
     /// Tips after each view, the genesis tips first.
     pub(super) tips: Vec<Vec<BlockRef<D>>>,
+    /// The newest history commitment.
+    head: D,
 }
 
 impl<C: Fixture> Script<C> {
     pub(super) fn from_committee(committee: Committee<C>) -> Self {
         let tips = vec![committee.config.genesis().tips().to_vec()];
+        let head = genesis_history::<Sha256>(committee.config.genesis());
         Self {
+            head,
             committee,
             views: Vec::new(),
             tips,
@@ -568,11 +572,7 @@ impl Script {
     pub(super) fn certify(&mut self, counts: [usize; CHAINS]) -> &Certified {
         let view = self.views.len() as u64 + 1;
         let bases = self.tips.last().unwrap().clone();
-        let parent = match self.views.last() {
-            Some(previous) => previous.history.commitment::<Sha256>(),
-            None => genesis_history::<Sha256>(self.committee.config.genesis()),
-        };
-        let history = Arc::new(TipRecord::at_tips(parent, bases.clone()).unwrap());
+        let history = self.extend();
         let certified = certify(
             &self.committee,
             view,
@@ -584,6 +584,14 @@ impl Script {
         self.tips.push(certified.tips(&bases));
         self.views.push(certified);
         self.views.last().unwrap()
+    }
+
+    /// Adds one empty record to the history, as a leader finalized without an L-QC does.
+    pub(super) fn extend(&mut self) -> Arc<TipRecord<D>> {
+        let tips = self.tips.last().unwrap().clone();
+        let record = Arc::new(TipRecord::at_tips(self.head, tips).unwrap());
+        self.head = record.commitment::<Sha256>();
+        record
     }
 
     /// Returns view `view`'s leader certified again by votes supporting only `positions` of
@@ -986,6 +994,15 @@ impl<C: Fixture> Harness<C> {
     #[cfg(test)]
     pub(super) fn order_without_payments(&mut self, index: usize) {
         self.ordinary[index] = true;
+    }
+
+    /// Returns the request a node with the current limits makes for the missing record `before`.
+    #[cfg(test)]
+    pub(super) fn walk(&self, before: D) -> Key<D> {
+        Key::Records {
+            before,
+            len: self.limits.max_walk::<D>(self.script.committee.codec()),
+        }
     }
 
     /// Makes node `index` corrupt every response it serves from its next start.

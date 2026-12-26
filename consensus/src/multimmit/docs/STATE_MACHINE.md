@@ -528,7 +528,13 @@ record's tip.
 
 When a proof lacks a connection to stored history, fetch records backward from the commitment
 in the L-QC. Each record authenticates its parent. During a gap in consensus reports, Marshal
-can ask peers for a proof after its delivered history.
+can ask peers for a proof after its delivered history. Only a proof that moves the order answers
+that request. A stale one costs its sender nothing and leaves the request open.
+
+Nodes choose their own response limit, and a server cannot know the requester's. A request
+therefore names no more blocks or records than fit the requester's limit at their largest
+encoding, count included. The limit must cover one proof, which cannot be split. A longer value
+is invalid whatever it answers.
 
 For a missing block, check the broadcast buffer before fetching a parent-linked range. Share
 requests with the same key or range head. Each buffer probe reserves space for a maximum-size
@@ -537,16 +543,20 @@ received bodies until the append finishes. Ordering, floor installation, and wai
 keep demand active. Marshal repeats unanswered requests after five seconds.
 
 Custody, subscriptions, block lookups, and certificate lookups each limit distinct targets and
-duplicate replies separately. A full allowance returns `Busy`. While delivery is idle, an
-explicit block fetch can borrow the last credit. Ordering or floor installation can reclaim it
-without dropping the caller. Placement hints leave room for one maximum-size block. Proof and
-history requests need no block credit. A local subscription can use custody or the broadcast
-buffer without starting a peer fetch.
+duplicate replies separately. A full allowance returns `Busy`. A local subscription can use
+custody or the broadcast buffer without starting a peer fetch.
+
+Peers never answer requests for blocks they pruned, so the fetch budget belongs to whoever can
+still use it. A floor installation takes budget back from the order, the order from callers of
+the mailbox, and a caller from placement hints. The loser keeps its demand and asks again once
+there is room. An applied floor withdraws everything the old order asked for. Proof and history
+requests need no block credit.
 
 The owner's event loop favors local inputs. Each iteration also serves up to eight peer
 responses and eight requests before driving the machines. A request for data in a segment
-that is opening, or in rows awaiting a durable cut, can wait within the serving limit.
-Storage progress wakes it.
+that is opening, or in rows awaiting a durable cut, can wait within the serving limit. Any
+storage progress wakes it, including an open that a local read started. An open that peers caused
+counts against the same limit until it completes, even if every request for it has gone.
 
 #### Floors and pruning
 

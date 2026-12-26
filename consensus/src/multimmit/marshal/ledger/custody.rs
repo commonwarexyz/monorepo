@@ -4,7 +4,7 @@
 //! cut covers it. A subscription resolves when the exact block is held durably. The broadcast
 //! buffer can supply it, but a subscription never starts a peer fetch.
 
-use super::{Error, Event, Fatal, Ledger, PartKey, Probe};
+use super::{Error, Event, Fatal, Ledger, PartKey, requests::Owner};
 use crate::{
     Reporter,
     multimmit::{
@@ -215,7 +215,7 @@ where
                 let buffer = self.buffer.clone();
                 self.jobs.push(async move {
                     let found = buffer.get(block.digest()).await;
-                    Event::Buffered(block, None, found.map(|body| body.inner_shared()))
+                    Event::Buffered(block, found.map(|body| body.inner_shared()))
                 });
                 continue;
             }
@@ -227,7 +227,7 @@ where
                 select! {
                     found = receiver => found.map_or_else(
                         |_| Event::BufferClosed,
-                        |body| Event::Buffered(block, None, Some(body.inner_shared())),
+                        |body| Event::Buffered(block, Some(body.inner_shared())),
                     ),
                     _ = canceled => Event::Canceled,
                 }
@@ -295,29 +295,24 @@ where
 
     /// Answers public lookups and certificate requests from memory, storage, or peers.
     ///
-    /// Block fetches use only the fetch budget left after delivery and floor recovery have
-    /// scheduled their work. A public fetch is canceled once no caller waits for it.
+    /// A fetch is canceled once no caller waits for it.
     fn drive_lookups(&mut self) {
-        let mut canceled = Vec::new();
-        for key in &self.public_fetches {
-            let needed = match key {
+        let unneeded = self
+            .asked
+            .owned_by(Owner::Caller)
+            .filter(|key| match key {
                 Key::Blocks { head, .. } => {
-                    self.waiting.contains_key(head) && !self.blocks.known(*head)
+                    !self.waiting.contains_key(head) || self.blocks.known(*head)
                 }
                 Key::Lqc { id } => {
-                    self.certificate_waiters.contains_key(id) && !self.lqcs.contains_key(id)
+                    !self.certificate_waiters.contains_key(id) || self.lqcs.contains_key(id)
                 }
-                _ => unreachable!("a public fetch must request a block or an L-QC"),
-            };
-            if !needed {
-                canceled.push(*key);
-            }
-        }
-        for key in canceled {
+                _ => unreachable!("a caller must request a block or an L-QC"),
+            })
+            .collect::<Vec<_>>();
+        for key in unneeded {
             self.cancel_request(key);
         }
-        let reserve = self.limits.max_block_bytes.get() as u64;
-        let available = self.admits(reserve);
         let ready = self
             .waiting
             .keys()
@@ -326,22 +321,26 @@ where
                 if self.blocks.index().get(*block).is_some() {
                     !self.reading_bodies.contains(block)
                 } else {
-                    available && !self.asked.requests_head(block) && !self.buffering.contains(block)
+                    !self.buffering.contains_key(block)
                 }
             })
             .collect::<Vec<_>>();
+        let mut room = true;
         for block in ready {
             if self.blocks.index().get(block).is_some() {
                 if self.reading_bodies.len() < self.limits.mailbox_size.get() {
                     self.read_body(block);
                 }
-            } else if self.admits(reserve) {
-                let key = Key::Blocks {
-                    head: block,
-                    len: NonZeroU16::MIN,
-                };
-                self.public_fetches.insert(key);
-                self.issue(key, reserve);
+            } else if !self.asked.claim(&block, Owner::Caller) && room {
+                room = self.make_room(Owner::Caller);
+                if room {
+                    let key = Key::Blocks {
+                        head: block,
+                        len: NonZeroU16::MIN,
+                    };
+                    let reserve = self.limits.max_block_bytes.get() as u64;
+                    self.issue(key, reserve, Owner::Caller);
+                }
             }
         }
         let ready = self
@@ -364,8 +363,7 @@ where
                 }
             } else {
                 let key = Key::Lqc { id };
-                self.public_fetches.insert(key);
-                self.issue(key, 0);
+                self.issue(key, 0, Owner::Caller);
             }
         }
     }
@@ -399,12 +397,8 @@ where
         self.waiting
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribing.retain(|block, _| index.admits(*block));
-        self.public_fetches
-            .retain(|key| !matches!(key, Key::Blocks { head, .. } if !index.admits(*head)));
-        let canceled = self.asked.prune_blocks(|block| index.admits(block));
-        if !canceled.is_empty() {
-            let _ = self.resolver.retain(move |key, _| !canceled.contains(key));
-        }
+        let canceled = self.asked.retire_blocks(|block, _| index.admits(block));
+        self.cancel_requests(canceled);
     }
 
     /// Resolves custody tokens and subscriptions whose blocks are durable, and answers
@@ -463,36 +457,42 @@ where
         self.drive_lookups();
     }
 
-    /// Takes the result of a broadcast-buffer read.
-    ///
-    /// With a `probe`, a found block is queued for the order, and a miss fetches the block and
-    /// its ancestors from peers. Without one, a found block answers a subscription and is staged
-    /// once staging has room for it.
+    /// Takes the result of a broadcast lookup for a wanted block, which a miss fetches with its
+    /// ancestors from peers.
     ///
     /// The buffer keeps the first copy of a digest, whatever epoch and chain it is labelled with,
-    /// so every copy is relabelled here before anything reads it.
+    /// so here and in [`Self::on_buffered`] every copy is relabelled before anything reads it.
+    pub(super) fn on_probed(
+        &mut self,
+        block: BlockRef<H::Digest>,
+        found: Option<Arc<TransactionBlock<H, B>>>,
+    ) {
+        // A finished install withdraws the lookups made before it.
+        let Some(probe) = self.buffering.remove(&block) else {
+            return;
+        };
+        if !self.blocks.index().admits(block) || self.blocks.known(block) {
+            return;
+        }
+        let epoch = self.blocks.index().epoch();
+        let found = found
+            .and_then(|body| body.labelled(epoch, block))
+            .filter(|body| body.encode_size() <= self.limits.max_block_bytes.get());
+        if let Some(body) = found {
+            self.metrics.buffered_blocks.inc();
+            self.insert_block(Stream::Bulk, body);
+        } else {
+            self.fetch_range(block, probe);
+        }
+    }
+
+    /// Takes the result of a broadcast subscription. A found block answers subscribers and is
+    /// staged once staging has room for it.
     pub(super) fn on_buffered(
         &mut self,
         block: BlockRef<H::Digest>,
-        probe: Option<Probe>,
         found: Option<Arc<TransactionBlock<H, B>>>,
     ) {
-        let epoch = self.blocks.index().epoch();
-        if let Some(probe) = probe {
-            let found = found.and_then(|body| body.labelled(epoch, block));
-            self.buffering.remove(&block);
-            if self.blocks.index().admits(block) && !self.blocks.known(block) {
-                if let Some(body) =
-                    found.filter(|body| body.encode_size() <= self.limits.max_block_bytes.get())
-                {
-                    self.metrics.buffered_blocks.inc();
-                    self.insert_block(Stream::Bulk, body);
-                } else {
-                    self.fetch_range(block, probe);
-                }
-            }
-            return;
-        }
         if self.subscribing.remove(&block).is_none() || self.blocks.known(block) {
             return;
         }
@@ -500,7 +500,7 @@ where
             // The buffer evicted the body while staging was full. The next drive listens again.
             return;
         };
-        let Some(body) = body.labelled(epoch, block) else {
+        let Some(body) = body.labelled(self.blocks.index().epoch(), block) else {
             for reply in self.subscribers.remove(&block) {
                 let _ = reply.send(Err(Error::Rejected(
                     "the broadcast block does not match the requested reference",

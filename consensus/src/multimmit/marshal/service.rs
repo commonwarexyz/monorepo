@@ -166,7 +166,7 @@ where
     B: Body<H>,
     P: Array,
 {
-    config.validate()?;
+    config.validate::<S>()?;
     let Config {
         protocol,
         partition_prefix: prefix,
