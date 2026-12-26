@@ -339,12 +339,14 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
         mut permute: impl FnMut(&mut [S::U64; WORDS], &mut [u64; WORDS]),
     ) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
-            // Use the single-state permutation for either domain's last message.
-            if let [input] = inputs {
+            // The single-message SHA3 path uses the FIPS 202 suffix.
+            if let [input] = inputs
+                && self.suffix == SHA3_SUFFIX
+            {
                 let mut state = Shake::<RATE>::new();
                 state.absorb(simd, input.as_ref());
                 state.digest(
-                    self.suffix,
+                    SHA3_SUFFIX,
                     &mut out[0],
                     #[inline(always)]
                     |a| simd.execute(Permute(a)),
@@ -359,6 +361,23 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
             }
             let active = &mut sources[..inputs.len()];
             let len = active[0].len();
+
+            // Keep a full vector pair in lanes across blocks, including a pair
+            // left over after the Armv9 groups of three.
+            if S::U64_LANES == 2
+                && let [a, b] = active
+                && a.len() == b.len()
+            {
+                equal::<S, 2>(
+                    simd,
+                    &[*a, *b],
+                    out,
+                    self.suffix,
+                    #[inline(always)]
+                    |columns, _| permute_many(simd, columns),
+                );
+                continue;
+            }
             if width == N && active.len() > 2 && active.iter().all(|s| s.len() == len) {
                 let first = sources[0];
                 sources[inputs.len()..].fill(first);
@@ -366,7 +385,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
                 continue;
             }
 
-            // Keep separate states for pairs and messages that finish at different times.
+            // Unequal lengths and short groups on wider backends use separate states.
             let mut states = [const { Shake::<RATE>::new() }; N];
             let states = &mut states[..inputs.len()];
             let sources = active;
