@@ -104,9 +104,7 @@ fn fuzz(input: FuzzInput) {
                 return;
             }
             let rational = BigRational::from_frac_u64(numerator as u64, denominator as u64);
-            // Limit binary_digits to prevent OOM in BigInt operations
-            let binary_digits = (binary_digits as usize) % 16;
-            let _ = rational.log2_ceil(binary_digits);
+            let _ = rational.log2_ceil(binary_digits as usize);
         }
     }
 }
