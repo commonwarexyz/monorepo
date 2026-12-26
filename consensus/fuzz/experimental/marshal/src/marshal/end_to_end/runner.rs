@@ -26,7 +26,10 @@
 //!   saturated node is excluded, and an empty checked set is counted and
 //!   reported as unmeasured. A run that `Liveness` leaves safety-only (a
 //!   faulty application, a forged height or a forged workload operation) gets
-//!   no verdict: the window closes silently and the run checks safety only.
+//!   no verdict: its window lasts at most [`progress::SAFETY_TAIL_WINDOW`],
+//!   closes silently, and the run checks safety only.
+//!
+//! [`progress::run_three_phase`] runs these phases ([`DisrupterDriver`]).
 //!
 //! Safety invariants then assert in-order delivery and cross-node agreement.
 //!
@@ -138,7 +141,9 @@ use commonware_consensus_fuzz_core::{
     journaled_votes, journaled_votes_with_digest,
     mode_liveness::ModeLivenessInput,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
-    progress::{self, HealMode, Phase, TargetPolicy},
+    progress::{
+        self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, TargetPolicy,
+    },
     reach,
     simplex::Simplex,
     sizes, slow, start_disrupter_with_epoch, state_bounds,
@@ -421,11 +426,10 @@ fn post_gst_measurement(nodes: &[usize], baselines: &[u64], required: u64) -> Po
     ))
 }
 
-/// Counts and reports a checked wait that measured nothing, as every honest
-/// node in `saturated` (with its height) is at the epoch ceiling.
-pub(super) fn report_unmeasured(saturated: &[(usize, u64)]) {
+/// Counts and reports a checked post-GST plan that measures nothing, as every
+/// honest node in `saturated` (with its height) is at the epoch ceiling.
+fn report_saturated(saturated: &[(usize, u64)]) {
     reach::record(POST_GST_UNMEASURED_SATURATED);
-    reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
     if cfg!(not(fuzzing)) || std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
             "marshal liveness: outcome=unmeasured reason=saturated \
@@ -434,113 +438,151 @@ pub(super) fn report_unmeasured(saturated: &[(usize, u64)]) {
     }
 }
 
-/// Shared pre-GST / GST / post-GST liveness window, used by both the standard
-/// and coding liveness runners. A post-GST window that closes short is a
-/// failure only under `Liveness::Checked`.
+/// Counts and reports a checked wait that measured nothing, as every honest
+/// node in `saturated` (with its height) is at the epoch ceiling
+/// ([`report_saturated`]), and records the run's liveness as unmeasured.
+pub(super) fn report_unmeasured(saturated: &[(usize, u64)]) {
+    report_saturated(saturated);
+    reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
+}
+
+/// The [`progress::ThreePhaseDriver`] of the standard and coding disrupter
+/// runners: the pre-GST / GST / post-GST liveness window of
+/// [`progress::run_three_phase`]. A post-GST window that closes short is a
+/// failure only under `Liveness::Checked`; a `Liveness::SafetyOnly` run waits
+/// at most [`progress::SAFETY_TAIL_WINDOW`] after its heal.
 ///
-/// Without a fixed GST, phase 1 lasts [`FAULT_PHASE`] from now and ends early
-/// once every honest node reached `required`. A crash or safety-only slow run
-/// holds to its fixed GST. A checked slow run without a crash can end at the
-/// headroom trigger. Every run that enters phase 2 heals before it reads its
+/// Without a fixed GST, phase 1 lasts [`FAULT_PHASE`] from its start and ends
+/// early once every honest node reached `required`. A crash or safety-only slow
+/// run holds to its fixed GST. A checked slow run without a crash can end at
+/// the headroom trigger. Every run that enters phase 2 heals before it reads its
 /// baselines; checked runs measure only nodes still below the epoch boundary.
-#[allow(clippy::too_many_arguments)]
-async fn run_liveness_phases<BL, KEY>(
-    context: &deterministic::Context,
-    oracle: &commonware_p2p::simulated::Oracle<KEY, deterministic::Context>,
-    participants: &[KEY],
-    honest_apps: &[(usize, Application<BL>)],
+/// The run ends with `finish`, its end-of-run checks over the honest
+/// applications.
+struct DisrupterDriver<'a, BL: Block, KEY: commonware_utils::Array, F> {
+    /// The participants, in index order.
+    participants: &'a [KEY],
+    /// The honest nodes' applications, by participant index.
+    honest_apps: Vec<(usize, Application<BL>)>,
+    /// The height every honest node must reach.
     required: u64,
+    /// Whether the run checks liveness.
     liveness: Liveness,
+    /// How phase 1 ends.
     fault_phase: FaultPhase,
+    /// The post-GST window of a checked run.
     window: Duration,
-    on_stall: Option<StallReport<'_>>,
-    stack: &str,
-) where
+    /// Reports a post-GST stall before its failure message is built.
+    on_stall: Option<StallReport<'a>>,
+    /// The ledger poison whose retry check runs once the gate is done.
+    ledger: Option<&'a CertificatePoison<KEY>>,
+    /// The run's stack label.
+    stack: &'a str,
+    /// The end-of-run checks.
+    finish: F,
+}
+
+impl<BL, KEY, F, T> progress::ThreePhaseDriver for DisrupterDriver<'_, BL, KEY, F>
+where
     BL: Block,
     KEY: commonware_utils::Array,
+    F: AsyncFnOnce(Vec<(usize, Application<BL>)>) -> T,
 {
-    if liveness == Liveness::SafetyOnly {
-        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
-    }
-    // Phase 1: hold the pre-GST network fault until the selected target,
-    // headroom trigger or GST. The root future polls progress directly so
-    // timed-out phase-1 watchers do not keep running into the post-GST phase.
-    let phase1_targets: Vec<(usize, u64)> = honest_apps
-        .iter()
-        .map(|(idx, _)| (*idx, required))
-        .collect();
-    let phase1_early_complete = match fault_phase {
-        FaultPhase::UntilTargets => {
-            wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await
-        }
-        FaultPhase::UntilGst { gst, headroom } => {
-            if headroom {
-                let highest = || {
-                    honest_apps
-                        .iter()
-                        .map(|(_, app)| highest_delivered(app))
-                        .max()
-                        .unwrap_or(0)
-                };
-                if wait_for_headroom(context, gst, highest).await == FaultPhaseEnd::Headroom {
-                    reach::record(POST_GST_HEADROOM_HEAL);
-                    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
-                        eprintln!(
-                            "marshal liveness: outcome=headroom trigger={HEADROOM_TRIGGER} \
-                             ceiling={MAX_REQUIRED}"
-                        );
-                    }
-                }
-            } else {
-                context.sleep_until(gst).await;
-            }
-            false
-        }
-    };
-    // Phase 1 ends: the slow verification stops before the heal and before
-    // the clogs release what they hold.
-    hetero::lift();
-    // A temporary channel cut heals before anything held is released.
-    channel_cut::heal_temporary::<KEY>();
-    if phase1_early_complete {
-        if liveness == Liveness::Checked {
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-        }
-        clog::release_all().await;
+    type Key = KEY;
+    type EndResult = T;
+
+    fn mode(&self) -> HealMode {
+        heal_mode(self.liveness)
     }
 
-    if !phase1_early_complete {
+    fn baseline(&self) -> BaselineTopology {
+        BaselineTopology::full_mesh(self.participants.len(), &LINK)
+    }
+
+    fn failure_prefix(&self, _healed: bool) -> &'static str {
+        NO_POST_GST_PROGRESS
+    }
+
+    async fn run_fault_phase(&mut self, context: &deterministic::Context) -> FaultPhaseOutcome {
+        // Phase 1: hold the pre-GST network fault until the selected target,
+        // headroom trigger or GST. The root future polls progress directly so
+        // timed-out phase-1 watchers do not keep running into the post-GST
+        // phase.
+        let honest_apps = &self.honest_apps;
+        let phase1_targets: Vec<(usize, u64)> = honest_apps
+            .iter()
+            .map(|(idx, _)| (*idx, self.required))
+            .collect();
+        let phase1_early_complete = match self.fault_phase {
+            FaultPhase::UntilTargets => {
+                wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await
+            }
+            FaultPhase::UntilGst { gst, headroom } => {
+                if headroom {
+                    let highest = || {
+                        honest_apps
+                            .iter()
+                            .map(|(_, app)| highest_delivered(app))
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    if wait_for_headroom(context, gst, highest).await == FaultPhaseEnd::Headroom {
+                        reach::record(POST_GST_HEADROOM_HEAL);
+                        if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+                            eprintln!(
+                                "marshal liveness: outcome=headroom trigger={HEADROOM_TRIGGER} \
+                                 ceiling={MAX_REQUIRED}"
+                            );
+                        }
+                    }
+                } else {
+                    context.sleep_until(gst).await;
+                }
+                false
+            }
+        };
+        // Phase 1 ends: the slow verification stops before the heal and before
+        // the clogs release what they hold.
+        hetero::lift();
+        // A temporary channel cut heals before anything held is released.
+        channel_cut::heal_temporary::<KEY>();
         // GST heals the network topology and ends the slow links. A run that
         // checks progress gives every pair the loss-free `LINK`, a degraded edge
-        // included: post-GST progress is promised only when no honest message is
-        // dropped. A safety-only run gives each pair its underlying link back, so
-        // its safety is still checked over a lossy link after GST. The byzantine
-        // `Disrupter` stays active (its process faults are not gated by GST).
-        let mode = if liveness == Liveness::SafetyOnly {
-            HealMode::SafetyOnly
+        // included: post-GST progress is promised only when no honest message
+        // is dropped. A safety-only run gives each pair its underlying link
+        // back, so its safety is still checked over a lossy link after GST. The
+        // byzantine `Disrupter` stays active (its process faults are not gated
+        // by GST).
+        if phase1_early_complete {
+            FaultPhaseOutcome::CompletedBeforeGst
         } else {
-            HealMode::Progress
-        };
-        let baseline = BaselineTopology::full_mesh(participants.len(), &LINK);
-        progress::heal(oracle, participants, &baseline, mode).await;
+            FaultPhaseOutcome::Heal
+        }
+    }
 
+    async fn plan_post_gst(
+        &mut self,
+        _context: &deterministic::Context,
+        _healed_at: Option<SystemTime>,
+    ) -> PostGstPlan {
         // Read baselines after the heal. A checked run leaves a saturated node
         // out of the measured set and reports an empty set as unmeasured.
-        let (nodes, baselines): (Vec<usize>, Vec<u64>) = honest_apps
+        let (nodes, baselines): (Vec<usize>, Vec<u64>) = self
+            .honest_apps
             .iter()
             .map(|(idx, app)| (*idx, highest_delivered(app)))
             .unzip();
         #[allow(unused_mut, reason = "a test seam raises targets")]
-        let mut watches = match liveness {
-            Liveness::Checked if required <= MAX_REQUIRED => {
-                match post_gst_measurement(&nodes, &baselines, required) {
+        let mut watches = match self.liveness {
+            Liveness::Checked if self.required <= MAX_REQUIRED => {
+                match post_gst_measurement(&nodes, &baselines, self.required) {
                     PostGstMeasurement::Measured(watches) => {
                         reach::record(POST_GST_MEASURED);
                         watches
                     }
                     PostGstMeasurement::Unmeasured { saturated } => {
-                        report_unmeasured(&saturated);
-                        return;
+                        report_saturated(&saturated);
+                        return PostGstPlan::Unmeasured;
                     }
                 }
             }
@@ -550,50 +592,78 @@ async fn run_liveness_phases<BL, KEY>(
                 &nodes,
                 &baselines,
                 TargetPolicy::AdvanceAtLeast {
-                    required,
+                    required: self.required,
                     cap: Some(MAX_REQUIRED),
                 },
             ),
         };
         #[cfg(test)]
         seams::raise_phase2_targets(&mut watches);
+        PostGstPlan::Wait {
+            watches,
+            progress_window: self.window,
+            safety_tail: progress::SAFETY_TAIL_WINDOW,
+        }
+    }
 
+    async fn wait_gate(
+        &mut self,
+        context: &deterministic::Context,
+        phase: &Phase<'_>,
+        watches: &[progress::Watch],
+    ) -> bool {
         // Phase 2: each measured honest marshal must reach its target within
-        // the post-GST `window`.
-        let phase = Phase {
-            failure: NO_POST_GST_PROGRESS,
-            name: "post-gst",
-            since: context.current(),
-            window,
-            mode,
-        };
-        let phase2_targets: Vec<(usize, u64)> = watches
+        // the post-GST window.
+        let targets: Vec<(usize, u64)> = watches
             .iter()
             .map(|watch| (watch.node, watch.target))
             .collect();
-        let phase2_complete = wait_for_targets(context, honest_apps, &phase2_targets, window).await;
-        progress::conclude(
-            &phase,
-            &watches,
-            phase2_complete,
-            |node| delivered(honest_apps, node),
-            |stall| {
-                if let Some(on_stall) = on_stall {
-                    on_stall(&stall.missed, &stall.nodes);
-                }
-                #[cfg(test)]
-                seams::push(seams::Event::StallPanic);
-                Some(super::twins::stack::stall_state(
-                    context,
-                    honest_apps,
-                    |node| state_bounds::Node::public_key(&participants[node]),
-                    stack,
-                ))
-            },
-        );
-        if liveness == Liveness::Checked {
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        wait_for_targets(context, &self.honest_apps, &targets, phase.window).await
+    }
+
+    async fn current_progress(&mut self, node: usize) -> u64 {
+        delivered(&self.honest_apps, node)
+    }
+
+    fn on_stall(
+        &mut self,
+        context: &deterministic::Context,
+        stall: &progress::Stall<'_>,
+    ) -> Option<String> {
+        if let Some(on_stall) = self.on_stall {
+            on_stall(&stall.missed, &stall.nodes);
         }
+        #[cfg(test)]
+        seams::push(seams::Event::StallPanic);
+        Some(super::twins::stack::stall_state(
+            context,
+            &self.honest_apps,
+            |node| state_bounds::Node::public_key(&self.participants[node]),
+            self.stack,
+        ))
+    }
+
+    async fn after_gate(
+        &mut self,
+        context: &deterministic::Context,
+        _phase: Option<&Phase<'_>>,
+        _outcome: PipelineOutcome,
+    ) {
+        if let Some(ledger) = self.ledger {
+            evaluate_retry(ledger, context);
+        }
+    }
+
+    async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
+        (self.finish)(self.honest_apps).await
+    }
+}
+
+/// The heal mode of a run whose liveness is `liveness`.
+pub(super) const fn heal_mode(liveness: Liveness) -> HealMode {
+    match liveness {
+        Liveness::Checked => HealMode::Progress,
+        Liveness::SafetyOnly => HealMode::SafetyOnly,
     }
 }
 
@@ -1607,6 +1677,37 @@ where
                 .await;
         }
 
+        // The end-of-run checks of every branch below.
+        let finish = async |honest_apps: HonestApps<P>| {
+            #[cfg(test)]
+            seams::push(seams::Event::CheckAllBlocks);
+
+            workload.check_end();
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            // Inline verifies under the consensus context, never the one a delivered
+            // block embeds, so only Deferred's deliveries answer for the
+            // application's verdict on the embedded context.
+            invariants::check_all_blocks(
+                &honest_apps,
+                genesis_commitment,
+                commonware_consensus::types::Height::zero(),
+                &restarts,
+                &|context| {
+                    marshal == MarshalChoice::Deferred
+                        && rejects(application_choice, faulty_config, context)
+                },
+                None,
+            );
+            invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            let state = context.auditor().state();
+            check_ingress(
+                &context,
+                "public_key",
+                &honest_keys::<P>(&participants, &honest_apps),
+                channel_cut::end_sample(),
+            );
+            (state, context.current().epoch(), honest_apps)
+        };
         if let Some(runner) = runner.as_mut() {
             // A continuation checks safety only and never waits for progress.
             let actor = match broadcast_fault {
@@ -1634,6 +1735,7 @@ where
                 attacked.as_deref(),
             )
             .await;
+            finish(honest_apps).await
         } else if let Some(controller) = gray.as_mut() {
             gray::phases(
                 &context,
@@ -1645,6 +1747,7 @@ where
                 &stack_label,
             )
             .await;
+            finish(honest_apps).await
         } else if !rollback {
             let on_stall = |missed: &[usize], diag: &str| {
                 if let Some(ledger) = ledger.as_ref() {
@@ -1658,51 +1761,22 @@ where
                     invariants::check_certificate_backfill_retry(poison, diag);
                 }
             };
-            run_liveness_phases(
-                &context,
-                &oracle,
-                &participants,
-                &honest_apps,
+            let driver = DisrupterDriver {
+                participants: &participants,
+                honest_apps,
                 required,
                 liveness,
                 fault_phase,
                 window,
-                Some(&on_stall),
-                &stack_label,
-            )
-            .await;
-            if let Some(ledger) = ledger.as_ref() {
-                evaluate_retry(ledger, &context);
-            }
+                on_stall: Some(&on_stall),
+                ledger: ledger.as_ref(),
+                stack: &stack_label,
+                finish,
+            };
+            progress::run_three_phase(&context, &oracle, &participants, driver).await
+        } else {
+            finish(honest_apps).await
         }
-        #[cfg(test)]
-        seams::push(seams::Event::CheckAllBlocks);
-
-        workload.check_end();
-        reach::record(reach::labels::oracle::SAFETY_MEASURED);
-        // Inline verifies under the consensus context, never the one a delivered
-        // block embeds, so only Deferred's deliveries answer for the
-        // application's verdict on the embedded context.
-        invariants::check_all_blocks(
-            &honest_apps,
-            genesis_commitment,
-            commonware_consensus::types::Height::zero(),
-            &restarts,
-            &|context| {
-                marshal == MarshalChoice::Deferred
-                    && rejects(application_choice, faulty_config, context)
-            },
-            None,
-        );
-        invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
-        let state = context.auditor().state();
-        check_ingress(
-            &context,
-            "public_key",
-            &honest_keys::<P>(&participants, &honest_apps),
-            channel_cut::end_sample(),
-        );
-        (state, context.current().epoch(), honest_apps)
     })
 }
 
@@ -2938,6 +3012,68 @@ where
                 .await;
         }
 
+        // The end-of-run checks of every branch below.
+        let finish = async |honest_apps: Vec<(usize, Application<CodingB<P>>)>| {
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            invariants::check_all_blocks(
+                &honest_apps,
+                genesis_digest,
+                commonware_consensus::types::Height::zero(),
+                &restarts,
+                &|_| false,
+                None,
+            );
+            invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            let mut blocked = Vec::new();
+            if claims_rng.is_some() {
+                let pairs = oracle.blocked().await.expect("network is running");
+                coding_disrupter::check_no_honest_blocked(&pairs, &participants);
+                let index = |key: &PublicKeyOf<P>| participants.iter().position(|k| k == key);
+                blocked = pairs
+                    .iter()
+                    .map(|(blocker, peer)| (index(blocker), index(peer)))
+                    .collect();
+                for (idx, app) in &honest_apps {
+                    for (_, digest) in app.delivered() {
+                        coding_disrupter::check_not_embedded(*idx, digest);
+                    }
+                }
+            }
+            // A metrics read is an auditor event, so the cache checks run after the
+            // last read of the run's state.
+            let state = context.auditor().state();
+            let (bursts, accepted) = coding_disrupter::burst_stats();
+            if cfg!(debug_assertions) {
+                eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
+            }
+            let end = context.current().epoch();
+            // Under a persistent channel cut that can keep every shard from
+            // every honest engine (`channel_cut::may_starve_ingress`), RD-1 needs
+            // no sample at the end.
+            let no_dropped_shards: fn(&str) = if channel_cut::may_starve_ingress() {
+                coding_disrupter::check_no_dropped_shards_so_far
+            } else {
+                coding_disrupter::check_no_dropped_shards
+            };
+            check_shard_engines(&context, honest, no_dropped_shards);
+
+            let log = leader_log.lock().clone();
+            let installed = held.lock().installed();
+            for engine in &installed {
+                check_eviction::<P>(&context, engine, &log).await;
+            }
+
+            CodingRun {
+                state,
+                end,
+                delivered: honest_apps
+                    .iter()
+                    .map(|(idx, app)| (*idx, app.delivered()))
+                    .collect(),
+                blocked,
+                records: coding_disrupter::records(),
+            }
+        };
         if let Some(runner) = runner.as_mut() {
             // A continuation checks safety only and never waits for progress.
             let actor = if poison {
@@ -2958,6 +3094,7 @@ where
             )
             .await;
             trusted::fixed_window(runner, &context, &oracle, &participants, None).await;
+            finish(honest_apps).await
         } else if let Some(controller) = gray.as_mut() {
             gray::phases(
                 &context,
@@ -2969,80 +3106,23 @@ where
                 &stack_label,
             )
             .await;
+            finish(honest_apps).await
         } else if !rollback {
-            run_liveness_phases(
-                &context,
-                &oracle,
-                &participants,
-                &honest_apps,
+            let driver = DisrupterDriver {
+                participants: &participants,
+                honest_apps,
                 required,
                 liveness,
                 fault_phase,
                 window,
-                None,
-                &stack_label,
-            )
-            .await;
-        }
-
-        reach::record(reach::labels::oracle::SAFETY_MEASURED);
-        invariants::check_all_blocks(
-            &honest_apps,
-            genesis_digest,
-            commonware_consensus::types::Height::zero(),
-            &restarts,
-            &|_| false,
-            None,
-        );
-        invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
-        let mut blocked = Vec::new();
-        if claims_rng.is_some() {
-            let pairs = oracle.blocked().await.expect("network is running");
-            coding_disrupter::check_no_honest_blocked(&pairs, &participants);
-            let index = |key: &PublicKeyOf<P>| participants.iter().position(|k| k == key);
-            blocked = pairs
-                .iter()
-                .map(|(blocker, peer)| (index(blocker), index(peer)))
-                .collect();
-            for (idx, app) in &honest_apps {
-                for (_, digest) in app.delivered() {
-                    coding_disrupter::check_not_embedded(*idx, digest);
-                }
-            }
-        }
-        // A metrics read is an auditor event, so the cache checks run after the
-        // last read of the run's state.
-        let state = context.auditor().state();
-        let (bursts, accepted) = coding_disrupter::burst_stats();
-        if cfg!(debug_assertions) {
-            eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
-        }
-        let end = context.current().epoch();
-        // A persistent channel cut of the shards or of the votes can keep
-        // every shard from every honest engine, so RD-1 then needs no sample
-        // at the end.
-        let no_dropped_shards: fn(&str) = if channel_cut::may_starve_ingress() {
-            coding_disrupter::check_no_dropped_shards_so_far
+                on_stall: None,
+                ledger: None,
+                stack: &stack_label,
+                finish,
+            };
+            progress::run_three_phase(&context, &oracle, &participants, driver).await
         } else {
-            coding_disrupter::check_no_dropped_shards
-        };
-        check_shard_engines(&context, honest, no_dropped_shards);
-
-        let log = leader_log.lock().clone();
-        let installed = held.lock().installed();
-        for engine in &installed {
-            check_eviction::<P>(&context, engine, &log).await;
-        }
-
-        CodingRun {
-            state,
-            end,
-            delivered: honest_apps
-                .iter()
-                .map(|(idx, app)| (*idx, app.delivered()))
-                .collect(),
-            blocked,
-            records: coding_disrupter::records(),
+            finish(honest_apps).await
         }
     })
 }
@@ -3057,7 +3137,10 @@ mod tests {
     use block_disrupter::MarshalBroadcastFault;
     use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
-        SimplexCertificateMock, strategy::StrategyChoice, utils::Partition,
+        SimplexCertificateMock,
+        hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
+        strategy::StrategyChoice,
+        utils::Partition,
     };
 
     fn smoke_input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput {
@@ -3804,6 +3887,49 @@ mod tests {
             crash: Some(crash),
         }
         .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None));
+    }
+
+    /// The settings of an aggressive heterogeneous plan, which leave every run
+    /// safety-only.
+    fn aggressive() -> hetero::Settings {
+        hetero::Settings {
+            hetero: HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::Outlier, 0),
+            verify_delay: hetero::VerifyDelayPlan::OFF,
+        }
+    }
+
+    /// A safety-only crash run whose restarted node cannot reach its phase-2
+    /// target waits [`progress::SAFETY_TAIL_WINDOW`] after its heal,
+    /// far below [`MARSHAL_LIVENESS_WINDOW`], and still runs its end-of-run
+    /// checks. The run's setup before its fault phase takes less than a second.
+    #[test]
+    fn a_safety_only_post_gst_wait_ends_at_the_safety_tail() {
+        let input = smoke_input(vec![0], 3);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        seams::force_phase2_miss(vec![crash.plan(&input.partition).victim]);
+        let (_, end, _) = aggressive().run(|| {
+            Crashed {
+                inner: input,
+                crash: Some(crash),
+            }
+            .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None))
+        });
+        let trace = seams::take_trace();
+        seams::reset();
+        assert!(end >= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW, "{end:?}");
+        assert!(
+            end <= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW + Duration::from_secs(1),
+            "{end:?}"
+        );
+        assert!(end < MARSHAL_LIVENESS_WINDOW, "{end:?}");
+        assert!(trace.contains(&seams::Event::CheckAllBlocks), "{trace:?}");
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
+        assert_eq!(reach::count(reach::labels::oracle::SAFETY_MEASURED), 1);
     }
 
     /// A post-GST miss names the phase and its window, each honest node's

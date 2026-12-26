@@ -13,7 +13,7 @@ use super::{
         finalized_log::{FinalizedLog, LoggedBlocks, LoggedCertificates},
         hetero::PhaseVerifyDelay,
         invariants::Liveness,
-        runner::report_unmeasured,
+        runner::{heal_mode, report_unmeasured},
     },
     B, Ctx, PublicKeyOf, SchemeOf,
 };
@@ -46,7 +46,7 @@ use commonware_consensus_fuzz_core::{
     gray_failure,
     knobs::KnobPlan,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
-    progress::{self, HealMode, Phase, Watch},
+    progress::{self, Phase, Watch},
     reach, rollback,
     simplex::Simplex,
     sizes, slow, state_bounds,
@@ -1045,15 +1045,16 @@ pub(crate) fn post_prefix(
 }
 
 /// Waits for every honest node to deliver `required` blocks past the prefix,
-/// within [`MARSHAL_TWINS_LIVENESS_WINDOW`]; a window that closes short is a
-/// failure only under `Liveness::Checked`, and not when `excused` is set by
-/// then: an excused stall records the run as safety-only, not as checked. A
-/// checked wait counts a node at the epoch ceiling as done, and reports one
-/// that ends with every node there and no block past the prefix as unmeasured
-/// (see [`post_prefix`]). The failure ([`progress::conclude`])
-/// gives each honest node's blocks past the prefix at the start of the wait,
-/// the target and now, then the heights each has not acknowledged, its voter's
-/// current view and the stack.
+/// within [`MARSHAL_TWINS_LIVENESS_WINDOW`], or under `Liveness::SafetyOnly`
+/// within [`progress::SAFETY_TAIL_WINDOW`] ([`progress::effective_window`]); a
+/// window that closes short is a failure only under `Liveness::Checked`, and
+/// not when `excused` is set by then: an excused stall records the run as
+/// safety-only, not as checked. A checked wait counts a node at the epoch
+/// ceiling as done, and reports one that ends with every node there and no
+/// block past the prefix as unmeasured (see [`post_prefix`]). The failure
+/// ([`progress::conclude`]) gives each honest node's blocks past the prefix at
+/// the start of the wait, the target and now, then the heights each has not
+/// acknowledged, its voter's current view and the stack.
 pub(crate) async fn wait_for_liveness<B, D, K>(
     context: &deterministic::Context,
     honest: &[(usize, Application<B>)],
@@ -1083,16 +1084,17 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             target: required as u64,
         })
         .collect();
+    let mode = heal_mode(liveness);
     let phase = Phase {
         failure: "marshal Twins mutator made no post-prefix progress",
         name: "post-prefix",
         since: context.current(),
-        window: MARSHAL_TWINS_LIVENESS_WINDOW,
-        mode: if liveness == Liveness::SafetyOnly {
-            HealMode::SafetyOnly
-        } else {
-            HealMode::Progress
-        },
+        window: progress::effective_window(
+            mode,
+            MARSHAL_TWINS_LIVENESS_WINDOW,
+            progress::SAFETY_TAIL_WINDOW,
+        ),
+        mode,
     };
     let now = || {
         honest
@@ -1101,7 +1103,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             .collect::<Vec<_>>()
     };
     let outcome = select! {
-        _ = context.sleep(MARSHAL_TWINS_LIVENESS_WINDOW) => PostPrefix::Waiting,
+        _ = context.sleep(phase.window) => PostPrefix::Waiting,
         outcome = async {
             loop {
                 let outcome = post_prefix(&now(), required, liveness);

@@ -91,7 +91,7 @@ use super::{
     watch::Checker,
 };
 use crate::{
-    await_pre_heal_messages, invariants, longest_in_flight,
+    BLIND_AFTER_GST, invariants, longest_in_flight,
     mallory::{
         lifecycle,
         runner::{FinalizationClock, StepBoundary, liveness_target, wait_for_step_boundary},
@@ -1607,7 +1607,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
             Some(_) => Some(seams::plant_unread(context, oracle, participants).await),
             None => None,
         };
-        await_pre_heal_messages(context, participants, in_flight).await;
+        progress::await_pre_heal_messages(context, participants, in_flight, BLIND_AFTER_GST).await;
         // A validator a storage flip took stays down and is not judged.
         clock.drain();
         let live: HashSet<usize> = (0..n)

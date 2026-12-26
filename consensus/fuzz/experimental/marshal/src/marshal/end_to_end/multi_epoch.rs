@@ -73,7 +73,7 @@ use super::{
     modes,
     runner::{
         MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress, delivered,
-        highest_delivered, node_task, signer_of, wait_for_targets,
+        heal_mode, highest_delivered, node_task, signer_of, wait_for_targets,
     },
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
@@ -117,7 +117,9 @@ use commonware_consensus_fuzz_core::{
     journaled_votes,
     knobs::KnobPlan,
     mode_liveness::ModeLivenessInput,
-    progress::{self, HealMode, Phase, TargetPolicy},
+    progress::{
+        self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, TargetPolicy,
+    },
     reach,
     simplex::Simplex,
     simplex_certificate_mock, sizes, slow, start_disrupter_with_epoch, state_bounds,
@@ -160,7 +162,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 /// The highest epoch a validator holds a scheme for. A target height lies in
@@ -498,6 +500,9 @@ struct Outcome {
     epochs: Vec<(usize, Epoch)>,
     delivered: Vec<(usize, u64)>,
     state: String,
+    /// The simulated time at the end of the run's checks.
+    #[cfg(test)]
+    end: Duration,
 }
 
 /// The entry of `exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch`: the
@@ -1977,67 +1982,71 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             fault_budget::healed(idx, Fault::Crashed);
         }
 
-        liveness_phases::<P>(
-            &context,
-            &oracle,
-            &participants,
-            &apps,
-            target.get(),
-            liveness,
-            hold_to_gst.then_some(gst),
-            &epocher,
-            input.boundaries,
-            scale,
-            &stack,
-            #[cfg(test)]
-            isolate,
-        )
-        .await;
-
-        reach::record(reach::labels::oracle::SAFETY_MEASURED);
-        invariants::check_all_blocks(
-            &apps,
-            genesis.digest(),
-            Height::zero(),
-            &restarts,
-            &|context| rejects(base.application, faulty_config, context),
-            None,
-        );
-        invariants::check_finalized_delivery(&apps, &cluster.finalized, &cluster.log, &stack);
-        for (idx, app) in &apps {
-            let mailbox = cluster.nodes[*idx].mailbox.lock().clone();
-            let Some(mailbox) = mailbox else {
-                continue;
-            };
-            let provider = MultiEpochProvider::new(schemes.iter().map(|by| by[*idx].clone()));
-            let heights: BTreeSet<Height> = app
-                .delivered()
-                .into_iter()
-                .map(|(height, _)| height)
-                .collect();
-            check_epoch_certificates::<P>(*idx, &mailbox, &heights, &epocher, &provider, &stack)
+        let finish = async || {
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            invariants::check_all_blocks(
+                &apps,
+                genesis.digest(),
+                Height::zero(),
+                &restarts,
+                &|context| rejects(base.application, faulty_config, context),
+                None,
+            );
+            invariants::check_finalized_delivery(&apps, &cluster.finalized, &cluster.log, &stack);
+            for (idx, app) in &apps {
+                let mailbox = cluster.nodes[*idx].mailbox.lock().clone();
+                let Some(mailbox) = mailbox else {
+                    continue;
+                };
+                let provider = MultiEpochProvider::new(schemes.iter().map(|by| by[*idx].clone()));
+                let heights: BTreeSet<Height> = app
+                    .delivered()
+                    .into_iter()
+                    .map(|(height, _)| height)
+                    .collect();
+                check_epoch_certificates::<P>(
+                    *idx, &mailbox, &heights, &epocher, &provider, &stack,
+                )
                 .await;
-        }
-        let state = context.auditor().state();
-        check_ingress(
-            &context,
-            "public_key",
-            &honest_keys::<P>(&participants, &honest),
-            channel_cut::end_sample(),
-        );
-        Outcome {
-            target,
-            checked: liveness == Liveness::Checked,
-            epochs: honest
-                .iter()
-                .map(|idx| (*idx, cluster.nodes[*idx].highest_epoch()))
-                .collect(),
-            delivered: apps
-                .iter()
-                .map(|(idx, app)| (*idx, highest_delivered(app)))
-                .collect(),
-            state,
-        }
+            }
+            let state = context.auditor().state();
+            check_ingress(
+                &context,
+                "public_key",
+                &honest_keys::<P>(&participants, &honest),
+                channel_cut::end_sample(),
+            );
+            Outcome {
+                target,
+                checked: liveness == Liveness::Checked,
+                epochs: honest
+                    .iter()
+                    .map(|idx| (*idx, cluster.nodes[*idx].highest_epoch()))
+                    .collect(),
+                delivered: apps
+                    .iter()
+                    .map(|(idx, app)| (*idx, highest_delivered(app)))
+                    .collect(),
+                state,
+                #[cfg(test)]
+                end: commonware_utils::SystemTimeExt::epoch(&context.current()),
+            }
+        };
+        let driver = MultiEpochDriver::<P, _> {
+            participants: &participants,
+            apps: &apps,
+            target: target.get(),
+            liveness,
+            gst: hold_to_gst.then_some(gst),
+            epocher: &epocher,
+            boundaries: input.boundaries,
+            scale,
+            stack: &stack,
+            #[cfg(test)]
+            isolate: isolate.map(|idx| (&oracle, idx)),
+            finish,
+        };
+        progress::run_three_phase(&context, &oracle, &participants, driver).await
     });
     let lowest = outcome
         .epochs
@@ -2082,103 +2091,157 @@ async fn degrade<P: Simplex>(
     }
 }
 
-/// Phase 1 until every honest node reaches `target`, or until `gst` when the
-/// run holds its faults to GST; then the lift of the slow verification, the
-/// heal and, unless every honest node is at the target, the post-GST wait for
-/// every honest node below it, its window stretched by `scale`.
-#[allow(clippy::too_many_arguments)]
-async fn liveness_phases<P: Simplex>(
-    context: &deterministic::Context,
-    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
-    participants: &[PublicKeyOf<P>],
-    apps: &[(
+/// The [`progress::ThreePhaseDriver`] of a multi-epoch run: phase 1 until every
+/// honest node reaches `target`, or until `gst` when the run holds its faults
+/// to GST; then the lift of the slow verification, the heal and, unless every
+/// honest node is at the target, the post-GST wait for every honest node below
+/// it. A checked run's window is stretched by `scale`; a safety-only run waits
+/// at most [`progress::SAFETY_TAIL_WINDOW`], which outlasts [`PRUNE_WINDOW`].
+/// The run ends with `finish`, its end-of-run checks.
+struct MultiEpochDriver<'a, P: Simplex, F> {
+    /// The participants, in index order.
+    participants: &'a [PublicKeyOf<P>],
+    /// The honest nodes' applications, by participant index.
+    apps: &'a [(
         usize,
         commonware_consensus::simplex::marshal::mocks::application::Application<B<P>>,
     )],
+    /// The height every honest node must reach.
     target: u64,
+    /// Whether the run checks liveness.
     liveness: Liveness,
-    gst: Option<std::time::SystemTime>,
-    epocher: &FixedEpocher,
+    /// The run's GST, when it holds its faults to GST.
+    gst: Option<SystemTime>,
+    /// The run's epocher.
+    epocher: &'a FixedEpocher,
+    /// The epoch boundaries the run crosses.
     boundaries: u8,
+    /// The slowest engine's stretch of the post-GST window.
     scale: WindowScale,
-    stack: &str,
-    #[cfg(test)] isolate: Option<usize>,
-) {
-    if liveness == Liveness::SafetyOnly {
-        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
-    }
-    let targets: Vec<(usize, u64)> = apps.iter().map(|(idx, _)| (*idx, target)).collect();
-    let early = match gst {
-        None => wait_for_targets(context, apps, &targets, FAULT_PHASE).await,
-        Some(gst) => {
-            context.sleep_until(gst).await;
-            false
-        }
-    };
-    hetero::lift();
-    // A temporary channel cut heals before anything held is released.
-    channel_cut::heal_temporary::<PublicKeyOf<P>>();
-    if early {
-        if liveness == Liveness::Checked {
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-        }
-        clog::release_all().await;
-        return;
-    }
-    let mode = if liveness == Liveness::SafetyOnly {
-        HealMode::SafetyOnly
-    } else {
-        HealMode::Progress
-    };
-    let topology = BaselineTopology::full_mesh(participants.len(), &LINK);
-    progress::heal(oracle, participants, &topology, mode).await;
+    /// The run's stack label.
+    stack: &'a str,
+    /// The network and the honest node a test cuts off right after the heal.
     #[cfg(test)]
-    if let Some(idx) = isolate {
-        seams::cut_off::<P>(oracle, participants, idx).await;
+    isolate: Option<(&'a Oracle<PublicKeyOf<P>, deterministic::Context>, usize)>,
+    /// The end-of-run checks.
+    finish: F,
+}
+
+impl<P, F, T> progress::ThreePhaseDriver for MultiEpochDriver<'_, P, F>
+where
+    P: Simplex,
+    F: AsyncFnOnce() -> T,
+{
+    type Key = PublicKeyOf<P>;
+    type EndResult = T;
+
+    fn mode(&self) -> HealMode {
+        heal_mode(self.liveness)
     }
-    let (nodes, baselines): (Vec<usize>, Vec<u64>) = apps
-        .iter()
-        .map(|(idx, app)| (*idx, highest_delivered(app)))
-        .filter(|(_, baseline)| *baseline < target)
-        .unzip();
-    if nodes.is_empty() {
-        if mode == HealMode::Progress {
-            reach::record(UNMEASURED);
-            reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
+
+    fn baseline(&self) -> BaselineTopology {
+        BaselineTopology::full_mesh(self.participants.len(), &LINK)
+    }
+
+    fn failure_prefix(&self, _healed: bool) -> &'static str {
+        NO_POST_GST_PROGRESS
+    }
+
+    async fn run_fault_phase(&mut self, context: &deterministic::Context) -> FaultPhaseOutcome {
+        let targets: Vec<(usize, u64)> = self
+            .apps
+            .iter()
+            .map(|(idx, _)| (*idx, self.target))
+            .collect();
+        let early = match self.gst {
+            None => wait_for_targets(context, self.apps, &targets, FAULT_PHASE).await,
+            Some(gst) => {
+                context.sleep_until(gst).await;
+                false
+            }
+        };
+        hetero::lift();
+        // A temporary channel cut heals before anything held is released.
+        channel_cut::heal_temporary::<PublicKeyOf<P>>();
+        if early {
+            FaultPhaseOutcome::CompletedBeforeGst
+        } else {
+            FaultPhaseOutcome::Heal
         }
-        return;
     }
-    let watches = progress::watch(&nodes, &baselines, TargetPolicy::Fixed(target));
-    let lowest = baselines.iter().copied().min().unwrap_or(0);
-    let window = scale.scale_window(post_gst_window(epocher, boundaries, lowest));
-    let phase = Phase {
-        failure: NO_POST_GST_PROGRESS,
-        name: "post-gst",
-        since: context.current(),
-        window,
-        mode,
-    };
-    let watched: Vec<(usize, u64)> = watches
-        .iter()
-        .map(|watch| (watch.node, watch.target))
-        .collect();
-    let reached = wait_for_targets(context, apps, &watched, window).await;
-    progress::conclude(
-        &phase,
-        &watches,
-        reached,
-        |node| delivered(apps, node),
-        |_| {
-            Some(stall_state(
-                context,
-                apps,
-                |node| state_bounds::Node::public_key(&participants[node]),
-                stack,
-            ))
-        },
-    );
-    if liveness == Liveness::Checked {
-        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+
+    async fn after_heal(&mut self, _context: &deterministic::Context, _healed_at: SystemTime) {
+        #[cfg(test)]
+        if let Some((oracle, idx)) = self.isolate {
+            seams::cut_off::<P>(oracle, self.participants, idx).await;
+        }
+    }
+
+    async fn plan_post_gst(
+        &mut self,
+        _context: &deterministic::Context,
+        _healed_at: Option<SystemTime>,
+    ) -> PostGstPlan {
+        let (nodes, baselines): (Vec<usize>, Vec<u64>) = self
+            .apps
+            .iter()
+            .map(|(idx, app)| (*idx, highest_delivered(app)))
+            .filter(|(_, baseline)| *baseline < self.target)
+            .unzip();
+        if nodes.is_empty() {
+            if self.liveness == Liveness::Checked {
+                reach::record(UNMEASURED);
+            }
+            return PostGstPlan::Unmeasured;
+        }
+        let watches = progress::watch(&nodes, &baselines, TargetPolicy::Fixed(self.target));
+        let lowest = baselines.iter().copied().min().unwrap_or(0);
+        PostGstPlan::Wait {
+            watches,
+            progress_window: self.scale.scale_window(post_gst_window(
+                self.epocher,
+                self.boundaries,
+                lowest,
+            )),
+            safety_tail: progress::SAFETY_TAIL_WINDOW,
+        }
+    }
+
+    async fn wait_gate(
+        &mut self,
+        context: &deterministic::Context,
+        phase: &Phase<'_>,
+        watches: &[progress::Watch],
+    ) -> bool {
+        let watched: Vec<(usize, u64)> = watches
+            .iter()
+            .map(|watch| (watch.node, watch.target))
+            .collect();
+        let reached = wait_for_targets(context, self.apps, &watched, phase.window).await;
+        #[cfg(test)]
+        seams::record_gate(reached);
+        reached
+    }
+
+    async fn current_progress(&mut self, node: usize) -> u64 {
+        delivered(self.apps, node)
+    }
+
+    fn on_stall(
+        &mut self,
+        context: &deterministic::Context,
+        _stall: &progress::Stall<'_>,
+    ) -> Option<String> {
+        Some(stall_state(
+            context,
+            self.apps,
+            |node| state_bounds::Node::public_key(&self.participants[node]),
+            self.stack,
+        ))
+    }
+
+    async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
+        (self.finish)().await
     }
 }
 
@@ -2194,6 +2257,19 @@ pub(super) mod seams {
         static ANCHORS_ONLY: Cell<bool> = const { Cell::new(false) };
         static PRUNE_PLANT: Cell<Option<PrunePlant>> = const { Cell::new(None) };
         static ANCHORS_LOST: Cell<bool> = const { Cell::new(false) };
+        static GATE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Records whether the post-GST gate of a run on this thread met its
+    /// targets.
+    pub(super) fn record_gate(reached: bool) {
+        GATE.set(Some(reached));
+    }
+
+    /// Whether the last post-GST gate on this thread met its targets, `None`
+    /// when none ran since the last call.
+    pub(crate) fn take_gate() -> Option<bool> {
+        GATE.take()
     }
 
     /// Resets a planted seam when it drops, also when the test unwinds.
@@ -2935,6 +3011,36 @@ mod tests {
             settings.run(|| run_multi_epoch::<Mock>(cut));
         });
         assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+    }
+
+    /// A safety-only run (it prunes completed epochs) whose node cut off from
+    /// epoch 1 never reaches the target misses its post-GST gate, waits
+    /// [`progress::SAFETY_TAIL_WINDOW`] after its heal, far below
+    /// [`MARSHAL_LIVENESS_WINDOW`], and still runs its end-of-run checks. The
+    /// run's setup before its fault phase takes less than a second.
+    #[test]
+    fn a_safety_only_post_gst_wait_ends_at_the_safety_tail() {
+        let pruned = input(2, 3, 2, true, vec![5; 16]);
+        assert_eq!(liveness(&pruned), Liveness::SafetyOnly);
+        let _planted = seams::isolate(1);
+        seams::take_gate();
+        let outcome = run_multi_epoch::<Mock>(pruned);
+        assert!(!outcome.checked);
+        assert_eq!(seams::take_gate(), Some(false));
+        assert!(
+            outcome.end >= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW,
+            "{:?}",
+            outcome.end
+        );
+        assert!(
+            outcome.end <= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW + Duration::from_secs(1),
+            "{:?}",
+            outcome.end
+        );
+        assert!(outcome.end < MARSHAL_LIVENESS_WINDOW, "{:?}", outcome.end);
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_UNMEASURED), 0);
+        assert_eq!(reach::count(reach::labels::oracle::SAFETY_MEASURED), 1);
     }
 
     /// Control of the per-node handoff switch and of the safety-only switch:

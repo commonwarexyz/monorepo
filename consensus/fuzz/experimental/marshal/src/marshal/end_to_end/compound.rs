@@ -136,9 +136,9 @@ impl fmt::Display for Report {
 /// simulated network's links, and each receiver paces what an origin's link
 /// makes ready at once past one quota burst; a channel cut only drops
 /// messages; the crashed node is checked before its abort. Under a persistent
-/// channel cut of the broadcast or of the votes the end-of-run check needs no
-/// decoded message (`channel_cut::end_sample`): the cut can keep every block
-/// from every honest node for the whole run.
+/// channel cut that can keep every block from every honest node for the whole
+/// run (`channel_cut::may_starve_ingress`) the end-of-run check needs no
+/// decoded message (`channel_cut::end_sample`).
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -155,9 +155,8 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// RD-1 is checked as in every coding run. The stacked faults keep its
 /// precondition as RD-2's above: the clog layer and each receiver pace what
 /// they release, so a slow spell's backlog reaches the shard mailbox no more
-/// than one quota burst per origin at once. Under a persistent channel cut of
-/// the shards or of the votes RD-1, as RD-2, needs no decoded shard at the end
-/// of the run.
+/// than one quota burst per origin at once. Under the same persistent channel
+/// cuts as RD-2, RD-1 needs no decoded shard at the end of the run.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
@@ -351,7 +350,7 @@ mod tests {
     };
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock,
-        channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope},
+        channel_cut::{Channel, ChannelCutMode, ChannelMask, Direction, Scope},
         fault_envelope::Plans,
         hetero::{FORWARDING, HANDOFF, HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS},
         strategy::{HeaderMutation, StrategyChoice},
@@ -1162,6 +1161,24 @@ mod tests {
                 assert_eq!(budget.faults(1).contains(&Fault::ChannelCut), cut_node);
             }
         }
+    }
+
+    /// The input `12 01` of the standard compound target, read as the target
+    /// reads it, draws a persistent cut that contains the certificates: the
+    /// run checks safety only, and RD-2 needs no sample at its end.
+    #[test]
+    fn a_compound_input_with_a_persistent_certificate_cut_needs_no_end_sample() {
+        use arbitrary::{Arbitrary as _, Unstructured};
+        let input = Unstructured::new(&[0x12, 0x01]);
+        let framed = crate::marshal::FramedCompoundDisrupter::arbitrary_take_rest(input)
+            .expect("every input decodes");
+        let (_, _, budget, _, cut) = prepare(framed.into_inner(), false);
+        assert!(cut.is_persistent(), "{cut}");
+        assert!(cut.channels.contains(Channel::Recovered), "{cut}");
+        assert_eq!(budget.phase(), Phase::SafetyOnly);
+        let _armed = channel_cut::arm(cut);
+        assert!(channel_cut::may_starve_ingress(), "{cut}");
+        assert_eq!(channel_cut::end_sample(), ingress::Sample::Optional);
     }
 
     /// Runs with a channel cut and no other fault end without a panic: on
