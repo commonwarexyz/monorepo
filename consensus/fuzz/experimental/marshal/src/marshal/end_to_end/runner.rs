@@ -3899,7 +3899,7 @@ mod tests {
     }
 
     /// A safety-only crash run whose restarted node cannot reach its phase-2
-    /// target waits at most [`progress::SAFETY_TAIL_WINDOW`] after its heal,
+    /// target waits [`progress::SAFETY_TAIL_WINDOW`] after its heal,
     /// far below [`MARSHAL_LIVENESS_WINDOW`], and still runs its end-of-run
     /// checks. The run's setup before its fault phase takes less than a second.
     #[test]
@@ -3920,6 +3920,7 @@ mod tests {
         });
         let trace = seams::take_trace();
         seams::reset();
+        assert!(end >= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW, "{end:?}");
         assert!(
             end <= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW + Duration::from_secs(1),
             "{end:?}"

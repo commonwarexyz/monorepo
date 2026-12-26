@@ -2217,7 +2217,10 @@ where
             .iter()
             .map(|watch| (watch.node, watch.target))
             .collect();
-        wait_for_targets(context, self.apps, &watched, phase.window).await
+        let reached = wait_for_targets(context, self.apps, &watched, phase.window).await;
+        #[cfg(test)]
+        seams::record_gate(reached);
+        reached
     }
 
     async fn current_progress(&mut self, node: usize) -> u64 {
@@ -2254,6 +2257,19 @@ pub(super) mod seams {
         static ANCHORS_ONLY: Cell<bool> = const { Cell::new(false) };
         static PRUNE_PLANT: Cell<Option<PrunePlant>> = const { Cell::new(None) };
         static ANCHORS_LOST: Cell<bool> = const { Cell::new(false) };
+        static GATE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Records whether the post-GST gate of a run on this thread met its
+    /// targets.
+    pub(super) fn record_gate(reached: bool) {
+        GATE.set(Some(reached));
+    }
+
+    /// Whether the last post-GST gate on this thread met its targets, `None`
+    /// when none ran since the last call.
+    pub(crate) fn take_gate() -> Option<bool> {
+        GATE.take()
     }
 
     /// Resets a planted seam when it drops, also when the test unwinds.
@@ -2998,7 +3014,7 @@ mod tests {
     }
 
     /// A safety-only run (it prunes completed epochs) whose node cut off from
-    /// epoch 1 never reaches the target waits at most
+    /// epoch 1 never reaches the target misses its post-GST gate, waits
     /// [`progress::SAFETY_TAIL_WINDOW`] after its heal, far below
     /// [`MARSHAL_LIVENESS_WINDOW`], and still runs its end-of-run checks. The
     /// run's setup before its fault phase takes less than a second.
@@ -3007,15 +3023,14 @@ mod tests {
         let pruned = input(2, 3, 2, true, vec![5; 16]);
         assert_eq!(liveness(&pruned), Liveness::SafetyOnly);
         let _planted = seams::isolate(1);
+        seams::take_gate();
         let outcome = run_multi_epoch::<Mock>(pruned);
         assert!(!outcome.checked);
+        assert_eq!(seams::take_gate(), Some(false));
         assert!(
-            outcome
-                .delivered
-                .iter()
-                .any(|(idx, height)| *idx == 1 && *height < outcome.target.get()),
+            outcome.end >= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW,
             "{:?}",
-            outcome.delivered
+            outcome.end
         );
         assert!(
             outcome.end <= FAULT_PHASE + progress::SAFETY_TAIL_WINDOW + Duration::from_secs(1),
