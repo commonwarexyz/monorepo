@@ -25,6 +25,9 @@ commonware-macros = { workspace = true, features = ["std"] }
 libc = { workspace = true, optional = true }
 loom = { workspace = true, optional = true }
 
+[dev-dependencies]
+commonware-macros = { workspace = true, features = ["test-utils"] }
+
 [build-dependencies]
 cc.workspace = true
 

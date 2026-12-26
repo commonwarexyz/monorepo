@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 mod tests {
     use commonware_macros::test_traced;
     use rstest::rstest;

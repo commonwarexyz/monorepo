@@ -8,17 +8,23 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+#[cfg(feature = "test-utils")]
 use crate::nextest::configured_test_groups;
 use proc_macro::TokenStream;
+#[cfg(feature = "test-utils")]
 use proc_macro_crate::{FoundCrate, crate_name};
+#[cfg(feature = "test-utils")]
 use proc_macro2::Span;
 use quote::{format_ident, quote};
 use syn::{
-    Error, Expr, Ident, Item, ItemFn, LitStr, Pat, Token, Visibility, braced,
+    Error, Expr, Ident, ItemFn, Pat, Token, Visibility, braced,
     parse::{Parse, ParseStream, Result},
     parse_macro_input,
 };
+#[cfg(feature = "test-utils")]
+use syn::{Item, LitStr};
 
+#[cfg(feature = "test-utils")]
 mod nextest;
 
 /// Highest stability level index (`EPSILON`).
@@ -300,6 +306,7 @@ pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Detects the path of a dependency crate for generated test code. If it has been renamed or the
 /// macro is being used within that crate itself, adjusts the path accordingly.
+#[cfg(feature = "test-utils")]
 fn crate_path(package: &str) -> proc_macro2::TokenStream {
     let name = match crate_name(package) {
         Ok(FoundCrate::Itself) => return quote!(crate),
@@ -324,6 +331,7 @@ fn crate_path(package: &str) -> proc_macro2::TokenStream {
 /// permanently disabling the fast path without consuming the global default slot.
 ///
 /// See <https://github.com/tokio-rs/tracing/blob/tracing-core-0.1.36/tracing-core/src/callsite.rs#L544-L574>.
+#[cfg(feature = "test-utils")]
 fn init_test_tracing() -> proc_macro2::TokenStream {
     let macros = crate_path("commonware-macros");
     quote! {
@@ -336,6 +344,7 @@ fn init_test_tracing() -> proc_macro2::TokenStream {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[proc_macro_attribute]
 pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Parse the input tokens into a syntax tree
@@ -428,6 +437,7 @@ pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
+#[cfg(feature = "test-utils")]
 #[proc_macro_attribute]
 pub fn test_group(attr: TokenStream, item: TokenStream) -> TokenStream {
     if attr.is_empty() {
@@ -489,6 +499,7 @@ pub fn test_group(attr: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(quote!(#input #alias))
 }
 
+#[cfg(feature = "test-utils")]
 #[proc_macro_attribute]
 pub fn test_collect_traces(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemFn);

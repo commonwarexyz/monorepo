@@ -43,6 +43,7 @@ commonware-codec.workspace = true
 commonware-conformance.workspace = true
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-p2p = { workspace = true, features = ["mocks"] }
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-resolver.workspace = true
