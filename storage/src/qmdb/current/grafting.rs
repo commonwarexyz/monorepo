@@ -67,7 +67,7 @@ use crate::{
     },
     qmdb,
 };
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Digest, Hasher, StridedLayout};
 use commonware_parallel::Strategy;
 use commonware_utils::bitmap::BitMap;
 use core::{cmp::Ordering, marker::PhantomData};
@@ -101,16 +101,17 @@ pub fn graftable_chunks<F: Graftable>(ops_leaves: u64, grafting_height: u32) -> 
 
 /// Returns the grafted leaf digest for a bitmap `chunk` and the root of the ops subtree it covers.
 fn grafted_leaf_digest<H: Hasher>(
-    hasher: &merkle::hasher::Standard<H>,
-    chunk: &[u8],
+    chunk: &(impl AsRef<[u8]> + ?Sized),
     ops_subtree_root: H::Digest,
 ) -> H::Digest {
+    let chunk = chunk.as_ref();
+
     // An all-zero chunk grafts to the ops subtree root itself (the zero-chunk identity). Any other
     // chunk grafts to `hash(chunk || ops_subtree_root)`.
     if chunk.iter().all(|&b| b == 0) {
         ops_subtree_root
     } else {
-        hasher.hash(&[chunk, ops_subtree_root.as_ref()])
+        H::hash(&[chunk, ops_subtree_root.as_ref()])
     }
 }
 
@@ -119,13 +120,12 @@ pub(super) fn grafted_leaf_digests<H: Hasher, S: Strategy, const N: usize>(
     strategy: &S,
     inputs: Vec<(usize, H::Digest, [u8; N])>,
 ) -> Vec<(usize, H::Digest)> {
-    strategy.map_init_collect_vec(
-        inputs,
-        || qmdb::hasher::<H>(),
-        |h, (chunk_idx, chunk_ops_digest, chunk)| {
-            (chunk_idx, grafted_leaf_digest(h, &chunk, chunk_ops_digest))
-        },
-    )
+    strategy.map_collect_vec(inputs, |(chunk_idx, chunk_ops_digest, chunk)| {
+        (
+            chunk_idx,
+            grafted_leaf_digest::<H>(&chunk, chunk_ops_digest),
+        )
+    })
 }
 
 /// Return the number of root peaks whose covered leaves end on or before `inactivity_floor`, while
@@ -216,11 +216,8 @@ pub fn grafted_to_ops_pos<F: Graftable>(
 /// A hasher adapter that maps grafted-structure positions to ops-structure positions.
 ///
 /// Both the grafted structure and ops structure use the same family `F`. The grafted
-/// structure's leaves correspond 1:1 with bitmap chunks. This adapter intercepts
-/// [`HasherTrait::node_digest`] and [`HasherTrait::node_digest_pair`] to convert each grafted
-/// position to the corresponding ops-space position via [`Family::leftmost_leaf`] and
-/// [`Family::subtree_root_position`], ensuring hash pre-images use ops-space positions for
-/// domain separation.
+/// structure's leaves correspond 1:1 with bitmap chunks. The adapter converts each grafted
+/// position before hashing a node, so the inner hasher always binds the ops-space position.
 #[derive(Clone)]
 pub(super) struct GraftedHasher<F: Graftable, H: HasherTrait<F>> {
     inner: H,
@@ -279,6 +276,54 @@ impl<F: Graftable, H: HasherTrait<F>> HasherTrait<F> for GraftedHasher<F, H> {
                 right_right,
             ),
         ])
+    }
+
+    fn node_layout(&self) -> Option<StridedLayout> {
+        // Remapping a group costs an extra copy of each child. Keep direct pairs
+        // until the group fills the inner hasher's lanes.
+        let layout = self.inner.node_layout()?;
+        Some(StridedLayout::new(
+            layout.stride(),
+            layout.width(),
+            layout.width(),
+        ))
+    }
+
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        assert_eq!(nodes.len(), out.len());
+        if nodes.is_empty() {
+            return;
+        }
+
+        // Map one group at a time. Merkleization already passes a single group per call.
+        const STACK_NODES: usize = 32;
+        let scratch_len = if nodes.len() <= STACK_NODES {
+            nodes.len()
+        } else {
+            self.node_layout()
+                .map_or(STACK_NODES, |layout| layout.width().get())
+                .min(nodes.len())
+        };
+        let empty = (Position::new(0), Self::Digest::EMPTY, Self::Digest::EMPTY);
+        let mut stack = [empty; STACK_NODES];
+        let mut heap;
+        let mapped = if scratch_len <= stack.len() {
+            &mut stack[..scratch_len]
+        } else {
+            heap = vec![empty; scratch_len];
+            &mut heap[..]
+        };
+        for (nodes, out) in nodes.chunks(scratch_len).zip(out.chunks_mut(scratch_len)) {
+            let mapped = &mut mapped[..nodes.len()];
+            for (slot, &(pos, left, right)) in mapped.iter_mut().zip(nodes) {
+                *slot = (grafted_to_ops_pos(pos, self.grafting_height), left, right);
+            }
+            self.inner.node_digest_many(mapped, out);
+        }
     }
 }
 
@@ -393,7 +438,7 @@ impl<F: Graftable, H: Hasher> HasherTrait<F> for Verifier<'_, F, H> {
                     return ops_subtree_root;
                 };
 
-                grafted_leaf_digest(&self.hasher, self.chunks[local], ops_subtree_root)
+                grafted_leaf_digest::<H>(self.chunks[local], ops_subtree_root)
             }
         }
     }
@@ -567,7 +612,12 @@ impl<
 mod tests {
     use super::*;
     use crate::{
-        merkle::conformance::build_test_mmr,
+        merkle::{
+            PendingChunk,
+            conformance::build_test_mmr,
+            hasher::{HINTED_PAIRS, HINTED_SLOTS, Hinted},
+            mem::Mem,
+        },
         mmb, mmr,
         mmr::{
             Location, Position, StandardHasher,
@@ -578,7 +628,9 @@ mod tests {
     };
     use commonware_cryptography::{Sha256, sha256};
     use commonware_macros::test_traced;
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, deterministic};
+    use commonware_utils::bitmap::Prunable;
 
     /// MMR has no pending state, so every supplied chunk should be treated as graftable during
     /// verification. Tests use this sentinel to avoid threading the actual chunk count through
@@ -718,26 +770,136 @@ mod tests {
         assert_ne!(got, got_graftable);
     }
 
+    type Wide = Hinted<4, 3, 128, 128>;
+    type NoLayout = Hinted<4, 3, 128, 0>;
+
+    fn check_grafted_node_batches<F: Graftable, H: Hasher<Digest = sha256::Digest>>(
+        count: usize,
+        slots: usize,
+        pairs: usize,
+    ) {
+        for grafting_height in [0, 3, 6] {
+            let inner = qmdb::hasher::<H>();
+            let grafted = GraftedHasher::<F, _>::new(inner.clone(), grafting_height);
+            let expected = HasherTrait::<F>::node_layout(&inner)
+                .map(|layout| StridedLayout::new(layout.stride(), layout.width(), layout.width()));
+            assert_eq!(grafted.node_layout(), expected);
+
+            // Start from aligned leaf locations in each coordinate space.
+            let (nodes, expected): (Vec<_>, Vec<_>) = (0..count)
+                .map(|i| {
+                    let h = 1 + (i % 3) as u32;
+                    let first = (i as u64 + 1) << h;
+                    let pos = F::subtree_root_position(merkle::Location::new(first), h);
+                    let ops_pos = F::subtree_root_position(
+                        merkle::Location::new(first << grafting_height),
+                        h + grafting_height,
+                    );
+                    let left = Sha256::fill(i as u8);
+                    let right = Sha256::fill(!(i as u8));
+                    let expected = inner.node_digest(ops_pos, &left, &right);
+                    assert_eq!(grafted.node_digest(pos, &left, &right), expected);
+                    ((pos, left, right), expected)
+                })
+                .unzip();
+            let pair = [&nodes[0], &nodes[1]].map(|(pos, left, right)| (*pos, left, right));
+            assert_eq!(grafted.node_digest_pair(pair), (expected[0], expected[1]));
+
+            // Count the inner hasher's wide and paired calls as well as checking their outputs.
+            HINTED_SLOTS.with(|n| n.set(0));
+            HINTED_PAIRS.with(|n| n.set(0));
+            let mut out = vec![sha256::Digest::EMPTY; count];
+            grafted.node_digest_many(&nodes, &mut out);
+            assert_eq!(out, expected);
+            assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), slots);
+            assert_eq!(HINTED_PAIRS.with(core::cell::Cell::get), pairs);
+        }
+    }
+
     #[test]
-    fn test_grafted_hasher_node_digest_pair_matches_node_digest() {
-        const GH: u32 = 2;
-        let a = Sha256::fill(0x01);
-        let b = Sha256::fill(0x02);
-        let c = Sha256::fill(0x03);
-        let d = Sha256::fill(0x04);
+    fn test_grafted_node_batches() {
+        check_grafted_node_batches::<mmr::Family, Wide>(42, 40, 1);
+        check_grafted_node_batches::<mmb::Family, Wide>(41, 40, 0);
+        check_grafted_node_batches::<mmb::Family, NoLayout>(41, 0, 20);
+        check_grafted_node_batches::<mmr::Family, Hinted<40, 3, 128, 128>>(43, 43, 0);
+    }
 
-        let grafted = GraftedHasher::<mmr::Family, _>::new(qmdb::hasher::<Sha256>(), GH);
-        let left_pos = mmr::Family::subtree_root_position(Location::new(0), 1);
-        let right_pos = mmr::Family::subtree_root_position(Location::new(2), 1);
+    async fn check_grafted_rebuild<F: Graftable, const N: usize>(pending: bool) {
+        const CHUNKS: usize = 17;
+        let ops_hasher = qmdb::hasher::<Sha256>();
+        let mut ops = Mem::<F, _>::new();
+        let bitmap_chunks: Vec<_> = (0..CHUNKS)
+            .map(|i| if i % 3 == 0 { [0; N] } else { [i as u8; N] })
+            .collect();
+        let mut bitmap = Prunable::new();
+        for chunk in &bitmap_chunks {
+            bitmap.push_chunk(chunk);
+        }
+        let digests = (0..CHUNKS * N * 8).map(|i| Sha256::hash(&[&i.to_be_bytes()]));
+        let batch = ops
+            .new_batch()
+            .add_leaf_digests(digests)
+            .merkleize(&ops, &ops_hasher);
+        ops.apply_batch(&batch).unwrap();
 
-        let paired = grafted.node_digest_pair([(left_pos, &a, &b), (right_pos, &c, &d)]);
+        // Rebuild from the complete bitmap. At this MMB size the last chunk is pending.
+        let floor = merkle::Location::new(0);
+        let (grafted, _, witness) = super::super::db::rebuild_grafted_tree::<F, Wide, _, N>(
+            &bitmap,
+            Vec::new(),
+            &ops,
+            floor,
+            &Sequential,
+        )
+        .await
+        .unwrap();
+        let (unbatched, _, unbatched_witness) = super::super::db::rebuild_grafted_tree::<
+            F,
+            NoLayout,
+            _,
+            N,
+        >(
+            &bitmap, Vec::new(), &ops, floor, &Sequential
+        )
+        .await
+        .unwrap();
+        assert_eq!(witness.grafted_root, unbatched_witness.grafted_root);
+        let graftable = CHUNKS - usize::from(pending);
+        assert_eq!(*grafted.leaves(), graftable as u64);
+        let pending_digest = pending.then(|| ops_hasher.digest(&bitmap_chunks[CHUNKS - 1]));
         assert_eq!(
-            paired,
-            (
-                grafted.node_digest(left_pos, &a, &b),
-                grafted.node_digest(right_pos, &c, &d),
-            )
+            witness.pending_chunk_digest.as_ref(),
+            pending_digest.as_ref()
         );
+
+        // Compare every stored node and check the zero-chunk identity against the ops tree.
+        assert_eq!(grafted.size(), unbatched.size());
+        for pos in 0..*grafted.size() {
+            let pos = merkle::Position::new(pos);
+            assert_eq!(grafted.get_node(pos), unbatched.get_node(pos));
+        }
+        for (idx, chunk) in bitmap_chunks.iter().take(graftable).enumerate() {
+            let ops_pos = F::subtree_root_position(
+                merkle::Location::new((idx * N * 8) as u64),
+                height::<N>(),
+            );
+            let root = ops.get_node(ops_pos).unwrap();
+            let leaf = F::location_to_position(merkle::Location::new(idx as u64));
+            let expected = if *chunk == [0; N] {
+                root
+            } else {
+                ops_hasher.hash(&[chunk, &root])
+            };
+            assert_eq!(grafted.get_node(leaf), Some(expected));
+        }
+    }
+
+    #[test_traced]
+    fn test_grafted_rebuild_batches() {
+        deterministic::Runner::default().start(|_| async move {
+            check_grafted_rebuild::<mmr::Family, 8>(false).await;
+            check_grafted_rebuild::<mmb::Family, 16>(true).await;
+        });
     }
 
     /// Convert an ops-tree position at the grafting height back to its chunk index.
