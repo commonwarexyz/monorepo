@@ -45,12 +45,20 @@
 //! before GST, armed around the run. An aggressive plan makes the run
 //! safety-only; the runner lifts the slow verification when phase 1 ends,
 //! before the heal.
+//!
+//! A run with an axis also draws a congestion plan over its disrupter input
+//! (`congestion`), asked for after the channel cut ([`congestion_of`]): a
+//! persistent plan moves the budget to [`Phase::SafetyOnly`], a temporary
+//! plan makes each honest target [`Fault::Congested`] until GST. The plan is
+//! armed around the run, and a plan that bursts runs it inside
+//! [`clog::with_burst_release`] and checks neither RD-1 nor RD-2.
 
 use super::{
     Crash, Crashed, MarshalDisrupterInput,
     app::ApplicationChoice,
     channel_cut,
     coding_stack::CommitmentOf,
+    congestion,
     hetero::{self, Settings, VerifyDelayPlan},
     invariants::Liveness,
     runner::{run_coding_disrupter, run_standard_disrupter},
@@ -64,6 +72,7 @@ use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE,
     channel_cut::ChannelCutPlan,
     clog,
+    congestion::CongestionPlan,
     fault_budget::{self, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::{Axes, CRASH_TAG, FaultEnvelope, Heal, grant},
     hetero::HeteroPlan,
@@ -96,6 +105,8 @@ pub struct Report {
     pub crashed_with_state: Option<bool>,
     /// The channel cut of the run, as the budget admitted it.
     pub channel_cut: ChannelCutPlan,
+    /// The congestion of the run, as the budget admitted it.
+    pub congestion: CongestionPlan,
     /// The budget at the end of the run.
     pub budget: FaultBudget,
     /// The per-node settings of the honest engines.
@@ -108,13 +119,14 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "axes={} crash={} held={} slowed={} faulty_before_gst={} {} {} {} {}",
+            "axes={} crash={} held={} slowed={} faulty_before_gst={} {} {} {} {} {}",
             self.axes,
             self.crash.is_some(),
             self.held,
             self.slowed,
             self.faulty_before_gst,
             self.channel_cut,
+            self.congestion,
             self.budget,
             self.hetero,
             self.verify_delay
@@ -134,11 +146,17 @@ impl fmt::Display for Report {
 /// capacity. The disrupter sends no blocks; the clog layer releases what
 /// it holds paced, one message per poll; slow links and the cut change only the
 /// simulated network's links, and each receiver paces what an origin's link
-/// makes ready at once past one quota burst; a channel cut only drops
-/// messages; the crashed node is checked before its abort. Under a persistent
-/// channel cut that can keep every block from every honest node for the whole
-/// run (`channel_cut::may_starve_ingress`) the end-of-run check needs no
-/// decoded message (`channel_cut::end_sample`).
+/// makes ready at once past one quota burst; bandwidth and backlog limits
+/// change only the simulated network's transport, which drops what a full
+/// backlog cannot queue and, when the limits lift, delivers what they held
+/// to the same receivers; a channel cut only drops messages; the crashed
+/// node is checked before its abort. Under a persistent channel cut or
+/// persistent congestion that can keep every block from every honest node
+/// for the whole run (`channel_cut::may_starve_ingress`,
+/// `congestion::may_starve_ingress`) the end-of-run check needs no decoded
+/// message (`congestion::end_sample`). A run whose congestion bursts
+/// ([`clog::with_burst_release`]) hands the mailbox a clog's whole backlog in
+/// one poll, so it checks no RD-2 (`congestion::bursts`).
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -154,9 +172,11 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 ///
 /// RD-1 is checked as in every coding run. The stacked faults keep its
 /// precondition as RD-2's above: the clog layer and each receiver pace what
-/// they release, so a slow spell's backlog reaches the shard mailbox no more
-/// than one quota burst per origin at once. Under the same persistent channel
-/// cuts as RD-2, RD-1 needs no decoded shard at the end of the run.
+/// they release, so a slow spell's or a lifted limit's backlog reaches the
+/// shard mailbox no more than one quota burst per origin at once. Under the
+/// same persistent channel cuts and persistent congestion as RD-2, RD-1
+/// needs no decoded shard at the end of the run, and a run whose congestion
+/// bursts checks no RD-1.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
@@ -173,8 +193,9 @@ pub(crate) fn run(
     coding: bool,
     f: impl FnOnce(MarshalDisrupterInput),
 ) -> Report {
-    let (envelope, crash, budget, settings, cut) = prepare(envelope, coding);
-    run_prepared(envelope, crash, budget, settings, cut, f)
+    let (envelope, crash, mut budget, settings, cut) = prepare(envelope, coding);
+    let congestion = congestion_of(envelope.axes, &envelope.inner.raw_bytes, &mut budget);
+    run_prepared(envelope, crash, budget, settings, cut, congestion, f)
 }
 
 /// [`run`] for an input `I` that holds a disrupter input, which `base` gives:
@@ -186,18 +207,34 @@ pub(crate) fn run_with<I>(
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
     f: impl FnOnce(I),
 ) -> Report {
-    let (envelope, crash, budget, settings, cut) = prepare_with(envelope, coding, base);
-    run_prepared(envelope, crash, budget, settings, cut, f)
+    let (mut envelope, crash, mut budget, settings, cut) = prepare_with(envelope, coding, &base);
+    let raw_bytes = &base(&mut envelope.inner).raw_bytes;
+    let congestion = congestion_of(envelope.axes, raw_bytes, &mut budget);
+    run_prepared(envelope, crash, budget, settings, cut, congestion, f)
 }
 
-/// The run of [`run`] or [`run_with`] after its preparation, with `settings`
-/// and `cut` armed ([`channel_cut::arm`]).
+/// The congestion plan of a prepared run with fault axes `axes` over a
+/// disrupter input of `raw_bytes` ([`congestion::plan_of`]), asked of
+/// `budget` after every other fault ([`congestion::admit`]).
+pub(crate) fn congestion_of(
+    axes: Axes,
+    raw_bytes: &[u8],
+    budget: &mut FaultBudget,
+) -> CongestionPlan {
+    congestion::admit_marshal(congestion::plan_of(axes, raw_bytes), budget)
+}
+
+/// The run of [`run`] or [`run_with`] after its preparation, with `settings`,
+/// `cut` ([`channel_cut::arm`]) and `congestion` ([`congestion::arm`]) armed,
+/// inside [`clog::with_burst_release`] when `congestion` bursts.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_prepared<I>(
     envelope: FaultEnvelope<I>,
     crash: Option<Crash>,
     budget: FaultBudget,
     settings: Settings,
     cut: ChannelCutPlan,
+    congestion: CongestionPlan,
     f: impl FnOnce(I),
 ) -> Report {
     let axes = envelope.axes;
@@ -205,6 +242,7 @@ pub(crate) fn run_prepared<I>(
     let run = || {
         envelope.run_gated(budget, |inner| {
             let _cut = channel_cut::arm(cut);
+            let _congestion = congestion::arm(congestion);
             Crashed { inner, crash }.run(f);
             let crashed_with_state = super::crashed_with_state();
             let slowed = slow::log()
@@ -219,7 +257,8 @@ pub(crate) fn run_prepared<I>(
             (clog::held_this_run(), slowed, budget, crashed_with_state)
         })
     };
-    let (held, slowed, budget, crashed_with_state) = settings.run(run);
+    let (held, slowed, budget, crashed_with_state) =
+        clog::with_burst_release(congestion.unclog_burst(), || settings.run(run));
     Report {
         axes,
         crash,
@@ -228,6 +267,7 @@ pub(crate) fn run_prepared<I>(
         faulty_before_gst,
         crashed_with_state,
         channel_cut: cut,
+        congestion,
         budget,
         hetero: settings.hetero,
         verify_delay: settings.verify_delay,
@@ -351,6 +391,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock,
         channel_cut::{Channel, ChannelCutMode, ChannelMask, Direction, Scope},
+        congestion::{CongestionMode, Direction as CongestionDirection, Scope as CongestionScope},
         fault_envelope::Plans,
         hetero::{FORWARDING, HANDOFF, HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS},
         strategy::{HeaderMutation, StrategyChoice},
@@ -360,6 +401,7 @@ mod tests {
     use rand::Rng as _;
     use std::{
         collections::{BTreeMap, BTreeSet},
+        num::NonZeroUsize,
         panic,
         time::Duration,
     };
@@ -681,9 +723,15 @@ mod tests {
                 },
             );
             let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                run_prepared(envelope, crash, budget, settings, cut, |input| {
-                    stack(input, coding)
-                })
+                run_prepared(
+                    envelope,
+                    crash,
+                    budget,
+                    settings,
+                    cut,
+                    CongestionPlan::OFF,
+                    |input| stack(input, coding),
+                )
             }))
             .expect_err("the barrier panics");
             let message = payload
@@ -1099,10 +1147,10 @@ mod tests {
         crash_run(coding, Vec::new())
     }
 
-    /// The run of the checked input with [`CRASH`], the channel cut a seam
-    /// forces and no other fault, with the post-GST targets of `missed` out of
-    /// reach. The budget holds the crash's faults as [`prepare_with`] grants
-    /// them.
+    /// The run of the checked input with [`CRASH`], the channel cut and the
+    /// congestion seams force and no other fault, with the post-GST targets of
+    /// `missed` out of reach. The budget holds the crash's faults as
+    /// [`prepare_with`] grants them.
     fn crash_run(coding: bool, missed: Vec<usize>) -> (Report, usize) {
         let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
         let (envelope, _, mut budget, settings, cut) = prepare(envelope, coding);
@@ -1125,11 +1173,18 @@ mod tests {
                 },
             );
         }
+        let congestion = congestion_of(envelope.axes, &envelope.inner.raw_bytes, &mut budget);
         seams::reset();
         seams::force_phase2_miss(missed);
-        let report = run_prepared(envelope, Some(CRASH), budget, settings, cut, |input| {
-            stack(input, coding)
-        });
+        let report = run_prepared(
+            envelope,
+            Some(CRASH),
+            budget,
+            settings,
+            cut,
+            congestion,
+            |input| stack(input, coding),
+        );
         let restarts = seams::take_trace()
             .into_iter()
             .filter(|event| matches!(event, seams::Event::Restarted(..)))
@@ -1420,6 +1475,225 @@ mod tests {
                     .starts_with("fault budget: validator 1 still channel_cut at the heal barrier"),
                 "coding={coding}: {message}"
             );
+            assert!(!fault_budget::armed());
+        }
+    }
+
+    /// A congestion plan of `mode` over `scope` from selector 0: `bandwidth`
+    /// bytes per second both ways, a backlog of two messages and no burst.
+    fn congestion_plan(
+        mode: CongestionMode,
+        scope: CongestionScope,
+        bandwidth: usize,
+    ) -> CongestionPlan {
+        CongestionPlan {
+            mode,
+            scope,
+            direction: CongestionDirection::Both,
+            bandwidth,
+            backlog: NonZeroUsize::new(2),
+            peer_select: 0,
+            burst: false,
+        }
+    }
+
+    /// The target entry's run of the checked input with `plan` forced and no
+    /// other fault: RD-2 checked on the standard stack, RD-1 on the coding
+    /// one.
+    fn congestion_run(plan: CongestionPlan, coding: bool) -> Report {
+        let _forced = congestion::seams::force(plan);
+        let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+        seams::reset();
+        if coding {
+            fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+        } else {
+            fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+        }
+    }
+
+    /// The run of the checked input with `plan` forced, [`CRASH`] and no
+    /// other fault, RD-2 checked as in the targets: the limits start at the
+    /// crash's cut.
+    fn crash_congestion_run(plan: CongestionPlan, coding: bool) -> (Report, usize) {
+        let _forced = congestion::seams::force(plan);
+        ingress::checked(|| crash_run(coding, Vec::new()))
+    }
+
+    /// The prepared run keeps the forced plan: a temporary plan makes each
+    /// honest target congested until GST, a persistent plan makes the run
+    /// safety-only, and a run without an axis draws none.
+    #[test]
+    fn prepare_admits_the_congestion() {
+        for coding in [false, true] {
+            let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+            let (envelope, _, mut budget, _, _) = prepare(envelope, coding);
+            let raw_bytes = &envelope.inner.raw_bytes;
+            assert_eq!(
+                congestion_of(envelope.axes, raw_bytes, &mut budget),
+                CongestionPlan::OFF
+            );
+            for (mode, phase, congested) in [
+                (CongestionMode::Temporary, Phase::PreGst, true),
+                (CongestionMode::Persistent, Phase::SafetyOnly, false),
+            ] {
+                let plan = congestion_plan(mode, CongestionScope::PairHonest, 0);
+                let _forced = congestion::seams::force(plan);
+                let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+                let (envelope, _, mut budget, _, _) = prepare(envelope, coding);
+                let raw_bytes = &envelope.inner.raw_bytes;
+                assert_eq!(congestion_of(envelope.axes, raw_bytes, &mut budget), plan);
+                assert_eq!(budget.phase(), phase);
+                for node in 0..NUM_VALIDATORS as usize {
+                    assert_eq!(
+                        budget.faults(node).contains(&Fault::Congested),
+                        congested && (node == 1 || node == 2),
+                        "{plan} {node}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs under temporary congestion pass and repeat on both stacks: zero
+    /// bandwidth on every honest node, and 64 bytes per second on one, each
+    /// with a backlog of two messages, without a crash and with one. A
+    /// temporary plan keeps the run checked. Zero bandwidth on every node
+    /// delivers nothing before GST, so that run measures its post-GST
+    /// progress after the limits lift.
+    #[test]
+    fn temporary_congestion_runs_pass_and_repeat() {
+        use commonware_consensus_fuzz_core::reach;
+        let all = congestion_plan(CongestionMode::Temporary, CongestionScope::All, 0);
+        let single = congestion_plan(CongestionMode::Temporary, CongestionScope::SingleHonest, 64);
+        for coding in [false, true] {
+            let report = congestion_run(all, coding);
+            assert_eq!(report.congestion, all, "coding={coding}");
+            assert!(
+                reach::count(super::super::runner::POST_GST_MEASURED) > 0,
+                "coding={coding}"
+            );
+            assert_eq!(report, congestion_run(all, coding), "coding={coding}");
+            let report = congestion_run(single, coding);
+            assert_eq!(report.congestion, single, "coding={coding}");
+            assert_eq!(report, congestion_run(single, coding), "coding={coding}");
+            let crashed = crash_congestion_run(all, coding);
+            assert_eq!(crashed.0.congestion, all, "coding={coding}");
+            assert_eq!(
+                crashed,
+                crash_congestion_run(all, coding),
+                "coding={coding}"
+            );
+        }
+    }
+
+    /// A run under persistent congestion, zero bandwidth on every node,
+    /// checks safety only and ends without a panic on both stacks, RD-1 and
+    /// RD-2 checked with no decoded message needed at the end.
+    #[test]
+    fn a_persistent_congestion_run_checks_safety_only() {
+        use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        let plan = congestion_plan(CongestionMode::Persistent, CongestionScope::All, 0);
+        {
+            let _armed = congestion::arm(plan);
+            assert!(congestion::may_starve_ingress());
+            assert_eq!(congestion::end_sample(), ingress::Sample::Optional);
+        }
+        for coding in [false, true] {
+            let report = congestion_run(plan, coding);
+            assert_eq!(report.congestion, plan, "coding={coding}");
+            assert_eq!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+            assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0, "coding={coding}");
+        }
+    }
+
+    /// Runs whose congestion bursts release unpaced and repeat on both
+    /// stacks, over a clogged checked input: the burst-only plan and
+    /// temporary limits with a burst. Each runs inside the burst release,
+    /// which ends with the run, keeps its other checks and skips RD-1 and
+    /// RD-2.
+    #[test]
+    fn a_burst_run_releases_unpaced_and_repeats() {
+        let limited = CongestionPlan {
+            burst: true,
+            ..congestion_plan(CongestionMode::Temporary, CongestionScope::All, 256)
+        };
+        for coding in [false, true] {
+            for plan in [CongestionPlan::BURST_ONLY, limited] {
+                let burst_run = || {
+                    let _forced = congestion::seams::force(plan);
+                    let data = bytes(PINNED[0], 64);
+                    let envelope =
+                        FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0));
+                    seams::reset();
+                    ingress::checked(|| {
+                        run(envelope, coding, |input| {
+                            assert!(!clog::paced() && congestion::bursts());
+                            stack(input, coding);
+                        })
+                    })
+                };
+                let report = burst_run();
+                assert!(clog::paced() && !congestion::bursts());
+                assert_eq!(report.congestion, plan, "coding={coding}");
+                assert!(report.axes.clog(), "coding={coding}");
+                assert_eq!(report, burst_run(), "coding={coding}");
+            }
+        }
+    }
+
+    /// Control of the liveness switch: with node 1's post-GST target out of
+    /// reach, a crash run under temporary congestion fails by name after the
+    /// limits lift, and the same run under persistent congestion, which
+    /// checks safety only, ends without a panic, on both stacks.
+    #[test]
+    fn only_persistent_congestion_excuses_a_post_gst_stall() {
+        let modes = [CongestionMode::Temporary, CongestionMode::Persistent];
+        for coding in [false, true] {
+            for mode in modes {
+                let plan = congestion_plan(mode, CongestionScope::SingleHonest, 0);
+                let _forced = congestion::seams::force(plan);
+                let outcome =
+                    panic::catch_unwind(panic::AssertUnwindSafe(|| crash_run(coding, vec![1])));
+                seams::reset();
+                match (mode, outcome) {
+                    (CongestionMode::Persistent, Ok((report, _))) => {
+                        assert_eq!(report.congestion, plan, "coding={coding}");
+                    }
+                    (CongestionMode::Temporary, Err(payload)) => {
+                        let message = payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .unwrap_or_default();
+                        assert!(
+                            message.starts_with(NO_POST_GST_PROGRESS),
+                            "coding={coding}: {message}"
+                        );
+                    }
+                    (mode, Ok(_)) => panic!("coding={coding}: {mode:?} run passed"),
+                    (mode, Err(_)) => panic!("coding={coding}: {mode:?} run failed"),
+                }
+            }
+        }
+    }
+
+    /// A crash run under temporary congestion whose clear the run skips
+    /// stops at the heal barrier with the budget's named panic.
+    #[test]
+    fn unhealed_congestion_stops_the_run_at_the_barrier() {
+        let plan = congestion_plan(CongestionMode::Temporary, CongestionScope::SingleHonest, 0);
+        let target = plan.targets(NUM_VALIDATORS as usize, 1)[0];
+        let prefix =
+            format!("fault budget: validator {target} still congested at the heal barrier");
+        for coding in [false, true] {
+            let _unhealed = congestion::seams::leave_unhealed(plan);
+            let payload =
+                panic::catch_unwind(panic::AssertUnwindSafe(|| crash_run(coding, Vec::new())))
+                    .expect_err("the barrier panics");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(message.starts_with(&prefix), "coding={coding}: {message}");
             assert!(!fault_budget::armed());
         }
     }

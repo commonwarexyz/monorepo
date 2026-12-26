@@ -49,6 +49,7 @@ mod channel_cut;
 mod coding_disrupter;
 pub mod coding_stack;
 mod compound;
+pub(crate) mod congestion;
 mod crash;
 pub(crate) mod finalized_log;
 pub(crate) mod framing;

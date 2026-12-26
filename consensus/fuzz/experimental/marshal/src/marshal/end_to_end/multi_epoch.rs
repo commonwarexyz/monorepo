@@ -9,9 +9,10 @@
 //! [`MarshalDisrupterInput`] of the basic disrupter target. The run requires
 //! every honest node to deliver the [`target_height`] of the input: the
 //! `post_boundary_blocks`-th height of epoch `boundaries`. The faults come from
-//! the envelope as the compound target draws them (see `compound::run_with`);
-//! a crash's lead-in is taken modulo the target height, so it lands before,
-//! at or after any boundary.
+//! the envelope as the compound target draws them (see `compound::run_with`),
+//! the congestion plan asked of the budget after a pruning run moved it to
+//! safety only (`compound::congestion_of`); a crash's lead-in is taken modulo
+//! the target height, so it lands before, at or after any boundary.
 //!
 //! Every validator holds a scheme for each epoch `0..=MAX_EPOCHS`, all over the
 //! same four identities and one signing ledger, each under its own namespace
@@ -64,7 +65,7 @@ use super::{
         ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig,
         SelectedBlockBuilderApp,
     },
-    channel_cut, compound, crash,
+    channel_cut, compound, congestion, crash,
     finalized_log::FinalizedLog,
     framing::{FramedInput, MarshalConfigExt, framed_input},
     hetero,
@@ -526,10 +527,20 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
         if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
             budget.enter(BudgetPhase::SafetyOnly);
         }
+        let congestion =
+            compound::congestion_of(envelope.axes, &envelope.inner.base.raw_bytes, &mut budget);
         let mut outcome = None;
-        let compound = compound::run_prepared(envelope, crash, budget, settings, cut, |input| {
-            outcome = Some(run_multi_epoch::<P>(input));
-        });
+        let compound = compound::run_prepared(
+            envelope,
+            crash,
+            budget,
+            settings,
+            cut,
+            congestion,
+            |input| {
+                outcome = Some(run_multi_epoch::<P>(input));
+            },
+        );
         let outcome = outcome.expect("the run returns its outcome");
         Report {
             compound,
@@ -544,14 +555,15 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
 
 /// The liveness contract of a run: as the basic disrupter target decides it
 /// under the armed settings, and safety-only when the run prunes completed
-/// epochs or has a persistent channel cut. Raw marshal has no state sync, so a
-/// node that lags behind a slow link, a cut or ordinary jitter cannot fetch a
-/// height every other node has pruned.
+/// epochs or has a persistent channel cut or persistent congestion. Raw
+/// marshal has no state sync, so a node that lags behind a slow link, a cut
+/// or ordinary jitter cannot fetch a height every other node has pruned.
 fn liveness(input: &MarshalMultiEpochInput) -> Liveness {
     let base = &input.base;
     let mode = ModeLivenessInput {
         accepting_application: base.application == ApplicationChoice::AlwaysAccept,
         channel_cut_liveness_safe: !channel_cut::is_persistent(),
+        congestion_liveness_safe: !congestion::is_persistent(),
         prune_completed_epochs: input.prune_completed_epochs,
         ..Liveness::mode(base.handoff, base.optimistic_views, base.term_length)
     };
@@ -1875,6 +1887,11 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
+        // The armed congestion's limits start here, once the baseline links are
+        // in place, or at the crash's cut in a crash run.
+        if crash.is_none() {
+            congestion::apply_armed(&oracle, &participants).await;
+        }
         slow::spells(&context, &oracle, &participants);
 
         let genesis = genesis_block::<P>(participants[0].clone());
@@ -1985,6 +2002,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             let mailbox = node.mailbox.lock().take().expect("the victim is running");
             let before = Observed::read(&context, &mailbox, &node.application, idx, &stack).await;
             drop(mailbox);
+            congestion::apply_armed(&oracle, &participants).await;
             apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
             channel_cut::activate::<PublicKeyOf<P>>(&context);
             context.sleep(plan.isolate).await;
@@ -2147,7 +2165,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 &context,
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
-                channel_cut::end_sample(),
+                congestion::end_sample(),
             );
             Outcome {
                 target,
@@ -2166,6 +2184,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             }
         };
         let driver = MultiEpochDriver::<P, _> {
+            oracle: &oracle,
             participants: &participants,
             apps: &apps,
             target: target.get(),
@@ -2232,6 +2251,8 @@ async fn degrade<P: Simplex>(
 /// at most [`progress::SAFETY_TAIL_WINDOW`], which outlasts [`PRUNE_WINDOW`].
 /// The run ends with `finish`, its end-of-run checks.
 struct MultiEpochDriver<'a, P: Simplex, F> {
+    /// The network of the run.
+    oracle: &'a Oracle<PublicKeyOf<P>, deterministic::Context>,
     /// The participants, in index order.
     participants: &'a [PublicKeyOf<P>],
     /// The honest nodes' applications, by participant index.
@@ -2294,6 +2315,10 @@ where
             }
         };
         hetero::lift();
+        // Temporary bandwidth and backlog limits lift first, so what they held
+        // arrives within its link's latency and the heal's barrier finds the
+        // congestion healed.
+        congestion::clear_temporary(self.oracle, self.participants).await;
         // A temporary channel cut heals before anything held is released.
         channel_cut::heal_temporary::<PublicKeyOf<P>>();
         if early {
@@ -3001,6 +3026,102 @@ mod tests {
         });
         assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
         run(ChannelCutMode::Persistent);
+    }
+
+    /// A congestion plan of `mode` over `scope` from selector 0: `bandwidth`
+    /// bytes per second both ways, a backlog of two messages and no burst.
+    fn congestion_plan(
+        mode: commonware_consensus_fuzz_core::congestion::CongestionMode,
+        scope: commonware_consensus_fuzz_core::congestion::Scope,
+        bandwidth: usize,
+    ) -> commonware_consensus_fuzz_core::congestion::CongestionPlan {
+        commonware_consensus_fuzz_core::congestion::CongestionPlan {
+            mode,
+            scope,
+            direction: commonware_consensus_fuzz_core::congestion::Direction::Both,
+            bandwidth,
+            backlog: std::num::NonZeroUsize::new(2),
+            peer_select: 0,
+            burst: false,
+        }
+    }
+
+    /// The run of a checked input across two epoch boundaries with `plan`
+    /// forced and no other fault.
+    fn congestion_run(plan: commonware_consensus_fuzz_core::congestion::CongestionPlan) -> Report {
+        let _forced = congestion::seams::force(plan);
+        fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input(2, 3, 2, false, vec![5; 16]), &[]))
+    }
+
+    /// Runs under temporary congestion, zero bandwidth on every honest node
+    /// and 64 bytes per second on one, each with a backlog of two messages,
+    /// cross two epoch boundaries with liveness checked and give the same
+    /// report when they run again.
+    #[test]
+    fn temporary_congestion_runs_cross_epochs_and_repeat() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        for (scope, bandwidth) in [(Scope::All, 0), (Scope::SingleHonest, 64)] {
+            let plan = congestion_plan(CongestionMode::Temporary, scope, bandwidth);
+            let report = congestion_run(plan);
+            assert_eq!(report.compound.congestion, plan);
+            assert!(report.checked, "{plan}");
+            assert_eq!(report, congestion_run(plan), "{plan}");
+        }
+    }
+
+    /// A run under persistent congestion, zero bandwidth on every node,
+    /// checks safety only and ends without a panic, RD-2 checked with no
+    /// decoded message needed at the end.
+    #[test]
+    fn a_persistent_congestion_run_checks_safety_only() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        let plan = congestion_plan(CongestionMode::Persistent, Scope::All, 0);
+        let report = congestion_run(plan);
+        assert_eq!(report.compound.congestion, plan);
+        assert!(!report.checked);
+        assert_eq!(report.compound.budget.phase(), BudgetPhase::SafetyOnly);
+    }
+
+    /// Control of the congestion's liveness switch: the same cut-off node
+    /// fails the run by name under temporary congestion of node 1 and gets
+    /// no liveness verdict under persistent congestion.
+    #[test]
+    fn only_persistent_congestion_excuses_a_node_cut_off_in_epoch_one() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        let _planted = seams::isolate(1);
+        let message = failure(|| {
+            congestion_run(congestion_plan(
+                CongestionMode::Temporary,
+                Scope::SingleHonest,
+                64,
+            ));
+        });
+        assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+        congestion_run(congestion_plan(
+            CongestionMode::Persistent,
+            Scope::SingleHonest,
+            64,
+        ));
+    }
+
+    /// A run under temporary congestion whose clear the run skips stops at
+    /// the heal barrier with the budget's named panic: zero bandwidth on
+    /// every honest node delivers nothing before GST, so the run heals.
+    #[test]
+    fn unhealed_congestion_stops_the_run_at_the_barrier() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        let plan = congestion_plan(CongestionMode::Temporary, Scope::All, 0);
+        let _unhealed = congestion::seams::leave_unhealed(plan);
+        let message = failure(|| {
+            fuzz_marshal_standard_multi_epoch::<Mock>(envelope(
+                input(2, 3, 2, false, vec![5; 16]),
+                &[],
+            ));
+        });
+        assert!(
+            message.starts_with("fault budget: validator 1 still congested at the heal barrier"),
+            "{message}"
+        );
     }
 
     /// Control of the pruning switch: the same cut-off node in a run that
