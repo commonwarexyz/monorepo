@@ -61,7 +61,10 @@ use commonware_consensus_fuzz_core::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
     network_faults_for, print_fuzz_input,
-    progress::{self, HealMode, Phase, TargetPolicy, Watch},
+    progress::{
+        self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, TargetPolicy,
+        ThreePhaseDriver, Watch,
+    },
     reach, run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
     setup_degraded_network, setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
@@ -144,6 +147,22 @@ fn block_relay_gate<K>(
 /// The partition part of a block filter: the partition whose sides it keeps
 /// blocks between, `None` while it drops nothing.
 type BlockCut = Arc<commonware_utils::sync::Mutex<Option<Partition>>>;
+
+/// The reporter of an honest engine of a Standard run.
+type StandardRecorder<P> = ActivityRecorder<
+    deterministic::Context,
+    <P as simplex::Simplex>::Scheme,
+    <P as simplex::Simplex>::Elector,
+    Sha256Digest,
+>;
+
+/// The reporter of an honest engine of an audited Standard run.
+type AuditedRecorder<P> = RecordingReporter<
+    deterministic::Context,
+    <P as simplex::Simplex>::Scheme,
+    <P as simplex::Simplex>::Elector,
+    Sha256Digest,
+>;
 
 /// Drops mock blocks as `choice` says, those that `channel_cut` drops on the
 /// block relay ([`Channel::BlockRelay`]) and, while `cut` holds a partition
@@ -361,7 +380,7 @@ const GST_TAG: u8 = 0x5a;
 pub(crate) const SIMPLEX_GST_MAX: Duration = Duration::from_secs(5);
 
 /// Maximum simulated time a safety-only run with a network fault waits after
-/// its heal ([`end_fault_phase`], or Ghost's [`reach_gst`]).
+/// its heal ([`progress::run_three_phase`]).
 const POST_HEAL_SAFETY_TAIL: Duration = Duration::from_secs(3);
 
 /// Maximum simulated time a connected safety-only `DropRecipient` run waits
@@ -629,7 +648,7 @@ fn connected_window(required_containers: u64) -> Duration {
 /// The runtime of a standard or Ghost run of `input` on the tape `tape`:
 /// [`bounded_fuzz_runtime_config`], timing out [`progress::DEADLINE_MARGIN`]
 /// after the end of the run's progress windows, so that the named failure of
-/// [`join_finalizers`] comes first: [`connected_window`] after the start; for a
+/// its progress gate ([`progress::run_three_phase`]) comes first: [`connected_window`] after the start; for a
 /// run with a `gst`, its latest GST ([`gst_of`], [`FaultSchedule::latest_gst`]),
 /// `gst` plus [`post_gst_window`]; for a run with an armed gray-failure plan
 /// ([`gray`]) two of its windows, each window stretched by the slowest engine
@@ -651,14 +670,14 @@ fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> dete
     ))
 }
 
-/// A run at its heal, as [`end_fault_phase`] (or Ghost's [`reach_gst`]) found it.
+/// A run at its heal, as [`Healing::read`] (or Ghost's [`Gst::heal`]) gives it.
 pub(crate) struct Heal {
     /// The heal instant (GST, or earlier when an adaptive fault schedule
     /// completes before GST).
     at: SystemTime,
     /// The progress target: one above the highest view any reporter had
-    /// finalized at heal time, and after [`end_fault_phase`] at least the
-    /// run's `required_containers`.
+    /// finalized at heal time, and from [`Healing::read`] at least the run's
+    /// `required_containers`.
     target: u64,
     /// The view each reporter had finalized at heal time, in reporter order.
     views: Vec<u64>,
@@ -666,33 +685,24 @@ pub(crate) struct Heal {
 
 /// Waits until `at` arrives or, when `scheduler` is `Some` (an adaptive cut),
 /// until `scheduler` finishes (every scheduled fault view passed and the full
-/// mesh was restored), whichever comes first. Then ends the network faults of
-/// a Ghost run with a GST (see [`gst_of`]): aborts `scheduler` if still running,
-/// sets `healed` (the block relay filter's partition part), then ends the slow
-/// links, restores the full mesh and releases every clog ([`progress::heal`]).
-/// Returns the heal instant, each reporter's finalized view at that instant
-/// and the progress target, one above the highest of them
-/// ([`TargetPolicy::AdvanceGlobalMax`]). The caller requires the target only
-/// when `liveness` ([`should_bound_standard_liveness`]) holds, within
-/// [`post_gst_window`] (see [`join_finalizers`]); a run that withholds a block
-/// heals and runs only a short safety tail.
-///
-/// The heal installs the loss-free [`default_link`] on every pair, a degraded
-/// edge included, when `liveness` holds ([`HealMode::Progress`]): progress
-/// after GST is promised only when no honest message is dropped. Without
-/// `liveness` a pair with slow links gets its underlying link back
-/// ([`HealMode::SafetyOnly`]).
-#[allow(clippy::too_many_arguments)]
+/// mesh was restored), whichever comes first. Then ends the fault phase of a
+/// Ghost run with a GST (see [`gst_of`]) up to its heal: aborts `scheduler` if
+/// still running, reads each reporter's finalized view and sets `healed` (the
+/// block relay filter's partition part). The heal that follows
+/// ([`progress::heal`], from [`progress::run_three_phase`]) ends the slow links,
+/// restores the full mesh and releases every clog; it installs the loss-free
+/// [`default_link`] on every pair, a degraded edge included, when the run
+/// checks progress ([`HealMode::Progress`]): progress after GST is promised only
+/// when no honest message is dropped. A run that checks safety only gets each
+/// pair's underlying link back ([`HealMode::SafetyOnly`]). [`Gst::heal`] then
+/// gives the progress target.
 async fn reach_gst<K, R>(
     context: &deterministic::Context,
     at: SystemTime,
-    oracle: &Oracle<K, deterministic::Context>,
-    participants: &[K],
     scheduler: Option<Handle<()>>,
     healed: Option<&AtomicBool>,
-    liveness: bool,
     reporters: &mut [(K, R)],
-) -> Heal
+) -> Gst
 where
     K: Array,
     R: Monitor<Index = View>,
@@ -721,28 +731,46 @@ where
     if let Some(healed) = healed {
         healed.store(true, Ordering::Relaxed);
     }
-    let mode = if liveness {
-        HealMode::Progress
-    } else {
-        HealMode::SafetyOnly
-    };
-    let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
-    progress::heal(oracle, participants, &baseline, mode).await;
-    let target = TargetPolicy::AdvanceGlobalMax { cap: None }
-        .targets(&views)
-        .first()
-        .copied()
-        .unwrap_or(1);
-    fault_log::record(fault_log::Event::Heal {
-        at: fault_log::now(context),
-        views: views.clone(),
-        target,
-    });
-    #[cfg(test)]
-    tests::HEALS.with_borrow_mut(|heals| heals.push(target));
-    #[cfg(test)]
-    let target = tests::unreachable_or(target);
-    Heal { at, target, views }
+    Gst { at, views }
+}
+
+/// A Ghost run at its GST, as [`reach_gst`] found it before the heal.
+struct Gst {
+    /// The heal instant.
+    at: SystemTime,
+    /// The view each reporter had finalized at the heal instant, in reporter
+    /// order.
+    views: Vec<u64>,
+}
+
+impl Gst {
+    /// The run at its heal: the progress target is one above the highest
+    /// finalized view at the heal instant
+    /// ([`TargetPolicy::AdvanceGlobalMax`]). The caller requires it only when
+    /// the run checks progress ([`should_bound_standard_liveness`]), within
+    /// [`post_gst_window`]; a run that withholds a block runs only a short
+    /// safety tail.
+    fn heal(self, context: &deterministic::Context) -> Heal {
+        let target = TargetPolicy::AdvanceGlobalMax { cap: None }
+            .targets(&self.views)
+            .first()
+            .copied()
+            .unwrap_or(1);
+        fault_log::record(fault_log::Event::Heal {
+            at: fault_log::now(context),
+            views: self.views.clone(),
+            target,
+        });
+        #[cfg(test)]
+        tests::HEALS.with_borrow_mut(|heals| heals.push(target));
+        #[cfg(test)]
+        let target = tests::unreachable_or(target);
+        Heal {
+            at: self.at,
+            target,
+            views: self.views,
+        }
+    }
 }
 
 /// The network faults of a run with a [`FaultSchedule`] from their onset to GST
@@ -992,49 +1020,30 @@ where
 
 /// Ends the fault phase `phase` at its GST, or for an adaptive cut that is the
 /// run's only network fault when its scheduler finishes first (every scheduled
-/// view passed): stops the scheduler, sets `healed` (the block filter's
-/// partition part), heals a temporary channel cut ([`ChannelCutGate::heal`];
-/// a persistent one stays), lifts temporary bandwidth and backlog limits
-/// ([`congestion::clear`]; persistent ones stay), heals the network to
-/// `baseline` ([`progress::heal`]), and reads each reporter's finalized view.
-/// When `liveness` holds, every message sent before the heal counts in those
-/// views first, so a
-/// finalization that such a message completes is not progress after GST: the
-/// heal waits for them ([`await_pre_heal_messages`] with the reporters'
-/// nodes and the phase's longest in-flight time, [`longest_in_flight`]).
-/// Returns the heal instant, those views and the progress target: one above
-/// the highest of them
-/// ([`TargetPolicy::AdvanceGlobalMax`]) and at least `required_containers`.
-/// The caller requires the target only when `liveness`
-/// ([`should_bound_standard_liveness`]) holds, within [`post_gst_window`] (see
-/// [`join_finalizers`]); a run that withholds a block heals and runs only a
-/// short safety tail.
-///
-/// The heal installs each baseline edge's healthy link, a degraded or slow edge
-/// included, whatever `liveness` says; `liveness` decides only whether the heal
-/// opens the measured window of an armed fault budget ([`HealMode`]).
+/// view passed), up to its heal: stops the scheduler, sets `healed` (the block
+/// filter's partition part), heals a temporary channel cut
+/// ([`ChannelCutGate::heal`]; a persistent one stays) and lifts temporary
+/// bandwidth and backlog limits ([`congestion::clear`]; persistent ones stay).
+/// The heal that follows ([`progress::heal`], from [`progress::run_three_phase`])
+/// installs each baseline edge's healthy link, a degraded or slow edge
+/// included, in either [`HealMode`]; the mode decides only whether the heal
+/// opens the measured window of an armed fault budget. After it,
+/// [`Healing::settle`] and [`Healing::read`] give the run its baselines and
+/// target.
 ///
 /// The gray failure of a fault profile that lifts its faults before GST
-/// ([`fault_profile::FaultProfilePlan::heals_before_gst`]) heals first
+/// ([`fault_profile::FaultProfilePlan::heals_before_gst`]) heals here
 /// ([`GrayController::heal`]), and the budget records it, so the budget's heal
 /// barrier finds every family healed. That of a persistent profile outlasts the
-/// heal: its pairs are degraded again after it ([`GrayController::degrade`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn end_fault_phase<K, R>(
+/// heal: [`Healing::settle`] degrades its pairs again
+/// ([`GrayController::degrade`]).
+pub(crate) async fn end_fault_phase<K: Array>(
     context: &deterministic::Context,
     phase: FaultPhase<K>,
     oracle: &Oracle<K, deterministic::Context>,
     participants: &[K],
-    baseline: &BaselineTopology,
     healed: &AtomicBool,
-    liveness: bool,
-    required_containers: u64,
-    reporters: &mut [(K, R)],
-) -> Heal
-where
-    K: Array,
-    R: Monitor<Index = View>,
-{
+) -> Healing<K> {
     let FaultPhase {
         gst,
         scheduler,
@@ -1075,11 +1084,6 @@ where
     if let Some(gate) = &channel_cut {
         gate.heal();
     }
-    let mode = if liveness {
-        HealMode::Progress
-    } else {
-        HealMode::SafetyOnly
-    };
     let persistent = fault_profile::armed().is_some_and(|armed| !armed.plan.heals_before_gst());
     if let Some(controller) = gray.as_mut().filter(|_| !persistent) {
         controller.heal(context).await;
@@ -1096,53 +1100,89 @@ where
     if congestion.is_temporary() {
         congestion::clear(oracle, participants).await;
     }
-    progress::heal(oracle, participants, baseline, mode).await;
-    if let Some(controller) = gray.as_ref().filter(|_| persistent) {
-        controller.degrade(context).await;
+    Healing {
+        at,
+        in_flight,
+        gray: gray.filter(|_| persistent),
     }
-    if liveness {
-        let honest: Vec<K> = reporters.iter().map(|(key, _)| key.clone()).collect();
-        await_pre_heal_messages(context, &honest, in_flight).await;
-    }
-    let views = finalized_views(reporters).await;
-    let target = TargetPolicy::AdvanceGlobalMax { cap: None }
-        .targets(&views)
-        .first()
-        .copied()
-        .unwrap_or(1)
-        .max(required_containers);
-    fault_log::record(fault_log::Event::Heal {
-        at: fault_log::now(context),
-        views: views.clone(),
-        target,
-    });
-    #[cfg(test)]
-    tests::HEALS.with_borrow_mut(|heals| heals.push(target));
-    #[cfg(test)]
-    let target = tests::unreachable_or(target);
-    Heal { at, target, views }
 }
 
-/// Waits until the messages sent before a heal have reached the honest nodes
-/// `honest` and been acted on, so finalized views read next count them: until
-/// each has crossed its link (`in_flight`, the longest a message sent before
-/// the heal takes), until each of those nodes has read every message the
-/// network delivered to it by then ([`clog::drain`]: in a clog's queue, its
-/// receivers' pacing queue or the network's receiver), failing with
-/// [`BLIND_AFTER_GST`] when one has not within [`CLOG_DRAIN_BOUND`], and then
-/// [`PROCESSING_ALLOWANCE`] more.
-pub(crate) async fn await_pre_heal_messages<K: Array>(
-    context: &deterministic::Context,
-    honest: &[K],
+/// A run whose fault phase [`end_fault_phase`] ended, before and after its heal.
+pub(crate) struct Healing<K: Array> {
+    /// The heal instant (GST, or earlier when an adaptive fault schedule
+    /// completes before GST).
+    at: SystemTime,
+    /// The longest a message sent before the heal can take to cross its link
+    /// ([`longest_in_flight`]).
     in_flight: Duration,
-) {
-    context.sleep(in_flight).await;
-    if !clog::drain(context, honest, CLOG_DRAIN_BOUND).await {
-        panic!(
-            "{BLIND_AFTER_GST}: an honest node left messages delivered before the heal unread for {CLOG_DRAIN_BOUND:?}"
-        );
+    /// The gray failure of a persistent fault profile, which outlasts the heal.
+    gray: Option<GrayController<K>>,
+}
+
+impl<K: Array> Healing<K> {
+    /// Runs right after the heal: degrades the pairs of a persistent gray
+    /// failure again and, under [`HealMode::Progress`], waits until every
+    /// message sent before the heal counts in the finalized views read next
+    /// ([`progress::await_pre_heal_messages`] with the honest nodes `honest`
+    /// and the phase's longest in-flight time), so a finalization that such a
+    /// message completes is not progress after GST.
+    ///
+    /// # Panics
+    ///
+    /// With [`BLIND_AFTER_GST`] when an honest node leaves those messages
+    /// unread for [`progress::CLOG_DRAIN_BOUND`].
+    pub(crate) async fn settle(
+        &self,
+        context: &deterministic::Context,
+        honest: &[K],
+        mode: HealMode,
+    ) {
+        if let Some(controller) = &self.gray {
+            controller.degrade(context).await;
+        }
+        if mode == HealMode::Progress {
+            progress::await_pre_heal_messages(context, honest, self.in_flight, BLIND_AFTER_GST)
+                .await;
+        }
     }
-    context.sleep(PROCESSING_ALLOWANCE).await;
+
+    /// Reads each reporter's finalized view and returns the run at its heal:
+    /// those views and the progress target, one above the highest of them
+    /// ([`TargetPolicy::AdvanceGlobalMax`]) and at least `required_containers`.
+    /// The caller requires the target only when the run checks progress
+    /// ([`should_bound_standard_liveness_for`]), within [`post_gst_window`]; a
+    /// run that withholds a block runs only a short safety tail.
+    pub(crate) async fn read<R>(
+        &self,
+        context: &deterministic::Context,
+        required_containers: u64,
+        reporters: &mut [(K, R)],
+    ) -> Heal
+    where
+        R: Monitor<Index = View>,
+    {
+        let views = finalized_views(reporters).await;
+        let target = TargetPolicy::AdvanceGlobalMax { cap: None }
+            .targets(&views)
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .max(required_containers);
+        fault_log::record(fault_log::Event::Heal {
+            at: fault_log::now(context),
+            views: views.clone(),
+            target,
+        });
+        #[cfg(test)]
+        tests::HEALS.with_borrow_mut(|heals| heals.push(target));
+        #[cfg(test)]
+        let target = tests::unreachable_or(target);
+        Heal {
+            at: self.at,
+            target,
+            views,
+        }
+    }
 }
 
 /// The view each reporter of `reporters` has finalized, in reporter order.
@@ -1157,18 +1197,6 @@ where
     }
     views
 }
-
-/// How long a heal waits for the honest nodes to read every message the
-/// network delivered to them before it ([`clog::drain`]) before it fails
-/// with [`BLIND_AFTER_GST`]. The wait is part
-/// of the post-GST window ([`post_gst_window`]), which counts from the heal.
-const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
-
-/// How long a heal waits, once the nodes have read every message sent before
-/// it, for them to act on what they read before it reads their finalized
-/// views. An engine finalizes within a few runtime cycles of reading what
-/// completes a view.
-const PROCESSING_ALLOWANCE: Duration = Duration::from_millis(100);
 
 /// The start of the failure message of a run whose heal cannot read fresh
 /// baselines: an honest node has not read every message the network delivered
@@ -1318,24 +1346,8 @@ async fn join_finalizers<K, R>(
             join_all(finalizers).await;
             true
         },
-        async |node| {
-            let (_, reporter) = reporters
-                .iter_mut()
-                .find(|(key, _)| *key == participants[node])
-                .expect("every watched node has a reporter");
-            reporter.subscribe().await.0.get()
-        },
-        |stall| {
-            let engines: Vec<_> = stall
-                .watched
-                .iter()
-                .map(|watch| {
-                    let key = &participants[watch.node];
-                    (watch.node, state_bounds::Node::public_key(key))
-                })
-                .collect();
-            Some(stall_state(context, &engines))
-        },
+        async |node| reporter_view(participants, reporters, node).await,
+        |stall| Some(watched_stall_state(context, participants, stall)),
     )
     .await;
 }
@@ -1419,67 +1431,108 @@ pub(crate) async fn join_counted<K: Array, T: Send + 'static>(
         .collect()
 }
 
-/// Bounded wait for a run that checks safety only (`target` is `None`):
+/// The bounded wait of a run that checks safety only: the target it waits for
+/// with the index of the validator it withholds a block from, if any, and its
+/// cap ([`safety_tail`]).
+struct SafetyTail {
+    /// The target the non-withheld honest validators wait for, and the
+    /// withheld validator; `None` for a wait that waits for nothing.
+    wait: Option<(u64, Option<usize>)>,
+    /// The longest the wait lasts.
+    cap: Duration,
+}
+
+/// The bounded wait of a run that checks safety only:
 ///
-/// - A trusted continuation (`trusted` is `true`) sleeps [`MAX_SLEEP_DURATION`].
-/// - After a heal (`heal` is `Some`), waits for the non-withheld honest
-///   validators to pass the post-heal target (and the withheld view plus two
-///   when a block is withheld), capped at [`POST_HEAL_SAFETY_TAIL`].
+/// - A trusted continuation (`trusted` is `true`) waits
+///   [`MAX_SLEEP_DURATION`] for nothing.
+/// - After a heal (`heal` is `Some`), the non-withheld honest validators wait
+///   for the post-heal target (and the withheld view plus two when a block is
+///   withheld), at most [`POST_HEAL_SAFETY_TAIL`].
 /// - A connected run with a withheld block (`DropRecipient`) and no GST waits
 ///   for the non-withheld honest validators to reach
-///   `required_containers.max(withheld_view + 2)`, capped at
+///   `required_containers.max(withheld_view + 2)`, at most
 ///   [`DROP_RECIPIENT_WAIT_CAP`].
 /// - Any other safety-only run (an invalid configuration or aggressive
-///   settings, with no GST and no withheld block) sleeps
-///   [`MAX_SLEEP_DURATION`], or [`POST_HEAL_SAFETY_TAIL`] when `scale` is not
+///   settings, with no GST and no withheld block) waits [`MAX_SLEEP_DURATION`]
+///   for nothing, or [`POST_HEAL_SAFETY_TAIL`] when `scale` is not
 ///   liveness-safe.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn wait_safety_only<K, R>(
-    context: &deterministic::Context,
+fn safety_tail(
     trusted: bool,
     scale: WindowScale,
     heal: Option<&Heal>,
     block_filter: BlockFilterChoice,
     required_containers: u64,
-    participants: &[K],
-    reporters: &mut [(K, R)],
-    skip: Option<&K>,
-) where
-    K: Array,
-    R: Monitor<Index = View>,
-{
+) -> SafetyTail {
     if trusted {
-        context.sleep(MAX_SLEEP_DURATION).await;
-        return;
+        return SafetyTail {
+            wait: None,
+            cap: MAX_SLEEP_DURATION,
+        };
     }
-    let (target, cap, withheld_target) = match (heal, block_filter) {
-        (Some(heal), BlockFilterChoice::DropRecipient { view, target_idx }) => (
-            heal.target.max(view.get().saturating_add(2)),
-            POST_HEAL_SAFETY_TAIL,
-            participants.get(target_idx as usize),
-        ),
-        (Some(heal), BlockFilterChoice::None) => (heal.target, POST_HEAL_SAFETY_TAIL, None),
-        (None, BlockFilterChoice::DropRecipient { view, target_idx }) => (
-            required_containers.max(view.get().saturating_add(2)),
-            DROP_RECIPIENT_WAIT_CAP,
-            participants.get(target_idx as usize),
-        ),
-        (None, BlockFilterChoice::None) => {
-            let tail = if scale.is_liveness_safe() {
+    match (heal, block_filter) {
+        (Some(heal), BlockFilterChoice::DropRecipient { view, target_idx }) => SafetyTail {
+            wait: Some((
+                heal.target.max(view.get().saturating_add(2)),
+                Some(target_idx as usize),
+            )),
+            cap: POST_HEAL_SAFETY_TAIL,
+        },
+        (Some(heal), BlockFilterChoice::None) => SafetyTail {
+            wait: Some((heal.target, None)),
+            cap: POST_HEAL_SAFETY_TAIL,
+        },
+        (None, BlockFilterChoice::DropRecipient { view, target_idx }) => SafetyTail {
+            wait: Some((
+                required_containers.max(view.get().saturating_add(2)),
+                Some(target_idx as usize),
+            )),
+            cap: DROP_RECIPIENT_WAIT_CAP,
+        },
+        (None, BlockFilterChoice::None) => SafetyTail {
+            wait: None,
+            cap: if scale.is_liveness_safe() {
                 MAX_SLEEP_DURATION
             } else {
                 POST_HEAL_SAFETY_TAIL
-            };
-            context.sleep(tail).await;
-            return;
-        }
-    };
+            },
+        },
+    }
+}
+
+/// Subscribes to each reporter of `reporters`, in order, except `skip` and the
+/// participant at index `withheld`, and spawns for it a task that ends once
+/// the reporter has finalized `target`. Returns the tasks and one watch per
+/// task (the reporter's index in `participants`, its finalized view at its
+/// subscription, and `target`).
+async fn spawn_tail_finalizers<K, R>(
+    context: &deterministic::Context,
+    participants: &[K],
+    reporters: &mut [(K, R)],
+    target: u64,
+    skip: Option<&K>,
+    withheld: Option<usize>,
+) -> (Vec<Handle<()>>, Vec<Watch>)
+where
+    K: Array,
+    R: Monitor<Index = View>,
+{
+    let withheld = withheld.and_then(|index| participants.get(index));
     let mut finalizers = Vec::new();
+    let mut watches = Vec::new();
     for (validator, reporter) in reporters.iter_mut() {
-        if skip == Some(validator) || withheld_target == Some(validator) {
+        if skip == Some(validator) || withheld == Some(validator) {
             continue;
         }
         let (mut latest, mut monitor): (View, IndexSubscription<View>) = reporter.subscribe().await;
+        watches.push(Watch {
+            node: participants
+                .iter()
+                .position(|key| key == validator)
+                .expect("every reporter is a participant"),
+            baseline: latest.get(),
+            target,
+        });
         finalizers.push(
             context
                 .child("finalizer")
@@ -1491,19 +1544,63 @@ pub(crate) async fn wait_safety_only<K, R>(
                 }),
         );
     }
+    (finalizers, watches)
+}
+
+/// Waits until every task of `finalizers` has ended or the window of `phase`
+/// ends ([`progress::race`]), and returns whether the tasks ended; without a
+/// task it waits out the window. A wait under [`HealMode::SafetyOnly`] that
+/// misses aborts the tasks.
+async fn race_finalizers(
+    context: &deterministic::Context,
+    phase: &Phase<'_>,
+    finalizers: &mut Vec<Handle<()>>,
+) -> bool {
     if finalizers.is_empty() {
-        context.sleep(cap).await;
-        return;
+        context.sleep_until(phase.deadline()).await;
+        return true;
     }
-    let reached = select! {
-        _ = join_all(finalizers.iter_mut()) => true,
-        _ = context.sleep(cap) => false,
-    };
-    if !reached {
-        for handle in finalizers {
+    let reached = progress::race(context, phase, async {
+        join_all(finalizers.iter_mut()).await;
+        true
+    })
+    .await;
+    if !reached && phase.mode == HealMode::SafetyOnly {
+        for handle in finalizers.drain(..) {
             handle.abort();
         }
     }
+    reached
+}
+
+/// The finalized view of the reporter of node `node`.
+async fn reporter_view<K, R>(participants: &[K], reporters: &mut [(K, R)], node: usize) -> u64
+where
+    K: Array,
+    R: Monitor<Index = View>,
+{
+    let (_, reporter) = reporters
+        .iter_mut()
+        .find(|(key, _)| *key == participants[node])
+        .expect("every watched node has a reporter");
+    reporter.subscribe().await.0.get()
+}
+
+/// [`stall_state`] over the engines of the watched nodes of `stall`.
+fn watched_stall_state<K: Array>(
+    context: &deterministic::Context,
+    participants: &[K],
+    stall: &progress::Stall<'_>,
+) -> String {
+    let engines: Vec<_> = stall
+        .watched
+        .iter()
+        .map(|watch| {
+            let key = &participants[watch.node];
+            (watch.node, state_bounds::Node::public_key(key))
+        })
+        .collect();
+    stall_state(context, &engines)
 }
 
 /// Terms past the sync point that [`wait_honest_terms`] waits for every honest
@@ -1631,7 +1728,7 @@ where
     Some(after)
 }
 
-/// The progress window of a standard or Ghost run's wait: [`post_gst_window`]
+/// The progress phase of a [`join_finalizers`] wait: [`post_gst_window`]
 /// after its GST when it has a `heal`, else [`connected_window`] from
 /// `started`, the start of its runtime, stretched by the slowest of its engines
 /// (`scale`, [`WindowScale::scale_window`]).
@@ -1883,20 +1980,19 @@ async fn standard_network<P: simplex::Simplex>(
     }
 }
 
-/// The network faults of a Standard run once its engines run, and the progress
-/// target the run must then reach, if any, with its heal.
+/// The network faults of a Standard run once its engines run, up to its heal,
+/// and how they end ([`FaultPhaseOutcome`]).
 ///
 /// A trusted continuation (`runner`) releases its prefix, applies the base's
-/// adaptive cut and channel cut from there and checks safety only: no target
-/// and no heal. A run
-/// with a `schedule` runs its lead-in, its fault phase and its heal
-/// ([`start_fault_phase`], [`end_fault_phase`]); when it must make progress
-/// ([`should_bound_standard_liveness_for`]) its target is the heal's. Any other run
-/// has no network fault and must finalize `required_containers` when it must
-/// make progress.
+/// adaptive cut and channel cut from there and has no heal: its wait counts
+/// from the end of the release. A run with a `schedule` runs its lead-in and
+/// its fault phase up to its heal ([`start_fault_phase`], [`end_fault_phase`])
+/// and returns what the heal leaves to do ([`Healing`]). Any other run has no
+/// network fault: its wait counts from `started`, the start of its runtime.
 #[allow(clippy::too_many_arguments)]
 async fn standard_faults<P, R>(
     context: &deterministic::Context,
+    started: SystemTime,
     schedule: Option<&FaultSchedule>,
     runner: Option<&mut continuation::Runner<P>>,
     input: &mut FuzzInput,
@@ -1909,12 +2005,11 @@ async fn standard_faults<P, R>(
     healed: &AtomicBool,
     channel_cut: &Arc<ChannelCutGate<PublicKeyOf<P>>>,
     reporters: &mut [(PublicKeyOf<P>, R)],
-) -> (Option<u64>, Option<Heal>)
+) -> (FaultPhaseOutcome, Option<Healing<PublicKeyOf<P>>>)
 where
     P: simplex::Simplex,
     R: Monitor<Index = View>,
 {
-    let liveness = should_bound_standard_liveness_for::<P>(input);
     if let Some(runner) = runner {
         let (rebase, initial_partition) = trusted::release_standard(
             runner,
@@ -1938,10 +2033,11 @@ where
             initial_partition,
         )
         .await;
-        return (None, None);
+        let since = context.current();
+        return (FaultPhaseOutcome::Connected { since }, None);
     }
     let Some(schedule) = schedule else {
-        return (liveness.then_some(input.required_containers), None);
+        return (FaultPhaseOutcome::Connected { since: started }, None);
     };
     let phase = start_fault_phase::<P, _>(
         context,
@@ -1955,19 +2051,287 @@ where
         reporters,
     )
     .await;
-    let heal = end_fault_phase(
-        context,
-        phase,
-        oracle,
-        participants,
-        baseline,
-        healed,
-        liveness,
-        input.required_containers,
-        reporters,
-    )
-    .await;
-    (liveness.then_some(heal.target), Some(heal))
+    let healing = end_fault_phase(context, phase, oracle, participants, healed).await;
+    (FaultPhaseOutcome::Heal, Some(healing))
+}
+
+/// What the end-of-run checks of a Standard or audited Standard run take back
+/// from its [`StandardDriver`].
+struct StandardEnd<P: simplex::Simplex, R> {
+    /// The honest reporters.
+    reporters: Vec<(PublicKeyOf<P>, R)>,
+    /// The trusted continuation, if the run is one.
+    runner: Option<continuation::Runner<P>>,
+    /// The run's input.
+    input: FuzzInput,
+    /// The view the honest-term check judges terms after, when the run reached
+    /// its sync point ([`wait_honest_terms`]).
+    honest_terms_after: Option<u64>,
+}
+
+/// The [`progress::ThreePhaseDriver`] of a Standard or audited Standard run:
+/// [`standard_faults`] for its fault phase, the finalized views of its honest
+/// reporters for its progress, and `finish` for its end-of-run checks.
+///
+/// A run that checks progress waits for its honest reporters, except `skip`,
+/// to finalize the target: the heal's ([`Healing::read`]) within
+/// [`post_gst_window`] of the heal, or `required_containers` within
+/// [`connected_window`] of `started`, each stretched by the slowest engine
+/// ([`FuzzInput::window_scale`]). A run with a gray-failure plan (`gray`) runs
+/// its phases instead ([`gray::phases`]). A passed gate is followed by the
+/// progress-gap check ([`check_gaps`]) and, when `honest_terms` is set and the
+/// run has no backlog past its heal ([`backlog_free`]), the honest-term tail.
+/// A run that checks safety only waits its [`safety_tail`].
+struct StandardDriver<'a, P: simplex::Simplex, R, H, F> {
+    mode: HealMode,
+    started: SystemTime,
+    schedule: Option<&'a FaultSchedule>,
+    runner: Option<continuation::Runner<P>>,
+    input: FuzzInput,
+    oracle: &'a Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &'a [PublicKeyOf<P>],
+    schemes: &'a [P::Scheme],
+    relay: &'a Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    baseline: &'a BaselineTopology,
+    cut: Option<&'a BlockCut>,
+    healed: &'a AtomicBool,
+    channel_cut: &'a Arc<ChannelCutGate<PublicKeyOf<P>>>,
+    reporters: Vec<(PublicKeyOf<P>, R)>,
+    gray: Option<&'a mut GrayController<PublicKeyOf<P>>>,
+    skip: Option<&'a PublicKeyOf<P>>,
+    /// Whether a planted post-heal outage applies ([`tests::plant_outage`]).
+    #[cfg(test)]
+    outage: bool,
+    /// The honest-term tail, for a run whose honest applications always
+    /// certify; it takes the honest reporters.
+    honest_terms: Option<H>,
+    finish: F,
+    /// What the heal leaves to do.
+    healing: Option<Healing<PublicKeyOf<P>>>,
+    /// The run at its heal.
+    heal: Option<Heal>,
+    /// The progress target of a run that checks progress.
+    target: u64,
+    /// The gate's finalizer tasks.
+    finalizers: Vec<Handle<()>>,
+    /// The advances the progress-gap check judges.
+    gaps: Option<Advances>,
+    /// The view the honest-term check judges terms after.
+    honest_terms_after: Option<u64>,
+}
+
+impl<P, R, H, F, T> ThreePhaseDriver for StandardDriver<'_, P, R, H, F>
+where
+    P: simplex::Simplex,
+    R: Monitor<Index = View>,
+    H: AsyncFnOnce(&mut [(PublicKeyOf<P>, R)]) -> Option<u64>,
+    F: AsyncFnOnce(StandardEnd<P, R>) -> T,
+{
+    type Key = PublicKeyOf<P>;
+    type EndResult = T;
+
+    fn mode(&self) -> HealMode {
+        self.mode
+    }
+
+    fn baseline(&self) -> BaselineTopology {
+        self.baseline.clone()
+    }
+
+    fn failure_prefix(&self, healed: bool) -> &'static str {
+        if healed {
+            NO_PROGRESS_AFTER_GST
+        } else {
+            NO_PROGRESS
+        }
+    }
+
+    async fn run_fault_phase(&mut self, context: &deterministic::Context) -> FaultPhaseOutcome {
+        let (outcome, healing) = standard_faults::<P, _>(
+            context,
+            self.started,
+            self.schedule,
+            self.runner.as_mut(),
+            &mut self.input,
+            self.oracle,
+            self.participants,
+            self.schemes,
+            self.relay,
+            self.baseline,
+            self.cut,
+            self.healed,
+            self.channel_cut,
+            &mut self.reporters,
+        )
+        .await;
+        self.healing = healing;
+        outcome
+    }
+
+    async fn after_heal(&mut self, context: &deterministic::Context, _healed_at: SystemTime) {
+        if let Some(healing) = &self.healing {
+            let honest: Vec<_> = self.reporters.iter().map(|(key, _)| key.clone()).collect();
+            healing.settle(context, &honest, self.mode).await;
+        }
+    }
+
+    async fn plan_post_gst(
+        &mut self,
+        context: &deterministic::Context,
+        healed_at: Option<SystemTime>,
+    ) -> PostGstPlan {
+        let required = self.input.required_containers;
+        if let Some(healing) = &self.healing {
+            self.heal = Some(healing.read(context, required, &mut self.reporters).await);
+        }
+        let scale = self.input.window_scale();
+        let progress_window = scale.scale_window(match healed_at {
+            Some(_) => post_gst_window(required),
+            None => connected_window(required),
+        });
+        if self.mode == HealMode::SafetyOnly {
+            let tail = safety_tail(
+                self.runner.is_some(),
+                scale,
+                self.heal.as_ref(),
+                self.input.block_filter,
+                required,
+            );
+            let watches = match tail.wait {
+                Some((target, withheld)) => {
+                    let (finalizers, watches) = spawn_tail_finalizers(
+                        context,
+                        self.participants,
+                        &mut self.reporters,
+                        target,
+                        self.skip,
+                        withheld,
+                    )
+                    .await;
+                    self.finalizers = finalizers;
+                    watches
+                }
+                None => Vec::new(),
+            };
+            return PostGstPlan::Wait {
+                watches,
+                progress_window,
+                safety_tail: tail.cap,
+            };
+        }
+        let target = self.heal.as_ref().map_or(required, |heal| heal.target);
+        if self.gray.is_some() {
+            self.target = target;
+            return PostGstPlan::Wait {
+                watches: Vec::new(),
+                progress_window,
+                safety_tail: POST_HEAL_SAFETY_TAIL,
+            };
+        }
+        #[cfg(test)]
+        let target = tests::unreachable_or(target);
+        #[cfg(test)]
+        if self.outage {
+            tests::plant_outage(
+                context,
+                self.oracle,
+                self.participants,
+                self.baseline,
+                self.heal.as_ref(),
+                &mut self.reporters,
+            )
+            .await;
+        }
+        self.gaps = gaps_checked::<P>(
+            self.runner.is_none()
+                && self.input.knobs.is_default()
+                && self.input.hetero.is_homogeneous(),
+            self.input.certify,
+        );
+        let (finalizers, watches) = spawn_clocked_finalizers(
+            context,
+            self.participants,
+            &mut self.reporters,
+            target,
+            self.skip,
+            self.heal.as_ref().map(|heal| heal.views.as_slice()),
+            self.gaps.as_ref(),
+        )
+        .await;
+        self.finalizers = finalizers;
+        PostGstPlan::Wait {
+            watches,
+            progress_window,
+            safety_tail: POST_HEAL_SAFETY_TAIL,
+        }
+    }
+
+    async fn wait_gate(
+        &mut self,
+        context: &deterministic::Context,
+        phase: &Phase<'_>,
+        _watches: &[Watch],
+    ) -> bool {
+        if let Some(controller) = self
+            .gray
+            .as_deref_mut()
+            .filter(|_| self.mode == HealMode::Progress)
+        {
+            gray::phases(
+                context,
+                self.oracle,
+                controller,
+                self.participants,
+                &mut self.reporters,
+                self.target,
+            )
+            .await;
+            return true;
+        }
+        race_finalizers(context, phase, &mut self.finalizers).await
+    }
+
+    async fn current_progress(&mut self, node: usize) -> u64 {
+        reporter_view(self.participants, &mut self.reporters, node).await
+    }
+
+    fn on_stall(
+        &mut self,
+        context: &deterministic::Context,
+        stall: &progress::Stall<'_>,
+    ) -> Option<String> {
+        Some(watched_stall_state(context, self.participants, stall))
+    }
+
+    async fn after_gate(
+        &mut self,
+        _context: &deterministic::Context,
+        phase: Option<&Phase<'_>>,
+        outcome: PipelineOutcome,
+    ) {
+        let (Some(phase), Some(true)) = (phase, outcome.gate_reached) else {
+            return;
+        };
+        if self.mode == HealMode::SafetyOnly || self.gray.is_some() {
+            return;
+        }
+        check_gaps(self.gaps.take(), phase, self.input.configuration.faults);
+        if backlog_free()
+            && let Some(honest_terms) = self.honest_terms.take()
+        {
+            self.honest_terms_after = honest_terms(&mut self.reporters).await;
+        }
+    }
+
+    async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
+        (self.finish)(StandardEnd {
+            reporters: self.reporters,
+            runner: self.runner,
+            input: self.input,
+            honest_terms_after: self.honest_terms_after,
+        })
+        .await
+    }
 }
 
 /// The trace-collection stack: a shared registry with a filtered
@@ -2708,264 +3072,222 @@ fn run_standard_once_armed<P: simplex::Simplex>(
             reporters.push((validator, reporter));
         }
 
-        let (target, heal) = standard_faults::<P, _>(
-            &context,
-            schedule.as_ref(),
-            runner.as_mut(),
-            &mut input,
-            &oracle,
-            &participants,
-            &schemes,
-            &relay,
-            &baseline,
-            cut.as_ref(),
-            &healed,
-            &channel_cut,
-            &mut reporters,
-        )
-        .await;
+        let mode = if runner.is_none() && should_bound_standard_liveness_for::<P>(&input) {
+            HealMode::Progress
+        } else {
+            HealMode::SafetyOnly
+        };
         // The sync point of a run whose honest applications always certify. A
         // quiet run has none: its own check judges every term. Clogs, slow links
         // and gray failures leave backlogs past their heal ([`backlog_free`]), so
-        // those runs have none either.
-        let mut honest_terms_after = None;
-        if let (Some(controller), Some(target)) = (gray.as_mut(), target) {
-            gray::phases(
-                &context,
-                &oracle,
-                controller,
-                &participants,
-                &mut reporters,
-                target,
-            )
-            .await;
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-        } else if let Some(target) = target {
-            #[cfg(test)]
-            let target = tests::unreachable_or(target);
-            #[cfg(test)]
-            tests::plant_outage(
-                &context,
-                &oracle,
-                &participants,
-                &baseline,
-                heal.as_ref(),
-                &mut reporters,
-            )
-            .await;
-            let gaps = gaps_checked::<P>(
-                runner.is_none() && input.knobs.is_default() && input.hetero.is_homogeneous(),
-                input.certify,
-            );
-            let (finalizers, watches) = spawn_clocked_finalizers(
-                &context,
-                &participants,
-                &mut reporters,
-                target,
-                None,
-                heal.as_ref().map(|heal| heal.views.as_slice()),
-                gaps.as_ref(),
-            )
-            .await;
-            let phase = standard_phase(
-                started,
-                heal.as_ref(),
-                input.required_containers,
-                input.window_scale(),
-            );
-            join_finalizers(
-                &context,
-                &phase,
-                finalizers,
-                &watches,
-                &participants,
-                &mut reporters,
-            )
-            .await;
-            check_gaps(gaps, &phase, config.faults);
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-            // Simplex promises honest terms only with every participant honest
-            // (see `invariants::check_honest_terms_finalize`) and one lookahead
-            // for every engine (see `FuzzInput::honest_lookaheads_agree`).
-            if !quiet
-                && config.faults == 0
-                && backlog_free()
-                && matches!(input.certify, CertifyChoice::Always)
-                && input.honest_lookaheads_agree(term_length)
-            {
-                honest_terms_after = wait_honest_terms(
-                    &context,
-                    &participants,
-                    &mut reporters,
+        // those runs have none either. Simplex promises honest terms only with
+        // every participant honest (see `invariants::check_honest_terms_finalize`)
+        // and one lookahead for every engine (see
+        // `FuzzInput::honest_lookaheads_agree`).
+        let honest_terms = (!quiet
+            && config.faults == 0
+            && matches!(input.certify, CertifyChoice::Always)
+            && input.honest_lookaheads_agree(term_length))
+        .then(|| {
+            let scale = input.window_scale();
+            let byzantine: HashSet<usize> = (0..config.faults as usize).collect();
+            let (context, participants) = (&context, &participants);
+            async move |reporters: &mut [(PublicKeyOf<P>, StandardRecorder<P>)]| {
+                wait_honest_terms(
+                    context,
+                    participants,
+                    reporters,
                     |r| r.recording().inner().clone(),
-                    &(0..config.faults as usize).collect(),
+                    &byzantine,
                     term_length,
-                    input.window_scale(),
+                    scale,
                 )
-                .await;
+                .await
             }
-        } else {
-            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
-            wait_safety_only(
-                &context,
-                runner.is_some(),
-                input.window_scale(),
-                heal.as_ref(),
-                input.block_filter,
-                input.required_containers,
-                &participants,
-                &mut reporters,
-                None,
-            )
-            .await;
-        }
-        if let Some(runner) = &runner {
-            runner.check("end");
-        }
-        #[cfg(test)]
-        tests::close_vote_channel(&context, &oracle, &participants).await;
-
-        let audit = if config.is_valid() {
-            // Feedback stays behind the validity gate (like protocol-state
-            // coverage): invalid configurations never reach the invariant
-            // checks, so their interleavings must not be retained as novel.
-            let hb_summary = hb_log.as_ref().map(|log| log.summary());
-            if let Some(summary) = &hb_summary {
-                let mut tokens = summary.tokens();
-                if let Some(bucket) = summary.dispersion_bucket() {
-                    tokens.insert(format!("hb:dispersion={bucket}"));
-                }
-                tokens.extend(summary.lsh_tokens());
-                state_cov::observe_tokens(tokens);
-            }
-            let recordings: Vec<_> = reporters
-                .iter()
-                .map(|(_, r)| r.recording().clone())
-                .collect();
-            let mut returned = invariants::returned_engines(&recordings);
+        });
+        let finish = async |StandardEnd {
+                                reporters,
+                                runner,
+                                input,
+                                honest_terms_after,
+                            }: StandardEnd<P, StandardRecorder<P>>| {
             if let Some(runner) = &runner {
-                returned.extend(runner.returned_engines());
+                runner.check("end");
             }
-            invariants::check_engines_running(&returned);
-            let reporter_only = summaries(&recordings);
-            invariants::check_no_invalid_certificates(&recordings);
-            if quiet {
-                reach::record(reach::labels::oracle::QUIET_CHECKED);
-                // A term start lost to a handoff vote on the nullified startup view is the
-                // documented cost of that vote, so it is not judged at a reporter that holds
-                // the startup nullification.
-                let startup = startup_view(term_length);
-                let lost = invariants::handoff_vote_on_startup_view(
-                    &recordings,
-                    Epoch::new(EPOCH),
-                    term_length,
-                    input.handoff,
-                    startup,
-                );
-                invariants::check_no_nullification_in_quiet_run(
-                    &invariants::without_handoff_loss(
-                        invariants::nullified_views(&reporter_only),
-                        startup,
-                        lost,
-                    ),
-                    startup,
-                );
-            }
-            invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
-            let elector = || P::elector(term_length, max_lookahead);
-            invariants::check_recorded_vote_invariants(
-                config.faults as usize,
-                elector(),
-                Epoch::new(EPOCH),
-                term_length,
-                max_lookahead,
-                input.handoff,
-                &recordings,
-            );
-            // Read before the safety checks consume the reporters, judged after them.
-            let terms = honest_terms_after.map(|after| {
-                let startup = startup_view(term_length);
-                let lost = invariants::handoff_vote_on_startup_view(
-                    &recordings,
-                    Epoch::new(EPOCH),
-                    term_length,
-                    input.handoff,
-                    startup,
-                );
-                (
-                    after,
-                    invariants::term_leaders(
-                        &reporter_only,
-                        elector(),
+            #[cfg(test)]
+            tests::close_vote_channel(&context, &oracle, &participants).await;
+
+            let audit = if config.is_valid() {
+                // Feedback stays behind the validity gate (like protocol-state
+                // coverage): invalid configurations never reach the invariant
+                // checks, so their interleavings must not be retained as novel.
+                let hb_summary = hb_log.as_ref().map(|log| log.summary());
+                if let Some(summary) = &hb_summary {
+                    let mut tokens = summary.tokens();
+                    if let Some(bucket) = summary.dispersion_bucket() {
+                        tokens.insert(format!("hb:dispersion={bucket}"));
+                    }
+                    tokens.extend(summary.lsh_tokens());
+                    state_cov::observe_tokens(tokens);
+                }
+                let recordings: Vec<_> = reporters
+                    .iter()
+                    .map(|(_, r)| r.recording().clone())
+                    .collect();
+                let mut returned = invariants::returned_engines(&recordings);
+                if let Some(runner) = &runner {
+                    returned.extend(runner.returned_engines());
+                }
+                invariants::check_engines_running(&returned);
+                let reporter_only = summaries(&recordings);
+                invariants::check_no_invalid_certificates(&recordings);
+                if quiet {
+                    reach::record(reach::labels::oracle::QUIET_CHECKED);
+                    // A term start lost to a handoff vote on the nullified startup view is the
+                    // documented cost of that vote, so it is not judged at a reporter that holds
+                    // the startup nullification.
+                    let startup = startup_view(term_length);
+                    let lost = invariants::handoff_vote_on_startup_view(
+                        &recordings,
                         Epoch::new(EPOCH),
                         term_length,
-                    ),
-                    [Some(startup), lost].into_iter().flatten().collect(),
-                    invariants::lowest_finalized_view(&reporter_only),
-                    invariants::nullified_views(&reporter_only),
-                )
-            });
-            let reporter_states = (state_coverage || collect_audit)
-                .then(|| state_cov::encode_reporter_states(&reporter_only, config.n as usize));
-            if state_coverage {
-                let metrics = context.encode();
-                state_cov::observe_with_metrics(
-                    reporter_states
-                        .as_ref()
-                        .expect("state coverage needs reporter states"),
-                    &metrics,
-                );
-            }
-            let audit = collect_audit.then(|| RunAudit {
-                auditor_state: context.auditor().state(),
-                reporter_states: reporter_states.unwrap_or_default(),
-                happens_before: hb_summary,
-            });
-            #[cfg(test)]
-            tests::plant_unentered_vote::<P>(&schemes, &recordings);
-            invariants::check_history(term_length, &recordings);
-            let states = invariants::extract(reporter_only, config.n as usize);
-            reach::record(reach::labels::oracle::SAFETY_MEASURED);
-            invariants::check::<P>(config, term_length, max_lookahead, states);
-            if let Some((after, leaders, exempt, finalized, nullified)) = terms {
-                invariants::check_honest_terms_finalize(
+                        input.handoff,
+                        startup,
+                    );
+                    invariants::check_no_nullification_in_quiet_run(
+                        &invariants::without_handoff_loss(
+                            invariants::nullified_views(&reporter_only),
+                            startup,
+                            lost,
+                        ),
+                        startup,
+                    );
+                }
+                invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
+                let elector = || P::elector(term_length, max_lookahead);
+                invariants::check_recorded_vote_invariants(
+                    config.faults as usize,
+                    elector(),
+                    Epoch::new(EPOCH),
                     term_length,
-                    after,
-                    &leaders,
-                    &(0..config.faults as usize).collect(),
-                    |start, leader| {
-                        block_relay::may_vote_early(
-                            input.handoff,
-                            participants[leader].as_ref(),
-                            start,
-                        )
-                    },
-                    &exempt,
-                    finalized,
-                    &nullified,
+                    max_lookahead,
+                    input.handoff,
+                    &recordings,
                 );
+                // Read before the safety checks consume the reporters, judged after them.
+                let terms = honest_terms_after.map(|after| {
+                    let startup = startup_view(term_length);
+                    let lost = invariants::handoff_vote_on_startup_view(
+                        &recordings,
+                        Epoch::new(EPOCH),
+                        term_length,
+                        input.handoff,
+                        startup,
+                    );
+                    (
+                        after,
+                        invariants::term_leaders(
+                            &reporter_only,
+                            elector(),
+                            Epoch::new(EPOCH),
+                            term_length,
+                        ),
+                        [Some(startup), lost].into_iter().flatten().collect(),
+                        invariants::lowest_finalized_view(&reporter_only),
+                        invariants::nullified_views(&reporter_only),
+                    )
+                });
+                let reporter_states = (state_coverage || collect_audit)
+                    .then(|| state_cov::encode_reporter_states(&reporter_only, config.n as usize));
+                if state_coverage {
+                    let metrics = context.encode();
+                    state_cov::observe_with_metrics(
+                        reporter_states
+                            .as_ref()
+                            .expect("state coverage needs reporter states"),
+                        &metrics,
+                    );
+                }
+                let audit = collect_audit.then(|| RunAudit {
+                    auditor_state: context.auditor().state(),
+                    reporter_states: reporter_states.unwrap_or_default(),
+                    happens_before: hb_summary,
+                });
+                #[cfg(test)]
+                tests::plant_unentered_vote::<P>(&schemes, &recordings);
+                invariants::check_history(term_length, &recordings);
+                let states = invariants::extract(reporter_only, config.n as usize);
+                reach::record(reach::labels::oracle::SAFETY_MEASURED);
+                invariants::check::<P>(config, term_length, max_lookahead, states);
+                if let Some((after, leaders, exempt, finalized, nullified)) = terms {
+                    invariants::check_honest_terms_finalize(
+                        term_length,
+                        after,
+                        &leaders,
+                        &(0..config.faults as usize).collect(),
+                        |start, leader| {
+                            block_relay::may_vote_early(
+                                input.handoff,
+                                participants[leader].as_ref(),
+                                start,
+                            )
+                        },
+                        &exempt,
+                        finalized,
+                        &nullified,
+                    );
+                }
+                audit
+            } else {
+                None
+            };
+            if config.is_valid() {
+                let byzantine = (0..config.faults as usize).collect();
+                check_honest_blocks(&oracle, &participants, &byzantine).await;
             }
+            check_state_bounds::<P, _>(
+                &context,
+                config,
+                term_length,
+                node_state_settings(&input, term_length),
+                &whole_run_engines(
+                    runner.as_ref(),
+                    config.faults as usize,
+                    &reporters,
+                    ActivityRecorder::recording,
+                ),
+            );
             audit
-        } else {
-            None
         };
-        if config.is_valid() {
-            let byzantine = (0..config.faults as usize).collect();
-            check_honest_blocks(&oracle, &participants, &byzantine).await;
-        }
-        check_state_bounds::<P, _>(
-            &context,
-            config,
-            term_length,
-            node_state_settings(&input, term_length),
-            &whole_run_engines(
-                runner.as_ref(),
-                config.faults as usize,
-                &reporters,
-                ActivityRecorder::recording,
-            ),
-        );
-        audit
+        let driver = StandardDriver {
+            mode,
+            started,
+            schedule: schedule.as_ref(),
+            runner,
+            input,
+            oracle: &oracle,
+            participants: &participants,
+            schemes: &schemes,
+            relay: &relay,
+            baseline: &baseline,
+            cut: cut.as_ref(),
+            healed: &healed,
+            channel_cut: &channel_cut,
+            reporters,
+            gray: gray.as_mut(),
+            skip: None,
+            #[cfg(test)]
+            outage: true,
+            honest_terms,
+            finish,
+            healing: None,
+            heal: None,
+            target: 0,
+            finalizers: Vec::new(),
+            gaps: None,
+            honest_terms_after: None,
+        };
+        progress::run_three_phase(&context, &oracle, &participants, driver).await
     })
 }
 
@@ -3323,124 +3645,220 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
             reporters.push((validator, reporter));
         }
 
-        let (target, heal) = standard_faults::<P, _>(
-            &context,
-            schedule.as_ref(),
-            runner.as_mut(),
-            &mut input,
-            &oracle,
-            &participants,
-            &schemes,
-            &relay,
-            &baseline,
-            cut.as_ref(),
-            &healed,
-            &channel_cut,
-            &mut reporters,
-        )
-        .await;
+        let mode = if runner.is_none() && should_bound_standard_liveness_for::<P>(&input) {
+            HealMode::Progress
+        } else {
+            HealMode::SafetyOnly
+        };
         // The sync point of a run whose honest applications always certify and
         // whose honest nodes receive every message, with no backlog past the
         // heal ([`backlog_free`]).
-        let mut honest_terms_after = None;
-        if let Some(target) = target {
-            #[cfg(test)]
-            let target = tests::unreachable_or(target);
-            let omitted_validator = notarize_omission
-                .as_ref()
-                .map(|omission| &participants[omission.victim]);
-            let gaps = gaps_checked::<P>(
-                runner.is_none() && input.knobs.is_default() && input.hetero.is_homogeneous(),
-                input.certify,
-            );
-            let (finalizers, watches) = spawn_clocked_finalizers(
-                &context,
-                &participants,
-                &mut reporters,
-                target,
-                omitted_validator,
-                heal.as_ref().map(|heal| heal.views.as_slice()),
-                gaps.as_ref(),
-            )
-            .await;
-            let phase = standard_phase(
-                started,
-                heal.as_ref(),
-                input.required_containers,
-                input.window_scale(),
-            );
-            join_finalizers(
-                &context,
-                &phase,
-                finalizers,
-                &watches,
-                &participants,
-                &mut reporters,
-            )
-            .await;
-            check_gaps(gaps, &phase, config.faults);
-            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
-            if notarize_omission.is_none()
-                && config.faults == 0
-                && backlog_free()
-                && matches!(input.certify, CertifyChoice::Always)
-                && input.honest_lookaheads_agree(term_length)
-            {
-                honest_terms_after = wait_honest_terms(
-                    &context,
-                    &participants,
-                    &mut reporters,
+        let honest_terms = (notarize_omission.is_none()
+            && config.faults == 0
+            && matches!(input.certify, CertifyChoice::Always)
+            && input.honest_lookaheads_agree(term_length))
+        .then(|| {
+            let scale = input.window_scale();
+            let byzantine: HashSet<usize> = (0..config.faults as usize).collect();
+            let (context, participants) = (&context, &participants);
+            async move |reporters: &mut [(PublicKeyOf<P>, AuditedRecorder<P>)]| {
+                wait_honest_terms(
+                    context,
+                    participants,
+                    reporters,
                     |r| r.inner().clone(),
-                    &(0..config.faults as usize).collect(),
+                    &byzantine,
                     term_length,
-                    input.window_scale(),
+                    scale,
                 )
-                .await;
+                .await
             }
-        } else {
-            reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
-            let omitted_validator = notarize_omission
-                .as_ref()
-                .map(|omission| &participants[omission.victim]);
-            wait_safety_only(
-                &context,
-                runner.is_some(),
-                input.window_scale(),
-                heal.as_ref(),
-                input.block_filter,
-                input.required_containers,
-                &participants,
-                &mut reporters,
-                omitted_validator,
-            )
-            .await;
-        }
-        if let Some(runner) = &runner {
-            // The omission model is the base's fault: a run without it is not the base's. A
-            // crashed victim restarts without it.
-            let base = notarize_omission.as_ref().and_then(|omission| {
-                omission.incomplete().or_else(|| {
-                    runner
-                        .was_crashed(omission.victim)
-                        .then_some("omission-incomplete")
+        });
+        let finish = async |StandardEnd {
+                                reporters,
+                                runner,
+                                input,
+                                honest_terms_after,
+                            }: StandardEnd<P, AuditedRecorder<P>>| {
+            if let Some(runner) = &runner {
+                // The omission model is the base's fault: a run without it is not the base's. A
+                // crashed victim restarts without it.
+                let base = notarize_omission.as_ref().and_then(|omission| {
+                    omission.incomplete().or_else(|| {
+                        runner
+                            .was_crashed(omission.victim)
+                            .then_some("omission-incomplete")
+                    })
+                });
+                runner.check_with("end", base);
+            }
+
+            let whole_run =
+                whole_run_engines(runner.as_ref(), config.faults as usize, &reporters, |r| r);
+            if !config.is_valid() {
+                let run = AuditRun {
+                    valid: false,
+                    rejected: false,
+                    #[cfg(test)]
+                    traced_votes: (false, false),
+                    #[cfg(test)]
+                    traced_after_restart: false,
+                    auditor: context.auditor().state(),
+                    end: context.current().epoch(),
+                };
+                check_state_bounds::<P, _>(
+                    &context,
+                    config,
+                    term_length,
+                    node_state_settings(&input, term_length),
+                    &whole_run,
+                );
+                return run;
+            }
+
+            let omitted_reporter = notarize_omission.as_ref().and_then(|omission| {
+                let victim = &participants[omission.victim];
+                reporters
+                    .iter()
+                    .position(|(validator, _)| validator == victim)
+            });
+            let reporter_only: Vec<_> = reporters
+                .into_iter()
+                .map(|(_, reporter)| reporter)
+                .collect();
+            let summary_reporters = summaries(&reporter_only);
+            let rejected_certification_observed = reporter_only.iter().any(|reporter| {
+                reporter.audit().events().iter().any(|recorded| {
+                    matches!(
+                        &recorded.event,
+                        simplex_audit::Event::VoterTrace {
+                            kind: simplex_audit::VoterTraceKind::CertifyFailed,
+                            ..
+                        }
+                    )
                 })
             });
-            runner.check_with("end", base);
-        }
-
-        let whole_run =
-            whole_run_engines(runner.as_ref(), config.faults as usize, &reporters, |r| r);
-        if !config.is_valid() {
+            #[cfg(test)]
+            let traced_votes = reporter_only
+                .iter()
+                .fold((false, false), |mut found, reporter| {
+                    for recorded in reporter.audit().events() {
+                        if let simplex_audit::Event::VoterTrace { kind, .. } = recorded.event {
+                            match kind {
+                                simplex_audit::VoterTraceKind::Notarize => found.0 = true,
+                                simplex_audit::VoterTraceKind::Finalize => found.1 = true,
+                                simplex_audit::VoterTraceKind::CertifyFailed => {}
+                            }
+                        }
+                    }
+                    found
+                });
+            #[cfg(test)]
+            let traced_after_restart = reporter_only.iter().any(|reporter| {
+                reporter.audit().events().iter().any(|recorded| {
+                    recorded.generation >= 1
+                        && matches!(recorded.event, simplex_audit::Event::VoterTrace { .. })
+                })
+            });
+            let mut returned = invariants::returned_engines(&reporter_only);
+            if let Some(runner) = &runner {
+                returned.extend(runner.returned_engines());
+            }
+            invariants::check_engines_running(&returned);
+            invariants::check_no_invalid_certificates(&reporter_only);
+            // Without a participant running Byzantine code, as when the faulty slot
+            // runs a normal engine under rejected certification (see the spawn
+            // above), every report must be valid.
+            #[cfg(test)]
+            if let Some(observer) = observers.first_mut() {
+                let mut forged = context.child("forged");
+                tests::forge_observer_accusation::<P, _>(&mut forged, observer);
+            }
+            if byzantine.is_empty() {
+                invariants::check_no_invalid_reports(&summary_reporters);
+                invariants::check_no_invalid_reports(&observers);
+            }
+            // The observer runs the run's own settings, which no honest engine may
+            // hold.
+            let observed_lookahead = max_lookahead.max(invariants::effective_lookahead(
+                term_length,
+                input.optimistic_views,
+            ));
+            invariants::check_recorded_vote_invariants_with_observers(
+                &byzantine,
+                P::elector(term_length, observed_lookahead),
+                Epoch::new(EPOCH),
+                term_length,
+                observed_lookahead,
+                input.handoff,
+                &reporter_only,
+                &observers,
+            );
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            invariants::check::<P>(config, term_length, max_lookahead, reporter_only.as_slice());
+            #[cfg(test)]
+            tests::AUDITED_LEADERS.set(invariants::term_leaders(
+                &summary_reporters,
+                P::elector(term_length, max_lookahead),
+                Epoch::new(EPOCH),
+                term_length,
+            ));
+            if let Some(after) = honest_terms_after {
+                let startup = startup_view(term_length);
+                let lost = invariants::handoff_vote_on_startup_view(
+                    &reporter_only,
+                    Epoch::new(EPOCH),
+                    term_length,
+                    input.handoff,
+                    startup,
+                );
+                invariants::check_honest_terms_finalize(
+                    term_length,
+                    after,
+                    &invariants::term_leaders(
+                        &summary_reporters,
+                        P::elector(term_length, max_lookahead),
+                        Epoch::new(EPOCH),
+                        term_length,
+                    ),
+                    &(0..config.faults as usize).collect(),
+                    |start, leader| {
+                        block_relay::may_vote_early(
+                            input.handoff,
+                            participants[leader].as_ref(),
+                            start,
+                        )
+                    },
+                    &[Some(startup), lost].into_iter().flatten().collect(),
+                    invariants::lowest_finalized_view(&summary_reporters),
+                    &invariants::nullified_views(&summary_reporters),
+                );
+            }
+            // A recovery the victim leaves pending is a progress property, which a
+            // continuation does not check.
+            if let Some(index) = omitted_reporter.filter(|_| runner.is_none()) {
+                // The finalizer wait excludes the victim, so a recovery whose
+                // trigger is already in its log can still be in flight between
+                // batcher and voter. Recovery is message-driven: one quiescing
+                // sleep drains it, and only a recovery pending across both
+                // snapshots is genuinely stuck.
+                let earlier = invariants::unresolved_finalize_recoveries(&reporter_only[index]);
+                if !earlier.is_empty() {
+                    context.sleep(MAX_SLEEP_DURATION).await;
+                    invariants::check_finalize_recoveries_drained(&reporter_only[index], &earlier);
+                }
+            }
             let run = AuditRun {
-                valid: false,
-                rejected: false,
+                valid: true,
+                rejected: rejected_certification_observed,
                 #[cfg(test)]
-                traced_votes: (false, false),
+                traced_votes,
                 #[cfg(test)]
-                traced_after_restart: false,
+                traced_after_restart,
                 auditor: context.auditor().state(),
                 end: context.current().epoch(),
             };
+            check_honest_blocks(&oracle, &participants, &byzantine).await;
             check_state_bounds::<P, _>(
                 &context,
                 config,
@@ -3448,156 +3866,39 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
                 node_state_settings(&input, term_length),
                 &whole_run,
             );
-            return run;
-        }
-
-        let omitted_reporter = notarize_omission.as_ref().and_then(|omission| {
-            let victim = &participants[omission.victim];
-            reporters
-                .iter()
-                .position(|(validator, _)| validator == victim)
-        });
-        let reporter_only: Vec<_> = reporters
-            .into_iter()
-            .map(|(_, reporter)| reporter)
-            .collect();
-        let summary_reporters = summaries(&reporter_only);
-        let rejected_certification_observed = reporter_only.iter().any(|reporter| {
-            reporter.audit().events().iter().any(|recorded| {
-                matches!(
-                    &recorded.event,
-                    simplex_audit::Event::VoterTrace {
-                        kind: simplex_audit::VoterTraceKind::CertifyFailed,
-                        ..
-                    }
-                )
-            })
-        });
-        #[cfg(test)]
-        let traced_votes = reporter_only
-            .iter()
-            .fold((false, false), |mut found, reporter| {
-                for recorded in reporter.audit().events() {
-                    if let simplex_audit::Event::VoterTrace { kind, .. } = recorded.event {
-                        match kind {
-                            simplex_audit::VoterTraceKind::Notarize => found.0 = true,
-                            simplex_audit::VoterTraceKind::Finalize => found.1 = true,
-                            simplex_audit::VoterTraceKind::CertifyFailed => {}
-                        }
-                    }
-                }
-                found
-            });
-        #[cfg(test)]
-        let traced_after_restart = reporter_only.iter().any(|reporter| {
-            reporter.audit().events().iter().any(|recorded| {
-                recorded.generation >= 1
-                    && matches!(recorded.event, simplex_audit::Event::VoterTrace { .. })
-            })
-        });
-        let mut returned = invariants::returned_engines(&reporter_only);
-        if let Some(runner) = &runner {
-            returned.extend(runner.returned_engines());
-        }
-        invariants::check_engines_running(&returned);
-        invariants::check_no_invalid_certificates(&reporter_only);
-        // Without a participant running Byzantine code, as when the faulty slot
-        // runs a normal engine under rejected certification (see the spawn
-        // above), every report must be valid.
-        #[cfg(test)]
-        if let Some(observer) = observers.first_mut() {
-            let mut forged = context.child("forged");
-            tests::forge_observer_accusation::<P, _>(&mut forged, observer);
-        }
-        if byzantine.is_empty() {
-            invariants::check_no_invalid_reports(&summary_reporters);
-            invariants::check_no_invalid_reports(&observers);
-        }
-        // The observer runs the run's own settings, which no honest engine may
-        // hold.
-        let observed_lookahead = max_lookahead.max(invariants::effective_lookahead(
-            term_length,
-            input.optimistic_views,
-        ));
-        invariants::check_recorded_vote_invariants_with_observers(
-            &byzantine,
-            P::elector(term_length, observed_lookahead),
-            Epoch::new(EPOCH),
-            term_length,
-            observed_lookahead,
-            input.handoff,
-            &reporter_only,
-            &observers,
-        );
-        reach::record(reach::labels::oracle::SAFETY_MEASURED);
-        invariants::check::<P>(config, term_length, max_lookahead, reporter_only.as_slice());
-        #[cfg(test)]
-        tests::AUDITED_LEADERS.set(invariants::term_leaders(
-            &summary_reporters,
-            P::elector(term_length, max_lookahead),
-            Epoch::new(EPOCH),
-            term_length,
-        ));
-        if let Some(after) = honest_terms_after {
-            let startup = startup_view(term_length);
-            let lost = invariants::handoff_vote_on_startup_view(
-                &reporter_only,
-                Epoch::new(EPOCH),
-                term_length,
-                input.handoff,
-                startup,
-            );
-            invariants::check_honest_terms_finalize(
-                term_length,
-                after,
-                &invariants::term_leaders(
-                    &summary_reporters,
-                    P::elector(term_length, max_lookahead),
-                    Epoch::new(EPOCH),
-                    term_length,
-                ),
-                &(0..config.faults as usize).collect(),
-                |start, leader| {
-                    block_relay::may_vote_early(input.handoff, participants[leader].as_ref(), start)
-                },
-                &[Some(startup), lost].into_iter().flatten().collect(),
-                invariants::lowest_finalized_view(&summary_reporters),
-                &invariants::nullified_views(&summary_reporters),
-            );
-        }
-        // A recovery the victim leaves pending is a progress property, which a
-        // continuation does not check.
-        if let Some(index) = omitted_reporter.filter(|_| runner.is_none()) {
-            // The finalizer wait excludes the victim, so a recovery whose
-            // trigger is already in its log can still be in flight between
-            // batcher and voter. Recovery is message-driven: one quiescing
-            // sleep drains it, and only a recovery pending across both
-            // snapshots is genuinely stuck.
-            let earlier = invariants::unresolved_finalize_recoveries(&reporter_only[index]);
-            if !earlier.is_empty() {
-                context.sleep(MAX_SLEEP_DURATION).await;
-                invariants::check_finalize_recoveries_drained(&reporter_only[index], &earlier);
-            }
-        }
-        let run = AuditRun {
-            valid: true,
-            rejected: rejected_certification_observed,
-            #[cfg(test)]
-            traced_votes,
-            #[cfg(test)]
-            traced_after_restart,
-            auditor: context.auditor().state(),
-            end: context.current().epoch(),
+            run
         };
-        check_honest_blocks(&oracle, &participants, &byzantine).await;
-        check_state_bounds::<P, _>(
-            &context,
-            config,
-            term_length,
-            node_state_settings(&input, term_length),
-            &whole_run,
-        );
-        run
+        let driver = StandardDriver {
+            mode,
+            started,
+            schedule: schedule.as_ref(),
+            runner,
+            input,
+            oracle: &oracle,
+            participants: &participants,
+            schemes: &schemes,
+            relay: &relay,
+            baseline: &baseline,
+            cut: cut.as_ref(),
+            healed: &healed,
+            channel_cut: &channel_cut,
+            reporters,
+            gray: None,
+            skip: notarize_omission
+                .as_ref()
+                .map(|omission| &participants[omission.victim]),
+            #[cfg(test)]
+            outage: false,
+            honest_terms,
+            finish,
+            healing: None,
+            heal: None,
+            target: 0,
+            finalizers: Vec::new(),
+            gaps: None,
+            honest_terms_after: None,
+        };
+        progress::run_three_phase(&context, &oracle, &participants, driver).await
     })
 }
 
@@ -5889,6 +6190,34 @@ mod tests {
         if UNREACHABLE.get() { u64::MAX } else { target }
     }
 
+    /// Ends the fault phase `phase` as [`progress::run_three_phase`] does for a
+    /// run in `mode`: its pre-heal steps ([`end_fault_phase`]), the heal to
+    /// `baseline` ([`progress::heal`]), [`Healing::settle`] over the reporters'
+    /// nodes, and [`Healing::read`] with a target of at least
+    /// `required_containers`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn heal_phase<K, R>(
+        context: &deterministic::Context,
+        phase: FaultPhase<K>,
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+        baseline: &BaselineTopology,
+        healed: &AtomicBool,
+        mode: HealMode,
+        required_containers: u64,
+        reporters: &mut [(K, R)],
+    ) -> Heal
+    where
+        K: Array,
+        R: Monitor<Index = View>,
+    {
+        let healing = end_fault_phase(context, phase, oracle, participants, healed).await;
+        progress::heal(oracle, participants, baseline, mode).await;
+        let honest: Vec<K> = reporters.iter().map(|(key, _)| key.clone()).collect();
+        healing.settle(context, &honest, mode).await;
+        healing.read(context, required_containers, reporters).await
+    }
+
     /// Plants the outage of [`POST_HEAL_OUTAGE`], when it is set, in a run healed
     /// at `heal`: once the finalized view of the first of `reporters` advances,
     /// every link among `participants` is cut for the outage's length, then the
@@ -6800,7 +7129,7 @@ mod tests {
         Congested,
     }
 
-    /// A run of fake nodes through [`end_fault_phase`] and the post-GST wait:
+    /// A run of fake nodes through [`heal_phase`] and the post-GST wait:
     /// a leader sends views, and each of three honest nodes finalizes the view
     /// a message names a few runtime cycles after it reads it, as an engine's
     /// actors would. Views 2 to 41 are sent late in the fault phase, as
@@ -6942,14 +7271,14 @@ mod tests {
                 };
                 deafen.store(true, Ordering::Relaxed);
                 let healed = AtomicBool::new(false);
-                let heal = end_fault_phase(
+                let heal = heal_phase(
                     &context,
                     phase,
                     &oracle,
                     &participants,
                     &baseline,
                     &healed,
-                    true,
+                    HealMode::Progress,
                     1,
                     &mut reporters,
                 )
@@ -7170,14 +7499,14 @@ mod tests {
                     );
                 }
                 let healed = AtomicBool::new(false);
-                end_fault_phase(
+                heal_phase(
                     &context,
                     phase,
                     &oracle,
                     &participants,
                     &baseline,
                     &healed,
-                    false,
+                    HealMode::SafetyOnly,
                     1,
                     &mut reporters,
                 )
@@ -8917,13 +9246,7 @@ mod tests {
     #[test]
     fn reach_gst_stops_the_scheduler() {
         type P = simplex::SimplexCertificateMock;
-        let input = FuzzInput {
-            partition: Partition::Static(SetPartition::n4(5)),
-            ..test_input(SEED, 5, TermLength::ONE)
-        };
-        deterministic::Runner::default().start(|mut context| async move {
-            let (oracle, participants, _, _registrations) =
-                setup_network::<P>(&mut context, &input).await;
+        deterministic::Runner::default().start(|context| async move {
             let ticks = Arc::new(AtomicUsize::new(0));
             let scheduler = context.child("scheduler").spawn({
                 let ticks = ticks.clone();
@@ -8937,17 +9260,9 @@ mod tests {
             let healed = AtomicBool::new(false);
             let mut reporters: Vec<(PublicKeyOf<P>, crate::ghost::Recorder<P>)> = Vec::new();
             let at = context.current() + Duration::from_secs(1);
-            let heal = reach_gst(
-                &context,
-                at,
-                &oracle,
-                &participants,
-                Some(scheduler),
-                Some(&healed),
-                true,
-                &mut reporters,
-            )
-            .await;
+            let heal = reach_gst(&context, at, Some(scheduler), Some(&healed), &mut reporters)
+                .await
+                .heal(&context);
             assert_eq!(heal.target, 1);
             assert!(healed.load(Ordering::Relaxed));
             let stopped = ticks.load(Ordering::Relaxed);

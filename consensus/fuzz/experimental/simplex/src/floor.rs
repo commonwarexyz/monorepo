@@ -12,14 +12,15 @@
 //! ([`invariants::check_floor_invariants`]).
 
 use crate::{
-    CLOG_DRAIN_BOUND, FuzzInput, NO_PROGRESS, SIMPLEX_GST_MAX, StandardNetwork,
-    check_honest_blocks, check_state_bounds, connected_window, end_fault_phase, fault_schedule,
+    BlockCut, FaultSchedule, FuzzInput, Heal, Healing, NO_PROGRESS, NO_PROGRESS_AFTER_GST,
+    SIMPLEX_GST_MAX, StandardNetwork, check_honest_blocks, check_state_bounds, connected_window,
+    end_fault_phase, fault_schedule,
     invariants::{self, FloorAnchor},
     join_finalizers,
     mallory::lifecycle,
     n7::{pick, pick_delivery, pick_strategy},
-    post_gst_window, spawn_disrupter_with_relay, spawn_finalizers, standard_network,
-    standard_phase, start_fault_phase, with_fault_summary,
+    post_gst_window, race_finalizers, reporter_view, spawn_disrupter_with_relay, spawn_finalizers,
+    standard_network, standard_phase, start_fault_phase, watched_stall_state, with_fault_summary,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
@@ -35,22 +36,29 @@ use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, Configuration, EPOCH, EngineSettings, FUZZ_LOG_ENV,
     HANDOFF_DECISIONS, MAX_RAW_BYTES, MAX_TERM_LENGTH, MIN_TERM_LENGTH, ManagedValidator, Mode,
     N4F0C4, N4F1C3, N7F1C6, N7F2C5, NAMESPACE, PublicKeyOf, ReporterWiring, block_relay,
-    bounded_fuzz_runtime_config, build_filtered_validator_with_floor, genesis_floor,
+    bounded_fuzz_runtime_config, build_filtered_validator_with_floor,
+    channel_cut::ChannelCutGate,
+    genesis_floor,
     hetero::WindowScale,
     journaled_votes, print_fuzz_input,
-    progress::{self, HealMode, Phase},
-    sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag, state_bounds,
-    utils::{self, Partition, SetPartition},
+    progress::{
+        self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, ThreePhaseDriver,
+        Watch,
+    },
+    reach, sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag,
+    state_bounds,
+    utils::{self, BaselineTopology, Partition, SetPartition},
 };
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
 use commonware_p2p::simulated::Oracle;
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, Handle, Runner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZU32, TestRng, non_empty};
 use std::{
     collections::HashSet,
     panic,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, SystemTime},
 };
 
@@ -350,7 +358,7 @@ fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
         FloorMode::LateJoiner { .. } => connected_window(input.floor_view.get()) + RESTART_WAIT,
         FloorMode::ClusterBootstrap => Duration::ZERO,
     };
-    let faults = crate::LEAD_IN_TIMEOUT + SIMPLEX_GST_MAX + CLOG_DRAIN_BOUND;
+    let faults = crate::LEAD_IN_TIMEOUT + SIMPLEX_GST_MAX + progress::CLOG_DRAIN_BOUND;
     let window = connected_window(required).max(post_gst_window(required));
     bounded_fuzz_runtime_config(base.runtime_tape(), base.required_containers, 0).with_timeout(
         Some(prefix + faults + window + progress::DEADLINE_MARGIN * 2),
@@ -572,35 +580,17 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         let required = floor_view.get() + required_above_floor;
         input.required_containers = input.required_containers.max(required);
 
-        let mut phase = match &schedule {
-            Some(schedule) => {
-                // Every engine starts at or above the floor, so the lead-in
-                // counts its finalized views from there. A cluster bootstrap
-                // always waits for the floor, which its engines report at
-                // startup, so the onset's offset is at least the floor and its
-                // adaptive cut falls above it; a late joiner's genesis nodes
-                // finalized the floor before it joined.
-                let mut schedule = *schedule;
-                if schedule.lead_in_blocks > 0 || mode == FloorMode::ClusterBootstrap {
-                    schedule.lead_in_blocks += floor_view.get();
-                }
-                Some(
-                    start_fault_phase::<P, _>(
-                        &context,
-                        &schedule,
-                        &mut input,
-                        &oracle,
-                        &participants,
-                        &baseline,
-                        cut.as_ref(),
-                        &channel_cut,
-                        &mut reporters,
-                    )
-                    .await,
-                )
+        // Every engine starts at or above the floor, so the lead-in counts its
+        // finalized views from there. A cluster bootstrap always waits for the
+        // floor, which its engines report at startup, so the onset's offset is
+        // at least the floor and its adaptive cut falls above it; a late
+        // joiner's genesis nodes finalized the floor before it joined.
+        let schedule = schedule.map(|mut schedule| {
+            if schedule.lead_in_blocks > 0 || mode == FloorMode::ClusterBootstrap {
+                schedule.lead_in_blocks += floor_view.get();
             }
-            None => None,
-        };
+            schedule
+        });
 
         // The restart runs alongside the end of the fault phase and ends a margin
         // before GST (`restart_deadline`). A restart is a crash and, like the
@@ -617,170 +607,354 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         let follows_heal = !tests::RESTART_IGNORES_HEAL.get();
         #[cfg(not(test))]
         let follows_heal = true;
-        if restart
-            && follows_heal
+        let mut restart_oracle = oracle.clone();
+        let audited: Vec<Recorder<P>> = reporters.iter().map(|(_, r)| r.clone()).collect();
+        let (restart_context, build) = (&context, &build);
+        let restarting = async move |gst: Option<SystemTime>| {
+            let joiner = managed.last_mut().expect("an honest engine runs");
+            let restarted = if restart {
+                let stop = restart_joiner::<P, _>(
+                    restart_context,
+                    &mut restart_oracle,
+                    joiner,
+                    &audited,
+                    floor_view,
+                    gst.filter(|_| follows_heal),
+                    |oracle, existing, scheme, channels| {
+                        build(
+                            oracle,
+                            n - 1,
+                            Some(existing),
+                            scheme,
+                            channels,
+                            genesis_floor::<P>(),
+                        )
+                    },
+                )
+                .await;
+                Some((restart_context.current(), stop))
+            } else {
+                None
+            };
+            (restarted, managed)
+        };
+        let finish = async |FloorEnd {
+                                reporters,
+                                mut managed,
+                                restarted,
+                                stops,
+                            }: FloorEnd<P>| {
+            // Oracles.
+            let honest: Vec<Recorder<P>> = reporters.iter().map(|(_, r)| r.clone()).collect();
+            let floored: Vec<Recorder<P>> = match mode {
+                FloorMode::ClusterBootstrap => honest.clone(),
+                FloorMode::LateJoiner { .. } => {
+                    vec![honest.last().expect("the joiner runs").clone()]
+                }
+            };
+            let summary = commonware_consensus_fuzz_core::simplex_audit::summaries(&honest);
+            crate::check_managed_engines(managed.iter_mut());
+            invariants::check_no_invalid_certificates(&honest);
+            if byzantine.is_empty() {
+                invariants::check_no_invalid_reports(&summary);
+            }
+            invariants::check_recorded_vote_invariants_with_floor(
+                &byzantine,
+                elector(),
+                Epoch::new(EPOCH),
+                term_length,
+                optimistic_views,
+                handoff,
+                &honest,
+                &[],
+                anchor.as_ref(),
+            );
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            invariants::check_with_floor::<P, _, _>(
+                config,
+                term_length,
+                optimistic_views,
+                &honest,
+                &stops,
+                anchor.as_ref(),
+            );
+            invariants::check_floor_invariants(
+                &floor.proposal,
+                &floored,
+                &honest,
+                matches!(mode, FloorMode::ClusterBootstrap),
+            );
+            let run = FloorRun {
+                auditor: context.auditor().state(),
+                floor: floor_view.get(),
+            };
+            check_honest_blocks(&oracle, &participants, &byzantine).await;
+            // A restarted engine's gauges belong to its last incarnation and its
+            // log to both, so it is not measured.
+            let whole_run: Vec<_> = reporters
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !(restarted && *index == reporters.len() - 1))
+                .map(|(_, (validator, reporter))| {
+                    (state_bounds::Node::public_key(validator), reporter.clone())
+                })
+                .collect();
+            check_state_bounds::<P, _>(
+                &context,
+                config,
+                term_length,
+                |_| (optimistic_views, state_bounds::VIEW_RETENTION),
+                &whole_run,
+            );
+            run
+        };
+        let driver = FloorDriver {
+            joined_at,
+            schedule,
+            restart,
+            follows_heal,
+            input: &mut input,
+            oracle: &oracle,
+            participants: &participants,
+            baseline: &baseline,
+            cut: cut.as_ref(),
+            healed: &healed,
+            channel_cut: &channel_cut,
+            reporters,
+            required,
+            restarting: Some(restarting),
+            finish,
+            healing: None,
+            heal: None,
+            finalizers: Vec::new(),
+            managed: Vec::new(),
+            restarted: None,
+        };
+        progress::run_three_phase(&context, &oracle, &participants, driver).await
+    })
+}
+
+/// What the end-of-run checks of a floor run take back from its
+/// [`FloorDriver`].
+struct FloorEnd<P: simplex::Simplex> {
+    /// The honest reporters.
+    reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>,
+    /// The honest engines.
+    managed: Vec<ManagedValidator<P, Recorder<P>>>,
+    /// Whether the late joiner restarted.
+    restarted: bool,
+    /// The audit-log length of each honest recorder at the joiner's crash, a
+    /// stop point of [`invariants::check_with_floor`].
+    stops: Vec<Vec<usize>>,
+}
+
+/// The [`ThreePhaseDriver`] of a floor run, which always checks progress: its
+/// fault phase ([`start_fault_phase`], [`end_fault_phase`]) runs alongside the
+/// late joiner's restart (`restarting`), which must end by the heal
+/// ([`RESTART_AFTER_HEAL`]). Its honest reporters must then finalize the
+/// target, the heal's ([`Healing::read`]) within [`post_gst_window`] of the
+/// heal, or `required` within [`connected_window`] of `joined_at`. `finish`
+/// runs the end-of-run checks.
+struct FloorDriver<'a, P: simplex::Simplex, S, F> {
+    joined_at: SystemTime,
+    schedule: Option<FaultSchedule>,
+    restart: bool,
+    follows_heal: bool,
+    input: &'a mut FuzzInput,
+    oracle: &'a Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &'a [PublicKeyOf<P>],
+    baseline: &'a BaselineTopology,
+    cut: Option<&'a BlockCut>,
+    healed: &'a AtomicBool,
+    channel_cut: &'a Arc<ChannelCutGate<PublicKeyOf<P>>>,
+    reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>,
+    required: u64,
+    /// The late joiner's restart: it takes the fault phase's GST and gives
+    /// back when the restart ended with its stop point, and the honest engines.
+    restarting: Option<S>,
+    finish: F,
+    /// What the heal leaves to do.
+    healing: Option<Healing<PublicKeyOf<P>>>,
+    /// The run at its heal.
+    heal: Option<Heal>,
+    /// The gate's finalizer tasks.
+    finalizers: Vec<Handle<()>>,
+    /// The honest engines, once the restart gave them back.
+    managed: Vec<ManagedValidator<P, Recorder<P>>>,
+    /// When the restart ended, and its stop point.
+    restarted: Option<(SystemTime, Vec<usize>)>,
+}
+
+impl<P, S, F, T> ThreePhaseDriver for FloorDriver<'_, P, S, F>
+where
+    P: simplex::Simplex,
+    S: AsyncFnOnce(
+        Option<SystemTime>,
+    ) -> (
+        Option<(SystemTime, Vec<usize>)>,
+        Vec<ManagedValidator<P, Recorder<P>>>,
+    ),
+    F: AsyncFnOnce(FloorEnd<P>) -> T,
+{
+    type Key = PublicKeyOf<P>;
+    type EndResult = T;
+
+    fn mode(&self) -> HealMode {
+        HealMode::Progress
+    }
+
+    fn baseline(&self) -> BaselineTopology {
+        self.baseline.clone()
+    }
+
+    fn failure_prefix(&self, healed: bool) -> &'static str {
+        if healed {
+            NO_PROGRESS_AFTER_GST
+        } else {
+            NO_PROGRESS
+        }
+    }
+
+    async fn run_fault_phase(&mut self, context: &deterministic::Context) -> FaultPhaseOutcome {
+        let mut phase = match &self.schedule {
+            Some(schedule) => Some(
+                start_fault_phase::<P, _>(
+                    context,
+                    schedule,
+                    self.input,
+                    self.oracle,
+                    self.participants,
+                    self.baseline,
+                    self.cut,
+                    self.channel_cut,
+                    &mut self.reporters,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        if self.restart
+            && self.follows_heal
             && let Some(phase) = phase.as_mut()
         {
             phase.early_heal = false;
         }
         let gst = phase.as_ref().map(|phase| phase.gst);
-        let mut restart_oracle = oracle.clone();
-        let audited: Vec<Recorder<P>> = reporters.iter().map(|(_, r)| r.clone()).collect();
-        let joiner = managed.last_mut().expect("an honest engine runs");
-        let restarting = async {
-            if !restart {
-                return None;
-            }
-            let stop = restart_joiner::<P, _>(
-                &context,
-                &mut restart_oracle,
-                joiner,
-                &audited,
-                floor_view,
-                gst.filter(|_| follows_heal),
-                |oracle, existing, scheme, channels| {
-                    build(
-                        oracle,
-                        n - 1,
-                        Some(existing),
-                        scheme,
-                        channels,
-                        genesis_floor::<P>(),
-                    )
-                },
-            )
-            .await;
-            Some((context.current(), stop))
-        };
+        let restarting = self.restarting.take().expect("the fault phase runs once");
+        let (oracle, participants, healed) = (self.oracle, self.participants, self.healed);
         let healing = async {
             match phase {
-                Some(phase) => Some(
-                    end_fault_phase(
-                        &context,
-                        phase,
-                        &oracle,
-                        &participants,
-                        &baseline,
-                        &healed,
-                        true,
-                        required,
-                        &mut reporters,
-                    )
-                    .await,
-                ),
+                Some(phase) => {
+                    Some(end_fault_phase(context, phase, oracle, participants, healed).await)
+                }
                 None => None,
             }
         };
-        let (restarted, heal) = futures::join!(restarting, healing);
-        let (restarted_at, stop) = restarted.unzip();
-        if let (Some(restarted_at), Some(heal)) = (restarted_at, &heal) {
+        // Boxed, so the layout of the run's future stays within the compiler's
+        // query depth.
+        let ((restarted, managed), healing) = futures::join!(Box::pin(restarting(gst)), healing);
+        if let (Some((restarted_at, _)), Some(healing)) = (&restarted, &healing) {
             assert!(
-                restarted_at <= heal.at,
+                *restarted_at <= healing.at,
                 "{RESTART_AFTER_HEAL}: {:?} after it, and the heal came {:?} before the scheduled GST",
-                restarted_at.duration_since(heal.at).unwrap_or_default(),
-                gst.and_then(|gst| gst.duration_since(heal.at).ok())
+                restarted_at.duration_since(healing.at).unwrap_or_default(),
+                gst.and_then(|gst| gst.duration_since(healing.at).ok())
                     .unwrap_or_default(),
             );
         }
-        let restarted = restarted_at.is_some();
-        // The crash is a stop point of the audit checks whose verdict a later
-        // event can reverse, so the joiner's first incarnation is judged too.
-        let stops: Vec<Vec<usize>> = stop
-            .map(|stop| stop.into_iter().map(|len| vec![len]).collect())
-            .unwrap_or_default();
-        let target = heal.as_ref().map_or(required, |heal| heal.target);
+        self.managed = managed;
+        self.restarted = restarted;
+        match healing {
+            Some(healing) => {
+                self.healing = Some(healing);
+                FaultPhaseOutcome::Heal
+            }
+            None => FaultPhaseOutcome::Connected {
+                since: self.joined_at,
+            },
+        }
+    }
+
+    async fn after_heal(&mut self, context: &deterministic::Context, _healed_at: SystemTime) {
+        if let Some(healing) = &self.healing {
+            let honest: Vec<_> = self.reporters.iter().map(|(key, _)| key.clone()).collect();
+            healing.settle(context, &honest, HealMode::Progress).await;
+        }
+    }
+
+    async fn plan_post_gst(
+        &mut self,
+        context: &deterministic::Context,
+        healed_at: Option<SystemTime>,
+    ) -> PostGstPlan {
+        if let Some(healing) = &self.healing {
+            self.heal = Some(
+                healing
+                    .read(context, self.required, &mut self.reporters)
+                    .await,
+            );
+        }
+        let target = self.heal.as_ref().map_or(self.required, |heal| heal.target);
         #[cfg(test)]
         let target = crate::tests::unreachable_or(target);
         let (finalizers, watches) = spawn_finalizers(
-            &context,
-            &participants,
-            &mut reporters,
+            context,
+            self.participants,
+            &mut self.reporters,
             target,
             None,
-            heal.as_ref().map(|heal| heal.views.as_slice()),
+            self.heal.as_ref().map(|heal| heal.views.as_slice()),
         )
         .await;
-        let progress = match &heal {
-            Some(_) => standard_phase(started, heal.as_ref(), required, WindowScale::DEFAULT),
-            None => Phase {
-                failure: NO_PROGRESS,
-                name: "connected",
-                since: joined_at,
-                window: connected_window(required),
-                mode: HealMode::Progress,
-            },
+        self.finalizers = finalizers;
+        let progress_window = match healed_at {
+            Some(_) => post_gst_window(self.required),
+            None => connected_window(self.required),
         };
-        join_finalizers(
-            &context,
-            &progress,
-            finalizers,
-            &watches,
-            &participants,
-            &mut reporters,
-        )
-        .await;
-
-        // Oracles.
-        let honest: Vec<Recorder<P>> = reporters.iter().map(|(_, r)| r.clone()).collect();
-        let floored: Vec<Recorder<P>> = match mode {
-            FloorMode::ClusterBootstrap => honest.clone(),
-            FloorMode::LateJoiner { .. } => vec![honest.last().expect("the joiner runs").clone()],
-        };
-        let summary = commonware_consensus_fuzz_core::simplex_audit::summaries(&honest);
-        crate::check_managed_engines(managed.iter_mut());
-        invariants::check_no_invalid_certificates(&honest);
-        if byzantine.is_empty() {
-            invariants::check_no_invalid_reports(&summary);
+        PostGstPlan::Wait {
+            watches,
+            progress_window,
+            safety_tail: progress_window,
         }
-        invariants::check_recorded_vote_invariants_with_floor(
-            &byzantine,
-            elector(),
-            Epoch::new(EPOCH),
-            term_length,
-            input.optimistic_views,
-            input.handoff,
-            &honest,
-            &[],
-            anchor.as_ref(),
-        );
-        invariants::check_with_floor::<P, _, _>(
-            config,
-            term_length,
-            input.optimistic_views,
-            &honest,
-            &stops,
-            anchor.as_ref(),
-        );
-        invariants::check_floor_invariants(
-            &floor.proposal,
-            &floored,
-            &honest,
-            matches!(mode, FloorMode::ClusterBootstrap),
-        );
-        let run = FloorRun {
-            auditor: context.auditor().state(),
-            floor: floor_view.get(),
-        };
-        check_honest_blocks(&oracle, &participants, &byzantine).await;
-        // A restarted engine's gauges belong to its last incarnation and its
-        // log to both, so it is not measured.
-        let whole_run: Vec<_> = reporters
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !(restarted && *index == reporters.len() - 1))
-            .map(|(_, (validator, reporter))| {
-                (state_bounds::Node::public_key(validator), reporter.clone())
-            })
-            .collect();
-        check_state_bounds::<P, _>(
-            &context,
-            config,
-            term_length,
-            |_| (input.optimistic_views, state_bounds::VIEW_RETENTION),
-            &whole_run,
-        );
-        run
-    })
+    }
+
+    async fn wait_gate(
+        &mut self,
+        context: &deterministic::Context,
+        phase: &Phase<'_>,
+        _watches: &[Watch],
+    ) -> bool {
+        race_finalizers(context, phase, &mut self.finalizers).await
+    }
+
+    async fn current_progress(&mut self, node: usize) -> u64 {
+        reporter_view(self.participants, &mut self.reporters, node).await
+    }
+
+    fn on_stall(
+        &mut self,
+        context: &deterministic::Context,
+        stall: &progress::Stall<'_>,
+    ) -> Option<String> {
+        Some(watched_stall_state(context, self.participants, stall))
+    }
+
+    async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
+        let restarted = self.restarted.is_some();
+        // The crash is a stop point of the audit checks whose verdict a later
+        // event can reverse, so the joiner's first incarnation is judged too.
+        let stops = self
+            .restarted
+            .map(|(_, stop)| stop.into_iter().map(|len| vec![len]).collect())
+            .unwrap_or_default();
+        (self.finish)(FloorEnd {
+            reporters: self.reporters,
+            managed: self.managed,
+            restarted,
+            stops,
+        })
+        .await
+    }
 }
 
 /// When a late joiner that restarts is crashed at the latest: [`RESTART_WAIT`]

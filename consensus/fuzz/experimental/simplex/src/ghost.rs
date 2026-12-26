@@ -21,9 +21,10 @@
 //! copy is released.
 
 use crate::{
-    check_state_bounds, gst_of, invariants, join_finalizers, reach_gst, runtime_config,
-    should_bound_standard_liveness, spawn_finalizers, standard_phase, wait_safety_only,
-    whole_run_engines, with_fault_summary,
+    Gst, Heal, NO_PROGRESS, NO_PROGRESS_AFTER_GST, POST_HEAL_SAFETY_TAIL, check_state_bounds,
+    connected_window, gst_of, invariants, post_gst_window, race_finalizers, reach_gst,
+    reporter_view, runtime_config, safety_tail, should_bound_standard_liveness, spawn_finalizers,
+    spawn_tail_finalizers, watched_stall_state, whole_run_engines, with_fault_summary,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
@@ -40,17 +41,23 @@ use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, N4F0C4, N4F1C3, NAMESPACE,
     PublicKeyOf, block_relay, clog, continuation, default_link,
     framing::{FramedInput, catalog},
-    setup_network_with_keys, simplex,
+    progress::{
+        self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, ThreePhaseDriver,
+        Watch,
+    },
+    reach, setup_network_with_keys, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
-    utils::{Action, Partition, link_peers, register_plain},
+    utils::{Action, BaselineTopology, Partition, link_peers, register_plain},
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
     simulated::{Config as NetworkConfig, Network},
 };
-use commonware_runtime::{Clock, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic};
+use commonware_runtime::{
+    Clock, Handle, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
+};
 use commonware_utils::{FuzzRng, NZUsize, sync::Mutex};
 use rand::{Rng as _, TryCryptoRng, TryRng};
 use std::{
@@ -662,236 +669,347 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             });
         }
 
-        let (target, heal) = match gst {
-            Some(at) => {
-                let heal = reach_gst(
-                    &context,
-                    at,
-                    &oracle,
-                    &participants,
-                    None,
-                    None,
-                    should_bound_standard_liveness(&input),
-                    &mut reporters,
-                )
-                .await;
-                (
-                    should_bound_standard_liveness(&input).then_some(heal.target),
-                    Some(heal),
-                )
-            }
-            None if should_bound_standard_liveness(&input) => {
-                clog::settle().await;
-                (Some(input.required_containers), None)
-            }
-            None => (None, None),
-        };
-        if let Some(target) = target {
-            #[cfg(test)]
-            let target = crate::tests::unreachable_or(target);
-            let (finalizers, watches) = spawn_finalizers(
-                &context,
-                &participants,
-                &mut reporters,
-                target,
-                None,
-                heal.as_ref().map(|heal| heal.views.as_slice()),
-            )
-            .await;
-            join_finalizers(
-                &context,
-                &standard_phase(
-                    started,
-                    heal.as_ref(),
-                    input.required_containers,
-                    input.window_scale(),
-                ),
-                finalizers,
-                &watches,
-                &participants,
-                &mut reporters,
-            )
-            .await;
+        let mode = if should_bound_standard_liveness(&input) {
+            HealMode::Progress
         } else {
-            wait_safety_only(
+            HealMode::SafetyOnly
+        };
+        let finish = async |reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>| {
+            let recordings: Vec<_> = reporters
+                .iter()
+                .map(|(_, reporter)| reporter.recording().clone())
+                .collect();
+            let honest = summaries(&recordings);
+            let world: Vec<Summary<P>> = reporters2
+                .iter()
+                .map(|reporter| reporter.recording().inner().clone())
+                .collect();
+            let ghost_key = participants[ghost].clone();
+
+            // Every copy is a vote of the ghost; count the copies by kind.
+            let mut evidence = GhostEvidence {
+                plan,
+                copied_notarize: 0,
+                copied_nullify: 0,
+                copied_finalize: 0,
+                conflicting_notarize: 0,
+                conflicting_finalize: 0,
+                nullify_finalize: 0,
+                conflict_views: 0,
+                other_world_finalize: 0,
+                finalized_cluster1: last_finalized::<P>(&honest),
+                finalized_cluster2: last_finalized::<P>(&world),
+                ghost_blockers: Vec::new(),
+                blocks_on_ghost: 0,
+                blocks_on_others: 0,
+                blocks_in_ghost_world: 0,
+            };
+            for buf in log.lock().iter() {
+                match check_copy::<P>(buf, ghost) {
+                    Vote::Notarize(_) => evidence.copied_notarize += 1,
+                    Vote::Nullify(_) => evidence.copied_nullify += 1,
+                    Vote::Finalize(_) => evidence.copied_finalize += 1,
+                }
+            }
+
+            // Conflict reports and other-world finalize votes at honest engines.
+            let notarized = |reporters: &[Summary<P>]| {
+                let mut set = HashSet::new();
+                for reporter in reporters {
+                    for (view, notarization) in reporter.notarizations.lock().iter() {
+                        set.insert((view.get(), notarization.proposal.payload));
+                    }
+                    for (view, (finalization, _)) in reporter.finalizations.lock().iter() {
+                        set.insert((view.get(), finalization.proposal.payload));
+                    }
+                }
+                set
+            };
+            let notarized1 = notarized(&honest);
+            let notarized2 = notarized(&world);
+            let mut conflict_views = BTreeSet::new();
+            let mut other_world = BTreeSet::new();
+            for reporter in &honest {
+                for (view, by_payload) in reporter.finalizes.lock().iter() {
+                    for (payload, signers) in by_payload {
+                        let key = (view.get(), *payload);
+                        if signers.contains(&ghost_key)
+                            && !notarized1.contains(&key)
+                            && notarized2.contains(&key)
+                        {
+                            other_world.insert(key);
+                        }
+                    }
+                }
+                if let Some(by_view) = reporter.faults.lock().get(&ghost_key) {
+                    conflict_views.extend(by_view.keys().map(|view| view.get()));
+                    for activity in by_view.values().flatten() {
+                        match activity {
+                            Activity::ConflictingNotarize(_) => evidence.conflicting_notarize += 1,
+                            Activity::ConflictingFinalize(_) => evidence.conflicting_finalize += 1,
+                            Activity::NullifyFinalize(_) => evidence.nullify_finalize += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            evidence.conflict_views = conflict_views.len() as u64;
+            evidence.other_world_finalize = other_world.len() as u64;
+
+            // The ghost world is fault-free.
+            let reports: Vec<WorldReport> = world
+                .iter()
+                .map(|reporter| WorldReport {
+                    faults: reporter
+                        .faults
+                        .lock()
+                        .values()
+                        .flat_map(|by_view| by_view.values())
+                        .map(HashSet::len)
+                        .sum(),
+                    invalid_votes: *reporter.invalid_votes.lock(),
+                    invalid_certificates: *reporter.invalid_certificates.lock(),
+                })
+                .collect();
+            check_ghost_world_reports(&reports);
+            let states = invariants::extract(world, n);
+            let safety = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                invariants::check::<P>(N4F0C4, term_length, input.optimistic_views, states);
+            }));
+            if let Err(payload) = safety {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic");
+                panic!("ghost world not fault-free: the ghost world fails the fault-free safety checks: {message}");
+            }
+
+            // Only the ghost is blocked.
+            let blocked1 = oracle.blocked().await.expect("network 1 answers");
+            let blocked2 = oracle2.blocked().await.expect("network 2 answers");
+            check_blocks(&blocked1, &blocked2, &ghost_key);
+            let mut blockers = BTreeSet::new();
+            for (blocker, blocked) in &blocked1 {
+                if *blocked == ghost_key {
+                    evidence.blocks_on_ghost += 1;
+                    if let Some(index) = participants.iter().position(|p| p == blocker) {
+                        blockers.insert(index);
+                    }
+                } else {
+                    evidence.blocks_on_others += 1;
+                }
+            }
+            evidence.ghost_blockers = blockers.into_iter().collect();
+            evidence.blocks_in_ghost_world = blocked2.len() as u64;
+
+            // The Standard-mode oracle on the honest engines of cluster 1.
+            invariants::check_engines_running(&invariants::returned_engines(&recordings));
+            invariants::check_no_invalid_certificates(&recordings);
+            invariants::check_recorded_vote_invariants_with_byzantine(
+                &HashSet::from([ghost]),
+                elector(),
+                Epoch::new(EPOCH),
+                term_length,
+                input.optimistic_views,
+                input.handoff,
+                &recordings,
+            );
+            invariants::check_history(term_length, &recordings);
+            let states = invariants::extract(honest, n);
+            reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            invariants::check::<P>(config, term_length, input.optimistic_views, states);
+
+            let auditor_state = context.auditor().state();
+            check_state_bounds::<P, _>(
                 &context,
-                false,
-                input.window_scale(),
-                heal.as_ref(),
-                input.block_filter,
-                input.required_containers,
-                &participants,
-                &mut reporters,
-                None,
-            )
-            .await;
-        }
-
-        let recordings: Vec<_> = reporters
-            .iter()
-            .map(|(_, reporter)| reporter.recording().clone())
-            .collect();
-        let honest = summaries(&recordings);
-        let world: Vec<Summary<P>> = reporters2
-            .iter()
-            .map(|reporter| reporter.recording().inner().clone())
-            .collect();
-        let ghost_key = participants[ghost].clone();
-
-        // Every copy is a vote of the ghost; count the copies by kind.
-        let mut evidence = GhostEvidence {
-            plan,
-            copied_notarize: 0,
-            copied_nullify: 0,
-            copied_finalize: 0,
-            conflicting_notarize: 0,
-            conflicting_finalize: 0,
-            nullify_finalize: 0,
-            conflict_views: 0,
-            other_world_finalize: 0,
-            finalized_cluster1: last_finalized::<P>(&honest),
-            finalized_cluster2: last_finalized::<P>(&world),
-            ghost_blockers: Vec::new(),
-            blocks_on_ghost: 0,
-            blocks_on_others: 0,
-            blocks_in_ghost_world: 0,
+                config,
+                term_length,
+                |_| {
+                    (
+                        input.optimistic_views,
+                        commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
+                    )
+                },
+                &whole_run_engines(
+                    None::<&continuation::Runner<P>>,
+                    config.faults as usize,
+                    &reporters,
+                    ActivityRecorder::recording,
+                ),
+            );
+            drop(parked);
+            (evidence, auditor_state)
         };
-        for buf in log.lock().iter() {
-            match check_copy::<P>(buf, ghost) {
-                Vote::Notarize(_) => evidence.copied_notarize += 1,
-                Vote::Nullify(_) => evidence.copied_nullify += 1,
-                Vote::Finalize(_) => evidence.copied_finalize += 1,
-            }
-        }
-
-        // Conflict reports and other-world finalize votes at honest engines.
-        let notarized = |reporters: &[Summary<P>]| {
-            let mut set = HashSet::new();
-            for reporter in reporters {
-                for (view, notarization) in reporter.notarizations.lock().iter() {
-                    set.insert((view.get(), notarization.proposal.payload));
-                }
-                for (view, (finalization, _)) in reporter.finalizations.lock().iter() {
-                    set.insert((view.get(), finalization.proposal.payload));
-                }
-            }
-            set
+        let driver = GhostDriver::<P, _> {
+            mode,
+            started,
+            gst,
+            input: &input,
+            participants: &participants,
+            reporters,
+            finish,
+            at_gst: None,
+            heal: None,
+            finalizers: Vec::new(),
         };
-        let notarized1 = notarized(&honest);
-        let notarized2 = notarized(&world);
-        let mut conflict_views = BTreeSet::new();
-        let mut other_world = BTreeSet::new();
-        for reporter in &honest {
-            for (view, by_payload) in reporter.finalizes.lock().iter() {
-                for (payload, signers) in by_payload {
-                    let key = (view.get(), *payload);
-                    if signers.contains(&ghost_key)
-                        && !notarized1.contains(&key)
-                        && notarized2.contains(&key)
-                    {
-                        other_world.insert(key);
-                    }
-                }
-            }
-            if let Some(by_view) = reporter.faults.lock().get(&ghost_key) {
-                conflict_views.extend(by_view.keys().map(|view| view.get()));
-                for activity in by_view.values().flatten() {
-                    match activity {
-                        Activity::ConflictingNotarize(_) => evidence.conflicting_notarize += 1,
-                        Activity::ConflictingFinalize(_) => evidence.conflicting_finalize += 1,
-                        Activity::NullifyFinalize(_) => evidence.nullify_finalize += 1,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        evidence.conflict_views = conflict_views.len() as u64;
-        evidence.other_world_finalize = other_world.len() as u64;
-
-        // The ghost world is fault-free.
-        let reports: Vec<WorldReport> = world
-            .iter()
-            .map(|reporter| WorldReport {
-                faults: reporter
-                    .faults
-                    .lock()
-                    .values()
-                    .flat_map(|by_view| by_view.values())
-                    .map(HashSet::len)
-                    .sum(),
-                invalid_votes: *reporter.invalid_votes.lock(),
-                invalid_certificates: *reporter.invalid_certificates.lock(),
-            })
-            .collect();
-        check_ghost_world_reports(&reports);
-        let states = invariants::extract(world, n);
-        let safety = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            invariants::check::<P>(N4F0C4, term_length, input.optimistic_views, states);
-        }));
-        if let Err(payload) = safety {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("non-string panic");
-            panic!("ghost world not fault-free: the ghost world fails the fault-free safety checks: {message}");
-        }
-
-        // Only the ghost is blocked.
-        let blocked1 = oracle.blocked().await.expect("network 1 answers");
-        let blocked2 = oracle2.blocked().await.expect("network 2 answers");
-        check_blocks(&blocked1, &blocked2, &ghost_key);
-        let mut blockers = BTreeSet::new();
-        for (blocker, blocked) in &blocked1 {
-            if *blocked == ghost_key {
-                evidence.blocks_on_ghost += 1;
-                if let Some(index) = participants.iter().position(|p| p == blocker) {
-                    blockers.insert(index);
-                }
-            } else {
-                evidence.blocks_on_others += 1;
-            }
-        }
-        evidence.ghost_blockers = blockers.into_iter().collect();
-        evidence.blocks_in_ghost_world = blocked2.len() as u64;
-
-        // The Standard-mode oracle on the honest engines of cluster 1.
-        invariants::check_engines_running(&invariants::returned_engines(&recordings));
-        invariants::check_no_invalid_certificates(&recordings);
-        invariants::check_recorded_vote_invariants_with_byzantine(
-            &HashSet::from([ghost]),
-            elector(),
-            Epoch::new(EPOCH),
-            term_length,
-            input.optimistic_views,
-            input.handoff,
-            &recordings,
-        );
-        invariants::check_history(term_length, &recordings);
-        let states = invariants::extract(honest, n);
-        invariants::check::<P>(config, term_length, input.optimistic_views, states);
-
-        let auditor_state = context.auditor().state();
-        check_state_bounds::<P, _>(
-            &context,
-            config,
-            term_length,
-            |_| {
-                (
-                    input.optimistic_views,
-                    commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
-                )
-            },
-            &whole_run_engines(
-                None::<&continuation::Runner<P>>,
-                config.faults as usize,
-                &reporters,
-                ActivityRecorder::recording,
-            ),
-        );
-        drop(parked);
-        (evidence, auditor_state)
+        progress::run_three_phase(&context, &oracle, &participants, driver).await
     })
+}
+
+/// The [`ThreePhaseDriver`] of a Ghost run: the run reaches its GST
+/// ([`reach_gst`]) or, connected, settles its clogs when it checks progress
+/// ([`clog::settle`]); then cluster 1's honest reporters must finalize the
+/// target, one above the highest view finalized at GST ([`Gst::heal`]), within
+/// [`post_gst_window`] of the heal, or `required_containers` within
+/// [`connected_window`] of `started`, each stretched by the slowest engine
+/// ([`FuzzInput::window_scale`]). A run that checks safety only waits its
+/// [`safety_tail`]. `finish` runs the end-of-run checks.
+struct GhostDriver<'a, P: simplex::Simplex, F> {
+    mode: HealMode,
+    started: SystemTime,
+    gst: Option<SystemTime>,
+    input: &'a FuzzInput,
+    participants: &'a [PublicKeyOf<P>],
+    reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>,
+    finish: F,
+    /// The run at its GST, before the heal.
+    at_gst: Option<Gst>,
+    /// The run at its heal.
+    heal: Option<Heal>,
+    /// The gate's finalizer tasks.
+    finalizers: Vec<Handle<()>>,
+}
+
+impl<P, F, T> ThreePhaseDriver for GhostDriver<'_, P, F>
+where
+    P: simplex::Simplex,
+    F: AsyncFnOnce(Vec<(PublicKeyOf<P>, Recorder<P>)>) -> T,
+{
+    type Key = PublicKeyOf<P>;
+    type EndResult = T;
+
+    fn mode(&self) -> HealMode {
+        self.mode
+    }
+
+    fn baseline(&self) -> BaselineTopology {
+        BaselineTopology::full_mesh(self.participants.len(), &default_link())
+    }
+
+    fn failure_prefix(&self, healed: bool) -> &'static str {
+        if healed {
+            NO_PROGRESS_AFTER_GST
+        } else {
+            NO_PROGRESS
+        }
+    }
+
+    async fn run_fault_phase(&mut self, context: &deterministic::Context) -> FaultPhaseOutcome {
+        match self.gst {
+            Some(at) => {
+                self.at_gst = Some(reach_gst(context, at, None, None, &mut self.reporters).await);
+                FaultPhaseOutcome::Heal
+            }
+            None => {
+                if self.mode == HealMode::Progress {
+                    clog::settle().await;
+                }
+                FaultPhaseOutcome::Connected {
+                    since: self.started,
+                }
+            }
+        }
+    }
+
+    async fn plan_post_gst(
+        &mut self,
+        context: &deterministic::Context,
+        healed_at: Option<SystemTime>,
+    ) -> PostGstPlan {
+        if let Some(gst) = self.at_gst.take() {
+            self.heal = Some(gst.heal(context));
+        }
+        let required = self.input.required_containers;
+        let scale = self.input.window_scale();
+        let progress_window = scale.scale_window(match healed_at {
+            Some(_) => post_gst_window(required),
+            None => connected_window(required),
+        });
+        if self.mode == HealMode::SafetyOnly {
+            let tail = safety_tail(
+                false,
+                scale,
+                self.heal.as_ref(),
+                self.input.block_filter,
+                required,
+            );
+            let watches = match tail.wait {
+                Some((target, withheld)) => {
+                    let (finalizers, watches) = spawn_tail_finalizers(
+                        context,
+                        self.participants,
+                        &mut self.reporters,
+                        target,
+                        None,
+                        withheld,
+                    )
+                    .await;
+                    self.finalizers = finalizers;
+                    watches
+                }
+                None => Vec::new(),
+            };
+            return PostGstPlan::Wait {
+                watches,
+                progress_window,
+                safety_tail: tail.cap,
+            };
+        }
+        let target = self.heal.as_ref().map_or(required, |heal| heal.target);
+        #[cfg(test)]
+        let target = crate::tests::unreachable_or(target);
+        let (finalizers, watches) = spawn_finalizers(
+            context,
+            self.participants,
+            &mut self.reporters,
+            target,
+            None,
+            self.heal.as_ref().map(|heal| heal.views.as_slice()),
+        )
+        .await;
+        self.finalizers = finalizers;
+        PostGstPlan::Wait {
+            watches,
+            progress_window,
+            safety_tail: POST_HEAL_SAFETY_TAIL,
+        }
+    }
+
+    async fn wait_gate(
+        &mut self,
+        context: &deterministic::Context,
+        phase: &Phase<'_>,
+        _watches: &[Watch],
+    ) -> bool {
+        race_finalizers(context, phase, &mut self.finalizers).await
+    }
+
+    async fn current_progress(&mut self, node: usize) -> u64 {
+        reporter_view(self.participants, &mut self.reporters, node).await
+    }
+
+    fn on_stall(
+        &mut self,
+        context: &deterministic::Context,
+        stall: &progress::Stall<'_>,
+    ) -> Option<String> {
+        Some(watched_stall_state(context, self.participants, stall))
+    }
+
+    async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
+        (self.finish)(self.reporters).await
+    }
 }
 
 /// Highest view a reporter of `reporters` finalized, 0 when none.
