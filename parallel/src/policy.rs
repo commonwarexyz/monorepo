@@ -51,9 +51,12 @@
 //!
 //! # Spawned jobs
 //!
-//! A spawned job compares its estimated wall time against the overhead of offloading it. Callers
-//! outside the pool share one hand-off overhead estimate and cadence. A worker's round trip is not
-//! a hand-off, so workers keep their own.
+//! A spawned job compares its estimated wall time against the overhead of offloading it: the
+//! caller's submission plus the part of its wait, from the future's first poll until a poll
+//! observes the result, beyond whatever of the job's wall time remained at that first poll. The job
+//! is taken to start when it was queued, so work the caller finishes before its first poll overlaps
+//! the job. Callers outside the pool share one hand-off overhead estimate and cadence. A worker's
+//! round trip is not a hand-off, so workers keep their own.
 //!
 //! While an entry is unseeded, one in-flight call per resample interval measures the initial
 //! round trip so a concurrent cold burst does not seed the overhead estimate with its own queue
@@ -343,7 +346,7 @@ impl Policy {
 
     /// Plans a spawned job, including whether the caller should time it and report the samples to
     /// [`Self::record_spawn_inline`], [`Self::record_spawn_job`], and
-    /// [`SpawnRecorder::record_round_trip`], and whether the entry is still unseeded for `spawner`.
+    /// [`SpawnRecorder::record_offload`], and whether the entry is still unseeded for `spawner`.
     /// An unseeded call that is told to measure has claimed the cold seed.
     ///
     /// A [`Spawner::Worker`] keeps its job in the strategy's pool, under the placement of the job
@@ -545,11 +548,9 @@ impl Policy {
         });
     }
 
-    /// Records one offloaded spawn's round trip under `plan`: the elapsed time from channel setup
-    /// until the awaiting future observes the result, and the job's own wall time within it.
-    ///
-    /// The round trip minus the job feeds the hand-off overhead estimate, or the overhead estimate
-    /// kept for workers when the job stayed in the submitter's own pool.
+    /// Records one offloaded spawn's round trip under `plan` as a caller that polls at once would:
+    /// `round_trip` from channel setup until the awaiting future observes the result, and the
+    /// job's own wall time within it. See [`SpawnRecorder::record_offload`].
     #[cfg(test)]
     pub(super) fn record_spawn_round_trip(
         &self,
@@ -561,7 +562,7 @@ impl Policy {
         job: Duration,
     ) {
         self.spawn_recorder(caller, len, parallelism, plan, false)
-            .record_round_trip(round_trip, job);
+            .record_offload(Duration::ZERO, Duration::ZERO, round_trip, job);
     }
 
     /// Applies `record` to the spawn entry for this call site.
@@ -818,18 +819,30 @@ pub(super) struct SpawnRecorder {
 }
 
 impl SpawnRecorder {
-    /// Records the completed round trip, the elapsed time from channel setup until the awaiting
-    /// future observes the result, and disarms the seed cancellation guard. The round trip minus
-    /// the job's own wall time feeds the hand-off overhead estimate, or the overhead estimate kept
-    /// for workers when the job stayed in the submitter's own pool.
+    /// Records what the offload cost its caller and disarms the seed cancellation guard. The caller
+    /// paid for its `submitted` time inside `spawn`, spent `ahead` on its own work until the
+    /// future's first poll, and then `waited` until it observed the result. The job is taken to
+    /// start when it was queued, so the wait is expected to cover only the part of its wall time
+    /// `job` left after `ahead`, and the rest of the wait counts as hand-off latency. The sample is
+    /// the submission plus that latency, so a job that starts late can charge latency that `ahead`
+    /// actually hid. That sample feeds the hand-off overhead estimate, or the overhead estimate
+    /// kept for workers when the job stayed in the submitter's own pool.
     ///
     /// A second seed claimed after an earlier one outlived its interval can arrive in either
     /// order. Once an overhead sample exists, a later seed is recorded only when it is strictly
     /// lower, while any equal or slower duplicate seed is dropped.
-    pub(super) fn record_round_trip(mut self, round_trip: Duration, job: Duration) {
+    pub(super) fn record_offload(
+        mut self,
+        submitted: Duration,
+        ahead: Duration,
+        waited: Duration,
+        job: Duration,
+    ) {
         let seed = core::mem::take(&mut self.armed);
         let spawner = self.spawner;
-        let sample = nanos(round_trip.saturating_sub(job));
+        let remaining = job.saturating_sub(ahead);
+        let latency = waited.saturating_sub(remaining);
+        let sample = nanos(submitted.saturating_add(latency));
         self.policy
             .record_spawn(self.caller, self.len, self.parallelism, |entry| {
                 entry.seed_in_flight[spawner as usize] = 0;
@@ -1197,15 +1210,18 @@ pub(super) struct InFlightGuard {
 
 /// Timing state for one spawn [`Key`].
 ///
-/// Since the policy cannot observe work the caller overlaps with an offloaded job, it prefers
-/// inline only when the job's estimated wall time is no greater than both the caller's round-trip
-/// overhead EWMA and [`SPAWN_INLINE_BUDGET_NS`]. The overhead includes channel setup, queueing,
-/// worker wake, result send, task wake, and the observing poll.
+/// The policy prefers inline only when the job's estimated wall time is no greater than both the
+/// caller's overhead EWMA and [`SPAWN_INLINE_BUDGET_NS`]. Each overhead sample is the caller's
+/// submission plus the part of its wait, from the future's first poll until a poll observed the
+/// result, beyond whatever of the job's wall time remained at that first poll, taking the job to
+/// start when it was queued. For a caller that polls at once, that covers channel setup, queueing,
+/// worker wake, result send, task wake, and the observing poll. A result already waiting at the
+/// first poll costs only the submission.
 ///
-/// A caller that polls late includes the delay between job completion and polling in its overhead
-/// samples. That biases the decision toward inline. The budget limits the estimated cost admitted
-/// onto the calling task, and a thread's [`OutsideBudget`] bounds the inline burst work admitted
-/// onto a thread that already has an unfinished or unpolled spawn of its own.
+/// A caller that first polls the future beside other work, as `join!` or `select!` can, counts
+/// that work as waiting. That biases the decision toward inline. The budget limits the estimated
+/// cost admitted onto the calling task, and a thread's [`OutsideBudget`] bounds the inline burst
+/// work admitted onto a thread that already has an unfinished or unpolled spawn of its own.
 ///
 /// The job's wall time is tracked per execution path. The worker's execution time can include the
 /// cost of accessing data from another core, so the decision uses the inline wall-time estimate
@@ -1215,15 +1231,16 @@ pub(super) struct InFlightGuard {
 struct SpawnEntry {
     /// Descendant placement, chosen and trained only by admitted external roots on grouped pools.
     placement: Choice,
-    /// The hand-off overhead: the time from channel setup to observed result of a job offloaded
-    /// from outside the pool, minus the job's own wall time.
+    /// The hand-off overhead of a job offloaded from outside the pool: the caller's submission plus
+    /// the part of its wait, from the future's first poll to the observed result, beyond whatever
+    /// of the job's wall time remained at that first poll.
     overhead_ns: Estimate,
     /// The job's own wall time on a pool worker.
     job_ns: Estimate,
     /// The job's own wall time inline on the calling task.
     inline_ns: Estimate,
-    /// The round-trip overhead of jobs that workers keep in their own pools. Such a worker may run
-    /// the job itself while it waits, so its overhead is not a hand-off's.
+    /// The overhead of a job that a worker keeps in its own pool, measured as for `overhead_ns`.
+    /// Such a worker may run the job itself while it waits, so its overhead is not a hand-off's.
     own_overhead_ns: Estimate,
     /// The cadences on which each [`Spawner`] arbitrates inline against its overhead, indexed by
     /// spawner. Workers compare against their own overhead, so their probes must not consume the
@@ -4791,7 +4808,9 @@ mod tests {
             seed_plan,
             Duration::from_millis(2),
         );
-        seed_recorder.record_round_trip(
+        seed_recorder.record_offload(
+            Duration::ZERO,
+            Duration::ZERO,
             Duration::from_millis(2) + Duration::from_micros(50),
             Duration::from_millis(2),
         );
@@ -4806,7 +4825,8 @@ mod tests {
         drop(warm_recorder);
 
         // A second seed claimed after the interval wrapped lands after the first. Its round trip
-        // may hold the queueing of the burst it rode in, so only the first one is recorded.
+        // may hold the queueing of the burst it rode in, so only the first one is recorded. The
+        // first waited less than its job ran, so it records just its submission.
         let wrapped = Policy::default();
         let (first_plan, _) =
             wrapped.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
@@ -4818,15 +4838,26 @@ mod tests {
             wrapped.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
         assert!(second_cold && second_plan.measure);
         let second_seed = wrapped.spawn_recorder(location, 64, PARALLELISM, second_plan, true);
-        first_seed.record_round_trip(Duration::from_micros(150), Duration::from_micros(100));
-        second_seed.record_round_trip(Duration::from_millis(25), Duration::from_micros(100));
+        first_seed.record_offload(
+            Duration::from_micros(10),
+            Duration::ZERO,
+            Duration::from_micros(20),
+            Duration::from_micros(100),
+        );
+        second_seed.record_offload(
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(25),
+            Duration::from_micros(100),
+        );
         assert_eq!(
             wrapped.spawn_overhead_estimates(location, 64, PARALLELISM),
-            Some((Some(50_000), None))
+            Some((Some(10_000), None))
         );
 
         // If either seed lands first with transient queue wait, a strictly lower duplicate seed
-        // observed second still records downward.
+        // observed second still records downward. The lower seed's submission adds to its excess
+        // wait.
         for reverse in [true, false] {
             let pair = Policy::default();
             let (lead_plan, _) =
@@ -4840,15 +4871,60 @@ mod tests {
             assert!(late_cold && late_plan.measure);
             let late_seed = pair.spawn_recorder(location, 64, PARALLELISM, late_plan, true);
             if reverse {
-                late_seed.record_round_trip(Duration::from_millis(25), Duration::from_micros(100));
-                lead_seed.record_round_trip(Duration::from_micros(150), Duration::from_micros(100));
+                late_seed.record_offload(
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::from_millis(25),
+                    Duration::from_micros(100),
+                );
+                lead_seed.record_offload(
+                    Duration::from_micros(10),
+                    Duration::ZERO,
+                    Duration::from_micros(140),
+                    Duration::from_micros(100),
+                );
             } else {
-                lead_seed.record_round_trip(Duration::from_millis(25), Duration::from_micros(100));
-                late_seed.record_round_trip(Duration::from_micros(150), Duration::from_micros(100));
+                lead_seed.record_offload(
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::from_millis(25),
+                    Duration::from_micros(100),
+                );
+                late_seed.record_offload(
+                    Duration::from_micros(10),
+                    Duration::ZERO,
+                    Duration::from_micros(140),
+                    Duration::from_micros(100),
+                );
             }
             assert_eq!(
                 pair.spawn_overhead_estimates(location, 64, PARALLELISM),
                 Some((Some(50_000), None))
+            );
+        }
+    }
+
+    /// Work before the first poll overlaps the job, so a caller that waited 30 us past the end of
+    /// its 100 us job records that latency whether it polled at once, partway through the job, or
+    /// after the job ended.
+    #[test]
+    fn offload_sample_credits_work_before_first_poll_to_the_job() {
+        let location = Location::caller();
+        for (ahead, waited) in [(0, 130), (60, 70), (150, 30)] {
+            let policy = Policy::default();
+            let plan = policy.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
+            policy
+                .spawn_recorder(location, 64, PARALLELISM, plan, false)
+                .record_offload(
+                    Duration::from_micros(10),
+                    Duration::from_micros(ahead),
+                    Duration::from_micros(waited),
+                    Duration::from_micros(100),
+                );
+            assert_eq!(
+                policy.spawn_overhead_estimates(location, 64, PARALLELISM),
+                Some((Some(40_000), None)),
+                "ahead={ahead}us waited={waited}us"
             );
         }
     }

@@ -658,7 +658,7 @@ commonware_macros::stability_scope!(BETA {
     /// thread. The items it yields are `Send` and may be distributed to workers.
     pub trait Strategy: Clone + Send + Sync + fmt::Debug + 'static {
         /// Submit one CPU-bound job to this strategy, running it inline on the calling task when
-        /// it is measured cheaper than the round trip of offloading it to the pool.
+        /// it is measured cheaper than the overhead of offloading it to the pool.
         ///
         /// `len` groups calls at a call site into size classes for those measurements, so similar
         /// `len` must mean comparable cost. An inline job runs to completion before `spawn`
@@ -1985,8 +1985,8 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 }
                 policy::SpawnExecution::Offload => {
                     // The worker records the job's elapsed time so its estimate survives a dropped
-                    // future. The awaiting future records the round trip when it observes the
-                    // result.
+                    // future. The awaiting future records what the offload cost its caller when it
+                    // observes the result.
                     //
                     // A job submitted by a worker of the pool inherits that worker's placement. A
                     // job submitted by any other thread is an external root. It can start on any
@@ -2002,7 +2002,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     //           admitted, Local, full width +--> Local(H)
                     //                             otherwise +--> Wide
                     //
-                    // An unseeded entry takes its round-trip samples from the calls that claim
+                    // An unseeded entry takes its overhead samples from the calls that claim
                     // its cold seed, and a call the caller's inline budget spilled takes none.
                     // Descendant placement below may still ask the worker to time the job,
                     // without adding cold-burst or spilled queue tail to the hand-off overhead.
@@ -2117,11 +2117,23 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         job();
                     });
 
+                    // The caller's submission ends once the job is queued.
+                    let queued = spawn_start.map(|start| {
+                        let now = Instant::now();
+                        (now.saturating_duration_since(start), now)
+                    });
+
                     // The caller's budget does not count this submission as time outside `spawn`.
                     if outside_offload {
                         policy::end_outside_offload_setup();
                     }
                     Either::Right(async move {
+                        // An async block starts at its first poll, where the caller starts waiting.
+                        let first_poll = queued.map(|(submitted, queued_at)| {
+                            let now = Instant::now();
+                            (submitted, now.saturating_duration_since(queued_at), now)
+                        });
+
                         // Each poll checks membership because the future can move between threads.
                         let payload = future::poll_fn(|cx| {
                             if let Poll::Ready(payload) = rx.poll_unpin(cx) {
@@ -2145,17 +2157,23 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         }
                         match result {
                             Ok(value) => {
-                                // The round trip starts after placement and lease acquisition. It
-                                // includes channel setup, queueing, the job, and receiving the
-                                // result.
-                                //
-                                // A late poll adds the delay after job completion to the sample.
-                                // That biases the choice toward inline, within the policy's budget.
+                                // The caller paid for its submission, from channel setup until
+                                // the job was queued, and for its wait from the first poll until
+                                // this one. Work the caller did between queueing the job and its
+                                // first poll ran beside the job. A first poll made beside other
+                                // work, as `join!` makes one, starts the wait there, so that work
+                                // counts as waiting.
                                 if complete(&value)
-                                    && let (Some(recorder), Some(job), Some(start)) =
-                                        (recorder, job, spawn_start)
+                                    && let Some(recorder) = recorder
+                                    && let Some(job) = job
+                                    && let Some((submitted, ahead, first_poll)) = first_poll
                                 {
-                                    recorder.record_round_trip(start.elapsed(), job);
+                                    recorder.record_offload(
+                                        submitted,
+                                        ahead,
+                                        first_poll.elapsed(),
+                                        job,
+                                    );
                                 }
                                 value
                             }
@@ -2210,6 +2228,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         /// while it waits, so blocking waits inside jobs must allow nesting. For example,
         /// `futures::executor::block_on` panics if a nested job calls it on a thread that is
         /// already inside it.
+        ///
+        /// An offloaded job's overhead is the caller's submission inside `spawn` plus the part of
+        /// its wait, from the returned future's first poll until a poll observes the result, beyond
+        /// whatever of the job's wall time remained at that first poll. The job is taken to start
+        /// when it was queued, so work the caller finishes before that first poll overlaps the job,
+        /// while work it interleaves with polling, as `join!` does, counts as waiting.
         #[track_caller]
         fn spawn<F, T>(
             &self,
@@ -2606,6 +2630,43 @@ mod test {
         wait_until_sleeping(pool, pool.current_num_threads());
     }
 
+    /// Workers held by [`hold_workers`] until this guard drops, including during unwinding.
+    struct HeldWorkers(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for HeldWorkers {
+        fn drop(&mut self) {
+            *self.0.0.lock() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    /// Occupies the first `count` workers of `strategy`'s pool until the returned guard drops, so
+    /// jobs submitted meanwhile can start only on the others.
+    fn hold_workers(strategy: &Rayon, count: usize) -> HeldWorkers {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = release.clone();
+
+        // Built first so that a timed-out wait below still releases the workers it held.
+        let guard = HeldWorkers(release);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        strategy.groups.pool().spawn_broadcast(move |context| {
+            if context.index() >= count {
+                return;
+            }
+            let mut released = held.0.lock();
+
+            // A worker that arrives after a timed-out caller unwound finds no receiver.
+            let _ = ready_tx.send(());
+            while !*released {
+                held.1.wait(&mut released);
+            }
+        });
+        for _ in 0..count {
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        guard
+    }
+
     /// Waits up to ten seconds until at least `count` workers of `pool` are registered as asleep. A
     /// sleeping worker waits with its context suspended, so virtual time that passes afterwards is
     /// not charged to it.
@@ -2623,32 +2684,9 @@ mod test {
     /// Forced parallel work can use an idle group while another group's workers are occupied.
     #[test]
     fn forced_parallel_uses_idle_group() {
-        // Release blocked workers during unwinding as well as normal cleanup.
-        struct Release(Arc<(Mutex<bool>, Condvar)>);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                *self.0.0.lock() = true;
-                self.0.1.notify_all();
-            }
-        }
-
         // Occupy the first group so only the second can start the forced operation.
         let strategy = synthetic(&[2, 2]);
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let release_guard = Release(release.clone());
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        strategy.groups.pool().spawn_broadcast(move |context| {
-            if context.index() < 2 {
-                let mut released = release.0.lock();
-                ready_tx.send(context.index()).unwrap();
-                while !*released {
-                    release.1.wait(&mut released);
-                }
-            }
-        });
-        for _ in 0..2 {
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
+        let held = hold_workers(&strategy, 2);
 
         // Record progress before releasing the first group, then let all work finish.
         let (progress_tx, progress_rx) = std::sync::mpsc::channel();
@@ -2661,7 +2699,7 @@ mod test {
             })
         });
         let first = progress_rx.recv_timeout(Duration::from_secs(5));
-        drop(release_guard);
+        drop(held);
         let actual = operation.join().unwrap();
 
         // The idle group must have started useful work while the first was blocked.
@@ -3828,6 +3866,26 @@ mod test {
         )
     }
 
+    /// Records the samples of a cold outside site at `caller`: its cold seed and the offload probe
+    /// that follows it, each taking `job` on the worker and `overhead` more in the round trip.
+    fn seed_site(
+        strategy: &Rayon,
+        caller: &'static Location<'static>,
+        len: usize,
+        job: Duration,
+        overhead: Duration,
+    ) {
+        let policy = strategy.policy.as_ref().unwrap();
+        let threads = strategy.groups.pool().current_num_threads();
+        for _ in 0..2 {
+            let plan = policy.choose_spawn(caller, len, threads, crate::policy::Spawner::Outside);
+            assert_eq!(plan.execution, crate::policy::SpawnExecution::Offload);
+            assert!(plan.measure);
+            policy.record_spawn_job(caller, len, threads, plan, job);
+            policy.record_spawn_round_trip(caller, len, threads, plan, job + overhead, job);
+        }
+    }
+
     fn spawn_recorded(strategy: &Rayon, loc: &'static std::panic::Location<'static>) -> bool {
         let parallelism = strategy.parallelism;
         strategy
@@ -4035,6 +4093,53 @@ mod test {
         );
     }
 
+    /// An offloaded spawn charges its caller for the wait from the returned future's first poll,
+    /// not for the work the caller does between `spawn` returning and that poll.
+    #[test]
+    fn spawn_wait_starts_at_first_poll() {
+        // A first poll after the job finished finds the result waiting, so the caller paid only for
+        // the submission. Every clock read behind the sample happens on this thread inside `spawn`
+        // or inside the poll that observes the result, so timing both bounds the sample however
+        // the thread is scheduled. Counting the delay between them would exceed that bound.
+        let strategy = parallel_strategy();
+        let policy = strategy.policy.as_ref().unwrap();
+        let start = Instant::now();
+        let (loc, job) = spawn_flagged(&strategy, false);
+        let submit = start.elapsed();
+        wait_until_asleep(strategy.groups.pool());
+        std::thread::sleep(Duration::from_millis(2));
+        let start = Instant::now();
+        assert_eq!(futures::executor::block_on(job), 7);
+        let observe = start.elapsed();
+        let (hand_off, _) = policy
+            .spawn_overhead_estimates(loc, 64, strategy.parallelism)
+            .unwrap();
+        assert!(
+            u128::from(hand_off.unwrap()) <= (submit + observe).as_nanos(),
+            "work before the first poll must not count as hand-off overhead: {hand_off:?}"
+        );
+
+        // A first poll before the job starts begins the wait, so time the job spends queued behind
+        // held workers counts.
+        let strategy = parallel_strategy();
+        let policy = strategy.policy.as_ref().unwrap();
+        let held = hold_workers(&strategy, strategy.groups.pool().current_num_threads());
+        let (loc, job) = spawn_flagged(&strategy, false);
+        let mut job = Box::pin(job);
+        let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        std::thread::sleep(Duration::from_millis(2));
+        drop(held);
+        assert_eq!(futures::executor::block_on(job), 7);
+        let (hand_off, _) = policy
+            .spawn_overhead_estimates(loc, 64, strategy.parallelism)
+            .unwrap();
+        assert!(
+            hand_off.unwrap() >= 1_000_000,
+            "a wait that starts at the first poll must count as hand-off overhead: {hand_off:?}"
+        );
+    }
+
     /// A pool worker records the wall time of the job it ran after sending the result, so the
     /// sample may land after the awaiting side has observed the result.
     #[test]
@@ -4142,44 +4247,54 @@ mod test {
         }
     }
 
-    /// Even when overlapped submission inflates measured hand-off overhead past an individual
-    /// job's 350us cost, an outside thread's leaky inline budget drains after ~1ms and offloads
-    /// the remainder of a concurrent burst across pool workers.
+    /// Even when hand-off overhead exceeds an individual job's 350us cost, an outside thread's
+    /// leaky inline budget drains after ~1ms and offloads the remainder of a concurrent burst
+    /// across pool workers.
     #[test]
     fn spawn_burst_offloads_across_workers_after_inline_budget() {
-        // Both bursts call `spawn` here, so they share one policy entry.
-        fn submit_medium(
+        const LEN: usize = 2 * 1024 * 1024;
+        const JOB: Duration = Duration::from_micros(350);
+
+        // One call site that seeds its entry (`seed`) or spawns a burst item there. Every use goes
+        // through one closure, so all of them resolve to the same policy entry.
+        #[track_caller]
+        fn medium_site(
             strategy: &Rayon,
-        ) -> impl core::future::Future<Output = bool> + Send + 'static {
-            strategy.spawn(2 * 1024 * 1024, |_| {
-                rayon::spin(Duration::from_micros(350));
+            seed: bool,
+        ) -> Option<impl core::future::Future<Output = bool> + Send + 'static> {
+            if seed {
+                // The cold seed and the offload probe that follows it each record 2ms of hand-off
+                // overhead against the job, so the entry prefers inline with its probe spent.
+                seed_site(
+                    strategy,
+                    Location::caller(),
+                    LEN,
+                    JOB,
+                    Duration::from_millis(2),
+                );
+                return None;
+            }
+            Some(strategy.spawn(LEN, |_| {
+                rayon::spin(JOB);
                 crate::rayon::current_thread_index().is_some()
-            })
+            }))
         }
 
+        // A burst runs its lead job and about 1ms of jobs inline (2 or 3 of 350us) and offloads
+        // the rest. The bound leaves room for the refills of a descheduled thread.
         let strategy = Rayon::with_pool(Arc::new(
             ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap(),
         ));
-
-        // Collect a first burst and delay polling so the single cold seed records inflated
-        // round-trip overhead (> 1ms) and the entry prefers inline. A second burst on a fresh
-        // thread then runs its offload probe and about 1ms of jobs inline (2 or 3 of 350us) and
-        // offloads the rest. The bound leaves room for the refills of a descheduled thread.
-        let first: Vec<_> = (0..32).map(|_| submit_medium(&strategy)).collect();
-        std::thread::sleep(Duration::from_millis(2));
-        let _ = futures::executor::block_on(futures::future::join_all(first));
-
-        let strategy_burst = strategy.clone();
-        let pooled = std::thread::spawn(move || {
-            let futures: Vec<_> = (0..32).map(|_| submit_medium(&strategy_burst)).collect();
-            futures::executor::block_on(futures::future::join_all(futures))
-                .into_iter()
-                .filter(|&on_pool| on_pool)
-                .count()
-        })
-        .join()
-        .unwrap();
+        let medium = |seed| medium_site(&strategy, seed);
+        assert!(medium(true).is_none());
+        let burst: Vec<_> = (0..32).map(|_| medium(false).unwrap()).collect();
+        let outcomes = futures::executor::block_on(futures::future::join_all(burst));
         assert_eq!(strategy.policy.as_ref().unwrap().spawn_len(), 1);
+        assert!(
+            !outcomes[0],
+            "lead burst job must run inline under seeded hand-off overhead"
+        );
+        let pooled = outcomes.into_iter().filter(|&on_pool| on_pool).count();
         assert!(
             pooled >= 16,
             "at least 16 of 32 medium burst jobs must offload across workers, pooled {pooled}"
@@ -4555,27 +4670,6 @@ mod test {
         assert!(crate::policy::outside_has_in_flight());
         drop(unpolled);
         assert!(!crate::policy::outside_has_in_flight());
-
-        // Records the samples of a cold site at `caller`: its cold seed and the offload probe that
-        // follows it.
-        fn seed_site(
-            strategy: &Rayon,
-            caller: &'static Location<'static>,
-            len: usize,
-            job: Duration,
-            overhead: Duration,
-        ) {
-            let policy = strategy.policy.as_ref().unwrap();
-            let threads = strategy.groups.pool().current_num_threads();
-            for _ in 0..2 {
-                let plan =
-                    policy.choose_spawn(caller, len, threads, crate::policy::Spawner::Outside);
-                assert_eq!(plan.execution, crate::policy::SpawnExecution::Offload);
-                assert!(plan.measure);
-                policy.record_spawn_job(caller, len, threads, plan, job);
-                policy.record_spawn_round_trip(caller, len, threads, plan, job + overhead, job);
-            }
-        }
 
         // One call site that seeds its entry (no `spin`) or spawns a burst item there. Every use
         // goes through one closure, so all of them resolve to the same policy entry.
