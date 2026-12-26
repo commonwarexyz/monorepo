@@ -66,7 +66,7 @@ impl<S: Simd> Operation<S> for Layout {
 }
 
 macro_rules! impl_hasher {
-    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal, $pairs:ident) => {
+    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal, $pairs:ident, $group:ident) => {
         #[doc = concat!("Commonware ", $algorithm, " with independent-message batching.")]
         #[derive(Debug, Default)]
         pub struct $name($module::Hasher);
@@ -111,13 +111,7 @@ macro_rules! impl_hasher {
             }
 
             fn hash_strided(buf: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
-                strided::hash_bytes::<Self, $lanes, $bytes>(
-                    buf,
-                    stride,
-                    len,
-                    out,
-                    $module::hash_many,
-                );
+                strided::hash_bytes::<Self, $lanes, $bytes>(buf, stride, len, out, $module::$group);
             }
 
             fn update(&mut self, bytes: &[u8]) -> &mut Self {
@@ -138,8 +132,17 @@ macro_rules! impl_hasher {
 // SHA-256 can split at any message. Workers can use SHA instructions for
 // short groups and still fill wide batches when enough messages remain.
 // SHA-512 keeps whole batches because its wide kernel pays for every lane.
-impl_hasher!(Sha256, "SHA-256", sha256, 32, 16, 1, Sha256Pairs);
-impl_hasher!(Sha512, "SHA-512", sha512, 64, 8, 8, Sha512);
+impl_hasher!(
+    Sha256,
+    "SHA-256",
+    sha256,
+    32,
+    16,
+    1,
+    Sha256Pairs,
+    hash_group
+);
+impl_hasher!(Sha512, "SHA-512", sha512, 64, 8, 8, Sha512, hash_many);
 
 impl Zeroize for Sha256 {
     fn zeroize(&mut self) {
