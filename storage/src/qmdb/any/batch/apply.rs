@@ -3,7 +3,7 @@
 use super::{DiffEntry, DiffSlice, MerkleizedBatch};
 use crate::{
     Context,
-    index::Unordered as UnorderedIndex,
+    index::{PROBE_CHUNK, SortedUpdate, Unordered as UnorderedIndex},
     journal::contiguous::Mutable,
     merkle::{Family, Location},
     qmdb::{
@@ -21,12 +21,6 @@ use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::bitmap;
 use std::{iter, sync::Arc};
-
-/// Probe this many entries together before applying any of them.
-///
-/// A chunk is long enough for the probe loop to keep several misses in flight and short enough
-/// that the lines the probe pulled in are still cached when the apply loop reaches them.
-const PROBE_CHUNK: usize = 64;
 
 /// Look each of `keys` up in a tight loop ahead of applying their diff entries, so the cache
 /// misses of their index entries overlap where the apply loop's longer body would wait on each in
@@ -125,6 +119,7 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
         bitmap: &mut bitmap::Prunable<N>,
         db_size: u64,
         pending: usize,
+        strategy: &S,
     ) {
         let tip = *self.bounds.tip.size;
         bitmap.extend_to(tip);
@@ -134,7 +129,33 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
             .iter()
             .rev()
             .chain(iter::once(&self.diff));
-        if pending == 0 || I::LOOKUP_WARMS_UPDATE {
+        if I::APPLIES_SORTED_IN_PARALLEL {
+            for diff in diffs {
+                // The index applies the diff across the strategy while the bitmap is updated. A
+                // sorted batch names each key at most once, so the diffs are not merged.
+                let updates: Vec<_> = diff
+                    .iter()
+                    .map(|(key, entry)| SortedUpdate {
+                        key: key.as_ref(),
+                        old: entry.parent_loc(),
+                        new: entry.loc(),
+                    })
+                    .collect();
+                strategy.join(
+                    || index.apply_sorted(&updates, strategy),
+                    || {
+                        for update in &updates {
+                            if let Some(loc) = update.new {
+                                bitmap.set_bit(*loc, true);
+                            }
+                            if let Some(loc) = update.old {
+                                bitmap.set_bit(*loc, false);
+                            }
+                        }
+                    },
+                );
+            }
+        } else if pending == 0 || I::LOOKUP_WARMS_UPDATE {
             for diff in diffs {
                 for chunk in diff.chunks(PROBE_CHUNK) {
                     probe_index(index, chunk.iter().map(|(key, _)| key));
@@ -238,8 +259,8 @@ where
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
-        let index_job = self.log.strategy().spawn(work_hint, move |_| {
-            index_batch.apply_to_index(&mut index, &mut bitmap, db_size, pending);
+        let index_job = self.log.strategy().spawn(work_hint, move |strategy| {
+            index_batch.apply_to_index(&mut index, &mut bitmap, db_size, pending, &strategy);
             (index, bitmap)
         });
 
