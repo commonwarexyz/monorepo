@@ -15,6 +15,22 @@ impl Neon for EmulatedNeon {
     #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
+    fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        a ^ b.rotate_right(N)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        a & !b.rotate_right(N)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         [a[1], b[0]]
     }
@@ -213,6 +229,45 @@ mod tests {
     };
     use crate::{Neon, Simd, emulated::EmulatedArmV9};
     use core::array;
+    #[commonware_macros::stability(ALPHA)]
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[commonware_macros::stability(ALPHA)]
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn rotated_integer_operands() {
+        fn check<S: Neon>(simd: S) {
+            // Cover the entire immediate field with asymmetric operands.
+            let a = 0xf13a_75c9_0e8d_2b46u64;
+            let b = 0x7fff_ffff_ffff_fffeu64;
+            macro_rules! rotations { ($($n:literal),*) => { $(
+                assert_eq!(simd.xor_rotated_u64::<$n>(a, b), a ^ b.rotate_right($n));
+                assert_eq!(simd.andnot_rotated_u64::<$n>(a, b), a & !b.rotate_right($n));
+            )* }; }
+            rotations!(
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+                44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+            );
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.xor_rotated_u64::<64>(a, b))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| simd.andnot_rotated_u64::<64>(a, b))).is_err()
+            );
+        }
+
+        // Both Arm profiles expose the same integer instructions.
+        check(EmulatedNeon);
+        check(EmulatedArmV9);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            if let Some(simd) = crate::native::NativeNeon::new() {
+                check(simd);
+            }
+            if let Some(simd) = crate::native::NativeArmV9::new() {
+                check(simd);
+            }
+        }
+    }
 
     fn equality_cases<S: Neon>(simd: S) {
         // A one-bit difference must clear the entire lane.

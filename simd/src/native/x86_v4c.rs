@@ -928,6 +928,22 @@ impl X86V4C for NativeX86V4C {
         unsafe { _mm512_cmpeq_epi64_mask(a, b) }
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u32x4_ternary<const MASK: i32>(self, a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+        assert!((0..256).contains(&MASK));
+        // SAFETY: Token construction established AVX-512F and AVX-512VL.
+        unsafe { _mm_ternarylogic_epi32::<MASK>(a, b, c) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u32x4_rotate_left64<const N: u32>(self, value: __m128i) -> __m128i {
+        assert!(N < 64);
+        // SAFETY: Token construction established AVX-512F and AVX-512VL.
+        unsafe { _mm_rolv_epi64(value, _mm_set1_epi64x(N as i64)) }
+    }
+
     #[inline]
     fn u32_ternary<const MASK: i32>(self, a: __m512i, b: __m512i, c: __m512i) -> __m512i {
         assert!((0..256).contains(&MASK));

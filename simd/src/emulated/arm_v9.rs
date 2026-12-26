@@ -111,6 +111,20 @@ impl Neon for EmulatedArmV9 {
     #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
+    fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        super::neon::EmulatedNeon.xor_rotated_u64::<N>(a, b)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        super::neon::EmulatedNeon.andnot_rotated_u64::<N>(a, b)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         super::neon::EmulatedNeon.u64_ext(a, b)
     }

@@ -11,6 +11,23 @@ pub struct EmulatedX86V4C;
 super::common::impl_common!(EmulatedX86V4C, 64, 32, 16, 8, x86_v4c);
 super::common::impl_clmul!(EmulatedX86V4C);
 
+fn ternary_u32<const MASK: i32, const LANES: usize>(
+    a: [u32; LANES],
+    b: [u32; LANES],
+    c: [u32; LANES],
+) -> [u32; LANES] {
+    assert!((0..256).contains(&MASK));
+    core::array::from_fn(|i| {
+        let mut result = 0;
+        for bit in 0..32 {
+            let index =
+                (((a[i] >> bit) & 1) << 2) | (((b[i] >> bit) & 1) << 1) | ((c[i] >> bit) & 1);
+            result |= ((MASK as u32 >> index) & 1) << bit;
+        }
+        result
+    })
+}
+
 impl X86V4C for EmulatedX86V4C {
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
@@ -92,19 +109,35 @@ impl X86V4C for EmulatedX86V4C {
         mask
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32x4_ternary<const MASK: i32>(
+        self,
+        a: Self::U32x4,
+        b: Self::U32x4,
+        c: Self::U32x4,
+    ) -> Self::U32x4 {
+        ternary_u32::<MASK, 4>(a, b, c)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32x4_rotate_left64<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
+        assert!(N < 64);
+        let mut out = [0; 4];
+        for i in [0, 2] {
+            let word = u64::from(value[i]) | u64::from(value[i + 1]) << 32;
+            let rotated = word.rotate_left(N);
+            out[i] = rotated as u32;
+            out[i + 1] = (rotated >> 32) as u32;
+        }
+        out
+    }
+
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_ternary<const MASK: i32>(self, a: Self::U32, b: Self::U32, c: Self::U32) -> Self::U32 {
-        assert!((0..256).contains(&MASK));
-        core::array::from_fn(|i| {
-            let mut result = 0;
-            for bit in 0..32 {
-                let index =
-                    (((a[i] >> bit) & 1) << 2) | (((b[i] >> bit) & 1) << 1) | ((c[i] >> bit) & 1);
-                result |= ((MASK as u32 >> index) & 1) << bit;
-            }
-            result
-        })
+        ternary_u32::<MASK, 16>(a, b, c)
     }
 
     #[cfg_attr(fuzzing, inline)]
@@ -640,6 +673,46 @@ mod tests {
         invalid_shuffle!(-1, 256);
         assert_eq!(words(simd, a), (0..16).collect::<Vec<_>>());
         assert_eq!(words(simd, b), (16..32).collect::<Vec<_>>());
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn narrow_boolean_and_rotate() {
+        fn check<S: X86V4C>(simd: S) {
+            // Each bit of the low byte exercises a different truth table entry.
+            let a = [0x0123_45f0, 0x89ab_cdef, 0xfedc_ba98, 0x7654_3210];
+            let b = [0x1357_9bcc, 0x2468_ace0, 0x5555_5555, 0xaaaa_aaaa];
+            let c = [0xcccc_ccaa, 0x3333_3333, 0xf0f0_f0f0, 0x0f0f_0f0f];
+            let (x, y, z) = (
+                simd.u32x4_load(&a),
+                simd.u32x4_load(&b),
+                simd.u32x4_load(&c),
+            );
+            let mut out = [0; 4];
+            simd.u32x4_store(simd.u32x4_ternary::<0x96>(x, y, z), &mut out);
+            assert_eq!(out, array::from_fn(|i| a[i] ^ b[i] ^ c[i]));
+            simd.u32x4_store(simd.u32x4_ternary::<0xd2>(x, y, z), &mut out);
+            assert_eq!(out, array::from_fn(|i| a[i] ^ (!b[i] & c[i])));
+
+            // A rotation may cross a 32-bit boundary within either word.
+            macro_rules! rotations { ($($n:literal),*) => { $(
+                simd.u32x4_store(simd.u32x4_rotate_left64::<$n>(x), &mut out);
+                for i in [0, 2] {
+                    let word = u64::from(a[i]) | u64::from(a[i + 1]) << 32;
+                    let rotated = u64::from(out[i]) | u64::from(out[i + 1]) << 32;
+                    assert_eq!(rotated, word.rotate_left($n));
+                }
+            )* }; }
+            rotations!(0, 1, 31, 32, 33, 62, 63);
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_rotate_left64::<64>(x))).is_err());
+        }
+
+        check(EmulatedX86V4C);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+        if let Some(simd) = NativeX86V4C::new() {
+            check(simd);
+        }
     }
 
     fn u64_ternary<S: X86V4C>(simd: S) {

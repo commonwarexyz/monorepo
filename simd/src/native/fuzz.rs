@@ -475,6 +475,17 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         longs(n, n.u64_ext(n.u64_load(&a), n.u64_load(&b))),
         longs(e, e.u64_ext(e.u64_load(&a), e.u64_load(&b))),
     );
+    macro_rules! rotations { ($($rotation:literal),*) => { $(
+        assert_eq!(
+            n.xor_rotated_u64::<$rotation>(a[0], b[1]),
+            e.xor_rotated_u64::<$rotation>(a[0], b[1]),
+        );
+        assert_eq!(
+            n.andnot_rotated_u64::<$rotation>(a[0], b[1]),
+            e.andnot_rotated_u64::<$rotation>(a[0], b[1]),
+        );
+    )* }; }
+    rotations!(0, 1, 7, 16, 31, 32, 33, 47, 63);
     let acc: [u64; 2] = u.arbitrary()?;
     let na = n.u64_narrow(n.u64_load(&a));
     let nb = n.u64_narrow(n.u64_load(&b));
@@ -636,6 +647,14 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     }
     assert_eq!(words128(n, na), words128(e, ea));
     narrow!(u32x4_add(na, nb); (ea, eb));
+    macro_rules! rotations { ($($r:literal),*) => { $(
+        assert_eq!(words128(n, n.u32x4_rotate_left64::<$r>(na)), words128(e, e.u32x4_rotate_left64::<$r>(ea)));
+    )* }; }
+    rotations!(0, 1, 17, 31, 32, 33, 47, 63);
+    macro_rules! masks { ($($m:literal),*) => { $(
+        assert_eq!(words128(n, n.u32x4_ternary::<$m>(na, nb, nk)), words128(e, e.u32x4_ternary::<$m>(ea, eb, ek)));
+    )* }; }
+    masks!(0, 255, 0x96, 0xd2, 0xca, 0xe8);
     narrow!(sha256_rounds2(na, nb, nk); (ea, eb, ek));
     narrow!(sha256_msg1(na, nb); (ea, eb));
     narrow!(sha256_msg2(na, nb); (ea, eb));
