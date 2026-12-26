@@ -258,9 +258,9 @@ The verification suite:
 | Phase 0 | `core/src/lib.rs`: `setup_baseline_network`; `core/src/clog.rs`: `prepare`; `core/src/slow.rs`: `prepare`; `simplex/src/lib.rs`: `standard_network`, `wait_lead_in` |
 | Phase 1 | `simplex/src/lib.rs`: `start_fault_phase`; `core/src/lib.rs`: `setup_degraded_network`, `spawn_network_fault_scheduler_over`; `core/src/clog.rs`: `ClogPlan::fit`, `start`; `core/src/slow.rs`: `SlowPlan::fit_spells`, `start`, `spells` |
 | Link composition | `core/src/slow.rs`: `link` and the phased branch of the spell task (the per-pair active extra latency) |
-| Phase 2 | `simplex/src/lib.rs`: `end_fault_phase`, `longest_in_flight`, `CLOG_DRAIN_BOUND`, `PROCESSING_ALLOWANCE`, `BLIND_AFTER_GST`; `core/src/progress.rs`: `heal`; `core/src/clog.rs`: `release_all`, `drain`; `core/src/slow.rs`: `gst`, `gst_to_heal`, `slowest`; `core/src/utils.rs`: `longest_latency` |
-| Post-GST liveness | `simplex/src/lib.rs`: `end_fault_phase` (target), `join_finalizers`, `post_gst_window` |
-| Shared runners | `simplex/src/lib.rs`: `standard_faults`, used by `run_standard_once` and `run_audited_standard_once_with` |
+| Phase 2 | `simplex/src/lib.rs`: `end_fault_phase`, `Healing::settle`, `longest_in_flight`, `BLIND_AFTER_GST`; `core/src/progress.rs`: `run_three_phase`, `heal`, `await_pre_heal_messages`, `CLOG_DRAIN_BOUND`, `PROCESSING_ALLOWANCE`; `core/src/clog.rs`: `release_all`, `drain`; `core/src/slow.rs`: `gst`, `gst_to_heal`, `slowest`; `core/src/utils.rs`: `longest_latency` |
+| Post-GST liveness | `simplex/src/lib.rs`: `Healing::read` (target), `race_finalizers`, `post_gst_window`; `core/src/progress.rs`: `run_three_phase` |
+| Shared runners | `simplex/src/lib.rs`: `standard_faults` and `StandardDriver`, used by `run_standard_once` and `run_audited_standard_once_with` through `core/src/progress.rs`: `run_three_phase` |
 | Compound | `simplex/src/compound.rs`: `prepare` (one barrier at the run's GST; clogs fitted to it) |
 | Marshal single-epoch headroom | `marshal/src/marshal/end_to_end/runner.rs`: phase-1 policy, height-17 wait, post-heal watch set, measured/unmeasured counters and saturated report |
 
@@ -304,7 +304,8 @@ The timing of a Standard run with a network fault:
      Blame and Proposal Switch.
    - Those that build their network with `setup_network` or
      `setup_network_with_keys` share the degradation predicate.
-   - Ghost keeps `gst_of` and `reach_gst`, which heal over a full mesh.
+   - Ghost keeps `gst_of` and `reach_gst`; its heal (`progress::run_three_phase`)
+     restores a full mesh.
    - Glue keeps its own GST. Marshal keeps its own fixed GST except for the
      checked slow-no-crash headroom trigger in section 6.
    - The Marshal compound runner keeps the gated clog onset (`clog::gated`,
@@ -345,8 +346,9 @@ The timing of a Standard run with a network fault:
     - `progress::heal` stops the clogger, which releases every hold. The held
       messages then leave paced, one per receiver poll (the clog contract in
       `COMPONENTS.md`, B15).
-    - In a run that requires its target, `end_fault_phase` then reads the
-      baselines only after three waits, so a finalization that a message sent
+    - In a run that requires its target, `Healing::read` then reads the
+      baselines only after three waits (`progress::await_pre_heal_messages`,
+      from `Healing::settle`), so a finalization that a message sent
       before the heal completes is in the baselines, not progress after GST:
       1. Until every message sent before the heal has crossed its link
          (`longest_in_flight`): the longest latency that the slowest link the
