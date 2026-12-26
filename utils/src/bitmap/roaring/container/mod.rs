@@ -37,13 +37,15 @@ pub mod bitmap;
 pub mod run;
 
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 pub use array::Array;
 pub use bitmap::Bitmap;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 use core::ops::Range;
 pub use run::Run;
+#[cfg(feature = "std")]
+use std::borrow::Cow;
 
 /// A container that stores u16 values using an adaptive representation.
 ///
@@ -220,16 +222,128 @@ impl Container {
             return (self.clone(), len);
         }
 
-        let mut result = Self::new();
-        let mut remaining = limit;
-        for value in self.iter() {
-            if remaining == 0 {
-                break;
-            }
-            result.insert(value);
-            remaining -= 1;
+        if let Self::Bitmap(b) = self {
+            return Self::from_bitmap(b.as_ref().clone(), limit);
         }
-        (result, limit - remaining)
+        Self::from_runs(self.runs(), limit)
+    }
+
+    /// Builds a container from the first `limit` values of a Bitmap.
+    ///
+    /// Returns the container and the number of values in it.
+    fn from_bitmap(mut bitmap: Bitmap, limit: u64) -> (Self, u64) {
+        let len = limit.min(bitmap.len() as u64);
+        if len <= array::MAX_CARDINALITY as u64 {
+            let values = bitmap.iter().take(len as usize).collect();
+            return (Self::Array(Array::from(values)), len);
+        }
+        bitmap.truncate(len as u32);
+        let mut result = Self::Bitmap(Box::new(bitmap));
+        result.normalize_in_memory();
+        (result, len)
+    }
+
+    /// Returns the values as sorted, disjoint runs. Outside a Run container, each value is its own
+    /// run.
+    fn runs(&self) -> impl Iterator<Item = (u16, u16)> {
+        let (runs, values) = match self {
+            Self::Run(r) => (Some(r.runs()), None),
+            _ => (None, Some(self.iter())),
+        };
+        let values = values.into_iter().flatten().map(|value| (value, value));
+        runs.into_iter().flatten().chain(values)
+    }
+
+    /// Builds a container from the first `limit` values of sorted, disjoint runs.
+    ///
+    /// Returns the container and the number of values in it.
+    fn from_runs(mut runs: impl Iterator<Item = (u16, u16)>, limit: u64) -> (Self, u64) {
+        let mut joined: Vec<(u16, u16)> = Vec::new();
+        let mut count = 0;
+        while count < limit
+            && let Some((start, end)) = runs.next()
+        {
+            let len = (u64::from(end - start) + 1).min(limit - count);
+            let end = start + (len - 1) as u16;
+            match joined.last_mut() {
+                Some((_, last)) if *last + 1 == start => *last = end,
+                _ => joined.push((start, end)),
+            }
+            count += len;
+        }
+
+        let result = if count <= array::MAX_CARDINALITY as u64 {
+            let mut values = Vec::with_capacity(count as usize);
+            for (start, end) in joined {
+                values.extend(start..=end);
+            }
+            Self::Array(Array::from(values))
+        } else {
+            Self::Run(Run { runs: joined })
+        };
+        (result, count)
+    }
+
+    /// Returns about how many steps it takes to combine the containers. Merging takes one step per
+    /// run, and [`Self::combine_words`] takes one per word.
+    fn steps(&self, other: &Self) -> usize {
+        let steps = |container: &Self| match container {
+            Self::Array(a) => a.len(),
+            Self::Bitmap(_) => bitmap::WORDS,
+            Self::Run(r) => r.run_count(),
+        };
+        (steps(self) + steps(other)).min(bitmap::WORDS)
+    }
+
+    /// Combines the containers one word at a time, returning at most `limit` values.
+    ///
+    /// Returns the result container and the number of values in it.
+    fn combine_words(
+        &self,
+        other: &Self,
+        limit: u64,
+        op: impl Fn(&Bitmap, &Bitmap) -> Bitmap,
+    ) -> (Self, u64) {
+        Self::from_bitmap(op(&self.to_bitmap(), &other.to_bitmap()), limit)
+    }
+
+    /// Returns the container as a Bitmap, converting it if needed.
+    fn to_bitmap(&self) -> Cow<'_, Bitmap> {
+        match self {
+            Self::Array(a) => Cow::Owned(Bitmap::from(a)),
+            Self::Bitmap(b) => Cow::Borrowed(b),
+            Self::Run(r) => Cow::Owned(Bitmap::from(r)),
+        }
+    }
+
+    /// Returns the first `limit` values in this container that `keep` selects, given whether each
+    /// container holds them. `words` must select the same values.
+    ///
+    /// Returns the result container and the number of values in it.
+    fn select(
+        &self,
+        other: &Self,
+        limit: u64,
+        words: impl Fn(&Bitmap, &Bitmap) -> Bitmap,
+        keep: impl Fn(bool, bool) -> bool,
+    ) -> (Self, u64) {
+        // Try individual values first if there are few of them or `limit` is small. Stop after as
+        // many steps as combining the containers takes, in case few values match.
+        let steps = self.steps(other);
+        if limit < steps as u64 || self.len() as usize <= steps {
+            let values = self
+                .iter()
+                .take(steps)
+                .filter(|&value| keep(true, other.contains(value)));
+            let (result, count) = Self::from_runs(values.map(|value| (value, value)), limit);
+            if count == limit || self.len() as usize <= steps {
+                return (result, count);
+            }
+        }
+        if steps == bitmap::WORDS {
+            return self.combine_words(other, limit, words);
+        }
+        Self::from_runs(run::merge(self.runs(), other.runs(), keep), limit)
     }
 
     /// Computes the union of two containers, returning at most `limit` values.
@@ -244,51 +358,12 @@ impl Container {
             return (container, count as u64);
         }
 
-        if let (Self::Bitmap(a), Self::Bitmap(b)) = (self, other) {
-            let result = Bitmap::or_new(a, b);
-            let len = result.len() as u64;
-            if len <= limit {
-                let mut container = Self::Bitmap(Box::new(result));
-                container.normalize_in_memory();
-                return (container, len);
-            }
-            return Self::Bitmap(Box::new(result)).limit(limit);
+        // A union with a small limit can stop before converting a container pays off.
+        if self.steps(other) == bitmap::WORDS && limit >= bitmap::WORDS as u64 {
+            return self.combine_words(other, limit, Bitmap::or_new);
         }
 
-        let mut result = Self::new();
-        let mut remaining = limit;
-        let mut a_iter = self.iter().peekable();
-        let mut b_iter = other.iter().peekable();
-
-        while remaining > 0 {
-            match (a_iter.peek(), b_iter.peek()) {
-                (Some(&a_value), Some(&b_value)) => {
-                    if a_value < b_value {
-                        result.insert(a_value);
-                        a_iter.next();
-                    } else if b_value < a_value {
-                        result.insert(b_value);
-                        b_iter.next();
-                    } else {
-                        result.insert(a_value);
-                        a_iter.next();
-                        b_iter.next();
-                    }
-                }
-                (Some(&value), None) => {
-                    result.insert(value);
-                    a_iter.next();
-                }
-                (None, Some(&value)) => {
-                    result.insert(value);
-                    b_iter.next();
-                }
-                (None, None) => break,
-            }
-            remaining -= 1;
-        }
-
-        (result, limit - remaining)
+        Self::from_runs(run::merge(self.runs(), other.runs(), |a, b| a || b), limit)
     }
 
     /// Computes the intersection of two containers, returning at most `limit` values.
@@ -301,36 +376,13 @@ impl Container {
             return (Self::Array(result), count as u64);
         }
 
-        if let (Self::Bitmap(a), Self::Bitmap(b)) = (self, other) {
-            let result = Bitmap::and_new(a, b);
-            let len = result.len() as u64;
-            if len <= limit {
-                let mut container = Self::Bitmap(Box::new(result));
-                container.normalize_in_memory();
-                return (container, len);
-            }
-            return Self::Bitmap(Box::new(result)).limit(limit);
-        }
-
         let (smaller, larger) = if self.len() <= other.len() {
             (self, other)
         } else {
             (other, self)
         };
 
-        let mut result = Self::new();
-        let mut remaining = limit;
-        for value in smaller.iter() {
-            if remaining == 0 {
-                break;
-            }
-            if larger.contains(value) {
-                result.insert(value);
-                remaining -= 1;
-            }
-        }
-
-        (result, limit - remaining)
+        smaller.select(larger, limit, Bitmap::and_new, |a, b| a && b)
     }
 
     /// Computes the difference `self - other`, returning at most `limit` values.
@@ -343,30 +395,7 @@ impl Container {
             return (Self::Array(result), count as u64);
         }
 
-        if let (Self::Bitmap(a), Self::Bitmap(b)) = (self, other) {
-            let result = Bitmap::and_not_new(a, b);
-            let len = result.len() as u64;
-            if len <= limit {
-                let mut container = Self::Bitmap(Box::new(result));
-                container.normalize_in_memory();
-                return (container, len);
-            }
-            return Self::Bitmap(Box::new(result)).limit(limit);
-        }
-
-        let mut result = Self::new();
-        let mut remaining = limit;
-        for value in self.iter() {
-            if remaining == 0 {
-                break;
-            }
-            if !other.contains(value) {
-                result.insert(value);
-                remaining -= 1;
-            }
-        }
-
-        (result, limit - remaining)
+        self.select(other, limit, Bitmap::and_not_new, |a, b| a && !b)
     }
 
     /// Returns `true` if every value in this container is present in `other`.
@@ -472,7 +501,7 @@ impl Container {
     /// Applies in-memory representation normalization with hysteresis.
     fn normalize_in_memory(&mut self) {
         if self.is_empty() {
-            *self = Self::Array(Array::new());
+            *self = Self::new();
             return;
         }
 
@@ -1114,6 +1143,109 @@ mod tests {
             c.insert(i * 3);
         }
         assert!(matches!(c, Container::Bitmap(_)));
+    }
+
+    #[test]
+    fn test_set_operations_all_small_sets() {
+        // Cover every ordering of run boundaries, including a run that ends at u16::MAX.
+        let values = |mask: u16| {
+            (0..5)
+                .filter(move |bit| mask & (1 << bit) != 0)
+                .map(|bit| u16::MAX - 4 + bit)
+        };
+        let containers = |mask| {
+            let array = Array::from(values(mask).collect());
+            [
+                Container::Run(Run::from(&array)),
+                Container::Bitmap(Box::new(Bitmap::from(&array))),
+                Container::Array(array),
+            ]
+        };
+        let sets: Vec<_> = (0..32).map(containers).collect();
+        for (a, b) in (0..32).flat_map(|a| (0..32).map(move |b| (a, b))) {
+            for (left, right) in sets[a as usize]
+                .iter()
+                .flat_map(|left| sets[b as usize].iter().map(move |right| (left, right)))
+            {
+                for limit in 0..=5 {
+                    for ((result, count), mask) in [
+                        (left.union(right, limit), a | b),
+                        (left.intersection(right, limit), a & b),
+                        (left.difference(right, limit), a & !b),
+                        (left.limit(limit), a),
+                    ] {
+                        assert!(result.iter().eq(values(mask).take(limit as usize)));
+                        assert_eq!(count, u64::from(result.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_set_operations_choose_result_kind() {
+        let runs = |offset, len| {
+            let runs = (0..400u16).map(|i| (16 * i + offset, 16 * i + offset + len - 1));
+            Container::Run(Run {
+                runs: runs.collect(),
+            })
+        };
+        let (left, right) = (runs(0, 8), runs(8, 4));
+        let (result, count) = left.union(&right, 4096);
+        assert_eq!(count, 4096);
+        assert!(matches!(result, Container::Array(_)));
+
+        let (result, count) = left.union(&right, 4097);
+        assert_eq!(count, 4097);
+        assert!(matches!(result, Container::Run(r) if r.run_count() == 342));
+    }
+
+    #[test]
+    fn test_set_operations_large_sets_of_every_kind() {
+        let sets: [fn(&u16) -> bool; 5] = [
+            |v| v % 20 == 3,
+            |v| v % 3 == 1,
+            |v| v % 256 < 160,
+            |v| *v >= 1000,
+            |v| *v < u16::MAX,
+        ];
+        let containers = sets.map(|set| {
+            let mut bitmap = Bitmap::new();
+            for value in (0..=u16::MAX).filter(set) {
+                bitmap.insert(value);
+            }
+            match (bitmap.len() as usize, bitmap.run_count()) {
+                (..=array::MAX_CARDINALITY, _) => {
+                    Container::Array(Array::from(bitmap.iter().collect()))
+                }
+                (_, ..=256) => Container::Run(Run::from(&bitmap)),
+                _ => Container::Bitmap(Box::new(bitmap)),
+            }
+        });
+        for (a, left) in sets.iter().zip(&containers) {
+            for (b, right) in sets.iter().zip(&containers) {
+                let values = |keep: fn(bool, bool) -> bool| -> Vec<u16> {
+                    (0..=u16::MAX).filter(|v| keep(a(v), b(v))).collect()
+                };
+                let (or, and, not) = (
+                    values(|a, b| a || b),
+                    values(|a, b| a && b),
+                    values(|a, b| a && !b),
+                );
+                for limit in [1, 2, 300, 5000, 65535, 65536, u64::MAX] {
+                    for ((result, count), expected) in [
+                        (left.union(right, limit), &or),
+                        (left.intersection(right, limit), &and),
+                        (left.difference(right, limit), &not),
+                    ] {
+                        let expected = expected.iter().copied().take(limit as usize);
+                        assert_eq!(count, expected.len() as u64);
+                        assert_eq!(count, u64::from(result.len()));
+                        assert!(result.iter().eq(expected));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
