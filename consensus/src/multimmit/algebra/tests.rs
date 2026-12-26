@@ -369,6 +369,35 @@ fn safe_tips_apply_position_rank_and_branch_aware_carry() {
 }
 
 #[test]
+fn a_single_deep_vote_cannot_move_the_safe_tip() {
+    let config = CodecConfig::new(6, 1, PathLimits::new(60_000, 0)).unwrap();
+    let chain = ChainId::new(0);
+    let anchor = BlockRef::new(chain, Height::zero(), digest(b"anchor"));
+    let payloads = vec![digest(b"payload"); config.pipeline_depth()];
+    let proposal = ChainProposal::new(
+        chain,
+        Anchor::Tip(anchor),
+        payloads,
+        config.pipeline_depth(),
+    )
+    .unwrap();
+    let leader = LeaderBlock::new(
+        Round::new(Epoch::new(7), View::new(1)),
+        CertificateId::new(digest(b"parent")),
+        digest(b"history"),
+        vec![proposal],
+        config,
+    )
+    .unwrap();
+    // Rank two starts at the anchor. The outlier contributes one distinct
+    // candidate at each height, none of which reaches the carry threshold.
+    let votes = [60_000, 0, 0, 0, 0].map(|position| vote(&leader, position, &[], config));
+    let tips =
+        Tips::from_votes::<Sha256, FnDsa<FnDsa1024>, _>(&leader, indexed(&votes), config).unwrap();
+    assert_eq!(tips.get(chain), Some(anchor));
+}
+
+#[test]
 fn safe_tips_use_every_designated_vote_in_a_larger_vqc() {
     let config = config(6);
     let leader = leader(6);

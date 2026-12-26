@@ -39,12 +39,16 @@ pub struct Frontier<D: Digest>(Vec<BlockRef<D>>);
 impl<D: Digest> Frontier<D> {
     /// Validates one reference per chain in canonical chain order.
     pub fn new(references: Vec<BlockRef<D>>) -> Result<Self, FrontierError> {
+        Self::validate(&references)?;
+        Ok(Self(references))
+    }
+
+    fn validate(references: &[BlockRef<D>]) -> Result<(), FrontierError> {
         if references.is_empty() {
             return Err(FrontierError::Empty);
         }
         ensure_canonical_chains(references.iter().map(BlockRef::chain))
-            .map_err(|MisplacedChain { index, actual }| FrontierError::Chain { index, actual })?;
-        Ok(Self(references))
+            .map_err(|MisplacedChain { index, actual }| FrontierError::Chain { index, actual })
     }
 
     /// Returns the number of producer chains.
@@ -69,10 +73,25 @@ impl<D: Digest> Frontier<D> {
 
     /// Checks that every chain is strictly above `lower` or names the identical block.
     pub fn dominates(&self, lower: &Self) -> Result<(), FrontierError> {
-        if self.0.len() != lower.0.len() {
+        Self::check_heights(&self.0, &lower.0)
+    }
+
+    /// Checks two borrowed frontiers without allocating owned copies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn validate_monotone(
+        base: &[BlockRef<D>],
+        target: &[BlockRef<D>],
+    ) -> Result<(), FrontierError> {
+        Self::validate(target)?;
+        Self::validate(base)?;
+        Self::check_heights(target, base)
+    }
+
+    fn check_heights(upper: &[BlockRef<D>], lower: &[BlockRef<D>]) -> Result<(), FrontierError> {
+        if upper.len() != lower.len() {
             return Err(FrontierError::Length);
         }
-        for (upper, lower) in self.0.iter().zip(&lower.0) {
+        for (upper, lower) in upper.iter().zip(lower) {
             if upper.height() < lower.height() {
                 return Err(FrontierError::Regression(upper.chain()));
             }

@@ -234,7 +234,7 @@ impl<'a> PersistedHarness<'a> {
                         self.core.enqueue(Input::Persisted(ack)).unwrap();
                     }
                     Capability::Verify(job) => {
-                        let completion = verify::<Sha256, _, _>(
+                        let completion = verify::<Sha256, _>(
                             &job,
                             &mut test_rng(),
                             &self.committee.verifier,

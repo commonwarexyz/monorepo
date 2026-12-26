@@ -429,6 +429,7 @@ impl<H: Hasher, T: Codec + Digestible<Digest = H::Digest>> Body<H> for T {}
 /// is checked against the body when the two are paired or decoded.
 pub struct TransactionBlock<H: Hasher, B> {
     header: TransactionBlockHeader<H::Digest>,
+    reference: BlockRef<H::Digest>,
     body: Arc<B>,
     _hasher: PhantomData<H>,
 }
@@ -441,8 +442,11 @@ where
     /// Constructs a block from application context and its body.
     pub fn from_context(context: Context<H::Digest>, body: impl Into<Arc<B>>) -> Self {
         let body = body.into();
+        let header = TransactionBlockHeader::from_context(context, body.digest());
+        let reference = header.block_ref::<H>();
         Self {
-            header: TransactionBlockHeader::from_context(context, body.digest()),
+            header,
+            reference,
             body,
             _hasher: PhantomData,
         }
@@ -457,8 +461,10 @@ where
         if header.body_digest() != body.digest() {
             return Err(Error::Commitment);
         }
+        let reference = header.block_ref::<H>();
         Ok(Self {
             header,
+            reference,
             body,
             _hasher: PhantomData,
         })
@@ -475,8 +481,8 @@ where
     }
 
     /// Returns the canonical producer-chain reference.
-    pub fn reference(&self) -> BlockRef<H::Digest> {
-        self.header.block_ref::<H>()
+    pub const fn reference(&self) -> BlockRef<H::Digest> {
+        self.reference
     }
 }
 
@@ -488,6 +494,7 @@ where
     fn clone(&self) -> Self {
         Self {
             header: self.header.clone(),
+            reference: self.reference,
             body: Arc::clone(&self.body),
             _hasher: PhantomData,
         }

@@ -633,7 +633,7 @@ mod tests {
                         core.enqueue(Input::Persisted(job.ack())).unwrap();
                     }
                     Capability::Verify(job) => {
-                        let completion = verify::<Sha256, _, _>(
+                        let completion = verify::<Sha256, _>(
                             &job,
                             &mut commonware_utils::test_rng(),
                             &committee.verifier,

@@ -91,14 +91,9 @@ fn hot_path_allocation_budgets_are_stable() {
 
     assert!(references_signature);
 
-    // A classified cohort allocates its results, and a step that emits capabilities allocates
-    // their vector. Debug builds also authenticate the supplied artifact ID again before
-    // classifying a duplicate.
-    let expected_duplicate = 1 + usize::from(cfg!(debug_assertions));
-    assert_eq!(
-        [duplicate, sign, publication, reference],
-        [expected_duplicate, 2, 1, 0]
-    );
+    // Duplicate ingress allocates only the cohort results. The debug ID check reuses
+    // the encoding buffer warmed by the first observation.
+    assert_eq!([duplicate, sign, publication, reference], [1, 2, 1, 0]);
 }
 
 #[test]

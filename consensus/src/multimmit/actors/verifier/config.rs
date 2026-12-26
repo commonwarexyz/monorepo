@@ -13,8 +13,6 @@ pub(crate) struct Config<S: Scheme, T, C> {
     /// Execution strategy for the verdicts on the vote-to-finality path: leader blocks, votes,
     /// novotes, nullifies, nullifications, V-QCs, and L-QCs.
     pub(crate) critical_strategy: C,
-    /// Maximum concurrently executing verification jobs.
-    pub(crate) inflight_jobs: NonZeroUsize,
     /// Control mailbox capacity.
     pub(crate) mailbox_size: NonZeroUsize,
 }

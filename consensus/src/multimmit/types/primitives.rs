@@ -95,9 +95,53 @@ pub(crate) fn ensure_canonical_chains(
     Ok(())
 }
 
+/// Encodes `value` into a stack buffer (for small payloads) or a reusable scratch buffer and
+/// passes the canonical bytes to `f`.
+pub(crate) fn with_encoded_bytes<T: Encode, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> R {
+    const STACK_LIMIT: usize = 256;
+    let size = value.encode_size();
+    if size <= STACK_LIMIT {
+        let mut stack = [0u8; STACK_LIMIT];
+        let mut slice = &mut stack[..size];
+        value.write(&mut slice);
+        debug_assert!(slice.is_empty());
+        return f(&stack[..size]);
+    }
+    let mut f = Some(f);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use core::cell::RefCell;
+        const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
+        std::thread_local! {
+            static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let result = SCRATCH.with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return None;
+            };
+            buf.clear();
+            buf.reserve(size);
+            value.write(&mut *buf);
+            debug_assert_eq!(buf.len(), size);
+            let out = f.take().expect("closure called once")(&buf);
+            if buf.capacity() > MAX_RETAINED_SCRATCH {
+                *buf = Vec::new();
+            }
+            Some(out)
+        });
+        if let Some(out) = result {
+            return out;
+        }
+    }
+    let mut buf = Vec::with_capacity(size);
+    value.write(&mut buf);
+    debug_assert_eq!(buf.len(), size);
+    f.take().expect("closure called once")(&buf)
+}
+
 /// Returns the digest of `value`'s canonical encoding.
 pub(crate) fn canonical_digest<H: Hasher>(value: &impl Encode) -> H::Digest {
-    H::hash(&[value.encode().as_ref()])
+    with_encoded_bytes(value, |bytes| H::hash(&[bytes]))
 }
 
 /// Identifies a coordinate within one chain proposal.
