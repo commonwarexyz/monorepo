@@ -172,12 +172,23 @@ pub(crate) fn is_persistent() -> bool {
 
 /// Whether the armed plan can keep every block or shard from every honest
 /// node for the whole run: a persistent cut of the broadcast or shard channel,
-/// or of the votes, which can stop every view before an honest leader
-/// broadcasts.
+/// or of a channel without which every view can stop before an honest leader
+/// broadcasts. These are the votes; the certificates, the only channel on
+/// which a node that moved ahead sends the certificate that lets the others
+/// enter its view; and the certificate backfill, without which a leader that
+/// misses a nullification below its view never proposes. A persistent cut of
+/// only the block backfill keeps the blind guard.
 pub(crate) fn may_starve_ingress() -> bool {
     let plan = armed();
     plan.is_persistent()
-        && (plan.channels.contains(Channel::BlockRelay) || plan.channels.contains(Channel::Pending))
+        && [
+            Channel::BlockRelay,
+            Channel::Pending,
+            Channel::Recovered,
+            Channel::Resolver,
+        ]
+        .into_iter()
+        .any(|channel| plan.channels.contains(channel))
 }
 
 /// The sample RD-2 needs at the end of a run ([`check_ingress`]): none when
@@ -461,10 +472,10 @@ mod tests {
         }
     }
 
-    /// Only a run under a persistent cut of the broadcast or of the votes
-    /// checks RD-1 and RD-2 at its end without a sample; a persistent cut of
-    /// only the certificates and the backfills, a temporary cut and an
-    /// unarmed run keep the blind guard.
+    /// Only a run under a persistent cut of the broadcast, the votes, the
+    /// certificates or the certificate backfill checks RD-1 and RD-2 at its
+    /// end without a sample; a persistent cut of only the block backfill, a
+    /// temporary cut and an unarmed run keep the blind guard.
     #[test]
     fn only_a_cut_that_may_starve_ingress_needs_no_end_sample() {
         assert_eq!(end_sample(), Sample::Required);
@@ -472,9 +483,14 @@ mod tests {
         for (mode, channels, starves) in [
             (ChannelCutMode::Temporary, ChannelMask::BLOCK_RELAY, false),
             (ChannelCutMode::Temporary, ChannelMask::PENDING, false),
+            (ChannelCutMode::Temporary, ChannelMask::RECOVERED, false),
+            (ChannelCutMode::Temporary, ChannelMask::RESOLVER, false),
             (ChannelCutMode::Persistent, ChannelMask::BLOCK_RELAY, true),
             (ChannelCutMode::Persistent, ChannelMask::PENDING, true),
-            (ChannelCutMode::Persistent, mask(0b1_0110), false),
+            (ChannelCutMode::Persistent, ChannelMask::RECOVERED, true),
+            (ChannelCutMode::Persistent, ChannelMask::RESOLVER, true),
+            (ChannelCutMode::Persistent, mask(0b1_0010), true),
+            (ChannelCutMode::Persistent, mask(0b1_0110), true),
             (
                 ChannelCutMode::Persistent,
                 ChannelMask::MARSHAL_BACKFILL,

@@ -3047,9 +3047,9 @@ where
                 eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
             }
             let end = context.current().epoch();
-            // A persistent channel cut of the shards or of the votes can keep
-            // every shard from every honest engine, so RD-1 then needs no sample
-            // at the end.
+            // Under a persistent channel cut that can keep every shard from
+            // every honest engine (`channel_cut::may_starve_ingress`), RD-1 needs
+            // no sample at the end.
             let no_dropped_shards: fn(&str) = if channel_cut::may_starve_ingress() {
                 coding_disrupter::check_no_dropped_shards_so_far
             } else {
