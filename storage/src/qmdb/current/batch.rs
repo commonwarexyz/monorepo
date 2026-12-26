@@ -823,23 +823,12 @@ where
     H: Hasher,
     S: Strategy,
 {
-    let old_grafted_leaves = *grafted_parent.leaves() as usize;
-    let mut grafted_batch = grafted_parent.new_batch();
     let grafted_tree = Arc::clone(grafted_tree);
     strategy
         .spawn(graft_inputs.len(), move |strategy| {
             let new_leaves = grafting::grafted_leaf_digests::<H, _, N>(&strategy, graft_inputs);
-            for (chunk_idx, digest) in new_leaves {
-                if chunk_idx < old_grafted_leaves {
-                    grafted_batch = grafted_batch
-                        .update_leaf_digest(Location::<F>::new(chunk_idx as u64), digest)
-                        .expect("update_leaf_digest failed");
-                } else {
-                    grafted_batch = grafted_batch.add_leaf_digest(digest);
-                }
-            }
             let grafted_hasher = grafting::hasher::<F, H>(grafting_height);
-            grafted_batch.merkleize(&grafted_tree, &grafted_hasher)
+            grafted_parent.merkleize_sorted(&grafted_tree, &grafted_hasher, new_leaves)
         })
         .await
 }

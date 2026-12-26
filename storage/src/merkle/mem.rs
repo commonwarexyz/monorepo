@@ -481,7 +481,7 @@ impl<F: Family, D: Digest> Mem<F, D> {
             .iter()
             .chain(iter::once(&batch.data))
         {
-            for (&pos, &digest) in &data.overwrites {
+            for (pos, digest) in data.overwrites.iter() {
                 self.overwrite(pos, digest);
             }
             self.nodes.extend(&data.appended);
