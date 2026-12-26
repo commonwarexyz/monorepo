@@ -129,6 +129,7 @@ pub struct Generic<
     participants: Set<P>,
     namespace: N,
     shared: Shared,
+    randomized: bool,
 }
 
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool> fmt::Debug
@@ -157,6 +158,7 @@ where
             participants: self.participants.clone(),
             namespace: self.namespace.clone(),
             shared: self.shared.clone(),
+            randomized: self.randomized,
         }
     }
 }
@@ -196,6 +198,7 @@ where
             participants,
             namespace: N::derive(namespace),
             shared,
+            randomized: false,
         })
     }
 
@@ -206,7 +209,17 @@ where
             participants,
             namespace: N::derive(namespace),
             shared,
+            randomized: false,
         }
+    }
+
+    /// Returns this scheme issuing a new signature each time it signs, even for one subject.
+    ///
+    /// Every issued signature verifies. A faulty holder of a key can do this wherever signing
+    /// draws randomness that the verifier does not check.
+    pub const fn randomized(mut self) -> Self {
+        self.randomized = true;
+        self
     }
 
     /// Creates a verifier that shares the provided state and reports the membership of
@@ -223,6 +236,7 @@ where
             participants,
             namespace: N::derive(namespace),
             shared,
+            randomized: false,
         })
     }
 
@@ -239,7 +253,8 @@ where
     /// Signs a subject and returns a cheap synthetic signature ID.
     ///
     /// Re-signing the same subject from the same signer reuses the existing
-    /// synthetic signature so the mock behaves like deterministic schemes.
+    /// synthetic signature so the mock behaves like deterministic schemes, unless the
+    /// scheme is [randomized](Self::randomized).
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
         S: Signer<Signature = U64>,
@@ -252,7 +267,8 @@ where
         let existing = inner.signatures.by_signer[&signer]
             .by_subject
             .get(&signed_subject)
-            .copied();
+            .copied()
+            .filter(|_| !self.randomized);
         let signature = existing.unwrap_or_else(|| {
             let sig = inner.signatures.next();
             let entries = inner.signatures.by_signer.get_mut(&signer).unwrap();
@@ -618,6 +634,15 @@ macro_rules! impl_certificate_mock {
                         participants,
                         shared,
                     ),
+                }
+            }
+
+            /// Returns this scheme issuing a new signature each time it signs, even for one
+            /// subject.
+            #[allow(dead_code, reason = "only suites that model a faulty signer need it")]
+            pub fn randomized(self) -> Self {
+                Self {
+                    generic: self.generic.randomized(),
                 }
             }
 
@@ -1382,6 +1407,28 @@ mod tests {
 
         assert!(!Scheme::<Ed25519PublicKey, false, false>::is_attributable());
         assert!(!Scheme::<Ed25519PublicKey, false, false>::is_batchable());
+    }
+
+    #[test]
+    fn a_randomized_signer_never_repeats_a_signature() {
+        let mut rng = test_rng();
+        let fixture = fixture(&mut rng, b"mock-scheme", 4);
+        let subject = TestSubject { message: b"again" };
+        let sign = |scheme: &Scheme<_>| scheme.sign::<Sha256Digest>(subject).unwrap();
+        assert_eq!(sign(&fixture.schemes[0]), sign(&fixture.schemes[0]));
+
+        let faulty = fixture.schemes[0].clone().randomized();
+        let signatures = [sign(&fixture.schemes[0]), sign(&faulty), sign(&faulty)];
+        assert_ne!(signatures[0], signatures[1]);
+        assert_ne!(signatures[1], signatures[2]);
+        for signature in &signatures {
+            assert!(fixture.verifier.verify_attestation::<_, Sha256Digest>(
+                &mut rng,
+                subject,
+                signature,
+                &Sequential,
+            ));
+        }
     }
 
     #[test]

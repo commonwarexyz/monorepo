@@ -6,6 +6,7 @@ use crate::{
     multimmit::{
         fuzz::ByteSchedule,
         marshal::{Error, Key, OutputIndex, wire},
+        mocks::Fixture,
         types::Activity,
     },
 };
@@ -18,7 +19,7 @@ use std::{num::NonZeroU16, sync::Arc, time::Duration};
 
 /// Checks that every budget's sampled peaks, including those of stopped incarnations, stay
 /// within its limit.
-pub(super) fn check_limits(harness: &Harness) {
+pub(super) fn check_limits<C: Fixture>(harness: &Harness<C>) {
     let metrics = harness.context.encode();
     let limits = harness.limits;
     for (name, limit) in [
@@ -345,6 +346,7 @@ fn live_schedules_cover_retry_install_and_interrupted_append() {
         &[17, 230, 0],
         &[83, 230, 119],
         &[251, 119, 236],
+        &[0xff; 8],
     ] {
         exercise(seed);
     }

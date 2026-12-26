@@ -90,6 +90,12 @@ pub fn fuzz_delivery(input: &[u8]) {
     super::marshal::delivery::exercise(input);
 }
 
+/// Keeps faulty validators active beside complete nodes, which must stay live and bounded.
+#[cfg(feature = "fuzz")]
+pub fn fuzz_faulty(input: &[u8]) {
+    super::marshal::faulty::exercise(input);
+}
+
 /// Returns the cursor of the newest event applied at inspection time. The journal may still
 /// be syncing that event.
 pub const fn inspection_cursor<D: Digest>(inspection: &Inspection<D>) -> u64 {

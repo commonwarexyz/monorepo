@@ -88,6 +88,12 @@ pub const CERTIFICATE_CHANNEL: u64 = 2;
 /// Simulated-network channel of the view-proof resolver plane.
 pub const RESOLVER_CHANNEL: u64 = 3;
 
+/// Simulated-network channel of Marshal's resolver, when a node runs one beside its engine.
+pub const MARSHAL_RESOLVER_CHANNEL: u64 = 4;
+
+/// Simulated-network channel of Marshal's block broadcast.
+pub const MARSHAL_BROADCAST_CHANNEL: u64 = 5;
+
 type MockEngineConfig<S> = EngineConfig<
     Sha256,
     S,
