@@ -40,7 +40,7 @@ use commonware_consensus_fuzz_core::{
         NetworkExt, NotarizeOmissionExt, RejectCertExt, SlowExt, StandardN4, StandardN7,
         StorageCopyExt, StrategyExt, TermExt, TwinConfigExt, WithholdExt,
     },
-    fault_envelope::PLAN_SLOT_BYTES,
+    fault_envelope::{Axes, PLAN_SLOT_BYTES},
     fault_profile::FaultProfileExt,
     framing::{ConfigTuple, FramedInput, PlanExtension, SlottedFramedInput, catalog},
     gray_failure::{Direction, GrayFailureInput, GrayKind, StartTrigger},
@@ -143,6 +143,14 @@ fn term(i: usize) -> TermExt {
     }
 }
 
+/// Whether seed `i` keeps the settings under which a Standard run on a
+/// round-robin scheme judges its progress gaps (`gaps_checked`): default
+/// knobs, homogeneous nodes, every honest application certifying, and no
+/// congestion, channel cut or fault profile. Every sixth seed.
+const fn quiet(i: usize) -> bool {
+    i % 6 == 0
+}
+
 /// The partition, degraded links and certification of a run; the
 /// configuration steps through `configurations`.
 fn network<P: CoreProfile>(i: usize, configurations: &[u8]) -> NetworkExt<P> {
@@ -154,7 +162,7 @@ fn network<P: CoreProfile>(i: usize, configurations: &[u8]) -> NetworkExt<P> {
         slow_certifiers: false,
         certify_target: pick(&[0, 1, 2], i / 3),
         static_part_seed: u16::from(byte(i)),
-        certify_mode: pick(&[0, 2, 3, 1], i),
+        certify_mode: if quiet(i) { 0 } else { pick(&[0, 2, 3, 1], i) },
         profile: PhantomData,
     }
 }
@@ -181,10 +189,16 @@ fn selector(modes: &[u8], i: usize) -> u8 {
     pick(modes, i) | (byte(i % 32) << 3)
 }
 
+/// `selector` with mode bits 0..=2 cleared when seed `i` is [`quiet`]: each
+/// fault extension and the fault profile read mode 0 as off.
+const fn quieted(i: usize, selector: u8) -> u8 {
+    if quiet(i) { selector & !0x07 } else { selector }
+}
+
 fn knobs(i: usize) -> KnobsExt {
     KnobsExt {
         raw: [
-            pick(&[0, 10, 11, 12, 13, 14, 15], i) | (pick(&[0, 1, 2, 3], i) << 4),
+            quieted(i, pick(&[0, 10, 11, 12, 13, 14, 15], i)) | (pick(&[0, 1, 2, 3], i) << 4),
             byte(i),
             byte(i * 7),
             byte(i * 13),
@@ -194,19 +208,19 @@ fn knobs(i: usize) -> KnobsExt {
 
 fn congestion(i: usize) -> CongestionExt {
     CongestionExt {
-        raw: [selector(&[0, 4, 5, 6, 7], i), byte(i * 3)],
+        raw: [quieted(i, selector(&[0, 4, 5, 6, 7], i)), byte(i * 3)],
     }
 }
 
 fn hetero(i: usize) -> HeteroExt {
     HeteroExt {
-        raw: [selector(&[0, 4, 5, 6, 7], i + 1), byte(i)],
+        raw: [quieted(i, selector(&[0, 4, 5, 6, 7], i + 1)), byte(i)],
     }
 }
 
 fn channel_cut(i: usize) -> ChannelCutExt {
     ChannelCutExt {
-        raw: [selector(&[0, 4, 5, 6, 7], i + 2), byte(i * 11)],
+        raw: [quieted(i, selector(&[0, 4, 5, 6, 7], i + 2)), byte(i * 11)],
     }
 }
 
@@ -219,7 +233,7 @@ fn storage_io(i: usize) -> StorageIoExt {
 /// Profile bytes that step through every mode, half of them with a profile.
 fn fault_profile(i: usize) -> FaultProfileExt {
     FaultProfileExt {
-        raw: [byte(i * 29), byte(i * 7)],
+        raw: [quieted(i, byte(i * 29)), byte(i * 7)],
     }
 }
 
@@ -249,13 +263,25 @@ fn campaign(i: usize) -> catalog::Campaign {
     (base(i, CONTAINERS), term(i))
 }
 
-/// A plan slot: empty for every sixth seed, else bytes that step through
+/// A plan slot: all zero for a [`quiet`] seed, else bytes that step through
 /// every value.
 fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
-    if i % 6 == 0 {
+    if quiet(i) {
         return [0; PLAN_SLOT_BYTES];
     }
     std::array::from_fn(|b| byte(i * 37 + b * 11))
+}
+
+/// A compound plan slot: [`slot`], but a cut alone for a [`quiet`] seed. The
+/// compound decoder arms the axes `1 + slot[0] % 7`, at least one, so a quiet
+/// seed takes the cut, the one axis that leaves its progress gaps judged.
+fn compound_slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
+    if quiet(i) {
+        let mut slot = [0; PLAN_SLOT_BYTES];
+        slot[0] = Axes::THIRD - 1;
+        return slot;
+    }
+    slot(i)
 }
 
 /// `count` framed seeds of `name`: the extensions `extensions(i)` and the
@@ -277,11 +303,12 @@ fn framed<T: ConfigTuple>(
 }
 
 /// `count` slotted seeds of `name`: the extensions `extensions(i)`, the plan
-/// of [`slot`] and the keyed tape.
+/// of `slot(i)` and the keyed tape.
 fn slotted<T: ConfigTuple, P: PlanExtension>(
     name: &str,
     count: usize,
     extensions: impl Fn(usize) -> T,
+    slot: fn(usize) -> [u8; PLAN_SLOT_BYTES],
 ) -> Vec<Vec<u8>> {
     (0..count)
         .map(|i| {
@@ -1597,7 +1624,7 @@ pub const TARGETS: [SeedTarget; 46] = [
         "StandardClog",
         ClogInput::PREFIX_LEN,
         CLOG_AXES,
-        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_clog", count, standard),
+        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_clog", count, standard, slot),
         inspect_clog,
         |data| {
             run(data, |input: ClogInput| {
@@ -1610,7 +1637,14 @@ pub const TARGETS: [SeedTarget; 46] = [
         "StandardCompound",
         CompoundInput::PREFIX_LEN,
         COMPOUND_AXES,
-        |count| slotted::<_, CompoundExt>("exp_simplex_cert_mock_compound", count, standard),
+        |count| {
+            slotted::<_, CompoundExt>(
+                "exp_simplex_cert_mock_compound",
+                count,
+                standard,
+                compound_slot,
+            )
+        },
         inspect_compound,
         |data| {
             run(data, |input: CompoundInput| {
@@ -1801,7 +1835,7 @@ pub const TARGETS: [SeedTarget; 46] = [
         "StandardSlow",
         SlowInput::PREFIX_LEN,
         SLOW_AXES,
-        |count| slotted::<_, SlowExt>("exp_simplex_cert_mock_slow", count, standard),
+        |count| slotted::<_, SlowExt>("exp_simplex_cert_mock_slow", count, standard, slot),
         inspect_slow,
         |data| {
             run(data, |input: SlowInput| {
@@ -1880,7 +1914,14 @@ pub const TARGETS: [SeedTarget; 46] = [
         "CampaignClog",
         CampaignClogInput::PREFIX_LEN,
         CAMPAIGN_CLOG_AXES,
-        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_twins_campaign_clog", count, campaign),
+        |count| {
+            slotted::<_, ClogExt>(
+                "exp_simplex_cert_mock_twins_campaign_clog",
+                count,
+                campaign,
+                slot,
+            )
+        },
         inspect_campaign_clog,
         |data| {
             run(data, |input: CampaignClogInput| {

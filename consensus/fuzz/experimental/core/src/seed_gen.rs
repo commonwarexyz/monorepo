@@ -421,6 +421,12 @@ pub struct BatchReport {
     /// The wall-clock time of each seed's run in milliseconds, in execute
     /// mode.
     pub exec_ms: Vec<u64>,
+    /// The seeds whose run recorded [`reach::labels::oracle::LIVENESS_CHECKED`],
+    /// in execute mode.
+    pub liveness_checked: usize,
+    /// The seeds whose run recorded
+    /// [`reach::labels::oracle::LIVENESS_SAFETY_ONLY`], in execute mode.
+    pub liveness_safety_only: usize,
     /// Every failed check, one line each.
     pub failures: Vec<String>,
 }
@@ -459,7 +465,11 @@ impl BatchReport {
             out.push_str(&self.missing_axes.join(","));
         }
         if let Some((min, median, max)) = self.exec_stats() {
-            let _ = write!(out, " exec_ms={min}/{median}/{max}");
+            let _ = write!(
+                out,
+                " exec_ms={min}/{median}/{max} liveness_checked={} liveness_safety_only={}",
+                self.liveness_checked, self.liveness_safety_only
+            );
         }
         let _ = write!(out, " {}", if self.passed() { "ok" } else { "FAILED" });
         out
@@ -483,9 +493,15 @@ impl BatchReport {
                     out,
                     ",\"exec_min_ms\":{min},\"exec_median_ms\":{median},\"exec_max_ms\":{max}"
                 );
+                let _ = write!(
+                    out,
+                    ",\"liveness_checked\":{},\"liveness_safety_only\":{}",
+                    self.liveness_checked, self.liveness_safety_only
+                );
             }
             None => {
                 out.push_str(",\"exec_min_ms\":null,\"exec_median_ms\":null,\"exec_max_ms\":null");
+                out.push_str(",\"liveness_checked\":null,\"liveness_safety_only\":null");
             }
         }
         out.push('}');
@@ -628,6 +644,12 @@ pub fn execute_batch(
         let start = Instant::now();
         let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| (target.execute)(seed)));
         let elapsed = start.elapsed();
+        if reach::count(reach::labels::oracle::LIVENESS_CHECKED) > 0 {
+            report.liveness_checked += 1;
+        }
+        if reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY) > 0 {
+            report.liveness_safety_only += 1;
+        }
         reach::reset();
         byzantine::reset();
         report
@@ -1223,8 +1245,32 @@ mod tests {
             "{out}"
         );
         let (_, out, _) = run_args(&["--json"], &[target("ok")]);
+        assert!(out.ends_with(
+            "\"exec_min_ms\":null,\"exec_median_ms\":null,\"exec_max_ms\":null,\"liveness_checked\":null,\"liveness_safety_only\":null}\n"
+        ));
+    }
+
+    fn checks_liveness(_: &[u8]) {
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+    }
+
+    /// Execute mode counts the seeds whose run recorded each liveness regime.
+    #[test]
+    fn execute_counts_the_liveness_regimes() {
+        let target = SeedTarget {
+            execute: checks_liveness,
+            ..target("live")
+        };
+        let (code, out, _) = run_args(&["--verify", "execute"], &[target]);
+        assert_eq!(code, EXIT_OK);
         assert!(
-            out.ends_with("\"exec_min_ms\":null,\"exec_median_ms\":null,\"exec_max_ms\":null}\n")
+            out.contains(" liveness_checked=24 liveness_safety_only=0 ok"),
+            "{out}"
+        );
+        let (_, out, _) = run_args(&["--json", "--verify", "execute"], &[target]);
+        assert!(
+            out.ends_with(",\"liveness_checked\":24,\"liveness_safety_only\":0}\n"),
+            "{out}"
         );
     }
 
