@@ -279,8 +279,8 @@ fn rounds<
     macro_rules! round {
         ($q:expr, $r:expr) => {{
             if 16 * $q + $r >= SKIP {
-                let constants = if FIXED { &FINAL_64 } else { &SHA256_K };
-                let k = simd.u32_splat(constants[16 * $q + $r]);
+                let k = if FIXED { 0 } else { SHA256_K[16 * $q + $r] };
+                let k = simd.u32_splat(k);
                 if !FIXED && $q > 0 {
                     for g in 0..GROUPS {
                         let w15 = w[g][($r + 1) & 15];
@@ -354,10 +354,15 @@ fn rounds<
         }};
     }
 
-    // Batch calls share one copy of the expansion loop. A fixed schedule can
-    // also use it for the first window because all its words are precomputed.
+    // FINAL_64 includes the round constants. Load a window before the rounds so
+    // the CPU can add each word to h independently of the rotations of e.
     if FIXED {
-        for q in 0..4 {
+        for (q, words) in FINAL_64.as_chunks::<16>().0.iter().enumerate() {
+            for row in &mut w {
+                for (dst, &word) in row.iter_mut().zip(words) {
+                    *dst = simd.u32_splat(word);
+                }
+            }
             window!(q);
         }
     } else {
