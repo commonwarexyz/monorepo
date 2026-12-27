@@ -22,7 +22,8 @@
 
 use super::{
     Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CONCURRENCY,
-    storage_io::StorageFaultContext, yielding_sync::YieldingSyncContext,
+    storage_io::{Partition, StorageFaultContext},
+    yielding_sync::YieldingSyncContext,
 };
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
@@ -86,7 +87,7 @@ use std::{
     fmt::{self, Debug},
     future::Future,
     iter,
-    num::NonZeroU64,
+    num::{NonZeroU16, NonZeroU64},
 };
 
 /// Items per storage blob of the standard adapters' operation logs.
@@ -326,8 +327,10 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     fn config(prefix: &str, page_cache: CacheRef) -> Config<Self>;
 
     /// Every storage partition of the database [`Self::config`] configures
-    /// under `prefix`.
-    fn partitions(prefix: &str) -> Vec<String>;
+    /// under `prefix`, with the page size of its paged blobs when the
+    /// configuration's page cache holds pages of `page_size`; a metadata
+    /// partition is unpaged.
+    fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition>;
 
     /// The commitment the genesis block carries, matching a freshly
     /// initialized database.
@@ -1426,13 +1429,13 @@ fn digest_to_u64(digest: &Digest) -> u64 {
 /// The partitions of [`merkle_config`] and [`log_config`]: every partition
 /// of a standard adapter but the grafted metadata of `current`. The log keeps
 /// its blobs and its metadata in partitions of its own name and a suffix.
-fn standard_partitions(prefix: &str) -> Vec<String> {
+fn standard_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     let log = log_partition(prefix);
     vec![
-        merkle_partition(prefix),
-        format!("{log}-blobs"),
-        format!("{log}-metadata"),
-        log,
+        Partition::metadata(merkle_partition(prefix)),
+        Partition::paged(format!("{log}-blobs"), page_size),
+        Partition::metadata(format!("{log}-metadata")),
+        Partition::paged(log, page_size),
     ]
 }
 
@@ -1454,13 +1457,13 @@ fn witness_partition(prefix: &str) -> String {
 /// Every partition of a compact adapter: the witness journal keeps its data
 /// and its offsets, with their blobs and metadata, in partitions of its name
 /// and a suffix.
-fn compact_partitions(prefix: &str) -> Vec<String> {
+fn compact_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     let witness = witness_partition(prefix);
     vec![
-        format!("{witness}_data"),
-        format!("{witness}_offsets"),
-        format!("{witness}_offsets-blobs"),
-        format!("{witness}_offsets-metadata"),
+        Partition::paged(format!("{witness}_data"), page_size),
+        Partition::paged(format!("{witness}_offsets"), page_size),
+        Partition::paged(format!("{witness}_offsets-blobs"), page_size),
+        Partition::metadata(format!("{witness}_offsets-metadata")),
     ]
 }
 
@@ -1574,8 +1577,8 @@ mod any_backend {
             }
         }
 
-        fn partitions(prefix: &str) -> Vec<String> {
-            standard_partitions(prefix)
+        fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
+            standard_partitions(prefix, page_size)
         }
 
         fn initial() -> StateCommitment {
@@ -1694,9 +1697,9 @@ mod current_backend {
             }
         }
 
-        fn partitions(prefix: &str) -> Vec<String> {
-            let mut partitions = standard_partitions(prefix);
-            partitions.push(grafted_partition(prefix));
+        fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
+            let mut partitions = standard_partitions(prefix, page_size);
+            partitions.push(Partition::metadata(grafted_partition(prefix)));
             partitions
         }
 
@@ -1768,8 +1771,8 @@ mod immutable_backend {
             }
         }
 
-        fn partitions(prefix: &str) -> Vec<String> {
-            standard_partitions(prefix)
+        fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
+            standard_partitions(prefix, page_size)
         }
 
         fn initial() -> StateCommitment {
@@ -1874,8 +1877,8 @@ mod immutable_backend {
             }
         }
 
-        fn partitions(prefix: &str) -> Vec<String> {
-            compact_partitions(prefix)
+        fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
+            compact_partitions(prefix, page_size)
         }
 
         fn initial() -> StateCommitment {
@@ -1943,8 +1946,8 @@ mod keyless_backend {
             }
         }
 
-        fn partitions(prefix: &str) -> Vec<String> {
-            standard_partitions(prefix)
+        fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
+            standard_partitions(prefix, page_size)
         }
 
         fn initial() -> StateCommitment {
@@ -2043,8 +2046,8 @@ mod keyless_backend {
             }
         }
 
-        fn partitions(prefix: &str) -> Vec<String> {
-            compact_partitions(prefix)
+        fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
+            compact_partitions(prefix, page_size)
         }
 
         fn initial() -> StateCommitment {
@@ -2091,11 +2094,13 @@ mod keyless_backend {
 ))]
 mod tests {
     use super::*;
-    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE, storage_io, yielding_sync};
+    use crate::stateful::{PAGE_CACHE_SIZE, QMDB_PAGE_SIZE, storage_io, yielding_sync};
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_cryptography::Digest as _;
     use commonware_glue::stateful::db::DatabaseSet;
-    use commonware_runtime::{Runner as _, Supervisor as _};
+    use commonware_runtime::{
+        Blob as _, ReadOptions, Runner as _, Storage as _, Supervisor as _, buffer::paged::page_len,
+    };
 
     /// Execute one block against a fresh database of backend `B` through the
     /// same batch, merkleize, and apply path the stateful actor drives, and
@@ -2121,7 +2126,7 @@ mod tests {
         context: &deterministic::Context,
         prefix: &str,
     ) -> (Databases<B>, StateCommitment, bool) {
-        let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+        let page_cache = CacheRef::new(QMDB_PAGE_SIZE, PAGE_CACHE_SIZE);
         let databases = Databases::<B>::init(
             storage_io::passthrough(YieldingSyncContext::new(
                 context.child("db"),
@@ -2186,7 +2191,7 @@ mod tests {
 
     /// A fresh database of backend `B` on partitions named by `prefix`.
     async fn fresh<B: Backend>(context: &deterministic::Context, prefix: &str) -> Databases<B> {
-        let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+        let page_cache = CacheRef::new(QMDB_PAGE_SIZE, PAGE_CACHE_SIZE);
         Databases::<B>::init(
             storage_io::passthrough(YieldingSyncContext::new(
                 context.child("db"),
@@ -2910,13 +2915,116 @@ mod tests {
         assert!(decoded(0, u64::MAX).is_err());
     }
 
+    /// The canonical root of the applied database of `databases`.
+    async fn root_of<B: Backend>(databases: &Databases<B>) -> Digest {
+        B::canonical_root(
+            &*databases
+                .reader()
+                .read()
+                .await
+                .expect("database writer is live"),
+        )
+    }
+
+    /// The read-back of a sweep over heights `1..=height` from `databases`.
+    async fn sweep_of<B: Backend>(databases: &Databases<B>, height: u64) -> Option<StateFold> {
+        let reader = databases.reader();
+        let db = reader.read().await.expect("database writer is live");
+        B::read_back(&db, &FoldPlan::new(height, height, true)).await
+    }
+
+    /// Every adapter appends, syncs, proves, prunes and recovers on logical
+    /// pages of [`QMDB_PAGE_SIZE`]: after heights made durable and a prune to
+    /// the last, every blob of its paged partitions is whole physical pages of
+    /// that size with valid checksums, at least one spans more than one page,
+    /// and a reopen restores the committed targets, the canonical root and
+    /// the read-back.
+    #[test]
+    fn every_adapter_runs_on_the_database_page_size() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) {
+                const HEIGHTS: u64 = 9;
+                let prefix = format!("paged-{}", B::NAME);
+                let mut databases = fresh::<B>(context, "paged").await;
+                for height in 1..=HEIGHTS {
+                    databases = apply_height::<B>(databases, height).await;
+                }
+                let (databases, _, barrier) = databases.finalize().await;
+                assert!(barrier.durable().await, "{}", B::NAME);
+                let targets = databases.committed_targets().await;
+                let databases = databases.prune(&targets).await;
+                assert!(
+                    databases.committed_targets().await == targets,
+                    "{}: the prune changed the committed targets",
+                    B::NAME
+                );
+                let root = root_of::<B>(&databases).await;
+                let fold = sweep_of::<B>(&databases, HEIGHTS).await;
+                if B::READS_BACK {
+                    let fold = fold.as_ref().expect("the backend reads back");
+                    assert_eq!(fold.mismatch, None, "{}", B::NAME);
+                }
+                drop(databases);
+
+                let page = QMDB_PAGE_SIZE.get() as usize;
+                let physical = storage_io::physical_page_size(QMDB_PAGE_SIZE);
+                let mut spanning = 0;
+                for partition in B::partitions(&prefix, QMDB_PAGE_SIZE) {
+                    let Some(page_size) = partition.page_size else {
+                        continue;
+                    };
+                    assert_eq!(page_size, QMDB_PAGE_SIZE);
+                    let partition = partition.name;
+                    let names = context.scan(&partition).await.unwrap_or_default();
+                    for name in names {
+                        let (blob, len) = context.open(&partition, &name).await.unwrap();
+                        assert!(len > 0 && len % physical == 0, "{partition}: {len}");
+                        let bytes = blob
+                            .read_at(0, len as usize, ReadOptions::DONT_CACHE)
+                            .await
+                            .unwrap()
+                            .coalesce();
+                        for chunk in bytes.as_ref().chunks(physical as usize) {
+                            assert!(page_len(chunk, page).is_some(), "{partition}");
+                        }
+                        spanning += usize::from(len > physical);
+                    }
+                }
+                assert!(spanning > 0, "{}: no blob spans two pages", B::NAME);
+
+                let reopened = Databases::<B>::init(
+                    storage_io::passthrough(YieldingSyncContext::new(
+                        context.child("reopened"),
+                        yielding_sync::turns(),
+                    )),
+                    B::config(&prefix, CacheRef::new(QMDB_PAGE_SIZE, PAGE_CACHE_SIZE)),
+                    Some(targets.clone()),
+                )
+                .await;
+                assert!(
+                    reopened.committed_targets().await == targets,
+                    "{}: the reopen changed the committed targets",
+                    B::NAME
+                );
+                assert_eq!(root_of::<B>(&reopened).await, root, "{}", B::NAME);
+                assert_eq!(sweep_of::<B>(&reopened, HEIGHTS).await, fold, "{}", B::NAME);
+            }
+            check::<Any>(&context).await;
+            check::<Current>(&context).await;
+            check::<ImmutableStandard>(&context).await;
+            check::<ImmutableCompact>(&context).await;
+            check::<KeylessStandard>(&context).await;
+            check::<KeylessCompact>(&context).await;
+        });
+    }
+
     /// The genesis commitment matches a freshly initialized database, which is
     /// what lets startup reconciliation accept genesis without a rewind.
     #[test]
     fn initial_commitment_matches_a_fresh_database() {
         deterministic::Runner::default().start(|context| async move {
             async fn check<B: Backend>(context: &deterministic::Context) {
-                let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+                let page_cache = CacheRef::new(QMDB_PAGE_SIZE, PAGE_CACHE_SIZE);
                 let databases = Databases::<B>::init(
                     storage_io::passthrough(YieldingSyncContext::new(
                         context.child("db"),

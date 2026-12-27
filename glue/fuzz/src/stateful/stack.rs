@@ -30,7 +30,7 @@
 //! marshal that holds a scheme for each epoch.
 
 use super::{
-    Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_SIZE, PublicKey, Scheme,
+    Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_SIZE, PublicKey, QMDB_PAGE_SIZE, Scheme,
     app::Block,
     backend::{Backend, Databases, Runtime},
     invariants::{EngineObservations, ObservingReporter, Startup},
@@ -255,27 +255,41 @@ const CACHE_ARCHIVES: [&str; 5] = [
 const ARCHIVE_PARTITIONS: [&str; 3] = ["metadata", "key", "value"];
 
 /// Every storage partition of the engine whose partitions start with
-/// `prefix`, over backend `B`, in epoch zero: the Simplex voter journal,
-/// marshal's archives, its epoch cache and its application metadata, the
-/// startup plan's metadata, and the database's ([`Backend::partitions`]).
-pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<String> {
+/// `prefix`, over backend `B`, in epoch zero, with the page size a flip
+/// slices its blobs by: [`PAGE_SIZE`] for the Simplex voter journal and the
+/// keys and values of marshal's archives and its epoch cache; none for the
+/// metadata of those archives, of marshal's application and epoch cache, and
+/// of the startup plan; and the database's partitions as
+/// [`Backend::partitions`] gives them under [`QMDB_PAGE_SIZE`], the page size
+/// of the database's page cache.
+pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<storage_io::Partition> {
+    let archive = |name: String, kind: &str| {
+        if kind == "metadata" {
+            storage_io::Partition::metadata(name)
+        } else {
+            storage_io::Partition::paged(name, PAGE_SIZE)
+        }
+    };
     let mut partitions = vec![
-        format!("{prefix}-simplex"),
-        format!("{prefix}-application-metadata"),
-        format!("{prefix}-cache-metadata"),
-        format!("{prefix}-state_sync_metadata"),
+        storage_io::Partition::paged(format!("{prefix}-simplex"), PAGE_SIZE),
+        storage_io::Partition::metadata(format!("{prefix}-application-metadata")),
+        storage_io::Partition::metadata(format!("{prefix}-cache-metadata")),
+        storage_io::Partition::metadata(format!("{prefix}-state_sync_metadata")),
     ];
     for name in ARCHIVES {
         for kind in ARCHIVE_PARTITIONS {
-            partitions.push(format!("{prefix}-{name}-{kind}"));
+            partitions.push(archive(format!("{prefix}-{name}-{kind}"), kind));
         }
     }
     for name in CACHE_ARCHIVES {
         for kind in ARCHIVE_PARTITIONS {
-            partitions.push(format!("{prefix}-cache-cache-0-{name}-{kind}"));
+            partitions.push(archive(
+                format!("{prefix}-cache-cache-0-{name}-{kind}"),
+                kind,
+            ));
         }
     }
-    partitions.extend(B::partitions(prefix));
+    partitions.extend(B::partitions(prefix, QMDB_PAGE_SIZE));
     partitions
 }
 
@@ -466,7 +480,10 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         knobs,
     } = config;
     let page_cache = CacheRef::new(PAGE_SIZE, sizes::page_cache());
-    let db_config = B::config(&partition_prefix, page_cache.clone());
+    let db_config = B::config(
+        &partition_prefix,
+        CacheRef::new(QMDB_PAGE_SIZE, sizes::page_cache()),
+    );
     let provider = ConstantProvider::new(scheme.clone());
     #[cfg(feature = "stateful-cert-mock-multi-epoch")]
     let (marshal_provider, epocher) = epochs.as_ref().map_or_else(

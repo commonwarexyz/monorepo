@@ -407,6 +407,7 @@ mod tests {
                 DatabaseKind::KeylessCompact => stack::partitions::<KeylessCompact>("engine-2"),
             }
             .into_iter()
+            .map(|partition| partition.name)
             .collect();
             // Every engine opens its voter journal, so an empty record is a
             // broken recording, not a pass.
