@@ -85,7 +85,7 @@ use super::{
         coding_genesis, coding_marshaled, sample_shards_mailbox_size,
         setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
-    crash,
+    congestion, crash,
     finalized_log::FinalizedLog,
     gray, hetero,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
@@ -464,6 +464,8 @@ pub(super) fn report_unmeasured(saturated: &[(usize, u64)]) {
 /// The run ends with `finish`, its end-of-run checks over the honest
 /// applications.
 struct DisrupterDriver<'a, BL: Block, KEY: commonware_utils::Array, F> {
+    /// The network of the run.
+    oracle: &'a commonware_p2p::simulated::Oracle<KEY, deterministic::Context>,
     /// The participants, in index order.
     participants: &'a [KEY],
     /// The honest nodes' applications, by participant index.
@@ -548,6 +550,10 @@ where
         // Phase 1 ends: the slow verification stops before the heal and before
         // the clogs release what they hold.
         hetero::lift();
+        // Temporary bandwidth and backlog limits lift first, so what they held
+        // arrives within its link's latency and the heal's barrier finds the
+        // congestion healed.
+        congestion::clear_temporary(self.oracle, self.participants).await;
         // A temporary channel cut heals before anything held is released.
         channel_cut::heal_temporary::<KEY>();
         // GST heals the network topology and ends the slow links. A run that
@@ -1173,15 +1179,16 @@ where
     // A faulty application (rejecting the byzantine leader's first view on the
     // dissemination target, and the last view of every term in the fault
     // window on the plain disrupter), a forged height, a forged workload
-    // operation or a persistent channel cut checks safety only; the poison
-    // bases force the always-accepting application. A compound run's
-    // settings give each honest engine its own settings, can make the run
-    // safety-only and stretch its post-GST window.
+    // operation, a persistent channel cut or persistent congestion checks
+    // safety only; the poison bases force the always-accepting application. A
+    // compound run's settings give each honest engine its own settings, can
+    // make the run safety-only and stretch its post-GST window.
     let forged_height = broadcast_fault.is_some() && input.height_offset != HeightOffset::Zero;
     let mode = ModeLivenessInput {
         accepting_application: application_choice == ApplicationChoice::AlwaysAccept,
         forged_workload: forged_height || workload.safety_only(),
         channel_cut_liveness_safe: !channel_cut::is_persistent(),
+        congestion_liveness_safe: !congestion::is_persistent(),
         ..Liveness::mode(input.handoff, input.optimistic_views, term_length)
     };
     let settings = hetero::armed();
@@ -1279,6 +1286,13 @@ where
             gray.is_some() || rollback,
             "harness bug: the tracing profile disagrees with the armed plans"
         );
+        // Congestion limits go only on a run the three phases end, whose
+        // fault phase clears a temporary plan's limits before the heal.
+        assert!(
+            !congestion::armed().has_bandwidth_fault()
+                || (runner.is_none() && gray.is_none() && !rollback),
+            "a congestion plan runs only on the plain disrupter"
+        );
         // The storage plan of the crash victim, in force before it is built.
         let mut faults = crash.and_then(|plan| {
             Faults::start(
@@ -1298,6 +1312,11 @@ where
             && crash.is_none()
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
+        }
+        // The armed congestion's limits start here, once the baseline links are
+        // in place, or at the crash's cut in a crash run.
+        if schedule.is_none() {
+            congestion::apply_armed(&oracle, &participants).await;
         }
         if starts_spells(runner.is_some(), crash.is_some()) {
             slow::spells(&context, &oracle, &participants);
@@ -1682,6 +1701,7 @@ where
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
+            congestion::apply_armed(&oracle, &participants).await;
             schedule.cut(&context, &oracle, &participants).await;
             // The crashed node's counters go with its tasks.
             check_ingress(
@@ -1845,7 +1865,7 @@ where
                 &context,
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
-                channel_cut::end_sample(),
+                congestion::end_sample(),
             );
             (state, context.current().epoch(), honest_apps)
         };
@@ -1903,6 +1923,7 @@ where
                 }
             };
             let driver = DisrupterDriver {
+                oracle: &oracle,
                 participants: &participants,
                 honest_apps,
                 required,
@@ -1939,14 +1960,16 @@ fn honest_keys<P: Simplex>(
 ///
 /// A target arms the check only where its harness keeps the precondition of
 /// [`ingress`]: every honest ingress consumer stays responsive, and every
-/// arrival is quota-bound, each fault layer releasing what it holds paced.
+/// arrival is quota-bound, each fault layer releasing what it holds paced. A
+/// run whose congestion bursts releases unpaced ([`congestion::bursts`]), so
+/// it skips the check.
 pub(super) fn check_ingress<T: std::fmt::Display>(
     context: &deterministic::Context,
     label: &str,
     honest: &[T],
     sample: Sample,
 ) {
-    if !ingress::armed() {
+    if !ingress::armed() || congestion::bursts() {
         return;
     }
     ingress::check_no_dropped(
@@ -2341,7 +2364,11 @@ fn check_shard_engines(
 ) {
     let metrics = context.encode();
     // RD-1: no honest shard engine dropped a decoded shard at a full mailbox.
-    no_dropped_shards(&metrics);
+    // A run whose congestion bursts releases unpaced (`congestion::bursts`),
+    // which can fill the mailbox, so it skips the check.
+    if !congestion::bursts() {
+        no_dropped_shards(&metrics);
+    }
 
     // RB-1: every honest shard engine keeps its reconstructed-block cache
     // within the record window.
@@ -2639,11 +2666,13 @@ where
         let required = input.required_containers;
         // A compound run's settings give each honest engine its own settings, can
         // make the run safety-only and stretch its post-GST window. A
-        // persistent channel cut makes it safety-only too.
+        // persistent channel cut or persistent congestion makes it
+        // safety-only too.
         let settings = hetero::armed();
         let base = hetero::base(&input);
         let mode = ModeLivenessInput {
             channel_cut_liveness_safe: !channel_cut::is_persistent(),
+            congestion_liveness_safe: !congestion::is_persistent(),
             ..Liveness::mode(input.handoff, input.optimistic_views, input.term_length)
         };
         let liveness = settings.liveness(mode, input.term_length, base);
@@ -2682,6 +2711,13 @@ where
             gray.is_some() || rollback,
             "harness bug: the tracing profile disagrees with the armed plans"
         );
+        // Congestion limits go only on a run the three phases end, whose
+        // fault phase clears a temporary plan's limits before the heal.
+        assert!(
+            !congestion::armed().has_bandwidth_fault()
+                || (runner.is_none() && gray.is_none() && !rollback),
+            "a congestion plan runs only on the plain disrupter"
+        );
         // The storage plan of the crash victim, in force before it is built.
         let mut faults = crash.and_then(|plan| {
             Faults::start(
@@ -2699,6 +2735,11 @@ where
             && crash.is_none()
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
+        }
+        // The armed congestion's limits start here, once the baseline links are
+        // in place, or at the crash's cut in a crash run.
+        if schedule.is_none() {
+            congestion::apply_armed(&oracle, &participants).await;
         }
         if starts_spells(runner.is_some(), crash.is_some()) {
             slow::spells(&context, &oracle, &participants);
@@ -3101,6 +3142,7 @@ where
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
+            congestion::apply_armed(&oracle, &participants).await;
             schedule.cut(&context, &oracle, &participants).await;
             // The shard checks judge the node's first incarnation now: RB-2 on the
             // holds of its shard engine, frozen first so that no hold reaches that
@@ -3284,14 +3326,16 @@ where
                 eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
             }
             let end = context.current().epoch();
-            // Under a persistent channel cut that can keep every shard from
-            // every honest engine (`channel_cut::may_starve_ingress`), RD-1 needs
-            // no sample at the end.
-            let no_dropped_shards: fn(&str) = if channel_cut::may_starve_ingress() {
-                coding_disrupter::check_no_dropped_shards_so_far
-            } else {
-                coding_disrupter::check_no_dropped_shards
-            };
+            // Under a persistent channel cut or persistent congestion that can
+            // keep every shard from every honest engine
+            // (`channel_cut::may_starve_ingress`,
+            // `congestion::may_starve_ingress`), RD-1 needs no sample at the end.
+            let no_dropped_shards: fn(&str) =
+                if channel_cut::may_starve_ingress() || congestion::may_starve_ingress() {
+                    coding_disrupter::check_no_dropped_shards_so_far
+                } else {
+                    coding_disrupter::check_no_dropped_shards
+                };
             // A victim that stays down has no shard engine left.
             let down = down();
             check_shard_engines(
@@ -3365,6 +3409,7 @@ where
             finish(honest_apps).await
         } else if !rollback {
             let driver = DisrupterDriver {
+                oracle: &oracle,
                 participants: &participants,
                 honest_apps,
                 required,

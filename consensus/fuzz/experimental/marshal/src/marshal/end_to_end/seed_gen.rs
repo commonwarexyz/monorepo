@@ -945,19 +945,20 @@ const SLOW_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::SLOW_ACT
 const CRASH_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::CRASH_ACTIVE]);
 
 /// The fault labels of the compound decode labels of the reach audit.
-const COMPOUND_FAULTS: [&str; 6] = [
+const COMPOUND_FAULTS: [&str; 7] = [
     fault::CLOG_ACTIVE,
     fault::SLOW_ACTIVE,
     fault::CRASH_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
     fault::HETERO_ACTIVE,
     fault::VERIFY_DELAY_ACTIVE,
+    fault::CONGESTION_TEMP,
 ];
 
-const COMPOUND_AXES: &[&str] = &joined::<29, 6, 35>(DISRUPTER_LIST, COMPOUND_FAULTS);
+const COMPOUND_AXES: &[&str] = &joined::<29, 7, 36>(DISRUPTER_LIST, COMPOUND_FAULTS);
 
-const MULTI_EPOCH_AXES: &[&str] = &joined::<35, 8, 43>(
-    joined::<29, 6, 35>(DISRUPTER_LIST, COMPOUND_FAULTS),
+const MULTI_EPOCH_AXES: &[&str] = &joined::<36, 8, 44>(
+    joined::<29, 7, 36>(DISRUPTER_LIST, COMPOUND_FAULTS),
     [
         "multi_epoch_pruned",
         "multi_epoch_unpruned",
