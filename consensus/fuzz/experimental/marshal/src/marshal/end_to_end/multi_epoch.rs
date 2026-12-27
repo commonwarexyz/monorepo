@@ -2062,8 +2062,13 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
-                let at = node.application.delivered().len();
-                let bracket = at_crash.bracket_after(incarnations.last(), &node.application);
+                let delivered = node.application.delivered();
+                let at = delivered.len();
+                let bracket = at_crash.bracket_after(
+                    incarnations.last(),
+                    &delivered,
+                    node.application.pending_ack_heights().len(),
+                );
                 let (from, tasks) = cluster
                     .start_honest(&mut oracle, parent, idx, Duration::ZERO)
                     .await;

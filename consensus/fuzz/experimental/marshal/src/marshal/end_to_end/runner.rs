@@ -926,39 +926,45 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     }
 
     /// The [`RecoveryBracket`] of the incarnation of the crashed node that starts
-    /// now on the sink `application`, after `earlier`, the last incarnation that
-    /// started, if any.
+    /// now, after `earlier`, the last incarnation that started, if any, given
+    /// what its sink was handed so far (`delivered`, in order) and how many of the
+    /// last ones it still holds (`pending`).
     ///
     /// The first incarnation recovers inside the crash's bracket. A later one
     /// starts after a storage plan stopped `earlier`, which may advance the
     /// durable height first: it dispatches the blocks its archives hold above
-    /// the height it recovered, and its sink acknowledges each at once. The
-    /// later bracket is that of one incarnation that answered the processed
-    /// height `earlier` recovered and was handed every delivery so far:
+    /// the height it recovered, and its sink acknowledges them. The later
+    /// bracket is that of one incarnation that answered the processed height
+    /// `earlier` recovered and delivered what `earlier` delivered:
     /// - that height is durable, since `earlier` read it back from storage after
     ///   the crash and no plan fails a write, and the check of `earlier` keeps it
     ///   inside its own bracket, so the floor is never below the crash's;
-    /// - each incarnation dispatches in order from the height it recovered, so a
-    ///   distinct height `max_pending_acks` below the highest one delivered is
-    ///   at most that recovered height or inside one incarnation's window, and
-    ///   durable either way;
-    /// - the sink keeps its unacknowledged deliveries across incarnations, and
-    ///   the next incarnation's acknowledger takes them first, so a delivery
-    ///   the crash left unacknowledged counts as acknowledged once taken, which
-    ///   only raises the ceiling.
-    pub(super) fn bracket_after<A: Block>(
+    /// - the sink holds its unacknowledged deliveries across incarnations and
+    ///   acknowledges them oldest first, so a delivery of an incarnation before
+    ///   `earlier` that the sink takes goes to an actor that no longer runs and
+    ///   advances nothing, and one of `earlier` counts once the sink takes it.
+    pub(super) fn bracket_after<T>(
         &self,
         earlier: Option<&Recovery>,
-        application: &Application<A>,
+        delivered: &[(Height, T)],
+        pending: usize,
     ) -> RecoveryBracket {
-        earlier.map_or(self.bracket, |earlier| {
-            RecoveryBracket::new(
-                earlier.restart.from.previous(),
-                &application.delivered(),
-                application.pending_ack_heights().len(),
-                self.max_pending_acks,
-            )
-        })
+        let Some(earlier) = earlier else {
+            return self.bracket;
+        };
+        let processed = earlier.restart.from.previous();
+        let since = &delivered[earlier.restart.at..];
+        let handed: Vec<_> = processed
+            .into_iter()
+            .chain(since.iter().map(|(height, _)| *height))
+            .map(|height| (height, ()))
+            .collect();
+        RecoveryBracket::new(
+            processed,
+            &handed,
+            pending.min(since.len()),
+            self.max_pending_acks,
+        )
     }
 
     /// Invariant: crash_recovers_durable_state
@@ -1006,6 +1012,10 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
         V: Variant<Commitment = C>,
         V::Block: Digestible<Digest = D>,
     {
+        assert!(
+            !incarnations.is_empty(),
+            "the restarted node{idx} started no incarnation; stack={stack}"
+        );
         for incarnation in incarnations {
             incarnation
                 .bracket
@@ -1830,8 +1840,13 @@ where
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
-                let at = application.delivered().len();
-                let bracket = crashed.bracket_after(incarnations.last(), &application);
+                let delivered = application.delivered();
+                let at = delivered.len();
+                let bracket = crashed.bracket_after(
+                    incarnations.last(),
+                    &delivered,
+                    application.pending_ack_heights().len(),
+                );
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
@@ -3378,8 +3393,13 @@ where
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
-                let at = application.delivered().len();
-                let bracket = crashed.bracket_after(incarnations.last(), &application);
+                let delivered = application.delivered();
+                let at = delivered.len();
+                let bracket = crashed.bracket_after(
+                    incarnations.last(),
+                    &delivered,
+                    application.pending_ack_heights().len(),
+                );
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
@@ -5210,6 +5230,150 @@ mod tests {
     #[should_panic(expected = "recovered height 0 is below its durable processed height")]
     fn storage_io_rejects_a_regressed_retry_on_the_coding_stack() {
         regressed_retry_run(2);
+    }
+
+    /// The window of unacknowledged deliveries in the [`AtCrash::bracket_after`]
+    /// tests.
+    const BRACKET_WINDOW: NonZeroUsize = NZUsize!(4);
+
+    /// What a crash leaves for the [`AtCrash::bracket_after`] tests: the node
+    /// answered `processed` before the cut, its sink was handed `delivered` and
+    /// still holds the last `pending` of them.
+    fn crashed_with(
+        processed: Option<u64>,
+        delivered: &[u64],
+        pending: usize,
+    ) -> AtCrash<SchemeOf<SimplexCertificateMock>, Sha256Digest, Sha256Digest> {
+        let delivered: Vec<_> = delivered
+            .iter()
+            .map(|height| (Height::new(*height), Sha256Digest([0; 32])))
+            .collect();
+        AtCrash {
+            bracket: RecoveryBracket::new(
+                processed.map(Height::new),
+                &delivered,
+                pending,
+                BRACKET_WINDOW,
+            ),
+            max_pending_acks: BRACKET_WINDOW,
+            delivered,
+            finalizations: Vec::new(),
+        }
+    }
+
+    /// The bracket whose durable floor is `min_durable` and whose highest
+    /// acknowledged delivery is `max_acked`.
+    fn bracket(min_durable: Option<u64>, max_acked: Option<u64>) -> RecoveryBracket {
+        let delivered: Vec<_> = max_acked
+            .map(|height| (Height::new(height), ()))
+            .into_iter()
+            .collect();
+        RecoveryBracket::new(min_durable.map(Height::new), &delivered, 0, BRACKET_WINDOW)
+    }
+
+    /// An incarnation that started at index `at` of the delivery log and
+    /// recovered height `from`.
+    fn earlier(at: usize, from: u64) -> Recovery {
+        Recovery {
+            restart: Restart {
+                at,
+                from: Height::new(from),
+            },
+            bracket: bracket(None, None),
+        }
+    }
+
+    /// The bracket of a delivery log at the start of an incarnation, given as
+    /// heights, with the last `pending` held.
+    fn bracket_at(
+        crashed: &AtCrash<SchemeOf<SimplexCertificateMock>, Sha256Digest, Sha256Digest>,
+        earlier: Option<&Recovery>,
+        delivered: &[u64],
+        pending: usize,
+    ) -> RecoveryBracket {
+        let delivered: Vec<_> = delivered
+            .iter()
+            .map(|height| (Height::new(*height), ()))
+            .collect();
+        crashed.bracket_after(earlier, &delivered, pending)
+    }
+
+    /// The first incarnation after a crash recovers inside the crash's bracket.
+    #[test]
+    fn bracket_after_keeps_the_crash_bracket_for_the_first_incarnation() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
+        assert_eq!(crashed.bracket, bracket(Some(1), Some(3)));
+        assert_eq!(
+            bracket_at(&crashed, None, &[0, 1, 2, 3, 4], 0),
+            crashed.bracket
+        );
+    }
+
+    /// A retry's floor is the height the incarnation before it recovered, also
+    /// when that is above the crash's floor.
+    #[test]
+    fn bracket_after_floors_a_retry_at_the_height_the_earlier_one_recovered() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 4)), &[0, 1, 2, 3, 4], 0),
+            bracket(Some(3), Some(3))
+        );
+    }
+
+    /// A delivery from before the crash that the sink takes after it advances
+    /// no retry's ceiling: it goes to an actor that no longer runs.
+    #[test]
+    fn bracket_after_ignores_deliveries_from_before_the_earlier_incarnation() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(crashed.bracket, bracket(Some(1), Some(1)));
+        // The earlier incarnation delivers nothing and the sink takes 2 to 4.
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4], 0),
+            bracket(Some(1), Some(1))
+        );
+        // It delivers 2 to 4 again and the sink holds them.
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4, 2, 3, 4], 3),
+            bracket(Some(1), Some(1))
+        );
+        // It delivers 2 and the sink holds it with what the crash left.
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4, 2], 4),
+            bracket(Some(1), Some(1))
+        );
+    }
+
+    /// A retry's ceiling is the highest delivery of the incarnation before it
+    /// that the sink took.
+    #[test]
+    fn bracket_after_raises_a_retry_ceiling_with_the_earlier_acknowledgements() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(
+            bracket_at(
+                &crashed,
+                Some(&earlier(5, 2)),
+                &[0, 1, 2, 3, 4, 2, 3, 4, 5],
+                1
+            ),
+            bracket(Some(1), Some(4))
+        );
+    }
+
+    /// A retry's floor rises past the height the incarnation before it
+    /// recovered once that incarnation delivered more distinct heights than
+    /// the window above it.
+    #[test]
+    fn bracket_after_raises_a_retry_floor_with_the_earlier_backpressure() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(
+            bracket_at(
+                &crashed,
+                Some(&earlier(5, 2)),
+                &[0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8],
+                2
+            ),
+            bracket(Some(4), Some(6))
+        );
     }
 
     /// A faulty restart whose setup passes and whose only stop is a task
