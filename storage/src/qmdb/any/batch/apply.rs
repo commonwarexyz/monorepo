@@ -216,6 +216,16 @@ where
     ///
     /// Returns [`crate::qmdb::Error::StaleBatch`] if the database is at neither the batch's
     /// recorded database boundary nor an ancestor's tip.
+    pub async fn apply_batch(
+        self,
+        batch: Arc<MerkleizedBatch<F, H, U, S>>,
+    ) -> Result<Self, crate::qmdb::Error<F>>
+    where
+        I: 'static,
+    {
+        self.apply_batch_using(batch, ()).await
+    }
+
     #[tracing::instrument(
         name = "qmdb.any.db.apply_batch",
         level = "info",
@@ -227,9 +237,10 @@ where
             ancestor_batches = batch.ancestor_diffs.len() as u64,
         ),
     )]
-    pub async fn apply_batch(
+    pub(crate) async fn apply_batch_using(
         mut self,
         batch: Arc<MerkleizedBatch<F, H, U, S>>,
+        append: impl crate::journal::authenticated::AppendUsing<C>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
         I: 'static,
@@ -267,7 +278,10 @@ where
         // Apply the journal (it handles its own partial ancestor skipping) while the index job
         // runs. The job needs no polling to run, so awaiting it after the append keeps the overlap
         // and lets the strategy count the append as overlap rather than as waiting.
-        let log = self.log.apply_batch(&batch.journal_batch).await;
+        let log = self
+            .log
+            .apply_batch_using(&batch.journal_batch, append)
+            .await;
         let (index, bitmap) = index_job.await;
         self.log = log?;
         self.index = index;

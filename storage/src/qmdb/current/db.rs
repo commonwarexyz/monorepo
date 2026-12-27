@@ -718,18 +718,32 @@ where
     ///
     /// Returns [`Error::StaleBatch`] if the database is at neither the batch's recorded database
     /// boundary nor an ancestor's tip.
-    #[tracing::instrument(name = "qmdb.current.db.apply_batch", level = "info", skip_all)]
     #[boxed]
     pub async fn apply_batch(
+        self,
+        batch: Arc<super::batch::MerkleizedBatch<F, H, U, N, S>>,
+    ) -> Result<Self, Error<F>>
+    where
+        I: 'static,
+    {
+        self.apply_batch_using(batch, ()).await
+    }
+
+    #[tracing::instrument(name = "qmdb.current.db.apply_batch", level = "info", skip_all)]
+    pub(super) async fn apply_batch_using(
         mut self,
         batch: Arc<super::batch::MerkleizedBatch<F, H, U, N, S>>,
+        append: impl crate::journal::authenticated::AppendUsing<C>,
     ) -> Result<Self, Error<F>>
     where
         I: 'static,
     {
         let _timer = self.metrics.apply_batch_timer();
         self.metrics.apply_batch_calls.inc();
-        self.any = self.any.apply_batch(Arc::clone(&batch.inner)).await?;
+        self.any = self
+            .any
+            .apply_batch_using(Arc::clone(&batch.inner), append)
+            .await?;
 
         // Retain the roots of chunks that became graftable in the operations just applied, then
         // release the roots of chunks wholly below the new inactivity floor. The batch retains

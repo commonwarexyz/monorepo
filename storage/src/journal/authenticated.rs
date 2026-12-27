@@ -95,6 +95,26 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
+/// Supply the append operation, after validation has determined exactly which
+/// items must be published. The ordinary path just calls append_many.
+pub(crate) trait AppendUsing<C: Mutable>: Send {
+    fn append(
+        self,
+        journal: C,
+        items: Many<'_, C::Item>,
+    ) -> impl Future<Output = Result<(C, u64), JournalError>> + Send;
+}
+
+impl<C: Mutable> AppendUsing<C> for () {
+    fn append(
+        self,
+        journal: C,
+        items: Many<'_, C::Item>,
+    ) -> impl Future<Output = Result<(C, u64), JournalError>> + Send {
+        journal.append_many(items)
+    }
+}
+
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
 type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
@@ -737,8 +757,16 @@ where
     /// Already-committed ancestors are skipped automatically.
     /// Applying a batch from a different fork returns an error.
     pub async fn apply_batch(
+        self,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
+    ) -> Result<Self, Error<F>> {
+        self.apply_batch_using(batch, ()).await
+    }
+
+    pub(crate) async fn apply_batch_using(
         mut self,
         batch: &MerkleizedBatch<F, H, C::Item, S>,
+        append: impl AppendUsing<C>,
     ) -> Result<Self, Error<F>> {
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
@@ -768,7 +796,7 @@ where
             batches.push(&batch.items);
         }
         if !batches.is_empty() {
-            (self.journal, _) = self.journal.append_many(Many::Nested(&batches)).await?;
+            (self.journal, _) = append.append(self.journal, Many::Nested(&batches)).await?;
         }
 
         self.merkle = self.merkle.apply_batch(&batch.inner)?;
