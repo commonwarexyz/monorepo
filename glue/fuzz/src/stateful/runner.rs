@@ -259,15 +259,17 @@ pub(crate) fn report<R: Reportable>(raw_bytes: &[u8], run: impl FnOnce() -> R) {
 }
 
 /// Like [`report`], for an input whose tape does not determine the run on its
-/// own: `controls` describes the rest of the input and is printed with the
-/// tape. An empty description prints nothing.
+/// own: `controls` describes the rest of the input, the engine settings
+/// included, and is printed with the tape on a failure and beside every report
+/// this prints. An empty description prints nothing.
 pub(crate) fn report_input<R: Reportable>(
     controls: &impl fmt::Display,
     raw_bytes: &[u8],
     run: impl FnOnce() -> R,
 ) {
     install_input_panic_hook();
-    *CONTROLS.lock() = controls.to_string();
+    let controls = controls.to_string();
+    *CONTROLS.lock() = controls.clone();
     RESTARTS.lock().clear();
     IN_FLIGHT.lock().clear();
     IN_FLIGHT.lock().extend_from_slice(raw_bytes);
@@ -276,7 +278,11 @@ pub(crate) fn report_input<R: Reportable>(
     // A run that measured nothing it should have is always reported, so it is
     // never silently counted as a run that found nothing.
     if report.unexpected() || std::env::var_os(REPORT_ENV).is_some() {
-        eprintln!("{report}");
+        if controls.is_empty() {
+            eprintln!("{report}");
+        } else {
+            eprintln!("{report} {controls}");
+        }
     }
 }
 

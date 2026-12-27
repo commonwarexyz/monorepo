@@ -614,7 +614,6 @@ mod tests {
         ));
     }
 
-    /// I6: a replayed input fails, or passes, identically.
     /// Mixed per-node lookaheads and handoff decisions over stretched
     /// liveness-safe timers ([`ClusterSettings::MIXED`]) on a late-joiner run
     /// with restarts and two-view terms: every safety check passes and a
@@ -634,6 +633,7 @@ mod tests {
         assert_eq!(first, run());
     }
 
+    /// I6: a replayed input fails, or passes, identically.
     #[test]
     fn replay_is_reproducible() {
         let first = run_stateful_state_sync(input(3, 3, 2, 2, None, 5));

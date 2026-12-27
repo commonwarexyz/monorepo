@@ -608,6 +608,7 @@ mod tests {
     #[test]
     fn a_sibling_execution_without_the_branch_key_smoke() {
         use commonware_consensus::{Handoff, types::ViewDelta};
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let mut unpruned = input(4, 1, 0, 0);
         unpruned.prune = None;
         let pipeline = PipelineConfig {
@@ -754,6 +755,7 @@ mod tests {
     /// Instant reboots hold every invariant, I16 included (no-panic smoke).
     #[test]
     fn instant_reboots_smoke() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _forced = runner::force_downtime(Duration::ZERO);
         let _ = run_stateful_restarts(forced_downtime_input());
     }
@@ -764,6 +766,7 @@ mod tests {
     #[test]
     fn the_longest_downtime_fails_i16_before_the_runtime_deadline() {
         use crate::stateful::backend::plant::Reported;
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _forced = runner::force_downtime(runner::MAX_RESTART_DOWNTIME);
         let _ = run_stateful_restarts(forced_downtime_input());
         let message = reported_failure(forced_downtime_input(), Reported::StallAfterGst(0));
@@ -938,6 +941,7 @@ mod tests {
             slow::SlowPlan,
         };
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let run = || {
             let mut inner = input(2, 1, 2, 0);
             inner.prune = None;

@@ -1610,6 +1610,7 @@ mod tests {
     /// across pruned restarts, runs without a panic.
     #[test]
     fn boundary_payloads_restart_pruned_nodes() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::use_anchors_only();
         run_stateful_multi_epoch(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7)));
     }
@@ -1639,7 +1640,6 @@ mod tests {
         run_stateful_multi_epoch(connected(input(4, 3, 4, 2, Some(AGGRESSIVE_PRUNE), 17)));
     }
 
-    /// I6: a replayed input measures the same.
     /// Mixed per-node lookaheads and handoff decisions over stretched
     /// liveness-safe timers ([`ClusterSettings::MIXED`]) across two epoch
     /// boundaries with restarts and two-view terms: every safety check
@@ -1659,6 +1659,7 @@ mod tests {
         assert_eq!(first, run());
     }
 
+    /// I6: a replayed input measures the same.
     #[test]
     fn replay_is_reproducible() {
         let first = run_stateful_multi_epoch(connected(input(3, 2, 2, 2, None, 21)));

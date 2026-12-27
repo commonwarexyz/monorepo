@@ -529,12 +529,12 @@ impl EngineKnobs {
         )
     }
 
-    /// One recovery cycle: the leader, certification and skip timeouts, the
-    /// timeout retry, and one Simplex and one resolver fetch.
+    /// One recovery cycle, the cycle of the rotating I16 base: the leader,
+    /// certification and skip timeouts, and one Simplex and one resolver
+    /// fetch. The timeout retry enters it through the skip timeout.
     fn recovery_cycle(&self) -> Duration {
         self.leader_timeout()
             .saturating_add(self.certification_timeout())
-            .saturating_add(self.timeout_retry())
             .saturating_add(self.skip_timeout())
             .saturating_add(self.fetch_timeout())
             .saturating_add(self.resolver_timeout())
@@ -562,6 +562,11 @@ impl EngineKnobs {
     /// largest ratio of a recovery cycle, the time of one height, a resolver
     /// round and a fetch round to theirs under the defaults, rounded up, 150
     /// when skips are disabled, at least 100 and at most [`MAX_SCALE_PCT`].
+    /// The Twins round budget at a term length of one, the rollback term
+    /// tail, the state-sync allowance for resolver timeouts and the
+    /// epoch-transition allowance, which counts the timeout retry, are not
+    /// among these ratios, and can grow faster than the factor under some
+    /// liveness-safe knobs.
     fn scale_pct(&self) -> u32 {
         let default = Self::DEFAULT;
         let ratio = |value: Duration, default: Duration| {
@@ -747,7 +752,8 @@ pub(super) enum HeteroMode {
 }
 
 /// Which correct nodes a plan changes. Node indices are rotated by the plan's
-/// salt first.
+/// salt first, except under [`Pattern::LeaderSkew`], which names nodes 1
+/// and 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Pattern {
     /// One node.
@@ -757,8 +763,8 @@ pub(super) enum Pattern {
     /// Every node, each one place along taking the value one place after the
     /// one before.
     AllDistinct,
-    /// Nodes 0 and 1, the leaders of the first terms, the second taking the
-    /// next value of each choice.
+    /// Nodes 1 and 2, the round-robin leaders of the first two terms of
+    /// epoch 0, the second taking the next value of each choice.
     LeaderSkew,
 }
 
@@ -781,6 +787,9 @@ impl Pattern {
     }
 }
 
+/// The number of salts a per-node plan takes.
+const SALTS: u8 = 64;
+
 /// The local settings a run's correct nodes take: which axes vary, how, and
 /// on which nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -801,11 +810,11 @@ impl HeteroPlan {
     };
 
     /// A plan of `mode` that varies `axes` on the nodes of `pattern`, with
-    /// `salt` (`0..=63`) seeding its choices: [`Self::DEFAULT`] when
-    /// homogeneous. A plan that is not homogeneous varies the lookahead and
-    /// the timers when `axes` is empty, and an aggressive one also the timers
-    /// when `axes` holds neither the timers nor the retention, so it always
-    /// has an aggressive value to give.
+    /// `salt` (taken modulo [`SALTS`]) seeding its choices:
+    /// [`Self::DEFAULT`] when homogeneous. A plan that is not homogeneous
+    /// varies the lookahead and the timers when `axes` is empty, and an
+    /// aggressive one also the timers when `axes` holds neither the timers
+    /// nor the retention, so it always has an aggressive value to give.
     pub(super) const fn new(mode: HeteroMode, axes: u8, pattern: Pattern, salt: u8) -> Self {
         if matches!(mode, HeteroMode::Homogeneous) {
             return Self::DEFAULT;
@@ -821,7 +830,7 @@ impl HeteroPlan {
             mode,
             axes,
             pattern,
-            salt: salt & 0x3f,
+            salt: salt % SALTS,
         }
     }
 
@@ -836,7 +845,7 @@ impl HeteroPlan {
         };
         let axes = stream.random_range(1..=ALL_AXES);
         let pattern = Pattern::ALL[stream.random_range(0..Pattern::ALL.len())];
-        let salt = stream.random_range(0..64u8);
+        let salt = stream.random_range(0..SALTS);
         Self::new(mode, axes, pattern, salt)
     }
 
@@ -888,8 +897,8 @@ impl HeteroPlan {
             }
             Pattern::AllDistinct => Some(rotated),
             Pattern::LeaderSkew => {
-                if index < 2 {
-                    Some(index)
+                if index == 1 || index == 2 {
+                    Some(index - 1)
                 } else {
                     None
                 }
@@ -1103,8 +1112,20 @@ impl WindowScale {
         Self { liveness_safe, pct }
     }
 
+    /// The scale of a run whose engines start with `nodes`: liveness-safe
+    /// when no node holds an aggressive value, and stretched by the largest
+    /// factor of any node.
+    pub(super) fn of(nodes: &[NodeSettings]) -> Self {
+        Self::new(
+            nodes.iter().all(|node| node.knobs.is_liveness_safe()),
+            nodes
+                .iter()
+                .map(|node| node.knobs.scale_pct())
+                .fold(100, u32::max),
+        )
+    }
+
     /// Whether the run keeps its liveness checks.
-    #[cfg(test)]
     pub(super) const fn is_liveness_safe(&self) -> bool {
         self.liveness_safe
     }
@@ -1215,21 +1236,29 @@ impl ClusterSettings {
         self.knobs.is_liveness_safe() && self.hetero.is_liveness_safe()
     }
 
-    /// Whether any identity's node runs `Handoff::Vote` where the run's
-    /// pipeline configuration `base` does not: a per-node plan that varies
-    /// the handoff can give one node the early vote.
-    pub(super) fn assigns_vote(&self, base: PipelineConfig, term_length: TermLength) -> bool {
-        !matches!(base.handoff, Handoff::Vote(()))
-            && self
-                .nodes(base, term_length)
-                .iter()
-                .any(|node| matches!(node.handoff, Handoff::Vote(())))
+    /// The settings the engines of a Twins run start with, by identity: each
+    /// correct node its own, and both halves of the `compromised` identity
+    /// the run's ([`Self::cluster_node`]), so no node's own values reach
+    /// them.
+    pub(super) fn twins_nodes(
+        &self,
+        base: PipelineConfig,
+        term_length: TermLength,
+        compromised: usize,
+    ) -> [NodeSettings; NUM_IDENTITIES as usize] {
+        let mut nodes = self.nodes(base, term_length);
+        if let Some(node) = nodes.get_mut(compromised) {
+            *node = self.cluster_node(base);
+        }
+        nodes
     }
 
     /// The scale of the run's windows: liveness-safe as
     /// [`Self::is_liveness_safe`] says, stretched by the largest factor of
-    /// any identity's node. The knobs of a node do not depend on the pipeline
-    /// configuration or the term length.
+    /// any identity's node. The scale does not depend on the pipeline
+    /// configuration or the term length: at a term length of one a plan may
+    /// vary the forwarding policy in place of the lookahead, and neither
+    /// enters the scale.
     pub(super) fn window_scale(&self) -> WindowScale {
         let pct = (0..NUM_IDENTITIES as usize)
             .map(|index| {
@@ -1273,8 +1302,8 @@ impl ClusterSettings {
     );
 
     /// Liveness-safe settings that mix the nodes: a 500 ms leader timeout and
-    /// a 1 s fetch timeout on every node, and on nodes 0 and 1, the leaders
-    /// of the first terms, a lookahead, a handoff decision and one or two
+    /// a 1 s fetch timeout on every node, and on nodes 1 and 2, the leaders
+    /// of the first two terms, a lookahead, a handoff decision and one or two
     /// timers of their own, each different from the other's and from the
     /// run's. Under a term longer than one view the four nodes then run
     /// every handoff decision and three lookaheads.
@@ -1344,7 +1373,7 @@ mod tests {
     fn base(term_length: TermLength) -> PipelineConfig {
         PipelineConfig {
             handoff: Handoff::Wait,
-            optimistic_views: ViewDelta::new(term_length.get().min(1)),
+            optimistic_views: ViewDelta::new(u64::from(term_length.get() > 1)),
             branch_key: false,
         }
     }
@@ -1396,8 +1425,8 @@ mod tests {
         }
     }
 
-    /// The settings' stream tags differ from each other and from every other
-    /// tag a Glue stream or input fallback is seeded with.
+    /// The settings' stream tags differ from each other and from the tag of
+    /// every other stream and input fallback this crate seeds from the tape.
     #[test]
     fn the_settings_tags_are_their_own() {
         use crate::stateful::{
@@ -1428,6 +1457,12 @@ mod tests {
         ];
         #[cfg(feature = "stateful-cert-mock-rollback-db")]
         others.push(crate::stateful::rollback::ROLLBACK_TAG);
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        others.push(crate::stateful::multi_epoch::MultiEpochExt::FALLBACK_TAG);
+        #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+        others.push(
+            <crate::stateful::net_faults::NetFaultsExt as crate::stateful::framing::PlanExtension>::FALLBACK_TAG,
+        );
         assert_ne!(GLUE_KNOBS_TAG, GLUE_HETERO_TAG);
         for tag in others {
             assert!(
@@ -1507,7 +1542,7 @@ mod tests {
     #[test]
     fn every_pattern_varies_the_nodes_it_picks() {
         for pattern in Pattern::ALL {
-            for salt in 0..64 {
+            for salt in 0..SALTS {
                 for length in 1..=MAX_TERM_LENGTH {
                     let term_length = term(length);
                     let base = base(term_length);
@@ -1563,7 +1598,7 @@ mod tests {
         }
         for pattern in Pattern::ALL {
             for axes in 1..=ALL_AXES {
-                for salt in 0..64 {
+                for salt in 0..SALTS {
                     let plan = HeteroPlan::new(HeteroMode::Aggressive, axes, pattern, salt);
                     let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
                     assert!(!settings.is_liveness_safe());
@@ -1580,8 +1615,10 @@ mod tests {
     }
 
     /// Every combination of liveness-safe timer, fetch, resolver and skip
-    /// values a node can hold stretches windows by at most
-    /// [`MAX_SCALE_PCT`], and the slowest reaches it.
+    /// values a node can hold gets a scale that stretches each default part
+    /// of a window (a recovery cycle, one height, a resolver round and a
+    /// fetch round) to at least that part under the node's own knobs, and the
+    /// slowest combination reaches [`MAX_SCALE_PCT`].
     #[test]
     fn the_slowest_liveness_safe_node_sets_the_cap() {
         let mut nodes = vec![EngineKnobs::DEFAULT];
@@ -1596,80 +1633,89 @@ mod tests {
                 })
                 .collect();
         }
-        let largest = nodes
-            .iter()
-            .map(|node| {
-                assert!(node.is_liveness_safe());
-                let ratio = |value: Duration, default: Duration| {
-                    (value.as_millis() * 100).div_ceil(default.as_millis())
-                };
-                let default = EngineKnobs::DEFAULT;
-                let unclamped = [
-                    ratio(node.recovery_cycle(), default.recovery_cycle()),
-                    ratio(node.per_height(), default.per_height()),
-                    ratio(node.resolver_round(), default.resolver_round()),
-                    ratio(node.fetch_round(), default.fetch_round()),
-                ]
-                .into_iter()
-                .max()
-                .expect("four ratios");
-                assert!(unclamped <= u128::from(MAX_SCALE_PCT), "{node}");
-                node.scale_pct()
-            })
-            .max()
-            .expect("at least the defaults");
+        type Part = fn(&EngineKnobs) -> Duration;
+        let parts: [(&str, Part); 4] = [
+            ("recovery cycle", EngineKnobs::recovery_cycle),
+            ("height", EngineKnobs::per_height),
+            ("resolver round", EngineKnobs::resolver_round),
+            ("fetch round", EngineKnobs::fetch_round),
+        ];
+        let default = EngineKnobs::DEFAULT;
+        let mut largest = 100;
+        for node in &nodes {
+            assert!(node.is_liveness_safe(), "{node}");
+            let scale = WindowScale::new(true, node.scale_pct());
+            for (name, part) in parts {
+                assert!(
+                    scale.scale_window(part(&default)) >= part(node),
+                    "{name} of {node} at {}%",
+                    scale.pct()
+                );
+            }
+            largest = largest.max(scale.pct());
+        }
         assert_eq!(largest, MAX_SCALE_PCT);
     }
 
+    /// From the defaults, a slower liveness-safe value of one timer never
+    /// shrinks the scale, no such value reaches the cap, and some value
+    /// stretches. The slowest node of a run scales it: [`WindowScale::of`]
+    /// takes the largest factor wherever that node sits, and every per-node
+    /// plan scales by its slowest node, which in some plan is slower than the
+    /// run's own knobs.
     #[test]
     fn window_scale_stretches_liveness_safe_windows_monotonically() {
-        let window = Duration::from_secs(35);
         let mut stretched = false;
-        for knob in GlueKnob::ALL {
+        for knob in &TIMER_KNOBS[..AGGRESSIVE_TIMERS] {
             let (safe, _) = knob.counts();
-            for index in 0..safe {
-                let knobs = EngineKnobs::DEFAULT.with(knob, Pick::Safe(index));
-                let scale = ClusterSettings::new(knobs, HeteroPlan::DEFAULT).window_scale();
-                assert!(scale.is_liveness_safe());
-                assert!(scale.pct() >= 100);
-                assert!(scale.pct() <= MAX_SCALE_PCT, "{knobs}");
-                assert!(scale.scale_window(window) >= window);
-                stretched |= scale.pct() > 100;
+            let mut scales: Vec<(Duration, u32)> = std::iter::once(Pick::Default)
+                .chain((0..safe).map(Pick::Safe))
+                .map(|pick| {
+                    let KnobValue::Time(value) = knob.value(pick) else {
+                        panic!("{knob} is a timer");
+                    };
+                    (value, EngineKnobs::DEFAULT.with(*knob, pick).scale_pct())
+                })
+                .collect();
+            scales.sort();
+            for pair in scales.windows(2) {
+                assert!(pair[0].1 <= pair[1].1, "{knob}: {scales:?}");
             }
+            assert!(
+                scales.iter().all(|(_, pct)| *pct < MAX_SCALE_PCT),
+                "{knob}: {scales:?}"
+            );
+            stretched |= scales.iter().any(|(_, pct)| *pct > 100);
         }
         assert!(stretched);
 
-        // Every liveness-safe plan of up to three knobs stays under the cap,
-        // and a slower value never shrinks the scale.
-        let slowest = EngineKnobs::DEFAULT
-            .with(GlueKnob::LeaderTimeout, Pick::Safe(1))
-            .with(GlueKnob::CertificationGap, Pick::Safe(1))
-            .with(GlueKnob::TimeoutRetry, Pick::Safe(2))
-            .with(GlueKnob::SkipMargin, Pick::Safe(2))
-            .with(GlueKnob::FetchTimeout, Pick::Safe(1))
-            .with(GlueKnob::FetchRetryDelay, Pick::Safe(2))
-            .with(GlueKnob::ResolverTimeout, Pick::Safe(1))
-            .with(GlueKnob::ResolverRetry, Pick::Safe(1))
-            .with(GlueKnob::SkipPolicy, Pick::Safe(3));
-        assert_eq!(slowest.scale_pct(), MAX_SCALE_PCT);
-        for knob in GlueKnob::ALL {
-            let shorter = slowest.with(knob, Pick::Default);
-            assert!(shorter.scale_pct() <= slowest.scale_pct(), "{knob}");
+        let slow = ClusterSettings::SLOW.knobs();
+        assert!(slow.scale_pct() > 100);
+        let baseline = NodeSettings::baseline(base(term(1)));
+        for position in 0..NUM_IDENTITIES as usize {
+            let mut nodes = [baseline; NUM_IDENTITIES as usize];
+            nodes[position].knobs = slow;
+            let scale = WindowScale::of(&nodes);
+            assert!(scale.is_liveness_safe());
+            assert_eq!(scale.pct(), slow.scale_pct(), "{position}");
         }
-        let slow = ClusterSettings::new(slowest, HeteroPlan::DEFAULT).window_scale();
-        assert_eq!(slow.pct(), slowest.scale_pct());
-        assert!(slow.scale_window(window) > window);
 
-        // The slowest node of a per-node plan scales the run.
-        let plan = HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::Outlier, 0);
-        let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
-        let slowest_node = settings
-            .nodes(base(term(1)), term(1))
-            .iter()
-            .map(|node| node.knobs.scale_pct())
-            .max()
-            .expect("four nodes");
-        assert_eq!(settings.window_scale().pct(), slowest_node);
+        let mut slower_than_the_run = false;
+        for pattern in Pattern::ALL {
+            for salt in 0..SALTS {
+                let plan = HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, pattern, salt);
+                let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
+                let slowest_node = settings
+                    .nodes(base(term(1)), term(1))
+                    .iter()
+                    .map(|node| node.knobs.scale_pct())
+                    .max()
+                    .expect("four nodes");
+                assert_eq!(settings.window_scale().pct(), slowest_node, "{plan}");
+                slower_than_the_run |= slowest_node > settings.knobs().scale_pct();
+            }
+        }
+        assert!(slower_than_the_run);
 
         assert_eq!(WindowScale::new(false, 200).pct(), 100);
         assert_eq!(WindowScale::new(true, 50).pct(), 100);
@@ -1708,16 +1754,46 @@ mod tests {
         }
     }
 
+    /// A Twins run's compromised identity runs the run's settings: an
+    /// outlier plan that picks it changes no engine, and one that picks
+    /// another identity changes that identity's node alone.
     #[test]
-    fn a_vote_override_is_reported() {
+    fn the_compromised_identity_runs_the_run_settings() {
         let base = base(term(2));
-        let plan = HeteroPlan::new(HeteroMode::LivenessSafe, HANDOFF, Pattern::AllDistinct, 0);
-        let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
-        assert!(settings.assigns_vote(base, term(2)));
-        assert!(!ClusterSettings::DEFAULT.assigns_vote(base, term(2)));
-        let lookahead =
-            HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::AllDistinct, 0);
-        assert!(!ClusterSettings::new(EngineKnobs::DEFAULT, lookahead).assigns_vote(base, term(2)));
+        let outlier = |mode, axes, salt| {
+            ClusterSettings::new(
+                EngineKnobs::DEFAULT,
+                HeteroPlan::new(mode, axes, Pattern::Outlier, salt),
+            )
+        };
+        for compromised in 0..NUM_IDENTITIES as usize {
+            for (mode, axes) in [
+                (HeteroMode::LivenessSafe, HANDOFF),
+                (HeteroMode::Aggressive, TIMERS),
+            ] {
+                let picked = outlier(mode, axes, compromised as u8);
+                assert_ne!(
+                    picked.node(compromised, base, term(2)),
+                    picked.cluster_node(base)
+                );
+                let nodes = picked.twins_nodes(base, term(2), compromised);
+                assert!(nodes.iter().all(|node| *node == picked.cluster_node(base)));
+                let scale = WindowScale::of(&nodes);
+                assert!(scale.is_liveness_safe());
+                assert_eq!(scale.pct(), 100);
+
+                let other = (compromised + 1) % NUM_IDENTITIES as usize;
+                let elsewhere = outlier(mode, axes, other as u8);
+                let nodes = elsewhere.twins_nodes(base, term(2), compromised);
+                for (index, node) in nodes.iter().enumerate() {
+                    assert_eq!(*node == elsewhere.cluster_node(base), index != other);
+                }
+                assert_eq!(
+                    WindowScale::of(&nodes).is_liveness_safe(),
+                    mode == HeteroMode::LivenessSafe
+                );
+            }
+        }
     }
 
     #[test]

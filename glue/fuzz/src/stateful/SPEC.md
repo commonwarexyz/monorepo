@@ -152,7 +152,8 @@ produces, and on whether a block verifies.
 - **R5 — Correct application.** A stateful application implementing the `Application` trait MUST
   be provided and MUST be deterministic: if a correct node does not verify a block then no correct
   node verifies it, and if one correct node verifies a block then all correct nodes verify it.
-  Every correct node and the Twins' primary half MUST run this application, identically configured.
+  Every correct node and the Twins' primary half MUST run this application, identically configured
+  but for a handoff decision the engine settings give a correct node of its own (§11).
 - **R6 — Faulty application.** A faulty application MUST be provided that from time to time
   introduces faults through the supported interface, within the bounds of §6.
 - **R7 — Twins semantics.** The compromised identity MUST comprise the correct application on one
@@ -163,8 +164,8 @@ produces, and on whether a block verifies.
 - **R8 — Safety and conditional post-GST liveness.** The Twins cluster targets
   (`stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`, `stateful_cert_mock_twins_db`
   and `stateful_cert_mock_twins_coding_db`) MUST assert post-prefix liveness (I16) on a run whose
-  prefix has a bound, whose handoff is not `Handoff::Vote` on any node and whose engine settings
-  are liveness-safe (§7.1), and are safety-only on every other run. The clogged
+  prefix has a bound and whose engines run neither `Handoff::Vote` nor an aggressive engine
+  setting (§7.1), and are safety-only on every other run. The clogged
   database-adapter target (`stateful_cert_mock_restarts_db_clog`) and the multi-epoch target are
   safety-only whenever their clogs or slow links persist past GST (R28). A run of those
   safety-only targets or modes that makes no progress MUST NOT be reported as a failure.
@@ -239,14 +240,14 @@ produces, and on whether a block verifies.
   skipped with its reason; an empty eligible set, or one with no watched node, is reported as
   skipped, never passed.
 
-  The Twins targets check post-prefix I16 on a run whose prefix has a bound and whose handoff
-  is not `Handoff::Vote`, and safety only on every other run. The restart-based targets (`restarts`, `restarts_db`,
-  `restarts_db_clog`, `state_sync` and `multi_epoch`) check I16 whenever their network heals at
-  GST and at most one identity can fall behind the prune boundary, and `rollback_db` on every
-  run; on every target, only a run whose engine settings are liveness-safe. The
-  `prune == None` share is 1/4 in the restart, database-adapter, and rollback inputs.
-  Empty-plan `restarts_db_clog` runs are exactly equivalent to `restarts_db` under R28,
-  including I16.
+  The Twins targets check post-prefix I16 on a run whose prefix has a bound and whose engines run
+  no `Handoff::Vote`, and safety only on every other run. The restart-based targets (`restarts`,
+  `restarts_db`, `restarts_db_clog`, `state_sync` and `multi_epoch`) check I16 whenever their
+  network heals at GST and at most one identity can fall behind the prune boundary, and
+  `rollback_db` on every run; on every target, only a run whose engines run liveness-safe settings.
+  The `prune == None` share is 1/4 in the restart, database-adapter, and rollback inputs.
+  Empty-plan `restarts_db_clog` runs are exactly equivalent to `restarts_db` under R28, including
+  I16.
 - **R9 — Mock certificate scheme.** SimplexCertMock MUST be used. No real cryptography may be used
   in the signing or certificate path, because it is too slow for fuzzing.
 - **R10 — Fuzz-only implementation.** Every file changed by this feature MUST be under
@@ -285,9 +286,9 @@ produces, and on whether a block verifies.
   `state_sync`), the Phase-2 post-GST window and the deterministic runtime deadline are fixed
   deterministic functions of the decoded liveness mode, `term_length`, `required_heights`,
   `restarts` (for the restart and state-sync targets), whether a storage fault plan is armed (for
-  `restarts_db` and `restarts_db_clog`), and the rollback plan's crash, stage delay, and downtime
-  (for `rollback_db`), and the run's engine settings (§11), independent of database adapter,
-  capped by a fixed per-target maximum derived from the stack timers:
+  `restarts_db` and `restarts_db_clog`), the rollback plan's crash, stage delay, and downtime (for
+  `rollback_db`), and the run's engine settings (§11), independent of database adapter, capped by a
+  fixed per-target maximum derived from the stack timers:
   - Twins targets: a run that checks I16 (§7.1) waits at most its post-prefix window
     (`twins_post_prefix_window`, 28.75 s to 138.5 s), and its runtime deadline lies
     `DEADLINE_MARGIN` (60 s) past that window; every other run ends at `RUN_TIMEOUT` (30 s).
@@ -443,9 +444,10 @@ produces, and on whether a block verifies.
   its proposal reaches at most two identities, below the quorum of three. The partition is an
   environment fault: it drops messages and never delays, alters or redirects one, and it takes
   the view from the message (§11). R8, R12 and R16 apply:
-  - post-GST liveness (I16) applies on every run: over all four nodes when `prune == None` or
-    `L` does not crash, and over the surviving 3-node quorum (`P`, `O1`, `O2`) when
-    `prune == Some(_)` and `L` crashes;
+  - post-GST liveness (I16) applies on every run whose engine settings are liveness-safe
+    (`HealMode::Progress`, R8): over all four nodes when `prune == None` or `L` does not crash,
+    and over the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and `L`
+    crashes;
   - all four identities are correct, and `L`'s restart is the run's only one;
   - the plan and the partition are re-derived in `glue/fuzz`.
 
@@ -540,8 +542,9 @@ criteria; the checkable predicates are enumerated in §8.
   (§11) give a node its own values, the same handoff decision, elector lookahead, and engine
   timers. A node's own values stay within what the engine and the application permit every node,
   and the elector's leader depends on the term length alone, so every node still agrees on each
-  view's leader. Any divergence among them is therefore attributable to the exercised system rather
-  than a distinguishing harness setting. This property does not apply to the probe target, whose
+  view's leader. A disagreement among them (I1-I3) is therefore attributable to the exercised
+  system rather than a distinguishing harness setting; a difference in their timing or progress
+  may come from their own settings. This property does not apply to the probe target, whose
   source finalizations are intentionally fuzz-controlled under R21.
 - **P2 — Uniform per-target bounds.** See R13.
 - **P3 — Adversary confinement.** For the Twins, restart, and rollback targets, see R5-R7, R12,
@@ -689,7 +692,8 @@ tear are environment faults.
     invalidity;
   - return a merkleized result that matches the block's sync targets but whose content differs
     from what the correct application would produce;
-  - decline to resolve a verification, which the trait defines as abstention;
+  - decline to resolve a verification, which the trait defines as abstention, by holding the
+    verdict for the leader plus the certification timeout of the half's own engine settings (§11);
   - decline to build a proposal.
 
   Which of these is armed, and how often, MUST be derived from the run's input tape. On
@@ -717,13 +721,14 @@ send one to an identity the engine did not address.
 
 ## 7. Run structures
 
-Every target MUST use its bounded, deterministic structure below. Every cluster target (§7.1, §7.2,
-§7.4, §7.6-§7.9) draws its per-run handoff decision and optimistic lookahead per R29 and installs
-them on every engine, then its engine settings (§11), which give every engine its timers and may
-give a correct node its own handoff decision, lookahead and timers. In the Twins targets, the
-fallback elector inside the scripted elector carries the run's optimistic lookahead. In the
-rollback target, the target-term filter covers every view of the target term, so early handoffs at
-the target view and optimistic proposals within the target term are confined to `P` alike.
+Every target MUST use its bounded, deterministic structure below. Every cluster target (§7.1,
+§7.2, §7.4, §7.6-§7.9) draws its per-run handoff decision and optimistic lookahead per R29 and
+installs them on every engine, then its engine settings (§11), which give every engine its timers
+and may give a correct node its own handoff decision, lookahead and timers. In the Twins targets,
+the fallback elector inside each engine's scripted elector carries that engine's lookahead and term
+stall timeout. In the rollback target, the target-term filter covers every view of the target term,
+so early handoffs at the target view and optimistic proposals within the target term are confined
+to `P` alike.
 
 ### 7.1 Twins
 
@@ -745,12 +750,13 @@ the target view and optimistic proposals within the target term are confined to 
    A run whose prefix has a bound and whose handoff is not `Handoff::Vote`
    (`twins_liveness_checked`) checks post-prefix progress (I16): its wait is the post-prefix
    window (`twins_post_prefix_window`), stretched by the run's window scale (R13), and a miss
-   fails the run. Such a run checks safety only, and waits `RUN_TIMEOUT`, when its engine
-   settings are not liveness-safe (`AggressiveKnobs`), or when they give any identity's node
-   `Handoff::Vote` (`SafetyOnlyTarget`). Both compromised halves run the run's settings without
-   any node's own values. The faulty application stays
-   armed in the suffix, so the compromised identity can still cost its own leader terms; the three
-   correct identities form a quorum on loss-free links. Under `Handoff::Vote` an incoming
+   fails the run. Such a run checks safety only, and waits `RUN_TIMEOUT`, when its engine settings
+   give a correct node `Handoff::Vote` (`SafetyOnlyTarget`), or else give an engine an aggressive
+   value (`AggressiveKnobs`). Both compromised halves run the run's settings without any node's own
+   values, so values a per-node plan draws for the compromised identity reach no engine and decide
+   nothing; the window scales with the settings of the engines that run. The faulty application
+   stays armed in the suffix, so the compromised identity can still cost its own leader terms; the
+   three correct identities form a quorum on loss-free links. Under `Handoff::Vote` an incoming
    leader's early vote on a parent the compromised identity leaves uncertified can cost the term,
    and an unbounded prefix keeps the halves partitioned, so those runs wait `RUN_TIMEOUT` and a
    stalled run there is not a liveness failure. I1-I4 and I14 are checked over everything
@@ -974,7 +980,9 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
 3. **Supersede (Phase 1).** `P`, `O1` and `O2` nullify the target term (a nullification covers the
    rest of its term) and finalize past it. If the plan crashes `L`, the harness:
    1. waits until `L` sends its notarize vote for `v`, or until a bounded deadline passes;
-   2. waits the decoded stage delay, which is below the leader timeout;
+   2. waits the decoded stage delay, which is below the default leader timeout (engine settings
+      with a 150 ms leader timeout put the 150 ms and 200 ms delays at or past theirs, and the
+      aggressive 20 ms one every delay from 20 ms, §11);
    3. aborts `L`'s engine and awaits its task;
    4. waits the decoded downtime;
    5. restarts `L` on its retained storage, under the same filter, and waits for its new start to
@@ -992,14 +1000,18 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    cap without passing the target term, because `P`'s nullify votes and certificates and all
    traffic from `O1` and `O2` remain unfiltered (a 3-of-4 quorum), so staying inside the target
    term past the cap plus the post-GST window is the deadlock the rollback target exists to catch.
-4. **Post-GST recovery and measurement (Phase 2).** The driver enters `HealMode::Progress`,
-   watching all four nodes when `prune == None` or `L` did not crash, and watching the surviving
-   3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and `L` crashed. It waits
-   `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh per-node `max_applied`
-   baselines, and requires every watched node to advance strictly above `global_max` and apply
-   `required_heights` distinct heights in views after the target term within the timer-derived
-   post-GST recovery window (I16). I1-I4, I9 and I13 are checked over all four nodes as in §7.2,
-   and I14 for every adapter but the compact ones.
+4. **Post-GST recovery and measurement (Phase 2).** With liveness-safe engine settings (R8) the
+   driver enters `HealMode::Progress`, watching all four nodes when `prune == None` or `L` did
+   not crash, and watching the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)`
+   and `L` crashed. It waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
+   per-node `max_applied` baselines, and requires every watched node to advance strictly above
+   `global_max` and apply `required_heights` distinct heights in views after the target term
+   within the timer-derived post-GST recovery window (I16). Otherwise it enters
+   `HealMode::SafetyOnly(AggressiveKnobs)`: every node is watched, and the tail waits, at most
+   `SAFETY_TAIL_WINDOW`, until every node applies `required_heights` distinct heights in views
+   after the target term and a crashed `L` one height above its baseline at GST; the run reports
+   `LivenessOutcome::Skipped` and never fails on timeout. I1-I4, I9 and I13 are checked over all
+   four nodes as in §7.2, and I14 for every adapter but the compact ones.
 5. **Report.** The rollback **staged** if all of these hold:
    - `L` sent its notarize vote for a proposal of `v`;
    - `P`'s application accepted that proposal;
@@ -1136,11 +1148,12 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    plans of its crashes beside its input.
 3. **Post-GST recovery and measurement (Phase 2 of R8).** The last runtime arms no plan. Once its
    four engines start, the heal barrier of §7.2 step 3 runs over all four nodes with
-   `TargetPolicy::AdvanceGlobalMax`; it is the run's GST. With `prune == None`
-   (`HealMode::Progress`, R8) every node is watched and must reach
-   `max(global_max + 1, required_heights)` within the post-GST window (I16). With `prune == Some(_)`
-   (`HealMode::SafetyOnly(PruneEnabled)`) the tail waits, at most `SAFETY_TAIL_WINDOW`, until every
-   node applies the required heights and one height above its baseline at GST, reports
+   `TargetPolicy::AdvanceGlobalMax`; it is the run's GST. With `prune == None` and liveness-safe
+   engine settings (`HealMode::Progress`, R8) every node is watched and must reach `max(global_max
+   + 1, required_heights)` within the post-GST window (I16). With `prune == Some(_)`
+   (`HealMode::SafetyOnly(PruneEnabled)`), or else with an aggressive engine setting
+   (`HealMode::SafetyOnly(AggressiveKnobs)`), the tail waits, at most `SAFETY_TAIL_WINDOW`, until
+   every node applies the required heights and one height above its baseline at GST, reports
    `LivenessOutcome::Skipped`, and never fails on timeout. I17, then I1-I3, I9, I13, and I14 for
    every adapter but the compact ones, are checked before a missed post-GST window fails I16.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
@@ -1164,12 +1177,13 @@ state-sync, and rollback targets whose adapter is `any`, `current`, immutable st
 keyless standard, and to the members of those adapters in the database-set target. The compact
 adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
 of the clogged database-adapter and multi-epoch targets. I16 applies to the Twins runs whose
-prefix has a bound and whose handoff is not `Handoff::Vote` (§7.1), over the three correct
-identities, and to the runs of the restart,
+prefix has a bound and whose engines run neither `Handoff::Vote` nor an aggressive engine setting
+(§7.1), over the three correct identities, and to the runs of the restart,
 database-adapter, clogged database-adapter, state-sync and multi-epoch targets in
 `HealMode::Progress` (R8): over all four correct nodes, except the state-sync joiner when its
 sync had not finished at GST (§7.4), when `prune == None`, and over the nodes that never crash
-when `prune == Some(_)`; and to `rollback_db` on every run (all four nodes when `prune ==
+when `prune == Some(_)`; and to the `rollback_db` runs in `HealMode::Progress`, every run with
+liveness-safe engine settings (all four nodes when `prune ==
 None` or `!plan.crash`; the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and
 `plan.crash`). I17 applies to every run of the restart, database-adapter, clogged
 database-adapter, multi-epoch, rollback, and state-sync targets. I18 applies to the multi-epoch
@@ -1178,7 +1192,8 @@ one waited for without being watched, and I19 to every run
 of the multi-epoch target. I1-I3, I13 and I14
 apply to the multi-epoch target's correct nodes as to the restart target's.
 I1-I3, I9, I13, I14 and I17 apply to the whole-cluster torn-crash target as to the
-database-adapter target, and I16 to its runs with `prune == None`, over all four correct nodes.
+database-adapter target, and I16 to its runs in `HealMode::Progress` (`prune == None` and
+liveness-safe engine settings), over all four correct nodes.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -1350,20 +1365,23 @@ database-adapter target, and I16 to its runs with `prune == None`, over all four
   between the network and the receiver releases what it holds paced, at most one message per
   poll). The target keeps both: the only such mailbox is each node's buffered broadcast engine's,
   every node is correct and sends about one block per view (even with early handoff and bounded
-  optimistic lookahead), far below the mailbox's capacity, a clog releases what it holds paced, and
+  optimistic lookahead), and under a forwarding policy (§11) at most one forwarded copy per peer
+  per view, far below the mailbox's capacity, a clog releases what it holds paced, and
   a slow link or spell changes only the simulated network's links.
 
   Decision, 2026-12-13: added I15 for the clogged database-adapter target, with the precondition
   above, after a clogged run dropped decoded messages that a clog released in one poll.
 
 - **I16 — Post-GST liveness.** In the restart, database-adapter, clogged database-adapter,
-  state-sync and multi-epoch targets whenever the run is in `HealMode::Progress` (R8: no clog or
-  slow link persists past GST, and on a pruned run none is armed and at most one identity is
-  prune-vulnerable), over all four nodes when `prune == None`, except that the state-sync target
+  state-sync and multi-epoch targets whenever the run is in `HealMode::Progress` (R8: the engine
+  settings are liveness-safe, no clog or slow link persists past GST, and on a pruned run none is
+  armed and at most one identity is prune-vulnerable), over all four nodes when `prune == None`,
+  except that the state-sync target
   watches its joiner only when the joiner's sync finished before GST (§7.4), and over the nodes
   that never crash when `prune == Some(_)` (the multi-epoch target with the capped target and
   window of §7.8), and in the rollback target
-  on every run (all four nodes when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
+  on every run in `HealMode::Progress`, one with liveness-safe engine settings (all four nodes
+  when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
   `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
   progress after Phase 1 completes (GST) within the target's timer-derived post-GST recovery
   window.
@@ -1381,7 +1399,9 @@ database-adapter target, and I16 to its runs with `prune == None`, over all four
     joiner). The multi-epoch target caps `global_max + 1` at the last height of epoch 4 and does
     not watch a node already there (§7.8).
   - **Timer-derived window and runtime margin.** The post-GST window is separate from Phase 1 and
-    is computed directly in `liveness.rs` from `stack.rs` timer constants:
+    is computed in `liveness.rs` from the `stack.rs` timer constants, which are the defaults of
+    the engine settings, then stretched by the run's window scale (R13, §11). The values below
+    are those of the default settings:
     - rotating base (`term_length == 1`): `3 * (LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + SKIP_TIMEOUT + FETCH_TIMEOUT + RESOLVER_TIMEOUT)` = 11.25 s;
     - stable base (`term_length > 1`): rotating base `+ 3 * TERM_STALL_TIMEOUT` = 20.25 s;
     - per-height allowance: `2 * (LEADER_TIMEOUT + CERTIFICATION_TIMEOUT)` = 1.5 s per required
@@ -1414,24 +1434,29 @@ database-adapter target, and I16 to its runs with `prune == None`, over all four
     skipped runs, or no watched node) MUST record `LivenessOutcome::Skipped(reason)` on
     `RunReport` rather than claiming a liveness pass.
 
-  - **Twins targets.** A Twins run whose prefix has a bound and whose handoff is not
-    `Handoff::Vote` has no GST: its suffix starts after the script's last round
-    (`scripted_through`). Every correct identity MUST apply `required_heights` distinct heights
-    past `scripted_through` within `twins_post_prefix_window`, derived from `stack.rs` timer
-    constants: one scripted-round budget per round of the script (`rounds` brought into `1..=16`),
-    `LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + SKIP_TIMEOUT + FETCH_TIMEOUT` = 3.25 s for a
-    single-view term and `TERM_STALL_TIMEOUT + LEADER_TIMEOUT + CERTIFICATION_TIMEOUT +
-    FETCH_TIMEOUT` = 4.25 s for a longer one, plus twice the post-GST recovery window above for
-    `term_length` and `required_heights`. The runtime deadline lies `DEADLINE_MARGIN` (60 s) past
-    the window. A miss panics with
-    `I16 violated: glue twins: no post-prefix progress within <window>: scripted_through=..
-    required=..` followed by each correct node's `node<i>={max_applied=..}` and the run's pipeline
-    configuration, raised only after I1-I4 and I14 complete. A passing run records
-    `LivenessOutcome::Checked { watched: 3, target: required_heights, elapsed, excluded: None }`;
-    every other Twins run records `LivenessOutcome::Skipped(SafetyOnlyTarget)`. Across 2,112
-    synthetic checked runs (1,056 per marshal variant, every adapter, prefix 1 to 16, term length
-    1 to 4, every drawn lookahead, `Wait` and `Stage`, every `FaultArming` combination), every run
-    reached its target and the largest simulated elapsed time was 0.10 of its window.
+  - **Twins targets.** A Twins run whose prefix has a bound, whose handoff is not `Handoff::Vote`,
+    and whose running engines (the correct nodes on their own settings and both compromised halves
+    on the run's, §7.1) neither give a correct node `Handoff::Vote` nor hold an aggressive value,
+    has no GST: its suffix starts after the script's last round (`scripted_through`). Every correct
+    identity MUST apply `required_heights` distinct heights past `scripted_through` within
+    `twins_post_prefix_window`, stretched by the window scale of the running engines (R13, §11).
+    Before that stretch the window is derived from `stack.rs` timer constants: one scripted-round
+    budget per round of the script (`rounds` brought into `1..=16`), `LEADER_TIMEOUT +
+    CERTIFICATION_TIMEOUT + SKIP_TIMEOUT + FETCH_TIMEOUT` = 3.25 s for a single-view term and
+    `TERM_STALL_TIMEOUT + LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + FETCH_TIMEOUT` = 4.25 s for a
+    longer one, plus twice the post-GST recovery window above for `term_length` and
+    `required_heights`. The runtime deadline lies `DEADLINE_MARGIN` (60 s) past the stretched
+    window. A miss panics with `I16 violated: glue twins: no post-prefix progress within <window>:
+    scripted_through=.. required=..` followed by each correct node's `node<i>={max_applied=..}` and
+    the run's pipeline configuration, raised only after I1-I4 and I14 complete. A passing run
+    records `LivenessOutcome::Checked { watched: 3, target: required_heights, elapsed, excluded:
+    None }`; a run whose prefix has no bound, or whose handoff or a correct node's own handoff is
+    `Handoff::Vote`, records `LivenessOutcome::Skipped(SafetyOnlyTarget)`; a run whose running
+    engines hold an aggressive value records `Skipped(AggressiveKnobs)`; and a run with no selected
+    Twins case records `Skipped(SkippedRun)`. Across 2,112 synthetic checked runs on the default
+    engine settings (1,056 per marshal variant, every adapter, prefix 1 to 16, term length 1 to 4,
+    every drawn lookahead, `Wait` and `Stage`, every `FaultArming` combination), every run reached
+    its target and the largest simulated elapsed time was 0.10 of its window.
 
   I16 holds under the unified three-phase GST model for all-correct recovery runs: all four nodes
   on unpruned restart-based and state-sync runs and on unpruned or non-crashing rollback runs; the
@@ -1773,27 +1798,33 @@ reference implementation and may change without amending this document.
   next one: only plain data crosses a crash. Every node's observations record each crash as a stop
   and a restart.
 - **Engine settings.** Every cluster target MUST draw its engine settings from its tape alone,
-  through streams tagged `GLUE_KNOBS_TAG` (0x5e) and `GLUE_HETERO_TAG` (0x5f), distinct from
-  every other stream, so no target's structured input or prefix changes. An empty tape draws the
-  defaults, the stack constants. The settings fix eleven knobs of every engine: the leader
-  timeout, the certification timeout as a gap above it, the timeout retry, the skip timeout as a
-  margin above the certification timeout, the Simplex fetch timeout and fetch retry delay, the
-  resolver timeout and retry of marshal and the database resolver, the view retention of Simplex
-  and marshal, the forwarding policy, and the skip policy with historical-vote tracking. Each
-  knob holds its default, a liveness-safe value or an aggressive value of a fixed row, and every
-  combination MUST keep the engine's timeout rules: the certification timeout above the leader
-  timeout, the skip timeout above the certification timeout and the timeout retry, and a non-zero
-  retention. A run keeps every knob at its default in four inputs of eight, takes one to three
-  liveness-safe values in three, and an aggressive value in one. A per-node plan, homogeneous in
-  four inputs of eight, liveness-safe in three and aggressive in one, then gives the correct nodes
-  its pattern picks (one node, half the nodes, every node, or the leaders of the first terms)
-  their own lookahead, timers, retention, forwarding policy or handoff decision. Each node's term
-  stall timeout is at least three of its certification timeouts. A run is liveness-safe when no
-  knob and no node's own value is aggressive. Its window scale is the largest, over its nodes, of
-  the ratios of a node's recovery cycle, per-height timers, resolver round and fetch round to
-  those of the defaults, at least 150 % when the node disables skips, rounded up to a whole
-  percent and at most 209 %. A restarted node keeps its settings. The draw is the same in every
-  build; a test pins a run's settings only through an explicit test-only override.
+  through streams tagged `GLUE_KNOBS_TAG` (0x5e) and `GLUE_HETERO_TAG` (0x5f), distinct from every
+  other stream, so no target's structured input or prefix changes. An empty tape draws the
+  defaults, the stack constants. The settings fix eleven knobs of every engine: the leader timeout,
+  the certification timeout as a gap above it, the timeout retry, the skip timeout as a margin
+  above the larger of the certification timeout and the timeout retry, the Simplex fetch timeout
+  and fetch retry delay, the resolver timeout and retry of marshal and the database resolver, the
+  view retention of Simplex and marshal, the forwarding policy, and the skip policy with
+  historical-vote tracking. Each knob holds its default, a liveness-safe value or an aggressive
+  value of a fixed row, and every combination MUST keep the engine's timeout rules: the
+  certification timeout above the leader timeout, the skip timeout above the certification timeout
+  and the timeout retry, and a non-zero retention. A run keeps every knob at its default in four
+  inputs of eight, takes one to three liveness-safe values in three, and an aggressive value in
+  one. A per-node plan, homogeneous in four inputs of eight, liveness-safe in three and aggressive
+  in one, then gives the correct nodes its pattern picks (one node, half the nodes, every node,
+  or nodes 1 and 2, the round-robin leaders of the first two terms of epoch 0) their own
+  lookahead, timers, retention, forwarding policy or handoff decision. Each node's term stall
+  timeout is at least three of its certification timeouts. A run is liveness-safe when no knob
+  and no node's own value is aggressive. Its window scale is the largest, over its nodes, of the
+  ratios of a node's recovery cycle (the cycle of the rotating I16 base), per-height timers,
+  resolver round and fetch round to those of the defaults, at least 150 % when the node disables
+  skips, rounded up to a whole percent and at most 209 %. The Twins round budget at a term length
+  of one, the rollback term tail, the state-sync allowance for resolver timeouts and the
+  epoch-transition allowance, which counts the timeout retry, are not among these ratios, and can
+  grow faster than the scale under some liveness-safe settings. On a Twins target its nodes are
+  those the engines run: both halves of the compromised identity run the run's settings (§7.1). A
+  restarted node keeps its settings. The draw is the same in every build; a test pins a run's
+  settings only through an explicit test-only override.
 - **Observation.** The oracle MUST record what each engine actually delivered and applied, taken
   from the engine's own reporting path, and MUST NOT infer agreement from harness-side bookkeeping
   about what should have been delivered. Records MUST be keyed by engine.

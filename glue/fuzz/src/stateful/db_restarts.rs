@@ -572,7 +572,6 @@ mod tests {
         );
     }
 
-    /// P5: the byte tape never reaches `Debug` output; its length may.
     /// An aggressive view retention, 2 views in Simplex and marshal, on
     /// pruned runs over `any` and `current` that restart one identity, which
     /// leaves a quorum that never crashes and so would check I16: the run
@@ -618,9 +617,10 @@ mod tests {
         assert_eq!(report, run_with_plan(unpruned, StorageIoPlan::OFF));
     }
 
-    /// A planted-fault control of I16 under stretched windows: a node
-    /// isolated at GST on a liveness-safe run whose settings stretch its
-    /// window to 200 percent ([`ClusterSettings::SLOW`]) fails with
+    /// A planted-fault control of I16 under stretched windows, on a
+    /// liveness-safe run whose settings stretch its window to 200 percent
+    /// ([`ClusterSettings::SLOW`]): the run measures and checks I16 over all
+    /// four nodes, and with a node isolated at GST it fails with
     /// `I16 violated:`, not at the runtime deadline, whose panic names no
     /// invariant.
     #[test]
@@ -632,11 +632,21 @@ mod tests {
             prune: None,
             ..input(DatabaseKind::Any, 2, 1, 1, 0)
         };
+        let healthy = run_with_plan(unpruned.clone(), StorageIoPlan::OFF);
+        assert!(healthy.measured(), "{healthy}");
+        assert!(
+            matches!(
+                healthy.liveness,
+                LivenessOutcome::Checked { watched: 4, .. }
+            ),
+            "{healthy}"
+        );
         let _planted = plant::report(Reported::StallAfterGst(0));
         let message = runner::failure(|| run_with_plan(unpruned, StorageIoPlan::OFF));
         assert!(message.starts_with("I16 violated:"), "{message}");
     }
 
+    /// P5: the byte tape never reaches `Debug` output; its length may.
     #[test]
     fn debug_elides_the_tape() {
         let mut input = input(DatabaseKind::KeylessCompact, 1, 1, 1, 0);

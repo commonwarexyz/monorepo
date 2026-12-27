@@ -31,7 +31,7 @@ use super::{
     backend::{Any, Backend},
     input::StatefulTwinsFuzzInput,
     invariants::EngineObservations,
-    knobs::{ClusterSettings, NodeSettings},
+    knobs::{ClusterSettings, NodeSettings, WindowScale},
     liveness::{self, LivenessOutcome, LivenessSkip, WaitResult},
     marshal::Marshal,
     network::{
@@ -98,23 +98,24 @@ fn twins_liveness_checked(prefix: Option<u8>, handoff: Handoff<()>) -> bool {
     prefix.is_some() && !matches!(handoff, Handoff::Vote(()))
 }
 
-/// Why a run with `prefix`, pipeline configuration `pipeline` and engine
-/// settings `settings` does not check post-prefix progress, or `None` when it
-/// does: [`LivenessSkip::SafetyOnlyTarget`] when [`twins_liveness_checked`]
-/// says so, or when the settings give any identity's node `Handoff::Vote`,
-/// and otherwise [`LivenessSkip::AggressiveKnobs`] when the settings are not
-/// liveness-safe.
+/// Why a run with `prefix` and pipeline configuration `pipeline`, whose
+/// engines start with `nodes` ([`ClusterSettings::twins_nodes`]), does not
+/// check post-prefix progress, or `None` when it does:
+/// [`LivenessSkip::SafetyOnlyTarget`] when [`twins_liveness_checked`] says
+/// so, or when a node runs `Handoff::Vote`, and otherwise
+/// [`LivenessSkip::AggressiveKnobs`] when a node holds an aggressive value.
 fn twins_liveness_skip(
     prefix: Option<u8>,
     pipeline: PipelineConfig,
-    settings: &ClusterSettings,
-    term_length: TermLength,
+    nodes: &[NodeSettings],
 ) -> Option<LivenessSkip> {
     if !twins_liveness_checked(prefix, pipeline.handoff)
-        || settings.assigns_vote(pipeline, term_length)
+        || nodes
+            .iter()
+            .any(|node| matches!(node.handoff, Handoff::Vote(())))
     {
         Some(LivenessSkip::SafetyOnlyTarget)
-    } else if !settings.is_liveness_safe() {
+    } else if !WindowScale::of(nodes).is_liveness_safe() {
         Some(LivenessSkip::AggressiveKnobs)
     } else {
         None
@@ -279,6 +280,42 @@ where
     execute_with_pipeline::<B, M>(target, input, pipeline)
 }
 
+/// The post-prefix window of a run with pipeline configuration `pipeline`,
+/// engine settings `settings` and the compromised identity `compromised`
+/// (`None` without a Twins case), stretched by the window scale of the
+/// engines that run, or why the run checks safety only.
+fn twins_window(
+    input: &StatefulTwinsFuzzInput,
+    pipeline: PipelineConfig,
+    settings: &ClusterSettings,
+    compromised: Option<usize>,
+) -> Result<Duration, LivenessSkip> {
+    let compromised = compromised.ok_or(LivenessSkip::SkippedRun)?;
+    let nodes = settings.twins_nodes(pipeline, input.term_length, compromised);
+    match (
+        input.prefix,
+        twins_liveness_skip(input.prefix, pipeline, &nodes),
+    ) {
+        (Some(rounds), None) => Ok(
+            WindowScale::of(&nodes).scale_window(twins_post_prefix_window(
+                rounds,
+                input.term_length,
+                input.required_heights,
+            )),
+        ),
+        (_, Some(reason)) => Err(reason),
+        (None, None) => Err(LivenessSkip::SafetyOnlyTarget),
+    }
+}
+
+/// The runtime deadline of a run with `window`: `DEADLINE_MARGIN` past a
+/// checked run's window, so a named I16 failure comes before the runtime
+/// times out, and none for a run that checks safety only, which ends at
+/// [`RUN_TIMEOUT`].
+fn twins_runtime_timeout(window: Result<Duration, LivenessSkip>) -> Option<Duration> {
+    window.ok().map(|window| window + liveness::DEADLINE_MARGIN)
+}
+
 fn execute_with_pipeline<B, M>(
     target: &'static str,
     input: StatefulTwinsFuzzInput,
@@ -291,38 +328,42 @@ where
 {
     let entropy = input.raw_bytes.clone();
     let settings = ClusterSettings::draw(&entropy);
-    let window = match (
+    // Draw the twins script from the tape.
+    let case = TwinsScript::select(
+        entropy.clone(),
+        NUM_IDENTITIES as usize,
         input.prefix,
-        twins_liveness_skip(input.prefix, pipeline, &settings, input.term_length),
-    ) {
-        (Some(rounds), None) => Ok(settings
-            .window_scale()
-            .scale_window(twins_post_prefix_window(
-                rounds,
-                input.term_length,
-                input.required_heights,
-            ))),
-        (_, Some(reason)) => Err(reason),
-        (None, None) => Err(LivenessSkip::SafetyOnlyTarget),
-    };
-    let mut config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
-    if let Ok(window) = window {
-        // A named I16 failure comes before the runtime times out.
-        config = config.with_timeout(Some(window + liveness::DEADLINE_MARGIN));
-    }
+        input.sustained,
+        input.case_selector,
+    );
+    let window = twins_window(
+        &input,
+        pipeline,
+        &settings,
+        case.as_ref().map(|(compromised, _)| *compromised),
+    );
+    let config = deterministic::Config::new()
+        .with_rng(FuzzRng::new(entropy.clone()))
+        .with_timeout(twins_runtime_timeout(window));
     let _sizes = super::sizes::arm(&entropy);
-    deterministic::Runner::new(config)
-        .start(|context| run::<B, M>(context, target, input, entropy, pipeline, settings, window))
+    deterministic::Runner::new(config).start(|context| {
+        run::<B, M>(
+            context, target, input, entropy, case, pipeline, settings, window,
+        )
+    })
 }
 
-/// Runs one twins scenario. A run with a `window` checks post-prefix progress
-/// within it; one with a skip reason checks safety only, reports the reason
-/// and ends at [`RUN_TIMEOUT`] at the latest.
+/// Runs one twins scenario: the compromised identity and the script of
+/// `case`, or a skipped run without one. A run with a `window` checks
+/// post-prefix progress within it; one with a skip reason checks safety only,
+/// reports the reason and ends at [`RUN_TIMEOUT`] at the latest.
+#[allow(clippy::too_many_arguments)]
 async fn run<B, M>(
     mut context: deterministic::Context,
     target: &'static str,
     input: StatefulTwinsFuzzInput,
     entropy: Vec<u8>,
+    case: Option<(usize, TwinsScript)>,
     pipeline: PipelineConfig,
     settings: ClusterSettings,
     window: Result<Duration, LivenessSkip>,
@@ -335,14 +376,7 @@ where
     let cluster = runner::setup::<B, M>(&mut context).await;
     let participants = cluster.participants.clone();
 
-    // Draw the twins script from the tape.
-    let Some((compromised, scenario)) = TwinsScript::select(
-        entropy.clone(),
-        participants.len(),
-        input.prefix,
-        input.sustained,
-        input.case_selector,
-    ) else {
+    let Some((compromised, scenario)) = case else {
         return RunReport::skipped(
             target,
             B::NAME,
@@ -356,8 +390,8 @@ where
     let term_length = input.term_length;
     // Each correct node runs its own settings, and both halves of the
     // compromised identity the run's.
-    let nodes = settings.nodes(pipeline, term_length);
-    let compromised_node = settings.cluster_node(pipeline);
+    let nodes = settings.twins_nodes(pipeline, term_length, compromised);
+    let compromised_node = nodes[compromised];
     let elector =
         |node: &NodeSettings| Scripted::new(node_elector(term_length, node), scenario.clone());
 
@@ -520,6 +554,10 @@ where
                     pipeline.branch_key,
                 ),
                 schedule,
+                compromised_node
+                    .knobs
+                    .leader_timeout()
+                    .saturating_add(compromised_node.knobs.certification_timeout()),
             ),
             observations: observations[SECONDARY_ENGINE].clone(),
             prune: None,
@@ -672,6 +710,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The skip reason follows the nodes the engines start with: a node on
+    /// `Handoff::Vote` checks safety only before an aggressive value does,
+    /// and a run [`twins_liveness_checked`] leaves unchecked stays so.
+    #[test]
+    fn the_skip_reason_follows_the_running_nodes() {
+        use crate::stateful::knobs::{EngineKnobs, GlueKnob, Pick};
+        let base = pipeline(Handoff::Wait);
+        let safe = NodeSettings {
+            knobs: EngineKnobs::DEFAULT,
+            optimistic_views: ViewDelta::zero(),
+            handoff: Handoff::Wait,
+        };
+        let aggressive = NodeSettings {
+            knobs: EngineKnobs::DEFAULT.with(GlueKnob::LeaderTimeout, Pick::Aggressive(0)),
+            ..safe
+        };
+        let vote = NodeSettings {
+            handoff: Handoff::Vote(()),
+            ..safe
+        };
+        let skip = |prefix, base, nodes: &[NodeSettings]| twins_liveness_skip(prefix, base, nodes);
+        assert_eq!(skip(PREFIX, base, &[safe; 4]), None);
+        assert_eq!(
+            skip(PREFIX, base, &[safe, safe, aggressive, safe]),
+            Some(LivenessSkip::AggressiveKnobs)
+        );
+        assert_eq!(
+            skip(PREFIX, base, &[safe, vote, safe, safe]),
+            Some(LivenessSkip::SafetyOnlyTarget)
+        );
+        assert_eq!(
+            skip(PREFIX, base, &[aggressive, vote, safe, safe]),
+            Some(LivenessSkip::SafetyOnlyTarget)
+        );
+        assert_eq!(
+            skip(None, base, &[safe; 4]),
+            Some(LivenessSkip::SafetyOnlyTarget)
+        );
+        assert_eq!(
+            skip(PREFIX, pipeline(Handoff::Vote(())), &[aggressive; 4]),
+            Some(LivenessSkip::SafetyOnlyTarget)
+        );
+    }
+
+    /// The compromised identity of a fixed input.
+    fn compromised(input: &StatefulTwinsFuzzInput) -> usize {
+        TwinsScript::select(
+            input.raw_bytes.clone(),
+            NUM_IDENTITIES as usize,
+            input.prefix,
+            input.sustained,
+            input.case_selector,
+        )
+        .expect("a fixed input has a twins case")
+        .0
     }
 
     /// The window holds one round budget per scripted round, 3.25 s for a
@@ -969,7 +1064,15 @@ mod tests {
                         HeteroPlan::new(HeteroMode::LivenessSafe, HANDOFF, Pattern::AllDistinct, 0);
                     let settings = ClusterSettings::new(EngineKnobs::DEFAULT, every_node);
                     let input = input(0, false, ALL_FAULTS, 1, 2, 0);
-                    assert!(settings.assigns_vote(pipeline(Handoff::Wait), input.term_length));
+                    let compromised = compromised(&input);
+                    let nodes = settings.twins_nodes(
+                        pipeline(Handoff::Wait),
+                        input.term_length,
+                        compromised,
+                    );
+                    assert!(nodes.iter().enumerate().any(|(index, node)| {
+                        index != compromised && node.handoff == Handoff::Vote(())
+                    }));
                     let _knobs = knobs::force(settings);
                     let report = without_post_prefix_progress(|| {
                         execute_with_pipeline::<Any, $marshal>(
@@ -984,6 +1087,47 @@ mod tests {
                         LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
                         "{report}"
                     );
+                }
+
+                /// A planted-fault control of I16 under an override no engine
+                /// runs: an aggressive outlier plan that gives only the
+                /// compromised identity an aggressive timer leaves both its
+                /// halves on the run's settings, so the run checks post-prefix
+                /// progress: it passes, and without that progress it fails.
+                #[test]
+                fn an_override_of_the_compromised_identity_keeps_i16() {
+                    use crate::stateful::knobs::{
+                        EngineKnobs, HeteroMode, HeteroPlan, Pattern, TIMERS,
+                    };
+                    let input = input(0, false, ALL_FAULTS, 1, 1, 0);
+                    let compromised = compromised(&input);
+                    let base = pipeline(Handoff::Wait);
+                    // The Outlier picks the identity of its salt modulo 4.
+                    let plan = HeteroPlan::new(
+                        HeteroMode::Aggressive,
+                        TIMERS,
+                        Pattern::Outlier,
+                        compromised as u8,
+                    );
+                    let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
+                    let overridden = settings.node(compromised, base, input.term_length);
+                    assert!(
+                        !WindowScale::of(&[overridden]).is_liveness_safe(),
+                        "{settings}"
+                    );
+                    let _knobs = knobs::force(settings);
+                    let honest =
+                        execute_with_pipeline::<Any, $marshal>($target, input.clone(), base);
+                    assert!(
+                        matches!(honest.liveness, LivenessOutcome::Checked { .. }),
+                        "{honest}"
+                    );
+                    let payload = without_post_prefix_progress(|| {
+                        execute_with_pipeline::<Any, $marshal>($target, input, base)
+                    })
+                    .expect_err("a checked run without progress must fail");
+                    let message = message(payload);
+                    assert!(message.starts_with(NO_POST_PREFIX_PROGRESS), "{message}");
                 }
 
                 /// A checked run whose correct nodes run their own
@@ -1005,9 +1149,8 @@ mod tests {
                     let settings = ClusterSettings::new(EngineKnobs::DEFAULT, plan);
                     let _knobs = knobs::force(settings);
                     for handoff in [Handoff::Wait, Handoff::Stage(())] {
-                        assert!(
-                            !settings.assigns_vote(pipeline(handoff), TermLength::new(NZU32!(2)))
-                        );
+                        let nodes = settings.nodes(pipeline(handoff), TermLength::new(NZU32!(2)));
+                        assert!(nodes.iter().all(|node| node.handoff == handoff));
                         let run = || {
                             execute_with_pipeline::<Any, $marshal>(
                                 $target,
@@ -1026,6 +1169,7 @@ mod tests {
                 /// they pass and report the skip.
                 #[test]
                 fn unchecked_runs_check_safety_only() {
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
                     let whole = StatefulTwinsFuzzInput {
                         prefix: None,
                         ..input(0, false, ALL_FAULTS, 1, 1, 0)
@@ -1067,6 +1211,36 @@ mod tests {
         crate::stateful::marshal::Coding,
         "stateful-cert-mock-twins-coding"
     );
+
+    /// The window and the runtime deadline stretch with the engines that
+    /// run: under the slow liveness-safe settings (200 %) the window of a
+    /// checked run doubles and the deadline stays `DEADLINE_MARGIN` past it,
+    /// beyond the unscaled window plus the margin; under the defaults both
+    /// keep their unscaled values; without a case the run is skipped.
+    #[test]
+    fn the_window_and_deadline_stretch_with_the_running_engines() {
+        let input = input(0, false, ALL_FAULTS, 3, 2, 0);
+        let base = pipeline(Handoff::Wait);
+        let compromised = Some(compromised(&input));
+        let unscaled = twins_post_prefix_window(3, input.term_length, input.required_heights);
+        assert!(unscaled > liveness::DEADLINE_MARGIN);
+        let window = twins_window(&input, base, &ClusterSettings::DEFAULT, compromised);
+        assert_eq!(window, Ok(unscaled));
+        assert_eq!(
+            twins_runtime_timeout(window),
+            Some(unscaled + liveness::DEADLINE_MARGIN)
+        );
+        let window = twins_window(&input, base, &ClusterSettings::SLOW, compromised);
+        assert_eq!(window, Ok(unscaled * 2));
+        let deadline = twins_runtime_timeout(window).expect("a checked run has a deadline");
+        assert_eq!(deadline, unscaled * 2 + liveness::DEADLINE_MARGIN);
+        assert!(unscaled * 2 > unscaled + liveness::DEADLINE_MARGIN);
+        assert_eq!(
+            twins_window(&input, base, &ClusterSettings::SLOW, None),
+            Err(LivenessSkip::SkippedRun)
+        );
+        assert_eq!(twins_runtime_timeout(Err(LivenessSkip::SkippedRun)), None);
+    }
 
     /// The correct nodes read their applied state back (I14) at every
     /// application, under either marshal. `any` and `current` record the oldest retained
