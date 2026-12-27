@@ -49,6 +49,7 @@ mod channel_cut;
 mod coding_disrupter;
 pub mod coding_stack;
 mod compound;
+pub(crate) mod congestion;
 mod crash;
 pub(crate) mod finalized_log;
 pub(crate) mod framing;
@@ -68,6 +69,7 @@ mod runner;
 mod scenario;
 #[cfg(any(feature = "mocks", test))]
 pub mod seed_gen;
+pub(crate) mod storage_io;
 pub(crate) mod trace_oracle;
 mod trusted;
 pub mod twins;

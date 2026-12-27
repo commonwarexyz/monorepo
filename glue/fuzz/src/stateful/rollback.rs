@@ -45,6 +45,7 @@ use super::{
     },
     input::{DatabaseKind, PruneControls, StatefulRollbackDbFuzzInput},
     invariants::EngineObservations,
+    knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy},
     marshal::{Marshal, Standard},
     network::{
@@ -74,7 +75,7 @@ use commonware_utils::{
     sync::Mutex,
 };
 use rand::RngExt as _;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-rollback-db";
@@ -93,8 +94,12 @@ pub const FIRST_TARGET_VIEW: u64 = 3;
 
 /// The delays, in milliseconds, from `L`'s notarize vote of the target view to
 /// its crash. The small steps fall around the link latency, so the crash lands
-/// before or after `P` has the proposal; every delay stays below the leader
-/// timeout, so the crash comes before the others nullify the view.
+/// before or after `P` has the proposal. Every delay stays below the default
+/// leader timeout, so under the default timers the crash comes before the
+/// others nullify the view. Engine settings whose leader timeout is 150 ms put
+/// the 150 ms and 200 ms delays at or past it, and the aggressive 20 ms leader
+/// timeout every delay from 20 ms; the crash can then follow the
+/// nullification.
 pub const STAGE_DELAYS_MS: [u64; 8] = [0, 5, 10, 20, 50, 100, 150, 200];
 
 /// Unit of the time a crashed `L` stays down.
@@ -202,7 +207,9 @@ impl Roles {
 
 /// The leader of each view of a run whose engines use the round-robin elector
 /// with `term_length`, as an index of `participants`. The elector is built
-/// here as each engine builds its own, in the epoch the engines run.
+/// here as each engine builds its own, in the epoch the engines run; a leader
+/// depends only on the term length, so a node's own lookahead and term stall
+/// timeout do not move it.
 pub(super) fn leaders(
     participants: &[PublicKey],
     term_length: TermLength,
@@ -591,8 +598,9 @@ impl Reportable for RollbackReport {
 pub fn fuzz_stateful_cert_mock_rollback_db(input: StatefulRollbackDbFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
     let controls = format!(
-        "{input:?} {} rollback={}",
+        "{input:?} {} {} rollback={}",
         input.pipeline(),
+        ClusterSettings::draw(&raw_bytes),
         RollbackPlan::draw(&raw_bytes)
     );
     runner::report_input(&controls, &raw_bytes, || run_stateful_rollback_db(input));
@@ -613,11 +621,41 @@ pub fn run_stateful_rollback_db(input: StatefulRollbackDbFuzzInput) -> RollbackR
     }
 }
 
+/// The nodes Phase 2 watches in `mode`, and the restarted leader `L` when it
+/// crashed. Every node is watched, except that a pruned `HealMode::Progress`
+/// run whose leader crashed watches the surviving quorum (`P`, `O1`, `O2`)
+/// alone, since `L` can legally fall behind the marshal prune floor while
+/// down. Marked restarted, `L` waits for one fresh height in a safety-only
+/// tail ([`liveness::Heal::mark_restarted`]).
+fn heal_watch(
+    roles: Roles,
+    crash: bool,
+    prune_enabled: bool,
+    mode: HealMode,
+) -> (Vec<usize>, BTreeSet<usize>) {
+    let watched = if crash && prune_enabled && mode == HealMode::Progress {
+        vec![roles.peer, roles.others[0], roles.others[1]]
+    } else {
+        (0..NUM_IDENTITIES as usize).collect()
+    };
+    let restarted = if crash {
+        BTreeSet::from([roles.leader])
+    } else {
+        BTreeSet::new()
+    };
+    (watched, restarted)
+}
+
 fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let plan = RollbackPlan::draw(&input.raw_bytes);
     let pipeline = input.pipeline();
-    let mode = HealMode::Progress;
-    let window = liveness::rollback_post_gst_window(input.term_length, input.required_heights);
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(HealMode::Progress, &settings);
+    let window = liveness::phase_window(
+        mode,
+        settings.window_scale(),
+        liveness::rollback_post_gst_window(input.term_length, input.required_heights),
+    );
     let crash_phase = if plan.crash {
         STAGE_DEADLINE + plan.stage_delay + plan.down + runner::MAX_RESTART_WAIT
     } else {
@@ -632,23 +670,28 @@ fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&input.raw_bytes);
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config)
-            .start(|context| run::<B>(context, input, plan, pipeline, mode, window, trace))
+        deterministic::Runner::new(config).start(|context| {
+            run::<B>(
+                context, input, plan, pipeline, settings, mode, window, trace,
+            )
+        })
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<B: Backend>(
     mut context: deterministic::Context,
     input: StatefulRollbackDbFuzzInput,
     plan: RollbackPlan,
     pipeline: PipelineConfig,
+    settings: ClusterSettings,
     mode: HealMode,
     window: Duration,
     trace: TraceStorage,
 ) -> RollbackReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
     let term_length = input.term_length;
-    let elector = round_robin(term_length, pipeline.optimistic_views);
+    let settings = settings.nodes(pipeline, term_length);
     let prune = input.prune.map(PruneControls::config);
 
     let target = target_view(&plan, term_length);
@@ -667,7 +710,7 @@ async fn run<B: Backend>(
         .collect();
     let mut nodes = Vec::with_capacity(observations.len());
     for (index, node) in observations.iter().enumerate() {
-        let mut config = NodeConfig::new(elector.clone(), prune, pipeline);
+        let mut config = NodeConfig::round_robin(term_length, prune, pipeline, settings[index]);
         config.rollback = partition.filter(index, roles, &plan);
         nodes.push(
             CorrectEngine::<B, Standard, _>::start(&context, &cluster, index, config, node.clone())
@@ -701,15 +744,9 @@ async fn run<B: Backend>(
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
     // Only heights past the target term count toward `required_heights`, so no
-    // run ends before its rollback has played out. Under pruning with a leader
-    // crash, `L` can legally fall behind the marshal prune floor while down,
-    // so only the surviving 3-node quorum (`P`, `O1`, `O2`) is watched.
-    let watched: Vec<usize> = if input.prune.is_some() && plan.crash {
-        vec![roles.peer, roles.others[0], roles.others[1]]
-    } else {
-        nodes.iter().map(|node| node.engine).collect()
-    };
-    let heal = liveness::end_fault_phase(
+    // run ends before its rollback has played out.
+    let (watched, restarted) = heal_watch(roles, plan.crash, input.prune.is_some(), mode);
+    let mut heal = liveness::end_fault_phase(
         &context,
         HealNetwork {
             oracle: &cluster.oracle,
@@ -722,6 +759,7 @@ async fn run<B: Backend>(
         TargetPolicy::AdvanceGlobalMax { required: 1 },
     )
     .await;
+    heal.mark_restarted(&restarted, mode, input.prune.is_some());
     let phase = Phase {
         failure: liveness::NO_PROGRESS_AFTER_GST,
         name: "rollback-post-gst",
@@ -739,6 +777,8 @@ async fn run<B: Backend>(
         || format!(" {pipeline} rollback={plan}"),
     )
     .await;
+    #[cfg(test)]
+    tests::record_wait(&context, &heal, &observations, mode);
 
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&nodes, &observations, &cluster.genesis, prune);
@@ -764,7 +804,7 @@ async fn run<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::NAMESPACE;
+    use crate::stateful::{NAMESPACE, knobs};
     use commonware_codec::Encode as _;
     use commonware_consensus::simplex::types::{
         Certificate, Finalize, Notarize, Nullification, Nullify, Proposal,
@@ -866,6 +906,55 @@ mod tests {
         ELECTIONS.with(|cell| *cell.borrow_mut() = Some(elections));
     }
 
+    /// What the post-GST wait asked of one node and saw of it: the node, its
+    /// baseline at GST, the height its waiter needed
+    /// ([`liveness::Watch::min_height`]) and the highest height it had
+    /// applied when the wait ended.
+    #[derive(Clone, Copy, Debug)]
+    struct Waited {
+        node: usize,
+        baseline: u64,
+        min_height: Option<u64>,
+        applied: u64,
+    }
+
+    /// The post-GST wait of a run: how long after GST it ended, and every
+    /// node it waited for.
+    #[derive(Clone, Debug)]
+    struct Wait {
+        waited: Duration,
+        nodes: Vec<Waited>,
+    }
+
+    thread_local! {
+        static WAIT: RefCell<Option<Wait>> = const { RefCell::new(None) };
+    }
+
+    /// Records the post-GST wait that just ended.
+    pub(super) fn record_wait(
+        context: &deterministic::Context,
+        heal: &liveness::Heal,
+        observations: &[EngineObservations],
+        mode: HealMode,
+    ) {
+        let wait = Wait {
+            waited: commonware_runtime::Clock::current(context)
+                .duration_since(heal.at)
+                .unwrap_or(Duration::ZERO),
+            nodes: heal
+                .watches
+                .iter()
+                .map(|watch| Waited {
+                    node: watch.node,
+                    baseline: watch.baseline,
+                    min_height: watch.min_height(mode),
+                    applied: observations[watch.node].max_applied(),
+                })
+                .collect(),
+        };
+        WAIT.with(|cell| *cell.borrow_mut() = Some(wait));
+    }
+
     /// The empty input runs the mildest rollback: the `any` backend, one
     /// height, single-view terms, no pruning and an empty tape, whose plan's
     /// fields are in their documented ranges.
@@ -915,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn every_stage_delay_is_below_the_leader_timeout() {
+    fn every_stage_delay_is_below_the_default_leader_timeout() {
         for delay in STAGE_DELAYS_MS {
             assert!(Duration::from_millis(delay) < crate::stateful::stack::LEADER_TIMEOUT);
         }
@@ -1282,6 +1371,84 @@ mod tests {
         });
     }
 
+    /// A crashed leader is watched and waits for a fresh height in every
+    /// safety-only tail, also on a pruned run; under `HealMode::Progress` a
+    /// pruned run whose leader crashed watches `P`, `O1` and `O2` alone.
+    #[test]
+    fn a_crashed_leader_waits_in_the_safety_tail() {
+        use crate::stateful::liveness::LivenessSkip;
+        let roles = Roles {
+            leader: 2,
+            peer: 0,
+            others: [1, 3],
+        };
+        let every = vec![0, 1, 2, 3];
+        for prune in [false, true] {
+            for mode in [
+                HealMode::SafetyOnly(LivenessSkip::AggressiveKnobs),
+                HealMode::Progress,
+            ] {
+                let (watched, restarted) = heal_watch(roles, true, prune, mode);
+                let expected = if prune && mode == HealMode::Progress {
+                    vec![0, 1, 3]
+                } else {
+                    every.clone()
+                };
+                assert_eq!(watched, expected, "{prune} {mode:?}");
+                assert_eq!(restarted, BTreeSet::from([2]), "{prune} {mode:?}");
+                assert_eq!(
+                    heal_watch(roles, false, prune, mode),
+                    (every.clone(), BTreeSet::new()),
+                    "{prune} {mode:?}"
+                );
+            }
+        }
+    }
+
+    /// Under an aggressive engine setting a crashing run checks safety only,
+    /// and its post-GST wait asks the restarted `L` for one height above its
+    /// baseline: the wait ends only once `L` applies it or once
+    /// `SAFETY_TAIL_WINDOW` passes, on a pruned and on an unpruned run.
+    #[test]
+    fn a_crashed_leader_is_waited_for_in_the_safety_tail() {
+        use crate::stateful::{
+            knobs::{EngineKnobs, GlueKnob, HeteroPlan, Pick},
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+        let knobs = EngineKnobs::DEFAULT.with(GlueKnob::ViewRetention, Pick::Aggressive(1));
+        let _knobs = knobs::force(ClusterSettings::new(knobs, HeteroPlan::DEFAULT));
+        for prune in [Some(AGGRESSIVE_PRUNE), None] {
+            let report = run_stateful_rollback_db(StatefulRollbackDbFuzzInput {
+                prune,
+                ..pruned_crash()
+            });
+            println!("{report}");
+            assert!(report.plan.crash, "{report}");
+            assert_eq!(
+                report.run.liveness,
+                LivenessOutcome::Skipped(LivenessSkip::AggressiveKnobs),
+                "{report}"
+            );
+            let wait = WAIT
+                .with(|cell| cell.borrow_mut().take())
+                .expect("the run reaches its post-GST wait");
+            println!("{wait:?}");
+            let leader = wait
+                .nodes
+                .iter()
+                .find(|node| node.node == report.roles.leader)
+                .expect("the wait waits for the crashed leader");
+            let min_height = leader
+                .min_height
+                .expect("the crashed leader waits for a fresh height");
+            assert!(min_height <= leader.baseline + 1, "{leader:?}");
+            assert!(
+                leader.applied >= min_height || wait.waited >= liveness::SAFETY_TAIL_WINDOW,
+                "the wait ended before the crashed leader applied a fresh height: {wait:?}"
+            );
+        }
+    }
+
     /// I6: a replayed input measures identically.
     #[test]
     fn replay_is_reproducible() {
@@ -1295,6 +1462,7 @@ mod tests {
     #[test]
     fn a_declined_candidate_fails_the_trace_oracle() {
         use crate::stateful::trace_oracle::plant::{self, Candidate};
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::arm(Candidate::Declined);
         let message =
             runner::failure(|| run_stateful_rollback_db(input(DatabaseKind::Any, 3, 2, None, 7)));
@@ -1327,6 +1495,7 @@ mod tests {
             liveness::LivenessOutcome,
         };
 
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let unpruned = input(DatabaseKind::Any, 2, 2, None, 7);
         let healthy = run_stateful_rollback_db(unpruned.clone());
         assert!(healthy.measured(), "{healthy}");

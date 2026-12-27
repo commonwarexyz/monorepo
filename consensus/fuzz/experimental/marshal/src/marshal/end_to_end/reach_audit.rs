@@ -67,6 +67,7 @@ const COMPOUND_DECODE: &[&str] = &[
     fault::CHANNEL_CUT_TEMP,
     fault::HETERO_ACTIVE,
     fault::VERIFY_DELAY_ACTIVE,
+    fault::CONGESTION_TEMP,
 ];
 
 /// The runtime labels of every profiled target.
@@ -164,8 +165,9 @@ fn decode_compound(data: &[u8], coding: bool) {
 
 /// Records the decode-time labels of a multi-epoch input, decoded as its
 /// target decodes it ([`FramedMultiEpoch`]). Its entry also moves a pruning
-/// run's budget to safety only after the preparation, which arms no other
-/// plan.
+/// run's budget to safety only after the preparation, before it asks for the
+/// congestion plan. That arms no other plan, and the budget grants a
+/// temporary congestion plan in either phase.
 fn decode_multi_epoch(data: &[u8]) {
     if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
         let _ = compound::run_with(
@@ -492,14 +494,17 @@ mod tests {
     fn multi_epoch_faults(
         envelope: FaultEnvelope<MarshalMultiEpochInput>,
     ) -> BTreeSet<&'static str> {
-        let (envelope, crash, _, settings, cut) =
+        let (envelope, crash, mut budget, settings, cut) =
             compound::prepare_with(envelope, false, |input| &mut input.base);
+        let congestion =
+            compound::congestion_of(envelope.axes, &envelope.inner.base.raw_bytes, &mut budget);
         fault_labels(
             !envelope.clogs.is_empty(),
             !envelope.slow.is_empty(),
             crash.is_some(),
             cut.is_temporary(),
             &settings,
+            congestion.is_temporary(),
         )
     }
 
@@ -509,24 +514,28 @@ mod tests {
         envelope: FaultEnvelope<MarshalDisrupterInput>,
         coding: bool,
     ) -> BTreeSet<&'static str> {
-        let (envelope, crash, _, settings, cut) = compound::prepare(envelope, coding);
+        let (envelope, crash, mut budget, settings, cut) = compound::prepare(envelope, coding);
+        let congestion =
+            compound::congestion_of(envelope.axes, &envelope.inner.raw_bytes, &mut budget);
         fault_labels(
             !envelope.clogs.is_empty(),
             !envelope.slow.is_empty(),
             crash.is_some(),
             cut.is_temporary(),
             &settings,
+            congestion.is_temporary(),
         )
     }
 
     /// The fault labels of armed clogs, slow links, a crash, a temporary
-    /// channel cut and `settings`.
+    /// channel cut, `settings` and temporary congestion.
     fn fault_labels(
         clogs: bool,
         slow: bool,
         crash: bool,
         cut: bool,
         settings: &hetero::Settings,
+        congestion: bool,
     ) -> BTreeSet<&'static str> {
         let mut armed = BTreeSet::new();
         if clogs {
@@ -546,6 +555,9 @@ mod tests {
         }
         if !settings.verify_delay.is_off() {
             armed.insert(fault::VERIFY_DELAY_ACTIVE);
+        }
+        if congestion {
+            armed.insert(fault::CONGESTION_TEMP);
         }
         armed
     }

@@ -36,7 +36,11 @@
 //! pruning is enabled and `L` crashes). Every cluster target samples per-run
 //! early handoff (`Application::prepare`), optimistic intra-term lookahead,
 //! and the workload's branch key, which records each block's parent and view
-//! so that siblings leave different states, from a tagged byte stream. The
+//! so that siblings leave different states, from a tagged byte stream, and
+//! from two more its engine settings: the timers, retention, forwarding and
+//! skip policy of every engine, and a plan that gives some correct nodes their
+//! own. A run with an aggressive setting checks safety only; a liveness-safe
+//! run keeps its checks in windows its settings stretch. The
 //! probe target checks that every floor the
 //! discovering probe emits is justified by valid responses from distinct
 //! committee members.
@@ -57,6 +61,8 @@
 //!   application and reporter that keep consensus monomorphized once per
 //!   variant rather than once per backend and application.
 //! - `stack` builds one engine and is the unit a restart rebuilds.
+//! - `knobs` draws a cluster run's engine settings: the knob registry, the
+//!   per-node plan and the window scale.
 //! - `runner` holds what the cluster drivers share: cluster setup, correct-node
 //!   startup and restart, the height waiters, and the measurement point.
 //! - `twins` is the byzantine driver: five engines, no crashes. It runs over
@@ -116,6 +122,7 @@ mod db_sync;
 pub(crate) mod framing;
 pub(crate) mod input;
 mod invariants;
+mod knobs;
 mod liveness;
 mod marshal;
 #[cfg(feature = "stateful-cert-mock-multi-epoch")]

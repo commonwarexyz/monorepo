@@ -519,6 +519,7 @@ mod tests {
             MARSHAL_HETERO_TAG,
             MARSHAL_VERIFY_DELAY_TAG,
             super::super::channel_cut::MARSHAL_CHANNEL_CUT_TAG,
+            super::super::storage_io::MARSHAL_STORAGE_IO_TAG,
             input::MARSHAL_DISRUPTER_TAG,
             multi_epoch::MARSHAL_MULTI_EPOCH_TAG,
             input::MARSHAL_TWINS_TAG,

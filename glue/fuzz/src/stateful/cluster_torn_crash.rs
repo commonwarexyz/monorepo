@@ -28,10 +28,11 @@ use super::{
     },
     input::{DatabaseKind, PruneControls, StatefulDbRestartsFuzzInput},
     invariants::EngineObservations,
+    knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, TargetPolicy},
     marshal::Standard,
     runner::{self, Cluster, CorrectEngine, NodeConfig, RestartEvent, RunReport},
-    stack::{PipelineConfig, round_robin},
+    stack::PipelineConfig,
     torn_crash::{self, Phase, TornCrash},
     trace_oracle, yielding_sync,
 };
@@ -49,7 +50,11 @@ const MIN_RESTART_DELAY_MS: u64 = 50;
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_torn_crash_db(input: StatefulDbRestartsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} {}", input.pipeline());
+    let controls = format!(
+        "{input:?} {} {}",
+        input.pipeline(),
+        ClusterSettings::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_torn_crash_db(input));
 }
 
@@ -72,6 +77,8 @@ pub fn run_stateful_torn_crash_db(input: StatefulDbRestartsFuzzInput) -> RunRepo
 struct Settings {
     input: StatefulDbRestartsFuzzInput,
     pipeline: PipelineConfig,
+    /// The engine settings of every node, kept across crashes.
+    cluster: ClusterSettings,
     mode: HealMode,
     window: Duration,
     /// The drawn restart schedule, which the first phase puts in the carry.
@@ -102,10 +109,14 @@ fn execute<B: Backend>(input: StatefulDbRestartsFuzzInput) -> RunReport {
         NUM_IDENTITIES as usize,
     );
     // Every identity crashes with the runtime, so every one can fall behind a prune floor.
-    let mode =
-        liveness::classify_prune_mode(false, false, input.prune.is_some(), NUM_IDENTITIES as usize);
+    let cluster = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(
+        liveness::classify_prune_mode(false, false, input.prune.is_some(), NUM_IDENTITIES as usize),
+        &cluster,
+    );
     let window = liveness::phase_window(
         mode,
+        cluster.window_scale(),
         liveness::post_gst_window(input.term_length, input.required_heights),
     );
     let entropy = input.raw_bytes.clone();
@@ -123,6 +134,7 @@ fn execute<B: Backend>(input: StatefulDbRestartsFuzzInput) -> RunReport {
         let settings = Settings {
             input,
             pipeline,
+            cluster,
             mode,
             window,
             events,
@@ -207,7 +219,7 @@ async fn phase<B: Backend>(
 
     let input = &settings.input;
     let pipeline = settings.pipeline;
-    let elector = round_robin(input.term_length, pipeline.optimistic_views);
+    let nodes = settings.cluster.nodes(pipeline, input.term_length);
     let prune = input.prune.map(PruneControls::config);
     let mut correct = Vec::with_capacity(carry.observations.len());
     for (index, node) in carry.observations.iter().enumerate() {
@@ -216,7 +228,7 @@ async fn phase<B: Backend>(
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), prune, pipeline),
+                NodeConfig::round_robin(input.term_length, prune, pipeline, nodes[index]),
                 node.clone(),
             )
             .await,
@@ -293,6 +305,7 @@ mod tests {
     use super::*;
     use crate::stateful::{
         backend::plant::{self, Reported, Workload},
+        knobs,
         liveness::{LivenessOutcome, LivenessSkip},
     };
     use commonware_consensus::types::TermLength;
@@ -348,6 +361,7 @@ mod tests {
     /// crash. An unpruned run checks I16 over all four nodes; a pruned one is safety-only.
     #[test]
     fn every_backend_survives_torn_cluster_crashes() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let armed = torn_crash::torn_crashes();
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
             for prune in [false, true] {
@@ -386,6 +400,7 @@ mod tests {
     /// the same stalled run, the safety checks run first and it fails with `I14 violated:`.
     #[test]
     fn a_node_isolated_after_the_crashes_fails_i16_after_the_safety_checks() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let control = || input(DatabaseKind::Any, 1, false, 0);
         let report = run_stateful_torn_crash_db(control());
         assert!(

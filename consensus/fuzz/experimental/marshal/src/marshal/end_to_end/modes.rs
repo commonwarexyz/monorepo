@@ -5,13 +5,15 @@
 //! from the same input and the same armed plans without running the cluster.
 
 use super::{
-    channel_cut, crash, hetero,
+    channel_cut, congestion, crash, hetero,
     input::{MarshalDisrupterInput, MarshalTwinsInput},
+    storage_io,
 };
 use commonware_consensus_fuzz_core::{
     clog, gray_failure,
     reach::{self, labels},
     rollback, sizes, slow,
+    storage_io::StorageIoMode,
 };
 
 /// Records the modes of a disrupter run of `input`: four validators, the first
@@ -53,8 +55,10 @@ pub(crate) fn record_marshal_twins_modes(input: &MarshalTwinsInput) {
 }
 
 /// Records the plans armed on this thread: a size plan with a fuzzed size,
-/// clogs, slow links, a crash, a channel cut, heterogeneous settings, slow
-/// verification, a gray failure and a rollback.
+/// clogs, slow links, a crash, a channel cut, temporary or persistent
+/// congestion and unclog bursts, heterogeneous settings, slow verification, a
+/// gray failure, a rollback and a storage fault plan, and whether that plan
+/// flips a bit.
 pub(crate) fn record_armed_faults() {
     use labels::fault;
     if sizes::current() != sizes::Sizes::default() {
@@ -70,6 +74,15 @@ pub(crate) fn record_armed_faults() {
         reach::record(fault::CRASH_ACTIVE);
     }
     reach::record_channel_cut(&channel_cut::armed());
+    let congestion = congestion::armed();
+    if congestion.is_temporary() {
+        reach::record(fault::CONGESTION_TEMP);
+    } else if congestion.is_persistent() {
+        reach::record(fault::CONGESTION_PERSIST);
+    }
+    if congestion.unclog_burst() {
+        reach::record(fault::UNCLOG_BURST);
+    }
     let settings = hetero::armed();
     reach::record_hetero(&settings.hetero);
     if !settings.verify_delay.is_off() {
@@ -80,6 +93,13 @@ pub(crate) fn record_armed_faults() {
     }
     if rollback::armed().is_some() {
         reach::record(fault::ROLLBACK_ACTIVE);
+    }
+    let storage = storage_io::armed();
+    if !storage.is_mild() {
+        reach::record(fault::STORAGE_IO_ACTIVE);
+        if storage.mode == StorageIoMode::Bitflip {
+            reach::record(fault::STORAGE_IO_BITFLIP);
+        }
     }
 }
 
@@ -174,5 +194,69 @@ mod tests {
         assert!(labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
         drop(forced);
         assert!(!labels_of(record_armed_faults).contains(labels::mode::SIZES_ARMED));
+    }
+
+    /// The congestion labels follow the plan armed on the thread: a temporary
+    /// or a persistent plan records its mode, a plan that bursts the burst;
+    /// without a plan, and under a mild plan without a burst, none.
+    #[test]
+    fn the_congestion_labels_follow_the_armed_plan() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionExt, CongestionPlan};
+        use labels::fault::{CONGESTION_PERSIST, CONGESTION_TEMP, UNCLOG_BURST};
+        let all = [CONGESTION_TEMP, CONGESTION_PERSIST, UNCLOG_BURST];
+        let off = labels_of(record_armed_faults);
+        assert!(all.iter().all(|label| !off.contains(label)), "{off:?}");
+        let temporary = CongestionExt { raw: [5, 0] }.resolve();
+        let persistent = CongestionExt { raw: [7, 0] }.resolve();
+        for (plan, expected) in [
+            (CongestionPlan::OFF, vec![]),
+            (CongestionPlan::BURST_ONLY, vec![UNCLOG_BURST]),
+            (temporary, vec![CONGESTION_TEMP]),
+            (
+                CongestionPlan {
+                    burst: true,
+                    ..temporary
+                },
+                vec![CONGESTION_TEMP, UNCLOG_BURST],
+            ),
+            (persistent, vec![CONGESTION_PERSIST]),
+        ] {
+            let _armed = congestion::arm(plan);
+            let recorded = labels_of(record_armed_faults);
+            for label in all {
+                assert_eq!(
+                    recorded.contains(label),
+                    expected.contains(&label),
+                    "{plan}: {recorded:?}"
+                );
+            }
+        }
+    }
+
+    /// Every storage fault plan armed on the thread records its label, and a
+    /// bit flip plan records the flip label too; without a plan neither.
+    #[test]
+    fn the_storage_labels_follow_the_armed_plan() {
+        use labels::fault::{STORAGE_IO_ACTIVE, STORAGE_IO_BITFLIP};
+        let recorded = labels_of(record_armed_faults);
+        assert!(!recorded.contains(STORAGE_IO_ACTIVE), "{recorded:?}");
+        assert!(!recorded.contains(STORAGE_IO_BITFLIP), "{recorded:?}");
+        for plan in storage_io::seams::plans() {
+            let _forced = storage_io::seams::force(plan);
+            let recorded = crash::Crashed {
+                inner: (),
+                crash: crash::Crash::draw(&[1; 16]),
+            }
+            .run(|()| {
+                let _armed = storage_io::arm(&[]);
+                labels_of(record_armed_faults)
+            });
+            assert!(recorded.contains(STORAGE_IO_ACTIVE), "{plan}: {recorded:?}");
+            assert_eq!(
+                recorded.contains(STORAGE_IO_BITFLIP),
+                plan.mode == StorageIoMode::Bitflip,
+                "{plan}: {recorded:?}"
+            );
+        }
     }
 }

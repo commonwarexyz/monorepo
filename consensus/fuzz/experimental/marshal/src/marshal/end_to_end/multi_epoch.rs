@@ -9,9 +9,10 @@
 //! [`MarshalDisrupterInput`] of the basic disrupter target. The run requires
 //! every honest node to deliver the [`target_height`] of the input: the
 //! `post_boundary_blocks`-th height of epoch `boundaries`. The faults come from
-//! the envelope as the compound target draws them (see `compound::run_with`);
-//! a crash's lead-in is taken modulo the target height, so it lands before,
-//! at or after any boundary.
+//! the envelope as the compound target draws them (see `compound::run_with`),
+//! the congestion plan asked of the budget after a pruning run moved it to
+//! safety only (`compound::congestion_of`); a crash's lead-in is taken modulo
+//! the target height, so it lands before, at or after any boundary.
 //!
 //! Every validator holds a scheme for each epoch `0..=MAX_EPOCHS`, all over the
 //! same four identities and one signing ledger, each under its own namespace
@@ -64,7 +65,7 @@ use super::{
         ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig,
         SelectedBlockBuilderApp,
     },
-    channel_cut, compound, crash,
+    channel_cut, compound, congestion, crash,
     finalized_log::FinalizedLog,
     framing::{FramedInput, MarshalConfigExt, framed_input},
     hetero,
@@ -72,9 +73,11 @@ use super::{
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
     modes,
     runner::{
-        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress, delivered,
-        heal_mode, highest_delivered, node_task, signer_of, wait_for_targets,
+        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress,
+        check_ingress_at_end, delivered, heal_mode, highest_delivered, node_task, signer_of,
+        wait_for_targets,
     },
+    storage_io::{self, Faults, Restarted, Tasks},
     trace_oracle::{self, TraceProfile},
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
@@ -124,8 +127,10 @@ use commonware_consensus_fuzz_core::{
     reach,
     simplex::Simplex,
     simplex_certificate_mock, sizes, slow, start_disrupter_with_epoch, state_bounds,
+    storage_io::{victim, wrap_context},
+    try_journaled_votes,
     utils::{BaselineTopology, apply_partition},
-    yielding_sync::{self, YieldingSyncContext},
+    yielding_sync,
 };
 use commonware_cryptography::{
     Digestible,
@@ -523,10 +528,20 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
         if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
             budget.enter(BudgetPhase::SafetyOnly);
         }
+        let congestion =
+            compound::congestion_of(envelope.axes, &envelope.inner.base.raw_bytes, &mut budget);
         let mut outcome = None;
-        let compound = compound::run_prepared(envelope, crash, budget, settings, cut, |input| {
-            outcome = Some(run_multi_epoch::<P>(input));
-        });
+        let compound = compound::run_prepared(
+            envelope,
+            crash,
+            budget,
+            settings,
+            cut,
+            congestion,
+            |input| {
+                outcome = Some(run_multi_epoch::<P>(input));
+            },
+        );
         let outcome = outcome.expect("the run returns its outcome");
         Report {
             compound,
@@ -541,14 +556,15 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
 
 /// The liveness contract of a run: as the basic disrupter target decides it
 /// under the armed settings, and safety-only when the run prunes completed
-/// epochs or has a persistent channel cut. Raw marshal has no state sync, so a
-/// node that lags behind a slow link, a cut or ordinary jitter cannot fetch a
-/// height every other node has pruned.
+/// epochs or has a persistent channel cut or persistent congestion. Raw
+/// marshal has no state sync, so a node that lags behind a slow link, a cut
+/// or ordinary jitter cannot fetch a height every other node has pruned.
 fn liveness(input: &MarshalMultiEpochInput) -> Liveness {
     let base = &input.base;
     let mode = ModeLivenessInput {
         accepting_application: base.application == ApplicationChoice::AlwaysAccept,
         channel_cut_liveness_safe: !channel_cut::is_persistent(),
+        congestion_liveness_safe: !congestion::is_persistent(),
         prune_completed_epochs: input.prune_completed_epochs,
         ..Liveness::mode(base.handoff, base.optimistic_views, base.term_length)
     };
@@ -1113,7 +1129,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         parent: &deterministic::Context,
         idx: usize,
         ack_delay: Duration,
-    ) -> Height {
+    ) -> (Height, Tasks) {
         let validator = self.participants[idx].clone();
         let node = self.nodes[idx].clone();
         let context = parent
@@ -1131,7 +1147,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
 
         spawn_acknowledger(&context, &node.application, ack_delay);
         let page_cache = CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE));
-        let prefix = format!("validator-{validator}");
+        let prefix = storage_io::marshal_prefix(&validator);
         let config = Config {
             provider: provider.clone(),
             epocher: self.epocher.clone(),
@@ -1193,8 +1209,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             ),
         ));
 
-        let storage =
-            |label| YieldingSyncContext::new(context.child(label), yielding_sync::turns());
+        let storage = |label| wrap_context(context.child(label), &prefix);
         let finalizations = prunable::Archive::init(
             storage("finalizations_by_height"),
             archive_config(
@@ -1252,7 +1267,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             sender,
             _block: PhantomData,
         };
-        actor.start(
+        let actor_task = actor.start(
             Reporters::<App<P>, Boundary<B<P>>>::from((Some(application.clone()), Some(boundary))),
             buffer,
             backfill,
@@ -1312,11 +1327,12 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             forwarding: config.forwarding,
             knobs: config.knobs,
             cluster_epoch: self.cluster_epoch.clone(),
+            storage_victim: victim(&prefix).is_some(),
         };
-        context
+        let orchestrator_task = context
             .child("orchestrator")
             .spawn(move |context| orchestrator.run(context));
-        dispatch_from
+        (dispatch_from, Tasks::new([actor_task, orchestrator_task]))
     }
 }
 
@@ -1371,6 +1387,9 @@ struct Orchestrator<P: Simplex> {
     /// The engine timers, view retention, skip policy and vote tracking.
     knobs: KnobPlan,
     cluster_epoch: Arc<AtomicU64>,
+    /// Whether the node's marshal storage is the victim of a storage plan, whose
+    /// failures stop the marshal actor and close the reporter.
+    storage_victim: bool,
 }
 
 impl<P: MultiEpochSimplex> Orchestrator<P> {
@@ -1448,9 +1467,9 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
         );
         let settings = EngineSettings::from_knobs(&self.knobs);
         let engine = Engine::new(
-            YieldingSyncContext::new(
+            wrap_context(
                 context.child("engine").with_attribute("epoch", epoch),
-                yielding_sync::turns(),
+                &partition,
             ),
             config::Config {
                 blocker: self.oracle.control(self.participants[self.idx].clone()),
@@ -1601,12 +1620,25 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                 self.prune(&context, last).await;
             }
             let (closed, digest, ack) = loop {
+                // A storage victim's orchestrator ends with its epoch's
+                // engine, so the storage oracle judges that engine's end.
+                let engine_ended = async {
+                    if self.storage_victim {
+                        let _ = (&mut engine).await;
+                    } else {
+                        futures::future::pending::<()>().await;
+                    }
+                };
                 select! {
-                    delivery = self.boundaries.recv() => {
-                        break delivery.expect("the marshal reporter outlives the orchestrator");
+                    delivery = self.boundaries.recv() => match delivery {
+                        Some(delivery) => break delivery,
+                        // The storage oracle judges the stop of a victim's marshal.
+                        None if self.storage_victim => return,
+                        None => panic!("the marshal reporter outlives the orchestrator"),
                     },
                     vote = self.vote_backup.recv() => self.hint(epoch, vote),
                     certificate = self.certificate_backup.recv() => self.hint(epoch, certificate),
+                    _ = engine_ended => return,
                 }
             };
             assert_eq!(
@@ -1777,12 +1809,22 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
     let epocher = input.epocher();
     let rng = FuzzRng::new(base.raw_bytes.clone());
     let scale = hetero::armed().window_scale(base.term_length, hetero::base(&base));
+    let _sizes = sizes::arm(&base.raw_bytes);
+    let _storage_io = storage_io::arm(&base.raw_bytes);
+    let storage_faults = !storage_io::armed().is_mild();
     let cfg = deterministic::Config::new()
         .with_rng(rng)
+        .with_catch_panics(storage_faults)
         .with_timeout(Some(
-            FAULT_PHASE + scale.scale_window(MAX_POST_GST_WINDOW) + progress::DEADLINE_MARGIN,
+            FAULT_PHASE
+                + scale.scale_window(MAX_POST_GST_WINDOW)
+                + progress::DEADLINE_MARGIN
+                + if storage_faults {
+                    storage_io::STORAGE_IO_EXTRA
+                } else {
+                    Duration::ZERO
+                },
         ));
-    let _sizes = sizes::arm(&base.raw_bytes);
     modes::record_marshal_disrupter_modes(&input.base);
     modes::record_armed_faults();
     let _disrupter = disrupter::arm(&base.raw_bytes, base.term_length);
@@ -1827,6 +1869,15 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             })
             .collect();
 
+        // The storage plan of the crash victim, in force before it is built.
+        let mut faults = crash.and_then(|plan| {
+            Faults::start(
+                plan.victim,
+                storage_io::multi_epoch_prefixes(&participants[plan.victim], plan.victim),
+                &base.raw_bytes,
+            )
+        });
+
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
         setup_network_links::<P>(&mut oracle, &participants).await;
         if base.degraded_network {
@@ -1836,6 +1887,11 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             && crash.is_none()
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
+        }
+        // The armed congestion's limits start here, once the baseline links are
+        // in place, or at the crash's cut in a crash run.
+        if crash.is_none() {
+            congestion::apply_armed(&oracle, &participants).await;
         }
         slow::spells(&context, &oracle, &participants);
 
@@ -1899,9 +1955,12 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             match crash.filter(|plan| plan.victim == idx) {
                 Some(plan) => {
                     let (task, parent) = node_task(&context).await;
-                    cluster
+                    let (_, tasks) = cluster
                         .start_honest(&mut oracle, &parent, idx, plan.ack_delay)
                         .await;
+                    if let Some(faults) = &faults {
+                        faults.started(&context, tasks);
+                    }
                     victim_task = Some(task);
                 }
                 None => {
@@ -1944,6 +2003,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             let mailbox = node.mailbox.lock().take().expect("the victim is running");
             let before = Observed::read(&context, &mailbox, &node.application, idx, &stack).await;
             drop(mailbox);
+            congestion::apply_armed(&oracle, &participants).await;
             apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
             channel_cut::activate::<PublicKeyOf<P>>(&context);
             context.sleep(plan.isolate).await;
@@ -1953,6 +2013,11 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 &honest_keys::<P>(&participants, &honest),
                 Sample::Optional,
             );
+            #[cfg(test)]
+            storage_io::seams::stray_panic(&context).await;
+            if let Some(faults) = &faults {
+                faults.before_crash(&context).await;
+            }
             task.abort();
             let _ = task.await;
             let record = node.engine.lock().take();
@@ -1963,6 +2028,23 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             }
             reschedule().await;
+            if let Some(faults) = faults.as_mut() {
+                faults
+                    .flip(&context, async |partition, read| {
+                        let epoch = partition.rsplit_once("-e")?.1.parse::<usize>().ok()?;
+                        let records = try_journaled_votes::<P>(
+                            context
+                                .child("storage_io")
+                                .with_attribute("partition", partition),
+                            schemes.get(epoch)?.get(idx)?,
+                            partition,
+                            read,
+                        )
+                        .await;
+                        Some(records.map_err(|error| format!("{error:?}")))
+                    })
+                    .await;
+            }
             crash::note_crash(highest_delivered(&node.application) > 0);
             let stores = node.stores.clone();
             #[cfg_attr(not(test), allow(unused_mut))]
@@ -1974,25 +2056,68 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             #[cfg(test)]
             at_crash.plant(super::runner::seams::take_crash_plant());
             context.sleep(plan.down).await;
-            let (_task, parent) = node_task(&context).await;
-            let at = node.application.delivered().len();
-            let from = cluster
-                .start_honest(&mut oracle, &parent, idx, Duration::ZERO)
-                .await;
-            let mailbox = node
-                .mailbox
-                .lock()
-                .clone()
-                .expect("the restarted node is running");
-            at_crash
-                .check_retained(idx, from, &mailbox, || stores.floors(), &stack)
-                .await;
-            drop(mailbox);
-            restarts.push((idx, vec![Restart { at, from }]));
-            fault_budget::healed(idx, Fault::Crashed);
+            // Every incarnation that starts, also one that a storage plan
+            // stops again, continues the delivery log.
+            let mut incarnations = Vec::new();
+            let mut start = async |parent: &deterministic::Context| {
+                let at = node.application.delivered().len();
+                let (from, tasks) = cluster
+                    .start_honest(&mut oracle, parent, idx, Duration::ZERO)
+                    .await;
+                incarnations.push(Restart { at, from });
+                (from, tasks)
+            };
+            let restarted = match faults.as_ref() {
+                Some(faults) if faults.down() => Restarted::Down,
+                Some(faults) => faults.restart(&context, start).await,
+                None => {
+                    let (_task, parent) = node_task(&context).await;
+                    Restarted::Up(start(&parent).await.0)
+                }
+            };
+            if let Restarted::Up(_) = restarted {
+                let from = incarnations[0].from;
+                if faults.as_ref().is_none_or(Faults::checks_restart) {
+                    let mailbox = node
+                        .mailbox
+                        .lock()
+                        .clone()
+                        .expect("the restarted node is running");
+                    at_crash
+                        .check_retained(idx, from, &mailbox, || stores.floors(), &stack)
+                        .await;
+                }
+                fault_budget::healed(idx, Fault::Crashed);
+            }
+            if !incarnations.is_empty() {
+                restarts.push((idx, incarnations));
+            }
+            if let Some(faults) = &faults {
+                faults.check();
+            }
         }
+        // A flip that changed the victim's storage checks safety only.
+        let liveness = match &faults {
+            Some(faults) if faults.safety_only() => {
+                faults.enter_safety_only();
+                Liveness::SafetyOnly
+            }
+            _ => liveness,
+        };
+        // The victim, when it stays down to the end.
+        let down = || {
+            faults
+                .as_ref()
+                .filter(|faults| faults.down())
+                .and(crash)
+                .map(|plan| plan.victim)
+        };
 
         let finish = async || {
+            if let Some(faults) = &faults {
+                faults.settle().await;
+                faults.check();
+            }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check_all_blocks(
                 &apps,
@@ -2005,7 +2130,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             invariants::check_finalized_delivery(&apps, &cluster.finalized, &cluster.log, &stack);
             for (idx, app) in &apps {
                 let mailbox = cluster.nodes[*idx].mailbox.lock().clone();
-                let Some(mailbox) = mailbox else {
+                let Some(mailbox) = mailbox.filter(|_| down() != Some(*idx)) else {
                     continue;
                 };
                 let provider = MultiEpochProvider::new(schemes.iter().map(|by| by[*idx].clone()));
@@ -2014,17 +2139,34 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                     .into_iter()
                     .map(|(height, _)| height)
                     .collect();
+                #[cfg(test)]
+                storage_io::seams::stray_panic_for(
+                    &context,
+                    storage_io::seams::Plant::StrayInEndChecks,
+                )
+                .await;
                 check_epoch_certificates::<P>(
                     *idx, &mailbox, &heights, &epocher, &provider, &stack,
                 )
                 .await;
             }
+            // A reader that fails in the reads above drops its reply, which
+            // they skip: its stop or stray panic is judged here.
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
+            }
             let state = context.auditor().state();
-            check_ingress(
+            let up: Vec<usize> = honest
+                .iter()
+                .copied()
+                .filter(|idx| down() != Some(*idx))
+                .collect();
+            check_ingress_at_end(
                 &context,
                 "public_key",
-                &honest_keys::<P>(&participants, &honest),
-                channel_cut::end_sample(),
+                &honest_keys::<P>(&participants, &up),
+                liveness,
             );
             Outcome {
                 target,
@@ -2043,6 +2185,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             }
         };
         let driver = MultiEpochDriver::<P, _> {
+            oracle: &oracle,
             participants: &participants,
             apps: &apps,
             target: target.get(),
@@ -2109,6 +2252,8 @@ async fn degrade<P: Simplex>(
 /// at most [`progress::SAFETY_TAIL_WINDOW`], which outlasts [`PRUNE_WINDOW`].
 /// The run ends with `finish`, its end-of-run checks.
 struct MultiEpochDriver<'a, P: Simplex, F> {
+    /// The network of the run.
+    oracle: &'a Oracle<PublicKeyOf<P>, deterministic::Context>,
     /// The participants, in index order.
     participants: &'a [PublicKeyOf<P>],
     /// The honest nodes' applications, by participant index.
@@ -2171,6 +2316,10 @@ where
             }
         };
         hetero::lift();
+        // Temporary bandwidth and backlog limits lift first, so what they held
+        // arrives within its link's latency and the heal's barrier finds the
+        // congestion healed.
+        congestion::clear_temporary(self.oracle, self.participants).await;
         // A temporary channel cut heals before anything held is released.
         channel_cut::heal_temporary::<PublicKeyOf<P>>();
         if early {
@@ -2747,6 +2896,60 @@ mod tests {
         });
     }
 
+    /// Every forced storage plan runs a boundary crash, with and without
+    /// pruning, without a panic, and repeats.
+    #[test]
+    fn storage_io_multi_epoch_crash_runs_pass_and_repeat() {
+        let run = |prune| {
+            let outcome = crash::Crashed {
+                inner: input(2, 3, 2, prune, vec![9; 16]),
+                crash: Some(boundary_crash()),
+            }
+            .run(run_multi_epoch::<Mock>);
+            (outcome.epochs, outcome.delivered, outcome.end)
+        };
+        for prune in [false, true] {
+            for plan in super::super::storage_io::seams::plans() {
+                let _forced = super::super::storage_io::seams::force(plan);
+                assert_eq!(run(prune), run(prune), "prune={prune} plan={plan}");
+            }
+        }
+    }
+
+    /// A faulty restart whose victim passes its setup and stops later, on a
+    /// failure injected into a scan, starts again, and the run passes and
+    /// repeats.
+    #[test]
+    fn storage_io_multi_epoch_restart_that_stops_after_its_start_passes_and_repeats() {
+        use super::super::storage_io::seams;
+        let run = || {
+            seams::plant(seams::Plant::StopAfterSetup);
+            let outcome = crash::Crashed {
+                inner: input(2, 3, 2, false, vec![9; 16]),
+                crash: Some(boundary_crash()),
+            }
+            .run(run_multi_epoch::<Mock>);
+            (outcome.epochs, outcome.delivered, outcome.end)
+        };
+        let _forced = seams::force(seams::plans()[1]);
+        assert_eq!(run(), run());
+    }
+
+    /// A panic outside the victim during the end checks' reads fails a run
+    /// with a storage plan.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: stray panic")]
+    fn storage_io_multi_epoch_rejects_a_stray_panic_during_the_end_checks() {
+        use super::super::storage_io::seams;
+        seams::plant(seams::Plant::StrayInEndChecks);
+        let _forced = seams::force(seams::plans()[0]);
+        crash::Crashed {
+            inner: input(2, 3, 2, false, vec![9; 16]),
+            crash: Some(boundary_crash()),
+        }
+        .run(run_multi_epoch::<Mock>);
+    }
+
     /// A boundary crash of node 1 under pruning, after it delivered a few
     /// heights.
     fn pruned_boundary_crash() -> crash::Crashed<MarshalMultiEpochInput> {
@@ -2826,6 +3029,127 @@ mod tests {
         run(ChannelCutMode::Persistent);
     }
 
+    /// A congestion plan of `mode` over `scope` from selector 0: `bandwidth`
+    /// bytes per second both ways, a backlog of two messages and no burst.
+    fn congestion_plan(
+        mode: commonware_consensus_fuzz_core::congestion::CongestionMode,
+        scope: commonware_consensus_fuzz_core::congestion::Scope,
+        bandwidth: usize,
+    ) -> commonware_consensus_fuzz_core::congestion::CongestionPlan {
+        commonware_consensus_fuzz_core::congestion::CongestionPlan {
+            mode,
+            scope,
+            direction: commonware_consensus_fuzz_core::congestion::Direction::Both,
+            bandwidth,
+            backlog: std::num::NonZeroUsize::new(2),
+            peer_select: 0,
+            burst: false,
+        }
+    }
+
+    /// The run of a checked input across two epoch boundaries with `plan`
+    /// forced and no other fault.
+    fn congestion_run(plan: commonware_consensus_fuzz_core::congestion::CongestionPlan) -> Report {
+        let _forced = congestion::seams::force(plan);
+        fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input(2, 3, 2, false, vec![5; 16]), &[]))
+    }
+
+    /// Runs under temporary congestion, zero bandwidth on every honest node
+    /// and 64 bytes per second on one, each with a backlog of two messages,
+    /// cross two epoch boundaries with liveness checked and give the same
+    /// report when they run again.
+    #[test]
+    fn temporary_congestion_runs_cross_epochs_and_repeat() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        for (scope, bandwidth) in [(Scope::All, 0), (Scope::SingleHonest, 64)] {
+            let plan = congestion_plan(CongestionMode::Temporary, scope, bandwidth);
+            let report = congestion_run(plan);
+            assert_eq!(report.compound.congestion, plan);
+            assert!(report.checked, "{plan}");
+            assert_eq!(report, congestion_run(plan), "{plan}");
+        }
+    }
+
+    /// A burst-only run across two epoch boundaries releases what a clog of
+    /// node 1's receive held, and repeats, with the channel cut and the
+    /// settings forced off: the honest nodes send node 1 their votes in every
+    /// view while the clog lasts, so the clog holds messages. The run checks
+    /// liveness and skips RD-2.
+    #[test]
+    fn a_burst_only_run_releases_held_messages_and_repeats() {
+        use commonware_consensus_fuzz_core::{
+            channel_cut::ChannelCutPlan, congestion::CongestionPlan,
+        };
+        let burst_run = || {
+            let _forced = congestion::seams::force(CongestionPlan::BURST_ONLY);
+            let _cut = channel_cut::seams::force(ChannelCutPlan::OFF);
+            let _settings = hetero::seams::force(hetero::Settings::OFF);
+            let input = input(2, 3, 2, false, vec![5; 16]);
+            let envelope = compound::tests::receive_clogged(envelope(input, &[]));
+            fuzz_marshal_standard_multi_epoch::<Mock>(envelope)
+        };
+        let report = burst_run();
+        assert_eq!(report.compound.congestion, CongestionPlan::BURST_ONLY);
+        assert!(report.compound.held > 0, "{}", report.compound);
+        assert!(report.checked, "{}", report.compound);
+        assert_eq!(report, burst_run());
+    }
+
+    /// A run under persistent congestion, zero bandwidth on every node,
+    /// checks safety only and ends without a panic, RD-2 checked with no
+    /// decoded message needed at the end.
+    #[test]
+    fn a_persistent_congestion_run_checks_safety_only() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        let plan = congestion_plan(CongestionMode::Persistent, Scope::All, 0);
+        let report = congestion_run(plan);
+        assert_eq!(report.compound.congestion, plan);
+        assert!(!report.checked);
+        assert_eq!(report.compound.budget.phase(), BudgetPhase::SafetyOnly);
+    }
+
+    /// Control of the congestion's liveness switch: the same cut-off node
+    /// fails the run by name under temporary congestion of node 1 and gets
+    /// no liveness verdict under persistent congestion.
+    #[test]
+    fn only_persistent_congestion_excuses_a_node_cut_off_in_epoch_one() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        let _planted = seams::isolate(1);
+        let message = failure(|| {
+            congestion_run(congestion_plan(
+                CongestionMode::Temporary,
+                Scope::SingleHonest,
+                64,
+            ));
+        });
+        assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
+        congestion_run(congestion_plan(
+            CongestionMode::Persistent,
+            Scope::SingleHonest,
+            64,
+        ));
+    }
+
+    /// A run under temporary congestion whose clear the run skips stops at
+    /// the heal barrier with the budget's named panic: zero bandwidth on
+    /// every honest node delivers nothing before GST, so the run heals.
+    #[test]
+    fn unhealed_congestion_stops_the_run_at_the_barrier() {
+        use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
+        let plan = congestion_plan(CongestionMode::Temporary, Scope::All, 0);
+        let _unhealed = congestion::seams::leave_unhealed(plan);
+        let message = failure(|| {
+            fuzz_marshal_standard_multi_epoch::<Mock>(envelope(
+                input(2, 3, 2, false, vec![5; 16]),
+                &[],
+            ));
+        });
+        assert!(
+            message.starts_with("fault budget: validator 1 still congested at the heal barrier"),
+            "{message}"
+        );
+    }
+
     /// Control of the pruning switch: the same cut-off node in a run that
     /// prunes completed epochs gets no liveness verdict.
     #[test]
@@ -2861,6 +3185,10 @@ mod tests {
     /// The panic message of a boundary crash run of `input` with `plant`
     /// planted into what its crash check compares.
     fn planted_crash(input: MarshalMultiEpochInput, plant: runner_seams::CrashPlant) -> String {
+        // A storage plan would change the crash the plant is checked on.
+        let _off = super::super::storage_io::seams::force(
+            commonware_consensus_fuzz_core::storage_io::StorageIoPlan::OFF,
+        );
         runner_seams::plant_crash(plant);
         let _planted = CrashPlanted;
         failure(|| {
@@ -3025,6 +3353,69 @@ mod tests {
             }
             .run(run_multi_epoch::<Mock>)
         });
+    }
+
+    /// Regression input: a safety-only run (a faulty application under
+    /// single-view terms) whose crash cut stalls the views until GST, so it can
+    /// end inside the views in which the application refuses every proposal,
+    /// before any honest node decodes a broadcast block. RD-2 checks drops
+    /// without an end-of-run sample.
+    #[test]
+    fn a_faulty_application_run_without_a_broadcast_passes_rd2() {
+        let envelope = decode(&[0xdd, 0x0a, 0x7a, 0x0e]);
+        assert_eq!(envelope.inner.base.application, ApplicationChoice::Faulty);
+        assert_eq!(liveness(&envelope.inner), Liveness::SafetyOnly);
+        let _ = fuzz_marshal_standard_multi_epoch::<Mock>(envelope);
+    }
+
+    /// Regression input: a safety-only run (it prunes completed epochs) under a
+    /// temporary cut of the block relay and block backfill of every node, which
+    /// can end before any honest node decodes a broadcast block. RD-2 checks
+    /// drops without an end-of-run sample. The congestion plan is forced off:
+    /// the input's bytes draw a burst, and a run that bursts checks no RD-2.
+    #[test]
+    fn a_pruning_run_under_an_all_scope_relay_cut_passes_rd2() {
+        let _congestion = congestion::seams::force(
+            commonware_consensus_fuzz_core::congestion::CongestionPlan::OFF,
+        );
+        let envelope = decode(&[
+            0x04, 0x09, 0x38, 0x40, 0x00, 0x00, 0x05, 0x00, 0xd3, 0x14, 0xb4, 0xa3, 0x2e, 0xaa,
+            0x27, 0xa1, 0x77, 0xc9, 0x71, 0xf8, 0x94, 0x91, 0x48, 0x18, 0xc0, 0x6f, 0x16, 0xc0,
+            0xdc, 0x9f, 0x7f, 0x99, 0x79, 0x51, 0xcf, 0x23, 0x38, 0xe9, 0xde, 0x0d, 0xde, 0xf0,
+            0x91, 0xfd, 0xf0, 0x94, 0x7d, 0xf6, 0x96, 0x8f, 0x8c, 0x7b,
+        ]);
+        assert_eq!(
+            envelope.inner.base.application,
+            ApplicationChoice::AlwaysAccept
+        );
+        assert!(envelope.inner.prune_completed_epochs);
+        assert_eq!(liveness(&envelope.inner), Liveness::SafetyOnly);
+        let _ = fuzz_marshal_standard_multi_epoch::<Mock>(envelope);
+    }
+
+    /// Control of the blind guard: a checked run whose end-of-run RD-2 check
+    /// judges no node, as a wrong node filter would, fails as blind.
+    #[test]
+    fn a_checked_run_that_judges_no_node_fails_rd2_blind() {
+        let input = input(2, 1, 1, false, vec![5; 16]);
+        assert_eq!(liveness(&input), Liveness::Checked);
+        let _planted = runner_seams::plant_ingress_fault(runner_seams::IngressPlant::NoJudged);
+        let message = failure(|| {
+            let _ = fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input, &[]));
+        });
+        assert!(message.starts_with("RD-2 blind"), "{message}");
+    }
+
+    /// Control of the drop check on a safety-only run: the input of
+    /// `a_faulty_application_run_without_a_broadcast_passes_rd2` with a planted
+    /// drop at an honest node fails RD-2.
+    #[test]
+    fn a_safety_only_run_with_a_dropped_message_fails_rd2() {
+        let _planted = runner_seams::plant_ingress_fault(runner_seams::IngressPlant::Dropped);
+        let message = failure(|| {
+            let _ = fuzz_marshal_standard_multi_epoch::<Mock>(decode(&[0xdd, 0x0a, 0x7a, 0x0e]));
+        });
+        assert!(message.starts_with("RD-2 violated"), "{message}");
     }
 
     /// Control of the stretched post-GST window: under heterogeneous timers

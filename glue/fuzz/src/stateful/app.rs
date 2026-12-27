@@ -30,7 +30,6 @@ use super::{
     },
     invariants::{Applied, EngineObservations},
     marshal::Marshal,
-    stack::{CERTIFICATION_TIMEOUT, LEADER_TIMEOUT},
 };
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt as _,
@@ -47,7 +46,7 @@ use commonware_runtime::{BufMut, Clock as _};
 use commonware_utils::FuzzRng;
 use futures::StreamExt;
 use rand::RngExt as _;
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
 
 /// The state transition the correct application applies.
 const CORRECT_BUMP: u64 = 1;
@@ -444,9 +443,10 @@ pub(super) enum Fault {
     None,
     /// Reject a candidate, which the trait models as permanent invalidity.
     RejectVerification,
-    /// Delay a candidate's result past the view's leader and certification
-    /// timeouts, so the vote misses the view. The trait permits a delay but
-    /// not an unbounded one: processing must finish.
+    /// Delay a candidate's result past the leader and certification timeouts
+    /// of the engine the application runs in, so the vote misses the view.
+    /// The trait permits a delay but not an unbounded one: processing must
+    /// finish.
     AbstainVerification,
     /// Propose a block committing to a different execution result.
     DivergentProposal,
@@ -522,6 +522,7 @@ impl FaultSchedule {
 pub(super) struct FaultyApp<B: Backend, M: Marshal> {
     inner: CorrectApp<B, M>,
     schedule: FaultSchedule,
+    abstain_delay: Duration,
 }
 
 impl<B: Backend, M: Marshal> Clone for FaultyApp<B, M> {
@@ -529,13 +530,26 @@ impl<B: Backend, M: Marshal> Clone for FaultyApp<B, M> {
         Self {
             inner: self.inner.clone(),
             schedule: self.schedule.clone(),
+            abstain_delay: self.abstain_delay,
         }
     }
 }
 
 impl<B: Backend, M: Marshal> FaultyApp<B, M> {
-    pub(super) const fn new(inner: CorrectApp<B, M>, schedule: FaultSchedule) -> Self {
-        Self { inner, schedule }
+    /// The application that wraps `inner` and deviates by `schedule`. An
+    /// abstention ([`Fault::AbstainVerification`]) holds a candidate's result
+    /// for `abstain_delay`, the leader plus the certification timeout of the
+    /// engine it runs in.
+    pub(super) const fn new(
+        inner: CorrectApp<B, M>,
+        schedule: FaultSchedule,
+        abstain_delay: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            schedule,
+            abstain_delay,
+        }
     }
 }
 
@@ -633,10 +647,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
             match self.schedule.at(context.1.round.view()) {
                 Fault::RejectVerification => return Ok(None),
                 Fault::AbstainVerification => {
-                    context
-                        .0
-                        .sleep(LEADER_TIMEOUT + CERTIFICATION_TIMEOUT)
-                        .await;
+                    context.0.sleep(self.abstain_delay).await;
                 }
                 _ => {}
             }
@@ -679,7 +690,11 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
 mod tests {
     use super::*;
     use crate::stateful::{
-        PAGE_CACHE_SIZE, PAGE_SIZE, backend::Any, marshal::Standard, storage_io,
+        PAGE_CACHE_SIZE, PAGE_SIZE,
+        backend::Any,
+        marshal::Standard,
+        stack::{CERTIFICATION_TIMEOUT, LEADER_TIMEOUT},
+        storage_io,
         yielding_sync::YieldingSyncContext,
     };
     use commonware_consensus::simplex::marshal::ancestry;
@@ -688,6 +703,9 @@ mod tests {
     use commonware_runtime::{
         Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
+
+    /// The abstention delay of an engine on the default timers.
+    const ABSTAIN_DELAY: Duration = LEADER_TIMEOUT.saturating_add(CERTIFICATION_TIMEOUT);
 
     fn schedule_with(fault: Fault) -> FaultSchedule {
         FaultSchedule(Arc::new([fault; FAULT_VIEWS]))
@@ -779,6 +797,7 @@ mod tests {
                     true,
                 ),
                 schedule_with(Fault::DivergentProposal),
+                ABSTAIN_DELAY,
             );
             assert!(
                 faulty_wait
@@ -803,6 +822,7 @@ mod tests {
                     true,
                 ),
                 schedule_with(Fault::DeclineProposal),
+                ABSTAIN_DELAY,
             );
             assert!(
                 faulty_decline
@@ -828,6 +848,7 @@ mod tests {
                         true,
                     ),
                     schedule_with(Fault::DivergentProposal),
+                    ABSTAIN_DELAY,
                 );
                 let out = faulty_div
                     .prepare(
@@ -859,6 +880,7 @@ mod tests {
                         true,
                     ),
                     schedule_with(Fault::None),
+                    ABSTAIN_DELAY,
                 );
                 let out_none = faulty_none
                     .prepare(
