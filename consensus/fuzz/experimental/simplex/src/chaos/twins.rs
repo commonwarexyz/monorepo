@@ -798,6 +798,10 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
         let only_crash: HashSet<usize> = std::iter::once(crash).collect();
         let mut pre = 0usize;
         let reached = loop {
+            #[cfg(test)]
+            if tests::END_WARM_UP.get() {
+                break false;
+            }
             clock.drain();
             match clock.latest[crash].cmp(&warmup_tip) {
                 Ordering::Equal => break true,
@@ -843,6 +847,16 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
                 "chaos-twins: skipping input (reached={reached} byz_leads_next={byz_leads_next} byz={byz} crash={crash} warmup_tip={warmup_tip} crash_tip={})",
                 clock.latest[crash],
             ));
+            // A warm-up that ends before its first step has checked nothing.
+            check_safety::<P>(
+                &honest,
+                &twin_recorders,
+                byz,
+                elector,
+                term_length,
+                input.optimistic_views,
+                input.handoff,
+            );
             return;
         }
         lifecycle::crash_stop(&mut managed[crash_slot]).await;
@@ -945,4 +959,53 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
         crate::check_managed_engines(managed.iter_mut());
         crate::check_honest_blocks(&oracle, &participants, &HashSet::from([byz])).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ChaosTwins, CodeCoverage, fuzz,
+        invariants::{Plant, plant},
+        tests::{SEED, test_input},
+    };
+    use commonware_consensus::types::TermLength;
+    use commonware_consensus_fuzz_core::SimplexCertificateMock;
+    use std::{
+        cell::Cell,
+        panic::{self, AssertUnwindSafe},
+    };
+
+    thread_local! {
+        /// Ends the warm-up loop before its first step, so the run takes the
+        /// early return.
+        pub(super) static END_WARM_UP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs a Chaos Twins input that takes the early return.
+    fn run_to_the_early_return() {
+        END_WARM_UP.set(true);
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            fuzz::<SimplexCertificateMock, ChaosTwins, CodeCoverage>(test_input(
+                SEED,
+                3,
+                TermLength::ONE,
+            ))
+        }));
+        END_WARM_UP.set(false);
+        if let Err(payload) = result {
+            panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn the_early_return_passes_without_a_fault() {
+        run_to_the_early_return();
+    }
+
+    #[test]
+    #[should_panic(expected = "local notarize without successful propose/verify")]
+    fn the_early_return_checks_safety() {
+        let _plant = plant(Plant::HistoryVoteWithoutEntry, 0);
+        run_to_the_early_return();
+    }
 }

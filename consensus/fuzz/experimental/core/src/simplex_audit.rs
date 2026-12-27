@@ -420,6 +420,11 @@ where
         self.audit.set_generation(generation);
     }
 
+    /// The signing scheme of the participant whose engine reports here.
+    pub const fn scheme(&self) -> &S {
+        &self.scheme
+    }
+
     /// The participant whose engine reports here, if its scheme can sign.
     pub fn me(&self) -> Option<Participant> {
         self.scheme.me().map(|me| me.index())

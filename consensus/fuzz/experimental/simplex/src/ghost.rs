@@ -246,6 +246,21 @@ pub fn check_ghost_world_reports(reports: &[WorldReport]) {
     }
 }
 
+/// Runs `checks`, which judge the ghost world, and turns a failure into one that
+/// starts `ghost world not fault-free:`.
+fn check_world(checks: impl FnOnce()) {
+    if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(checks)) {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic");
+        panic!(
+            "ghost world not fault-free: the ghost world fails the fault-free checks: {message}"
+        );
+    }
+}
+
 /// Every copy is a vote of the ghost: a copied buffer is a vote whose signer is participant `ghost`.
 ///
 /// Returns the decoded vote.
@@ -773,17 +788,9 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                 .collect();
             check_ghost_world_reports(&reports);
             let states = invariants::extract(world, n);
-            let safety = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            check_world(|| {
                 invariants::check::<P>(N4F0C4, term_length, input.optimistic_views, states);
-            }));
-            if let Err(payload) = safety {
-                let message = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("non-string panic");
-                panic!("ghost world not fault-free: the ghost world fails the fault-free safety checks: {message}");
-            }
+            });
 
             // Only the ghost is blocked.
             let blocked1 = oracle.blocked().await.expect("network 1 answers");
@@ -819,6 +826,26 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             let states = invariants::extract(honest, n);
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check::<P>(config, term_length, input.optimistic_views, states);
+
+            // The Standard-mode oracle on the engines of cluster 2, all correct.
+            let world_recordings: Vec<_> = reporters2
+                .iter()
+                .map(|reporter| reporter.recording().clone())
+                .collect();
+            check_world(|| {
+                invariants::check_engines_running(&invariants::returned_engines(&world_recordings));
+                invariants::check_no_invalid_certificates(&world_recordings);
+                invariants::check_recorded_vote_invariants_with_byzantine(
+                    &HashSet::new(),
+                    elector(),
+                    Epoch::new(EPOCH),
+                    term_length,
+                    input.optimistic_views,
+                    input.handoff,
+                    &world_recordings,
+                );
+                invariants::check_history(term_length, input.handoff, &world_recordings);
+            });
 
             let auditor_state = context.auditor().state();
             check_state_bounds::<P, _>(
@@ -1432,6 +1459,53 @@ mod tests {
         fuzz::<P>(decode(&[
             0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x08, 0x00,
         ]));
+    }
+
+    /// Plants `fault` in the second call of its check, which judges cluster 2
+    /// (the first judges cluster 1), and returns the panic message.
+    fn world_with(fault: invariants::Plant) -> String {
+        let _plant = invariants::plant(fault, 1);
+        let message = panic_message(|| {
+            run_observed::<P>(explicit(0, &[]));
+        });
+        assert!(
+            message.starts_with("ghost world not fault-free:"),
+            "wrong panic: {message}"
+        );
+        message
+    }
+
+    #[test]
+    fn the_ghost_world_engines_are_checked() {
+        let message = world_with(invariants::Plant::EngineReturned);
+        assert!(message.contains(invariants::ENGINE_RETURNED), "{message}");
+    }
+
+    #[test]
+    fn the_ghost_world_certificates_are_checked() {
+        let message = world_with(invariants::Plant::InvalidCertificate);
+        assert!(
+            message.contains("counted 1 invalid certificates"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_ghost_world_votes_are_checked() {
+        let message = world_with(invariants::Plant::VoteWithoutEntry);
+        assert!(
+            message.contains("voted in view 1000000 without entry evidence"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_ghost_world_histories_are_checked() {
+        let message = world_with(invariants::Plant::HistoryVoteWithoutEntry);
+        assert!(
+            message.contains("local notarize without entry evidence for view 1000000"),
+            "{message}"
+        );
     }
 
     #[test]

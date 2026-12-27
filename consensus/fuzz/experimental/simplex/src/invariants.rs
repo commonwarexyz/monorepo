@@ -113,7 +113,7 @@ where
 impl<P, E, L> SafetyObservations<P> for &[RecordingReporter<E, P::Scheme, L, Sha256Digest>]
 where
     P: Simplex,
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     P::Scheme: Scheme<Sha256Digest>,
     L: Elector<P::Scheme>,
 {
@@ -143,7 +143,7 @@ pub fn check_at_stops<P, E, L>(
     stops: &[Vec<usize>],
 ) where
     P: Simplex,
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     P::Scheme: Scheme<Sha256Digest>,
     L: Elector<P::Scheme>,
 {
@@ -176,7 +176,7 @@ pub fn check_history<E, S, L>(
     handoff: Handoff<()>,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -229,7 +229,7 @@ pub fn check_with_floor<P, E, L>(
     anchor: Option<&FloorAnchor>,
 ) where
     P: Simplex,
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     P::Scheme: Scheme<Sha256Digest>,
     L: Elector<P::Scheme>,
 {
@@ -268,10 +268,14 @@ pub fn check_recorded_vote_invariants_with_floor<E, S, L>(
     observers: &[Reporter<E, S, L, Sha256Digest>],
     anchor: Option<&FloorAnchor>,
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     let mut reporters = summaries(recorders);
     reporters.extend(observers.iter().cloned());
     check_vote_invariants_with_byzantine_from(
@@ -1201,10 +1205,14 @@ pub fn check_recorded_vote_invariants<E, S, L>(
     handoff: Handoff<()>,
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     check_vote_invariants(
         faults,
         elector,
@@ -1236,7 +1244,7 @@ pub fn check_recorded_vote_invariants_with_byzantine<E, S, L>(
     handoff: Handoff<()>,
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -1271,10 +1279,14 @@ pub fn check_recorded_vote_invariants_with_observers<E, S, L>(
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
     observers: &[Reporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     let mut reporters = summaries(recorders);
     reporters.extend(observers.iter().cloned());
     check_vote_invariants_with_byzantine(
@@ -1305,10 +1317,14 @@ pub fn check_recorded_vote_invariants_with_corrupted<E, S, L>(
     handoff: Handoff<()>,
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     check_vote_invariants_with_byzantine(
         byzantine,
         elector,
@@ -1667,6 +1683,109 @@ pub const HONEST_BLOCK: &str = "HONEST-BLOCK violated";
 /// The start of the failure message of [`check_engines_running`].
 pub const ENGINE_RETURNED: &str = "ENGINE-RETURNED violated";
 
+/// A fault a negative control of a runner's checks plants into the recording
+/// reporters a check is given ([`plant`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plant {
+    /// [`returned_engines`] counts the engine of its last reporter as returned.
+    EngineReturned,
+    /// [`check_no_invalid_certificates`] first has its last reporter count one
+    /// invalid certificate, as [`install_certificate_probe`] plants it.
+    InvalidCertificate,
+    /// The vote checks over recording reporters
+    /// (`check_recorded_vote_invariants` and its forms) first have their last
+    /// reporter report a notarize vote its own participant signed for a view it
+    /// never entered ([`plant_vote_without_entry`]).
+    VoteWithoutEntry,
+    /// The history checks of one log at a time ([`check_history`] and the forms
+    /// of [`check`] over recording reporters) first plant the vote of
+    /// [`Plant::VoteWithoutEntry`] in their last reporter.
+    HistoryVoteWithoutEntry,
+    /// The state-bound checks of the drivers first log, in the audit history of
+    /// their last engine, the vote of [`Plant::VoteWithoutEntry`] with another
+    /// participant as its signer: a peer vote beyond any admission bound.
+    PeerVoteBeyondAdmission,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANT: std::cell::Cell<Option<(Plant, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Removes an unspent plant of [`plant`] when dropped.
+#[cfg(test)]
+pub(crate) struct PlantGuard(());
+
+#[cfg(test)]
+impl Drop for PlantGuard {
+    fn drop(&mut self) {
+        PLANT.set(None);
+    }
+}
+
+/// Plants `fault` on this thread in the call of its check numbered `skip`,
+/// counted from 0 among the calls that follow; that call spends it. The guard
+/// removes the plant if no call spent it.
+#[cfg(test)]
+pub(crate) fn plant(fault: Plant, skip: usize) -> PlantGuard {
+    PLANT.set(Some((fault, skip)));
+    PlantGuard(())
+}
+
+/// Whether the current call of the check of `fault` spends the plant.
+#[cfg(test)]
+pub(crate) fn planted(fault: Plant) -> bool {
+    match PLANT.get() {
+        Some((armed, 0)) if armed == fault => {
+            PLANT.set(None);
+            true
+        }
+        Some((armed, skip)) if armed == fault => {
+            PLANT.set(Some((armed, skip - 1)));
+            false
+        }
+        _ => false,
+    }
+}
+
+/// A notarize vote, signed by the participant of `reporter`, for view 1,000,000 of
+/// [`commonware_consensus_fuzz_core::EPOCH`] on parent 999,999, a view no run
+/// enters.
+#[cfg(test)]
+pub(crate) fn unentered_notarize<E, S, L>(
+    reporter: &RecordingReporter<E, S, L, Sha256Digest>,
+) -> Notarize<S, Sha256Digest>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let view = 1_000_000;
+    let proposal = Proposal::new(
+        Round::new(
+            Epoch::new(commonware_consensus_fuzz_core::EPOCH),
+            View::new(view),
+        ),
+        View::new(view - 1),
+        Sha256Digest::from([0x5e; 32]),
+    );
+    Notarize::sign(reporter.scheme(), proposal).expect("an honest engine signs")
+}
+
+/// Has the last of `reporters` report [`unentered_notarize`].
+#[cfg(test)]
+fn plant_vote_without_entry<E, S, L>(reporters: &[RecordingReporter<E, S, L, Sha256Digest>])
+where
+    E: CryptoRng + Send + Sync + 'static,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let mut reporter = reporters.last().expect("a plant needs a reporter").clone();
+    let vote = unentered_notarize(&reporter);
+    reporter.report(Activity::Notarize(vote));
+}
+
 /// Invariant: honest_engines_run_to_the_end
 /// The engine of a correct participant runs until the run stops it. It returns
 /// on its own only when one of its actors stops, and nothing a correct run does
@@ -1694,6 +1813,15 @@ where
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::EngineReturned) {
+        return reporters
+            .iter()
+            .enumerate()
+            .filter(|(index, reporter)| *index + 1 == reporters.len() || reporter.engine_returned())
+            .map(|(_, reporter)| usize::from(reporter.me().expect("an honest engine signs")))
+            .collect();
+    }
     reporters
         .iter()
         .filter(|reporter| reporter.engine_returned())
@@ -2396,6 +2524,8 @@ pub fn check_no_invalid_certificates<E, S, L>(
                 .as_mut()
                 .is_some_and(|probe| probe.plant && !std::mem::replace(&mut probe.planted, true))
         });
+        #[cfg(test)]
+        let plant = planted(Plant::InvalidCertificate) || plant;
         if plant {
             plant_invalid_certificate(last);
         }
@@ -3265,7 +3395,7 @@ fn check_fuzz_invariants<E, S, L>(
     term_length: TermLength,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -3283,7 +3413,7 @@ fn check_fuzz_invariants_at<E, S, L>(
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
     stops: &[Vec<usize>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -3302,7 +3432,7 @@ fn check_fuzz_invariants_at_from<E, S, L>(
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
     stops: &[Vec<usize>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -3313,6 +3443,10 @@ fn check_fuzz_invariants_at_from<E, S, L>(
     type CertifyEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, Sha256Digest), usize>>;
     type AcceptanceEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, View, Sha256Digest), usize>>;
 
+    #[cfg(test)]
+    if planted(Plant::HistoryVoteWithoutEntry) {
+        plant_vote_without_entry(reporters);
+    }
     let correct_observers: HashSet<Vec<u8>> = reporters
         .iter()
         .map(|reporter| reporter.audit().observer().as_ref().to_vec())

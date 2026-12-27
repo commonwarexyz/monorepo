@@ -2662,6 +2662,18 @@ fn check_state_bounds<P, EC>(
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
 {
+    #[cfg(test)]
+    if invariants::planted(invariants::Plant::PeerVoteBeyondAdmission)
+        && let Some((_, recorder)) = engines.last()
+    {
+        let mut vote = invariants::unentered_notarize(recorder);
+        vote.attestation.signer =
+            Participant::new((vote.attestation.signer.get() + 1) % configuration.n);
+        recorder.audit().record(simplex_audit::Event::Activity {
+            valid: true,
+            activity: commonware_consensus::simplex::types::Activity::Notarize(vote),
+        });
+    }
     let metrics = context.encode();
     for (node, recorder) in engines {
         let me = recorder.me().expect("an honest engine signs");
@@ -4133,9 +4145,6 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
     /// Reading the metrics is an auditor event, so this runs after the shared Twins
     /// driver has returned and not inside `check_invariants`.
     fn check_state_bounds(&self, context: &deterministic::Context) {
-        if !matches!(self.role, TwinsRole::Mutator) {
-            return;
-        }
         check_state_bounds::<P, _>(
             context,
             self.input.configuration,
@@ -4967,21 +4976,19 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         topology: &TwinsTopology<P, Self::Case>,
     ) {
         let config = self.input.configuration;
-        if matches!(self.role, TwinsRole::Mutator) {
-            self.whole_run = state.reporters[state.honest_start..]
-                .iter()
-                .map(TwinsReporter::activities)
-                .filter_map(|recorder| {
-                    let index = usize::from(recorder.me().expect("an honest engine signs"));
-                    let crashed = state
-                        .taps
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|tap| tap.was_crashed());
-                    (!crashed).then(|| (state_bounds::Node::index(index), recorder))
-                })
-                .collect();
-        }
+        self.whole_run = state.reporters[state.honest_start..]
+            .iter()
+            .map(TwinsReporter::activities)
+            .filter_map(|recorder| {
+                let index = usize::from(recorder.me().expect("an honest engine signs"));
+                let crashed = state
+                    .taps
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|tap| tap.was_crashed());
+                (!crashed).then(|| (state_bounds::Node::index(index), recorder))
+            })
+            .collect();
         if !config.is_valid() {
             return;
         }
@@ -6320,7 +6327,7 @@ mod tests {
 
     const PROPERTY_TEST_CONTAINERS: u64 = 30;
     const TERM_LENGTH_BOUNDARIES: [TermLength; 2] = [TermLength::ONE, TermLength::new(NZU32!(5))];
-    const SEED: u64 = 0;
+    pub(crate) const SEED: u64 = 0;
 
     /// The deadline must outlast the costliest workload the sampler can draw.
     /// A twins campaign under stable leaders was measured at ~12s of simulated
@@ -10960,7 +10967,7 @@ mod tests {
         run::<simplex::SimplexCertificateMock>(oracle_control_input(), false, false, false, None);
     }
 
-    fn test_input(seed: u64, containers: u64, term_length: TermLength) -> FuzzInput {
+    pub(crate) fn test_input(seed: u64, containers: u64, term_length: TermLength) -> FuzzInput {
         FuzzInput {
             tape: Vec::new(),
             raw_bytes: seed.to_be_bytes().to_vec(),
@@ -11423,6 +11430,62 @@ mod tests {
                     AdversaryRole::Honest,
                 ))
             });
+        }
+    }
+
+    /// Negative controls of the checks the ByzzFuzz and TwinsCampaign runners
+    /// make: each plants one fault in the call of the check it names.
+    mod runner_oracles {
+        use super::*;
+        use crate::invariants::{ENGINE_RETURNED, Plant, plant};
+
+        fn input() -> FuzzInput {
+            test_input(SEED, 3, TermLength::ONE)
+        }
+
+        fn byzzfuzz_with(fault: Plant) -> String {
+            let _plant = plant(fault, 0);
+            catch_panic(|| fuzz::<SimplexCertificateMock, Byzzfuzz, CodeCoverage>(input()))
+        }
+
+        #[test]
+        fn byzzfuzz_checks_that_engines_run() {
+            let message = byzzfuzz_with(Plant::EngineReturned);
+            assert!(message.contains(ENGINE_RETURNED), "{message}");
+        }
+
+        #[test]
+        fn byzzfuzz_checks_certificates() {
+            let message = byzzfuzz_with(Plant::InvalidCertificate);
+            assert!(
+                message.contains("counted 1 invalid certificates"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn byzzfuzz_checks_histories() {
+            let message = byzzfuzz_with(Plant::HistoryVoteWithoutEntry);
+            assert!(
+                message.contains("local notarize without entry evidence for view 1000000"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn byzzfuzz_checks_state_bounds() {
+            let message = byzzfuzz_with(Plant::PeerVoteBeyondAdmission);
+            assert!(message.starts_with("C6-I1:"), "{message}");
+        }
+
+        #[test]
+        fn twins_campaign_checks_state_bounds() {
+            let _plant = plant(Plant::PeerVoteBeyondAdmission, 0);
+            let message =
+                catch_panic(
+                    || fuzz::<SimplexCertificateMock, TwinsCampaign, CodeCoverage>(input()),
+                );
+            assert!(message.starts_with("C6-I1:"), "{message}");
         }
     }
 }
