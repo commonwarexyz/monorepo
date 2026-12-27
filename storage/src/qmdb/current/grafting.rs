@@ -61,6 +61,7 @@
 //! The grafted tree is incrementally maintained when grafted leaves change.
 
 use crate::{
+    hash_batch::HashBatch,
     merkle::{
         self, Family, Graftable, Location, Position, Readable, hasher::Hasher as HasherTrait,
         storage::Storage as StorageTrait,
@@ -99,6 +100,13 @@ pub fn graftable_chunks<F: Graftable>(ops_leaves: u64, grafting_height: u32) -> 
     (ops_leaves - birth_chunk_0) / chunk_size + 1
 }
 
+// Compare a block at a time without materializing a zero bitmap the size of the chunk.
+#[inline]
+fn chunk_is_active(chunk: &[u8]) -> bool {
+    let (blocks, tail) = chunk.as_chunks::<32>();
+    blocks.iter().any(|b| *b != [0; 32]) || tail.iter().any(|&b| b != 0)
+}
+
 /// Returns the grafted leaf digest for a bitmap `chunk` and the root of the ops subtree it covers.
 fn grafted_leaf_digest<H: Hasher>(
     chunk: &(impl AsRef<[u8]> + ?Sized),
@@ -108,10 +116,10 @@ fn grafted_leaf_digest<H: Hasher>(
 
     // An all-zero chunk grafts to the ops subtree root itself (the zero-chunk identity). Any other
     // chunk grafts to `hash(chunk || ops_subtree_root)`.
-    if chunk.iter().all(|&b| b == 0) {
-        ops_subtree_root
-    } else {
+    if chunk_is_active(chunk) {
         H::hash(&[chunk, ops_subtree_root.as_ref()])
+    } else {
+        ops_subtree_root
     }
 }
 
@@ -120,12 +128,99 @@ pub(super) fn grafted_leaf_digests<H: Hasher, S: Strategy, const N: usize>(
     strategy: &S,
     inputs: Vec<(usize, H::Digest, [u8; N])>,
 ) -> Vec<(usize, H::Digest)> {
-    strategy.map_collect_vec(inputs, |(chunk_idx, chunk_ops_digest, chunk)| {
-        (
-            chunk_idx,
-            grafted_leaf_digest::<H>(&chunk, chunk_ops_digest),
+    // Charge for the bitmap and its root. A zero chunk skips the hash after inspection.
+    let bytes = N.saturating_add(H::Digest::EMPTY.as_ref().len());
+
+    // A direct pair needs no packed buffer. Keep zero chunks out of both inputs.
+    let Some(plan) = HashBatch::new::<H>(N, inputs.len()) else {
+        let hash = |batch: &[(usize, H::Digest, [u8; N])], out: &mut [(usize, H::Digest)]| {
+            let mut pending: Option<usize> = None;
+            for (i, (index, root, chunk)) in batch.iter().enumerate() {
+                out[i] = (*index, *root);
+                if !chunk_is_active(chunk) {
+                    continue;
+                }
+                let Some(j) = pending.take() else {
+                    pending = Some(i);
+                    continue;
+                };
+                let (_, a, left) = &batch[j];
+                (out[j].1, out[i].1) =
+                    H::hash_pair(&[left, a.as_ref()], &[chunk, root.as_ref()], strategy);
+            }
+            if let Some(i) = pending {
+                let (_, root, chunk) = &batch[i];
+                out[i].1 = H::hash(&[chunk, root.as_ref()]);
+            }
+        };
+
+        // Let each range write its part of the result without a second copy.
+        return strategy.run_batches(
+            inputs.len(),
+            core::num::NonZeroUsize::MIN,
+            bytes,
+            |batches| {
+                let mut out = vec![(0, H::Digest::EMPTY); inputs.len()];
+                if batches.is_whole() {
+                    hash(&inputs, &mut out);
+                } else {
+                    batches.map_collect_vec(
+                        |ranges| {
+                            let inputs = inputs.as_slice();
+                            let mut remaining = out.as_mut_slice();
+                            ranges.into_iter().map(move |range| {
+                                let slots = remaining.split_off_mut(..range.len()).unwrap();
+                                (&inputs[range], slots)
+                            })
+                        },
+                        |(batch, slots)| hash(batch, slots),
+                    );
+                }
+                out
+            },
+        );
+    };
+
+    // Keep one output array per group so the strategy can collect directly into the result.
+    // Only active positions need a new digest.
+    //
+    //   chunk    A    0    B    C    0
+    //   active   0         2    3
+    //   output   hA   r1   hB   hC   r4
+    const GROUP: usize = 32;
+    let mut result = strategy
+        .map_init_collect_vec_with_multiplier(
+            inputs.chunks(GROUP),
+            bytes.saturating_mul(GROUP),
+            || (Vec::new(), [0usize; GROUP], [H::Digest::EMPTY; GROUP]),
+            |(scratch, active, hashes), batch| {
+                let mut out = [(0, H::Digest::EMPTY); GROUP];
+                let mut count = 0;
+                for (i, (index, root, chunk)) in batch.iter().enumerate() {
+                    out[i] = (*index, *root);
+                    if chunk_is_active(chunk) {
+                        active[count] = i;
+                        count += 1;
+                    }
+                }
+
+                // Hash the compact group and scatter each digest to its original slot.
+                let hashes = &mut hashes[..count];
+                plan.hash::<H, _>(strategy, scratch, hashes, |i, _| {
+                    let (_, root, chunk) = &batch[active[i]];
+                    (chunk, *root)
+                });
+                for (&i, &digest) in active.iter().zip(hashes.iter()) {
+                    out[i].1 = digest;
+                }
+                out
+            },
         )
-    })
+        .into_flattened();
+
+    // Only the last array can extend past the input.
+    result.truncate(inputs.len());
+    result
 }
 
 /// Return the number of root peaks whose covered leaves end on or before `inactivity_floor`, while
@@ -824,6 +919,75 @@ mod tests {
         check_grafted_node_batches::<mmr::Family, Hinted<40, 3, 128, 128>>(43, 43, 0);
     }
 
+    fn check_grafted_leaf_batches<const N: usize>() {
+        // Discontiguous chunk indices and a last-byte bit distinguish slots and zero chunks.
+        let inputs = (0..97)
+            .map(|i| {
+                let mut chunk = [0; N];
+                if i % 3 != 0 {
+                    chunk[N - 1] = i as u8;
+                }
+                (11 + 2 * i, Sha256::fill(i as u8), chunk)
+            })
+            .collect::<Vec<_>>();
+        let expected = inputs
+            .iter()
+            .map(|&(idx, root, chunk)| {
+                let digest = if chunk == [0; N] {
+                    root
+                } else {
+                    Sha256::hash(&[&chunk, root.as_ref()])
+                };
+                (idx, digest)
+            })
+            .collect::<Vec<_>>();
+
+        // The first three active chunks cannot pay for a four-slot buffer.
+        // A warm buffer can also serve three active chunks at the end.
+        //
+        //   inputs   active   slots   pairs   singles
+        //        5        3       0       1         1
+        //       14        9       8       0         1
+        //       16       10       8       1         0
+        //       17       11      11       0         0
+        for (n, slots, pairs) in [(5, 0, 1), (14, 8, 0), (16, 8, 1), (17, 11, 0)] {
+            HINTED_SLOTS.with(|s| s.set(0));
+            HINTED_PAIRS.with(|s| s.set(0));
+            assert_eq!(
+                grafted_leaf_digests::<Wide, _, N>(&Sequential, inputs[..n].to_vec()),
+                expected[..n]
+            );
+            assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), slots);
+            assert_eq!(HINTED_PAIRS.with(core::cell::Cell::get), pairs);
+        }
+
+        // A hasher without a layout must still receive pairs of active chunks.
+        HINTED_PAIRS.with(|s| s.set(0));
+        assert_eq!(
+            grafted_leaf_digests::<NoLayout, _, N>(&Sequential, inputs[..17].to_vec()),
+            expected[..17]
+        );
+        assert_eq!(HINTED_PAIRS.with(core::cell::Cell::get), 5);
+
+        // Check the order across groups and a partial final array on every schedule.
+        commonware_parallel::mocks::explore(|strategy| {
+            assert_eq!(
+                grafted_leaf_digests::<Wide, _, N>(strategy, inputs.clone()),
+                expected
+            );
+            assert_eq!(
+                grafted_leaf_digests::<NoLayout, _, N>(strategy, inputs.clone()),
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn test_grafted_leaf_batches() {
+        check_grafted_leaf_batches::<32>();
+        check_grafted_leaf_batches::<64>();
+    }
+
     async fn check_grafted_rebuild<F: Graftable, const N: usize>(pending: bool) {
         const CHUNKS: usize = 17;
         let ops_hasher = qmdb::hasher::<Sha256>();
@@ -844,6 +1008,8 @@ mod tests {
 
         // Rebuild from the complete bitmap. At this MMB size the last chunk is pending.
         let floor = merkle::Location::new(0);
+        let ops_root = ops.root(&ops_hasher, 0).unwrap();
+        HINTED_SLOTS.with(|slots| slots.set(0));
         let (grafted, _, witness) = super::super::db::rebuild_grafted_tree::<F, Wide, _, N>(
             &bitmap,
             Vec::new(),
@@ -853,6 +1019,15 @@ mod tests {
         )
         .await
         .unwrap();
+        let graftable = CHUNKS - usize::from(pending);
+        let active = bitmap_chunks[..graftable]
+            .iter()
+            .filter(|chunk| **chunk != [0; N])
+            .count();
+
+        // Leaves can account for at most one slot per active chunk.
+        assert!(HINTED_SLOTS.with(core::cell::Cell::get) > active);
+        HINTED_SLOTS.with(|slots| slots.set(0));
         let (unbatched, _, unbatched_witness) = super::super::db::rebuild_grafted_tree::<
             F,
             NoLayout,
@@ -863,8 +1038,12 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), 0);
         assert_eq!(witness.grafted_root, unbatched_witness.grafted_root);
-        let graftable = CHUNKS - usize::from(pending);
+        assert_eq!(
+            witness.root::<Sha256>(&ops_root),
+            unbatched_witness.root::<Sha256>(&ops_root)
+        );
         assert_eq!(*grafted.leaves(), graftable as u64);
         let pending_digest = pending.then(|| ops_hasher.digest(&bitmap_chunks[CHUNKS - 1]));
         assert_eq!(
@@ -897,8 +1076,8 @@ mod tests {
     #[test_traced]
     fn test_grafted_rebuild_batches() {
         deterministic::Runner::default().start(|_| async move {
-            check_grafted_rebuild::<mmr::Family, 8>(false).await;
-            check_grafted_rebuild::<mmb::Family, 16>(true).await;
+            check_grafted_rebuild::<mmr::Family, 32>(false).await;
+            check_grafted_rebuild::<mmb::Family, 64>(true).await;
         });
     }
 
