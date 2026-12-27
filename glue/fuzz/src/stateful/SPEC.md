@@ -891,7 +891,9 @@ byte 6.
      scan the draw hits, and its engine MUST stop within 1 s; it then restarts without faults.
    - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
      closed blobs flips, so recovery cannot take it for a torn tail. After a flip in the voter
-     journal the victim stays down for the rest of the run. After any other flip the victim
+     journal, the journal's replay MUST fail, or return the records it held before the flip in
+     their order, with every other section unchanged and the flipped section a prefix of what it
+     held; the victim stays down for the rest of the run. After any other flip the victim
      restarts, and a panic of any of its tasks is accepted from then to the end of the run; a
      victim that stops on one stays down. A victim down after a flip is outside R12's bound of
      one identity down at a time: the schedule's restarts of the other identities go on. On a run
@@ -1849,9 +1851,11 @@ reference implementation and may change without amending this document.
   victim's engine through a panic of one of its tasks; a failure the victim survives, a panic of
   any task outside the victim, a victim panic before any delivered failure and an end of any
   other engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
-  non-final page of a closed blob, so recovery may not truncate it. A victim whose voter journal
-  flipped is never restarted. The storage wrapper sits in every target's engine stack and does
-  nothing unless the run armed a plan on its thread.
+  non-final page of a closed blob, so recovery may not truncate it. After a flip in the voter
+  journal, the journal's replay MUST fail, or return the records it held before the flip in their
+  order, with every other section unchanged and the flipped section a prefix of what it held; the
+  victim stays down for the rest of the run. The storage wrapper sits in every target's engine
+  stack and does nothing unless the run armed a plan on its thread.
 - **Whole-runtime crashes.** In the whole-cluster torn-crash target the runtime crash replaces
   R12's bound of one identity down at a time. A crash plan MUST be armed before its runtime's
   engines start, and no context, task handle, channel, or waker of a crashed runtime may reach the
