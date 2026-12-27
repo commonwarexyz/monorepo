@@ -191,6 +191,9 @@ type MerkleizeResult<F, H, U, const N: usize, S> =
     Result<Arc<MerkleizedBatch<F, H, U, N, S>>, Error<F>>;
 
 #[commonware_macros::stability(ALPHA)]
+type ProposalResult<F, H, U, const N: usize, S> = Result<Proposal<F, H, U, N, S>, Error<F>>;
+
+#[commonware_macros::stability(ALPHA)]
 type VariableDb<F, E, I, H, U, const N: usize, S> =
     super::db::Db<F, E, variable::Journal<E, Operation<F, U>>, I, H, U, N, S>;
 
@@ -729,7 +732,7 @@ where
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
         db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
-    ) -> Result<Proposal<F, H, update::Ordered<K, V>, N, S>, Error<F>>
+    ) -> ProposalResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         I: crate::index::Ordered<Value = Location<F>> + 'static,
@@ -896,7 +899,7 @@ where
     pub async fn merkleize_prepared<E, I>(
         self,
         db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
-    ) -> Result<Proposal<F, H, update::Ordered<K, V>, N, S>, Error<F>>
+    ) -> ProposalResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         I: crate::index::Ordered<Value = Location<F>> + 'static,
