@@ -9490,11 +9490,10 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
                     transpose_16x16(simd, rows)
                 } else {
                     let rows = core::array::from_fn(|i| {
-                        if let Some(input) = group.get(i) {
-                            simd.u8_as_u32(simd.u8_load_partial(&input[boff..boff + blen]))
-                        } else {
-                            zero
-                        }
+                        let Some(input) = group.get(i) else {
+                            return zero;
+                        };
+                        simd.u8_as_u32(simd.u8_load_partial(&input[boff..boff + blen]))
                     });
                     transpose_16x16(simd, rows)
                 };
