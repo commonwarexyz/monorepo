@@ -752,7 +752,9 @@ fn blame_public_trace_surface() {
     assert_eq!(trace.clone(), trace);
     assert!(format!("{trace:?}").contains("guesses: 17"));
 
-    let mut outcome = outcomes(Attack::Correct)[0].clone();
+    let scenario = &fixed_scenarios()[attack_position(Attack::Correct) * RUNS_PER_ATTACK];
+    let mut outcome = run(scenario);
+    assert_clean_outcome(scenario, &outcome);
     assert_ne!(outcome.trace, trace);
     outcome.trace = trace;
     outcome.calls.push(Call {

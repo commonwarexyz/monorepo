@@ -238,6 +238,13 @@ fn fixed_outcomes() -> &'static [evidence::Outcome] {
     OUTCOMES.get_or_init(|| evidence::fixed_corpus().iter().map(evidence::run).collect())
 }
 
+/// The outcome of the first fixed input alone. Under nextest each test runs in
+/// its own process, so a test that reads only this outcome runs only its input
+/// instead of the whole corpus behind [`fixed_outcomes`].
+fn first_fixed_outcome() -> evidence::Outcome {
+    evidence::run(&evidence::fixed_corpus()[0])
+}
+
 fn default_outcomes() -> &'static [evidence::Outcome] {
     static OUTCOMES: OnceLock<Vec<evidence::Outcome>> = OnceLock::new();
     OUTCOMES.get_or_init(|| {
@@ -603,7 +610,7 @@ fn evidence_at_014_report_keeps_kind_node_late_and_reason_dimensions() {
 
 #[test]
 fn evidence_at_007_observation_wiring_and_measurement_point() {
-    let outcome = &fixed_outcomes()[0];
+    let outcome = &first_fixed_outcome();
     assert_eq!(outcome.nodes.len(), 3);
     assert_eq!(outcome.measured_at - outcome.finalized_at, evidence::SETTLE);
     for node in &outcome.nodes {
@@ -1086,7 +1093,7 @@ fn assert_planted_failure(plant: Plant, prefix: &str, fragments: &[&str]) {
 
 #[test]
 fn evidence_at_033_drop_conflicting_notarize_fires_i1() {
-    assert!(fixed_outcomes()[0].report.at(PairKind::K1, 1) > 0);
+    assert!(first_fixed_outcome().report.at(PairKind::K1, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
@@ -1099,7 +1106,7 @@ fn evidence_at_033_drop_conflicting_notarize_fires_i1() {
 
 #[test]
 fn evidence_at_034_drop_conflicting_finalize_fires_i1() {
-    assert!(fixed_outcomes()[0].report.at(PairKind::K2, 1) > 0);
+    assert!(first_fixed_outcome().report.at(PairKind::K2, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
@@ -1112,11 +1119,8 @@ fn evidence_at_034_drop_conflicting_finalize_fires_i1() {
 
 #[test]
 fn evidence_at_035_drop_nullify_finalize_fires_i1() {
-    assert!(
-        fixed_outcomes()[0].report.at(PairKind::K3, 1)
-            + fixed_outcomes()[0].report.at(PairKind::K4, 1)
-            > 0
-    );
+    let outcome = first_fixed_outcome();
+    assert!(outcome.report.at(PairKind::K3, 1) + outcome.report.at(PairKind::K4, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
