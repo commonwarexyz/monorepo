@@ -704,6 +704,31 @@ cargo run --release -p commonware-glue-fuzz --example glue_seed_gen -- \
   chosen to reach empty and populated accounts and the `Verify`, `Build` and `Bulk` blocks.
   `glue/fuzz/src/transfers.rs` holds that harness; its fuzz target only wraps `transfers::fuzz`.
 
+### 5.5 Unsanitized runner — `glue/fuzz/examples/glue_minifuzz.rs`
+
+`glue/fuzz/examples/glue_minifuzz.rs` searches one target of the §5.4 registry (`TARGETS`) without
+sanitizers through `commonware_consensus_fuzz_core::minifuzz`, which runs
+`commonware_invariants::minifuzz` over the target's library entry. It builds only with the feature
+`minifuzz`, which enables `stateful-all` and the `minifuzz` feature of
+`commonware-consensus-fuzz-core`. No fuzz target enables `minifuzz`, so R16 holds for every target.
+
+```text
+RUSTFLAGS="--cfg commonware_stability_WIP -C debug-assertions=yes" \
+    cargo build --release -p commonware-glue-fuzz --example glue_minifuzz \
+    --features stateful-all,minifuzz
+glue_minifuzz --list-targets [--all-targets]
+glue_minifuzz --target <name> [--budget <secs>] [--limit <N>] [--min-iterations <N>]
+    [--seed <u64>] [--partition <k>/<total>] [--reproduce <hex-branch>]
+    [--replay-file <path>] [--crash-out <path>] [--report-json <path>]
+```
+
+- The command line, the exit codes and the JSON report are those of the Simplex and Marshal
+  runners, which the module documentation of `commonware_consensus_fuzz_core::minifuzz` defines.
+- `--list-targets` prints the targets of `TARGETS` that add no coverage feedback and run no real
+  cryptography; `--target` takes any target of `TARGETS`.
+- Each input runs through the target's library entry under the deterministic runtime (R14), so the
+  crash file of a failure replays through `--replay-file` and `cargo fuzz run`.
+
 ## 6. Adversary model (normative)
 
 Each target has a confined fault model. A1–A4 define the Twins adversary: one compromised identity
