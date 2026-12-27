@@ -3390,7 +3390,8 @@ mod tests {
     /// 0 and 1 of the voter journal [`JOURNAL`], opened as the engine opens
     /// it, and syncs them.
     async fn write_journal(context: &deterministic::Context, scheme: &Scheme) {
-        let mut recovery = open_journal::<Digest>(&context.child("writer"), scheme, JOURNAL)
+        let writer = context.child("writer");
+        let mut recovery = open_journal::<Digest>(&writer, scheme, JOURNAL)
             .await
             .expect("a new journal opens");
         while recovery.next().await.is_some() {}
