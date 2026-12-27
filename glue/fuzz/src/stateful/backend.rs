@@ -1467,6 +1467,24 @@ fn compact_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     ]
 }
 
+/// The partition of the blobs of the operation log of the adapter `B` under
+/// `prefix`: the fixed log's blobs of a standard adapter, the witness
+/// journal's data of a compact adapter, which keeps it in place of a log.
+#[cfg(test)]
+pub(super) fn operation_log_partition<B: Backend>(prefix: &str) -> String {
+    let partitions: Vec<String> = B::partitions(prefix, super::QMDB_PAGE_SIZE)
+        .into_iter()
+        .map(|partition| partition.name)
+        .collect();
+    [
+        format!("{}-blobs", log_partition(prefix)),
+        format!("{}_data", witness_partition(prefix)),
+    ]
+    .into_iter()
+    .find(|partition| partitions.contains(partition))
+    .expect("an adapter keeps an operation log or a witness journal")
+}
+
 /// The grafted metadata partition of the `current` adapter.
 fn grafted_partition(prefix: &str) -> String {
     format!("{prefix}-qmdb-grafted-metadata")
@@ -2094,7 +2112,9 @@ mod keyless_backend {
 ))]
 mod tests {
     use super::*;
-    use crate::stateful::{PAGE_CACHE_SIZE, QMDB_PAGE_SIZE, storage_io, yielding_sync};
+    use crate::stateful::{
+        PAGE_CACHE_SIZE, PAGE_SIZE, QMDB_PAGE_SIZE, stack, storage_io, yielding_sync,
+    };
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_cryptography::Digest as _;
     use commonware_glue::stateful::db::DatabaseSet;
@@ -3008,6 +3028,58 @@ mod tests {
                 );
                 assert_eq!(root_of::<B>(&reopened).await, root, "{}", B::NAME);
                 assert_eq!(sweep_of::<B>(&reopened, HEIGHTS).await, fold, "{}", B::NAME);
+            }
+            check::<Any>(&context).await;
+            check::<Current>(&context).await;
+            check::<ImmutableStandard>(&context).await;
+            check::<ImmutableCompact>(&context).await;
+            check::<KeylessStandard>(&context).await;
+            check::<KeylessCompact>(&context).await;
+        });
+    }
+
+    /// For every adapter, the live flip selector over an engine's partitions
+    /// and page sizes ([`stack::partitions`]) offers at least one closed blob
+    /// of the adapter's operation log of two or more physical pages of
+    /// [`QMDB_PAGE_SIZE`]. Under [`PAGE_SIZE`], it offers none.
+    #[test]
+    fn every_adapter_offers_an_operation_log_blob_to_a_flip() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) {
+                let mut databases = fresh::<B>(context, "eligible").await;
+                for height in 1..=3 {
+                    databases = apply_height::<B>(databases, height).await;
+                }
+                let (databases, _, barrier) = databases.finalize().await;
+                assert!(barrier.durable().await, "{}", B::NAME);
+                drop(databases);
+                let prefix = format!("eligible-{}", B::NAME);
+                let log = operation_log_partition::<B>(&prefix);
+                let physical = storage_io::physical_page_size(QMDB_PAGE_SIZE);
+                let partitions = stack::partitions::<B>(&prefix);
+                let candidates = storage_io::flip_candidates(context, &partitions).await;
+                assert!(
+                    candidates.iter().any(|candidate| candidate.partition == log
+                        && candidate.physical == physical
+                        && candidate.len >= 2 * physical),
+                    "{}: {candidates:?}",
+                    B::NAME
+                );
+                let engine_sized: Vec<_> = partitions
+                    .into_iter()
+                    .map(|partition| storage_io::Partition {
+                        page_size: partition.page_size.map(|_| PAGE_SIZE),
+                        ..partition
+                    })
+                    .collect();
+                let candidates = storage_io::flip_candidates(context, &engine_sized).await;
+                assert!(
+                    candidates
+                        .iter()
+                        .all(|candidate| candidate.partition != log),
+                    "{}: {candidates:?}",
+                    B::NAME
+                );
             }
             check::<Any>(&context).await;
             check::<Current>(&context).await;

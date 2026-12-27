@@ -71,7 +71,8 @@ pub(super) fn run_with_plan(input: StatefulDbRestartsFuzzInput, plan: StorageIoP
 mod tests {
     use super::*;
     use crate::stateful::{
-        NUM_IDENTITIES,
+        NUM_IDENTITIES, QMDB_PAGE_SIZE,
+        backend::{Backend, operation_log_partition},
         input::PruneControls,
         knobs,
         liveness::LivenessOutcome,
@@ -477,6 +478,56 @@ mod tests {
             let (report, summary) = planned(unpruned, storage(6, 0, 2));
             println!("{report} {summary:?}");
             assert!(report.measured(), "{report}");
+        }
+    }
+
+    /// The partition of the operation log of the victim's database.
+    fn operation_log(database: DatabaseKind) -> String {
+        fn of<B: Backend>() -> String {
+            operation_log_partition::<B>("engine-2")
+        }
+        match database {
+            DatabaseKind::Any => of::<Any>(),
+            DatabaseKind::Current => of::<Current>(),
+            DatabaseKind::ImmutableStandard => of::<ImmutableStandard>(),
+            DatabaseKind::ImmutableCompact => of::<ImmutableCompact>(),
+            DatabaseKind::KeylessStandard => of::<KeylessStandard>(),
+            DatabaseKind::KeylessCompact => of::<KeylessCompact>(),
+        }
+    }
+
+    /// A flip confined to the victim's operation log, at the last of three
+    /// restarts of an unpruned run, on every backend: it lands in a non-final
+    /// page of [`QMDB_PAGE_SIZE`] of a closed blob of the log, the victim
+    /// restarts on it, and the run passes every check: the victim stops on
+    /// the flipped page and stays down, or runs on with records the checks of
+    /// every node accept, and the other three nodes are held to I16.
+    #[test]
+    fn a_flip_in_the_operation_log_restarts_the_victim_on_every_backend() {
+        let physical = storage_io::physical_page_size(QMDB_PAGE_SIZE);
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let log = operation_log(database);
+            let _confined = seams::confine(Box::leak(log.clone().into_boxed_str()));
+            let unpruned = StatefulDbRestartsFuzzInput {
+                prune: None,
+                ..input(database, 6, 1, 3, index as u8)
+            };
+            let (report, summary) = planned(unpruned, storage(6, 0, 2));
+            println!("{report} {summary:?}");
+            let flip = summary
+                .flipped
+                .expect("the operation log has a blob of two pages");
+            assert_eq!(flip.partition, log, "{database:?}");
+            assert_eq!(flip.len % physical, 0, "{database:?}: {flip:?}");
+            assert!(
+                flip.offset < (flip.len - 1) / physical * physical,
+                "{database:?}: {flip:?}"
+            );
+            assert!(report.measured(), "{report}");
+            assert!(
+                matches!(report.liveness, LivenessOutcome::Checked { watched: 3, .. }),
+                "{report}"
+            );
         }
     }
 

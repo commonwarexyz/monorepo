@@ -1173,6 +1173,10 @@ pub(crate) async fn flip_candidates(
         let Some(page_size) = partition.page_size else {
             continue;
         };
+        #[cfg(test)]
+        if !seams::may_flip(&partition.name) {
+            continue;
+        }
         let physical = physical_page_size(page_size);
         let names = match context.scan(&partition.name).await {
             Ok(names) => names,
@@ -2324,8 +2328,8 @@ pub(crate) mod seams {
         plant(Plant::FailResolver)
     }
 
-    /// Confines the failures of the runs on this thread to partitions that
-    /// contain `infix` until the returned guard drops.
+    /// Confines the failures and the flips of the runs on this thread to
+    /// partitions that contain `infix` until the returned guard drops.
     #[must_use = "the confinement lasts until the guard drops"]
     pub(crate) fn confine(infix: &'static str) -> Confined {
         Confined {
@@ -2342,6 +2346,11 @@ pub(crate) mod seams {
         fn drop(&mut self) {
             CONFINED.set(self.previous);
         }
+    }
+
+    /// Whether a blob of `partition` may flip under the planted seams.
+    pub(super) fn may_flip(partition: &str) -> bool {
+        CONFINED.get().is_none_or(|infix| partition.contains(infix))
     }
 
     /// Whether a failure of `partition` may be drawn under the planted seams.
