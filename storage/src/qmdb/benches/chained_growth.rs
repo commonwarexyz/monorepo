@@ -305,7 +305,7 @@ fn bench_applied_parent(c: &mut Criterion) {
         for &variant in &CURRENT_VARIANTS {
             c.bench_function(
                 &format!(
-                    "{}::applied_parent/variant={} overlap={overlap} batches={batches}",
+                    "{}::applied_parent/variant={} overlap={overlap}",
                     module_path!(),
                     variant.name()
                 ),
