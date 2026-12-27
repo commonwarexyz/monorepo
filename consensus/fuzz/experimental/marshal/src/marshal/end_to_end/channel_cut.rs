@@ -205,7 +205,8 @@ pub(crate) fn hides_every_broadcast() -> bool {
 /// cut of the broadcast to every node ([`hides_every_broadcast`]). A
 /// safety-only run promises no progress, so it can end before any honest
 /// leader's block reaches another node. The sample keeps the guard against a
-/// renamed counter or a wrong node filter; drops are checked either way.
+/// renamed counter or a wrong node filter; drops are checked with either
+/// sample whenever the check runs; a run whose congestion bursts skips it.
 ///
 /// [`check_ingress_at_end`]: super::runner::check_ingress_at_end
 pub(crate) fn end_sample(liveness: Liveness) -> Sample {
