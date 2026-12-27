@@ -41,12 +41,12 @@
 //! assert!(proof.verify_element_inclusion::<Sha256>(1, &digests[1], &root).is_ok());
 //! ```
 
+use crate::hash_batch::HashBatch;
 use alloc::{
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-use batch::Batch;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, FixedSize, Read, ReadExt, ReadRangeExt, Write, util::max_items_size,
@@ -126,8 +126,8 @@ impl<H: Hasher> Builder<H> {
         assert!(u32::try_from(leaves.len()).is_ok(), "too many leaves");
 
         // Reuse the input allocation for the position-bound leaves.
-        if let Some(batch) = Batch::new::<H>(u32::SIZE, leaves.len()) {
-            batch.hash::<H, _>(&mut Vec::new(), &mut leaves, |i, leaf| {
+        if let Some(batch) = HashBatch::new::<H>(u32::SIZE, leaves.len()) {
+            batch.hash::<H, _>(&Sequential, &mut Vec::new(), &mut leaves, |i, leaf| {
                 ((i as u32).to_be_bytes(), leaf)
             });
         } else {
@@ -150,7 +150,7 @@ impl<H: Hasher> Builder<H> {
         let mut current = self.leaves;
         let mut next = Vec::new();
         let mut scratch = Vec::new();
-        let groups = Batch::parents::<H>(current.len());
+        let groups = batch::parent_batch::<H>(current.len());
         while current.len() > 2 {
             next.clear();
             next.reserve_exact(current.len().div_ceil(2));
