@@ -528,10 +528,10 @@ fn load_u32x4_msg<S: Simd>(simd: S, block: &[u8; 64]) -> [S::U32x4; 4] {
     ]
 }
 
-/// Compresses two independent 64-byte blocks as interleaved 128-bit row-wise NEON streams.
+/// Compresses two independent 64-byte blocks as interleaved 128-bit rows.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compress_2_interleaved_u32x4_neon<S: Neon>(
+pub(crate) fn compress_2_interleaved_u32x4<S: Simd>(
     simd: S,
     cva0: S::U32x4,
     cva1: S::U32x4,
@@ -957,6 +957,92 @@ pub(crate) struct HashSingleChunkBlocksRootOp<'a> {
 #[inline(always)]
 fn keep_rolled(count: usize) -> usize {
     core::hint::black_box(count).max(1)
+}
+
+// Keep the first six rounds in a loop when a single stream remains.
+#[inline(always)]
+fn full_block<S: Simd>(
+    simd: S,
+    mut r0: S::U32x4,
+    mut r1: S::U32x4,
+    mut r2: S::U32x4,
+    block: &[u8; 64],
+    mut r3: S::U32x4,
+    six: usize,
+) -> (S::U32x4, S::U32x4) {
+    let mut words = load_u32x4_msg(simd, block);
+    for _ in 0..six {
+        round_u32x4_portable(simd, &mut r0, &mut r1, &mut r2, &mut r3, words);
+        permute_u32x4_msg(simd, &mut words);
+    }
+    round_u32x4_portable(simd, &mut r0, &mut r1, &mut r2, &mut r3, words);
+    (simd.u32x4_xor(r0, r2), simd.u32x4_xor(r1, r3))
+}
+
+/// Hashes a full chunk and a nonempty right child of at most half a chunk.
+///
+/// ```text
+/// left    [ paired blocks ][ remaining blocks ] --+
+///                                                 +-- parent
+/// right   [ paired blocks ] ----------------------+
+/// ```
+#[inline(always)]
+pub(super) fn two_chunks<S: Simd>(
+    simd: S,
+    key: &[u32; 8],
+    input: &[u8],
+    base: u64,
+    flags: u32,
+    root: bool,
+) -> [u8; 32] {
+    // Reserve the last right block even when it needs no padding.
+    let (left, right) = input.split_at(crate::CHUNK_LEN);
+    let left = left.as_chunks::<64>().0;
+    let end = (right.len() - 1) / 64;
+    let (blocks, tail) = right.split_at(64 * end);
+    let blocks = blocks.as_chunks::<64>().0;
+    let mut padded = [0; 64];
+    padded[..tail.len()].copy_from_slice(tail);
+
+    // Advance both chains until the right child finishes.
+    let iv = simd.u32x4_load(&IV);
+    let key0 = simd.u32x4_load(key);
+    let key1 = simd.u32x4_load(&key[4..]);
+    let (mut l0, mut l1, mut r0, mut r1) = (key0, key1, key0, key1);
+    let other = base + 1;
+    for i in 0..=end {
+        let common = flags | if i == 0 { CHUNK_START } else { 0 };
+        let (block, len, right_flags) = if i < end {
+            (&blocks[i], 64, common)
+        } else {
+            (&padded, tail.len() as u32, common | CHUNK_END)
+        };
+        let a = simd.u32x4_load(&[base as u32, (base >> 32) as u32, 64, common]);
+        let b = simd.u32x4_load(&[other as u32, (other >> 32) as u32, len, right_flags]);
+        (l0, l1, r0, r1) =
+            compress_2_interleaved_u32x4(simd, l0, l1, r0, r1, iv, a, b, &left[i], block);
+    }
+
+    // The left child always has at least eight blocks left.
+    let six = keep_rolled(6);
+    for (i, block) in left.iter().enumerate().skip(end + 1) {
+        let fl = flags | if i == left.len() - 1 { CHUNK_END } else { 0 };
+        let info = simd.u32x4_load(&[base as u32, (base >> 32) as u32, 64, fl]);
+        (l0, l1) = full_block(simd, l0, l1, iv, block, info, six);
+    }
+
+    // Merge the two chaining values at parent counter zero.
+    let mut pair = [0; 64];
+    simd.u32x4_store_le(l0, &mut pair);
+    simd.u32x4_store_le(l1, &mut pair[16..]);
+    simd.u32x4_store_le(r0, &mut pair[32..]);
+    simd.u32x4_store_le(r1, &mut pair[48..]);
+    let info = simd.u32x4_load(&[0, 0, 64, flags | PARENT | if root { ROOT } else { 0 }]);
+    let (a, b) = full_block(simd, key0, key1, iv, &pair, info, six);
+    let mut out = [0; 32];
+    simd.u32x4_store_le(a, &mut out);
+    simd.u32x4_store_le(b, &mut out[16..]);
+    out
 }
 
 impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {

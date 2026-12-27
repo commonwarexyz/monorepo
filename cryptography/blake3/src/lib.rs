@@ -376,10 +376,20 @@ commonware_macros::stability_scope!(ALPHA {
         // Borrow once per input so the length check and the kernel see the same bytes.
         let mut refs = [&[][..]; 64];
         for (batch, out) in inputs.chunks(refs.len()).zip(outputs.chunks_mut(refs.len())) {
-            for (slot, input) in refs.iter_mut().zip(batch) {
+            let views = &mut refs[..batch.len()];
+            for (slot, input) in views.iter_mut().zip(batch) {
                 *slot = input.as_ref();
             }
-            hash_slices(&refs[..batch.len()], out);
+
+            // The full-block kernel can recognize its own prefix while loading it.
+            if views.len() >= 2 * simd::MAX_LANES && views[0].len() == BLOCK_LEN {
+                let done = simd::hash_many_64_as_ref(views, out);
+                if done < views.len() {
+                    hash_slices(&views[done..], &mut out[done..]);
+                }
+            } else {
+                hash_slices(views, out);
+            }
         }
     }
 
@@ -1100,12 +1110,23 @@ commonware_macros::stability_scope!(ALPHA {
                 slices.extend((0..count).map(|i| &data[i..i + len]));
             }
 
-            // Each schedule gets fresh views of the same overlapping messages.
-            let blocks: [_; 65] = core::array::from_fn(|i| &data[i..i + BLOCK_LEN]);
+            // Cross a full group before a width change, an empty message or a tree.
+            let blocks: [_; 129] = core::array::from_fn(|i| &data[i..i + BLOCK_LEN]);
+            let mut mixed = blocks;
+            mixed[65] = &data[1..1 + 63];
+            mixed[66] = &data[..0];
+            mixed[78] = &data[7..7 + 3 * CHUNK_LEN + 1];
+            mixed[111] = &data[..4 * CHUNK_LEN];
+            let mut tail = blocks;
+            tail[128] = &data[..16 * CHUNK_LEN];
             let empty = [&data[..0]; 3];
-            for inputs in [
-                &empty[..], &blocks[..2], &blocks[..3], &blocks[..], &slices[..65], &slices[..],
-            ] {
+
+            // Each schedule gets fresh views of the same overlapping messages.
+            let counts = [2, 3, 6, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 129];
+            for inputs in counts.into_iter().map(|n| &blocks[..n]).chain([
+                &empty[..], &mixed[64..66], &mixed[..68], &mixed[..80], &mixed[..],
+                &tail[65..], &tail[..], &slices[..65], &slices[..],
+            ]) {
                 let messages = || {
                     inputs.iter().map(|&bytes| Message {
                         bytes,
@@ -1571,12 +1592,15 @@ commonware_macros::stability_scope!(ALPHA {
         fn subtree_non_zero_offset_matches_reference() {
             // Cover aligned offsets with both full and partial final chunks.
             for (offset_chunks, len) in [
-                (2u64, 2 * CHUNK_LEN),
+                (2u64, CHUNK_LEN + 1),
+                (2, 2 * CHUNK_LEN),
                 (4, 3 * CHUNK_LEN + 17),
                 (4, 4 * CHUNK_LEN),
                 (32, 32 * CHUNK_LEN),
                 (64, 48 * CHUNK_LEN + 99),
                 (256, 256 * CHUNK_LEN),
+                (1 << 32, CHUNK_LEN + CHUNK_LEN / 2),
+                (1 << 32, CHUNK_LEN + CHUNK_LEN / 2 + 1),
                 (1 << 32, 6 * CHUNK_LEN),
                 (1 << 32, 128 * CHUNK_LEN + 8),
             ] {
