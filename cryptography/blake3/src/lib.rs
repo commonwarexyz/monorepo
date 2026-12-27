@@ -373,24 +373,84 @@ commonware_macros::stability_scope!(ALPHA {
     pub fn hash_many<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[u8; OUT_LEN]]) {
         assert_eq!(inputs.len(), outputs.len());
 
-        // Borrow once per input so the length check and the kernel see the same bytes.
-        let mut refs = [&[][..]; 64];
-        for (batch, out) in inputs.chunks(refs.len()).zip(outputs.chunks_mut(refs.len())) {
-            let views = &mut refs[..batch.len()];
-            for (slot, input) in views.iter_mut().zip(batch) {
-                *slot = input.as_ref();
+        // Keep the first view. An input may return different bytes on a second borrow.
+        let Some((head, mut rest)) = inputs.split_first() else {
+            return;
+        };
+        let mut first = head.as_ref();
+        let mut outputs = outputs;
+
+        loop {
+            // Resume the full-block path after each change of length.
+            if outputs.len() >= simd::MIN_BLOCKS && first.len() == BLOCK_LEN {
+                let (done, next) = block_prefix(first, rest, outputs);
+                let Some(view) = next else { return };
+                first = view;
+                rest = &rest[done..];
+                outputs = &mut outputs[done..];
             }
 
-            // The full-block kernel can recognize its own prefix while loading it.
-            if views.len() >= 2 * simd::MAX_LANES && views[0].len() == BLOCK_LEN {
-                let done = simd::hash_many_64_as_ref(views, out);
-                if done < views.len() {
-                    hash_slices(&views[done..], &mut out[done..]);
-                }
-            } else {
-                hash_slices(views, out);
+            // A singleton needs no array of borrowed views.
+            let Some((input, tail)) = rest.split_first() else {
+                outputs[0] = hash(first).0;
+                return;
+            };
+            let second = input.as_ref();
+            if second.len() != first.len() {
+                outputs[0] = hash(first).0;
+                outputs = &mut outputs[1..];
+                first = second;
+                rest = tail;
+                continue;
             }
+
+            // A pair already has both views.
+            if tail.is_empty() {
+                hash_run(&[first, second], outputs);
+                return;
+            }
+
+            // Gather one run without borrowing a mismatched input twice.
+            let mut views = [&[][..]; 64];
+            views[0] = first;
+            views[1] = second;
+            let mut n = 2;
+            let mut next = None;
+            let mut tail = tail.iter();
+            for slot in &mut views[2..] {
+                let Some(input) = tail.next() else { break };
+                let view = input.as_ref();
+                if view.len() != first.len() {
+                    next = Some(view);
+                    break;
+                }
+                *slot = view;
+                n += 1;
+            }
+
+            // Advance inputs and output together, accounting for the saved view.
+            let (out, remaining) = outputs.split_at_mut(n);
+            hash_run(&views[..n], out);
+            let Some(view) = next.or_else(|| tail.next().map(AsRef::as_ref)) else {
+                return;
+            };
+            first = view;
+            rest = tail.as_slice();
+            outputs = remaining;
         }
+    }
+
+    // Both batch APIs keep the first unused view so the caller never borrows it twice.
+    #[inline(never)]
+    fn block_prefix<'a, T: AsRef<[u8]>>(
+        first: &'a [u8],
+        rest: &'a [T],
+        outputs: &mut [[u8; OUT_LEN]],
+    ) -> (usize, Option<&'a [u8]>) {
+        let Ok(block) = first.try_into() else {
+            return (0, Some(first));
+        };
+        commonware_simd::dispatch(simd::RawBlocks { block, rest, outputs })
     }
 
     fn hash_slices(inputs: &[&[u8]], mut outputs: &mut [[u8; OUT_LEN]]) {
@@ -401,24 +461,29 @@ commonware_macros::stability_scope!(ALPHA {
         for run in inputs.chunk_by(|a, b| a.len() == b.len()) {
             let (out, rest) = outputs.split_at_mut(run.len());
             outputs = rest;
-            let len = run[0].len();
-            if len <= CHUNK_LEN && run.len() >= 4 {
-                hash_many_equal_single_chunk(run, len, out);
-                continue;
-            }
-            if run.len() >= 2 && simd::independent_tree_len(len) {
-                commonware_simd::dispatch(simd::Trees { inputs: run, outputs: out });
-                continue;
-            }
-
-            // The four-chunk kernel can leave a single message or decline the whole run.
-            let done = if len == 4 * CHUNK_LEN && run.len() >= 2 {
-                hash_many_4k_as_ref(run, out)
-            } else {
-                0
-            };
-            hash_each(&run[done..], &mut out[done..]);
+            hash_run(run, out);
         }
+    }
+
+    fn hash_run(run: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
+        // Short messages share a block schedule. Larger ones can share a tree shape.
+        let len = run[0].len();
+        if len <= CHUNK_LEN && run.len() >= 2 {
+            hash_many_equal_single_chunk(run, len, out);
+            return;
+        }
+        if run.len() >= 2 && simd::independent_tree_len(len) {
+            commonware_simd::dispatch(simd::Trees { inputs: run, outputs: out });
+            return;
+        }
+
+        // The four-chunk kernel can leave a single message or decline the whole run.
+        let done = if len == 4 * CHUNK_LEN && run.len() >= 2 {
+            hash_many_4k_as_ref(run, out)
+        } else {
+            0
+        };
+        hash_each(&run[done..], &mut out[done..]);
     }
 
     fn hash_each(inputs: &[&[u8]], outputs: &mut [[u8; OUT_LEN]]) {
@@ -1092,11 +1157,8 @@ commonware_macros::stability_scope!(ALPHA {
 
             impl AsRef<[u8]> for Message<'_> {
                 fn as_ref(&self) -> &[u8] {
-                    if self.seen.swap(true, Relaxed) {
-                        &[]
-                    } else {
-                        self.bytes
-                    }
+                    assert!(!self.seen.swap(true, Relaxed), "message borrowed twice");
+                    self.bytes
                 }
             }
 
@@ -1122,9 +1184,10 @@ commonware_macros::stability_scope!(ALPHA {
             let empty = [&data[..0]; 3];
 
             // Each schedule gets fresh views of the same overlapping messages.
-            let counts = [2, 3, 6, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 129];
+            let counts = [0, 1, 2, 3, 6, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 129];
             for inputs in counts.into_iter().map(|n| &blocks[..n]).chain([
-                &empty[..], &mixed[64..66], &mixed[..68], &mixed[..80], &mixed[..],
+                &empty[..], &mixed[64..66], &mixed[64..80], &mixed[60..69], &mixed[57..66],
+                &mixed[..68], &mixed[..80], &mixed[..],
                 &tail[65..], &tail[..], &slices[..65], &slices[..],
             ]) {
                 let messages = || {
@@ -1142,6 +1205,52 @@ commonware_macros::stability_scope!(ALPHA {
                 let digests = explore(|s| Blake3::hash_many(&messages(), s));
                 assert_eq!(digests.into_iter().map(|d| d.0).collect::<Vec<_>>(), expected);
             }
+        }
+
+        #[test]
+        fn short_mixed_batches_plan_all_messages() {
+            // The first eight messages occupy one unit each. The two large
+            // messages occupy eight each, so the cut splits the first tree.
+            //
+            //   units   0           8      12      16           24
+            //   input   [ 8 blocks ][ left | right ][   tree B   ]
+            //   batch   [       0          |          1          ]
+            const HALF: usize = 4 * CHUNK_LEN;
+            let data = pattern(2 * HALF + 1);
+            let mut messages = [&data[..BLOCK_LEN]; 10];
+            messages[8] = &data[..2 * HALF];
+            messages[9] = &data[1..];
+
+            // Changing the leading block width must preserve both subtree cuts.
+            for len in [BLOCK_LEN - 1, BLOCK_LEN] {
+                messages[0] = &data[..len];
+                let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+                let mut calls = kernels(2, |strategy| {
+                    assert_eq!(Blake3::hash_many(&messages, strategy), expected);
+                });
+                calls.retain(|call| matches!(call, Subtree(..)));
+                assert_eq!(calls, [Subtree(0, HALF), Subtree(4, HALF)], "first length {len}");
+            }
+        }
+
+        #[test]
+        fn block_prefix_preserves_large_subtree_alignment() {
+            // The short messages must not shift the cut inside the large tree.
+            //
+            //    inputs   [ 63 blocks ][       tree       ]
+            //    chunks                [ 0..64 | 64..128 ]
+            const HALF: usize = 64 * CHUNK_LEN;
+            let data = pattern(2 * HALF - 1);
+            let mut messages: [_; 64] = array::from_fn(|i| &data[i..i + BLOCK_LEN]);
+            messages[63] = &data;
+            let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+
+            // Check both the result order and the two aligned subtree dispatches.
+            let mut calls = kernels(2, |strategy| {
+                assert_eq!(Blake3::hash_many(&messages, strategy), expected);
+            });
+            calls.retain(|call| matches!(call, Subtree(..)));
+            assert_eq!(calls, [Subtree(0, HALF), Subtree(64, HALF - 1)]);
         }
 
         #[test]
