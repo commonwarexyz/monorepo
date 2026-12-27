@@ -1265,10 +1265,10 @@ fn decode<'a, H: Hasher, S: Strategy>(
 ///
 /// ## Resource Usage
 ///
-/// Encoding and decoding hold all `k + m` shards of the codeword in memory, along with the Merkle
-/// tree over those shards and a bounded per-thread coding workspace. At the canonical width, the
-/// codeword is about `(k + m) / k` times the payload. Encoding also returns a Merkle proof for
-/// every shard.
+/// Encoding and decoding hold all `k + m` shards in memory and use a bounded per-thread coding
+/// workspace. At the canonical width, the codeword is about `(k + m) / k` times the payload.
+/// Encoding retains the Merkle tree to produce a proof for each shard. Decoding computes the
+/// root by reusing two buffers for successive levels.
 ///
 /// Decoding reconstructs the `m` shards beyond the `k` it decodes from and rebuilds the
 /// commitment over all of them, so even the minimum `k` shards cost the full codeword. With `k`
