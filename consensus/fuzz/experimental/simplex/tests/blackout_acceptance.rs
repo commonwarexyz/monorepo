@@ -8,6 +8,7 @@ use commonware_consensus_fuzz_simplex::blackout::{
     MIN_LATENCY_MS, Observation, Observed, PARTICIPANTS, Plant, Report, all_nullified, fuzz,
     live_validators, own_nullify_at, run, run_observed,
 };
+use commonware_macros::test_group;
 use std::{
     collections::{HashMap, HashSet},
     panic::{self, AssertUnwindSafe},
@@ -386,6 +387,7 @@ fn blackout_cut_rules_and_report_values() {
     assert!(report.blackouts[0].all_nullified);
 }
 
+#[test_group("slow")]
 #[test]
 fn blackout_fixed_matrix_fresh_progress_and_safety() {
     let mut f1_floor = false;
@@ -441,6 +443,7 @@ fn blackout_fixed_matrix_fresh_progress_and_safety() {
     println!("largest blackout recovery: {largest_recovery:?}");
 }
 
+#[test_group("slow")]
 #[test]
 fn blackout_input_decode_and_baseline_activity() {
     assert_eq!(MAX_RAW_BYTES, 32_768);
