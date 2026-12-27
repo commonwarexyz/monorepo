@@ -2506,6 +2506,32 @@ mod tests {
         }
     }
 
+    /// Regression input: the Inline ring compound run of a safety-only input (a
+    /// faulty application under single-view terms) under a temporary cut that
+    /// leaves the broadcast open, which ends before any honest node decodes a
+    /// broadcast block. RD-2 checks drops without an end-of-run sample. The
+    /// congestion plan is forced off: the input's bytes draw temporary
+    /// congestion, under which honest nodes decode blocks, so the run would no
+    /// longer test the end-of-run sample.
+    #[test]
+    fn a_faulty_application_run_without_a_broadcast_passes_rd2() {
+        let _congestion = super::super::congestion::seams::force(
+            commonware_consensus_fuzz_core::congestion::CongestionPlan::OFF,
+        );
+        let envelope = FramedRingCompoundDisrupter::decode(&[0x7a, 0x00]).into_inner();
+        assert_eq!(
+            envelope.inner.base.application,
+            super::super::app::ApplicationChoice::Faulty
+        );
+        assert_eq!(
+            envelope.inner.base.term_length,
+            commonware_consensus::types::TermLength::ONE
+        );
+        let _ = fuzz_marshal_standard_inline_disrupter_ring_compound::<SimplexCertificateMock>(
+            envelope,
+        );
+    }
+
     /// Heterogeneous settings and a slow pair run on the Deferred and the
     /// Inline ring stacks (on Inline the slow verification holds back the
     /// node's notarize vote) through a crash, GST and the heal without a
