@@ -1841,11 +1841,11 @@ where
                 .filter(|(idx, _)| down() != Some(*idx))
                 .cloned()
                 .collect();
-            check_ingress(
+            check_ingress_at_end(
                 &context,
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
-                channel_cut::end_sample(),
+                liveness,
             );
             (state, context.current().epoch(), honest_apps)
         };
@@ -1954,6 +1954,30 @@ pub(super) fn check_ingress<T: std::fmt::Display>(
         &context.encode(),
         sample,
         ingress::labelled(label, honest),
+    );
+}
+
+/// RD-2 at the end of a run ([`check_ingress`]) over `honest`, the honest
+/// nodes still up, with the sample [`channel_cut::end_sample`] asks for under
+/// `liveness`.
+pub(super) fn check_ingress_at_end<T: std::fmt::Display>(
+    context: &deterministic::Context,
+    label: &str,
+    honest: &[T],
+    liveness: Liveness,
+) {
+    if !ingress::armed() {
+        return;
+    }
+    let metrics = context.encode();
+    let judged: Vec<String> = honest.iter().map(ToString::to_string).collect();
+    #[cfg(test)]
+    let (metrics, judged) = seams::plant_ingress(label, metrics, judged);
+    ingress::check_no_dropped(
+        "RD-2",
+        &metrics,
+        channel_cut::end_sample(liveness),
+        ingress::labelled(label, &judged),
     );
 }
 
@@ -2260,10 +2284,60 @@ pub(crate) mod seams {
         UnjournaledVote,
     }
 
+    /// A fault planted into the end-of-run RD-2 check
+    /// ([`super::check_ingress_at_end`]) of the next run on this thread.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum IngressPlant {
+        /// The check judges no node, as a wrong node filter would.
+        NoJudged,
+        /// The metrics gain a sample of the first judged node that counts one
+        /// decoded message dropped at a full ingress mailbox.
+        Dropped,
+    }
+
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
+        static INGRESS_PLANT: RefCell<Option<IngressPlant>> = const { RefCell::new(None) };
+    }
+
+    /// The guard of [`plant_ingress_fault`]: on drop, it clears a plant that no
+    /// check took.
+    #[must_use = "the plant clears when the guard drops"]
+    pub(crate) struct IngressPlanted;
+
+    impl Drop for IngressPlanted {
+        fn drop(&mut self) {
+            INGRESS_PLANT.with(|planted| *planted.borrow_mut() = None);
+        }
+    }
+
+    /// Plants `plant` into the end-of-run RD-2 check of the next run on this
+    /// thread, for the life of the guard.
+    pub(crate) fn plant_ingress_fault(plant: IngressPlant) -> IngressPlanted {
+        INGRESS_PLANT.with(|planted| *planted.borrow_mut() = Some(plant));
+        IngressPlanted
+    }
+
+    /// The `metrics` the end-of-run RD-2 check reads and the values of `label`
+    /// it `judged`, with the planted fault applied once.
+    pub(super) fn plant_ingress(
+        label: &str,
+        mut metrics: String,
+        mut judged: Vec<String>,
+    ) -> (String, Vec<String>) {
+        match INGRESS_PLANT.with(|planted| planted.borrow_mut().take()) {
+            Some(IngressPlant::NoJudged) => judged.clear(),
+            Some(IngressPlant::Dropped) => {
+                let node = judged.first().expect("a judged node");
+                metrics.push_str(&format!(
+                    "planted_ingress_decode_total{{{label}=\"{node}\",status=\"Dropped\"}} 1\n"
+                ));
+            }
+            None => {}
+        }
+        (metrics, judged)
     }
 
     /// Plants `plant` into the next crash of a run on this thread.
@@ -2283,10 +2357,11 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses, the crash plant and the trace.
+    /// Clears the forced misses, the crash and RD-2 plants and the trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
         CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
+        INGRESS_PLANT.with(|planted| *planted.borrow_mut() = None);
     }
 
     /// Takes the steps recorded on this thread so far.

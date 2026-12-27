@@ -29,11 +29,11 @@
 //! or before it releases the clogs when it reaches its targets first
 //! ([`heal_temporary`]). A persistent cut holds for the whole run.
 
-use super::crash;
+use super::{crash, invariants::Liveness};
 use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV,
-    channel_cut::{Channel, ChannelCutGate, ChannelCutPlan, ChannelCutReceiver},
+    channel_cut::{Channel, ChannelCutGate, ChannelCutPlan, ChannelCutReceiver, Scope},
     fault_budget::{self, Decision, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::Axes,
     ingress::Sample,
@@ -177,7 +177,8 @@ pub(crate) fn is_persistent() -> bool {
 /// which a node that moved ahead sends the certificate that lets the others
 /// enter its view; and the certificate backfill, without which a leader that
 /// misses a nullification below its view never proposes. A persistent cut of
-/// only the block backfill keeps the blind guard.
+/// only the block backfill starves no broadcast engine, so RD-1 keeps its
+/// blind guard under it.
 pub(crate) fn may_starve_ingress() -> bool {
     let plan = armed();
     plan.is_persistent()
@@ -191,17 +192,27 @@ pub(crate) fn may_starve_ingress() -> bool {
         .any(|channel| plan.channels.contains(channel))
 }
 
-/// The sample RD-2 needs at the end of a run ([`check_ingress`]): none when
-/// the armed plan may starve every broadcast engine ([`may_starve_ingress`]),
-/// so that no decode is ever counted; one on every other run, which keeps the
-/// guard against a renamed counter.
+/// Whether the armed plan is a temporary cut of the broadcast of blocks or
+/// shards to every node.
+pub(crate) fn hides_every_broadcast() -> bool {
+    let plan = armed();
+    plan.is_temporary() && plan.scope == Scope::All && plan.channels.contains(Channel::BlockRelay)
+}
+
+/// The sample RD-2 needs at the end of a run whose liveness is `liveness`
+/// ([`check_ingress_at_end`]): one on a checked run, unless the armed plan may
+/// starve every broadcast engine ([`may_starve_ingress`]) or is a temporary
+/// cut of the broadcast to every node ([`hides_every_broadcast`]). A
+/// safety-only run promises no progress, so it can end before any honest
+/// leader's block reaches another node. The sample keeps the guard against a
+/// renamed counter or a wrong node filter; drops are checked either way.
 ///
-/// [`check_ingress`]: super::runner::check_ingress
-pub(crate) fn end_sample() -> Sample {
-    if may_starve_ingress() {
-        Sample::Optional
-    } else {
+/// [`check_ingress_at_end`]: super::runner::check_ingress_at_end
+pub(crate) fn end_sample(liveness: Liveness) -> Sample {
+    if liveness == Liveness::Checked && !may_starve_ingress() && !hides_every_broadcast() {
         Sample::Required
+    } else {
+        Sample::Optional
     }
 }
 
@@ -473,12 +484,12 @@ mod tests {
     }
 
     /// Only a run under a persistent cut of the broadcast, the votes, the
-    /// certificates or the certificate backfill checks RD-1 and RD-2 at its
-    /// end without a sample; a persistent cut of only the block backfill, a
-    /// temporary cut and an unarmed run keep the blind guard.
+    /// certificates or the certificate backfill may starve every broadcast
+    /// engine; a persistent cut of only the block backfill, a temporary cut and
+    /// an unarmed run do not.
     #[test]
-    fn only_a_cut_that_may_starve_ingress_needs_no_end_sample() {
-        assert_eq!(end_sample(), Sample::Required);
+    fn only_a_persistent_cut_may_starve_ingress() {
+        assert!(!may_starve_ingress());
         let mask = |bits| ChannelMask::from_bits(bits);
         for (mode, channels, starves) in [
             (ChannelCutMode::Temporary, ChannelMask::BLOCK_RELAY, false),
@@ -504,21 +515,123 @@ mod tests {
                 Scope::SingleHonest,
                 0,
             ));
-            let case = format!("{mode:?} {channels:?}");
-            assert_eq!(may_starve_ingress(), starves, "{case}");
-            let sample = if starves {
+            assert_eq!(may_starve_ingress(), starves, "{mode:?} {channels:?}");
+        }
+        assert!(!may_starve_ingress());
+    }
+
+    /// `end_sample` asks for a sample only under `Liveness::Checked` and a plan
+    /// that neither may starve every broadcast engine nor cuts the broadcast to
+    /// every node: never under `Liveness::SafetyOnly`, and under
+    /// `Liveness::Checked` with a temporary cut of the broadcast to fewer nodes,
+    /// a temporary cut of another channel to every node, or a persistent cut of
+    /// only the block backfill.
+    #[test]
+    fn only_a_checked_run_needs_an_end_sample() {
+        assert_eq!(end_sample(Liveness::Checked), Sample::Required);
+        assert_eq!(end_sample(Liveness::SafetyOnly), Sample::Optional);
+        for (mode, channels, scope, checked) in [
+            (
+                ChannelCutMode::Temporary,
+                ChannelMask::BLOCK_RELAY,
+                Scope::PairHonest,
+                Sample::Required,
+            ),
+            (
+                ChannelCutMode::Temporary,
+                ChannelMask::RECOVERED,
+                Scope::All,
+                Sample::Required,
+            ),
+            (
+                ChannelCutMode::Persistent,
+                ChannelMask::RECOVERED,
+                Scope::SingleHonest,
+                Sample::Optional,
+            ),
+            (
+                ChannelCutMode::Persistent,
+                ChannelMask::MARSHAL_BACKFILL,
+                Scope::All,
+                Sample::Required,
+            ),
+        ] {
+            let _armed = arm(ChannelCutPlan::from_marshal_parts(
+                mode,
+                channels,
+                Direction::Inbound,
+                scope,
+                0,
+            ));
+            let case = format!("{mode:?} {channels:?} {scope:?}");
+            assert_eq!(end_sample(Liveness::Checked), checked, "{case}");
+            assert_eq!(end_sample(Liveness::SafetyOnly), Sample::Optional, "{case}");
+        }
+        assert_eq!(end_sample(Liveness::Checked), Sample::Required);
+    }
+
+    /// A temporary cut of the broadcast to every node, alone or with the block
+    /// backfill and in every direction, needs no end-of-run sample on a checked
+    /// run; the same cut to fewer nodes and a temporary cut of only the block
+    /// backfill to every node do.
+    #[test]
+    fn a_temporary_cut_of_every_broadcast_needs_no_end_sample() {
+        assert!(!hides_every_broadcast());
+        for (channels, direction, scope, hides) in [
+            (
+                ChannelMask::BLOCK_RELAY,
+                Direction::Inbound,
+                Scope::All,
+                true,
+            ),
+            (
+                ChannelMask::BLOCK_RELAY,
+                Direction::Outbound,
+                Scope::All,
+                true,
+            ),
+            (
+                ChannelMask::from_bits(0b1_1000),
+                Direction::Bidirectional,
+                Scope::All,
+                true,
+            ),
+            (
+                ChannelMask::BLOCK_RELAY,
+                Direction::Inbound,
+                Scope::HalfHonest,
+                false,
+            ),
+            (
+                ChannelMask::MARSHAL_BACKFILL,
+                Direction::Inbound,
+                Scope::All,
+                false,
+            ),
+        ] {
+            let _armed = arm(ChannelCutPlan::from_marshal_parts(
+                ChannelCutMode::Temporary,
+                channels,
+                direction,
+                scope,
+                0,
+            ));
+            let case = format!("{channels:?} {direction:?} {scope:?}");
+            assert_eq!(hides_every_broadcast(), hides, "{case}");
+            let sample = if hides {
                 Sample::Optional
             } else {
                 Sample::Required
             };
-            assert_eq!(end_sample(), sample, "{case}");
+            assert_eq!(end_sample(Liveness::Checked), sample, "{case}");
         }
-        assert_eq!(end_sample(), Sample::Required);
+        assert!(!hides_every_broadcast());
     }
 
-    /// Control of the blind guard: under a persistent cut of only the block
-    /// backfill, which leaves every broadcast open, an end-of-run RD-2 check
-    /// over metrics without the decode counter still fails as blind.
+    /// Control of the blind guard: with the sample `end_sample(Liveness::Checked)`
+    /// asks for under a persistent cut of only the block backfill, which leaves
+    /// every broadcast open, an RD-2 check over metrics without the decode
+    /// counter fails as blind.
     #[test]
     fn a_backfill_cut_keeps_the_blind_guard() {
         let _armed = arm(ChannelCutPlan::from_marshal_parts(
@@ -532,7 +645,7 @@ mod tests {
             commonware_consensus_fuzz_core::ingress::check_no_dropped(
                 "RD-2",
                 "",
-                end_sample(),
+                end_sample(Liveness::Checked),
                 |_| true,
             );
         })
