@@ -29,6 +29,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_macros::test_group;
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
@@ -229,6 +230,7 @@ fn deferred_poison_tape_non_ledger_run_keeps_the_old_end_order() {
     assert_eq!(seams::take_trace(), vec![Event::CheckAllBlocks]);
 }
 
+#[test_group("slow")]
 #[test]
 fn deferred_poison_tape_non_ledger_run_keeps_the_old_stall_order() {
     for missed in [vec![1], vec![3]] {

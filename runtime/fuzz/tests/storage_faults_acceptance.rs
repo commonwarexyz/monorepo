@@ -2,6 +2,7 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Buf as _;
+use commonware_macros::test_group;
 use commonware_runtime::{
     Blob, BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, Storage, WriteOptions,
     deterministic::{self, FaultConfig, PartialWriteMode},
@@ -1081,6 +1082,7 @@ fn check_case(base: &[u8], log: &[SpecEntry], rule: SpecRule, judged: &[Vec<u8>]
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn acceptance_at_009_reachable_domain_a() {
     let bases = images(&[0, 9], 2);
@@ -1110,6 +1112,7 @@ fn acceptance_at_009_reachable_domain_a() {
     assert_eq!(cases, 11_382);
 }
 
+#[test_group("slow")]
 #[test]
 fn acceptance_at_009_reachable_domain_b() {
     let bases = images(&[0, 9], 2);

@@ -560,6 +560,7 @@ pub(super) mod tests {
         clog::{CLOG_WINDOW, Dir},
         slow::{NODES, Spell},
     };
+    use commonware_macros::test_group;
     use commonware_utils::{NZU32, NZUsize, TestRng};
     use rand::RngExt as _;
     use std::collections::BTreeSet;
@@ -963,6 +964,7 @@ pub(super) mod tests {
     /// else: of every pair of those bytes, exactly three in four heal, and
     /// every other byte of the slot leaves the heal as it is. The empty
     /// baseline heals.
+    #[test_group("slow")]
     #[test]
     fn three_slots_in_four_heal_at_gst() {
         assert!(NetFaultsExt::empty_baseline().heal_at_gst);
@@ -1103,6 +1105,7 @@ pub(super) mod tests {
     /// on the same input (both pruned and unpruned, including I16 and the
     /// storage plan both draw from it): the hooks change nothing outside an
     /// armed run.
+    #[test_group("slow")]
     #[test]
     fn a_run_without_plans_is_the_database_adapter_run() {
         use crate::stateful::liveness::LivenessOutcome;

@@ -131,6 +131,7 @@ mod tests {
         fault_profile::{FaultProfilePlan, Profile},
         utils::{Partition, SetPartition},
     };
+    use commonware_macros::test_group;
 
     type P = SimplexCertificateMockAttributable;
 
@@ -381,6 +382,7 @@ mod tests {
 
     /// An unreachable progress target fails a connected seven-node run within
     /// its window.
+    #[test_group("slow")]
     #[test]
     fn an_unreachable_target_fails_a_connected_n7_run() {
         let message = failure(&UNREACHABLE, || {
@@ -394,6 +396,7 @@ mod tests {
 
     /// An unreachable progress target fails a seven-node run under a cut
     /// within its post-GST window.
+    #[test_group("slow")]
     #[test]
     fn an_unreachable_target_fails_a_cut_n7_run() {
         let cut = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 1, 1, 1]));

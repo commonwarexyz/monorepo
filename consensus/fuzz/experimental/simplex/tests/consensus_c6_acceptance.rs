@@ -25,6 +25,7 @@ use commonware_consensus_fuzz_simplex::{
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_invariants::minifuzz;
+use commonware_macros::test_group;
 use commonware_utils::{NZU32, NZUsize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -428,6 +429,7 @@ fn flood_acceptance_empty_short_and_deterministic_runs() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn flood_acceptance_topology_matrix() {
     for mailbox in [1024, 1, 2, 4, 512, 2048] {
@@ -456,6 +458,7 @@ fn flood_acceptance_topology_matrix() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn flood_acceptance_fixed_corpus_traces_and_floors() {
     let corpus = flood::fixed_corpus();
@@ -509,6 +512,7 @@ fn flood_acceptance_fixed_corpus_traces_and_floors() {
     );
 }
 
+#[test_group("slow")]
 #[test]
 fn flood_acceptance_minifuzz_100_inputs() {
     let started = Instant::now();
@@ -591,6 +595,7 @@ fn flood_acceptance_run_level_negative_controls() {
     assert!(i4.contains(" heard="), "{i4}");
 }
 
+#[test_group("slow")]
 #[test]
 fn flood_acceptance_uncounted_sweep_negative_control() {
     let mut reports = Vec::new();

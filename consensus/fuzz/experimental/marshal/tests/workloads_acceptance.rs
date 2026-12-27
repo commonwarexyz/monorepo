@@ -29,6 +29,7 @@ use commonware_consensus_fuzz_marshal::marshal::{
     fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_ring,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_macros::test_group;
 use commonware_utils::{FuzzRng, NZU32};
 use rand_core::Rng as _;
 use std::{
@@ -1365,6 +1366,7 @@ fn r12_late_delivery_runs_force_valid_operations_and_disable_degraded_network() 
 // R13: Empty input of the first target keeps the baseline (valid and live)
 // ---------------------------------------------------------------------------
 
+#[test_group("slow")]
 #[test]
 fn r13_empty_input_keeps_baseline_valid_and_live() {
     let empty = decode::<RingDisrupterInput>(&[]);
@@ -1450,6 +1452,7 @@ fn r14_workload_checks_safety_only_not_progress() {
 // R15: Liveness kept when valid, switched to safety-only when forged
 // ---------------------------------------------------------------------------
 
+#[test_group("slow")]
 #[test]
 fn r15_liveness_kept_on_disrupter_and_valid_block_dissemination() {
     // Disrupter targets (no Byzantine blocks -> always valid) keep the liveness check.
@@ -1487,6 +1490,7 @@ fn r15_liveness_kept_on_disrupter_and_valid_block_dissemination() {
     );
 }
 
+#[test_group("slow")]
 #[test]
 fn r15_liveness_safety_only_when_forged_on_first_and_standard_twins() {
     // First target: forged Byzantine block with pinned extensions switches to safety-only
@@ -1526,6 +1530,7 @@ fn r15_liveness_safety_only_when_forged_on_first_and_standard_twins() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn r15_liveness_safety_only_when_forged_on_coding_twins() {
     let mut coding_20 = decode::<RingTwinsInput>(&R24_CODING_TWINS_BYTES);

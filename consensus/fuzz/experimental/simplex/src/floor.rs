@@ -1072,6 +1072,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         DEFAULT_MAILBOX_SIZE, simplex::Simplex as _, strategy::StrategyChoice,
     };
+    use commonware_macros::test_group;
     use std::{cell::Cell, num::NonZeroU32};
 
     type P = SimplexCertificateMockAttributable;
@@ -1614,6 +1615,7 @@ mod tests {
 
     /// An unreachable progress target fails a connected floor run within its
     /// window.
+    #[test_group("slow")]
     #[test]
     fn an_unreachable_target_fails_a_floor_run() {
         for mode in [JOIN, FloorMode::ClusterBootstrap] {

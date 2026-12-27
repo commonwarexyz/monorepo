@@ -692,6 +692,7 @@ mod tests {
         clog::{self, Clog, ClogPlan, Clogged, Dir},
         utils::Partition,
     };
+    use commonware_macros::test_group;
 
     thread_local! {
         /// Whether the post-GST targets of a run on this thread are unreachable:
@@ -817,6 +818,7 @@ mod tests {
     /// with the named failure: each watched node, the heights it has not
     /// acknowledged, and its voter's current view, read from the engine's index
     /// label.
+    #[test_group("slow")]
     #[test]
     fn a_post_gst_stall_names_each_node_and_its_view() {
         let mut input = input(

@@ -203,6 +203,7 @@ fn twins_continuations_run_the_mode_of_their_field() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn the_canonical_input_yields_a_twins_case() {
     let input = canonical();
@@ -535,6 +536,7 @@ fn a_twins_floor_node_is_not_held_back_under_a_prefix() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn a_twins_continuation_never_waits_for_progress() {
     // No block past the epoch boundary is ever finalized, so trailing blocks past it are
@@ -571,6 +573,7 @@ fn a_twins_continuation_never_waits_for_progress() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn hooked_twins_runs_are_deterministic() {
     let state = |base: Twins, seed: u8| {
@@ -601,6 +604,7 @@ fn hooked_twins_runs_are_deterministic() {
     assert_ne!(state(Twins::Coding, 31), state(Twins::Coding, 32));
 }
 
+#[test_group("slow")]
 #[test]
 fn a_twins_prefix_past_its_budget_or_inside_a_read_is_ended() {
     for base in TWINS {
@@ -615,6 +619,7 @@ fn a_twins_prefix_past_its_budget_or_inside_a_read_is_ended() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn card_prefixes_leave_every_twins_base_reliable() {
     // On Twins B has no marshal channel and no honest marshal gate: TS-0002 stops at E2,

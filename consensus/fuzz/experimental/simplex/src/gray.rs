@@ -260,6 +260,7 @@ pub(crate) mod tests {
         N4F0C4, N7F0C7,
         gray_failure::{Direction, Event, GrayKind, Pattern},
     };
+    use commonware_macros::test_group;
     use std::{
         cell::Cell,
         collections::BTreeSet,
@@ -639,6 +640,7 @@ pub(crate) mod tests {
 
     /// A victim cut again after the heal: the first phase passes, and the
     /// second fails with the victim below its target.
+    #[test_group("slow")]
     #[test]
     fn a_victim_cut_after_the_heal_fails_the_second_phase() {
         let plan = plan(

@@ -385,6 +385,7 @@ mod tests {
     use super::*;
     use crate::stateful::{input::MAX_RESTARTS, knobs};
     use commonware_consensus::types::TermLength;
+    use commonware_macros::test_group;
     use commonware_utils::NZU32;
 
     fn tape(seed: u8) -> Vec<u8> {
@@ -763,6 +764,7 @@ mod tests {
     /// Live I16 control under the longest downtime: with every restart down
     /// for it, the run passes, and with one node isolated at GST it fails
     /// with `I16 violated:`, not at the runtime deadline.
+    #[test_group("slow")]
     #[test]
     fn the_longest_downtime_fails_i16_before_the_runtime_deadline() {
         use crate::stateful::backend::plant::Reported;
@@ -785,6 +787,7 @@ mod tests {
 
     /// Smoke and live equivalence across every handoff decision and nonzero
     /// optimistic lookahead.
+    #[test_group("slow")]
     #[test]
     fn pipeline_modes_smoke_and_live_equivalence() {
         use commonware_consensus::{Handoff, types::ViewDelta};

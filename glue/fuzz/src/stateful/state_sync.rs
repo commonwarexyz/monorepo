@@ -449,6 +449,7 @@ mod tests {
     use crate::stateful::{MAX_JOINER_CRASH_STEPS, knobs};
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus::types::TermLength;
+    use commonware_macros::test_group;
     use commonware_utils::{NZU32, NZU64};
 
     fn tape(seed: u8) -> Vec<u8> {
@@ -897,6 +898,7 @@ mod tests {
     /// joiner isolated at GST fails nothing while a serving node isolated at
     /// GST fails with `I16 violated:`. A pruned run that also restarts a
     /// serving node is safety-only.
+    #[test_group("slow")]
     #[test]
     fn pruned_state_sync_checks_the_serving_quorum() {
         use crate::stateful::{

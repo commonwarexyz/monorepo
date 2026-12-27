@@ -1271,6 +1271,7 @@ mod tests {
     use super::*;
     use crate::marshal::end_to_end::coding_stack::FaultScope;
     use commonware_consensus::Handoff;
+    use commonware_macros::test_group;
     use commonware_runtime::Runner as _;
 
     /// The pinned extensions: single-view terms, no lookahead, `Wait`.
@@ -1404,6 +1405,7 @@ mod tests {
 
     /// A `Stage` Twins run over multi-view terms with lookahead checks
     /// post-prefix progress: more trailing blocks than an epoch holds fail it.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]
     fn stage_twins_stall_fails_liveness() {
@@ -1428,6 +1430,7 @@ mod tests {
     /// A `Vote` Twins run over multi-view terms with lookahead checks
     /// post-prefix progress under the cyclic elector: more trailing blocks
     /// than an epoch holds fail it.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]
     fn vote_twins_stall_fails_liveness() {

@@ -22,6 +22,7 @@ use commonware_cryptography::{
     ed25519::PublicKey,
     sha256::Digest,
 };
+use commonware_macros::test_group;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, deterministic};
 use commonware_utils::{
@@ -591,6 +592,7 @@ fn run_baseline_shard(shard: usize) {
 
 macro_rules! baseline_shard {
     ($name:ident, $shard:expr) => {
+        #[test_group("slow")]
         #[test]
         fn $name() {
             run_baseline_shard($shard);

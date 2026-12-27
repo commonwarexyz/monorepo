@@ -629,6 +629,7 @@ async fn ts0002_coding(cx: &PrefixContext<Mock>, card: &Card) {
     card.held("E3", format!("R asked B for h by height (request {id})"));
 }
 
+#[test_group("slow")]
 #[test]
 fn card_prefixes_leave_every_coding_base_reliable() {
     // The standard card prefixes read standard payloads, so on coding they end in an

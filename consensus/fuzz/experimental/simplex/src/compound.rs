@@ -228,6 +228,7 @@ mod tests {
         hetero::HeteroPlan,
         knobs::KnobPlan,
     };
+    use commonware_macros::test_group;
     use commonware_utils::TestRng;
     use rand::Rng as _;
     use std::{collections::BTreeMap, panic};
@@ -557,6 +558,7 @@ mod tests {
 
     /// A compound run that cannot progress after its GST fails with the named
     /// progress panic, not the runtime timeout.
+    #[test_group("slow")]
     #[test]
     fn a_compound_stall_after_gst_names_its_failure() {
         let [envelope, ..] = pinned();
@@ -570,6 +572,7 @@ mod tests {
     /// there: its target lies above every view finalized by then and is at
     /// least the required one, so finalizations from before the heal do not
     /// count. A stall after the heal fails with the named post-GST panic.
+    #[test_group("slow")]
     #[test]
     fn a_connected_run_measures_from_its_heal_at_gst() {
         let mut envelope = decode(&bytes(0, 64));

@@ -3019,6 +3019,7 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "commonware-cryptography-crc",
+ "commonware-macros",
  "commonware-runtime",
  "commonware-utils",
  "futures",

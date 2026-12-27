@@ -3520,6 +3520,7 @@ mod tests {
         strategy::StrategyChoice,
         utils::Partition,
     };
+    use commonware_macros::test_group;
 
     fn smoke_input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput {
         MarshalDisrupterInput {
@@ -3551,6 +3552,7 @@ mod tests {
 
     /// A `Stage` run over multi-view terms with lookahead checks progress: a
     /// target in the next epoch, which no node can reach, fails it.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "marshal: no post-GST progress")]
     fn stage_stall_fails_liveness() {
@@ -3578,6 +3580,7 @@ mod tests {
     }
 
     /// The coding stack checks the same `Stage` run.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "marshal: no post-GST progress")]
     fn coding_stage_stall_fails_liveness() {
@@ -3596,6 +3599,7 @@ mod tests {
     /// A `Vote` run over multi-view terms with lookahead checks progress under
     /// the cyclic elector: a target in the next epoch, which no node can
     /// reach, fails it.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "marshal: no post-GST progress")]
     fn vote_stall_fails_liveness() {
@@ -3604,6 +3608,7 @@ mod tests {
     }
 
     /// The coding stack checks the same `Vote` run.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "marshal: no post-GST progress")]
     fn coding_vote_stall_fails_liveness() {
@@ -4252,6 +4257,7 @@ mod tests {
 
     /// The liveness check of a crash run covers the restarted node: when it
     /// cannot reach its target, the run fails.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "no post-GST progress")]
     fn crash_run_requires_the_restarted_node_to_progress() {
@@ -4315,6 +4321,7 @@ mod tests {
     /// A post-GST miss names the phase and its window, each honest node's
     /// baseline, target and height, their pending acknowledgements and views,
     /// and the stack.
+    #[test_group("slow")]
     #[test]
     fn a_post_gst_miss_names_each_node_and_the_stack() {
         // The message names the default acknowledgement window.
@@ -4589,6 +4596,7 @@ mod tests {
     }
 
     /// The liveness check of a coding crash run covers the restarted node.
+    #[test_group("slow")]
     #[test]
     #[should_panic(expected = "no post-GST progress")]
     fn coding_crash_run_requires_the_restarted_node_to_progress() {

@@ -306,6 +306,7 @@ mod tests {
         twins_prefix_views,
     };
     use commonware_cryptography::sha256::Digest as Sha256Digest;
+    use commonware_macros::test_group;
     use commonware_runtime::Runner as _;
     use commonware_utils::sync::Mutex;
     use std::{
@@ -1342,6 +1343,7 @@ mod tests {
         }
     }
 
+    #[test_group("slow")]
     #[test]
     fn a_hooked_omission_run_has_no_recovery_sleep() {
         // The prefix, the release delay and the release check, then the base's window:

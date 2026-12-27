@@ -3,6 +3,7 @@ use commonware_consensus_fuzz_simplex::blame::{
     Attack, Call, Outcome, Plant, Trace, attack_at, check_blocks, check_floors, fixed_scenarios,
     run, run_planted,
 };
+use commonware_macros::test_group;
 use commonware_utils::NZU32;
 use std::{
     panic::{self, AssertUnwindSafe},
@@ -267,6 +268,7 @@ fn check_attack(attack: Attack) {
 
 macro_rules! attack_test {
     ($name:ident, $attack:expr) => {
+        #[test_group("slow")]
         #[test]
         fn $name() {
             check_attack($attack);
@@ -388,6 +390,7 @@ fn blame_corrupt_certificates_control() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_corrupt_responses_control() {
     let clean = outcomes(Attack::Correct);
@@ -444,6 +447,7 @@ fn set_counter(trace: &mut Trace, name: &str, value: u64) {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_input_validation() {
     let clean = outcomes(Attack::Correct);
@@ -472,6 +476,7 @@ fn blame_floor_input_validation() {
     assert_input_error(Attack::Correct, &wrong_configuration);
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_swallowed_block_control() {
     let mut planted = outcomes(Attack::BadSignature).to_vec();
@@ -484,6 +489,7 @@ fn blame_swallowed_block_control() {
     assert!(error.contains("node 1"), "{error}");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_correct() {
     let clean = outcomes(Attack::Correct);
@@ -509,6 +515,7 @@ fn blame_floor_controls_correct() {
     assert_floor_error(Attack::Correct, &no_fetch, "F-0b");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_silent() {
     let clean = outcomes(Attack::Silent);
@@ -544,6 +551,7 @@ fn blame_floor_controls_silent() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_flood() {
     let clean = outcomes(Attack::Flood);
@@ -557,6 +565,7 @@ fn blame_floor_controls_flood() {
     assert_floor_error(Attack::Flood, &no_node_two, "F-2");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_bad_signature() {
     let clean = outcomes(Attack::BadSignature);
@@ -578,6 +587,7 @@ fn blame_floor_controls_bad_signature() {
     assert_floor_error(Attack::BadSignature, &no_fallback, "F-3");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_replay() {
     let clean = outcomes(Attack::Replay);
@@ -591,6 +601,7 @@ fn blame_floor_controls_replay() {
     assert_floor_error(Attack::Replay, &no_node_two, "F-4");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_junk() {
     let clean = outcomes(Attack::Junk);
@@ -602,6 +613,7 @@ fn blame_floor_controls_junk() {
     assert_floor_error(Attack::Junk, &no_node_two, "F-5");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_rush_certificates() {
     let clean = outcomes(Attack::RushCertificates);
@@ -619,6 +631,7 @@ fn blame_floor_controls_rush_certificates() {
     assert_floor_error(Attack::RushCertificates, &call, "F-6");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_bad_certificates() {
     let clean = outcomes(Attack::BadCertificates);
@@ -645,16 +658,19 @@ fn check_equivocation_controls(attack: Attack, floor: &str) {
     assert_floor_error(attack, &no_node_three, floor);
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_equivocate() {
     check_equivocation_controls(Attack::Equivocate, "F-8");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_equivocate_unsigned() {
     check_equivocation_controls(Attack::EquivocateUnsigned, "F-9");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_floor_controls_mixed() {
     let clean = outcomes(Attack::Mixed);
@@ -686,6 +702,7 @@ fn blame_floor_controls_mixed() {
     assert_floor_error(Attack::Mixed, &no_fallback, "F-11");
 }
 
+#[test_group("slow")]
 #[test]
 fn blame_windows_control() {
     let scenarios: Vec<_> = fixed_scenarios()
@@ -752,7 +769,9 @@ fn blame_public_trace_surface() {
     assert_eq!(trace.clone(), trace);
     assert!(format!("{trace:?}").contains("guesses: 17"));
 
-    let mut outcome = outcomes(Attack::Correct)[0].clone();
+    let scenario = &fixed_scenarios()[attack_position(Attack::Correct) * RUNS_PER_ATTACK];
+    let mut outcome = run(scenario);
+    assert_clean_outcome(scenario, &outcome);
     assert_ne!(outcome.trace, trace);
     outcome.trace = trace;
     outcome.calls.push(Call {

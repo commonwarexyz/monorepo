@@ -20,6 +20,7 @@ use commonware_consensus_fuzz_simplex::evidence::{
 };
 use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
 use commonware_invariants::minifuzz;
+use commonware_macros::test_group;
 use commonware_p2p::{Message, Receiver};
 use commonware_parallel::Sequential;
 use commonware_runtime::IoBuf;
@@ -236,6 +237,13 @@ fn only_reason(trace: &BuiltTrace) -> Reason {
 fn fixed_outcomes() -> &'static [evidence::Outcome] {
     static OUTCOMES: OnceLock<Vec<evidence::Outcome>> = OnceLock::new();
     OUTCOMES.get_or_init(|| evidence::fixed_corpus().iter().map(evidence::run).collect())
+}
+
+/// The outcome of the first fixed input alone. Under nextest each test runs in
+/// its own process, so a test that reads only this outcome runs only its input
+/// instead of the whole corpus behind [`fixed_outcomes`].
+fn first_fixed_outcome() -> evidence::Outcome {
+    evidence::run(&evidence::fixed_corpus()[0])
 }
 
 fn default_outcomes() -> &'static [evidence::Outcome] {
@@ -603,7 +611,7 @@ fn evidence_at_014_report_keeps_kind_node_late_and_reason_dimensions() {
 
 #[test]
 fn evidence_at_007_observation_wiring_and_measurement_point() {
-    let outcome = &fixed_outcomes()[0];
+    let outcome = &first_fixed_outcome();
     assert_eq!(outcome.nodes.len(), 3);
     assert_eq!(outcome.measured_at - outcome.finalized_at, evidence::SETTLE);
     for node in &outcome.nodes {
@@ -632,6 +640,7 @@ fn evidence_at_007_observation_wiring_and_measurement_point() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_015_topology_and_bounded_configuration_matrix() {
     let started = Instant::now();
@@ -680,6 +689,7 @@ fn evidence_at_015_topology_and_bounded_configuration_matrix() {
     );
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_016_adversary_sends_only_valid_own_epoch_votes() {
     for outcome in fixed_outcomes() {
@@ -703,6 +713,7 @@ fn evidence_at_016_adversary_sends_only_valid_own_epoch_votes() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_017_plans_replay_from_the_runtime_tape() {
     for (input, outcome) in evidence::fixed_corpus().iter().zip(fixed_outcomes()) {
@@ -735,6 +746,7 @@ fn trigger_matches(kind: PairKind, vote: &Ballot) -> bool {
     )
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_018_021_pair_construction_and_trigger_order() {
     let inputs = evidence::fixed_corpus();
@@ -858,6 +870,7 @@ fn evidence_at_018_021_pair_construction_and_trigger_order() {
     assert!(early.get(&PairKind::K4).copied().unwrap_or_default() > 0);
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_022_silence_before_triggers_and_honest_progress() {
     let outcome = fixed_outcomes()
@@ -1035,6 +1048,7 @@ fn evidence_at_029_short_prefixes_cannot_disable_progress() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_030_minifuzz_100_inputs() {
     let started = Instant::now();
@@ -1086,7 +1100,7 @@ fn assert_planted_failure(plant: Plant, prefix: &str, fragments: &[&str]) {
 
 #[test]
 fn evidence_at_033_drop_conflicting_notarize_fires_i1() {
-    assert!(fixed_outcomes()[0].report.at(PairKind::K1, 1) > 0);
+    assert!(first_fixed_outcome().report.at(PairKind::K1, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
@@ -1099,7 +1113,7 @@ fn evidence_at_033_drop_conflicting_notarize_fires_i1() {
 
 #[test]
 fn evidence_at_034_drop_conflicting_finalize_fires_i1() {
-    assert!(fixed_outcomes()[0].report.at(PairKind::K2, 1) > 0);
+    assert!(first_fixed_outcome().report.at(PairKind::K2, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
@@ -1112,11 +1126,8 @@ fn evidence_at_034_drop_conflicting_finalize_fires_i1() {
 
 #[test]
 fn evidence_at_035_drop_nullify_finalize_fires_i1() {
-    assert!(
-        fixed_outcomes()[0].report.at(PairKind::K3, 1)
-            + fixed_outcomes()[0].report.at(PairKind::K4, 1)
-            > 0
-    );
+    let outcome = first_fixed_outcome();
+    assert!(outcome.report.at(PairKind::K3, 1) + outcome.report.at(PairKind::K4, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
@@ -1196,6 +1207,7 @@ fn evidence_at_042_false_evidence_against_honest_signer_fires_i4() {
     );
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_043_zeroed_k4_floor_fires_i5_only() {
     let mut reports: Vec<_> = fixed_outcomes()
@@ -1237,6 +1249,7 @@ fn evidence_at_046_replay_is_deterministic() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_047_default_mode_is_unmeasured_and_printed() {
     let outcomes = default_outcomes();
@@ -1463,6 +1476,7 @@ fn is_late_phase(kind: PairKind, view: View, activity: &Exported) -> bool {
         )
 }
 
+#[test_group("slow")]
 #[test]
 fn evidence_at_060_late_classification_uses_the_exact_prior_certificate() {
     for kind in PairKind::PAIRS {

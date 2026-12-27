@@ -308,6 +308,7 @@ pub(crate) mod tests {
         SimplexCertificateMock, clog,
         gray_failure::{Direction, Event, GrayKind, Pattern},
     };
+    use commonware_macros::test_group;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     thread_local! {
@@ -666,6 +667,7 @@ pub(crate) mod tests {
 
     /// A victim cut again after the heal: the first phase passes, and the
     /// second fails with the victim below its target.
+    #[test_group("slow")]
     #[test]
     fn a_victim_cut_after_the_heal_fails_the_second_phase() {
         for stack in [Stack::Standard, Stack::Coding] {
