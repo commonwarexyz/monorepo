@@ -38,6 +38,7 @@ pub mod storage_io;
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
 pub mod strategy;
 pub mod subscriber_context;
+pub mod timers;
 pub mod torn_crash;
 mod twins_network;
 pub use twins_network::{resolver_view as twins_resolver_view, within_mask as twins_within_mask};

@@ -307,6 +307,12 @@ fn hosts_input(mut input: FuzzInput) -> FuzzInput {
 fn run_with<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let input = hosts_input(input);
+    // The engines, restarted ones included, take a stall timeout drawn per
+    // input for their stable terms.
+    let _stall = commonware_consensus_fuzz_core::simplex::arm_stall_timeout(
+        input.runtime_tape(),
+        CHAOS_CERTIFICATION_TIMEOUT,
+    );
 
     log::clear();
 

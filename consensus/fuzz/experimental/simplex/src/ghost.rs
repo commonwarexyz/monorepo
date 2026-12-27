@@ -1039,7 +1039,8 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// When the coerced input is connected and has no degraded links, the run
 /// waits until every honest engine of cluster 1 finalized
 /// `required_containers`. With a static partition or degraded links the network
-/// of cluster 1 heals at the run's GST, 1 to 5 s after it starts: every pair
+/// of cluster 1 heals at the run's GST, as long after it starts as
+/// `gst_after` draws: every pair
 /// gets the loss-free link, a degraded one included, and every honest engine of
 /// cluster 1 must then finalize a view above the highest one any of them had
 /// finalized at GST.
