@@ -73,8 +73,9 @@ use super::{
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
     modes,
     runner::{
-        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress, delivered,
-        heal_mode, highest_delivered, node_task, signer_of, wait_for_targets,
+        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress,
+        check_ingress_at_end, delivered, heal_mode, highest_delivered, node_task, signer_of,
+        wait_for_targets,
     },
     storage_io::{self, Faults, Restarted, Tasks},
     trace_oracle::{self, TraceProfile},
@@ -2161,11 +2162,11 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 .copied()
                 .filter(|idx| down() != Some(*idx))
                 .collect();
-            check_ingress(
+            check_ingress_at_end(
                 &context,
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
-                congestion::end_sample(),
+                liveness,
             );
             Outcome {
                 target,
@@ -3352,6 +3353,69 @@ mod tests {
             }
             .run(run_multi_epoch::<Mock>)
         });
+    }
+
+    /// Regression input: a safety-only run (a faulty application under
+    /// single-view terms) whose crash cut stalls the views until GST, so it can
+    /// end inside the views in which the application refuses every proposal,
+    /// before any honest node decodes a broadcast block. RD-2 checks drops
+    /// without an end-of-run sample.
+    #[test]
+    fn a_faulty_application_run_without_a_broadcast_passes_rd2() {
+        let envelope = decode(&[0xdd, 0x0a, 0x7a, 0x0e]);
+        assert_eq!(envelope.inner.base.application, ApplicationChoice::Faulty);
+        assert_eq!(liveness(&envelope.inner), Liveness::SafetyOnly);
+        let _ = fuzz_marshal_standard_multi_epoch::<Mock>(envelope);
+    }
+
+    /// Regression input: a safety-only run (it prunes completed epochs) under a
+    /// temporary cut of the block relay and block backfill of every node, which
+    /// can end before any honest node decodes a broadcast block. RD-2 checks
+    /// drops without an end-of-run sample. The congestion plan is forced off:
+    /// the input's bytes draw a burst, and a run that bursts checks no RD-2.
+    #[test]
+    fn a_pruning_run_under_an_all_scope_relay_cut_passes_rd2() {
+        let _congestion = congestion::seams::force(
+            commonware_consensus_fuzz_core::congestion::CongestionPlan::OFF,
+        );
+        let envelope = decode(&[
+            0x04, 0x09, 0x38, 0x40, 0x00, 0x00, 0x05, 0x00, 0xd3, 0x14, 0xb4, 0xa3, 0x2e, 0xaa,
+            0x27, 0xa1, 0x77, 0xc9, 0x71, 0xf8, 0x94, 0x91, 0x48, 0x18, 0xc0, 0x6f, 0x16, 0xc0,
+            0xdc, 0x9f, 0x7f, 0x99, 0x79, 0x51, 0xcf, 0x23, 0x38, 0xe9, 0xde, 0x0d, 0xde, 0xf0,
+            0x91, 0xfd, 0xf0, 0x94, 0x7d, 0xf6, 0x96, 0x8f, 0x8c, 0x7b,
+        ]);
+        assert_eq!(
+            envelope.inner.base.application,
+            ApplicationChoice::AlwaysAccept
+        );
+        assert!(envelope.inner.prune_completed_epochs);
+        assert_eq!(liveness(&envelope.inner), Liveness::SafetyOnly);
+        let _ = fuzz_marshal_standard_multi_epoch::<Mock>(envelope);
+    }
+
+    /// Control of the blind guard: a checked run whose end-of-run RD-2 check
+    /// judges no node, as a wrong node filter would, fails as blind.
+    #[test]
+    fn a_checked_run_that_judges_no_node_fails_rd2_blind() {
+        let input = input(2, 1, 1, false, vec![5; 16]);
+        assert_eq!(liveness(&input), Liveness::Checked);
+        let _planted = runner_seams::plant_ingress_fault(runner_seams::IngressPlant::NoJudged);
+        let message = failure(|| {
+            let _ = fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input, &[]));
+        });
+        assert!(message.starts_with("RD-2 blind"), "{message}");
+    }
+
+    /// Control of the drop check on a safety-only run: the input of
+    /// `a_faulty_application_run_without_a_broadcast_passes_rd2` with a planted
+    /// drop at an honest node fails RD-2.
+    #[test]
+    fn a_safety_only_run_with_a_dropped_message_fails_rd2() {
+        let _planted = runner_seams::plant_ingress_fault(runner_seams::IngressPlant::Dropped);
+        let message = failure(|| {
+            let _ = fuzz_marshal_standard_multi_epoch::<Mock>(decode(&[0xdd, 0x0a, 0x7a, 0x0e]));
+        });
+        assert!(message.starts_with("RD-2 violated"), "{message}");
     }
 
     /// Control of the stretched post-GST window: under heterogeneous timers

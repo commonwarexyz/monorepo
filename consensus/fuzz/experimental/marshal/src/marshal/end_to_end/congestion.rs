@@ -24,7 +24,7 @@
 //! transfer it held at once, so what the limits held arrives within its
 //! link's latency. A persistent plan holds for the whole run.
 
-use super::channel_cut;
+use super::{channel_cut, invariants::Liveness};
 use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, N4F1C3,
@@ -179,15 +179,15 @@ pub(crate) fn bursts() -> bool {
     armed().unclog_burst()
 }
 
-/// The sample RD-2 needs at the end of a run: none when the armed plan or
-/// the armed channel cut may starve every honest broadcast engine
-/// ([`may_starve_ingress`], `channel_cut::may_starve_ingress`), else a
-/// decoded message.
-pub(crate) fn end_sample() -> Sample {
+/// The sample RD-2 needs at the end of a run whose liveness is `liveness`:
+/// none when the armed plan may starve every honest broadcast engine
+/// ([`may_starve_ingress`]), else the sample of the armed channel cut
+/// (`channel_cut::end_sample`).
+pub(crate) fn end_sample(liveness: Liveness) -> Sample {
     if may_starve_ingress() {
         Sample::Optional
     } else {
-        channel_cut::end_sample()
+        channel_cut::end_sample(liveness)
     }
 }
 

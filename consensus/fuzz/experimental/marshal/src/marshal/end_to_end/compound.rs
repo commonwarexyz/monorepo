@@ -150,13 +150,11 @@ impl fmt::Display for Report {
 /// change only the simulated network's transport, which drops what a full
 /// backlog cannot queue and, when the limits lift, delivers what they held
 /// to the same receivers; a channel cut only drops messages; the crashed
-/// node is checked before its abort. Under a persistent channel cut or
-/// persistent congestion that can keep every block from every honest node
-/// for the whole run (`channel_cut::may_starve_ingress`,
-/// `congestion::may_starve_ingress`) the end-of-run check needs no decoded
-/// message (`congestion::end_sample`). A run whose congestion bursts
-/// ([`clog::with_burst_release`]) hands the mailbox a clog's whole backlog in
-/// one poll, so it checks no RD-2 (`congestion::bursts`).
+/// node is checked before its abort. Only the end of a checked run needs a
+/// decoded message (`congestion::end_sample`, `channel_cut::end_sample`). A
+/// run whose congestion bursts ([`clog::with_burst_release`]) hands the
+/// mailbox a clog's whole backlog in one poll, so it checks no RD-2
+/// (`congestion::bursts`).
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -173,10 +171,11 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// RD-1 is checked as in every coding run. The stacked faults keep its
 /// precondition as RD-2's above: the clog layer and each receiver pace what
 /// they release, so a slow spell's or a lifted limit's backlog reaches the
-/// shard mailbox no more than one quota burst per origin at once. Under the
-/// same persistent channel cuts and persistent congestion as RD-2, RD-1
-/// needs no decoded shard at the end of the run, and a run whose congestion
-/// bursts checks no RD-1.
+/// shard mailbox no more than one quota burst per origin at once. Under a
+/// persistent channel cut or persistent congestion that can keep every shard
+/// from every honest node (`channel_cut::may_starve_ingress`,
+/// `congestion::may_starve_ingress`), RD-1 needs no decoded shard at the end
+/// of the run, and a run whose congestion bursts checks no RD-1.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
@@ -1250,7 +1249,10 @@ pub(crate) mod tests {
         assert_eq!(budget.phase(), Phase::SafetyOnly);
         let _armed = channel_cut::arm(cut);
         assert!(channel_cut::may_starve_ingress(), "{cut}");
-        assert_eq!(channel_cut::end_sample(), ingress::Sample::Optional);
+        assert_eq!(
+            channel_cut::end_sample(Liveness::Checked),
+            ingress::Sample::Optional
+        );
     }
 
     /// Runs with a channel cut and no other fault end without a panic: on
@@ -1311,6 +1313,44 @@ pub(crate) mod tests {
             let report = cut_run(plan, coding);
             assert_eq!(report.channel_cut, plan, "coding={coding}");
         }
+    }
+
+    /// Regression input: the standard compound run of a safety-only input (a
+    /// faulty application under single-view terms) whose crash cut stalls the
+    /// views until GST, so it can end inside the views in which the application
+    /// refuses every proposal, before any honest node decodes a broadcast
+    /// block. RD-2 checks drops without an end-of-run sample.
+    #[test]
+    fn a_faulty_application_run_without_a_broadcast_passes_rd2() {
+        let envelope = decode(&[
+            0x78, 0x00, 0x83, 0x00, 0x11, 0x56, 0x75, 0x0d, 0x82, 0x84, 0xf2, 0x9b, 0x63, 0x7b,
+            0xf1, 0x1e, 0x24, 0x06, 0x25, 0xcc, 0x7b, 0x1a, 0x17, 0xbf, 0xdf, 0x4a, 0xe1, 0xf8,
+            0xc2, 0x00,
+        ]);
+        assert_eq!(envelope.inner.application, ApplicationChoice::Faulty);
+        assert_eq!(envelope.inner.term_length, TermLength::ONE);
+        let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope);
+    }
+
+    /// Control of the blind guard on the standard runner: a checked run under a
+    /// temporary cut of the broadcast to two honest nodes, whose end-of-run RD-2
+    /// check judges no node, fails as blind.
+    #[test]
+    fn a_checked_run_under_a_relay_cut_that_judges_no_node_fails_rd2_blind() {
+        let plan = cut_of(
+            ChannelCutMode::Temporary,
+            RELAY,
+            Direction::Inbound,
+            Scope::PairHonest,
+        );
+        let _planted = seams::plant_ingress_fault(seams::IngressPlant::NoJudged);
+        let payload = panic::catch_unwind(|| ingress::checked(|| cut_run(plan, false)))
+            .expect_err("a run that judges no node is blind");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.starts_with("RD-2 blind"), "{message}");
     }
 
     /// Runs whose cut keeps every honest node from receiving a broadcast block
@@ -1597,7 +1637,10 @@ pub(crate) mod tests {
         {
             let _armed = congestion::arm(plan);
             assert!(congestion::may_starve_ingress());
-            assert_eq!(congestion::end_sample(), ingress::Sample::Optional);
+            assert_eq!(
+                congestion::end_sample(Liveness::Checked),
+                ingress::Sample::Optional
+            );
         }
         for coding in [false, true] {
             let report = congestion_run(plan, coding);
