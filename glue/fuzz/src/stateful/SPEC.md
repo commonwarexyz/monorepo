@@ -890,7 +890,12 @@ byte 6.
    - **Failure at a restart.** The victim's restart at the event fails the first open, read or
      scan the draw hits, and its engine MUST stop within 1 s; it then restarts without faults.
    - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
-     closed blobs flips, so recovery cannot take it for a torn tail. After a flip in the voter
+     closed blobs flips, so recovery cannot take it for a torn tail. The flip slices a blob in
+     pages of 128 data bytes in the database's partitions, the page size the database opens them
+     with, and of 1024 in the voter journal's and marshal's archives', so a closed blob of every
+     adapter's operation log (its witness journal in a compact adapter) spans more than one page
+     and can flip. A metadata partition's blobs are unpaged, each a whole copy of its store under
+     one checksum a read falls back from to the other copy, and never flip. After a flip in the voter
      journal, the journal's replay MUST fail, or return the records it held before the flip in
      their order, with every other section unchanged and the flipped section a prefix of what it
      held; the victim stays down for the rest of the run. After any other flip the victim
