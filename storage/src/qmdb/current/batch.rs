@@ -226,6 +226,7 @@ where
     /// # Errors
     ///
     /// A stale batch or a storage failure consumes the database.
+    #[commonware_macros::boxed]
     pub async fn apply<E, I>(
         self,
         db: VariableDb<F, E, I, H, U, N, S>,
@@ -247,18 +248,16 @@ where
         E: Context,
         I: UnorderedIndex<Value = Location<F>>,
     {
-        // Poll the Current layer first. While its strategy job hashes the
-        // activity tree, this task can encode the operation log without I/O.
-        // Parents can finalize before this batch. Encoding each batch once
-        // avoids retaining another copy of every pending ancestor.
+        // While a strategy job hashes the activity tree, this task can encode the operation log
+        // without I/O. Parents can finalize before this batch. Encoding each batch once avoids
+        // retaining another copy of every pending ancestor.
         let (_, items) = inner.operations();
-        let (tip, encoded) =
-            futures::future::join(compute_current_layer(inner, db, parent, bitmap), async {
-                db.any.log.journal.prepare_append(Many::Flat(&items))
-            })
-            .await;
+        let (tip, encoded) = compute_current_layer_with(inner, db, parent, bitmap, || {
+            db.any.log.journal.prepare_append(Many::Flat(&items))
+        })
+        .await?;
         Ok(Self {
-            tip: tip?,
+            tip,
             frames: Frames {
                 items,
                 encoded: encoded?,
@@ -719,6 +718,12 @@ where
     ///
     /// Panics unless `slots` holds one entry per staged read.
     #[commonware_macros::stability(ALPHA)]
+    #[tracing::instrument(
+        name = "qmdb.current.ordered.batch.merkleize_prepared.staged",
+        level = "info",
+        skip_all,
+        fields(slots = slots.len() as u64, unstaged = unstaged.len() as u64),
+    )]
     pub async fn merkleize_prepared<E, I>(
         self,
         slots: Vec<Slot<V::Value>>,
@@ -883,6 +888,11 @@ where
     ///
     /// Returns a merkleization or encoding error without changing the database.
     #[commonware_macros::stability(ALPHA)]
+    #[tracing::instrument(
+        name = "qmdb.current.ordered.batch.merkleize_prepared",
+        level = "info",
+        skip_all
+    )]
     pub async fn merkleize_prepared<E, I>(
         self,
         db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
@@ -1004,13 +1014,15 @@ fn build_chunk_overlay<F: Graftable, K: Sync, B: bitmap::Readable<N> + Sync, con
 }
 
 /// Merkleize grafted chunk digests while retaining the reachable ancestors.
-async fn merkleize_grafted_batch<F, H, S, const N: usize>(
+///
+/// Submits the work as one strategy job before returning. The returned future only waits for it.
+fn merkleize_grafted_batch<F, H, S, const N: usize>(
     strategy: &S,
     grafted_parent: Arc<GenericMerkleizedBatch<F, H::Digest, S>>,
     grafted_tree: &Arc<Mem<F, H::Digest>>,
     graft_inputs: Vec<(usize, H::Digest, [u8; N])>,
     grafting_height: u32,
-) -> Arc<GenericMerkleizedBatch<F, H::Digest, S>>
+) -> impl Future<Output = Arc<GenericMerkleizedBatch<F, H::Digest, S>>> + Send + use<F, H, S, N>
 where
     F: Graftable,
     H: Hasher,
@@ -1020,24 +1032,22 @@ where
     let mut grafted_batch = grafted_parent.new_batch();
     let ancestors = grafted_batch.retain_ancestors();
     let grafted_tree = Arc::clone(grafted_tree);
-    strategy
-        .spawn(graft_inputs.len(), move |strategy| {
-            let new_leaves = grafting::grafted_leaf_digests::<H, _, N>(&strategy, graft_inputs);
-            for (chunk_idx, digest) in new_leaves {
-                if chunk_idx < old_grafted_leaves {
-                    grafted_batch = grafted_batch
-                        .update_leaf_digest(Location::<F>::new(chunk_idx as u64), digest)
-                        .expect("update_leaf_digest failed");
-                } else {
-                    grafted_batch = grafted_batch.add_leaf_digest(digest);
-                }
+    strategy.spawn(graft_inputs.len(), move |strategy| {
+        let new_leaves = grafting::grafted_leaf_digests::<H, _, N>(&strategy, graft_inputs);
+        for (chunk_idx, digest) in new_leaves {
+            if chunk_idx < old_grafted_leaves {
+                grafted_batch = grafted_batch
+                    .update_leaf_digest(Location::<F>::new(chunk_idx as u64), digest)
+                    .expect("update_leaf_digest failed");
+            } else {
+                grafted_batch = grafted_batch.add_leaf_digest(digest);
             }
-            let grafted_hasher = grafting::hasher::<F, H>(grafting_height);
-            let merkleized = grafted_batch.merkleize(&grafted_tree, &grafted_hasher);
-            drop(ancestors);
-            merkleized
-        })
-        .await
+        }
+        let grafted_hasher = grafting::hasher::<F, H>(grafting_height);
+        let merkleized = grafted_batch.merkleize(&grafted_tree, &grafted_hasher);
+        drop(ancestors);
+        merkleized
+    })
 }
 
 /// Compute the current layer (bitmap + grafted tree + canonical root) on top of a merkleized any
@@ -1051,7 +1061,7 @@ async fn compute_current_layer<F, E, U, C, I, H, const N: usize, S>(
     inner: Arc<any::batch::MerkleizedBatch<F, H, U, S>>,
     db: &super::db::Db<F, E, C, I, H, U, N, S>,
     grafted_parent: &Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>>,
-    mut bitmap: BitmapView<'_, N>,
+    bitmap: BitmapView<'_, N>,
 ) -> Result<Arc<MerkleizedBatch<F, H, U, N, S>>, Error<F>>
 where
     F: Graftable,
@@ -1062,6 +1072,30 @@ where
     U: update::Update,
     S: Strategy,
     Operation<F, U>: Codec,
+{
+    let (batch, ()) = compute_current_layer_with(inner, db, grafted_parent, bitmap, || ()).await?;
+    Ok(batch)
+}
+
+/// Like [`compute_current_layer`], but also runs `work` on the calling task and returns its result.
+/// `work` overlaps the grafted tree's hashing when the strategy hands that hashing to a worker.
+async fn compute_current_layer_with<F, E, U, C, I, H, const N: usize, S, R>(
+    inner: Arc<any::batch::MerkleizedBatch<F, H, U, S>>,
+    db: &super::db::Db<F, E, C, I, H, U, N, S>,
+    grafted_parent: &Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>>,
+    mut bitmap: BitmapView<'_, N>,
+    work: impl FnOnce() -> R + Send,
+) -> Result<(Arc<MerkleizedBatch<F, H, U, N, S>>, R), Error<F>>
+where
+    F: Graftable,
+    E: Context,
+    C: Contiguous<Item = Operation<F, U>>,
+    I: UnorderedIndex<Value = Location<F>>,
+    H: Hasher,
+    U: update::Update,
+    S: Strategy,
+    Operation<F, U>: Codec,
+    R: Send,
 {
     let batch_len = inner.journal_batch.items().len();
     let batch_base = *inner.bounds.tip.size - batch_len as u64;
@@ -1134,20 +1168,25 @@ where
     // Run graft hashing and the grafted batch's build and merkleization as one strategy job,
     // against a view of the DB's grafted tree. An empty graft set hashes nothing, so it
     // merkleizes without submitting a job.
-    let grafted_batch = if graft_inputs.is_empty() {
+    let (grafted_batch, output) = if graft_inputs.is_empty() {
         let grafted_hasher = grafting::hasher::<F, H>(grafting_height);
-        grafted_parent
+        let grafted_batch = grafted_parent
             .new_batch()
-            .merkleize(&db.grafted_tree, &grafted_hasher)
+            .merkleize(&db.grafted_tree, &grafted_hasher);
+        (grafted_batch, work())
     } else {
-        merkleize_grafted_batch::<F, H, S, N>(
+        let job = merkleize_grafted_batch::<F, H, S, N>(
             &db.strategy,
             Arc::clone(grafted_parent),
             &db.grafted_tree,
             graft_inputs,
             grafting_height,
-        )
-        .await
+        );
+
+        // The job needs no polling to run, so awaiting it after `work` keeps the overlap and lets
+        // the strategy count `work` as overlap rather than as waiting.
+        let output = work();
+        (job.await, output)
     };
 
     // Layer this batch's overlay on before computing the canonical root, so that the root
@@ -1173,14 +1212,15 @@ where
     )?;
     let canonical_root = ops_root_witness.root::<H>(&ops_root);
 
-    Ok(Arc::new(MerkleizedBatch {
+    let batch = Arc::new(MerkleizedBatch {
         inner,
         grafted: grafted_batch,
         bitmap: bitmap.overlays,
         canonical_root,
         ops_root_witness,
         pruned_chunks: Widen::widen(pruned_chunks),
-    }))
+    });
+    Ok((batch, output))
 }
 
 /// A batch's speculative bitmap overlays, oldest first. Read through [`BitmapView`].

@@ -116,7 +116,7 @@ mod test {
 
     #[test_traced]
     fn test_merkleize_prepared_matches_speculation() {
-        use crate::qmdb::current::batch::Slot;
+        use crate::qmdb::{any::test::counter, current::batch::Slot};
         use commonware_cryptography::Hasher as _;
         use commonware_runtime::{Runner as _, Supervisor as _};
 
@@ -192,7 +192,14 @@ mod test {
                 assert_eq!(db.bounds(), old_bounds);
                 let tip = proposal.tip().clone();
                 assert_eq!(tip.root(), expected.root());
+
+                // The encoded entries are appended only when no ancestor is still pending.
+                let before = counter(&ctx, "append_prepared_calls_total");
                 db = proposal.apply(db).await.unwrap();
+                assert_eq!(
+                    counter(&ctx, "append_prepared_calls_total") - before,
+                    u64::from(parent.is_none())
+                );
                 drop((p, q, parent));
                 assert_eq!(tip.root(), expected.root());
                 assert_eq!(tip.ops_root(), expected.ops_root());
@@ -283,7 +290,11 @@ mod test {
                 .unwrap();
             let expected = proposal.tip().root();
             db = db.apply_batch(parent).await.unwrap();
+
+            // The parent is no longer pending, so the encoded entries are appended.
+            let before = counter(&ctx, "append_prepared_calls_total");
             db = proposal.apply(db).await.unwrap();
+            assert_eq!(counter(&ctx, "append_prepared_calls_total") - before, 1);
             assert_eq!(db.root(), expected);
             db = db.sync().await.unwrap();
             drop(db);
