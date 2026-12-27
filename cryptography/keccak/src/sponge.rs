@@ -191,11 +191,11 @@ impl<const RATE: usize> Shake<RATE> {
         add_few_bytes(&mut self.state, RATE - 1, &[0x80]);
     }
 
+    /// Pads the state in place and writes the digest from the first output block.
     /// SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
-    /// The digest fits in the first output block.
     #[inline(always)]
     pub(super) fn digest<const N: usize>(
-        mut self,
+        &mut self,
         suffix: u8,
         out: &mut [u8; N],
         permute: impl FnOnce(&mut [u64; WORDS]),
@@ -399,6 +399,9 @@ impl<S: Simd> Operation<S> for Sha3<'_, 64> {
 
 /// Computes SHA3-256 over the concatenation of `parts`.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
+    if let [input] = parts {
+        return crate::hash(input);
+    }
     let mut output = [0; 32];
     dispatch(Sha3 {
         parts,
