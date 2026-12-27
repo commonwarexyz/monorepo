@@ -1829,6 +1829,7 @@ async fn rollback_stage<P: Simplex, C: Crashes<P>>(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use commonware_macros::test_group;
 
     /// A tear that applies a torn plan records the torn-crash label; a clean
     /// plan, or a crash outside a tear scope, records none.
@@ -2040,6 +2041,7 @@ pub(super) mod tests {
     /// A live control of safety before liveness: a violation recorded at the
     /// terminal liveness gate, which then times out, is reported instead of the
     /// liveness failure.
+    #[test_group("slow")]
     #[test]
     fn a_violation_is_reported_before_a_liveness_failure() {
         let message = planted_failure(7, seams::Plant::StalledViolation);

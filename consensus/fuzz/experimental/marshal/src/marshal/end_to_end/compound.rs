@@ -396,6 +396,7 @@ pub(crate) mod tests {
         strategy::{HeaderMutation, StrategyChoice},
         utils::Partition,
     };
+    use commonware_macros::test_group;
     use commonware_utils::{NZU32, TestRng};
     use rand::Rng as _;
     use std::{
@@ -749,6 +750,7 @@ pub(crate) mod tests {
 
     /// A compound run whose restarted node cannot progress after GST fails with
     /// the named progress panic, not the runtime timeout.
+    #[test_group("slow")]
     #[test]
     fn a_compound_stall_after_gst_names_its_failure() {
         for coding in [false, true] {
@@ -1024,6 +1026,7 @@ pub(crate) mod tests {
 
     /// The checked-liveness label follows the post-GST verdict: a run whose
     /// victim misses its target records none, on both stacks.
+    #[test_group("slow")]
     #[test]
     fn a_failed_post_gst_check_records_no_checked_liveness() {
         use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
@@ -1040,6 +1043,7 @@ pub(crate) mod tests {
     /// Control of the stretched post-GST window: with liveness-safe timers
     /// that stretch it, a node that cannot reach its target after GST still
     /// fails the run by name, after the stretched window.
+    #[test_group("slow")]
     #[test]
     fn a_stall_under_stretched_timers_names_its_failure() {
         let settings = Settings {
@@ -1055,6 +1059,7 @@ pub(crate) mod tests {
     /// Control of the per-node handoff switch, checked side: a plan that
     /// gives honest nodes `Stage` over the input's `Wait`, and no `Vote`,
     /// keeps the liveness verdict.
+    #[test_group("slow")]
     #[test]
     fn a_stall_under_stage_handoffs_names_its_failure() {
         let settings = stage_handoffs();
@@ -1069,6 +1074,7 @@ pub(crate) mod tests {
     /// Control of the per-node handoff switch under the cyclic elector: a
     /// plan that gives an honest node `Vote` over the input's `Wait` keeps the
     /// liveness verdict.
+    #[test_group("slow")]
     #[test]
     fn a_stall_under_a_vote_handoff_names_its_failure() {
         let settings = vote_handoffs();
@@ -1425,6 +1431,7 @@ pub(crate) mod tests {
     /// end of the message, and the same run under a persistent cut, which
     /// checks safety only, ends without a panic, on both stacks. The crash
     /// holds phase 1 to GST, so phase 2 runs.
+    #[test_group("slow")]
     #[test]
     fn only_a_persistent_cut_excuses_a_post_gst_stall() {
         let modes = [ChannelCutMode::Temporary, ChannelCutMode::Persistent];
@@ -1708,6 +1715,7 @@ pub(crate) mod tests {
     /// reach, a crash run under temporary congestion fails by name after the
     /// limits lift, and the same run under persistent congestion, which
     /// checks safety only, ends without a panic, on both stacks.
+    #[test_group("slow")]
     #[test]
     fn only_persistent_congestion_excuses_a_post_gst_stall() {
         let modes = [CongestionMode::Temporary, CongestionMode::Persistent];
@@ -1833,6 +1841,7 @@ pub(crate) mod tests {
     /// without a panic when either checks safety only (`Stage` handoffs under
     /// a persistent cut, an aggressive plan under a temporary cut), on both
     /// stacks.
+    #[test_group("slow")]
     #[test]
     fn a_stall_under_settings_and_a_cut_fails_only_when_both_check_progress() {
         let temporary = cut(

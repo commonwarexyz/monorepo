@@ -1086,6 +1086,7 @@ mod tests {
     };
     use commonware_consensus_fuzz_core::NAMESPACE;
     use commonware_cryptography::{Hasher as _, Sha256};
+    use commonware_macros::test_group;
     use commonware_parallel::Sequential;
     use commonware_utils::iter::NonEmpty;
     use std::{collections::BTreeMap, path::PathBuf};
@@ -1357,6 +1358,7 @@ mod tests {
         );
     }
 
+    #[test_group("slow")]
     #[test]
     fn static_split_without_progress_after_gst_names_its_failure() {
         let mut input = explicit(0, &[]);

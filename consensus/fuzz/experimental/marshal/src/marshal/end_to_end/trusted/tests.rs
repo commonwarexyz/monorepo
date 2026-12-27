@@ -22,6 +22,7 @@ use commonware_consensus_fuzz_core::{
     strategy::StrategyChoice,
 };
 use commonware_cryptography::certificate::Verifier as _;
+use commonware_macros::test_group;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_runtime::Runner as _;
 use commonware_utils::sync::Mutex;
@@ -991,6 +992,7 @@ impl<P: Simplex> Prefix<P> for Retry {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn a_refused_crash_or_restart_loop_is_ended_at_its_budget() {
     // A refusal costs simulated time, so the runner's budget ends the loop before its
@@ -1107,6 +1109,7 @@ fn a_prefix_ended_inside_a_marshal_read_releases_cleanly() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn a_marshal_continuation_never_waits_for_progress() {
     // No block past the epoch boundary is ever finalized, so a target past it is never
@@ -1142,6 +1145,7 @@ fn a_marshal_continuation_never_waits_for_progress() {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn hooked_marshal_runs_are_deterministic() {
     let state = |base: Base, seed: u8| {
@@ -1802,6 +1806,7 @@ async fn ts0001<P: Simplex>(cx: &PrefixContext<P>, card: &Card) {
     }
 }
 
+#[test_group("slow")]
 #[test]
 fn card_prefixes_leave_every_standard_base_reliable() {
     // The canonical input, which a reach check replays, and a connected one.

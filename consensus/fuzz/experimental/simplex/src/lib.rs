@@ -6530,6 +6530,7 @@ mod tests {
     /// Both Twins roles and a Chaos episode run under threshold VRF leader
     /// election, over stable terms with lookahead and a `Vote` handoff too (a
     /// no-panic smoke of the VRF targets' runners).
+    #[test_group("slow")]
     #[test]
     fn threshold_vrf_runs_twins_and_chaos() {
         let stable = FuzzInput {
@@ -7550,6 +7551,7 @@ mod tests {
     /// with a clog, a run with slow links and a degraded run of four correct
     /// validators each heal at GST and then fail with the named post-GST
     /// failure.
+    #[test_group("slow")]
     #[test]
     fn connected_clog_slow_and_degraded_runs_stall_after_gst() {
         let connected = test_input(SEED, 5, TermLength::ONE);
@@ -7720,6 +7722,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[test_group("slow")]
     #[test]
     fn cut_run_without_progress_after_gst_names_its_failure() {
         // A 2-2 cut with the most containers: its window (420 s) is as long as the
@@ -7832,6 +7835,7 @@ mod tests {
     /// five or six nodes, under the cut that leaves no side a quorum, with the
     /// named post-GST failure. The healthy side is the same input in
     /// [`n5_and_n6_standard_runs_pass`].
+    #[test_group("slow")]
     #[test]
     fn an_unreachable_target_fails_a_cut_n5_or_n6_run() {
         let cut = n5_and_n6_inputs().into_iter().filter(|input| {
@@ -7854,6 +7858,7 @@ mod tests {
     /// The checked-liveness label follows the progress verdict: a degraded
     /// run records it once its progress check passes, and a run whose check
     /// fails after its GST records none.
+    #[test_group("slow")]
     #[test]
     fn the_checked_liveness_label_follows_the_verdict() {
         let input = FuzzInput {
@@ -7872,6 +7877,7 @@ mod tests {
     /// A connected degraded run that checks progress and makes none after its
     /// GST fails with the named failure of a cut run, before its runtime
     /// deadline.
+    #[test_group("slow")]
     #[test]
     fn degraded_run_without_progress_after_gst_names_its_failure() {
         // The most containers: its window (420 s) is as long as the deadline of
@@ -7902,6 +7908,7 @@ mod tests {
     /// the named failure at the end of its window, before its runtime
     /// deadline, and gives each honest node's state, the voter gauges, the
     /// fault counts and the held messages.
+    #[test_group("slow")]
     #[test]
     fn connected_run_without_progress_names_its_failure() {
         // The most containers: the window is 420 s from the start.
@@ -7940,6 +7947,7 @@ mod tests {
     /// A stall after a clogged run on the same thread (as libFuzzer runs inputs)
     /// reports only its own held messages: none, since it holds nothing,
     /// whatever the clogged run held.
+    #[test_group("slow")]
     #[test]
     fn a_stall_after_a_clogged_run_reports_no_held_messages() {
         clog::Clogged {
@@ -7965,6 +7973,7 @@ mod tests {
 
     /// The same control as a plain `should_panic`: the panic is the named
     /// failure, not the runtime timeout.
+    #[test_group("slow")]
     #[test]
     #[should_panic(
         expected = "simplex: no progress within 420s: phase=connected; node1={baseline=0"
@@ -8083,6 +8092,7 @@ mod tests {
     /// A liveness-safe knob run is still checked for progress: with no
     /// progress it fails with the named failure, after the connected window
     /// stretched by its knobs (150% with skips disabled).
+    #[test_group("slow")]
     #[test]
     fn a_liveness_safe_knob_run_without_progress_names_its_failure() {
         use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
@@ -8266,6 +8276,7 @@ mod tests {
     /// stretched by its slowest engine. Salt 11 gives half the honest engines
     /// the liveness-safe skip policy, skips disabled, which stretches the
     /// window by 150%; the run's own knobs are the defaults.
+    #[test_group("slow")]
     #[test]
     fn a_liveness_safe_hetero_run_without_progress_names_its_failure() {
         use commonware_consensus_fuzz_core::hetero::{HeteroMode, Pattern, TIMERS};
@@ -8398,6 +8409,7 @@ mod tests {
 
     /// The post-GST progress check covers a congested run: a run under
     /// temporary limits that cannot progress fails with the named failure.
+    #[test_group("slow")]
     #[test]
     fn temporary_congestion_without_progress_after_gst_names_its_failure() {
         let plan = congestion_of(CongestionMode::Temporary, 256, NonZeroUsize::new(2), true);
@@ -8510,6 +8522,7 @@ mod tests {
     /// The post-GST progress check covers a run with a cut of the block relay:
     /// a run under a temporary cut that cannot progress fails with the named
     /// failure.
+    #[test_group("slow")]
     #[test]
     fn a_temporary_channel_cut_without_progress_after_gst_names_its_failure() {
         use channel_cut::{ChannelCutMode, ChannelMask, Direction, Scope};
@@ -8799,6 +8812,7 @@ mod tests {
 
     /// The post-GST progress check covers a profile run: a run under a gray
     /// failure and clogs that cannot progress fails with the named failure.
+    #[test_group("slow")]
     #[test]
     fn a_profile_run_without_progress_after_gst_names_its_failure() {
         let input = profiled_input(fault_profile::Profile::GrayAndClog, 3);
@@ -9383,6 +9397,7 @@ mod tests {
         }
     }
 
+    #[test_group("slow")]
     #[test]
     fn a_panic_prints_the_fault_summary_once() {
         let input = FuzzInput {
@@ -9803,6 +9818,7 @@ mod tests {
 
     /// An adaptive cut that stalls before completing its schedule still waits
     /// until its GST, heals at GST, and enforces post-GST progress.
+    #[test_group("slow")]
     #[test]
     fn adaptive_cut_stalled_before_gst_heals_at_gst_and_checks_post_gst_progress() {
         let input = adaptive_input(3);
