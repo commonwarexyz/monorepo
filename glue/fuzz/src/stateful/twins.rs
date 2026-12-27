@@ -864,6 +864,7 @@ mod tests {
             #[cfg(feature = $feature)]
             mod $name {
                 use super::*;
+                use commonware_macros::test_group;
 
                 /// Runs one fixed input and asserts the checks were not vacuous.
                 fn measured(input: StatefulTwinsFuzzInput) -> RunReport {
@@ -1014,6 +1015,7 @@ mod tests {
                 /// A planted-fault control of I16: correct nodes that cannot
                 /// reach their post-prefix count fail a checked run, under the
                 /// `Wait` and the `Stage` handoff.
+                #[test_group("slow")]
                 #[test]
                 fn a_checked_run_without_post_prefix_progress_fails() {
                     let _knobs = knobs::force(ClusterSettings::DEFAULT);
@@ -1034,6 +1036,7 @@ mod tests {
                 /// The safety checks run before a stalled checked run fails:
                 /// with a workload fault (I14) planted on the same stalled run,
                 /// it fails with I14.
+                #[test_group("slow")]
                 #[test]
                 fn a_stalled_checked_run_fails_safety_first() {
                     use crate::stateful::backend::plant::{self, Workload};
@@ -1055,6 +1058,7 @@ mod tests {
                 /// `Handoff::Vote` checks safety only: without post-prefix
                 /// progress it passes and reports
                 /// [`LivenessSkip::SafetyOnlyTarget`].
+                #[test_group("slow")]
                 #[test]
                 fn a_vote_given_to_a_correct_node_checks_safety_only() {
                     use crate::stateful::knobs::{
@@ -1094,6 +1098,7 @@ mod tests {
                 /// compromised identity an aggressive timer leaves both its
                 /// halves on the run's settings, so the run checks post-prefix
                 /// progress: it passes, and without that progress it fails.
+                #[test_group("slow")]
                 #[test]
                 fn an_override_of_the_compromised_identity_keeps_i16() {
                     use crate::stateful::knobs::{
@@ -1167,6 +1172,7 @@ mod tests {
                 /// A run whose script has no bound, and a run under the `Vote`
                 /// handoff, check safety only: without post-prefix progress
                 /// they pass and report the skip.
+                #[test_group("slow")]
                 #[test]
                 fn unchecked_runs_check_safety_only() {
                     let _knobs = knobs::force(ClusterSettings::DEFAULT);

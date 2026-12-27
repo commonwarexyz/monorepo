@@ -309,6 +309,7 @@ mod tests {
         liveness::{LivenessOutcome, LivenessSkip},
     };
     use commonware_consensus::types::TermLength;
+    use commonware_macros::test_group;
     use commonware_utils::NZU32;
 
     fn tape(seed: u8) -> Vec<u8> {
@@ -398,6 +399,7 @@ mod tests {
     /// A planted control of I16: an unpruned run that passes unplanted fails with
     /// `I16 violated:` once one node is isolated at GST. With a workload fault (I14) planted on
     /// the same stalled run, the safety checks run first and it fails with `I14 violated:`.
+    #[test_group("slow")]
     #[test]
     fn a_node_isolated_after_the_crashes_fails_i16_after_the_safety_checks() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);

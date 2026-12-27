@@ -79,6 +79,7 @@ mod tests {
         storage_io::{self, seams, seams::Summary},
     };
     use commonware_consensus::types::TermLength;
+    use commonware_macros::test_group;
     use commonware_utils::NZU32;
     use std::collections::BTreeSet;
 
@@ -204,6 +205,7 @@ mod tests {
     }
 
     /// Forks and restarts over the keyless adapters.
+    #[test_group("slow")]
     #[test]
     fn keyless_forks_and_restarts_hold_invariants() {
         measured(input(DatabaseKind::KeylessStandard, 5, 3, 3, 17));
@@ -211,6 +213,7 @@ mod tests {
     }
 
     /// I6: a replayed input fails, or passes, identically, for every backend.
+    #[test_group("slow")]
     #[test]
     fn replay_is_reproducible() {
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
@@ -478,6 +481,7 @@ mod tests {
 
     /// Every mode of a plan over every backend: every run measures what it
     /// checks, and a replayed run does the same (I6).
+    #[test_group("slow")]
     #[test]
     fn every_mode_over_every_backend_smoke_and_replays() {
         let modes = [storage(4, 7, 0), storage(7, 0, 1), storage(6, 0, 1)];
@@ -498,6 +502,7 @@ mod tests {
     /// reads its state back: each run measures what it checks. A read the
     /// engine's execution or the read-back of I14 meets stops the victim
     /// like any other.
+    #[test_group("slow")]
     #[test]
     fn an_io_error_plan_on_reads_smoke() {
         let backends = [
@@ -521,6 +526,7 @@ mod tests {
     /// three rates, over every backend that reads its state back: a read
     /// failure the engine's execution or the read-back of I14 meets stops the
     /// victim, and each run measures what it checks.
+    #[test_group("slow")]
     #[test]
     fn an_io_error_plan_on_database_reads_smoke() {
         let _confined = seams::confine("-qmdb-");

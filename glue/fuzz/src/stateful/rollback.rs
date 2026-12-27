@@ -810,6 +810,7 @@ mod tests {
         Certificate, Finalize, Notarize, Nullification, Nullify, Proposal,
     };
     use commonware_cryptography::{Hasher as _, Sha256};
+    use commonware_macros::test_group;
     use commonware_parallel::Sequential;
     use commonware_utils::{NZU32, channel::oneshot::error::TryRecvError, non_empty};
     use std::{cell::RefCell, collections::BTreeSet};
@@ -1488,6 +1489,7 @@ mod tests {
     /// pruned crashing runs watch only the surviving 3-node quorum (`P`, `O1`,
     /// `O2`), so isolating `L` at GST still passes while isolating `P` fails
     /// with `I16 violated:`.
+    #[test_group("slow")]
     #[test]
     fn rollback_checks_i16_and_detects_post_gst_stall() {
         use crate::stateful::{
