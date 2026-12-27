@@ -480,6 +480,11 @@ pub(crate) mod seams {
         /// counts as empty, so every record the journal replays after it is
         /// new.
         FlipAddsRecord,
+        /// At the flip of a storage bit flip plan, the read before the flip
+        /// holds one more record, in a section after every section it held
+        /// and the flipped one, so the replay after the flip lacks a record of
+        /// a section the flip did not change.
+        FlipLosesUnflippedRecord,
         /// At the first step boundary of an armed storage plan, a task that
         /// is not the victim's panics.
         StrayPanic,
@@ -2789,8 +2794,8 @@ pub(super) mod tests {
 
     /// A bit flip in a non-final page of one of the victim's closed journal
     /// blobs, at its last crash of the unfaulted episode: the journal replays
-    /// no changed or new record, the victim stays down, and the other three
-    /// validators pass every check and the terminal liveness gate.
+    /// only what its recovery may return, the victim stays down, and the other
+    /// three validators pass every check and the terminal liveness gate.
     #[test]
     fn a_flipped_closed_blob_replays_no_new_record_and_the_survivors_live() {
         let _episode = crate::chaos::episode_held();
@@ -2824,6 +2829,26 @@ pub(super) mod tests {
         let mut input = storage_input();
         input.storage_io = storage_plan(StorageIoMode::Bitflip, Ops::NONE, victim, step);
         let message = planted_storage_failure(&input, seams::Plant::FlipAddsRecord);
+        assert!(
+            message.starts_with(super::super::storage::FLIP_DIVERGED),
+            "{message}"
+        );
+    }
+
+    /// The control of the flip check on the sections the flip did not
+    /// change: when the read before the flip holds a record of such a section
+    /// that the replay after it lacks, the episode fails.
+    #[test]
+    fn a_lost_record_of_an_unflipped_section_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, _, victim) = lifecycle(&unfaulted)
+            .into_iter()
+            .rfind(|(_, name, _)| *name != "Start")
+            .expect("the unfaulted episode crashes a validator");
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::Bitflip, Ops::NONE, victim, step);
+        let message = planted_storage_failure(&input, seams::Plant::FlipLosesUnflippedRecord);
         assert!(
             message.starts_with(super::super::storage::FLIP_DIVERGED),
             "{message}"

@@ -38,7 +38,9 @@
 //!   the journal exists (on every stack), its replay must then fail or return
 //!   the records it held before the flip as the journal recovers them: in
 //!   order, the flipped section a prefix of what it held, every other section
-//!   unchanged ([`FLIP_DIVERGED`]). A flip in a Marshal partition
+//!   unchanged ([`judge_journal_replay`] under
+//!   [`JournalFlipPolicy::AllowFlippedPrefix`], or [`FLIP_DIVERGED`]). A flip
+//!   in a Marshal partition
 //!   restarts the victim on the corrupted storage, with every panic of its
 //!   tasks accepted for the rest of the run: it may stop at the restart or
 //!   later, when it reads the corruption, and then stays down. A run whose
@@ -64,8 +66,8 @@ use commonware_consensus_fuzz_core::{
     FAULT_PHASE, FUZZ_LOG_ENV, JOURNAL_RELEASE_PASSES, JournalRecord,
     fault_budget::{self, Phase},
     storage_io::{
-        self, Ops, RESTART_OPS, StorageFaultController, StorageIoExt, StorageIoMode, StorageIoPlan,
-        flip_closed_blob_in,
+        self, JournalFlipPolicy, Ops, RESTART_OPS, StorageFaultController, StorageIoExt,
+        StorageIoMode, StorageIoPlan, flip_closed_blob_in, judge_journal_replay,
     },
 };
 use commonware_runtime::{
@@ -517,7 +519,7 @@ impl Faults {
     /// crashed victim opened, once its tasks were aborted; nothing for another
     /// plan. A flip in a voter journal is judged by `read`, the fallible
     /// replay of a voter journal partition in a numbered read, when it has
-    /// one for that partition ([`judge_replay`]).
+    /// one for that partition ([`judge_journal_replay`]).
     pub(crate) async fn flip<R>(&mut self, context: &deterministic::Context, read: R) -> Flipped
     where
         R: AsyncFn(&str, u64) -> Option<Result<Vec<JournalRecord>, String>>,
@@ -566,19 +568,26 @@ impl Faults {
         };
         let mut outcome = String::from("unread");
         if let Some(held) = before.get(&partition) {
-            let section = <[u8; 8]>::try_from(flip.name.as_slice())
-                .map(u64::from_be_bytes)
+            let section = flip
+                .journal_section()
                 .expect("a voter journal blob is named by its section");
             let replay = read(&partition, 2)
                 .await
                 .expect("the journal was read before");
-            outcome = judge_replay(held, section, replay).unwrap_or_else(|divergence| {
+            outcome = judge_journal_replay(
+                held,
+                section,
+                replay,
+                JournalFlipPolicy::AllowFlippedPrefix,
+            )
+            .unwrap_or_else(|divergence| {
                 panic!(
                     "{FLIP_DIVERGED}: node{}, partition {partition}, section {section}, flipped \
                      offset {} mask {:#04x}: {divergence}",
                     self.victim, flip.offset, flip.mask,
                 )
-            });
+            })
+            .to_string();
         }
         note(format!(
             "flip node={} partition={partition} blob={:02x?} offset={} mask={:#04x} replay={outcome}",
@@ -946,64 +955,6 @@ fn exit_verdict(
     })
 }
 
-/// Judges the replay of a flipped voter journal whose section `flipped` the
-/// flip changed, and which held `held` before the flip. A failed replay
-/// passes. A replay that returns records passes only as the journal recovers:
-/// in the order of `held`, the flipped section a prefix of what it held
-/// (empty for a flip in its first page), and every other section as it held
-/// it. Returns the outcome to log, or the divergence.
-fn judge_replay(
-    held: &[JournalRecord],
-    flipped: u64,
-    replay: Result<Vec<JournalRecord>, String>,
-) -> Result<String, String> {
-    let after = match replay {
-        Err(error) => return Ok(format!("rejected({error})")),
-        Ok(after) => after,
-    };
-    if let Some(pair) = after
-        .windows(2)
-        .find(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
-    {
-        return Err(format!(
-            "the record at section {} offset {} replays after section {} offset {}",
-            pair[1].0, pair[1].1, pair[0].0, pair[0].1
-        ));
-    }
-    let by_section = |records: &[JournalRecord]| {
-        let mut sections: BTreeMap<u64, Vec<JournalRecord>> = BTreeMap::new();
-        for record in records {
-            sections.entry(record.0).or_default().push(record.clone());
-        }
-        sections
-    };
-    let (kept, replayed) = (by_section(held), by_section(&after));
-    if let Some(section) = replayed.keys().find(|section| !kept.contains_key(section)) {
-        return Err(format!("section {section} was not held"));
-    }
-    for (section, records) in &kept {
-        let again = replayed.get(section).map_or(&[][..], Vec::as_slice);
-        let legal = if *section == flipped {
-            records.starts_with(again)
-        } else {
-            records.as_slice() == again
-        };
-        if !legal {
-            return Err(format!(
-                "section {section} replays {} records that are not {} of the {} it held",
-                again.len(),
-                if *section == flipped {
-                    "a prefix"
-                } else {
-                    "all"
-                },
-                records.len()
-            ));
-        }
-    }
-    Ok(format!("kept({} of {})", after.len(), held.len()))
-}
-
 /// Awaits `start`, the part of a victim's start that runs in the caller's
 /// task, as a victim poll; `None` when it panicked.
 async fn start_victim<T>(start: impl Future<Output = T>) -> Option<T> {
@@ -1250,75 +1201,6 @@ mod tests {
         assert_eq!(armed(), StorageIoPlan::OFF);
         let _armed = arm(&raw);
         assert_eq!(armed(), StorageIoPlan::OFF);
-    }
-
-    /// A replay that fails passes, and so does one the journal's recovery
-    /// allows: the flipped section truncated to a prefix, an earlier one
-    /// included, and every other section as held. A reordered replay, a gap
-    /// inside a section, a dropped record of an unflipped section, a changed
-    /// record and a section that was not held diverge.
-    #[test]
-    fn a_flipped_journal_replays_only_what_its_recovery_allows() {
-        let record = |section: u64, offset| (section, offset, vec![section as u8]);
-        let held = [
-            record(0, 0),
-            record(0, 8),
-            record(0, 16),
-            record(1, 0),
-            record(1, 8),
-        ];
-        let judge = |flipped, after: Vec<JournalRecord>| judge_replay(&held, flipped, Ok(after));
-        assert_eq!(
-            judge_replay(&held, 0, Err("checksum".into())),
-            Ok("rejected(checksum)".into())
-        );
-        assert_eq!(judge(1, held.to_vec()), Ok("kept(5 of 5)".into()));
-        // A flip in the first page of the earlier section keeps none of it,
-        // and the later section replays whole.
-        assert_eq!(
-            judge(0, vec![record(1, 0), record(1, 8)]),
-            Ok("kept(2 of 5)".into())
-        );
-        assert_eq!(
-            judge(0, vec![record(0, 0), record(1, 0), record(1, 8)]),
-            Ok("kept(3 of 5)".into())
-        );
-        assert_eq!(judge(1, held[..4].to_vec()), Ok("kept(4 of 5)".into()));
-        for (name, flipped, after) in [
-            (
-                "reordered",
-                0,
-                vec![record(1, 0), record(0, 0), record(1, 8)],
-            ),
-            (
-                "repeated",
-                0,
-                vec![record(0, 0), record(0, 0), record(1, 0), record(1, 8)],
-            ),
-            (
-                "gap inside the flipped section",
-                0,
-                vec![record(0, 0), record(0, 16), record(1, 0), record(1, 8)],
-            ),
-            ("unflipped section dropped", 0, vec![record(0, 0)]),
-            (
-                "unflipped section truncated",
-                1,
-                vec![record(0, 0), record(1, 0), record(1, 8)],
-            ),
-            (
-                "changed record",
-                1,
-                vec![record(0, 0), record(0, 8), (0, 16, vec![9]), record(1, 0)],
-            ),
-            (
-                "section not held",
-                1,
-                [held.to_vec(), vec![record(2, 0)]].concat(),
-            ),
-        ] {
-            assert!(judge(flipped, after).is_err(), "{name}");
-        }
     }
 
     /// A crash claims started syncs up to its own time, and after a live
