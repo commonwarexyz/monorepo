@@ -562,7 +562,7 @@ fn arm_round<S: Neon>(simd: S, a: &mut [u64; WORDS], constant: u64) {
 }
 
 /// Permutes one state in place.
-#[inline]
+#[inline(never)]
 pub fn permute(state: &mut [u64; WORDS]) {
     rounds(Registers, state);
 }
