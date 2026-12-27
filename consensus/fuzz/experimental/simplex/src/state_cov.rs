@@ -32,8 +32,11 @@ use commonware_consensus_fuzz_core::{
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_runtime::telemetry::traces::collector::RecordedEvent;
 use rand_core::CryptoRng;
-use sancov::Counters;
-use std::collections::{BTreeMap, BTreeSet};
+use sancov::{Counter, Counters};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU8, Ordering},
+};
 use tracing::Level;
 
 fn lower_hex(bytes: &[u8]) -> String {
@@ -191,31 +194,71 @@ pub(crate) const STATE_COUNTERS: usize = 1 << 16;
 
 static COUNTERS: Counters<STATE_COUNTERS> = Counters::new();
 
-/// Raw pointer to the counter bytes.
-///
-/// SAFETY: `Counters<N>` is `#[repr(transparent)]` over `UnsafeCell<[u8; N]>`
-/// (documented and relied upon by the crate itself), so a shared reference
-/// aliases a `[u8; N]` with interior mutability. `reset` and `observe` run
-/// single-threaded at a run boundary; nothing else touches the table.
-fn table() -> *mut u8 {
-    &COUNTERS as *const Counters<STATE_COUNTERS> as *mut u8
+/// One libFuzzer PC-table entry (PC, flags) per counter. libFuzzer counts a lit
+/// counter as covered (its `cov:` figure) through the entry at the same index,
+/// and only while the registered counters and PC-table entries are equal in
+/// number; counters without a table leave `cov:` at zero for the whole
+/// process. The PCs are indexes, not code addresses: libFuzzer reads them only
+/// to print coverage. Flag bit 0 marks the first entry as a function entry, as
+/// libFuzzer expects of the first entry of every table.
+#[cfg(any(fuzzing, test))]
+static PC_TABLE: [[usize; 2]; STATE_COUNTERS] = pc_table();
+
+#[cfg(any(fuzzing, test))]
+const fn pc_table() -> [[usize; 2]; STATE_COUNTERS] {
+    let mut table = [[0; 2]; STATE_COUNTERS];
+    let mut i = 0;
+    while i < STATE_COUNTERS {
+        table[i][0] = i + 1;
+        i += 1;
+    }
+    table[0][1] = 1;
+    table
 }
 
-/// Registers the table with the SanitizerCoverage consumer (once) and zeroes it.
+#[cfg(fuzzing)]
+unsafe extern "C" {
+    fn __sanitizer_cov_pcs_init(start: *const usize, end: *const usize);
+}
+
+/// The counters as atomics, so a run on any thread updates them without a
+/// data race.
+fn cells() -> &'static [AtomicU8; STATE_COUNTERS] {
+    let counters: &'static [Counter; STATE_COUNTERS] = COUNTERS.as_array();
+    // SAFETY: sancov declares `Counter` `#[repr(transparent)]` over `AtomicU8`,
+    // so `[Counter; N]` and `[AtomicU8; N]` have the same layout. The cast keeps
+    // the reference's provenance, lifetime and shared, interior-mutable access.
+    unsafe { &*std::ptr::from_ref(counters).cast::<[AtomicU8; STATE_COUNTERS]>() }
+}
+
+/// Registers the counters and their PC table with the SanitizerCoverage
+/// consumer (once) and zeroes the counters.
 ///
 /// Called at the start of every run so the counters reflect that run alone.
-/// Registration touches a sanitizer symbol that only exists under
-/// `-fsanitize=fuzzer`, so it is gated to fuzzing builds; the zeroing is a
-/// harmless no-op elsewhere.
+/// Registration touches sanitizer symbols that only exist under
+/// `-fsanitize=fuzzer`, so it is gated to fuzzing builds.
 pub fn reset() {
     #[cfg(fuzzing)]
     {
         use std::sync::Once;
         static REGISTERED: Once = Once::new();
-        REGISTERED.call_once(|| COUNTERS.register());
+        REGISTERED.call_once(|| {
+            COUNTERS.register();
+            let pcs = PC_TABLE.as_flattened().as_ptr_range();
+            // SAFETY: the table is a `static` of `PCTableEntry` pairs, so the
+            // bounds stay valid for the process; libFuzzer only reads them.
+            // Registered right after the counters, the table takes the same
+            // module index as the counters.
+            unsafe { __sanitizer_cov_pcs_init(pcs.start, pcs.end) };
+        });
     }
-    // SAFETY: see `table`.
-    unsafe { core::ptr::write_bytes(table(), 0, STATE_COUNTERS) };
+    clear(cells());
+}
+
+fn clear(cells: &[AtomicU8]) {
+    for cell in cells {
+        cell.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Lights state tokens plus timeout-reason tokens extracted from runtime metrics.
@@ -233,13 +276,18 @@ pub fn observe_trace_events(events: &[RecordedEvent]) {
 }
 
 pub fn observe_tokens(tokens: impl IntoIterator<Item = String>) {
+    light(cells(), tokens);
+}
+
+/// Adds one, saturating, to the counter each token hashes to. Runs that light
+/// the table at once can lose an increment; libFuzzer runs one input at a time.
+fn light(cells: &[AtomicU8], tokens: impl IntoIterator<Item = String>) {
     for token in tokens {
-        let idx = (fnv1a_hash(token.as_bytes()) % STATE_COUNTERS as u64) as usize;
-        // SAFETY: see `table`; `idx < STATE_COUNTERS` by construction.
-        unsafe {
-            let cell = table().add(idx);
-            cell.write(cell.read().saturating_add(1));
-        }
+        let cell = &cells[(fnv1a_hash(token.as_bytes()) % cells.len() as u64) as usize];
+        cell.store(
+            cell.load(Ordering::Relaxed).saturating_add(1),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -1393,5 +1441,61 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
                 .count(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+#[commonware_macros::test_group("miri")]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn pc_table_pairs_every_counter() {
+        let counters = COUNTERS.as_array().as_ptr_range();
+        let pcs = PC_TABLE.as_flattened().as_ptr_range();
+        // libFuzzer's counts: one byte per counter, two words per PC entry.
+        let counter_count = counters.end as usize - counters.start as usize;
+        let entry_count = (pcs.end as usize - pcs.start as usize) / (2 * size_of::<usize>());
+        assert_eq!(counter_count, STATE_COUNTERS);
+        assert_eq!(entry_count, counter_count);
+        assert_eq!(
+            PC_TABLE[0][1], 1,
+            "the first entry must be a function entry"
+        );
+        assert!(PC_TABLE[1..].iter().all(|entry| entry[1] == 0));
+        assert!(PC_TABLE[0][0] > 0);
+        assert!(PC_TABLE.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+    }
+
+    #[test]
+    fn cells_alias_the_registered_counters() {
+        let cells = cells();
+        assert_eq!(
+            cells.as_ptr().cast::<u8>(),
+            COUNTERS.as_array().as_ptr().cast::<u8>()
+        );
+        assert_eq!(size_of_val(cells), size_of_val(COUNTERS.as_array()));
+        // A read and a write through the cast at both ends of the table; adding
+        // zero leaves concurrent runs' counts unchanged.
+        for cell in [&cells[0], &cells[STATE_COUNTERS - 1]] {
+            let _ = cell.fetch_add(0, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn light_saturates_and_clear_zeroes() {
+        let one = [const { AtomicU8::new(0) }; 1];
+        light(&one, (0..300).map(|i| format!("token:{i}")));
+        assert_eq!(one[0].load(Ordering::Relaxed), u8::MAX);
+        clear(&one);
+        assert_eq!(one[0].load(Ordering::Relaxed), 0);
+
+        let table = [const { AtomicU8::new(0) }; 64];
+        light(&table, ["a".to_string(), "a".to_string()]);
+        let lit = (fnv1a_hash(b"a") % table.len() as u64) as usize;
+        for (idx, cell) in table.iter().enumerate() {
+            let expected = if idx == lit { 2 } else { 0 };
+            assert_eq!(cell.load(Ordering::Relaxed), expected, "counter {idx}");
+        }
     }
 }
