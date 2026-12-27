@@ -427,7 +427,7 @@ fn warn_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
         let Some(actor) = warn_actor(event) else {
             continue;
         };
-        let kind = warn_kind(&event.metadata.content);
+        let kind = warn_kind(event);
         tokens.insert(format!("warn_event:{actor}:{kind}"));
         *counts.entry((actor, kind)).or_default() += 1;
         if let Some(view) = event_view(event) {
@@ -480,9 +480,8 @@ fn simplex_span_actor(name: &str) -> Option<&'static str> {
     }
 }
 
-fn warn_kind(message: &str) -> &'static str {
-    match message {
-        "broadcasting nullification floor" => "broadcasting_nullification_floor",
+fn warn_kind(event: &RecordedEvent) -> &'static str {
+    match event.metadata.content.as_str() {
         "dropped our proposal" => "dropped_our_proposal",
         "proposal failed verification" => "proposal_failed_verification",
         "proposal failed certification" => "proposal_failed_certification",
@@ -503,16 +502,21 @@ fn warn_kind(message: &str) -> &'static str {
         "conflicting finalize" => "conflicting_finalize",
         "decoding error" => "decoding_error",
         "epoch mismatch" => "epoch_mismatch",
-        "invalid notarization" => "invalid_notarization",
-        "invalid nullification" => "invalid_nullification",
-        "invalid finalization" => "invalid_finalization",
+        // The batcher logs one message for every certificate type, with the
+        // type in `kind`.
+        "invalid certificate" => match event_field(event, "kind") {
+            Some("notarization") => "invalid_notarization",
+            Some("nullification") => "invalid_nullification",
+            Some("finalization") => "invalid_finalization",
+            _ => "other",
+        },
         _ => "other",
     }
 }
 
 /// Lights bounded tokens for selected DEBUG events: resolver backfill deliveries
-/// and validations, and the voter certification-retry path. These are quiet
-/// (non-WARN) transitions the WARN token family cannot reach.
+/// and verification failures, and the voter certification-retry path. These are
+/// quiet (non-WARN) transitions the WARN token family cannot reach.
 fn trace_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     for event in events {
@@ -533,18 +537,26 @@ fn trace_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
     tokens.into_iter().collect()
 }
 
+/// The DEBUG messages [`trace_event_tokens`] tokenizes, each with its kind.
+/// The resolver's messages carry no certificate type.
+const TRACE_KINDS: [(&str, &str); 4] = [
+    (
+        "received certificate for request",
+        "resolver_backfill_certificate",
+    ),
+    (
+        "certificate failed verification",
+        "resolver_certificate_failed_verification",
+    ),
+    ("attempting certification", "certification_attempt"),
+    ("failed to certify proposal", "certification_failed"),
+];
+
 fn trace_kind(message: &str) -> Option<&'static str> {
-    match message {
-        "received notarization for request" => Some("resolver_backfill_notarization"),
-        "received nullification for request" => Some("resolver_backfill_nullification"),
-        "received finalization for request" => Some("resolver_backfill_finalization"),
-        "notarization failed verification" => Some("resolver_notarization_failed_verification"),
-        "nullification failed verification" => Some("resolver_nullification_failed_verification"),
-        "finalization failed verification" => Some("resolver_finalization_failed_verification"),
-        "attempting certification" => Some("certification_attempt"),
-        "failed to certify proposal" => Some("certification_failed"),
-        _ => None,
-    }
+    TRACE_KINDS
+        .iter()
+        .find(|(known, _)| *known == message)
+        .map(|(_, kind)| *kind)
 }
 
 fn event_view(event: &RecordedEvent) -> Option<u64> {
@@ -565,6 +577,12 @@ fn event_view(event: &RecordedEvent) -> Option<u64> {
 
 fn event_fields(event: &RecordedEvent) -> impl Iterator<Item = &(String, String)> {
     event.metadata.fields.iter()
+}
+
+fn event_field<'a>(event: &'a RecordedEvent, name: &str) -> Option<&'a str> {
+    event_fields(event)
+        .find(|(field, _)| field == name)
+        .map(|(_, value)| value.as_str())
 }
 
 fn parse_u64(value: &str) -> Option<u64> {
@@ -1059,6 +1077,24 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
     fn warn_events_are_tokenized() {
         use commonware_runtime::telemetry::traces::collector::EventMetadata;
 
+        // The batcher's `block!` of an invalid certificate: the peer, the view
+        // and the certificate type, inside the verification span.
+        let invalid_certificate = |kind: &str| RecordedEvent {
+            level: Level::WARN,
+            target: "commonware_consensus::simplex::actors::batcher::actor".into(),
+            spans: vec![EventMetadata {
+                content: "simplex.batcher.verify_certificate".into(),
+                fields: vec![("kind".into(), kind.into()), ("view".into(), "3".into())],
+            }],
+            metadata: EventMetadata {
+                content: "invalid certificate".into(),
+                fields: vec![
+                    ("peer".into(), "PublicKey(00)".into()),
+                    ("view".into(), "3".into()),
+                    ("kind".into(), kind.into()),
+                ],
+            },
+        };
         let events = vec![
             RecordedEvent {
                 level: Level::WARN,
@@ -1068,7 +1104,7 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
                     content: "proposal failed certification".into(),
                     fields: vec![(
                         "round".into(),
-                        "Rnd { epoch: Epoch(333), view: View(5) }".into(),
+                        "Round { epoch: Epoch(333), view: View(5) }".into(),
                     )],
                 },
             },
@@ -1105,8 +1141,10 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
                     fields: Vec::new(),
                 },
             },
+            invalid_certificate("notarization"),
+            invalid_certificate("nullification"),
+            invalid_certificate("finalization"),
         ];
-
         let tokens = warn_event_tokens(&events);
         assert!(tokens.contains(&"warn_event:voter:proposal_failed_certification".to_string()));
         assert!(
@@ -1124,6 +1162,10 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
         assert!(tokens.contains(&"warn_event:batcher:other".to_string()));
         assert!(tokens.contains(&"warn_event_view_bucket:batcher:other:5".to_string()));
         assert!(!tokens.contains(&"warn_event:voter:consensus_initialized".to_string()));
+        for kind in ["notarization", "nullification", "finalization"] {
+            assert!(tokens.contains(&format!("warn_event:batcher:invalid_{kind}")));
+            assert!(tokens.contains(&format!("warn_event_view_bucket:batcher:invalid_{kind}:3")));
+        }
     }
 
     #[test]
@@ -1300,22 +1342,27 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
     fn trace_events_are_tokenized() {
         use commonware_runtime::telemetry::traces::collector::EventMetadata;
 
-        let debug_event = |content: &str, view: Option<&str>| RecordedEvent {
+        let debug_event = |content: &str, fields: &[(&str, &str)]| RecordedEvent {
             level: Level::DEBUG,
             target: "commonware_consensus::simplex::actors::resolver::actor".into(),
             spans: Vec::new(),
             metadata: EventMetadata {
                 content: content.into(),
-                fields: view
-                    .map(|v| vec![("view".into(), v.into())])
-                    .unwrap_or_default(),
+                fields: fields
+                    .iter()
+                    .map(|&(name, value)| (name.into(), value.into()))
+                    .collect(),
             },
         };
 
         let events = vec![
-            debug_event("received notarization for request", Some("5")),
-            debug_event("attempting certification", Some("2")),
-            debug_event("some other debug message", None),
+            debug_event(
+                "received certificate for request",
+                &[("view", "5"), ("received", "6")],
+            ),
+            debug_event("certificate failed verification", &[("view", "1")]),
+            debug_event("attempting certification", &[("view", "2")]),
+            debug_event("some other debug message", &[]),
             RecordedEvent {
                 level: Level::WARN,
                 target: "commonware_consensus::simplex::actors::voter::actor".into(),
@@ -1328,10 +1375,12 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
         ];
 
         let tokens = trace_event_tokens(&events);
-        assert!(tokens.contains(&"trace_event:resolver_backfill_notarization".to_string()));
+        assert!(tokens.contains(&"trace_event:resolver_backfill_certificate".to_string()));
         assert!(
-            tokens
-                .contains(&"trace_event_view_bucket:resolver_backfill_notarization:4".to_string())
+            tokens.contains(&"trace_event_view_bucket:resolver_backfill_certificate:4".to_string())
+        );
+        assert!(
+            tokens.contains(&"trace_event:resolver_certificate_failed_verification".to_string())
         );
         assert!(tokens.contains(&"trace_event:certification_attempt".to_string()));
         assert!(tokens.contains(&"trace_event_view_bucket:certification_attempt:2".to_string()));

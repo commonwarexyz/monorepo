@@ -139,11 +139,11 @@ impl EventKind {
         )
     }
 
-    /// Classify a tracing event by its target + human message; `fields` is the
-    /// Debug-rendered non-message field blob, consulted when the message alone
-    /// is ambiguous. Returns `None` for events outside the simplex module or
-    /// without a modeled kind.
-    pub fn classify(target: &str, message: &str, fields: &str) -> Option<Self> {
+    /// Classify a tracing event by its target + human message; `kind` is the
+    /// event's certificate `kind` field (the `Display` of the certificate
+    /// type), consulted when the message alone is ambiguous. Returns `None`
+    /// for events outside the simplex module or without a modeled kind.
+    pub fn classify(target: &str, message: &str, kind: Option<&str>) -> Option<Self> {
         if !target.contains("commonware_consensus::simplex") {
             return None;
         }
@@ -153,32 +153,27 @@ impl EventKind {
             "broadcasting finalize" => Self::SendFinalize,
             "broadcasting notarization" => Self::SendNotarization,
             "broadcasting nullification" => Self::SendNullification,
-            // The floor is the leader's parent notarization or finalization
-            // rebroadcast (never a nullification); classify by the certificate
-            // variant so a peer's sniffed receive matches its send snapshot.
-            "broadcasting nullification floor" => {
-                if fields.contains("Notarization(") {
-                    Self::SendNotarization
-                } else if fields.contains("Finalization(") {
-                    Self::SendFinalization
-                } else {
-                    return None;
-                }
-            }
             "broadcasting finalization" => Self::SendFinalization,
             "received proposal" => Self::ReceiveProposal,
-            "received notarization" | "received notarization for request" => {
+            // The voter logs these for every certificate it processes, whether
+            // the batcher or the resolver delivered it. Marshal logs messages of
+            // the same text under its own target.
+            "received notarization" if target.ends_with("::voter::actor") => {
                 Self::ProcessNotarization
             }
-            "received nullification" | "received nullification for request" => {
+            "received nullification" if target.ends_with("::voter::actor") => {
                 Self::ProcessNullification
             }
-            "received finalization" | "received finalization for request" => {
+            "received finalization" if target.ends_with("::voter::actor") => {
                 Self::ProcessFinalization
             }
-            "constructed notarization, forwarding to voter" => Self::QuorumNotarization,
-            "constructed nullification, forwarding to voter" => Self::QuorumNullification,
-            "constructed finalization, forwarding to voter" => Self::QuorumFinalization,
+            // The batcher assembled a certificate from votes.
+            "recovered certificate, forwarding to voter" => match kind? {
+                "notarization" => Self::QuorumNotarization,
+                "nullification" => Self::QuorumNullification,
+                "finalization" => Self::QuorumFinalization,
+                _ => return None,
+            },
             "timing out view" => Self::TimeoutFired,
             "leader elected" => Self::EnterView,
             "requested proposal from automaton" => Self::Propose,
@@ -633,7 +628,7 @@ pub mod capture {
             }
             let mut v = Visitor::default();
             event.record(&mut v);
-            let Some(kind) = EventKind::classify(target, &v.message, &v.blob) else {
+            let Some(kind) = EventKind::classify(target, &v.message, v.kind.as_deref()) else {
                 return;
             };
             let Some(view) = v.view() else {
@@ -668,19 +663,28 @@ pub mod capture {
     struct Visitor {
         message: String,
         view: Option<u64>,
-        received: Option<u64>,
+        kind: Option<String>,
         blob: String,
     }
 
     impl Visitor {
-        /// The event's protocol view. Resolver backfill logs pair the request
-        /// `view` with the delivered certificate's `received` view (which may be
-        /// ahead of the request); the certificate is what the node processes, so
-        /// `received` wins when present.
+        /// The event's protocol view: a plain view field, else a `View(N)`
+        /// fragment inside a Debug-rendered field.
         fn view(&self) -> Option<u64> {
-            self.received
-                .or(self.view)
-                .or_else(|| parse_view_paren(&self.blob))
+            self.view.or_else(|| parse_view_paren(&self.blob))
+        }
+
+        fn record_text(&mut self, field: &tracing::field::Field, value: String) {
+            match field.name() {
+                "message" => self.message = value,
+                "kind" => self.kind = Some(value),
+                name => {
+                    if is_view_field(name) && self.view.is_none() {
+                        self.view = value.trim().parse().ok();
+                    }
+                    let _ = write!(self.blob, "{value} ");
+                }
+            }
         }
     }
 
@@ -708,8 +712,6 @@ pub mod capture {
         fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
             if is_view_field(field.name()) {
                 self.view.get_or_insert(value);
-            } else if field.name() == "received" {
-                self.received.get_or_insert(value);
             }
         }
         fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
@@ -720,29 +722,10 @@ pub mod capture {
         // Without this, str values fall through to `record_debug` and pick up
         // surrounding quotes (breaking message matching and numeric parsing).
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "message" {
-                self.message = value.to_string();
-            } else {
-                if is_view_field(field.name()) && self.view.is_none() {
-                    self.view = value.trim().parse().ok();
-                } else if field.name() == "received" && self.received.is_none() {
-                    self.received = value.trim().parse().ok();
-                }
-                let _ = write!(self.blob, "{value} ");
-            }
+            self.record_text(field, value.to_string());
         }
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            let s = format!("{value:?}");
-            if field.name() == "message" {
-                self.message = s;
-            } else {
-                if is_view_field(field.name()) && self.view.is_none() {
-                    self.view = s.trim().parse().ok();
-                } else if field.name() == "received" && self.received.is_none() {
-                    self.received = s.trim().parse().ok();
-                }
-                let _ = write!(self.blob, "{s} ");
-            }
+            self.record_text(field, format!("{value:?}"));
         }
     }
 }
@@ -941,30 +924,56 @@ mod capture_tests {
     }
 
     #[test]
-    fn backfill_processing_uses_received_certificate_view() {
-        // The resolver's backfill log pairs the request `view` with the
-        // delivered certificate's `received` view, which may be ahead of the
-        // request; the event's view is the certificate's, not the request key.
+    fn backfill_is_processed_at_the_certificate_view() {
+        // The resolver logs a delivery with the request `view` and the
+        // certificate's `received` view, without the certificate type; the
+        // voter then logs the processing at the certificate's own view. Only
+        // the processing is an event, so a backfill ahead of the request is
+        // not rendered as behind.
         let log = EventLog::new();
         let d = Dispatch::new(NodeSubscriber::new(0, log.clone()));
         dispatcher::with_default(&d, || {
-            tracing::info!(target: T, view = 2u64, "timing out view");
-            tracing::info!(
+            tracing::debug!(target: T, view = %2u64, reason = "LeaderTimeout", "timing out view");
+            tracing::debug!(
                 target: "commonware_consensus::simplex::actors::resolver::actor",
                 view = %1u64,
                 received = %3u64,
-                "received notarization for request"
+                "received certificate for request"
             );
+            tracing::trace!(target: T, view = %3u64, "received notarization");
         });
 
         let toks = log.summary().tokens();
         // Current view is 2 after the timeout; the view-3 certificate is ahead.
-        assert!(
-            toks.contains("hb:timeout@new->proc_notarization@new"),
-            "expected processing at the received view, got {toks:?}"
+        assert_eq!(
+            toks,
+            ["hb:timeout@new->proc_notarization@new".to_string()].into(),
+            "expected one processing event at the certificate view"
         );
-        // The stale request view would render the processing as behind.
-        assert!(!toks.iter().any(|t| t.contains("proc_notarization@old")));
+    }
+
+    #[test]
+    fn recovered_certificates_classify_by_kind_field() {
+        // The batcher logs every certificate it assembles from votes with one
+        // message and the certificate type in `kind`.
+        const BATCHER: &str = "commonware_consensus::simplex::actors::batcher::actor";
+        let log = EventLog::new();
+        let d = Dispatch::new(NodeSubscriber::new(0, log.clone()));
+        dispatcher::with_default(&d, || {
+            for kind in ["notarization", "nullification", "finalization"] {
+                tracing::debug!(
+                    target: BATCHER,
+                    view = %1u64,
+                    kind = %kind,
+                    "recovered certificate, forwarding to voter"
+                );
+            }
+        });
+
+        let toks = log.summary().tokens();
+        assert!(toks.contains("hb:quorum_notarization@new->quorum_nullification@cur"));
+        assert!(toks.contains("hb:quorum_nullification@cur->quorum_finalization@cur"));
+        assert_eq!(toks.len(), 3, "got {toks:?}");
     }
 
     fn rec(log: &EventLog, node: u32, view: u64, kind: EventKind, sender: Option<u32>) {
@@ -1060,36 +1069,6 @@ mod capture_tests {
     }
 
     #[test]
-    fn floor_broadcast_matches_receives_by_certificate_variant() {
-        // The floor is the leader's parent notarization/finalization
-        // rebroadcast, never a nullification: it classifies by the certificate
-        // variant in the field blob, so a peer's sniffed certificate receive
-        // finds the send snapshot and inherits the leader's causal history.
-        let log = EventLog::new();
-        let d = Dispatch::new(NodeSubscriber::new(0, log.clone()));
-        dispatcher::with_default(&d, || {
-            tracing::info!(target: T, view = 1u64, reason = "LeaderTimeout", "timing out view");
-            tracing::warn!(
-                target: T,
-                floor = "Notarization(Notarization { round: Round { view: View(1) } })",
-                "broadcasting nullification floor"
-            );
-        });
-        rec(&log, 1, 1, EventKind::ReceiveNotarization, Some(0));
-        rec(&log, 2, 1, EventKind::ReceiveNullification, Some(0));
-
-        let toks = log.summary().tokens();
-        // The receive merges the floor's frozen snapshot: cross-node causality.
-        assert!(
-            toks.contains("hb:timeout@new->recv_notarization@new"),
-            "expected the floor to match the certificate receive, got {toks:?}"
-        );
-        // A nullification receive has no snapshot: the floor is not one.
-        assert!(!toks.iter().any(|t| t.contains("send_nullification")));
-        assert!(!toks.iter().any(|t| t.contains("->recv_nullification")));
-    }
-
-    #[test]
     fn receive_without_known_sender_does_not_merge() {
         let log = EventLog::new();
         rec(&log, 0, 1, EventKind::SendNotarization, None);
@@ -1113,56 +1092,77 @@ mod tests {
     #[test]
     fn classify_maps_real_messages() {
         assert_eq!(
-            EventKind::classify(T, "broadcasting notarize", ""),
+            EventKind::classify(T, "broadcasting notarize", None),
             Some(EventKind::SendNotarize)
         );
         // The tracing "received X" events mark the node PROCESSING a certificate
         // (it passed the interesting-check); wire arrival is captured from p2p.
         assert_eq!(
-            EventKind::classify(T, "received notarization", ""),
+            EventKind::classify(T, "received notarization", None),
             Some(EventKind::ProcessNotarization)
         );
         assert_eq!(
-            EventKind::classify(T, "timing out view", ""),
-            Some(EventKind::TimeoutFired)
+            EventKind::classify(
+                "commonware_consensus::simplex::marshal::core::actor",
+                "received notarization",
+                None
+            ),
+            None
         );
         assert_eq!(
-            EventKind::classify(T, "constructed nullification, forwarding to voter", ""),
+            EventKind::classify(T, "timing out view", None),
+            Some(EventKind::TimeoutFired)
+        );
+        // The batcher's recovered certificate is classified by its `kind`.
+        const BATCHER: &str = "commonware_consensus::simplex::actors::batcher::actor";
+        const RECOVERED: &str = "recovered certificate, forwarding to voter";
+        assert_eq!(
+            EventKind::classify(BATCHER, RECOVERED, Some("notarization")),
+            Some(EventKind::QuorumNotarization)
+        );
+        assert_eq!(
+            EventKind::classify(BATCHER, RECOVERED, Some("nullification")),
             Some(EventKind::QuorumNullification)
         );
         assert_eq!(
-            EventKind::classify(T, "constructed finalization, forwarding to voter", ""),
+            EventKind::classify(BATCHER, RECOVERED, Some("finalization")),
             Some(EventKind::QuorumFinalization)
         );
-        // Resolver backfill is also a processing event (the voter handles it).
+        assert_eq!(EventKind::classify(BATCHER, RECOVERED, None), None);
+        // The resolver's delivery carries no certificate type; the voter's
+        // processing log that follows it is the event.
         assert_eq!(
-            EventKind::classify(T, "received finalization for request", ""),
-            Some(EventKind::ProcessFinalization)
+            EventKind::classify(
+                "commonware_consensus::simplex::actors::resolver::actor",
+                "received certificate for request",
+                None
+            ),
+            None
         );
         // Automaton request points and their failure outcomes; a dropped
         // response (cancellation) is a failure too.
         assert_eq!(
-            EventKind::classify(T, "requested proposal verification", ""),
+            EventKind::classify(T, "requested proposal verification", None),
             Some(EventKind::VerifyRequested)
         );
         assert_eq!(
-            EventKind::classify(T, "proposal failed verification", ""),
+            EventKind::classify(T, "proposal failed verification", None),
             Some(EventKind::VerifyFailed)
         );
         assert_eq!(
-            EventKind::classify(T, "failed to verify proposal", ""),
+            EventKind::classify(T, "failed to verify proposal", None),
             Some(EventKind::VerifyFailed)
         );
         assert_eq!(
-            EventKind::classify(T, "attempting certification", ""),
+            EventKind::classify(T, "attempting certification", None),
             Some(EventKind::CertifyRequested)
         );
         assert_eq!(
-            EventKind::classify(T, "proposal failed certification", ""),
+            EventKind::classify(T, "proposal failed certification", None),
             Some(EventKind::CertifyFailed)
         );
         assert_eq!(
-            EventKind::classify(T, "failed to certify proposal", ""),
+            EventKind::classify(T, "failed to certify proposal", None),
             Some(EventKind::CertifyFailed)
         );
         // The same message from the state machine is a pre-request rejection
@@ -1171,27 +1171,14 @@ mod tests {
             EventKind::classify(
                 "commonware_consensus::simplex::actors::voter::state",
                 "proposal failed verification",
-                ""
+                None
             ),
             Some(EventKind::ProposalInvalid)
         );
-        // The floor is classified by its certificate variant.
-        assert_eq!(
-            EventKind::classify(T, "broadcasting nullification floor", "Notarization(..)"),
-            Some(EventKind::SendNotarization)
-        );
-        assert_eq!(
-            EventKind::classify(T, "broadcasting nullification floor", "Finalization(..)"),
-            Some(EventKind::SendFinalization)
-        );
-        assert_eq!(
-            EventKind::classify(T, "broadcasting nullification floor", ""),
-            None
-        );
         // Non-modeled and non-simplex events are dropped.
-        assert_eq!(EventKind::classify(T, "no verifier ready", ""), None);
+        assert_eq!(EventKind::classify(T, "no verifier ready", None), None);
         assert_eq!(
-            EventKind::classify("commonware_runtime::storage", "broadcasting notarize", ""),
+            EventKind::classify("commonware_runtime::storage", "broadcasting notarize", None),
             None
         );
     }
