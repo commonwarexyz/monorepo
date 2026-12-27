@@ -4,9 +4,9 @@
 //! operations with scalar compression. The portable kernels use the active SIMD width.
 
 use crate::compress::{
-    CHUNK_END, CHUNK_START, HashSingleChunkOp, IV, PARENT, ROOT,
-    compress_2_interleaved_u32x4_arm_v9, compress_2_interleaved_u32x4_neon, compress_block_u32x4,
-    compress_cv_scalar, compress_xof_u32x4, compress_xof_u32x4_arm_v9, hash_single_chunk_scalar,
+    CHUNK_END, CHUNK_START, HashSingleChunkOp, IV, PARENT, ROOT, compress_2_interleaved_u32x4,
+    compress_2_interleaved_u32x4_arm_v9, compress_block_u32x4, compress_cv_scalar,
+    compress_xof_u32x4, compress_xof_u32x4_arm_v9, hash_single_chunk_scalar,
     hash_single_chunk_u32x4, le_bytes_from_words_32, round_scalar_idx, unroll_rounds,
     words_from_le_bytes_32, words_from_le_bytes_64,
 };
@@ -4844,6 +4844,13 @@ pub(crate) fn hash_slice_single_dispatch(
         });
     }
     match input.len() {
+        1025..=4095 => dispatch(ShortTree(HashSliceOp {
+            key,
+            input,
+            base_counter,
+            flags,
+            is_root,
+        })),
         4096 => dispatch(Hash4ChunksOp {
             key,
             chunks: input.as_chunks::<1024>().0.try_into().unwrap(),
@@ -6631,6 +6638,46 @@ impl HashSliceOp<'_> {
     }
 }
 
+// Two through four chunks fit in one group and need no stack of pending subtrees.
+struct ShortTree<'a>(HashSliceOp<'a>);
+
+impl<S: Simd> Operation<S> for ShortTree<'_> {
+    type Output = [u8; 32];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        simd.execute(self.0)
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        // A short right child leaves most of a four-row compression idle.
+        let tree = self.0;
+        if tree.input.len() <= crate::CHUNK_LEN + crate::CHUNK_LEN / 2 {
+            return crate::compress::two_chunks(
+                simd,
+                tree.key,
+                tree.input,
+                tree.base_counter,
+                tree.flags,
+                tree.is_root,
+            );
+        }
+
+        // At most four chunks feed the final parent.
+        let pair =
+            short_rows::<_, false>(simd, tree.key, tree.input, tree.base_counter, tree.flags);
+        let iv = simd.u32x4_load(&IV);
+        let key0 = simd.u32x4_load(tree.key);
+        let key1 = simd.u32x4_load(&tree.key[4..]);
+        let flags = tree.flags | PARENT | if tree.is_root { ROOT } else { 0 };
+        compress_parent_one_u32x4(simd, key0, key1, iv, &pair, flags)
+    }
+}
+
 impl<S: Simd> Operation<S> for HashSliceOp<'_> {
     type Output = [u8; 32];
 
@@ -7784,6 +7831,8 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
                 idx += 4;
             }
         }
+
+        // Finish the leading run one block at a time.
         while idx < len {
             let Ok(blk): Result<&[u8; 64], _> = self.inputs[idx].as_ref().try_into() else {
                 break;
@@ -8540,7 +8589,7 @@ impl<S: Simd> Operation<S> for HashPair1BlockOp<'_> {
         let flags = CHUNK_START | CHUNK_END | ROOT;
         let r3_l = simd.u32x4_load(&[0, 0, self.left_len, flags]);
         let r3_r = simd.u32x4_load(&[0, 0, self.right_len, flags]);
-        let (la0, la1, ra0, ra1) = compress_2_interleaved_u32x4_neon(
+        let (la0, la1, ra0, ra1) = compress_2_interleaved_u32x4(
             simd, iv0, iv1, iv0, iv1, iv0, r3_l, r3_r, self.left, self.right,
         );
         let mut out_l = [0u8; 32];
@@ -8648,7 +8697,7 @@ impl<S: Simd> Operation<S> for HashPair2BlocksOp<'_> {
         let iv0 = simd.u32x4_load(&IV[0..4]);
         let iv1 = simd.u32x4_load(&IV[4..8]);
         let r3_0 = simd.u32x4_load(&[0, 0, 64, CHUNK_START]);
-        let (lc0, lc1, rc0, rc1) = compress_2_interleaved_u32x4_neon(
+        let (lc0, lc1, rc0, rc1) = compress_2_interleaved_u32x4(
             simd,
             iv0,
             iv1,
@@ -8662,7 +8711,7 @@ impl<S: Simd> Operation<S> for HashPair2BlocksOp<'_> {
         );
         let r3_1l = simd.u32x4_load(&[0, 0, self.left1_len, CHUNK_END | ROOT]);
         let r3_1r = simd.u32x4_load(&[0, 0, self.right1_len, CHUNK_END | ROOT]);
-        let (la0, la1, ra0, ra1) = compress_2_interleaved_u32x4_neon(
+        let (la0, la1, ra0, ra1) = compress_2_interleaved_u32x4(
             simd,
             lc0,
             lc1,
@@ -10283,7 +10332,10 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
-    use commonware_simd::{check_dispatch, emulated::EmulatedX86V4C};
+    use commonware_simd::{
+        check_dispatch,
+        emulated::{EmulatedArmV9, EmulatedX86V4C},
+    };
     use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -10359,6 +10411,83 @@ mod tests {
                 assert_eq!(&outputs[i], blake3::hash(inputs[i]).as_bytes());
             }
             assert!(outputs[done..].iter().all(|digest| *digest == [0; 32]));
+        }
+    }
+
+    #[test]
+    fn arm_block_tails_match_reference() {
+        // Guard both ends of the output and vary the alignment in every lane.
+        let data = pattern(64 + 2 * MAX_LANES);
+        let views: [&[u8]; 2 * MAX_LANES] = array::from_fn(|i| &data[i + 1..]);
+        let blocks = views.map(|view| view.first_chunk::<64>().unwrap());
+        let digests = blocks.map(|block| *blake3::hash(block).as_bytes());
+        for count in 1..blocks.len() {
+            let check = |hash: &dyn Fn(&mut [[u8; 32]])| {
+                let mut out = vec![[0xa5; 32]; count + 2];
+                hash(&mut out[1..=count]);
+                assert_eq!(out[0], [0xa5; 32]);
+                assert_eq!(out[1..=count], digests[..count]);
+                assert_eq!(out[count + 1], [0xa5; 32]);
+            };
+
+            // Every message is one complete block, including the last partial group.
+            check(&|outputs| {
+                let done = EmulatedArmV9.execute(HashMany64AsRefOp {
+                    inputs: &blocks[..count],
+                    outputs,
+                });
+                assert_eq!(done, count);
+            });
+
+            // The equal-length API can hash the first block of a longer view.
+            check(&|outputs| {
+                EmulatedArmV9.execute(HashManyShortOp {
+                    inputs: &views[..count],
+                    len: 64,
+                    outputs,
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn short_trees_match_reference() {
+        use blake3::hazmat::HasherExt as _;
+
+        // End the right child on both sides of each block boundary.
+        let key = [0x59; 32];
+        let words = crate::compress::words_from_le_bytes_32(&key);
+        let data = pattern(4096);
+        let lengths = (0..=8)
+            .flat_map(|i| [1024 + i * 64, 1025 + i * 64])
+            .skip(1)
+            .chain([2047, 2048, 2049, 3072, 3073, 4095]);
+        for len in lengths {
+            let input = &data[1..=len];
+            for base in [0, (1u64 << 32) + 4] {
+                let root = base == 0;
+                let tree = ShortTree(HashSliceOp {
+                    key: &words,
+                    input,
+                    base_counter: base,
+                    flags: crate::compress::KEYED_HASH,
+                    is_root: root,
+                });
+
+                // Non-root digests include the high word of each child counter.
+                let mut reference = blake3::Hasher::new_keyed(&key);
+                reference.set_input_offset(base * 1024).update(input);
+                let expected = if root {
+                    *reference.finalize().as_bytes()
+                } else {
+                    reference.finalize_non_root()
+                };
+                assert_eq!(
+                    EmulatedX86V4C.execute(tree),
+                    expected,
+                    "{len} bytes at {base}"
+                );
+            }
         }
     }
 
