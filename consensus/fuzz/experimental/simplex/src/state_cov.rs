@@ -464,7 +464,7 @@ pub fn alpha(states: &BTreeMap<String, ReporterReplicaStateData>) -> Vec<String>
     tokens.into_iter().collect()
 }
 
-fn warn_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
+pub(crate) fn warn_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     let mut counts: BTreeMap<(&'static str, &'static str), u64> = BTreeMap::new();
 
@@ -565,7 +565,7 @@ fn warn_kind(event: &RecordedEvent) -> &'static str {
 /// Lights bounded tokens for selected DEBUG events: resolver backfill deliveries
 /// and verification failures, and the voter certification-retry path. These are
 /// quiet (non-WARN) transitions the WARN token family cannot reach.
-fn trace_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
+pub(crate) fn trace_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     for event in events {
         if event.level != Level::DEBUG {
@@ -587,7 +587,7 @@ fn trace_event_tokens(events: &[RecordedEvent]) -> Vec<String> {
 
 /// The DEBUG messages [`trace_event_tokens`] tokenizes, each with its kind.
 /// The resolver's messages carry no certificate type.
-const TRACE_KINDS: [(&str, &str); 4] = [
+pub(crate) const TRACE_KINDS: [(&str, &str); 4] = [
     (
         "received certificate for request",
         "resolver_backfill_certificate",

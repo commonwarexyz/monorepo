@@ -507,6 +507,12 @@ pub mod capture {
             s
         }
 
+        /// The kinds of the captured events.
+        #[cfg(test)]
+        pub(crate) fn kinds(&self) -> std::collections::BTreeSet<EventKind> {
+            self.0.lock().iter().map(|ev| ev.kind).collect()
+        }
+
         /// Record an externally-captured event (e.g. from the p2p-boundary
         /// sniffer) into the shared ordered log.
         pub fn record(&self, ev: Event) {

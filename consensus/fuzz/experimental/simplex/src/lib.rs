@@ -15,6 +15,8 @@ pub mod gray;
 pub mod happens_before;
 pub mod inputs;
 pub mod invariants;
+#[cfg(test)]
+mod log_drift;
 pub(crate) mod mallory;
 pub mod n7;
 #[cfg(any(feature = "mocks", test))]
