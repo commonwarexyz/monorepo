@@ -34,6 +34,7 @@ use super::{
     app::Block,
     backend::{Backend, Databases, Runtime},
     invariants::{EngineObservations, ObservingReporter, Startup},
+    knobs::{EngineKnobs, NodeSettings},
     marshal::{ErasedApplication, ErasedReporter, Marshal},
     sizes, storage_io,
 };
@@ -41,9 +42,7 @@ use commonware_codec::{FixedSize as _, Read};
 use commonware_consensus::{
     Handoff,
     simplex::{
-        self,
-        config::{ForwardPolicy, SkipPolicy},
-        elector,
+        self, elector,
         elector::RoundRobin,
         marshal::{
             self,
@@ -94,9 +93,9 @@ pub(super) const TIMEOUT_RETRY: Duration = Duration::from_millis(250);
 pub(super) const FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) const SKIP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RESOLVER_TIMEOUT: Duration = Duration::from_millis(500);
-const RESOLVER_RETRY: Duration = Duration::from_millis(100);
+pub(super) const RESOLVER_RETRY: Duration = Duration::from_millis(100);
 pub(super) const PROBE_RETRY: Duration = Duration::from_millis(500);
-const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
+pub(super) const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
 
 /// How long a stable leader may stall before its term is abandoned.
 pub(super) const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -202,12 +201,30 @@ pub(super) fn round_robin(
     term_length: TermLength,
     optimistic_views: ViewDelta,
 ) -> RoundRobin<Sha256> {
+    round_robin_stalling(term_length, optimistic_views, TERM_STALL_TIMEOUT)
+}
+
+/// The fallback elector of a node with settings `node`: its own lookahead and
+/// term stall timeout over the run's term length.
+pub(super) fn node_elector(term_length: TermLength, node: &NodeSettings) -> RoundRobin<Sha256> {
+    round_robin_stalling(
+        term_length,
+        node.optimistic_views,
+        node.knobs.term_stall_timeout(),
+    )
+}
+
+fn round_robin_stalling(
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    stall_timeout: Duration,
+) -> RoundRobin<Sha256> {
     if term_length.get() == 1 {
         RoundRobin::default()
     } else {
         RoundRobin::default().with_term(
             term_length,
-            NonZeroDuration::new_panic(TERM_STALL_TIMEOUT),
+            NonZeroDuration::new_panic(stall_timeout),
             optimistic_views,
         )
     }
@@ -335,6 +352,9 @@ pub(super) struct EngineConfig<M: Marshal, A, EC> {
     /// The epochs of a multi-epoch run, or none for one epoch spanning the run.
     #[cfg(feature = "stateful-cert-mock-multi-epoch")]
     pub(super) epochs: Option<super::multi_epoch::Epochs>,
+    /// The timers, fetch, resolver, skip, retention and forwarding settings
+    /// of every actor of the node.
+    pub(super) knobs: EngineKnobs,
 }
 
 /// The schemes an engine's marshal verifies certificates under: one scheme for
@@ -443,6 +463,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         state_sync,
         #[cfg(feature = "stateful-cert-mock-multi-epoch")]
         epochs,
+        knobs,
     } = config;
     let page_cache = CacheRef::new(PAGE_SIZE, sizes::page_cache());
     let db_config = B::config(&partition_prefix, page_cache.clone());
@@ -476,8 +497,8 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             peer_provider: oracle.manager(),
             blocker: oracle.control(identity.clone()),
             mailbox_size: sizes::mailbox(),
-            fetch_timeout: NZDuration!(RESOLVER_TIMEOUT),
-            fetch_retry_delay: RESOLVER_RETRY,
+            fetch_timeout: NonZeroDuration::new_panic(knobs.resolver_timeout()),
+            fetch_retry_delay: knobs.resolver_retry(),
             priority_requests: false,
             priority_responses: false,
         },
@@ -562,7 +583,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 start: plan.marshal_start(M::stored_genesis(&genesis)),
                 partition_prefix: partition_prefix.clone(),
                 mailbox_size: sizes::mailbox(),
-                view_retention: VIEW_RETENTION,
+                view_retention: knobs.view_retention(),
                 prunable_items_per_section: sizes::section_items(),
                 page_cache: page_cache.clone(),
                 replay_buffer: IO_BUFFER_SIZE,
@@ -600,8 +621,8 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 operation_codec_config: (),
                 mailbox_size: sizes::mailbox(),
                 me: Some(identity.clone()),
-                fetch_timeout: NZDuration!(RESOLVER_TIMEOUT),
-                fetch_retry_delay: RESOLVER_RETRY,
+                fetch_timeout: NonZeroDuration::new_panic(knobs.resolver_timeout()),
+                fetch_retry_delay: knobs.resolver_retry(),
                 max_serve_ops: MAX_SERVE_OPS,
                 priority_requests: false,
                 priority_responses: false,
@@ -692,6 +713,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 genesis: M::genesis_payload(&genesis),
                 partition_prefix,
                 page_cache,
+                knobs,
             },
             (
                 channels.vote,
@@ -714,6 +736,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             epoch: Epoch::zero(),
             floor: M::genesis_payload(&genesis),
             page_cache,
+            knobs,
         },
         channels.vote,
         channels.certificate,
@@ -732,7 +755,8 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 }
 
 /// What differs between the Simplex engines of one node: the epoch's scheme,
-/// the elector, the automaton, the journal partition, the epoch and the floor.
+/// the elector, the automaton, the journal partition, the epoch and the floor,
+/// and the node's knobs.
 pub(super) struct SimplexConfig<M: Marshal, EC> {
     pub(super) scheme: Scheme,
     pub(super) elector: EC,
@@ -742,10 +766,12 @@ pub(super) struct SimplexConfig<M: Marshal, EC> {
     /// The payload of the block the engine starts from.
     pub(super) floor: M::Payload,
     pub(super) page_cache: CacheRef,
+    /// The node's timers, fetch, skip, retention and forwarding settings.
+    pub(super) knobs: EngineKnobs,
 }
 
 /// Start one Simplex engine of `identity` on the given channels, with the
-/// timeouts every glue engine runs with.
+/// timers and policies of its knobs.
 pub(super) fn start_simplex<M, EC>(
     context: Runtime,
     oracle: &Oracle<PublicKey, deterministic::Context>,
@@ -776,6 +802,7 @@ where
         epoch,
         floor,
         page_cache,
+        knobs,
     } = config;
     let engine = simplex::Engine::new(
         context,
@@ -795,18 +822,15 @@ where
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,
-            leader_timeout: NonZeroDuration::new_panic(LEADER_TIMEOUT),
-            certification_timeout: CERTIFICATION_TIMEOUT,
-            timeout_retry: NonZeroDuration::new_panic(TIMEOUT_RETRY),
-            view_retention: VIEW_RETENTION,
-            skip: SkipPolicy::Enabled {
-                timeout: SKIP_TIMEOUT,
-                budget: simplex::SkipBudget::Participants,
-            },
-            fetch_timeout: NZDuration!(FETCH_TIMEOUT),
-            fetch_retry_delay: FETCH_TIMEOUT,
-            forward: ForwardPolicy::Disabled,
-            track_historical_votes: false,
+            leader_timeout: NonZeroDuration::new_panic(knobs.leader_timeout()),
+            certification_timeout: knobs.certification_timeout(),
+            timeout_retry: NonZeroDuration::new_panic(knobs.timeout_retry()),
+            view_retention: knobs.view_retention(),
+            skip: knobs.skip(),
+            fetch_timeout: NonZeroDuration::new_panic(knobs.fetch_timeout()),
+            fetch_retry_delay: knobs.fetch_retry_delay(),
+            forward: knobs.forward().policy(),
+            track_historical_votes: knobs.track_historical_votes(),
         },
     );
     engine.start(vote, certificate, resolver)
