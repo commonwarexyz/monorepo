@@ -13,7 +13,8 @@ use commonware_simd::{
 /// # Panics
 ///
 /// Panics if the number of destinations differs from the number of inputs.
-#[inline]
+// Keep the singleton dispatch out of each caller's batch loop.
+#[inline(never)]
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
     if let ([message], [digest]) = (inputs, &mut *out) {
         *digest = super::hash(message.as_ref());
