@@ -815,7 +815,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                 input.handoff,
                 &recordings,
             );
-            invariants::check_history(term_length, &recordings);
+            invariants::check_history(term_length, input.handoff, &recordings);
             let states = invariants::extract(honest, n);
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             invariants::check::<P>(config, term_length, input.optimistic_views, states);

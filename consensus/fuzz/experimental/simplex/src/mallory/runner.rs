@@ -1683,7 +1683,7 @@ fn run_inner<P: Simplex>(
             let corrupted_then: HashSet<usize> =
                 matched_then.then_some(BYZANTINE_IDX).into_iter().collect();
             invariants::check_no_invalid_certificates(&honest);
-            invariants::check_history(term_length, &honest);
+            invariants::check_history(term_length, input.handoff, &honest);
             invariants::check_recorded_vote_invariants_with_corrupted(
                 &HashSet::new(),
                 &corrupted_then,
@@ -1697,6 +1697,7 @@ fn run_inner<P: Simplex>(
         }
         invariants::check_history(
             term_length,
+            input.handoff,
             &recordings
                 .iter()
                 .filter(|recording| {

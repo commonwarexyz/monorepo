@@ -3222,7 +3222,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
                 });
                 #[cfg(test)]
                 tests::plant_unentered_vote::<P>(&schemes, &recordings);
-                invariants::check_history(term_length, &recordings);
+                invariants::check_history(term_length, input.handoff, &recordings);
                 let states = invariants::extract(reporter_only, config.n as usize);
                 reach::record(reach::labels::oracle::SAFETY_MEASURED);
                 invariants::check::<P>(config, term_length, max_lookahead, states);
@@ -5033,7 +5033,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                 .iter()
                 .map(TwinsReporter::activities)
                 .collect::<Vec<_>>();
-            invariants::check_history(topology.term_length, &activities);
+            invariants::check_history(topology.term_length, self.input.handoff, &activities);
             invariants::check::<P>(
                 config,
                 topology.term_length,
