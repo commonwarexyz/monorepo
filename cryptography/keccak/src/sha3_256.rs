@@ -54,19 +54,18 @@ impl Hasher {
 
     /// Returns the SHA3-256 digest without changing the current state.
     pub fn finalize(&self) -> [u8; 32] {
-        self.finish(SHA3_SUFFIX)
+        self.clone().finish(SHA3_SUFFIX)
     }
 
     /// Returns the Keccak-256 digest with Ethereum's original padding, leaving the state open.
     pub fn finalize_keccak256(&self) -> [u8; 32] {
-        self.finish(KECCAK_SUFFIX)
+        self.clone().finish(KECCAK_SUFFIX)
     }
 
-    fn finish(&self, suffix: u8) -> [u8; 32] {
+    /// Pads the state in place. Callers must discard it after reading the digest.
+    pub(super) fn finish(&mut self, suffix: u8) -> [u8; 32] {
         let mut out = [0; 32];
-        self.0
-            .clone()
-            .digest(suffix, &mut out, |a| dispatch(Permute(a)));
+        self.0.digest(suffix, &mut out, |a| dispatch(Permute(a)));
         out
     }
 }

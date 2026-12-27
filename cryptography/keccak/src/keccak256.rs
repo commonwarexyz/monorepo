@@ -71,8 +71,8 @@ impl Hasher for Keccak256 {
         self
     }
 
-    fn finalize(self) -> (Self, Digest) {
-        (Self::default(), Digest(self.0.finalize_keccak256()))
+    fn finalize(mut self) -> (Self, Digest) {
+        (Self::default(), Digest(self.0.finish(KECCAK_SUFFIX)))
     }
 }
 

@@ -277,7 +277,7 @@ fn finish_inputs<S: Simd, const L: usize>(
         blocks(
             simd,
             #[inline(always)]
-            |j| padded_tail(simd, &inputs[j][full * 64..], bits),
+            |j| padded_tail(simd, &inputs[j][full * 64..len], bits),
         )
     };
     if rem >= 56 {
@@ -321,11 +321,6 @@ fn padded_tail<S: Simd>(simd: S, data: &[u8], bits: u64) -> Block<S> {
     // The delimiter always falls within the current block.
     let (vectors, partial) = data.as_chunks::<16>();
     let n = vectors.len();
-    let zero = simd.u32x4_load(&[0; 4]);
-    let mut block = [zero, zero, zero, end(simd, bits)];
-    for (dst, bytes) in block.iter_mut().zip(vectors) {
-        *dst = simd.u32x4_load_be(bytes);
-    }
 
     // Replacing the fourth vector can move the bit length into the next block.
     //
@@ -337,13 +332,24 @@ fn padded_tail<S: Simd>(simd: S, data: &[u8], bits: u64) -> Block<S> {
     } else {
         (delimiter_word(partial), if n == 3 { bits } else { 0 })
     };
-    block[n] = simd.u32x4_load(&[
+    let padded = simd.u32x4_load(&[
         (first >> 32) as u32,
         first as u32,
         (second >> 32) as u32,
         second as u32,
     ]);
-    block
+
+    // Give each vector a fixed slot so the compiler can keep the block in registers.
+    let zero = simd.u32x4_load(&[0; 4]);
+    let end = end(simd, bits);
+    let load = |bytes: &[u8; 16]| simd.u32x4_load_be(bytes);
+    match vectors {
+        [] => [padded, zero, zero, end],
+        [a] => [load(a), padded, zero, end],
+        [a, b] => [load(a), load(b), padded, end],
+        [a, b, c] => [load(a), load(b), load(c), padded],
+        _ => unreachable!("a tail contains fewer than 64 bytes"),
+    }
 }
 
 struct Bytes<'a>(&'a [u8]);
