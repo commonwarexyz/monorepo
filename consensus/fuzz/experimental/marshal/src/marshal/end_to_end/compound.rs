@@ -376,7 +376,7 @@ pub(crate) fn prepare_with<I>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::marshal::end_to_end::{
         HeightOffset,
@@ -605,6 +605,7 @@ mod tests {
                 (HeteroPlan::DEFAULT, VerifyDelayPlan::OFF)
             );
             assert_eq!(report.channel_cut, ChannelCutPlan::OFF);
+            assert_eq!(report.congestion, CongestionPlan::OFF);
         }
     }
 
@@ -1606,24 +1607,42 @@ mod tests {
         }
     }
 
-    /// Runs whose congestion bursts release unpaced and repeat on both
-    /// stacks, over a clogged checked input: the burst-only plan and
-    /// temporary limits with a burst. Each runs inside the burst release,
-    /// which ends with the run, keeps its other checks and skips RD-1 and
-    /// RD-2.
+    /// The checked input under one clog of node 1's receive, from the run's
+    /// first progress until [`clog::MAX_CLOG_LENGTH`] after setup.
+    pub(crate) fn receive_clogged<I>(mut envelope: FaultEnvelope<I>) -> FaultEnvelope<I> {
+        envelope.axes = Axes::new(Axes::CLOG);
+        envelope.clogs = clog::ClogPlan::new(vec![clog::Clog {
+            node: 1,
+            dir: clog::Dir::Receive,
+            start: Duration::ZERO,
+            length: clog::MAX_CLOG_LENGTH,
+        }]);
+        envelope
+    }
+
+    /// Runs whose congestion bursts release what the clog held unpaced and
+    /// repeat on both stacks: the burst-only plan and temporary limits of
+    /// 8000 bytes per second with a burst, with the channel cut and the
+    /// settings forced off. The clog holds what node 1 receives while it
+    /// lasts, and the honest nodes send node 1 their votes in every view, so
+    /// the clog holds messages. Each run checks liveness, runs inside the
+    /// burst release, which ends with the run, and skips RD-1 and RD-2.
     #[test]
-    fn a_burst_run_releases_unpaced_and_repeats() {
+    fn a_burst_run_releases_held_messages_unpaced_and_repeats() {
         let limited = CongestionPlan {
             burst: true,
-            ..congestion_plan(CongestionMode::Temporary, CongestionScope::All, 256)
+            ..congestion_plan(CongestionMode::Temporary, CongestionScope::All, 8_000)
         };
         for coding in [false, true] {
             for plan in [CongestionPlan::BURST_ONLY, limited] {
                 let burst_run = || {
                     let _forced = congestion::seams::force(plan);
-                    let data = bytes(PINNED[0], 64);
-                    let envelope =
-                        FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0));
+                    let _cut = channel_cut::seams::force(ChannelCutPlan::OFF);
+                    let _settings = hetero::seams::force(Settings::OFF);
+                    let envelope = receive_clogged(FaultEnvelope::new(
+                        checked(bytes(1, 64), 3),
+                        Plans::of(&[], 0),
+                    ));
                     seams::reset();
                     ingress::checked(|| {
                         run(envelope, coding, |input| {
@@ -1635,7 +1654,8 @@ mod tests {
                 let report = burst_run();
                 assert!(clog::paced() && !congestion::bursts());
                 assert_eq!(report.congestion, plan, "coding={coding}");
-                assert!(report.axes.clog(), "coding={coding}");
+                assert!(report.held > 0, "coding={coding}: {report}");
+                assert_ne!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
                 assert_eq!(report, burst_run(), "coding={coding}");
             }
         }

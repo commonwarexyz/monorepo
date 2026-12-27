@@ -137,7 +137,8 @@ pub(crate) fn arm(plan: CongestionPlan) -> Armed {
 }
 
 /// The guard of [`arm`]: on drop, it restores the plan armed before it. It
-/// prints the plan with the fuzz log and when the run unwinds from a panic.
+/// prints the plan when the run unwinds from a panic, unless the fuzz log
+/// printed it when the plan was armed.
 #[must_use = "the plan is disarmed when the guard drops"]
 pub(crate) struct Armed {
     previous: CongestionPlan,
@@ -146,8 +147,7 @@ pub(crate) struct Armed {
 impl Drop for Armed {
     fn drop(&mut self) {
         let plan = ARMED.replace(self.previous);
-        if !plan.is_mild() && (std::env::var_os(FUZZ_LOG_ENV).is_some() || std::thread::panicking())
-        {
+        if !plan.is_mild() && std::thread::panicking() && std::env::var_os(FUZZ_LOG_ENV).is_none() {
             eprintln!("marshal congestion: {plan}");
         }
     }

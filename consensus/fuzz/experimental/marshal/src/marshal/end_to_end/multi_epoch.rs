@@ -3069,6 +3069,31 @@ mod tests {
         }
     }
 
+    /// A burst-only run across two epoch boundaries releases what a clog of
+    /// node 1's receive held, and repeats, with the channel cut and the
+    /// settings forced off: the honest nodes send node 1 their votes in every
+    /// view while the clog lasts, so the clog holds messages. The run checks
+    /// liveness and skips RD-2.
+    #[test]
+    fn a_burst_only_run_releases_held_messages_and_repeats() {
+        use commonware_consensus_fuzz_core::{
+            channel_cut::ChannelCutPlan, congestion::CongestionPlan,
+        };
+        let burst_run = || {
+            let _forced = congestion::seams::force(CongestionPlan::BURST_ONLY);
+            let _cut = channel_cut::seams::force(ChannelCutPlan::OFF);
+            let _settings = hetero::seams::force(hetero::Settings::OFF);
+            let input = input(2, 3, 2, false, vec![5; 16]);
+            let envelope = compound::tests::receive_clogged(envelope(input, &[]));
+            fuzz_marshal_standard_multi_epoch::<Mock>(envelope)
+        };
+        let report = burst_run();
+        assert_eq!(report.compound.congestion, CongestionPlan::BURST_ONLY);
+        assert!(report.compound.held > 0, "{}", report.compound);
+        assert!(report.checked, "{}", report.compound);
+        assert_eq!(report, burst_run());
+    }
+
     /// A run under persistent congestion, zero bandwidth on every node,
     /// checks safety only and ends without a panic, RD-2 checked with no
     /// decoded message needed at the end.
