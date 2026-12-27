@@ -14,7 +14,10 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::sha3_256::{LANES, strided_layout};
+use crate::{
+    sha3_256::{LANES, strided_layout},
+    sponge::SHA3_SUFFIX,
+};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
@@ -88,8 +91,8 @@ impl Hasher for Sha3_256 {
     }
 
     #[inline]
-    fn finalize(self) -> (Self, Digest) {
-        (Self::default(), Digest(self.0.finalize()))
+    fn finalize(mut self) -> (Self, Digest) {
+        (Self::default(), Digest(self.0.finish(SHA3_SUFFIX)))
     }
 }
 
