@@ -270,6 +270,27 @@ impl Tasks {
         self.handles.push(handle);
     }
 
+    /// How the first task, the Marshal actor on every stack, ended, once it
+    /// ended while every task ran: whether it panicked. Polls the actor once
+    /// and never waits; once it ended, [`Self::finished`] holds without
+    /// polling again.
+    #[cfg(test)]
+    fn actor_end(&mut self) -> Option<bool> {
+        if self.finished {
+            return None;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let actor = self
+            .handles
+            .first_mut()
+            .expect("an incarnation runs its actor");
+        let Poll::Ready(result) = actor.poll_sync(&mut cx) else {
+            return None;
+        };
+        self.finished = true;
+        Some(matches!(result, Err(commonware_runtime::Error::Exited)))
+    }
+
     /// Whether one of the tasks ended, by a panic or a return. Polls each once
     /// and never waits.
     fn finished(&mut self) -> bool {
@@ -633,7 +654,11 @@ impl Faults {
                 #[cfg(test)]
                 let carried_after_setup = seams::take(seams::Plant::CarriedAfterSetup);
                 #[cfg(test)]
-                let after_setup = after_setup || carried_after_setup;
+                let held = seams::take(seams::Plant::HeldAcksAfterActorStop);
+                #[cfg(test)]
+                let after_setup = after_setup || carried_after_setup || held;
+                #[cfg(test)]
+                let gate = held.then(seams::close_ack_gate);
                 #[cfg(not(test))]
                 let after_setup = false;
                 if !after_setup {
@@ -655,6 +680,10 @@ impl Faults {
                 }
                 if let Some((_, tasks)) = &mut started {
                     self.await_stop(context, tasks).await;
+                }
+                #[cfg(test)]
+                if let (Some(gate), Some((_, tasks))) = (gate, &mut started) {
+                    seams::end_actor_before_release(context, gate, tasks).await;
                 }
                 self.controller.disarm();
                 self.controller.set_swallow(false);
@@ -997,16 +1026,16 @@ pub(crate) mod seams {
     use commonware_codec::Read;
     use commonware_consensus::{
         simplex::types::Artifact,
-        types::{Epoch, Round, View},
+        types::{Epoch, Height, Round, View},
     };
     use commonware_consensus_fuzz_core::{PAGE_CACHE_SIZE, PAGE_SIZE};
     use commonware_cryptography::{
         Digest,
         certificate::{Attester as CertificateScheme, ScopeCfg},
     };
-    use commonware_runtime::{ReadOptions, buffer::paged::CacheRef};
+    use commonware_runtime::{Metrics as _, ReadOptions, buffer::paged::CacheRef};
     use commonware_storage::journal::segmented::variable::{Config as JournalConfig, Journal};
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, channel::oneshot};
     use std::cell::RefCell;
 
     /// A fault planted into a run with a plan.
@@ -1056,11 +1085,99 @@ pub(crate) mod seams {
         StrayInEndChecks,
         /// A task outside the victim panics before the crash.
         StrayPanic,
+        /// The faulty restart's setup passes and its sink holds every
+        /// delivery; the victim stops on a failure injected half a window
+        /// later. Its sink then takes what the crash left and the oldest
+        /// delivery of the restart, its actor panics on the read of that
+        /// height's finalization, and the sink takes the rest after the actor
+        /// ended, before the abort.
+        HeldAcksAfterActorStop,
     }
+
+    /// What the sink of a [`Plant::HeldAcksAfterActorStop`] incarnation held
+    /// when its gate first opened, the heights it took after, and how its
+    /// actor ended.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Released {
+        pub(crate) held: usize,
+        /// How many of `held` the crash left unacknowledged.
+        pub(crate) stale: usize,
+        pub(crate) taken: Vec<Height>,
+        /// How many of `taken` the sink took before the actor ended, once it
+        /// ended before the second opening.
+        pub(crate) before_end: Option<usize>,
+        /// Whether the actor ended by a panic.
+        pub(crate) panicked: bool,
+        /// Whether the actor's processed-height gauge left the registry when
+        /// the actor ended.
+        pub(crate) gauge_left: bool,
+    }
+
+    /// The gate of a [`Plant::HeldAcksAfterActorStop`] incarnation: its first
+    /// opening lets the sink take one delivery, its second the rest.
+    pub(super) struct AckGate {
+        first: oneshot::Sender<()>,
+        rest: oneshot::Sender<()>,
+    }
+
+    /// The acknowledger's side of an [`AckGate`], with the read its actor
+    /// fails.
+    pub(crate) struct ClosedGate {
+        pub(crate) first: oneshot::Receiver<()>,
+        pub(crate) rest: oneshot::Receiver<()>,
+        pub(crate) fail: FailedRead,
+    }
+
+    /// The height whose finalization read of the gated incarnation's actor
+    /// panics, once the sink took that height's delivery.
+    #[derive(Clone, Default)]
+    pub(crate) struct FailedRead(Arc<Mutex<Option<Height>>>);
+
+    impl FailedRead {
+        /// Makes the read of the finalization at `height` panic.
+        pub(crate) fn arm(&self, height: Height) {
+            *self.0.lock() = Some(height);
+        }
+
+        /// Panics when the read of the finalization at `index` is the armed
+        /// one: a storage failure the actor meets in its own task.
+        pub(crate) fn check(&self, index: u64) {
+            if let Some(height) = *self.0.lock()
+                && height.get() == index
+            {
+                panic!("planted read failure of the finalization at height {index}");
+            }
+        }
+    }
+
+    /// Processed-height gauges in the run's registry.
+    fn processed_gauges(context: &deterministic::Context) -> usize {
+        context
+            .encode()
+            .lines()
+            .filter(|line| !line.starts_with('#') && line.contains("_processed_height"))
+            .count()
+    }
+
+    /// Scheduler passes [`end_actor_before_release`] waits for the actor to
+    /// end.
+    const ACTOR_END_PASSES: usize = 64;
 
     thread_local! {
         pub(super) static FORCED: Cell<Option<StorageIoPlan>> = const { Cell::new(None) };
         static PLANTS: RefCell<Vec<Plant>> = const { RefCell::new(Vec::new()) };
+        static ACK_GATE: RefCell<Option<ClosedGate>> = const { RefCell::new(None) };
+        static FAILED_READ: RefCell<Option<FailedRead>> = const { RefCell::new(None) };
+        static RELEASED: RefCell<Released> = const {
+            RefCell::new(Released {
+                held: 0,
+                stale: 0,
+                taken: Vec::new(),
+                before_end: None,
+                panicked: false,
+                gauge_left: false,
+            })
+        };
     }
 
     /// The guard of [`force`]: on drop, it lifts the forced plan and every
@@ -1072,6 +1189,8 @@ pub(crate) mod seams {
         fn drop(&mut self) {
             FORCED.set(None);
             PLANTS.with(|plants| plants.borrow_mut().clear());
+            ACK_GATE.with(|gate| *gate.borrow_mut() = None);
+            FAILED_READ.with(|read| *read.borrow_mut() = None);
         }
     }
 
@@ -1174,6 +1293,85 @@ pub(crate) mod seams {
             .sync_all()
             .await
             .unwrap_or_else(|error| panic!("unable to sync {partition}: {error:?}"));
+    }
+
+    /// Closes the gate of the next acknowledger that starts, whose finalization
+    /// store is the next one built, and returns the senders that open it.
+    /// Clears what an earlier gated sink took.
+    pub(super) fn close_ack_gate() -> AckGate {
+        take_released();
+        let (first, first_gate) = oneshot::channel();
+        let (rest, rest_gate) = oneshot::channel();
+        let fail = FailedRead::default();
+        FAILED_READ.with(|read| *read.borrow_mut() = Some(fail.clone()));
+        ACK_GATE.with(|closed| {
+            *closed.borrow_mut() = Some(ClosedGate {
+                first: first_gate,
+                rest: rest_gate,
+                fail,
+            })
+        });
+        AckGate { first, rest }
+    }
+
+    /// The gate [`close_ack_gate`] closed, once: its acknowledger takes
+    /// nothing until the gate opens.
+    pub(crate) fn take_ack_gate() -> Option<ClosedGate> {
+        ACK_GATE.with(|gate| gate.borrow_mut().take())
+    }
+
+    /// The read [`close_ack_gate`] fails, once: the finalization store built
+    /// next panics on it.
+    pub(crate) fn take_failed_read() -> Option<FailedRead> {
+        FAILED_READ.with(|read| read.borrow_mut().take())
+    }
+
+    /// Lets the sink of the gated incarnation take what the crash left and its
+    /// oldest delivery, whose finalization read then ends the actor, waits up to
+    /// [`ACTOR_END_PASSES`] passes for the actor to end, records how it ended,
+    /// and lets the sink take the rest.
+    pub(super) async fn end_actor_before_release(
+        context: &deterministic::Context,
+        gate: AckGate,
+        tasks: &mut Tasks,
+    ) {
+        let gauges = processed_gauges(context);
+        let _ = gate.first.send(());
+        for _ in 0..ACTOR_END_PASSES {
+            reschedule().await;
+            if let Some(panicked) = tasks.actor_end() {
+                let gauge_left = processed_gauges(context) + 1 == gauges;
+                RELEASED.with(|released| {
+                    let mut released = released.borrow_mut();
+                    released.before_end = Some(released.taken.len());
+                    released.panicked = panicked;
+                    released.gauge_left = gauge_left;
+                });
+                break;
+            }
+        }
+        let _ = gate.rest.send(());
+        reschedule().await;
+    }
+
+    /// Records that the gated sink held `held` deliveries when its gate first
+    /// opened, of which the crash left `stale`.
+    pub(crate) fn note_held(held: usize, stale: usize) {
+        RELEASED.with(|released| {
+            let mut released = released.borrow_mut();
+            released.held = held;
+            released.stale = stale;
+        });
+    }
+
+    /// Records that the gated sink took the delivery at `height`.
+    pub(crate) fn note_taken(height: Height) {
+        RELEASED.with(|released| released.borrow_mut().taken.push(height));
+    }
+
+    /// Takes what the gated sink held and took so far.
+    pub(crate) fn take_released() -> Released {
+        RELEASED.with(|released| std::mem::take(&mut *released.borrow_mut()))
     }
 
     /// `tasks`, with a task under `parent` that returns [`STOP_WINDOW`] after
