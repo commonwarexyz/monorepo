@@ -341,6 +341,56 @@ impl Simplex for SimplexCertificateMock {
 }
 
 #[cfg(any(feature = "mocks", test))]
+thread_local! {
+    static RESTART_SCHEMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`SimplexCertificateMock`] that counts, on this thread, the calls to its
+/// [`Simplex::restart_scheme`] ([`restart_schemes`]), so a test can check that a
+/// restart path rebuilds its validator's scheme through the hook.
+#[cfg(any(feature = "mocks", test))]
+pub struct SimplexCertificateMockCountingRestarts;
+
+/// The calls to [`SimplexCertificateMockCountingRestarts::restart_scheme`] on
+/// this thread so far.
+#[cfg(any(feature = "mocks", test))]
+pub fn restart_schemes() -> usize {
+    RESTART_SCHEMES.get()
+}
+
+#[cfg(any(feature = "mocks", test))]
+impl Simplex for SimplexCertificateMockCountingRestarts {
+    type Scheme = <SimplexCertificateMock as Simplex>::Scheme;
+
+    type Elector = <SimplexCertificateMock as Simplex>::Elector;
+    const CYCLIC_LEADERS: bool = SimplexCertificateMock::CYCLIC_LEADERS;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        SimplexCertificateMock::elector(term_length, optimistic_views)
+    }
+
+    fn setup(
+        context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> (
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
+        Vec<Self::Scheme>,
+    ) {
+        SimplexCertificateMock::setup(context, namespace, n)
+    }
+
+    fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
+        SimplexCertificateMock::audit_rejection_view(configuration, term_length)
+    }
+
+    fn restart_scheme(scheme: &Self::Scheme, namespace: &[u8]) -> Self::Scheme {
+        RESTART_SCHEMES.set(RESTART_SCHEMES.get() + 1);
+        SimplexCertificateMock::restart_scheme(scheme, namespace)
+    }
+}
+
+#[cfg(any(feature = "mocks", test))]
 pub struct SimplexCertificateMockAttributable;
 
 #[cfg(any(feature = "mocks", test))]

@@ -584,7 +584,13 @@ async fn restart<P: Simplex>(
         .child("validator")
         .with_attribute("public_key", &validator);
     let existing = if amnesia { None } else { Some(mv.reporter()) };
-    let scheme = mv.scheme().clone();
+    // A durable restart signs with what its journal replays; an amnesiac one
+    // keeps the signer it had, since it has no journal to recover from.
+    let scheme = if amnesia {
+        mv.scheme().clone()
+    } else {
+        P::restart_scheme(mv.scheme(), commonware_consensus_fuzz_core::NAMESPACE)
+    };
     let partition = if amnesia {
         lifecycle::amnesia_partition(&validator, mv.generation().wrapping_add(1))
     } else {
@@ -1728,7 +1734,11 @@ mod tests {
     use commonware_consensus::{Handoff, simplex::ForwardPolicy, types::TermLength};
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice, CertifyChoice, FuzzInput, N4F0C4, ReporterWiring,
-        simplex::SimplexCertificateMock, strategy::StrategyChoice, utils::Partition,
+        simplex::{
+            SimplexCertificateMock, SimplexCertificateMockCountingRestarts, restart_schemes,
+        },
+        strategy::StrategyChoice,
+        utils::Partition,
     };
     use std::num::NonZeroUsize;
 
@@ -1988,8 +1998,9 @@ mod tests {
     }
 
     /// An Honest episode that restarts node 0 durably, which judges its voter journal
-    /// before the replay (`check_durable_restart`), then on fresh storage, which does not.
-    /// Both restarts hold the oracle.
+    /// before the replay (`check_durable_restart`) and rebuilds its scheme through
+    /// `Simplex::restart_scheme`, then on fresh storage, which does neither. Both
+    /// restarts hold the oracle.
     #[test]
     fn durable_then_amnesiac_restart_holds_the_oracle() {
         let honest = fault::legal_mask(false, false, false, false);
@@ -2002,7 +2013,9 @@ mod tests {
         let mut input = mallory_input_with_actions(1, &actions);
         input.required_containers = 4;
         // The input chooser enacts the schedule whatever the campaign learned.
-        run_with::<SimplexCertificateMock>(input, Chooser::Input, TEST_STEPS);
+        let rebuilt = restart_schemes();
+        run_with::<SimplexCertificateMockCountingRestarts>(input, Chooser::Input, TEST_STEPS);
+        let rebuilt = restart_schemes() - rebuilt;
         let log = log::take();
         for fault in ["fault=CrashRestartDurable", "fault=AmnesiaRestart"] {
             assert!(
@@ -2011,6 +2024,7 @@ mod tests {
                 "the episode must apply {fault}: {log:#?}"
             );
         }
+        assert_eq!(rebuilt, 1, "only the durable restart rebuilds the scheme");
         let summary = take_hb_summary().expect("mallory episode must record hb summary");
         assert_eq!(
             summary.node_count(),
