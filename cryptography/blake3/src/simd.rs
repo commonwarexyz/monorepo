@@ -7774,7 +7774,7 @@ fn hash_full_blocks<S: X86V4C>(
 
     // Hint once per 64 bytes. The output can start partway through a cache line.
     if handoff {
-        simd.demote_lines(out.chunks_exact(2).map(|pair| &pair[0][0]));
+        simd.demote_lines(out.as_chunks::<2>().0.iter().map(|pair| &pair[0][0]));
     }
 }
 
