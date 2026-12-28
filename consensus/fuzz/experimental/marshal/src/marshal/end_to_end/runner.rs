@@ -813,6 +813,7 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
             .collect();
         AtCrash {
             bracket,
+            max_pending_acks,
             delivered,
             finalizations,
         }
@@ -829,17 +830,36 @@ fn crashed_at(faults: &Option<Faults>, context: &deterministic::Context) -> Syst
         .map_or(now, |faults| faults.claims_until(now))
 }
 
+/// One incarnation that a crashed node started after its crash, as the
+/// recovery check judges it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Recovery {
+    /// Where it continues the node's delivery log.
+    pub(super) restart: Restart,
+    /// The heights it may recover as its first dispatch.
+    pub(super) bracket: RecoveryBracket,
+}
+
+/// The restarts of `incarnations`, in order.
+pub(super) fn restarts_of(incarnations: &[Recovery]) -> Vec<Restart> {
+    incarnations
+        .iter()
+        .map(|incarnation| incarnation.restart)
+        .collect()
+}
+
 /// Records the `incarnations` that node `idx` started after its crash in
 /// `restarts`, the first continuing its delivery log where the crash left it.
 pub(super) fn record_restarts(
     #[cfg_attr(not(test), allow(unused_variables))] context: &deterministic::Context,
     idx: usize,
-    incarnations: Vec<Restart>,
+    incarnations: &[Recovery],
     restarts: &mut Vec<(usize, Vec<Restart>)>,
 ) {
     if incarnations.is_empty() {
         return;
     }
+    let incarnations = restarts_of(incarnations);
     #[cfg(test)]
     for restart in &incarnations {
         seams::push(seams::Event::Restarted(
@@ -874,6 +894,7 @@ fn plant_reported<D: Ord + Copy>(
 /// blocks, and the finalizations it returned before the cut.
 pub(super) struct AtCrash<S: CertificateScheme, C: Digest, D> {
     bracket: RecoveryBracket,
+    max_pending_acks: NonZeroUsize,
     delivered: Vec<(Height, D)>,
     finalizations: Vec<(Height, Finalization<S, C>)>,
 }
@@ -904,22 +925,71 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
         }
     }
 
+    /// The [`RecoveryBracket`] of the incarnation of the crashed node that starts
+    /// now, after `earlier`, the last incarnation that started, if any, given
+    /// what its sink was handed so far (`delivered`, in order) and how many of the
+    /// last ones it still holds (`pending`).
+    ///
+    /// The first incarnation recovers inside the crash's bracket. A later one
+    /// starts after a storage plan stopped `earlier`, which may advance the
+    /// durable height first: it dispatches the blocks its archives hold above
+    /// the height it recovered, and its sink acknowledges them. The later
+    /// bracket is that of one incarnation that answered the processed height
+    /// `earlier` recovered and delivered what `earlier` delivered:
+    /// - that height is durable, since `earlier` read it back from storage after
+    ///   the crash and no plan fails a write, and the check of `earlier` keeps it
+    ///   inside its own bracket, so the floor is never below the crash's;
+    /// - the sink holds its unacknowledged deliveries across incarnations and
+    ///   acknowledges them oldest first, so a delivery of an incarnation before
+    ///   `earlier` that the sink takes goes to an actor that no longer runs and
+    ///   advances nothing, and one of `earlier` counts once the sink takes it.
+    pub(super) fn bracket_after<T>(
+        &self,
+        earlier: Option<&Recovery>,
+        delivered: &[(Height, T)],
+        pending: usize,
+    ) -> RecoveryBracket {
+        let Some(earlier) = earlier else {
+            return self.bracket;
+        };
+        let processed = earlier.restart.from.previous();
+        let since = &delivered[earlier.restart.at..];
+        let handed: Vec<_> = processed
+            .into_iter()
+            .chain(since.iter().map(|(height, _)| *height))
+            .map(|height| (height, ()))
+            .collect();
+        RecoveryBracket::new(
+            processed,
+            &handed,
+            pending.min(since.len()),
+            self.max_pending_acks,
+        )
+    }
+
     /// Invariant: crash_recovers_durable_state
     ///
-    /// Checks the restarted node `idx` that dispatches `from` first, through its new
-    /// `mailbox`, before the cut heals: `from` is inside the [`RecoveryBracket`];
-    /// every block it delivered above genesis is in its archive with the delivered
-    /// digest (the actor dispatches a block only after a sync covers its write); and
-    /// every finalization it returned before the cut is still returned. The archives
-    /// of these stacks are immutable, so nothing was pruned.
-    async fn check<V>(&self, idx: usize, from: Height, mailbox: &Mailbox<S, V>, stack: &str)
-    where
+    /// Checks the restarted node `idx`, whose `incarnations` started after its
+    /// crash, through the `mailbox` of the last, which runs on, before the cut
+    /// heals: the height each incarnation dispatches first is inside its
+    /// [`Recovery::bracket`]; every block the node delivered above genesis
+    /// before its crash is in its archive with the delivered digest (the actor
+    /// dispatches a block only after a sync covers its write); and every
+    /// finalization it returned before the cut is still returned. The archives of
+    /// these stacks are immutable, so nothing was pruned.
+    async fn check<V>(
+        &self,
+        idx: usize,
+        incarnations: &[Recovery],
+        mailbox: &Mailbox<S, V>,
+        stack: &str,
+    ) where
         V: Variant<Commitment = C>,
         V::Block: Digestible<Digest = D>,
     {
         self.check_retained(
             idx,
-            from,
+            incarnations,
             mailbox,
             || (Height::zero(), Height::zero()),
             stack,
@@ -934,7 +1004,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     pub(super) async fn check_retained<V>(
         &self,
         idx: usize,
-        from: Height,
+        incarnations: &[Recovery],
         mailbox: &Mailbox<S, V>,
         floors: impl Fn() -> (Height, Height),
         stack: &str,
@@ -942,7 +1012,15 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
         V: Variant<Commitment = C>,
         V::Block: Digestible<Digest = D>,
     {
-        self.bracket.check(idx, from, stack);
+        assert!(
+            !incarnations.is_empty(),
+            "the restarted node{idx} started no incarnation; stack={stack}"
+        );
+        for incarnation in incarnations {
+            incarnation
+                .bracket
+                .check(idx, incarnation.restart.from, stack);
+        }
         let mut seen = BTreeSet::new();
         for (height, digest) in &self.delivered {
             if height.is_zero() || !seen.insert(*height) {
@@ -1762,7 +1840,13 @@ where
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
-                let at = application.delivered().len();
+                let delivered = application.delivered();
+                let at = delivered.len();
+                let bracket = crashed.bracket_after(
+                    incarnations.last(),
+                    &delivered,
+                    application.pending_ack_heights().len(),
+                );
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
@@ -1778,7 +1862,12 @@ where
                     None,
                 )
                 .await;
-                incarnations.push(Restart { at, from });
+                #[cfg(test)]
+                let from = seams::recovered(plant, &incarnations, from);
+                incarnations.push(Recovery {
+                    restart: Restart { at, from },
+                    bracket,
+                });
                 ((from, mailbox), tasks)
             };
             let restarted = match faults.as_ref() {
@@ -1792,13 +1881,13 @@ where
             if let Restarted::Up((_, mailbox)) = restarted {
                 if faults.as_ref().is_none_or(Faults::checks_restart) {
                     crashed
-                        .check(idx, incarnations[0].from, &mailbox, &stack_label)
+                        .check(idx, &incarnations, &mailbox, &stack_label)
                         .await;
                 }
                 drop(mailbox);
                 fault_budget::healed(idx, Fault::Crashed);
             }
-            record_restarts(&context, idx, incarnations, &mut restarts);
+            record_restarts(&context, idx, &incarnations, &mut restarts);
             if let Some(faults) = &faults {
                 faults.check();
             }
@@ -2306,6 +2395,10 @@ pub(crate) mod seams {
         /// The node reported an own notarize vote, at a view above every one it
         /// voted in, that its journal never held.
         UnjournaledVote,
+        /// Every incarnation the node starts after the first recovers height 0,
+        /// as one that lost its durable processed height but kept its blocks
+        /// would.
+        RegressedRetry,
     }
 
     /// A fault planted into the end-of-run RD-2 check
@@ -2372,6 +2465,20 @@ pub(crate) mod seams {
     /// The fault planted into this crash, once.
     pub(crate) fn take_crash_plant() -> Option<CrashPlant> {
         CRASH_PLANT.with(|planted| planted.borrow_mut().take())
+    }
+
+    /// The height `from` that an incarnation a crashed node starts after the
+    /// `earlier` ones recovers, with `plant` applied.
+    pub(crate) fn recovered(
+        plant: Option<CrashPlant>,
+        earlier: &[super::Recovery],
+        from: super::Height,
+    ) -> super::Height {
+        if plant == Some(CrashPlant::RegressedRetry) && !earlier.is_empty() {
+            super::Height::zero()
+        } else {
+            from
+        }
     }
 
     /// Makes the phase-2 target of each node in `nodes` unreachable on this
@@ -3286,7 +3393,13 @@ where
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
-                let at = application.delivered().len();
+                let delivered = application.delivered();
+                let at = delivered.len();
+                let bracket = crashed.bracket_after(
+                    incarnations.last(),
+                    &delivered,
+                    application.pending_ack_heights().len(),
+                );
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
@@ -3302,7 +3415,12 @@ where
                     None,
                 )
                 .await;
-                incarnations.push(Restart { at, from });
+                #[cfg(test)]
+                let from = seams::recovered(plant, &incarnations, from);
+                incarnations.push(Recovery {
+                    restart: Restart { at, from },
+                    bracket,
+                });
                 ((shards, from, mailbox), tasks)
             };
             let restarted = match faults.as_ref() {
@@ -3316,7 +3434,7 @@ where
             if let Restarted::Up((shards, _, mailbox)) = restarted {
                 if faults.as_ref().is_none_or(Faults::checks_restart) {
                     crashed
-                        .check(idx, incarnations[0].from, &mailbox, &stack_label)
+                        .check(idx, &incarnations, &mailbox, &stack_label)
                         .await;
                 }
                 drop(mailbox);
@@ -3326,7 +3444,7 @@ where
                 held.lock().install(idx, shards, first_vote);
                 fault_budget::healed(idx, Fault::Crashed);
             }
-            record_restarts(&context, idx, incarnations, &mut restarts);
+            record_restarts(&context, idx, &incarnations, &mut restarts);
             if let Some(faults) = &faults {
                 faults.check();
             }
@@ -4890,8 +5008,22 @@ mod tests {
         crash: Crash,
         plan: StorageIoPlan,
     ) -> Vec<(usize, Vec<Height>)> {
+        storage_run_planted(stack, input, crash, plan, None)
+    }
+
+    /// [`storage_run`] with `plant` planted into its crash.
+    fn storage_run_planted(
+        stack: usize,
+        input: MarshalDisrupterInput,
+        crash: Crash,
+        plan: StorageIoPlan,
+        plant: Option<seams::CrashPlant>,
+    ) -> Vec<(usize, Vec<Height>)> {
         let _forced = super::storage_io::seams::force(plan);
         seams::reset();
+        if let Some(plant) = plant {
+            seams::plant_crash(plant);
+        }
         Crashed {
             inner: input,
             crash: Some(crash),
@@ -5026,6 +5158,20 @@ mod tests {
         }
     }
 
+    /// The crash of the storage tests whose restart stops after its start:
+    /// its slow application leaves deliveries for the restart to replay, under
+    /// the default sizes the caller forces.
+    fn replaying_crash() -> Crash {
+        Crash {
+            ack_delay: Duration::from_secs(1),
+            ..crash(
+                Duration::from_secs(3),
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+        }
+    }
+
     /// A faulty restart whose victim passes its setup, replays the deliveries
     /// a slow application left unacknowledged, and stops later on a failure
     /// injected into a scan, starts again; a restart on a flipped Marshal blob
@@ -5033,22 +5179,13 @@ mod tests {
     /// repeat, on the standard and the coding stack.
     #[test]
     fn storage_io_restarts_that_stop_after_their_start_pass_and_repeat() {
-        // A slow application leaves deliveries for the restart to replay.
         let _sizes = sizes::force(sizes::Sizes::default());
         let run = |stack, plant, plan| {
-            let crash = Crash {
-                ack_delay: Duration::from_secs(1),
-                ..crash(
-                    Duration::from_secs(3),
-                    Duration::ZERO,
-                    Duration::from_secs(1),
-                )
-            };
             super::storage_io::seams::plant(plant);
             if plant == super::storage_io::seams::Plant::StopInWindow {
                 super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipMarshal);
             }
-            storage_run(stack, smoke_input(vec![0], 3), crash, plan)
+            storage_run(stack, smoke_input(vec![0], 3), replaying_crash(), plan)
         };
         let plans = super::storage_io::seams::plans();
         for stack in [0, 2] {
@@ -5063,6 +5200,180 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The faulty restart of [`storage_io_restarts_that_stop_after_their_start_pass_and_repeat`]
+    /// on `stack`, whose first incarnation passes its setup and stops, with
+    /// [`seams::CrashPlant::RegressedRetry`] planted.
+    fn regressed_retry_run(stack: usize) {
+        let _sizes = sizes::force(sizes::Sizes::default());
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::StopAfterSetup);
+        storage_run_planted(
+            stack,
+            smoke_input(vec![0], 3),
+            replaying_crash(),
+            super::storage_io::seams::plans()[1],
+            Some(seams::CrashPlant::RegressedRetry),
+        );
+    }
+
+    /// A faulty restart whose first incarnation passes its setup and stops,
+    /// and whose second recovers below its durable height with its blocks
+    /// intact, fails the recovery check, on the standard and the coding stack.
+    #[test]
+    #[should_panic(expected = "recovered height 0 is below its durable processed height")]
+    fn storage_io_rejects_a_regressed_retry() {
+        regressed_retry_run(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "recovered height 0 is below its durable processed height")]
+    fn storage_io_rejects_a_regressed_retry_on_the_coding_stack() {
+        regressed_retry_run(2);
+    }
+
+    /// The window of unacknowledged deliveries in the [`AtCrash::bracket_after`]
+    /// tests.
+    const BRACKET_WINDOW: NonZeroUsize = NZUsize!(4);
+
+    /// What a crash leaves for the [`AtCrash::bracket_after`] tests: the node
+    /// answered `processed` before the cut, its sink was handed `delivered` and
+    /// still holds the last `pending` of them.
+    fn crashed_with(
+        processed: Option<u64>,
+        delivered: &[u64],
+        pending: usize,
+    ) -> AtCrash<SchemeOf<SimplexCertificateMock>, Sha256Digest, Sha256Digest> {
+        let delivered: Vec<_> = delivered
+            .iter()
+            .map(|height| (Height::new(*height), Sha256Digest([0; 32])))
+            .collect();
+        AtCrash {
+            bracket: RecoveryBracket::new(
+                processed.map(Height::new),
+                &delivered,
+                pending,
+                BRACKET_WINDOW,
+            ),
+            max_pending_acks: BRACKET_WINDOW,
+            delivered,
+            finalizations: Vec::new(),
+        }
+    }
+
+    /// The bracket whose durable floor is `min_durable` and whose highest
+    /// acknowledged delivery is `max_acked`.
+    fn bracket(min_durable: Option<u64>, max_acked: Option<u64>) -> RecoveryBracket {
+        let delivered: Vec<_> = max_acked
+            .map(|height| (Height::new(height), ()))
+            .into_iter()
+            .collect();
+        RecoveryBracket::new(min_durable.map(Height::new), &delivered, 0, BRACKET_WINDOW)
+    }
+
+    /// An incarnation that started at index `at` of the delivery log and
+    /// recovered height `from`.
+    fn earlier(at: usize, from: u64) -> Recovery {
+        Recovery {
+            restart: Restart {
+                at,
+                from: Height::new(from),
+            },
+            bracket: bracket(None, None),
+        }
+    }
+
+    /// The bracket of a delivery log at the start of an incarnation, given as
+    /// heights, with the last `pending` held.
+    fn bracket_at(
+        crashed: &AtCrash<SchemeOf<SimplexCertificateMock>, Sha256Digest, Sha256Digest>,
+        earlier: Option<&Recovery>,
+        delivered: &[u64],
+        pending: usize,
+    ) -> RecoveryBracket {
+        let delivered: Vec<_> = delivered
+            .iter()
+            .map(|height| (Height::new(*height), ()))
+            .collect();
+        crashed.bracket_after(earlier, &delivered, pending)
+    }
+
+    /// The first incarnation after a crash recovers inside the crash's bracket.
+    #[test]
+    fn bracket_after_keeps_the_crash_bracket_for_the_first_incarnation() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
+        assert_eq!(crashed.bracket, bracket(Some(1), Some(3)));
+        assert_eq!(
+            bracket_at(&crashed, None, &[0, 1, 2, 3, 4], 0),
+            crashed.bracket
+        );
+    }
+
+    /// A retry's floor is the height the incarnation before it recovered, also
+    /// when that is above the crash's floor.
+    #[test]
+    fn bracket_after_floors_a_retry_at_the_height_the_earlier_one_recovered() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 4)), &[0, 1, 2, 3, 4], 0),
+            bracket(Some(3), Some(3))
+        );
+    }
+
+    /// A delivery from before the crash that the sink takes after it advances
+    /// no retry's ceiling: it goes to an actor that no longer runs.
+    #[test]
+    fn bracket_after_ignores_deliveries_from_before_the_earlier_incarnation() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(crashed.bracket, bracket(Some(1), Some(1)));
+        // The earlier incarnation delivers nothing and the sink takes 2 to 4.
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4], 0),
+            bracket(Some(1), Some(1))
+        );
+        // It delivers 2 to 4 again and the sink holds them.
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4, 2, 3, 4], 3),
+            bracket(Some(1), Some(1))
+        );
+        // It delivers 2 and the sink holds it with what the crash left.
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4, 2], 4),
+            bracket(Some(1), Some(1))
+        );
+    }
+
+    /// A retry's ceiling is the highest delivery of the incarnation before it
+    /// that the sink took.
+    #[test]
+    fn bracket_after_raises_a_retry_ceiling_with_the_earlier_acknowledgements() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(
+            bracket_at(
+                &crashed,
+                Some(&earlier(5, 2)),
+                &[0, 1, 2, 3, 4, 2, 3, 4, 5],
+                1
+            ),
+            bracket(Some(1), Some(4))
+        );
+    }
+
+    /// A retry's floor rises past the height the incarnation before it
+    /// recovered once that incarnation delivered more distinct heights than
+    /// the window above it.
+    #[test]
+    fn bracket_after_raises_a_retry_floor_with_the_earlier_backpressure() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        assert_eq!(
+            bracket_at(
+                &crashed,
+                Some(&earlier(5, 2)),
+                &[0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8],
+                2
+            ),
+            bracket(Some(4), Some(6))
+        );
     }
 
     /// A faulty restart whose setup passes and whose only stop is a task

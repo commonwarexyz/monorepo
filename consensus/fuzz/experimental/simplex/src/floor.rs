@@ -369,6 +369,11 @@ fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
 /// extensions.
 fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.base.runtime_tape());
+    // The engines take a stall timeout drawn per input for their stable terms.
+    let _stall = simplex::arm_stall_timeout(
+        input.base.runtime_tape(),
+        crate::STANDARD_CERTIFICATION_TIMEOUT,
+    );
     let executor = deterministic::Runner::new(runtime_config(&input));
     executor.start(move |mut context| async move {
         let FloorFuzzInput {
@@ -463,8 +468,8 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 validator.clone(),
                 elector(),
                 relay.clone(),
-                Duration::from_secs(1),
-                Duration::from_secs(2),
+                crate::STANDARD_LEADER_TIMEOUT,
+                crate::STANDARD_CERTIFICATION_TIMEOUT,
                 mailbox_size,
                 forwarding,
                 validator.to_string(),

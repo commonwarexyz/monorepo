@@ -1270,6 +1270,12 @@ fn run_armed<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput, steps
     let _sizes = input
         .sizes_enable
         .then(|| commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape()));
+    // The engines, restarted ones included, take a stall timeout drawn per
+    // input for their stable terms, above every engine's certification timeout.
+    let _stall = commonware_consensus_fuzz_core::simplex::arm_stall_timeout(
+        input.runtime_tape(),
+        input.max_honest_certification_timeout(),
+    );
     crate::record_run_modes(&input, P::effective_term_length(input.term_length));
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::new(&input);
