@@ -402,8 +402,10 @@ where
                 self.last_notarized_view,
                 self.last_nullified_view,
             );
-            let msg = proposal.encode();
-            let _ = sender.send(Recipients::One(victim.clone()), msg, true);
+            if let Some(vote) = Notarize::sign(&self.scheme, proposal) {
+                let msg = Vote::<S, Sha256Digest>::Notarize(vote).encode();
+                let _ = sender.send(Recipients::One(victim.clone()), msg, true);
+            }
         }
     }
 
@@ -420,8 +422,10 @@ where
             self.last_notarized_view,
             self.last_nullified_view,
         );
-        let msg = proposal.encode();
-        let _ = sender.send(Recipients::All, msg, true);
+        if let Some(vote) = Notarize::sign(&self.scheme, proposal) {
+            let msg = Vote::<S, Sha256Digest>::Notarize(vote).encode();
+            let _ = sender.send(Recipients::All, msg, true);
+        }
     }
 
     fn send_random_message(&mut self, sender: &mut impl Sender) {
@@ -494,5 +498,272 @@ where
                 let _ = sender.send(recipients, bytes, true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{
+            NAMESPACE,
+            strategy::{AnyScope, Strategy},
+        },
+        Disrupter,
+    };
+    use crate::{
+        simplex::{
+            scheme::ed25519,
+            types::{Proposal, Vote},
+        },
+        types::Attributable as _,
+    };
+    use commonware_actor::{Feedback, Unreliable};
+    use commonware_codec::{DecodeExt as _, Encode as _};
+    use commonware_cryptography::{
+        certificate::Roster as _, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
+    use commonware_p2p::{CheckedSender, LimitedSender, Recipients};
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{IoBufs, Runner as _, deterministic};
+    use commonware_utils::{sync::Mutex, test_rng};
+    use rand::Rng;
+    use std::{sync::Arc, time::SystemTime};
+
+    const PARTICIPANTS: u32 = 4;
+
+    type TestScheme = ed25519::Scheme<PublicKey>;
+    type Sent = Arc<Mutex<Vec<(Recipients<PublicKey>, Vec<u8>)>>>;
+
+    /// Delegates to [`AnyScope`] and records every proposal `mutate_proposal` returns.
+    #[derive(Clone, Default)]
+    struct Recording {
+        mutated: Arc<Mutex<Vec<Proposal<Sha256Digest>>>>,
+    }
+
+    impl Strategy for Recording {
+        fn random_proposal(
+            &self,
+            rng: &mut impl Rng,
+            last_vote_view: u64,
+            last_finalized_view: u64,
+            last_notarized_view: u64,
+            last_nullified_view: u64,
+        ) -> Proposal<Sha256Digest> {
+            AnyScope.random_proposal(
+                rng,
+                last_vote_view,
+                last_finalized_view,
+                last_notarized_view,
+                last_nullified_view,
+            )
+        }
+
+        fn mutate_proposal(
+            &self,
+            rng: &mut impl Rng,
+            proposal: &Proposal<Sha256Digest>,
+            last_vote_view: u64,
+            last_finalized_view: u64,
+            last_notarized_view: u64,
+            last_nullified_view: u64,
+        ) -> Proposal<Sha256Digest> {
+            let mutated = AnyScope.mutate_proposal(
+                rng,
+                proposal,
+                last_vote_view,
+                last_finalized_view,
+                last_notarized_view,
+                last_nullified_view,
+            );
+            self.mutated.lock().push(mutated.clone());
+            mutated
+        }
+
+        fn mutate_nullify_view(
+            &self,
+            rng: &mut impl Rng,
+            last_vote: u64,
+            last_finalized_view: u64,
+            last_notarized_view: u64,
+            last_nullified_view: u64,
+        ) -> u64 {
+            AnyScope.mutate_nullify_view(
+                rng,
+                last_vote,
+                last_finalized_view,
+                last_notarized_view,
+                last_nullified_view,
+            )
+        }
+
+        fn random_view_for_proposal(
+            &self,
+            rng: &mut impl Rng,
+            last_vote_view: u64,
+            last_finalized_view: u64,
+            last_notarized_view: u64,
+            last_nullified_view: u64,
+        ) -> u64 {
+            AnyScope.random_view_for_proposal(
+                rng,
+                last_vote_view,
+                last_finalized_view,
+                last_notarized_view,
+                last_nullified_view,
+            )
+        }
+
+        fn random_parent_view(
+            &self,
+            rng: &mut impl Rng,
+            last_vote_view: u64,
+            last_finalized_view: u64,
+            last_notarized_view: u64,
+            last_nullified_view: u64,
+        ) -> u64 {
+            AnyScope.random_parent_view(
+                rng,
+                last_vote_view,
+                last_finalized_view,
+                last_notarized_view,
+                last_nullified_view,
+            )
+        }
+
+        fn random_payload(&self, rng: &mut impl Rng) -> Sha256Digest {
+            AnyScope.random_payload(rng)
+        }
+
+        fn mutate_certificate_bytes(&self, rng: &mut impl Rng, cert: &[u8]) -> Vec<u8> {
+            AnyScope.mutate_certificate_bytes(rng, cert)
+        }
+
+        fn mutate_resolver_bytes(&self, rng: &mut impl Rng, msg: &[u8]) -> Vec<u8> {
+            AnyScope.mutate_resolver_bytes(rng, msg)
+        }
+
+        fn repeated_proposal_index(
+            &self,
+            rng: &mut impl Rng,
+            proposals_len: usize,
+        ) -> Option<usize> {
+            AnyScope.repeated_proposal_index(rng, proposals_len)
+        }
+
+        fn fault_bounds(&self) -> Option<(u64, u64)> {
+            AnyScope.fault_bounds()
+        }
+    }
+
+    /// A sender that records every message with its recipients.
+    #[derive(Clone, Default)]
+    struct RecordingSender {
+        sent: Sent,
+    }
+
+    struct RecordingCheck {
+        recipients: Recipients<PublicKey>,
+        sent: Sent,
+    }
+
+    impl LimitedSender for RecordingSender {
+        type Name = PublicKey;
+        type Checked<'a> = RecordingCheck;
+
+        fn check(
+            &mut self,
+            recipients: Recipients<Self::Name>,
+        ) -> Result<Self::Checked<'_>, SystemTime> {
+            Ok(RecordingCheck {
+                recipients,
+                sent: Arc::clone(&self.sent),
+            })
+        }
+    }
+
+    impl CheckedSender for RecordingCheck {
+        type Name = PublicKey;
+
+        fn recipients(&self) -> Vec<Self::Name> {
+            Vec::new()
+        }
+
+        fn send(self, message: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
+            let message = message.into().coalesce().as_ref().to_vec();
+            self.sent.lock().push((self.recipients, message));
+            Unreliable::Outcome(Feedback::Ok)
+        }
+    }
+
+    /// Runs `send` on a disrupter that signs as participant 0 and checks each recorded message
+    /// against the honest receiver's view of the vote channel. Returns the recipients of every
+    /// message.
+    fn check_notarize_messages(
+        send: impl FnOnce(
+            &mut Disrupter<deterministic::Context, TestScheme, Recording>,
+            &mut RecordingSender,
+        ),
+    ) -> Vec<Recipients<PublicKey>> {
+        deterministic::Runner::default().start(|mut context| async move {
+            let fixture = ed25519::fixture(&mut context, NAMESPACE, PARTICIPANTS);
+            let me = fixture.schemes[0]
+                .me()
+                .expect("participant 0 signs")
+                .index();
+            let strategy = Recording::default();
+            let mut disrupter =
+                Disrupter::new(context, fixture.schemes[0].clone(), strategy.clone());
+            let mut sender = RecordingSender::default();
+            send(&mut disrupter, &mut sender);
+
+            let sent = sender.sent.lock().clone();
+            let mutated = strategy.mutated.lock().clone();
+            assert!(!sent.is_empty(), "the disrupter sent no message");
+            assert_eq!(
+                sent.len(),
+                mutated.len(),
+                "every mutated proposal is sent once"
+            );
+
+            let mut rng = test_rng();
+            let mut recipients = Vec::with_capacity(sent.len());
+            for ((to, message), proposal) in sent.into_iter().zip(mutated) {
+                assert!(
+                    Vote::<TestScheme, Sha256Digest>::decode(proposal.encode()).is_err(),
+                    "a bare proposal decodes as a vote"
+                );
+                let vote = Vote::<TestScheme, Sha256Digest>::decode(message)
+                    .expect("the message decodes as a vote");
+                let Vote::Notarize(notarize) = vote else {
+                    panic!("the message is not a notarize vote");
+                };
+                assert_eq!(notarize.proposal, proposal);
+                assert_eq!(notarize.signer(), me);
+                assert!(notarize.verify(&mut rng, &fixture.verifier, &Sequential));
+                recipients.push(to);
+            }
+            recipients
+        })
+    }
+
+    #[test]
+    fn send_proposal_sends_signed_notarize() {
+        let recipients =
+            check_notarize_messages(|disrupter, sender| disrupter.send_proposal(sender));
+        assert!(recipients.iter().all(|to| matches!(to, Recipients::All)));
+    }
+
+    #[test]
+    fn flood_victim_sends_signed_notarize() {
+        let recipients =
+            check_notarize_messages(|disrupter, sender| disrupter.flood_victim(sender));
+        let Recipients::One(victim) = &recipients[0] else {
+            panic!("the flood targets one victim");
+        };
+        assert!(
+            recipients
+                .iter()
+                .all(|to| matches!(to, Recipients::One(peer) if peer == victim))
+        );
     }
 }
