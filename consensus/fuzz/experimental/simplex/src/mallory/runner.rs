@@ -891,8 +891,9 @@ fn run_inner<P: Simplex>(
             // multiplexer is the single owner of those single-consumer mailboxes and
             // spawns the INITIAL profile's actor; nothing is pushed to `managed`. The
             // Equivocator shares the honest nodes' relay and leader schedule (built
-            // from the same term length the honest validators build with); the
-            // other roles ignore both.
+            // from the same term length the honest validators build with), the
+            // Disrupter hands its genesis blocks to the honest applications on that
+            // relay, and the other roles ignore both.
             if byz && i == BYZANTINE_IDX {
                 multiplexer = Some(multiplexer::RoleMultiplexer::new(
                     &context,
@@ -1732,15 +1733,29 @@ fn run_inner<P: Simplex>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus::{Handoff, simplex::ForwardPolicy, types::TermLength};
+    use commonware_codec::Encode as _;
+    use commonware_consensus::{
+        Automaton as _, Handoff,
+        simplex::{
+            ForwardPolicy,
+            mocks::application,
+            types::{Certificate, Context, Nullification, Nullify},
+        },
+        types::{Round, TermLength},
+    };
     use commonware_consensus_fuzz_core::{
-        BlockFilterChoice, CertifyChoice, FuzzInput, N4F0C4, ReporterWiring,
+        BlockFilterChoice, CertifyChoice, FuzzInput, N4F0C4, ReporterWiring, block_relay,
+        disrupter,
         simplex::{
             SimplexCertificateMock, SimplexCertificateMockCountingRestarts, restart_schemes,
         },
         strategy::StrategyChoice,
         utils::Partition,
     };
+    use commonware_cryptography::Sha256;
+    use commonware_p2p::{Recipients, Sender as _};
+    use commonware_parallel::Sequential;
+    use commonware_utils::non_empty;
     use std::num::NonZeroUsize;
 
     thread_local! {
@@ -1996,6 +2011,108 @@ mod tests {
                     .join(" ")
             })
             .collect()
+    }
+
+    /// The Disrupter role, spawned as an episode spawns it, hands the block of a
+    /// proposal it builds on genesis to the honest applications: led by a
+    /// forced plan, it proposes for view 2 on the genesis block once it sees a
+    /// nullification of view 1, the block arrives on an honest participant's
+    /// mock relay, and that participant's mock application verifies it as the
+    /// Disrupter's proposal on genesis.
+    #[test]
+    fn the_disrupter_role_hands_a_verifiable_genesis_block_to_an_honest_application() {
+        let _plan = disrupter::force(disrupter::Plan {
+            always_active: true,
+            noise: false,
+            lead: true,
+            receivers: disrupter::Receivers::Both,
+            join: false,
+        });
+        let input = mallory_input(1);
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_oracle, participants, schemes, mut registrations) =
+                commonware_consensus_fuzz_core::setup_network::<SimplexCertificateMock>(
+                    &mut context,
+                    &input,
+                )
+                .await;
+            let relay = Arc::new(relay::Relay::<Sha256Digest, _>::new());
+            let honest = participants[1].clone();
+            let mut observed = relay.register(honest.clone());
+            let (application, mut mailbox) = application::Application::<_, Sha256, _>::new(
+                context.child("honest_application"),
+                application::Config {
+                    relay: relay.clone(),
+                    me: honest,
+                    propose_latency: (1.0, 0.0),
+                    verify_latency: (1.0, 0.0),
+                    certify_latency: (1.0, 0.0),
+                    should_certify: application::Certifier::Always,
+                },
+            );
+            application.start();
+            let byzantine = participants[BYZANTINE_IDX].clone();
+            let term_length = SimplexCertificateMock::effective_term_length(input.term_length);
+            let _adversary = adversary::spawn_adversary::<SimplexCertificateMock>(
+                adversary::AdversaryRole::Disrupter,
+                context.child("adversary"),
+                schemes[BYZANTINE_IDX].clone(),
+                input.required_containers,
+                relay.clone(),
+                SimplexCertificateMock::elector(term_length, input.optimistic_views),
+                registrations.remove(&byzantine).expect("registered"),
+            );
+
+            // An honest quorum nullifies view 1, so view 2 builds on genesis.
+            let epoch = Epoch::new(commonware_consensus_fuzz_core::EPOCH);
+            let nullifies: Vec<_> = schemes[1..]
+                .iter()
+                .map(|scheme| {
+                    Nullify::sign::<Sha256Digest>(scheme, Round::new(epoch, View::new(1)))
+                        .expect("a participant signs")
+                })
+                .collect();
+            let nullification = Certificate::<
+                <SimplexCertificateMock as Simplex>::Scheme,
+                Sha256Digest,
+            >::Nullification(
+                Nullification::from_nullifies(&schemes[1], non_empty![@&nullifies], &Sequential)
+                    .expect("a quorum"),
+            )
+            .encode();
+            let (_, (mut certificates, _), _) =
+                registrations.remove(&participants[2]).expect("registered");
+            assert_eq!(
+                certificates.send(Recipients::One(byzantine.clone()), nullification, true),
+                vec![byzantine.clone()]
+            );
+
+            let (payload, contents) = select! {
+                block = observed.recv() => block.expect("the relay stays open"),
+                _ = context.sleep(Duration::from_secs(60)) => {
+                    panic!("no Disrupter block reached the honest relay")
+                },
+            };
+            let view = block_relay::mock_block_view(&contents).expect("a mock block");
+            assert_eq!(view, View::new(2));
+            let genesis = application::genesis::<Sha256>(epoch);
+            let verified = mailbox
+                .verify(
+                    Context {
+                        round: Round::new(epoch, view),
+                        leader: byzantine,
+                        parent: (View::zero(), genesis),
+                    },
+                    payload,
+                )
+                .await
+                .await
+                .expect("an answer");
+            assert!(
+                verified,
+                "the honest application rejects the Disrupter's block"
+            );
+        });
     }
 
     /// An Honest episode that restarts node 0 durably, which judges its voter journal

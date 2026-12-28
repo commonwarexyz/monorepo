@@ -6,7 +6,10 @@ use commonware_consensus::{
     Automaton as Au, CertifiableAutomaton as CAu, Handoff, Relay as Re,
     simplex::{
         Plan,
-        mocks::application::{self, Certifier},
+        mocks::{
+            application::{self, Certifier},
+            relay as mock_relay,
+        },
         types::{Context, Proposal},
     },
     types::{Epoch, Round, View},
@@ -1006,6 +1009,55 @@ pub(crate) fn genesis_backed_mock_block(
     ))
 }
 
+/// Counts each block [`forward_genesis_blocks`] forwards.
+pub const FORWARDED_GENESIS_BLOCK: &str = "forwarded_genesis_block";
+
+/// Whether `contents` is a mock block whose parent is the genesis block of its
+/// round's epoch.
+fn builds_on_genesis(contents: &Bytes) -> bool {
+    <(Round, Sha256Digest, u64)>::decode(contents.clone())
+        .is_ok_and(|(round, parent, _)| parent == genesis_payload(round.epoch()))
+}
+
+/// Forwards into `mock`, the relay the consensus mock applications listen on,
+/// each block that `relay` delivers to one of `recipients` and whose parent is
+/// the genesis block of its epoch, from `sender` to that recipient alone. A
+/// block on another parent is not forwarded, and `sender` itself is no
+/// recipient. Each recipient's forwarding task is a child of `context` and ends
+/// once `relay` drops.
+pub fn forward_genesis_blocks<P, E>(
+    context: &E,
+    relay: &Relay<P>,
+    mock: &Arc<mock_relay::Relay<Sha256Digest, P>>,
+    sender: &P,
+    recipients: &[P],
+) where
+    P: Array,
+    E: Spawner,
+{
+    for recipient in recipients.iter().filter(|recipient| *recipient != sender) {
+        let (_, mut blocks) = relay.register_with_tag(recipient.clone(), 0);
+        let mock = mock.clone();
+        let sender = sender.clone();
+        let recipient = recipient.clone();
+        context
+            .child("genesis_block_forwarder")
+            .spawn(move |_| async move {
+                while let Some((payload, contents)) = blocks.recv().await {
+                    if !builds_on_genesis(&contents) {
+                        continue;
+                    }
+                    reach::record(FORWARDED_GENESIS_BLOCK);
+                    mock.broadcast(
+                        &sender,
+                        Recipients::One(recipient.clone()),
+                        (payload, contents),
+                    );
+                }
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,6 +1099,53 @@ mod tests {
         );
         assert!(primary_rx.try_recv().is_err());
         assert!(secondary_rx.try_recv().is_ok());
+    }
+
+    /// A block a Disrupter publishes on genesis through the fuzz block relay
+    /// reaches the honest applications' mock relay, only at the recipients the
+    /// Disrupter addressed; a block on another parent reaches none, and the
+    /// sender, given as a recipient, gets nothing.
+    #[test]
+    fn a_genesis_block_reaches_the_honest_mock_relay() {
+        deterministic::Runner::default().start(|context| async move {
+            let fixture = cert_mock::fixture(&mut test_rng(), b"block-relay", 3);
+            let byzantine = fixture.participants[0].clone();
+            let honest = [
+                fixture.participants[1].clone(),
+                fixture.participants[2].clone(),
+            ];
+            let relay = Arc::new(Relay::new());
+            let mock = Arc::new(mock_relay::Relay::new());
+            let mut first = mock.register(honest[0].clone());
+            let mut second = mock.register(honest[1].clone());
+            let mut own = mock.register(byzantine.clone());
+            reach::reset();
+            // The sender is among the recipients given and gets nothing.
+            forward_genesis_blocks(&context, &relay, &mock, &byzantine, &fixture.participants);
+
+            let epoch = Epoch::zero();
+            let round = |view| Round::new(epoch, View::new(view));
+            let to_first = mock_block(round(1), genesis_payload(epoch), 7);
+            let to_both = mock_block(round(1), genesis_payload(epoch), 8);
+            let on_a_parent = mock_block(round(2), to_both.0, 9);
+            relay.broadcast(
+                &byzantine,
+                Recipients::One(honest[0].clone()),
+                to_first.clone(),
+            );
+            relay.broadcast(&byzantine, Recipients::All, to_both.clone());
+            relay.broadcast(&byzantine, Recipients::All, on_a_parent);
+            // Long enough for every forwarding task to drain its blocks.
+            context.sleep(Duration::from_secs(1)).await;
+
+            assert_eq!(first.try_recv().ok(), Some(to_first));
+            assert_eq!(first.try_recv().ok(), Some(to_both.clone()));
+            assert!(first.try_recv().is_err());
+            assert_eq!(second.try_recv().ok(), Some(to_both));
+            assert!(second.try_recv().is_err());
+            assert!(own.try_recv().is_err());
+            assert_eq!(reach::count(FORWARDED_GENESIS_BLOCK), 3);
+        });
     }
 
     /// Some tapes arm per-request answers and others do not; an armed run

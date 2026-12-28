@@ -297,7 +297,7 @@ where
 
     /// Like [`Self::new_with_epoch`] but also publishes generated mock blocks
     /// through the fuzz-local block relay.
-    pub(crate) fn new_with_epoch_and_relay(
+    pub fn new_with_epoch_and_relay(
         context: E,
         scheme: S,
         strategy: St,

@@ -14,7 +14,9 @@
 //! Seven profiles, each an existing mock:
 //!
 //! - [`AdversaryRole::Disrupter`]: a full byzantine engine ([`commonware_consensus_fuzz_core::disrupter`])
-//!   that emits on ALL THREE consensus channels (vote, certificate, resolver).
+//!   that emits on ALL THREE consensus channels (vote, certificate, resolver) and
+//!   publishes the block of each proposal it builds on the genesis block to the
+//!   honest applications ([`commonware_consensus_fuzz_core::block_relay::forward_genesis_blocks`]).
 //! - [`AdversaryRole::Conflicter`]: emits a conflicting notarize/finalize pair on
 //!   the VOTE channel only (`conflicter`).
 //! - [`AdversaryRole::Nuller`]: emits a nullify+finalize pair for the same view on
@@ -46,12 +48,12 @@ use commonware_consensus::{
     types::{Epoch, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    NetworkChannels, PublicKeyOf, byzantine::Counting, disrupter::Disrupter, simplex::Simplex,
-    strategy::AnyScope,
+    NetworkChannels, PublicKeyOf, block_relay, byzantine::Counting, disrupter::Disrupter,
+    simplex::Simplex, strategy::AnyScope,
 };
-use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{Sha256, certificate::Roster as _, sha256::Digest as Sha256Digest};
 use commonware_runtime::{Handle, Supervisor as _, deterministic};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{ordered::Quorum as _, sync::Mutex};
 use rand::{Rng, RngExt as _};
 use std::sync::{Arc, OnceLock};
 
@@ -338,10 +340,13 @@ pub(crate) fn reset_role_bandit() {
 /// Impersonator, Outdated, and NullifyOnly take only the vote channel and explicitly drop the
 /// certificate and resolver channels.
 ///
-/// `relay` and `elector` are used only by the [`AdversaryRole::Equivocator`], which
-/// broadcasts its conflicting payloads via the shared relay and shares the honest
-/// nodes' leader schedule (`elector`, the same [`Simplex::Elector`] config the
-/// honest validators build); the other roles ignore them.
+/// `relay` is used by the [`AdversaryRole::Equivocator`], which broadcasts its
+/// conflicting payloads via the shared relay, and by the [`AdversaryRole::Disrupter`],
+/// whose genesis blocks reach the honest applications on it
+/// ([`block_relay::forward_genesis_blocks`]). `elector` is used only by the
+/// Equivocator, which shares the honest nodes' leader schedule (the same
+/// [`Simplex::Elector`] config the honest validators build). The other roles ignore
+/// both.
 ///
 /// Must be called only for a Byzantine role; [`AdversaryRole::Honest`] builds a
 /// managed validator instead.
@@ -370,12 +375,31 @@ pub(crate) fn spawn_adversary<P: Simplex>(
             // for the observation window). Built inline (rather than via
             // `start_disrupter`) so the actor's `Handle` flows back to the caller;
             // the AnyScope path is the only strategy the adversary profiles use.
-            let disrupter = Disrupter::new_with_epoch(
-                context.child("adversary_disrupter"),
+            // The disrupter publishes the block of each proposal it builds on
+            // genesis through a fuzz block relay, which forwards it to the honest
+            // applications on `relay`; it drops with the disrupter.
+            let participants = scheme.participants();
+            let me = scheme
+                .me()
+                .and_then(|me| participants.key(me.index()).cloned())
+                .expect("the adversary is a participant");
+            let others: Vec<PublicKeyOf<P>> = participants
+                .iter()
+                .filter(|participant| **participant != me)
+                .cloned()
+                .collect();
+            // The forwarders are children of the Disrupter's context, so
+            // aborting its handle aborts them too.
+            let disrupter_context = context.child("adversary_disrupter");
+            let blocks = Arc::new(block_relay::Relay::new());
+            block_relay::forward_genesis_blocks(&disrupter_context, &blocks, &relay, &me, &others);
+            let disrupter = Disrupter::new_with_epoch_and_relay(
+                disrupter_context,
                 scheme,
                 AnyScope,
                 required_containers,
                 Epoch::new(commonware_consensus_fuzz_core::EPOCH),
+                Some(blocks),
             );
             disrupter.start(
                 (vote_sender, vote_receiver),
