@@ -152,14 +152,11 @@ fn record_disrupter(input: &MarshalDisrupterInput) {
     modes::record_armed_faults();
 }
 
-/// Records the decode-time labels of a compound input on the coding stack or
-/// the standard one, decoded as its target decodes it
-/// ([`FramedCompoundDisrupter`]).
-fn decode_compound(data: &[u8], coding: bool) {
+/// Records the decode-time labels of a compound input, decoded as its target
+/// decodes it ([`FramedCompoundDisrupter`]).
+fn decode_compound(data: &[u8]) {
     if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
-        let _ = compound::run(framed.into_inner(), coding, |input| {
-            record_disrupter(&input)
-        });
+        let _ = compound::run(framed.into_inner(), |input| record_disrupter(&input));
     }
 }
 
@@ -172,7 +169,6 @@ fn decode_multi_epoch(data: &[u8]) {
     if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
         let _ = compound::run_with(
             framed.into_inner(),
-            false,
             |input| &mut input.base,
             |input| record_disrupter(&input.base),
         );
@@ -211,7 +207,7 @@ pub const TARGETS: [Target; 6] = [
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: |data| decode_compound(data, false),
+        decode: decode_compound,
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
                 let _ = compound::fuzz_marshal_standard_compound::<SimplexCertificateMock>(
@@ -257,7 +253,7 @@ pub const TARGETS: [Target; 6] = [
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: |data| decode_compound(data, true),
+        decode: decode_compound,
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
                 let _ = compound::fuzz_marshal_coding_compound::<SimplexCertificateMock>(
@@ -465,10 +461,7 @@ mod tests {
                 let tail = if name.ends_with("multi_epoch") {
                     multi_epoch_faults(decode_input(data).expect("decodes"))
                 } else {
-                    compound_faults(
-                        decode_input(data).expect("decodes"),
-                        name.contains("coding"),
-                    )
+                    compound_faults(decode_input(data).expect("decodes"))
                 };
                 tail_differs |= tail != framed;
             }
@@ -483,10 +476,7 @@ mod tests {
         if name.ends_with("multi_epoch") {
             multi_epoch_faults(FramedMultiEpoch::decode(data).into_inner())
         } else {
-            compound_faults(
-                FramedCompoundDisrupter::decode(data).into_inner(),
-                name.contains("coding"),
-            )
+            compound_faults(FramedCompoundDisrupter::decode(data).into_inner())
         }
     }
 
@@ -495,7 +485,7 @@ mod tests {
         envelope: FaultEnvelope<MarshalMultiEpochInput>,
     ) -> BTreeSet<&'static str> {
         let (envelope, crash, mut budget, settings, cut) =
-            compound::prepare_with(envelope, false, |input| &mut input.base);
+            compound::prepare_with(envelope, |input| &mut input.base);
         let congestion =
             compound::congestion_of(envelope.axes, &envelope.inner.base.raw_bytes, &mut budget);
         fault_labels(
@@ -508,13 +498,9 @@ mod tests {
         )
     }
 
-    /// The fault labels the compound preparation of `envelope` arms on the
-    /// coding stack or the standard one.
-    fn compound_faults(
-        envelope: FaultEnvelope<MarshalDisrupterInput>,
-        coding: bool,
-    ) -> BTreeSet<&'static str> {
-        let (envelope, crash, mut budget, settings, cut) = compound::prepare(envelope, coding);
+    /// The fault labels the compound preparation of `envelope` arms.
+    fn compound_faults(envelope: FaultEnvelope<MarshalDisrupterInput>) -> BTreeSet<&'static str> {
+        let (envelope, crash, mut budget, settings, cut) = compound::prepare(envelope);
         let congestion =
             compound::congestion_of(envelope.axes, &envelope.inner.raw_bytes, &mut budget);
         fault_labels(

@@ -1108,7 +1108,6 @@ where
     ingress::checked(|| {
         compound::run_with(
             envelope,
-            false,
             |input| &mut input.base,
             |input| {
                 let _ = run_standard_disrupter_ring::<P, M>(marshal, input);
@@ -2374,9 +2373,9 @@ mod tests {
             let ring = FramedRingCompoundDisrupter::decode(&bytes).into_inner();
             let plain = FramedCompoundDisrupter::decode(&bytes).into_inner();
             let (ring, ring_crash, ring_budget, ring_settings, ring_cut) =
-                compound::prepare_with(ring, false, |input| &mut input.base);
+                compound::prepare_with(ring, |input| &mut input.base);
             let (plain, plain_crash, plain_budget, plain_settings, plain_cut) =
-                compound::prepare(plain, false);
+                compound::prepare(plain);
             assert_eq!(
                 (
                     ring.axes,
@@ -2431,7 +2430,6 @@ mod tests {
         let report = ingress::checked(|| {
             compound::run_with(
                 envelope,
-                false,
                 |input| &mut input.base,
                 |input| run = Some(disrupter_ring(marshal, input)),
             )
