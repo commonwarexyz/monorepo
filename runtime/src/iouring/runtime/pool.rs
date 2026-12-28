@@ -40,7 +40,7 @@ use std::{
 /// pass, unless the batch runs out of tasks or polls first. Its timers and I/O
 /// completions then wait about as long behind long polls as behind short ones
 /// (see [`Worker::poll_pool`]).
-pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
+pub(super) const BATCH_TIME: Duration = Duration::from_micros(200);
 
 /// Time a pool worker spends on a batch instead of [`BATCH_TIME`] while its
 /// latest service pass left work behind (see [`Worker::backlog`]).
