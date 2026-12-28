@@ -1790,11 +1790,14 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 (None, Body::Placed) if self.groups.groups().len() > 1 => {
                     policy::Pools::Either
                 }
-                (None, Body::Group | Body::Placed) => {
+                (None, Body::Placed) => policy::Pools::Single,
+                (None, Body::Group) => {
                     policy::Pools::Fixed(policy::Placement::Local)
                 }
             };
-            let plan = policy.choose_run(caller, len, work, self.parallelism, pools);
+            let plan = policy.choose_run(caller, len, work, self.parallelism, pools, |placement| {
+                self.groups.pool().workers_ready(placement == policy::Placement::Wide)
+            });
 
             // Resolve where the body runs, holding a lease on the groups it uses until the body
             // returns.
@@ -1829,12 +1832,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
 
             // A measured parallel run also meters its busy time. A serial run's busy time is its
             // wall time.
-            let start = plan.measure.then(Instant::now);
+            let start = plan.sample.map(|_| Instant::now());
             let (result, busy) = {
                 // The guard requests the caller's original mask when the body returns or unwinds.
                 let _nudge = nudge;
                 match plan.execution {
-                    policy::RunExecution::Parallel if plan.measure => {
+                    policy::RunExecution::Parallel if plan.sample.is_some() => {
                         let (result, busy) =
                             rayon::measure_with(self.clock.clone(), || run(plan.execution, placement));
                         (result, Some(busy))
@@ -5433,7 +5436,7 @@ mod test {
             crate::policy::RunPlan {
                 execution: crate::policy::RunExecution::Parallel,
                 placement: crate::policy::Placement::Local,
-                measure: true,
+                sample: Some(crate::policy::RunMeasurement::Ordinary),
             },
             crate::policy::RunSample {
                 wall: std::time::Duration::from_micros(100),

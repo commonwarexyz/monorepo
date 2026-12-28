@@ -1,4 +1,9 @@
-use super::{ThreadPoolBuildError, ThreadPoolBuilder, join, placement_width};
+use super::{
+    ThreadPoolBuildError, ThreadPoolBuilder, join,
+    latch::{AsCoreLatch, OnceLatch},
+    placement_width,
+    sleep::{ROUNDS_UNTIL_SLEEPY, Sleep},
+};
 use commonware_utils::NZUsize;
 use std::{
     panic,
@@ -9,6 +14,33 @@ use std::{
     },
     time::Duration,
 };
+
+#[test]
+fn one_searcher_cannot_hide_a_sleeping_worker() {
+    // A worker can take work while its peer is busy.
+    let group = Sleep::new(2);
+    assert!(!group.workers_ready());
+    let _first = group.start_looking(0);
+    assert!(group.workers_ready());
+    let mut second = group.start_looking(1);
+    assert!(group.workers_ready());
+
+    // Skip the yields and let the second worker announce that it may sleep.
+    let latch = OnceLatch::new();
+    second.rounds = ROUNDS_UNTIL_SLEEPY;
+    group.no_work_found(&mut second, latch.as_core_latch(), || unreachable!());
+
+    // The final queue check happens after the worker registers as asleep.
+    let mut checked = false;
+    group.no_work_found(&mut second, latch.as_core_latch(), || {
+        assert_eq!(group.sleeping_threads(), 1);
+        assert!(!group.workers_ready());
+        checked = true;
+        true
+    });
+    assert!(checked);
+    assert!(group.workers_ready());
+}
 
 #[test]
 fn worker_thread_index() {

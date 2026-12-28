@@ -232,6 +232,11 @@ impl ThreadPool {
         &self.registry
     }
 
+    /// Whether every eligible group reported a searcher and no sleepers when sampled.
+    pub(crate) fn workers_ready(&self, wide: bool) -> bool {
+        self.registry.workers_ready(wide)
+    }
+
     /// The number of the pool's workers registered as asleep, for tests that start from a
     /// quiet pool.
     #[cfg(test)]
