@@ -2540,10 +2540,10 @@ macro_rules! round_arm_v9_m {
 /// the vector and integer units concurrently.
 macro_rules! round_arm_v9_hybrid1_m {
     ($simd:expr, $v:expr, $sv:expr, $sm:expr ; $m:expr,
-     $s0:literal, $s1:literal, $s2:literal, $s3:literal,
-     $s4:literal, $s5:literal, $s6:literal, $s7:literal,
-     $s8:literal, $s9:literal, $s10:literal, $s11:literal,
-     $s12:literal, $s13:literal, $s14:literal, $s15:literal) => {
+     $s0:expr, $s1:expr, $s2:expr, $s3:expr,
+     $s4:expr, $s5:expr, $s6:expr, $s7:expr,
+     $s8:expr, $s9:expr, $s10:expr, $s11:expr,
+     $s12:expr, $s13:expr, $s14:expr, $s15:expr) => {
         g_arm_v9($simd, $v, 0, 4, 8, 12, $m[$s0], $m[$s1]);
         g_arm_v9($simd, $v, 1, 5, 9, 13, $m[$s2], $m[$s3]);
         g_arm_v9($simd, $v, 2, 6, 10, 14, $m[$s4], $m[$s5]);
@@ -3096,7 +3096,7 @@ fn compress_5x_hybrid_arm_v9_32b<S: ArmV9>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn compress_5x_hybrid_arm_v9<S: ArmV9>(
+fn compress_5x_hybrid_arm_v9<S: ArmV9, const COMPACT: bool>(
     simd: S,
     cv: &mut [S::U32x4; 8],
     iv: &[S::U32x4; 4],
@@ -3133,7 +3133,23 @@ fn compress_5x_hybrid_arm_v9<S: ArmV9>(
         s_len,
         s_flags,
     ];
-    crate::compress::unroll_rounds!(round_arm_v9_hybrid1_m, simd, &mut v, &mut sv, sm ; m);
+
+    // A parent or a full-block message needs one compression. Keep its tail
+    // small alongside the nine-lane loop. Chunk loops reuse the unrolled rounds.
+    if COMPACT {
+        for row in no_hoist(&MSG_SCHEDULE_OFF4[..]) {
+            let word = |i: usize| (row[i] as usize) >> 2;
+            round_arm_v9_hybrid1_m!(
+                simd, &mut v, &mut sv, sm ; m,
+                word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7),
+                word(8), word(9), word(10), word(11), word(12), word(13), word(14), word(15)
+            );
+        }
+    } else {
+        crate::compress::unroll_rounds!(round_arm_v9_hybrid1_m, simd, &mut v, &mut sv, sm ; m);
+    }
+
+    // Fold both states back into their chaining values.
     for i in 0..8 {
         cv[i] = simd.u32x4_xor(v[i], v[i + 8]);
         scv[i] = sv[i] ^ sv[i + 8];
@@ -4224,7 +4240,7 @@ fn hash_chunks_in_arm_v9<S: ArmV9>(
             let sm = words_from_le_bytes_64(&c4[b]);
             let bf =
                 flags | if b == 0 { CHUNK_START } else { 0 } | if b == 15 { CHUNK_END } else { 0 };
-            compress_5x_hybrid_arm_v9(
+            compress_5x_hybrid_arm_v9::<_, false>(
                 simd,
                 &mut cv,
                 &iv,
@@ -4382,7 +4398,7 @@ fn compress_parents_in_arm_v9<S: ArmV9>(
             ],
         );
         let sm = words_from_le_bytes_64(&pairs[idx + 4]);
-        compress_5x_hybrid_arm_v9(
+        compress_5x_hybrid_arm_v9::<_, true>(
             simd, &mut cv, &iv, &m, zero, zero, blk_len, vflags, &mut scv, &sm, 0, 64, flags,
         );
         store_transpose_4x8(simd, &cv, &mut out_cvs[idx..idx + 4]);
@@ -8037,7 +8053,7 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
             {
                 let mut scv = IV;
                 let sm = words_from_le_bytes_64(b4);
-                compress_5x_hybrid_arm_v9(
+                compress_5x_hybrid_arm_v9::<_, true>(
                     simd, &mut cv, &iv, &m, zero, zero, blk_len, vflags, &mut scv, &sm, 0, 64, fl,
                 );
                 store_transpose_4x8(simd, &cv, &mut self.outputs[idx..idx + 4]);
@@ -9805,7 +9821,7 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
                         words_from_le_bytes_64(&tmp[4]),
                     )
                 };
-                compress_5x_hybrid_arm_v9(
+                compress_5x_hybrid_arm_v9::<_, false>(
                     simd,
                     &mut cv,
                     &iv,
