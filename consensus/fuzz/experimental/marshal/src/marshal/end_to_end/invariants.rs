@@ -582,9 +582,11 @@ pub(crate) struct Restart {
 /// before it serves a call), or, when the incarnation delivered more than
 /// `max_pending_acks` distinct heights, the one `max_pending_acks` below its newest
 /// (the actor syncs an acknowledged height before it dispatches past the window).
-/// `max_acked` is the highest height the application acknowledged: an
-/// acknowledgement only signals the actor, which syncs it later, so it bounds what
-/// may be durable from above and not from below.
+/// `max_acked` bounds what may be durable from above and not from below: for a
+/// crash ([`Self::new`]) it is the highest height the application acknowledged,
+/// since an acknowledgement only signals the actor, which syncs it later; for a
+/// retry ([`Self::with_ceiling`]) it is the processed height the earlier
+/// incarnation's actor recorded, which it records before it syncs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryBracket {
     min_durable: Option<Height>,

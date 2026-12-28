@@ -94,7 +94,7 @@ use super::{
         Restart,
     },
     modes, poison_tape,
-    processed_tap::ProcessedTap,
+    processed_tap::{ProcessedTap, Reading},
     ring::{NoWorkload, StandardWorkload},
     rollback::{self, Schedule},
     storage_io::{self, Faults, Restarted, Tasks},
@@ -962,15 +962,13 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
             .collect();
         // An incarnation is recorded only once its actor's init returned, and
         // that init registered the gauge.
-        let recorded = earlier
-            .processed
-            .recorded()
-            .expect("an incarnation whose init returned registered its processed height");
-        // The gauge reads 0 both for no processed height and for height 0: it is
-        // no processed height when `earlier` recovered none and was handed
-        // nothing.
-        let ceiling = (recorded > 0 || processed.is_some() || !since.is_empty())
-            .then(|| Height::new(recorded));
+        let ceiling = match earlier.processed.recorded() {
+            Reading::Unregistered => {
+                panic!("an incarnation whose init returned registered its processed height")
+            }
+            Reading::Unset => None,
+            Reading::Height(height) => Some(height),
+        };
         RecoveryBracket::with_ceiling(processed, &handed, ceiling, self.max_pending_acks)
     }
 
@@ -2391,7 +2389,7 @@ pub(crate) mod seams {
             earlier: super::Restart,
             since: Vec<super::Height>,
             pending: usize,
-            recorded: Option<u64>,
+            recorded: super::Reading,
             bracket: super::RecoveryBracket,
         },
         /// The shard checks ran at the given simulated time over these cache
@@ -5261,12 +5259,12 @@ mod tests {
         regressed_retry_run(2);
     }
 
-    /// A faulty restart whose actor ends while its sink holds what it
-    /// delivered, and whose sink takes those deliveries after that and before
-    /// the abort, leaves the retry's ceiling where the actor stopped: the retry
-    /// may recover the height the earlier incarnation recovered, and not one
-    /// above it. The actor's task ends before the sink takes anything, so its
-    /// gauge left the runtime's registry, as when the actor panics.
+    /// A faulty restart whose actor panics after it took one acknowledgement,
+    /// while its sink holds the rest of what it delivered, and whose sink takes
+    /// those after the actor ended and before the abort, leaves the retry's
+    /// ceiling where the actor stopped: the retry may recover one above the
+    /// height the actor took, and not two. The actor's gauge left the runtime's
+    /// registry before the sink took the rest.
     #[test]
     fn storage_io_retry_ceiling_ignores_acknowledgements_after_the_actor_ends() {
         let _sizes = sizes::force(sizes::Sizes::default());
@@ -5299,8 +5297,28 @@ mod tests {
         );
         assert!(
             released.taken.ends_with(&since),
-            "the sink takes every delivery of the earlier incarnation after its actor ends: \
-             {released:?} {since:?}"
+            "the sink takes every delivery of the earlier incarnation: {released:?} {since:?}"
+        );
+        assert_eq!(
+            released.taken.get(released.stale),
+            Some(&earlier.from),
+            "after what the crash left, the sink takes the oldest delivery of the restart: \
+             {released:?}"
+        );
+        assert_eq!(
+            released.before_end,
+            Some(released.stale + 1),
+            "the actor ends after the sink took that delivery and before it took the rest: \
+             {released:?}"
+        );
+        assert!(released.panicked, "the actor ends by a panic: {released:?}");
+        assert!(
+            released.gauge_left,
+            "the actor's gauge leaves the registry when it ends"
+        );
+        assert!(
+            since.contains(&earlier.from.next()),
+            "the sink takes a delivery above the one the actor took: {since:?}"
         );
         assert!(
             pending < released.held,
@@ -5309,12 +5327,13 @@ mod tests {
         );
         assert_eq!(
             recorded,
-            earlier.from.previous().map(Height::get),
-            "the actor records only the height it recovered"
+            Reading::Height(earlier.from),
+            "the actor records the one delivery it took"
         );
-        bracket.check(idx, earlier.from, "retry");
-        let above = std::panic::catch_unwind(|| bracket.check(idx, earlier.from.next(), "retry"))
-            .expect_err("the ceiling rejects one above the recovered height");
+        bracket.check(idx, earlier.from.next(), "retry");
+        let above = earlier.from.next().next();
+        let above = std::panic::catch_unwind(|| bracket.check(idx, above, "retry"))
+            .expect_err("the ceiling rejects two above the height the actor took");
         let message = above.downcast_ref::<String>().expect("a formatted panic");
         assert!(
             message.contains("is above its highest acknowledged delivery"),
@@ -5363,17 +5382,21 @@ mod tests {
         )
     }
 
+    /// The reading of an actor that set the processed height `value`.
+    fn height(value: u64) -> Reading {
+        Reading::Height(Height::new(value))
+    }
+
     /// An incarnation that started at index `at` of the delivery log and
-    /// recovered height `from`, whose actor recorded the processed height
-    /// `recorded`, if it registered one.
-    fn earlier(at: usize, from: u64, recorded: Option<u64>) -> Recovery {
+    /// recovered height `from`, whose actor recorded `recorded`.
+    fn earlier(at: usize, from: u64, recorded: Reading) -> Recovery {
         Recovery {
             restart: Restart {
                 at,
                 from: Height::new(from),
             },
             bracket: bracket(None, None),
-            processed: recorded.map_or_else(ProcessedTap::default, ProcessedTap::recording),
+            processed: ProcessedTap::reading(recorded),
         }
     }
 
@@ -5408,7 +5431,7 @@ mod tests {
     fn bracket_after_floors_a_retry_at_the_height_the_earlier_one_recovered() {
         let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
         assert_eq!(
-            bracket_at(&crashed, Some(&earlier(5, 4, Some(3))), &[0, 1, 2, 3, 4]),
+            bracket_at(&crashed, Some(&earlier(5, 4, height(3))), &[0, 1, 2, 3, 4]),
             bracket(Some(3), Some(3))
         );
     }
@@ -5423,14 +5446,18 @@ mod tests {
         // The earlier incarnation delivers 2 and the sink takes it after its
         // actor ended.
         assert_eq!(
-            bracket_at(&crashed, Some(&earlier(5, 2, Some(1))), &[0, 1, 2, 3, 4, 2]),
+            bracket_at(
+                &crashed,
+                Some(&earlier(5, 2, height(1))),
+                &[0, 1, 2, 3, 4, 2]
+            ),
             bracket(Some(1), Some(1))
         );
         // Its actor took 2 to 4 before it ended.
         assert_eq!(
             bracket_at(
                 &crashed,
-                Some(&earlier(5, 2, Some(4))),
+                Some(&earlier(5, 2, height(4))),
                 &[0, 1, 2, 3, 4, 2, 3, 4, 5]
             ),
             bracket(Some(1), Some(4))
@@ -5446,26 +5473,28 @@ mod tests {
         assert_eq!(
             bracket_at(
                 &crashed,
-                Some(&earlier(5, 2, Some(6))),
+                Some(&earlier(5, 2, height(6))),
                 &[0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8]
             ),
             bracket(Some(4), Some(6))
         );
     }
 
-    /// A recorded 0 is no processed height when the incarnation before the
-    /// retry recovered none and was handed nothing, and height 0 once it was
-    /// handed a block.
+    /// A retry after an incarnation whose actor set no processed height has
+    /// no ceiling, also once that incarnation delivered height 0; it has
+    /// ceiling 0 once the actor took height 0.
     #[test]
-    fn bracket_after_reads_a_recorded_zero_by_what_the_earlier_one_was_handed() {
+    fn bracket_after_keeps_no_ceiling_while_the_earlier_actor_set_none() {
         let crashed = crashed_with(None, &[], 0);
         assert_eq!(crashed.bracket, bracket(None, None));
+        for delivered in [&[][..], &[0]] {
+            assert_eq!(
+                bracket_at(&crashed, Some(&earlier(0, 0, Reading::Unset)), delivered),
+                bracket(None, None)
+            );
+        }
         assert_eq!(
-            bracket_at(&crashed, Some(&earlier(0, 0, Some(0))), &[]),
-            bracket(None, None)
-        );
-        assert_eq!(
-            bracket_at(&crashed, Some(&earlier(0, 0, Some(0))), &[0]),
+            bracket_at(&crashed, Some(&earlier(0, 0, height(0))), &[0]),
             bracket(None, Some(0))
         );
     }
@@ -5476,7 +5505,11 @@ mod tests {
     #[should_panic(expected = "registered its processed height")]
     fn bracket_after_requires_the_earlier_actor_to_register_its_height() {
         let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
-        bracket_at(&crashed, Some(&earlier(5, 2, None)), &[0, 1, 2, 3, 4]);
+        bracket_at(
+            &crashed,
+            Some(&earlier(5, 2, Reading::Unregistered)),
+            &[0, 1, 2, 3, 4],
+        );
     }
 
     /// A faulty restart whose setup passes and whose only stop is a task

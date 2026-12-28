@@ -587,20 +587,27 @@ pub(crate) fn spawn_acknowledger<Bk: Block>(
     ack_delay: Duration,
 ) {
     let acknowledger = application.clone();
+    // A restarted node's sink still holds what the crash left unacknowledged.
     #[cfg(test)]
-    let gate = super::super::storage_io::seams::take_ack_gate();
+    let gate = super::super::storage_io::seams::take_ack_gate()
+        .map(|gate| (gate, application.pending_ack_heights().len()));
     context
         .child("acknowledger")
         .spawn(move |context| async move {
             #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.await;
-                super::super::storage_io::seams::note_held(
-                    acknowledger.pending_ack_heights().len(),
-                );
+            if let Some((gate, stale)) = gate {
+                use super::super::storage_io::seams;
+                let _ = gate.first.await;
+                seams::note_held(acknowledger.pending_ack_heights().len(), stale);
+                for _ in 0..stale {
+                    seams::note_taken(acknowledger.acknowledged().await);
+                }
+                let height = acknowledger.acknowledged().await;
+                gate.fail.arm(height);
+                seams::note_taken(height);
+                let _ = gate.rest.await;
                 loop {
-                    let height = acknowledger.acknowledged().await;
-                    super::super::storage_io::seams::note_taken(height);
+                    seams::note_taken(acknowledger.acknowledged().await);
                 }
             }
             if ack_delay.is_zero() {
