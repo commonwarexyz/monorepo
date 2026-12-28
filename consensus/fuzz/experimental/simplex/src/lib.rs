@@ -6740,8 +6740,11 @@ mod tests {
     /// for, and no view gathers a quorum of finalize votes. The stall timeout,
     /// counted from view 1, the oldest unfinalized view of the term, fires
     /// before view 2's certification timeout and before a long fault phase
-    /// ends. It takes the shortest stall timeout the runners draw: a longer one
-    /// fires only after that much progress inside one term.
+    /// ends. The test uses the lower bound of the stall timeouts the runners
+    /// draw under the default engine knobs (`STALL_TIMEOUT_MS`), not the 12 s
+    /// `DEFAULT_STALL_TIMEOUT`: in a static partition the certification timeout
+    /// nullifies the term's view long before a 12 s stall is due, so this test
+    /// does not exercise a 12 s stall.
     #[test]
     fn a_long_fault_phase_reaches_the_stall_timeout() {
         use commonware_cryptography::{Signer as _, ed25519};
