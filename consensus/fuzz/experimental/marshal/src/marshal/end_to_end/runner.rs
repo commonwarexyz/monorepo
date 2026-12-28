@@ -71,7 +71,7 @@
 //! honest validators must still deliver the target number of ordered blocks.
 
 use super::{
-    MAX_REQUIRED,
+    BLOCKS_PER_EPOCH, MAX_REQUIRED,
     app::{
         ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig, NodeRole,
         SelectedBlockBuilderApp,
@@ -128,7 +128,7 @@ use commonware_consensus::{
         scheme::Scheme as SimplexScheme,
         types::{Activity, Finalization},
     },
-    types::{Epoch, Height, Participant, Round, TermLength, View, ViewDelta},
+    types::{Epoch, FixedEpocher, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, clog,
@@ -183,9 +183,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Marshal backlog for the disrupter and coding configurations.
-///
-/// Pending-ack invariant coverage uses the Twins target's reachable windows.
+/// Marshal backlog for the disrupter and coding configurations, unless the
+/// run's knobs or size plan give another one (`sizes::max_pending_acks`); the
+/// acknowledgement check holds every honest marshal to the window it runs with.
 const MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(64);
 /// Marshal's post-GST recovery budget on its ordinary simulated links.
 pub(super) const MARSHAL_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
@@ -1541,7 +1541,12 @@ where
                     faulty_config,
                     None,
                     block_contexts.clone(),
-                    DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
+                    DeliveryReporter::new(
+                        idx,
+                        node.application.clone(),
+                        Some(max_pending_acks),
+                        stack_label.clone(),
+                    ),
                     config.handoff,
                 )
                 .with_phase_delay(hetero::verify_delay(
@@ -1669,6 +1674,7 @@ where
                                     validator_ctx.child("lead_publisher"),
                                     &oracle,
                                     validator,
+                                    FixedEpocher::new(BLOCKS_PER_EPOCH),
                                     genesis_commitment,
                                     block_contexts.clone(),
                                 )
@@ -1944,7 +1950,7 @@ where
             #[cfg(test)]
             seams::push(seams::Event::CheckAllBlocks);
             if let Some(faults) = &faults {
-                faults.end().await;
+                faults.settle().await;
                 faults.check();
             }
 
@@ -1952,7 +1958,8 @@ where
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             // Inline verifies under the consensus context, never the one a delivered
             // block embeds, so only Deferred's deliveries answer for the
-            // application's verdict on the embedded context.
+            // application's verdict on the embedded context; Inline answers for
+            // it by the rounds it finalizes.
             invariants::check_all_blocks(
                 &honest_apps,
                 genesis_commitment,
@@ -1965,6 +1972,32 @@ where
                 None,
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            if marshal == MarshalChoice::Inline {
+                invariants::check_inline_rejected_rounds(
+                    &finalized,
+                    &log,
+                    |digest| block_contexts.height_of(digest),
+                    &FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    |round| {
+                        <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::rejects_round(
+                            application_choice,
+                            faulty_config,
+                            round,
+                        )
+                    },
+                    &stack_label,
+                );
+            }
+            invariants::check_network_blocks(&oracle, &participants, |index| {
+                honest_apps.iter().any(|(idx, _)| *idx == index)
+            })
+            .await;
+            // A task that fails while the oracle answers, or a victim that
+            // stops then, is judged here, before `down` is read.
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
+            }
             let state = context.auditor().state();
             let up: HonestApps<P> = honest_apps
                 .iter()
@@ -2387,7 +2420,7 @@ where
 #[cfg(test)]
 #[allow(dead_code, reason = "read by tests")]
 pub(crate) mod seams {
-    use super::{ApplicationChoice, poison_tape::RetryCheck};
+    use super::{ApplicationChoice, ShardSite, poison_tape::RetryCheck};
     use std::{
         cell::{Cell, RefCell},
         time::Duration,
@@ -2470,12 +2503,28 @@ pub(crate) mod seams {
         Dropped,
     }
 
+    /// A fault planted into the next labelled shard check
+    /// ([`super::check_labelled_shard_engines`]) at its site on this thread.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ShardPlant {
+        /// The metrics gain a sample of the first judged node that counts one
+        /// decoded shard dropped at a full mailbox.
+        Dropped,
+        /// The first judged cache gauge holds more blocks than the record
+        /// window.
+        OverWindow,
+        /// The metrics lose every sample of the decode counter, as a renamed
+        /// counter would.
+        NoDecodeSample,
+    }
+
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
         static INGRESS_PLANT: RefCell<Option<IngressPlant>> = const { RefCell::new(None) };
         static ACCEPTING_PLANT: Cell<bool> = const { Cell::new(false) };
+        static SHARD_PLANT: Cell<Option<(ShardPlant, ShardSite)>> = const { Cell::new(None) };
     }
 
     /// The guard of [`plant_accepting_application`]: on drop, the plant goes
@@ -2504,6 +2553,63 @@ pub(crate) mod seams {
         } else {
             choice
         }
+    }
+
+    /// The guard of [`plant_shard_fault`]: on drop, it clears a plant that no
+    /// check took.
+    #[must_use = "the plant clears when the guard drops"]
+    pub(crate) struct ShardPlanted;
+
+    impl Drop for ShardPlanted {
+        fn drop(&mut self) {
+            SHARD_PLANT.set(None);
+        }
+    }
+
+    /// Plants `plant` into the next labelled shard check at `site` on this
+    /// thread, for the life of the guard; checks at other sites leave it.
+    pub(crate) fn plant_shard_fault(plant: ShardPlant, site: ShardSite) -> ShardPlanted {
+        SHARD_PLANT.set(Some((plant, site)));
+        ShardPlanted
+    }
+
+    /// The metric `lines` a labelled shard check at `site` reads, whose first
+    /// judged node is `node`, with a fault planted at `site` applied once.
+    pub(super) fn plant_shards(
+        label: &str,
+        site: ShardSite,
+        node: Option<String>,
+        mut lines: Vec<String>,
+    ) -> Vec<String> {
+        let plant = match SHARD_PLANT.get() {
+            Some((plant, at)) if at == site => {
+                SHARD_PLANT.set(None);
+                plant
+            }
+            _ => return lines,
+        };
+        match plant {
+            ShardPlant::Dropped => {
+                let node = node.expect("a judged node");
+                lines.push(format!(
+                    "planted_shard_ingress_decode_total{{{label}=\"{node}\",status=\"Dropped\"}} 1"
+                ));
+            }
+            ShardPlant::OverWindow => {
+                let gauge = lines
+                    .iter_mut()
+                    .find(|line| {
+                        !line.starts_with('#') && line.contains("reconstructed_blocks_cache_count")
+                    })
+                    .expect("a judged cache gauge");
+                let (sample, _) = gauge.rsplit_once(' ').expect("a sample has a value");
+                *gauge = format!("{sample} 1000000");
+            }
+            ShardPlant::NoDecodeSample => {
+                lines.retain(|line| !line.contains("shard_ingress_decode_total"));
+            }
+        }
+        lines
     }
 
     /// The guard of [`plant_ingress_fault`]: on drop, it clears a plant that no
@@ -2575,11 +2681,13 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses, the crash and RD-2 plants and the trace.
+    /// Clears the forced misses, the crash, RD-2 and shard plants and the
+    /// trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
         CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
         INGRESS_PLANT.with(|planted| *planted.borrow_mut() = None);
+        SHARD_PLANT.set(None);
     }
 
     /// Takes the steps recorded on this thread so far.
@@ -2625,6 +2733,47 @@ where
     (run.state, run.end)
 }
 
+/// Where a labelled shard check ([`check_labelled_shard_engines`]) runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShardSite {
+    /// Before a floor start stops the floor node's genesis-started engines.
+    FloorStart,
+    /// At the end of a run.
+    End,
+}
+
+/// RD-1, as `no_dropped_shards` judges it, and RB-1 over the shard engines of
+/// the nodes whose `label` value `honest` holds, one engine each, as the
+/// current metrics of `context` count them; the other nodes' engines are left
+/// out. `site` names where the check runs.
+pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
+    context: &deterministic::Context,
+    label: &str,
+    honest: &[T],
+    no_dropped_shards: fn(&str),
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "read by the shard plant")
+    )]
+    site: ShardSite,
+) {
+    let honest_line = ingress::labelled(label, honest);
+    let metrics: Vec<String> = context
+        .encode()
+        .lines()
+        .filter(|line| honest_line(line))
+        .map(str::to_string)
+        .collect();
+    #[cfg(test)]
+    let metrics = seams::plant_shards(
+        label,
+        site,
+        honest.first().map(ToString::to_string),
+        metrics,
+    );
+    check_shard_metrics(&metrics.join("\n"), honest.len(), no_dropped_shards);
+}
+
 /// RD-1, as `no_dropped_shards` judges it, and RB-1 over the current metrics of
 /// `context`, which hold `engines` honest shard engines.
 fn check_shard_engines(
@@ -2633,11 +2782,23 @@ fn check_shard_engines(
     no_dropped_shards: fn(&str),
 ) {
     let metrics = context.encode();
+    #[cfg_attr(not(test), expect(unused_variables, reason = "read by the test trace"))]
+    let lines = check_shard_metrics(&metrics, engines, no_dropped_shards);
+    #[cfg(test)]
+    seams::push(seams::Event::ShardsChecked(
+        context.current().epoch(),
+        lines.iter().map(|line| line.to_string()).collect(),
+    ));
+}
+
+/// RD-1, as `no_dropped_shards` judges it, and RB-1 over `metrics`, which
+/// hold `engines` honest shard engines; returns the cache gauge lines.
+fn check_shard_metrics(metrics: &str, engines: usize, no_dropped_shards: fn(&str)) -> Vec<&str> {
     // RD-1: no honest shard engine dropped a decoded shard at a full mailbox.
     // A run whose congestion bursts releases unpaced (`congestion::bursts`),
     // which can fill the mailbox, so it skips the check.
     if !congestion::bursts() {
-        no_dropped_shards(&metrics);
+        no_dropped_shards(metrics);
     }
 
     // RB-1: every honest shard engine keeps its reconstructed-block cache
@@ -2658,11 +2819,7 @@ fn check_shard_engines(
         gauges.len()
     );
     coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
-    #[cfg(test)]
-    seams::push(seams::Event::ShardsChecked(
-        context.current().epoch(),
-        lines.iter().map(|line| line.to_string()).collect(),
-    ));
+    lines
 }
 
 /// RB-2 over one incarnation of a node's shard engine: a node that still
@@ -2855,8 +3012,8 @@ pub(crate) struct CodingRun {
 /// A poison run without a hook first chooses its mode ([`ExtendedPoison::select`]).
 /// An extended run gives the poisoner its extended answers, gives every honest
 /// node claims of being ahead ([`coding_disrupter::start_claims`]) and records its
-/// resolver's blocks, and at the end checks RF-8 over the network's blocks and
-/// RF-9 over every honest delivery history.
+/// resolver's blocks. Every poison run checks RF-9 on every honest delivery, and
+/// every run checks RF-8 over the network's blocks at the end.
 pub(crate) fn run_coding_disrupter_observed<P>(
     input: MarshalDisrupterInput,
     poison: bool,
@@ -3105,7 +3262,7 @@ where
                     provider.clone(),
                     genesis.clone(),
                     max_pending_acks,
-                    None,
+                    Some(max_pending_acks),
                     idx,
                     stack_label.clone(),
                     shards_mailbox_size,
@@ -3606,19 +3763,16 @@ where
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
             let mut blocked = Vec::new();
+            let pairs = invariants::check_network_blocks(&oracle, &participants, |index| {
+                honest_apps.iter().any(|(idx, _)| *idx == index)
+            })
+            .await;
             if claims_rng.is_some() {
-                let pairs = oracle.blocked().await.expect("network is running");
-                coding_disrupter::check_no_honest_blocked(&pairs, &participants);
                 let index = |key: &PublicKeyOf<P>| participants.iter().position(|k| k == key);
                 blocked = pairs
                     .iter()
                     .map(|(blocker, peer)| (index(blocker), index(peer)))
                     .collect();
-                for (idx, app) in &honest_apps {
-                    for (_, digest) in app.delivered() {
-                        coding_disrupter::check_not_embedded(*idx, digest);
-                    }
-                }
             }
             // The victim may have stopped while the oracle answered: settle it
             // before reading which shard engines are left.
@@ -4057,6 +4211,79 @@ mod tests {
                 None,
             );
         }
+    }
+
+    /// The healthy side of the Inline round control: an Inline run under the
+    /// faulty application passes the round check.
+    #[test]
+    fn a_rejecting_inline_run_passes_the_round_check() {
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..smoke_input(vec![0], 6)
+        };
+        let _ = run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+            MarshalChoice::Inline,
+            input,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// A live control of the Inline round check: with every round counted as
+    /// one the applications reject, the blocks the run finalizes below the
+    /// epoch's last height fail it.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_run_finalizing_rejected_rounds_fails_the_round_check() {
+        let _plant = invariants::plant::rejected_rounds();
+        let _ = run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+            MarshalChoice::Inline,
+            smoke_input(vec![0], 6),
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// A live control of RF-8 on the standard disrupter runner: an honest node
+    /// that blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_standard_disrupter_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(
+            smoke_input(vec![0], 2),
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// A live control of RF-8 on the coding disrupter runner: an honest node
+    /// that blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_coding_disrupter_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
+    }
+
+    /// The other side of the RF-8 controls: an honest node that blocks the
+    /// Byzantine node passes on both disrupter runners.
+    #[test]
+    fn a_planted_block_of_the_byzantine_node_passes_rf8() {
+        {
+            let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+            let _ = run_standard_disrupter::<SimplexCertificateMock>(
+                smoke_input(vec![0], 2),
+                None,
+                None,
+                None,
+            );
+        }
+        let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
     }
 
     /// A `Stage` run over multi-view terms with lookahead passes on both stacks.

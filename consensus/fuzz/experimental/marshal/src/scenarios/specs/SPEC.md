@@ -288,7 +288,11 @@ At the measurement point the following MUST hold for every honest node; a violat
   invariant; a scenario that cannot satisfy one is a reportable defect or an
   R9 exclusion, never a reason to relax it. Exclusions, if any,
   MUST be listed in §9 with a reason; no exclusion may be
-  introduced in code.
+  introduced in code. The automaton checks of that file (certification-verdict
+  agreement and the header check) wrap every honest engine of live fuzzing in
+  both variants; under Inline a certification verdict is true by construction,
+  so the cross-node verdict agreement is skipped there while the header check
+  still judges.
 - **I2 — Recovery liveness.** Liveness is measured only *after* the network heals
   unconditionally. Every honest node that still has epoch headroom MUST make fresh
   forward progress within the recovery window; a node that has already completed
@@ -321,9 +325,6 @@ At the measurement point the following MUST hold for every honest node; a violat
   survives view pruning"); those assertions remain in the source tests.
   Construction-time assertions proving that the handoff state faithfully matches
   the source are required by S3 and are not behavioural oracles.
-- **Certification-verdict agreement.** The separate certify-*verdict* agreement
-  invariant used by the end-to-end twins targets is not used here (it is
-  structurally trivial for Inline).
 - **Modifying `consensus/src`.** No production code, test, or harness under
   `consensus/src` is in scope for change.
 - **Marshal variants other than Standard `Deferred` / `Inline`.** The coding

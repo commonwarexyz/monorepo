@@ -559,6 +559,7 @@ impl<C> RingNode<C> {
         ));
         let digest = rebuilt.inner().digest();
         self.block_contexts.record_block(rebuilt.inner());
+        self.block_contexts.record_height(digest, template.height());
         if self.block_contexts.is_corrupted(&template.digest()) {
             self.block_contexts.record_corrupted(digest);
         }
@@ -826,6 +827,14 @@ impl<P: Simplex> TwinsBlockBuilder<P> for RingApp<StandardApp<P>> {
         context: &Ctx<P>,
     ) -> bool {
         <StandardApp<P> as TwinsBlockBuilder<P>>::rejects(choice, config, context)
+    }
+
+    fn rejects_round(
+        choice: super::app::ApplicationChoice,
+        config: super::app::FaultyConfig,
+        round: Round,
+    ) -> bool {
+        <StandardApp<P> as TwinsBlockBuilder<P>>::rejects_round(choice, config, round)
     }
 }
 
@@ -1269,6 +1278,14 @@ impl<P: Simplex> TwinsBlockBuilder<P> for RingPrimary<StandardPrimaryApp<P>> {
         context: &Ctx<P>,
     ) -> bool {
         <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::rejects(choice, config, context)
+    }
+
+    fn rejects_round(
+        choice: super::app::ApplicationChoice,
+        config: super::app::FaultyConfig,
+        round: Round,
+    ) -> bool {
+        <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::rejects_round(choice, config, round)
     }
 }
 
@@ -1775,9 +1792,9 @@ where
 
 /// [`fuzz_marshal_coding_twins_ring`] under the clogs of `input`, drawn from
 /// the same bytes. The clogs end before the post-prefix liveness wait. The
-/// run makes the checks of its basic run; like the basic coding Twins
-/// targets, it reads no ingress drop counter. Instantiate with the `P` of the
-/// basic target.
+/// run makes the checks of its basic run, RD-1 over the honest shard engines
+/// included, as the basic coding Twins targets do. Instantiate with the `P` of
+/// the basic target.
 pub fn fuzz_marshal_coding_twins_ring_clog<P>(input: Clogged<RingTwinsInput>)
 where
     P: Simplex,

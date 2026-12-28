@@ -24,7 +24,7 @@ use commonware_consensus::{
         marshal::mocks::application::Application,
         types::{Activity, Context as SimplexContext},
     },
-    types::{Height, Round, TermLength, ViewDelta, coding::Commitment},
+    types::{Epocher, Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{
     N4F1C3,
@@ -34,6 +34,8 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
 };
 use commonware_cryptography::{Digest, Digestible, Hasher, sha256::Digest as Sha256Digest};
+use commonware_p2p::simulated::Oracle;
+use commonware_runtime::deterministic;
 use commonware_utils::{Array, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -874,6 +876,8 @@ pub(super) fn check_pending_acks<B: Block>(
     max_pending_acks: NonZeroUsize,
     stack: &str,
 ) {
+    #[cfg(test)]
+    let max_pending_acks = plant::pending_ack_window(max_pending_acks);
     let Some(acknowledged_through) = height.get().checked_sub(max_pending_acks.get() as u64) else {
         return;
     };
@@ -1334,13 +1338,122 @@ fn check_delivered_finalized(
     }
 }
 
-/// A fault planted in what the honest engines' finalizations are recorded as,
-/// for the live controls of [`check_finalized_delivery`]. Reachable from tests
-/// only, so no fuzz input changes.
+/// Invariant (`inline_rejected_rounds_finalize_boundaries`): under the Inline
+/// wrapper no round whose view the honest applications reject (`rejects`)
+/// finalizes a block other than the last block of the round's
+/// epoch under `epocher`. Inline verifies a block under the consensus context
+/// and runs the application on every block but the re-proposal of that last
+/// block, and the application's verdict depends on the view alone, so an
+/// honest node votes for no other block at such a round, and a finalization
+/// needs more votes than the Byzantine nodes give.
+///
+/// The finalizations are those the honest Simplex engines reported and every
+/// one a marshal of the run stored whose certificate verifies, as `log` kept
+/// them. A block's height comes from `heights`, the heights of the blocks a
+/// fuzz application or a leading Disrupter built or an always-accepting
+/// application verified, else from the links `log` kept. A finalized block an application never built nor verified fails when
+/// its round is rejected: a finalization needs honest votes, and an honest
+/// node votes for a block its own application built, one its application
+/// accepted, or the re-proposal of a block it voted for before. So a block's
+/// height is known before any engine reports its finalization, even when the
+/// run ends before a marshal stores the block.
+pub(crate) fn check_inline_rejected_rounds(
+    finalized: &HonestFinalizations,
+    log: &FinalizedLog,
+    heights: impl Fn(&Sha256Digest) -> Option<Height>,
+    epocher: &impl Epocher,
+    rejects: impl Fn(Round) -> bool,
+    stack: &str,
+) {
+    let mut finalizations = log.certified();
+    finalizations.extend(finalized.0.lock().iter().copied());
+    for (round, digest) in finalizations {
+        #[cfg(test)]
+        let rejected = plant::rejected(rejects(round));
+        #[cfg(not(test))]
+        let rejected = rejects(round);
+        if !rejected {
+            continue;
+        }
+        let last = epocher.last(round.epoch());
+        let height = heights(&digest).or_else(|| log.link_of(&digest).map(|(height, _)| height));
+        assert!(
+            height.is_some() && height == last,
+            "Invariant violation: inline_rejected_rounds_finalize_boundaries: round {round}, \
+             whose view the honest applications reject, finalized {digest:?} at height {:?}, \
+             not the last height {:?} of its epoch; stack={stack}",
+            height.map(Height::get),
+            last.map(Height::get),
+        );
+        reach::record(INLINE_REJECTED_BOUNDARY);
+    }
+}
+
+/// Reach label of an epoch's last block finalized at a round the honest
+/// applications reject, which [`check_inline_rejected_rounds`] allows.
+pub(crate) const INLINE_REJECTED_BOUNDARY: &str = "marshal_inline_rejected_round_boundary";
+
+/// RF-8: no honest node blocked another honest node. `blocked` holds the
+/// network's `(blocker, blocked)` pairs, and `honest` tells which indexes of
+/// `participants` are honest. A pair with a compromised side passes: a
+/// compromised node, or the twin that shares its key, blocks whom it likes,
+/// and an honest node blocks a compromised one for what it sent. An honest
+/// marshal blocks a peer only for an invalid answer, and an honest node
+/// answers only with data it verified.
+pub(crate) fn check_no_honest_blocked<K: PartialEq + Debug>(
+    blocked: &[(K, K)],
+    participants: &[K],
+    honest: impl Fn(usize) -> bool,
+) {
+    let honest_index = |key: &K| {
+        participants
+            .iter()
+            .position(|participant| participant == key)
+            .filter(|index| honest(*index))
+    };
+    for (blocker, peer) in blocked {
+        if let (Some(by), Some(index)) = (honest_index(blocker), honest_index(peer)) {
+            panic!(
+                "RF-8 violated: honest node{index} ({peer:?}) was blocked by honest node{by} \
+                 ({blocker:?})"
+            );
+        }
+    }
+}
+
+/// [`check_no_honest_blocked`] over the blocks of the network of `oracle`
+/// at the end of a run; returns the network's `(blocker, blocked)` pairs.
+pub(crate) async fn check_network_blocks<K: Array>(
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    honest: impl Fn(usize) -> bool,
+) -> Vec<(K, K)> {
+    #[cfg(test)]
+    if let Some(peer) = plant::take_block() {
+        let mut honest_indexes = (0..participants.len()).filter(|index| honest(*index));
+        let by = honest_indexes.next().expect("a run has honest nodes");
+        let of = match peer {
+            plant::Peer::Honest => honest_indexes.next(),
+            plant::Peer::Compromised => (0..participants.len()).find(|index| !honest(*index)),
+        }
+        .expect("the planted peer exists");
+        let mut control = oracle.control(participants[by].clone());
+        #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+        let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+    }
+    let pairs = oracle.blocked().await.expect("network is running");
+    check_no_honest_blocked(&pairs, participants, honest);
+    pairs
+}
+
+/// Faults planted in what the end-of-run checks read: the honest engines'
+/// finalizations and the links of [`check_finalized_delivery`], the Inline
+/// round verdicts, the acknowledgement window and the network's blocks, for
+/// their live controls. Reachable from tests only, so no fuzz input changes.
 #[cfg(test)]
 pub(crate) mod plant {
     use super::{BTreeSet, Height, Link, Round, Sha256Digest};
-    use std::cell::Cell;
+    use std::{cell::Cell, num::NonZeroUsize};
 
     thread_local! {
         /// `None` when unarmed; armed, the round whose finalizations are
@@ -1379,6 +1492,88 @@ pub(crate) mod plant {
         /// Whether a Twins floor node is checked against the height above its
         /// anchor.
         static SHIFTED_FLOOR: Cell<bool> = const { Cell::new(false) };
+        /// Whether the Inline round check treats every round as one the honest
+        /// applications reject.
+        static REJECTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    thread_local! {
+        /// The window the acknowledgement check holds marshal to, in place
+        /// of the one marshal runs with.
+        static WINDOW: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+    }
+
+    /// Makes the acknowledgement check on this thread hold every marshal to
+    /// `window` in place of the window it runs with, until the returned guard
+    /// drops, also on unwind.
+    pub(crate) fn checked_window(window: NonZeroUsize) -> Window {
+        Window(WINDOW.replace(Some(window)))
+    }
+
+    /// The window the acknowledgement check holds a marshal running with
+    /// `window` to.
+    pub(super) fn pending_ack_window(window: NonZeroUsize) -> NonZeroUsize {
+        WINDOW.get().unwrap_or(window)
+    }
+
+    /// Guard of [`checked_window`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Window(Option<NonZeroUsize>);
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            WINDOW.set(self.0);
+        }
+    }
+
+    /// The peer a planted block blocks.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Peer {
+        /// The second-lowest honest participant.
+        Honest,
+        /// The lowest compromised participant.
+        Compromised,
+    }
+
+    thread_local! {
+        /// The peer the lowest honest participant blocks before the next
+        /// end-of-run block check on this thread.
+        static BLOCK: Cell<Option<Peer>> = const { Cell::new(None) };
+    }
+
+    /// Makes the lowest honest participant block `peer` before the next
+    /// end-of-run block check on this thread, until the returned guard drops,
+    /// also on unwind.
+    pub(crate) fn block(peer: Peer) -> Planted {
+        Planted(BLOCK.replace(Some(peer)))
+    }
+
+    /// The block planted for the next end-of-run block check; it is then
+    /// spent.
+    pub(super) fn take_block() -> Option<Peer> {
+        BLOCK.take()
+    }
+
+    /// Guard of [`block`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Planted(Option<Peer>);
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            BLOCK.set(self.0);
+        }
+    }
+
+    /// Makes the Inline round check on this thread treat every round as one
+    /// the honest applications reject, until the returned guard drops.
+    pub(crate) fn rejected_rounds() -> Flag {
+        Flag(&REJECTED, REJECTED.replace(true))
+    }
+
+    /// Whether the Inline round check treats a round as rejected, out of the
+    /// applications' verdict `rejected`.
+    pub(super) fn rejected(rejected: bool) -> bool {
+        rejected || REJECTED.get()
     }
 
     /// Records every block an ancestry walk on this thread reaches below the
@@ -1592,6 +1787,72 @@ mod tests {
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest([byte; 32])
+    }
+
+    /// Runs the Inline round check on `finalized` with the heights
+    /// `heights`, epochs of four heights and view 3 the only rejected one.
+    fn inline_rounds(finalized: &[(Round, Sha256Digest)], heights: &[(Sha256Digest, u64)]) {
+        let record = HonestFinalizations::default();
+        for (round, block) in finalized {
+            record.record(*round, *block);
+        }
+        let heights: HashMap<_, _> = heights
+            .iter()
+            .map(|(block, height)| (*block, Height::new(*height)))
+            .collect();
+        check_inline_rejected_rounds(
+            &record,
+            &FinalizedLog::default(),
+            |block| heights.get(block).copied(),
+            &commonware_consensus::types::FixedEpocher::new(commonware_utils::NZU64!(4)),
+            |round| round.view() == View::new(3),
+            "test",
+        );
+    }
+
+    /// A rejected round may finalize the last block of its epoch, which no
+    /// marshal stored, and an accepted round any block.
+    #[test]
+    fn an_inline_rejected_round_may_finalize_its_epochs_last_block() {
+        reach::reset();
+        inline_rounds(
+            &[
+                (Round::new(Epoch::new(1), View::new(2)), digest(1)),
+                (Round::new(Epoch::new(1), View::new(3)), digest(2)),
+            ],
+            &[(digest(1), 5), (digest(2), 7)],
+        );
+        assert_eq!(reach::count(INLINE_REJECTED_BOUNDARY), 1);
+    }
+
+    /// A rejected round that finalizes a block below its epoch's last height
+    /// fails.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_rejected_round_that_finalizes_a_lower_block_fails() {
+        inline_rounds(
+            &[(Round::new(Epoch::new(1), View::new(3)), digest(2))],
+            &[(digest(2), 6)],
+        );
+    }
+
+    /// The boundary is the last height of the round's own epoch: the last
+    /// block of the epoch before fails.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_rejected_round_that_finalizes_the_previous_boundary_fails() {
+        inline_rounds(
+            &[(Round::new(Epoch::new(1), View::new(3)), digest(2))],
+            &[(digest(2), 3)],
+        );
+    }
+
+    /// A rejected round that finalizes a block no application built or
+    /// verified, and no marshal stored, fails.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_rejected_round_that_finalizes_an_unseen_block_fails() {
+        inline_rounds(&[(Round::new(Epoch::new(1), View::new(3)), digest(2))], &[]);
     }
 
     fn leader() -> Ed25519PublicKey {

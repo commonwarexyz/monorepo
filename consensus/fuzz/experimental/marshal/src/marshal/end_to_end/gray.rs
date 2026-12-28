@@ -571,6 +571,57 @@ pub(crate) mod tests {
         }
     }
 
+    /// A slow inbound link to node 1 from the second progress on, the plan
+    /// of the acknowledgement controls.
+    fn slow_inbound() -> GrayFailurePlan {
+        plan(
+            1,
+            GrayKind::Slow {
+                latency_ms: 4000,
+                jitter_ms: 500,
+            },
+            Direction::Inbound,
+            0b001,
+            StartTrigger::AfterProgress(2),
+            Pattern::Continuous,
+        )
+    }
+
+    /// The marshal settings of the acknowledgement controls: the widest
+    /// window and the longest acknowledgement delay.
+    const DELAYED: Knobs = Knobs {
+        max_pending_acks: DEFAULT_MAX_PENDING_ACKS,
+        ack_delay: MAX_ACK_DELAY,
+    };
+
+    /// A live control of the acknowledgement check on the standard disrupter
+    /// runner: a check that holds marshal to one pending block, below the
+    /// window marshal runs with, fails once acknowledgements lag.
+    #[test]
+    #[should_panic(expected = "max_pending_acks backpressure violated")]
+    fn a_dispatch_past_the_checked_window_fails_the_standard_run() {
+        let _plant = super::super::invariants::plant::checked_window(NZUsize!(1));
+        gray_run(Stack::Standard, run_input(6, 7), slow_inbound(), DELAYED);
+    }
+
+    /// The coding side of
+    /// [a_dispatch_past_the_checked_window_fails_the_standard_run].
+    #[test]
+    #[should_panic(expected = "max_pending_acks backpressure violated")]
+    fn a_dispatch_past_the_checked_window_fails_the_coding_run() {
+        let _plant = super::super::invariants::plant::checked_window(NZUsize!(1));
+        gray_run(Stack::Coding, run_input(6, 7), slow_inbound(), DELAYED);
+    }
+
+    /// The healthy side of the acknowledgement controls: the same runs, with
+    /// the check at the window marshal runs with, pass on both stacks.
+    #[test]
+    fn a_dispatch_within_the_window_passes_both_runs() {
+        for stack in [Stack::Standard, Stack::Coding] {
+            gray_run(stack, run_input(6, 7), slow_inbound(), DELAYED);
+        }
+    }
+
     /// The standard run of [`held`] on node 1 with RD-2 checked and every held
     /// receiver reporting a capacity of 2, its release paced or not
     /// (`unpaced`). The three other nodes finalize while node 1 holds their

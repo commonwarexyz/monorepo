@@ -23,6 +23,7 @@ mod observer;
 pub mod stack;
 
 use super::{
+    BLOCKS_PER_EPOCH,
     app::{
         AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
         FaultTable, FaultyConfig, NodeRole, SelectedBlockBuilderApp,
@@ -51,7 +52,7 @@ use commonware_consensus::{
         mocks::twins,
         types::Context as SimplexContext,
     },
-    types::{Epoch, Height, TermLength, View, ViewDelta},
+    types::{Epoch, FixedEpocher, Height, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
     NAMESPACE, NetworkChannels, SimplexCertificateMock, TwinsBackend, TwinsCase, TwinsDisrupter,
@@ -208,7 +209,7 @@ struct MarshalTwinsBackend<P: Simplex, A: TwinsBlockBuilder<P>, M, W = NoWorkloa
     workload: W,
     /// The second instance of the Byzantine identity.
     second: SecondInstance,
-    /// The honest nodes at the end of the run, for RD-2.
+    /// The honest nodes at the end of the run, for RD-2 and RF-8.
     honest: Vec<usize>,
     _marker: BackendMarker<P, A, M>,
 }
@@ -954,7 +955,8 @@ where
         }
         // Inline verifies under the consensus context, never the one a delivered
         // block embeds, so only Deferred's deliveries answer for the
-        // application's verdict on the embedded context.
+        // application's verdict on the embedded context; Inline answers for it
+        // by the rounds it finalizes.
         let rejects = |context: &Ctx<P>| {
             self.marshal_choice == MarshalChoice::Deferred
                 && A::rejects(self.application_choice, self.app_config, context)
@@ -986,6 +988,27 @@ where
             &state.log,
             &self.stack_label,
         );
+        if self.marshal_choice == MarshalChoice::Inline {
+            invariants::check_inline_rejected_rounds(
+                &state.finalized,
+                &state.log,
+                |digest| state.block_contexts.height_of(digest),
+                &FixedEpocher::new(BLOCKS_PER_EPOCH),
+                |round| A::rejects_round(self.application_choice, self.app_config, round),
+                &self.stack_label,
+            );
+        }
+    }
+
+    async fn check_blocks(
+        &mut self,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+    ) {
+        invariants::check_network_blocks(oracle, participants, |index| {
+            self.honest.contains(&index)
+        })
+        .await;
     }
 
     fn install_taps(
@@ -1581,6 +1604,95 @@ mod tests {
                 "{marshal:?}: {expected} not in {labels:?}"
             );
         }
+    }
+
+    /// A live control of the Inline round check on the standard Twins
+    /// runner: with every round counted as one the applications reject, the
+    /// blocks the run finalizes below the epoch's last height fail it.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_twins_run_finalizing_rejected_rounds_fails_the_round_check() {
+        let _plant = invariants::plant::rejected_rounds();
+        fuzz_marshal_standard_twins(MarshalTwinsInput {
+            marshal: MarshalMode::StandardInline,
+            ..twins_input(2)
+        });
+    }
+
+    /// A live control of RF-8 on the standard Twins runner: an honest node
+    /// that blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_standard_twins_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_standard_twins(twins_input(2));
+    }
+
+    /// A live control of RF-8 on the coding Twins runner: an honest node that
+    /// blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_coding_twins_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// The healthy side of the coding Twins RD-1 and RB-1 controls: the same
+    /// run with nothing planted passes.
+    #[test]
+    fn a_coding_twins_run_passes_its_shard_checks() {
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// A live control of RD-1 on the coding Twins runner: a decoded shard an
+    /// honest engine dropped at a full mailbox fails the run.
+    #[test]
+    #[should_panic(expected = "RD-1 violated")]
+    fn a_planted_shard_drop_fails_the_coding_twins_run() {
+        use super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::Dropped, ShardSite::End);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// A live control of the RD-1 blind guard on the coding Twins runner: a
+    /// run that waited for honest progress and judges no decode sample fails.
+    #[test]
+    #[should_panic(expected = "RD-1 blind")]
+    fn a_coding_twins_run_without_a_decode_sample_fails_rd1_blind() {
+        use super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::NoDecodeSample, ShardSite::End);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// A live control of RB-1 on the coding Twins runner: an honest shard
+    /// engine caching more blocks than its record window fails the run.
+    #[test]
+    #[should_panic(expected = "RB-1 violated")]
+    fn a_planted_cache_overflow_fails_the_coding_twins_run() {
+        use super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::OverWindow, ShardSite::End);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// The other side of the Twins RF-8 controls: an honest node that blocks
+    /// the compromised identity passes on both Twins runners.
+    #[test]
+    fn a_planted_block_of_the_compromised_identity_passes_rf8() {
+        {
+            let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+            fuzz_marshal_standard_twins(twins_input(2));
+        }
+        let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
     }
 
     #[test]
