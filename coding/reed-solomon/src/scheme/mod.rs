@@ -9,6 +9,7 @@ use commonware_parallel::Strategy;
 use commonware_storage::bmt::{self, Builder};
 use commonware_utils::{MAX_ALLOCATION_BYTES, Widen};
 use core::{fmt, marker::PhantomData};
+use std::io::IoSlice;
 
 mod shard;
 mod stripes;
@@ -151,16 +152,26 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let width = checked_width(data.remaining(), k, m)?;
         let plan = Plan::encode(k, m)?;
 
-        // Assemble leading shards until the remaining input is contiguous.
-        // The length prefix is the first segment.
+        // Assemble leading shards through the length prefix and any fragmented header.
+        // A short trailer can share the tail shard without forcing a serial copy of the body.
         let prefix = (data.remaining() as u32).to_be_bytes();
         let mut input = prefix.as_slice().chain(data);
         let mut shards = Vec::with_capacity(k + m);
-        let mut rest = input.chunk();
-        while rest.len() < input.remaining() {
+        let [body, trailer] = loop {
+            let chunk = input.chunk();
+            if chunk.len() == input.remaining() {
+                break [IoSlice::new(chunk), IoSlice::new(&[])];
+            }
+            if chunk.len() >= width && input.remaining() - chunk.len() < width {
+                let mut parts = [IoSlice::new(&[]); 2];
+                if input.chunks_vectored(&mut parts) == 2
+                    && parts[0].len() + parts[1].len() == input.remaining()
+                {
+                    break parts;
+                }
+            }
             shards.push(read_original(&mut input, width));
-            rest = input.chunk();
-        }
+        };
 
         // Borrow whole shards directly from the input. Padding can span
         // more than one shard, so assemble the entire suffix.
@@ -170,10 +181,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // workers          [ copies          | parity ]
         // wire      [ head | copies          | tail | parity ]
         // ```
-        let middle = rest.chunks_exact(width);
+        let middle = body.chunks_exact(width);
         let start = shards.len();
         let end = start + middle.len();
-        let mut tail = middle.remainder();
+        let mut tail = middle.remainder().chain(&trailer[..]);
         for _ in end..k {
             shards.push(read_original(&mut tail, width));
         }

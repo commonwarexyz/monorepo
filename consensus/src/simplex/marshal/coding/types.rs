@@ -5,10 +5,12 @@ use crate::{
     simplex::marshal::core::ExpectedCommitment,
     types::{Height, coding::Commitment},
 };
-use commonware_codec::{BufsMut, EncodeSize, FixedSize, Read, ReadExt, Write};
+use bytes::Buf as _;
+use commonware_codec::{BufsMut, EncodeFixed, EncodeSize, FixedSize, Read, ReadExt, Write};
 use commonware_coding::{Config as CodingConfig, Scheme};
 use commonware_cryptography::{Committable, Digested, Digestible, Hasher};
 use commonware_parallel::Strategy;
+use commonware_runtime::iobuf::EncodeExt;
 use commonware_utils::{Faults, N3f1, NZU16};
 use std::{
     future::Future,
@@ -182,11 +184,9 @@ impl<B: Block, C: Scheme, H: Hasher> CodedBlock<B, C, H> {
         config: CodingConfig,
         strategy: &impl Strategy,
     ) -> Result<(C::Commitment, Vec<C::Shard>), C::Error> {
-        let mut buf = Vec::with_capacity(inner.encode_size() + config.encode_size());
-        inner.write(&mut buf);
-        config.write(&mut buf);
-
-        C::encode(&config, buf.as_slice(), strategy)
+        let suffix = config.encode_fixed::<{ CodingConfig::SIZE }>();
+        let payload = inner.encode_iobufs().chain(suffix.as_slice());
+        C::encode(&config, payload, strategy)
     }
 
     /// Creates a [`CodedBlock`] from a [`Block`] and its precomputed [`Commitment`].
@@ -622,12 +622,10 @@ pub fn try_coding_config_for_participants(n_participants: u16) -> Option<CodingC
 mod test {
     use super::*;
     use crate::simplex::marshal::mocks::block::{EmptyBlock, encode_block};
-    use bytes::Buf as _;
     use commonware_codec::{Decode, Encode, Error, Input};
     use commonware_coding::ReedSolomon;
     use commonware_cryptography::{Digest, Sha256, sha256::Digest as Sha256Digest};
     use commonware_parallel::Sequential;
-    use commonware_runtime::iobuf::EncodeExt;
 
     const MAX_BLOCK_SIZE: usize = 1024 * 1024;
 

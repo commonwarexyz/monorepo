@@ -41,6 +41,27 @@ fn encoded_shards_own_their_payloads() {
     });
 }
 
+/// A header and trailer around a large body preserve the codeword and shard ownership.
+#[test]
+fn segmented_body_with_trailer() {
+    // Vary the final shard's padding and whether the trailer crosses a shard boundary.
+    let cfg = config(17, 33);
+    let mut data = vec![0; 17 * 4096];
+    test_rng().fill_bytes(&mut data);
+    for len in [data.len() - 6, data.len() - 4, data.len() - 2, data.len()] {
+        let payload = &data[..len];
+        let (header, rest) = payload.split_at(380);
+        let (body, trailer) = rest.split_at(rest.len() - 4);
+
+        // Compare against a single slice while the source and all siblings are live.
+        let expected = Code::encode(&cfg, payload, &Sequential).unwrap();
+        let input = header.chain(body).chain(trailer);
+        let actual = Code::encode(&cfg, input, &Sequential).unwrap();
+        assert_eq!(actual, expected);
+        assert!(actual.1.iter().all(|shard| shard.data.is_unique()));
+    }
+}
+
 /// Changing the SHA-256 backend and segmenting the input preserve the wire format.
 #[rstest]
 // The first 16 parity shards fill one transform block.
