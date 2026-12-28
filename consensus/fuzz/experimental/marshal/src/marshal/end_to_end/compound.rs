@@ -275,9 +275,9 @@ pub(crate) fn run_prepared<I>(
 
 /// Whether the disrupter run of `input` under `settings` checks progress: as
 /// the runners decide it for the plain disrupter.
-fn liveness(input: &MarshalDisrupterInput, coding: bool, settings: &Settings) -> Liveness {
+fn liveness(input: &MarshalDisrupterInput, _coding: bool, settings: &Settings) -> Liveness {
     let mode = ModeLivenessInput {
-        accepting_application: coding || input.application == ApplicationChoice::AlwaysAccept,
+        accepting_application: input.application == ApplicationChoice::AlwaysAccept,
         ..Liveness::mode(input.handoff, input.optimistic_views, input.term_length)
     };
     settings.liveness(mode, input.term_length, hetero::base(input))
@@ -452,8 +452,7 @@ pub(crate) mod tests {
 
     /// The budget follows the liveness contract: a `Stage` or a `Vote` run over
     /// a multi-view term with lookahead keeps the measured window on both
-    /// stacks, while a faulty application on the standard stack checks safety
-    /// only. The coding stack always runs the always-accepting application.
+    /// stacks, while a faulty application checks safety only on both.
     #[test]
     fn prepare_keeps_checked_budget_for_stage_and_stable_terms() {
         let stage = MarshalDisrupterInput {
@@ -478,9 +477,8 @@ pub(crate) mod tests {
         for coding in [false, true] {
             assert_eq!(phase(&stage, coding), Phase::PreGst, "coding={coding}");
             assert_eq!(phase(&vote, coding), Phase::PreGst, "coding={coding}");
+            assert_eq!(phase(&faulty, coding), Phase::SafetyOnly, "coding={coding}");
         }
-        assert_eq!(phase(&faulty, false), Phase::SafetyOnly);
-        assert_eq!(phase(&faulty, true), Phase::PreGst);
     }
 
     /// The budget follows the settings and the channel cut a run with an axis
@@ -650,6 +648,33 @@ pub(crate) mod tests {
         for coding in [false, true] {
             assert_eq!(run(coding), run(coding), "coding={coding}");
         }
+    }
+
+    /// A compound run under the faulty application checks safety only on both
+    /// stacks: its budget ends safety-only, and the run measures safety and
+    /// gives no checked liveness verdict.
+    #[test]
+    fn a_faulty_compound_run_checks_safety_only() {
+        use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..checked(data.clone(), 3)
+        };
+        for coding in [false, true] {
+            reach::reset();
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let report = if coding {
+                fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+            } else {
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+            };
+            assert_eq!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+            assert_eq!(reach::count(oracle::LIVENESS_SAFETY_ONLY), 1, "coding={coding}");
+            assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0, "coding={coding}");
+            assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
+        }
+        reach::reset();
     }
 
     /// A crash run of the checked input with a slow spell on every pair, from

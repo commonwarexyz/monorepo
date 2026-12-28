@@ -500,10 +500,12 @@ pub struct MarshalDisrupterInput {
     /// block, relative to the contiguous child height; the other targets
     /// ignore it.
     pub height_offset: HeightOffset,
-    /// The honest application of the block-dissemination target. Under
-    /// `Faulty` it rejects the byzantine leader's first view, so the block that
-    /// leader disseminates is one the application rejects; the other targets
-    /// always accept.
+    /// The honest application. Under `Faulty` the block-dissemination
+    /// target's rejects the byzantine leader's first view, so the block that
+    /// leader disseminates is one the application rejects, and the plain
+    /// standard and coding disrupters' rejects the last view of every term in
+    /// the fault window. A base that forces the always-accepting application
+    /// ignores it.
     pub application: ApplicationChoice,
     pub degraded_network: bool,
     /// The honest validator whose links a degraded network makes lossy.

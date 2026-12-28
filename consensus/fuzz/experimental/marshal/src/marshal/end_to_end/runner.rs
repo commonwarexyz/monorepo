@@ -73,8 +73,8 @@
 use super::{
     MAX_REQUIRED,
     app::{
-        AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
-        FaultyConfig, NodeRole, SelectedBlockBuilderApp,
+        ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig, NodeRole,
+        SelectedBlockBuilderApp,
     },
     block_disrupter::{self, HeightOffset, MarshalBroadcastFault},
     cache_pressure::empty_slot,
@@ -271,10 +271,6 @@ impl fmt::Debug for MarshalDisrupterInputDebug<'_> {
             .field("forwarding", &input.forwarding)
             .finish()
     }
-}
-
-fn always_accepts<C>(_choice: ApplicationChoice, _config: FaultyConfig, _context: &C) -> bool {
-    false
 }
 
 /// The lossy link a degraded network gives every edge of its victim.
@@ -2112,7 +2108,10 @@ pub(super) fn check_ingress_at_end<T: std::fmt::Display>(
 }
 
 /// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3`, disrupter only (no Twins).
-/// Liveness: checked under every handoff. App: fixed always-accept.
+/// Liveness: checked under every handoff with the always-accepting
+/// application; the faulty application makes the run safety-only. App:
+/// selected by the input; its `Faulty` table rejects the last view of every
+/// term in the fault window.
 ///
 /// The Commitment-typed disrupter signs conflicting coding proposals with the
 /// Byzantine identity's key, so notarize and finalize equivocations reach the
@@ -2361,8 +2360,11 @@ where
 #[cfg(test)]
 #[allow(dead_code, reason = "read by tests")]
 pub(crate) mod seams {
-    use super::poison_tape::RetryCheck;
-    use std::{cell::RefCell, time::Duration};
+    use super::{ApplicationChoice, poison_tape::RetryCheck};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Duration,
+    };
 
     /// A step of the end of a standard run, in the order it happened.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2446,6 +2448,36 @@ pub(crate) mod seams {
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
         static INGRESS_PLANT: RefCell<Option<IngressPlant>> = const { RefCell::new(None) };
+        static ACCEPTING_PLANT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The guard of [`plant_accepting_application`]: on drop, the honest
+    /// applications follow the input again.
+    #[must_use = "the plant clears when the guard drops"]
+    pub(crate) struct AcceptingPlanted;
+
+    impl Drop for AcceptingPlanted {
+        fn drop(&mut self) {
+            ACCEPTING_PLANT.set(false);
+        }
+    }
+
+    /// Makes the coding disrupter's honest applications accept every block on
+    /// this thread while its checks keep the input's application, for the life
+    /// of the guard.
+    pub(crate) fn plant_accepting_application() -> AcceptingPlanted {
+        ACCEPTING_PLANT.set(true);
+        AcceptingPlanted
+    }
+
+    /// The application an honest node of the coding disrupter runs for the
+    /// input's `choice`, with the planted one applied.
+    pub(super) fn honest_application(choice: ApplicationChoice) -> ApplicationChoice {
+        if ACCEPTING_PLANT.get() {
+            ApplicationChoice::AlwaysAccept
+        } else {
+            choice
+        }
     }
 
     /// The guard of [`plant_ingress_fault`]: on drop, it clears a plant that no
@@ -2877,12 +2909,16 @@ where
 
         let required = input.required_containers;
         // A compound run's settings give each honest engine its own settings, can
-        // make the run safety-only and stretch its post-GST window. A
-        // persistent channel cut or persistent congestion makes it
-        // safety-only too.
+        // make the run safety-only and stretch its post-GST window. A faulty
+        // application (rejecting the last view of every term in the fault
+        // window), a persistent channel cut or persistent congestion makes it
+        // safety-only too; the poison bases force the always-accepting
+        // application.
+        let application_choice = input.application;
         let settings = hetero::armed();
         let base = hetero::base(&input);
         let mode = ModeLivenessInput {
+            accepting_application: application_choice == ApplicationChoice::AlwaysAccept,
             channel_cut_liveness_safe: !channel_cut::is_persistent(),
             congestion_liveness_safe: !congestion::is_persistent(),
             ..Liveness::mode(input.handoff, input.optimistic_views, input.term_length)
@@ -2963,7 +2999,16 @@ where
         let block_contexts = BlockContextRegistry::<CodingCtx<P>>::default();
         block_contexts.record(genesis_digest, genesis.inner().context());
         let mut fault_rng = FuzzRng::new(input.raw_bytes.clone());
-        let faulty_config = FaultyConfig::new(&mut fault_rng, 0, input.term_length);
+        // The sampled table is drawn either way, so the stack axes below keep
+        // their samples.
+        let sampled = FaultyConfig::new(&mut fault_rng, 0, input.term_length);
+        let faulty_config = match application_choice {
+            ApplicationChoice::AlwaysAccept => sampled,
+            ApplicationChoice::Faulty => {
+                FaultyConfig::rejecting_term_ends(MAX_TWINS_ROUNDS, input.term_length)
+            }
+        };
+        let rejects = SelectedBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::rejects;
         // Stack axes the input does not model: a shard mailbox small enough to
         // overflow under normal load, ancestry walks that fetch missing
         // ancestors by commitment, and digest-keyed marshal lookups.
@@ -2971,9 +3016,10 @@ where
         let ancestry_depth = fault_rng.random_range(0..=MAX_ANCESTRY_DEPTH);
         let digest_lookups = fault_rng.random_range(0..2u8) == 1;
         let mut disrupter_rng = Some(fault_rng);
-        let stack_label: Arc<str> =
-            format!("application=always-accept marshal=coding max_pending_acks={max_pending_acks}")
-                .into();
+        let stack_label: Arc<str> = format!(
+            "application={application_choice} marshal=coding max_pending_acks={max_pending_acks}"
+        )
+        .into();
         let probe_input: Arc<str> = format!(
             "{:?} poison={poison} shards_mailbox_size={shards_mailbox_size} \
              ancestry_depth={ancestry_depth} digest_lookups={digest_lookups}",
@@ -2988,9 +3034,9 @@ where
         let leader_log = Arc::new(Mutex::new(LeaderLog::<P>::default()));
         let header_mismatch = || {
             HeaderMismatchInvariant::<P, FaultyConfig, CommitmentOf<P>>::coding(
-                ApplicationChoice::AlwaysAccept,
+                application_choice,
                 faulty_config,
-                always_accepts::<CodingCtx<P>>,
+                rejects,
                 block_contexts.clone(),
                 stack_label.clone(),
             )
@@ -3065,11 +3111,15 @@ where
                 let [actor, shard_engine] = node.tasks;
 
                 let config = settings.node(idx, input.term_length, base);
+                #[cfg(test)]
+                let application_choice = seams::honest_application(application_choice);
                 let application = DigestLookups::<P, _>::new(
-                    AlwaysAcceptBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::new(
+                    SelectedBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::new(
                         NodeRole::Honest,
-                        config.handoff,
+                        application_choice,
+                        faulty_config,
                         None,
+                        config.handoff,
                     )
                     .with_ancestry_depth(ancestry_depth)
                     .with_block_contexts(block_contexts.clone())
@@ -3509,13 +3559,15 @@ where
                 faults.check();
             }
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
+            // Coding verifies the context a block embeds, so every delivery
+            // answers for the application's verdict on it.
             invariants::check_all_blocks(
                 &honest_apps,
                 genesis_digest,
                 commonware_consensus::types::Height::zero(),
                 &restarts,
-                &|_| false,
-                None,
+                &|context| rejects(application_choice, faulty_config, context),
+                Some(&stack_label),
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
             let mut blocked = Vec::new();
@@ -3770,6 +3822,38 @@ mod tests {
             ..vote_input(MAX_REQUIRED + 1)
         };
         let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+    }
+
+    /// The healthy side of [coding_vote_stall_fails_liveness]: the coding
+    /// disrupter runs the faulty application its input selects, which checks
+    /// safety only, so the same unreachable target passes every safety check.
+    #[test]
+    fn coding_faulty_vote_stall_stays_safety_only() {
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..vote_input(MAX_REQUIRED + 1)
+        };
+        reach::reset();
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
+        assert_eq!(reach::count(reach::labels::oracle::SAFETY_MEASURED), 1);
+        reach::reset();
+    }
+
+    /// Planted control of the coding disrupter's rejected-delivery check: with
+    /// the honest applications accepting every block while the check keeps the
+    /// faulty application's verdict, the honest leaders build in the views the
+    /// faulty application rejects, and the check fails the run on their
+    /// delivered blocks.
+    #[test]
+    #[should_panic(expected = "delivered a block its application rejects")]
+    fn coding_faulty_rejected_delivery_fails_under_an_accepting_application() {
+        let _planted = seams::plant_accepting_application();
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..vote_input(MAX_REQUIRED + 1)
+        });
     }
 
     /// A `Vote` run over multi-view terms with lookahead that must reach the
