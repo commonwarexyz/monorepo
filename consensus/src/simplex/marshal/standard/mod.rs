@@ -12993,7 +12993,8 @@ mod tests {
                 let message = if floor {
                     "finalizations sync must succeed: write failed"
                 } else {
-                    "failed to sync finalizations at (0, 2): write failed"
+                    // The pooled flush names the last witnessed round. Block 2 is still pending.
+                    "failed to sync finalizations at (0, 1): write failed"
                 };
                 world.expect_panic(&host, message)
             });
