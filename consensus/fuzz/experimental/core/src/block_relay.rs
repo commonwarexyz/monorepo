@@ -886,15 +886,22 @@ impl<E: Clock + Rng + Spawner, P: Array> Application<E, P> {
                             continue;
                         }
                         let digest = self.propose(context).await;
-                        if matches!(decision, Handoff::Vote(())) {
-                            record_vote(self.me.as_ref(), round.view().get(), digest);
+                        // Consensus drops the receiver of a request it no
+                        // longer waits for: an answer it never reads casts no
+                        // vote, so only a delivered one counts and is recorded.
+                        if !response.send_lossy(decision.map(|()| digest)) {
+                            continue;
                         }
                         match decision {
-                            Handoff::Vote(()) if honest => reach::record(HANDOFF_VOTE),
+                            Handoff::Vote(()) => {
+                                if honest {
+                                    reach::record(HANDOFF_VOTE);
+                                }
+                                record_vote(self.me.as_ref(), round.view().get(), digest);
+                            }
                             Handoff::Stage(()) if honest => reach::record(HANDOFF_STAGE),
                             _ => {}
                         }
-                        response.send_lossy(decision.map(|()| digest));
                     }
                     Message::Propose { context, response } => {
                         let digest = self.propose(context).await;
@@ -1004,6 +1011,7 @@ mod tests {
     use super::*;
     use crate::simplex_certificate_mock as cert_mock;
     use commonware_p2p::Recipients;
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::test_rng;
 
     #[test]
@@ -1136,6 +1144,113 @@ mod tests {
         }
         assert!(armed > 0);
         assert!(!per_request_armed());
+    }
+
+    /// A handoff answer counts and a `Vote` is recorded only when consensus
+    /// still waits for it: with the receiver of every request dropped before
+    /// the application answers, the same tape counts no answer, records no vote
+    /// and excuses no view or candidate, while with every receiver open it
+    /// counts each answer and records exactly the views and candidates answered
+    /// `Vote`.
+    #[test]
+    fn a_cancelled_prepare_records_no_vote() {
+        const REQUESTS: u64 = 32;
+        // `probes` are the candidates whose excuse is read; a run without
+        // them reads its own answers.
+        let run = |cancel: bool, probes: Option<Vec<(u64, Sha256Digest)>>| {
+            deterministic::Runner::default().start(|context| async move {
+                reach::reset();
+                let _guard = arm_per_request_forced(&[0x5a; 64]).expect("a non-empty tape");
+                let fixture = cert_mock::fixture(&mut test_rng(), b"block-relay", 1);
+                let me = fixture.participants[0].clone();
+                let (actor, mut mailbox) = Application::new(
+                    context.child("application"),
+                    Config {
+                        relay: Arc::new(Relay::new()),
+                        me: me.clone(),
+                        propose_latency: (1.0, 0.0),
+                        verify_latency: (1.0, 0.0),
+                        certify_latency: (1.0, 0.0),
+                        should_certify: Certifier::Always,
+                    },
+                );
+                actor.start();
+                let parent = Sha256Digest::from([0; 32]);
+                let mut answered = Vec::new();
+                let mut staged = 0;
+                for view in 1..=REQUESTS {
+                    let receiver = mailbox
+                        .prepare(Context {
+                            round: Round::new(Epoch::zero(), View::new(view)),
+                            leader: me.clone(),
+                            parent: (View::new(view - 1), parent),
+                        })
+                        .await;
+                    if cancel {
+                        drop(receiver);
+                        continue;
+                    }
+                    match receiver.await.expect("an answer") {
+                        Handoff::Vote(digest) => answered.push((view, digest)),
+                        Handoff::Stage(_) => staged += 1,
+                        Handoff::Wait => {}
+                    }
+                }
+                context.sleep(Duration::from_secs(REQUESTS)).await;
+                let recorded = PER_REQUEST.with(|armed| {
+                    armed
+                        .borrow()
+                        .as_ref()
+                        .expect("armed")
+                        .votes
+                        .iter()
+                        .map(|(_, view, digest)| (*view, *digest))
+                        .collect::<HashSet<_>>()
+                });
+                let early: Vec<u64> = (1..=REQUESTS)
+                    .filter(|view| may_vote_early(Handoff::Wait, me.as_ref(), *view))
+                    .collect();
+                let early_for: Vec<(u64, Sha256Digest)> = probes
+                    .unwrap_or_else(|| answered.clone())
+                    .into_iter()
+                    .filter(|(view, digest)| {
+                        may_vote_early_for(Handoff::Wait, me.as_ref(), *view, digest)
+                    })
+                    .collect();
+                let counted = (reach::count(HANDOFF_VOTE), reach::count(HANDOFF_STAGE));
+                (answered, staged, recorded, early, early_for, counted)
+            })
+        };
+
+        let (answered, staged, recorded, early, early_for, counted) = run(false, None);
+        assert!(
+            !answered.is_empty(),
+            "the tape answers no request with Vote"
+        );
+        assert!(staged > 0, "the tape answers no request with Stage");
+        assert_eq!(counted, (answered.len() as u64, staged));
+        assert_eq!(recorded, answered.iter().copied().collect::<HashSet<_>>());
+        assert_eq!(
+            early,
+            answered.iter().map(|(view, _)| *view).collect::<Vec<_>>()
+        );
+        assert_eq!(early_for, answered);
+
+        let (cancelled, _, recorded, early, early_for, counted) = run(true, Some(answered));
+        assert!(cancelled.is_empty());
+        assert_eq!(counted, (0, 0), "a cancelled Prepare counts its answers");
+        assert!(
+            recorded.is_empty(),
+            "a cancelled Prepare recorded {recorded:?}"
+        );
+        assert!(
+            early.is_empty(),
+            "a cancelled Prepare excuses views {early:?}"
+        );
+        assert!(
+            early_for.is_empty(),
+            "a cancelled Prepare excuses candidates {early_for:?}"
+        );
     }
 
     /// Per-node decisions answer the checks for each node by its own decision,
