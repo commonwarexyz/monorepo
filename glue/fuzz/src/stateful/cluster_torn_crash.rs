@@ -221,7 +221,7 @@ async fn phase<B: Backend>(
 
     let input = &settings.input;
     let pipeline = settings.pipeline;
-    let nodes = settings.cluster.nodes(pipeline, input.term_length);
+    let nodes = runner::note_settings(settings.cluster.nodes(pipeline, input.term_length));
     let prune = input.prune.map(PruneControls::config);
     let mut correct = Vec::with_capacity(carry.observations.len());
     for (index, node) in carry.observations.iter().enumerate() {

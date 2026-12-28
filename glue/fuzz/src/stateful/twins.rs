@@ -391,7 +391,7 @@ where
     let term_length = input.term_length;
     // Each correct node runs its own settings, and both halves of the
     // compromised identity the run's.
-    let nodes = settings.twins_nodes(pipeline, term_length, compromised);
+    let nodes = runner::note_settings(settings.twins_nodes(pipeline, term_length, compromised));
     let compromised_node = nodes[compromised];
     let elector =
         |node: &NodeSettings| Scripted::new(node_elector(term_length, node), scenario.clone());

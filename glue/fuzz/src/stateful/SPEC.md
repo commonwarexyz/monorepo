@@ -592,7 +592,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `stack.rs` — construction of one engine: channels, dissemination, archives, marshal, Stateful,
   QMDB, and the Simplex engine, plus the restart path.
 - `knobs.rs` — the engine settings of §11: the knob registry and its rows, the run's draw, the
-  per-node plan, and the window scale.
+  per-node plan, the window scale, the resolved summary a failure prints, and the
+  `GLUE_FUZZ_KNOB_OVERRIDE` replay override.
 - `marshal.rs` — the standard and coding marshal variants (payload, dissemination, wrapper, and
   dissemination-channel routing) and the type-erased application and reporter of R23.
 - `app.rs` — the correct application and the faulty application.
@@ -1721,6 +1722,21 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    `CorrectApp::prepare` and `FaultyApp::prepare` return early handoffs while keeping faulty
    deviations inside A2 and A3.
 
+   The extreme sweep runs every liveness-safe extreme of the knob registry, the smallest and the
+   largest liveness-safe value of each time and view count and every liveness-safe forwarding and
+   skip policy, on every node of an unpruned restart run, quiet and with one restart before GST:
+   each run holds I16, checked over all four nodes, and its restart, if any, meets a node with
+   state. It runs three corners where the knobs compound the same way: every time and view count
+   at its smallest liveness-safe value, every one at its largest with skips disabled, which
+   stretches the windows by the largest factor, and every one at its smallest with half the nodes
+   taking liveness-safe timers of their own. With a 1 ms leader timeout, below one link's
+   latency, filed as the leader timeout's first liveness-safe value, the quiet run of that extreme
+   holds I16 without the fault and panics with `I16 violated` with it. Unit tests verify that
+   every knob vector and per-node plan a run prints replays as itself through
+   `GLUE_FUZZ_KNOB_OVERRIDE`, that a single knob replaces that knob alone, that a value outside
+   the registry or a vector or plan not as it prints is rejected, and that the summary a failure
+   prints names every knob of every node.
+
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
    errors for `stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`,
@@ -1917,8 +1933,11 @@ reference implementation and may change without amending this document.
   and a restart.
 - **Engine settings.** Every cluster target MUST draw its engine settings from its tape alone,
   through streams tagged `GLUE_KNOBS_TAG` (0x5e) and `GLUE_HETERO_TAG` (0x5f), distinct from every
-  other stream, so no target's structured input or prefix changes. An empty tape draws the
-  defaults, the stack constants. The settings fix eleven knobs of every engine: the leader timeout,
+  other stream, so no target's structured input or prefix changes, except that when the replay
+  variable `GLUE_FUZZ_KNOB_OVERRIDE` is set its replacements (a printed knob vector, a printed
+  per-node plan, or single knobs) then apply to the drawn settings; unset, it changes nothing, and
+  a value it cannot parse stops the run. An empty tape draws the defaults, the stack constants.
+  The settings fix eleven knobs of every engine: the leader timeout,
   the certification timeout as a gap above it, the timeout retry, the skip timeout as a margin
   above the larger of the certification timeout and the timeout retry, the Simplex fetch timeout
   and fetch retry delay, the resolver timeout and retry of marshal and the database resolver, the
@@ -1948,4 +1967,5 @@ reference implementation and may change without amending this document.
   about what should have been delivered. Records MUST be keyed by engine.
 - **Failure reporting.** A violated invariant MUST panic with a message naming the invariant, the
   engines involved, and the height at which they diverged, and the harness MUST print the
-  reproducing input bytes before the process aborts.
+  reproducing input bytes before the process aborts, and on a cluster target every node's
+  resolved engine settings: each knob's value, the lookahead and the handoff decision.

@@ -17,7 +17,7 @@ use super::{
     app::{Block, CorrectApp},
     backend::Backend,
     invariants::{self, Counts, EngineObservations, RetentionWindow},
-    knobs::NodeSettings,
+    knobs::{self, NodeSettings},
     liveness::LivenessOutcome,
     marshal::Marshal,
     stack::{
@@ -210,6 +210,10 @@ static CONTROLS: Mutex<String> = Mutex::new(String::new());
 /// can name them.
 static RESTARTS: Mutex<String> = Mutex::new(String::new());
 
+/// Every node's resolved engine settings in the run in flight
+/// ([`knobs::resolved_summary`]), so the panic hook can name them.
+static SETTINGS: Mutex<String> = Mutex::new(String::new());
+
 /// Print the reproducing input before the process aborts.
 ///
 /// The hook is installed ahead of libFuzzer's, which prints and aborts, so
@@ -226,6 +230,10 @@ fn install_input_panic_hook() {
             let restarts = RESTARTS.lock().clone();
             if !restarts.is_empty() {
                 eprintln!("Panicked with restarts: {restarts}");
+            }
+            let settings = SETTINGS.lock().clone();
+            if !settings.is_empty() {
+                eprintln!("Panicked with settings: {settings}");
             }
             let tape = IN_FLIGHT.lock().clone();
             if !tape.is_empty() {
@@ -272,6 +280,7 @@ pub(crate) fn report_input<R: Reportable>(
     let controls = controls.to_string();
     *CONTROLS.lock() = controls.clone();
     RESTARTS.lock().clear();
+    SETTINGS.lock().clear();
     IN_FLIGHT.lock().clear();
     IN_FLIGHT.lock().extend_from_slice(raw_bytes);
     let report = run();
@@ -291,6 +300,13 @@ pub(crate) fn report_input<R: Reportable>(
 /// beside its input.
 pub(super) fn note_restarts(restarts: String) {
     *RESTARTS.lock() = restarts;
+}
+
+/// Names the resolved settings of the run in flight's nodes, so a failure
+/// prints them beside its input. Returns `nodes`.
+pub(super) fn note_settings<const N: usize>(nodes: [NodeSettings; N]) -> [NodeSettings; N] {
+    *SETTINGS.lock() = knobs::resolved_summary(&nodes);
+    nodes
 }
 
 /// The identities, network, and genesis block every driver starts from.

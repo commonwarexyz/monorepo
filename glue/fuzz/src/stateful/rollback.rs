@@ -682,7 +682,7 @@ async fn run<B: Backend>(
 ) -> RollbackReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
     let term_length = input.term_length;
-    let settings = settings.nodes(pipeline, term_length);
+    let settings = runner::note_settings(settings.nodes(pipeline, term_length));
     let prune = input.prune.map(PruneControls::config);
 
     let target = target_view(&plan, term_length);

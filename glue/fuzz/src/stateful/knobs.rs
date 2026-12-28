@@ -20,6 +20,10 @@
 //! liveness checks in windows stretched by its slowest node
 //! ([`ClusterSettings::window_scale`]). The term length is never a knob: every
 //! node runs the input's.
+//!
+//! A failure prints every node's resolved settings ([`resolved_summary`]),
+//! and [`KNOB_OVERRIDE_ENV`] replaces drawn settings when a failure is
+//! replayed, so triage can ask whether it needs one value.
 
 use super::{
     NUM_IDENTITIES,
@@ -39,7 +43,12 @@ use commonware_consensus::{
 };
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
-use std::{fmt, num::NonZeroU64, time::Duration};
+use std::{
+    fmt::{self, Write as _},
+    num::NonZeroU64,
+    sync::OnceLock,
+    time::Duration,
+};
 
 /// Mixed into every byte of the stream the cluster knob plan is drawn from.
 pub(super) const GLUE_KNOBS_TAG: u8 = 0x5e;
@@ -444,13 +453,18 @@ impl EngineKnobs {
     }
 
     /// The leader timeout.
-    pub(super) const fn leader_timeout(&self) -> Duration {
-        LEADER.get(self.pick(GlueKnob::LeaderTimeout))
+    pub(super) fn leader_timeout(&self) -> Duration {
+        let pick = self.pick(GlueKnob::LeaderTimeout);
+        #[cfg(test)]
+        if pick == Pick::Safe(0) && UNSAFE_LEADER.get() {
+            return UNSAFE_LEADER_TIMEOUT;
+        }
+        LEADER.get(pick)
     }
 
     /// The certification timeout: the leader timeout plus the certification
     /// gap, so it is above the leader timeout.
-    pub(super) const fn certification_timeout(&self) -> Duration {
+    pub(super) fn certification_timeout(&self) -> Duration {
         self.leader_timeout()
             .saturating_add(CERTIFICATION_GAP.get(self.pick(GlueKnob::CertificationGap)))
     }
@@ -1167,21 +1181,25 @@ impl ClusterSettings {
     /// Draws a run's settings from its tape: the knobs from the tape with
     /// every byte XORed with [`GLUE_KNOBS_TAG`], and the per-node plan from
     /// it with every byte XORed with [`GLUE_HETERO_TAG`]. An empty tape draws
-    /// [`Self::DEFAULT`]. Nothing but the tape is read, so a target's other
-    /// controls and plans leave the settings unchanged.
+    /// [`Self::DEFAULT`]. Nothing but the tape and [`KNOB_OVERRIDE_ENV`] is
+    /// read, so a target's other controls and plans leave the settings
+    /// unchanged. When [`KNOB_OVERRIDE_ENV`] is set, its replacements then
+    /// apply to what was drawn.
     pub(super) fn draw(tape: &[u8]) -> Self {
         #[cfg(test)]
         if let Some(settings) = FORCED.get() {
             return settings;
         }
-        if tape.is_empty() {
-            return Self::DEFAULT;
-        }
-        let stream = |tag: u8| FuzzRng::new(tape.iter().map(|byte| byte ^ tag).collect());
-        Self {
-            knobs: EngineKnobs::draw(&mut stream(GLUE_KNOBS_TAG)),
-            hetero: HeteroPlan::draw(&mut stream(GLUE_HETERO_TAG)),
-        }
+        let drawn = if tape.is_empty() {
+            Self::DEFAULT
+        } else {
+            let stream = |tag: u8| FuzzRng::new(tape.iter().map(|byte| byte ^ tag).collect());
+            Self {
+                knobs: EngineKnobs::draw(&mut stream(GLUE_KNOBS_TAG)),
+                hetero: HeteroPlan::draw(&mut stream(GLUE_HETERO_TAG)),
+            }
+        };
+        env_override().map_or(drawn, |replacements| replacements.apply(drawn))
     }
 
     /// The knobs every correct node starts from.
@@ -1288,6 +1306,235 @@ impl fmt::Display for ClusterSettings {
     }
 }
 
+/// Every node's resolved settings, in index order, as
+/// `node0[leader_timeout=250ms,...,skip=participants+notrack,lookahead=0,handoff=wait]`
+/// with one space between nodes: the value of every knob of the registry,
+/// default or not, then the node's lookahead and handoff decision.
+pub(super) fn resolved_summary(nodes: &[NodeSettings]) -> String {
+    let mut summary = String::with_capacity(nodes.len() * 320);
+    for (index, node) in nodes.iter().enumerate() {
+        if index > 0 {
+            summary.push(' ');
+        }
+        let _ = write!(summary, "node{index}[");
+        for knob in GlueKnob::ALL {
+            let _ = write!(summary, "{knob}={},", knob.value(node.knobs.pick(knob)));
+        }
+        let handoff = match node.handoff {
+            Handoff::Wait => "wait",
+            Handoff::Stage(()) => "stage",
+            Handoff::Vote(()) => "vote",
+        };
+        let _ = write!(
+            summary,
+            "lookahead={},handoff={handoff}]",
+            node.optimistic_views.get()
+        );
+    }
+    summary
+}
+
+/// Environment variable that replaces the engine settings a run draws, to
+/// replay a failure under other values. It holds space-separated
+/// replacements, applied in order to the drawn settings:
+///
+/// - a knob vector as a run prints it (`knobs=default`,
+///   `knobs=liveness_safe[leader_timeout=500ms]`), which replaces every knob;
+/// - a per-node plan as a run prints it (`hetero=default`,
+///   `hetero=safe[axes=lookahead+timers,pat=split,salt=12]`);
+/// - one knob and a value of its row, as a knob vector names them, or
+///   `default` (`leader_timeout=150ms`, `skip=default`), which replaces that
+///   knob alone.
+///
+/// Unset, it changes nothing. A value it cannot parse stops the run.
+pub(super) const KNOB_OVERRIDE_ENV: &str = "GLUE_FUZZ_KNOB_OVERRIDE";
+
+/// One replacement of [`KNOB_OVERRIDE_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replacement {
+    /// Every knob.
+    Knobs(EngineKnobs),
+    /// The per-node plan.
+    Hetero(HeteroPlan),
+    /// One knob.
+    Knob(GlueKnob, Pick),
+}
+
+/// The replacements of [`KNOB_OVERRIDE_ENV`], in the order they apply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KnobOverride(Vec<Replacement>);
+
+impl KnobOverride {
+    /// Parses `text`, or says why it cannot.
+    fn parse(text: &str) -> Result<Self, String> {
+        text.split_whitespace()
+            .map(|token| {
+                let (name, value) = token
+                    .split_once('=')
+                    .ok_or_else(|| format!("{token:?} is not name=value"))?;
+                match name {
+                    "knobs" => parse_knobs(value).map(Replacement::Knobs),
+                    "hetero" => parse_hetero(value).map(Replacement::Hetero),
+                    _ => {
+                        let knob = parse_knob(name)?;
+                        Ok(Replacement::Knob(knob, parse_pick(knob, value)?))
+                    }
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    /// `settings` with every replacement applied, in order.
+    fn apply(&self, mut settings: ClusterSettings) -> ClusterSettings {
+        for replacement in &self.0 {
+            match *replacement {
+                Replacement::Knobs(knobs) => settings.knobs = knobs,
+                Replacement::Hetero(hetero) => settings.hetero = hetero,
+                Replacement::Knob(knob, pick) => settings.knobs = settings.knobs.with(knob, pick),
+            }
+        }
+        settings
+    }
+}
+
+/// The replacements [`KNOB_OVERRIDE_ENV`] holds, read once, or `None` when
+/// it is unset.
+///
+/// # Panics
+///
+/// Panics if it is set to text that is not Unicode or does not parse.
+fn env_override() -> Option<&'static KnobOverride> {
+    static OVERRIDE: OnceLock<Option<KnobOverride>> = OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| {
+            let text = std::env::var_os(KNOB_OVERRIDE_ENV)?
+                .into_string()
+                .unwrap_or_else(|text| panic!("{KNOB_OVERRIDE_ENV}={text:?} is not Unicode"));
+            Some(
+                KnobOverride::parse(&text)
+                    .unwrap_or_else(|error| panic!("{KNOB_OVERRIDE_ENV}={text:?}: {error}")),
+            )
+        })
+        .as_ref()
+}
+
+/// The knob named `name` in a knob vector.
+fn parse_knob(name: &str) -> Result<GlueKnob, String> {
+    GlueKnob::ALL
+        .into_iter()
+        .find(|knob| knob.name() == name)
+        .ok_or_else(|| format!("{name:?} names no knob"))
+}
+
+/// The pick of `knob` whose value a knob vector names `value`, or the
+/// default for `default`. A vector names a knob only when it does not hold
+/// its default, so the liveness-safe and aggressive values match first.
+fn parse_pick(knob: GlueKnob, value: &str) -> Result<Pick, String> {
+    if value == "default" {
+        return Ok(Pick::Default);
+    }
+    let (safe, risky) = knob.counts();
+    (0..safe)
+        .map(Pick::Safe)
+        .chain((0..risky).map(Pick::Aggressive))
+        .chain([Pick::Default])
+        .find(|pick| knob.value(*pick).to_string() == value)
+        .ok_or_else(|| format!("{value:?} is no value of {knob}"))
+}
+
+/// The knobs of a knob vector's value: `default`, or a class and the knobs
+/// that do not hold their default, exactly as the vector prints. The class
+/// must be the one the values give.
+fn parse_knobs(value: &str) -> Result<EngineKnobs, String> {
+    if value == "default" {
+        return Ok(EngineKnobs::DEFAULT);
+    }
+    let (class, list) = value
+        .strip_suffix(']')
+        .and_then(|value| value.split_once('['))
+        .ok_or_else(|| format!("knobs={value:?} is neither default nor class[...]"))?;
+    let mut knobs = EngineKnobs::DEFAULT;
+    for entry in list.split(',').filter(|entry| !entry.is_empty()) {
+        let (name, value) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("{entry:?} is not knob=value"))?;
+        let knob = parse_knob(name)?;
+        knobs = knobs.with(knob, parse_pick(knob, value)?);
+    }
+    let held = if knobs.is_liveness_safe() {
+        "liveness_safe"
+    } else {
+        "aggressive"
+    };
+    if class != held {
+        return Err(format!(
+            "knobs={value:?} names class {class} but holds {held} values"
+        ));
+    }
+    if knobs.to_string() != format!("knobs={value}") {
+        return Err(format!(
+            "knobs={value:?} is not as the vector prints: {knobs}"
+        ));
+    }
+    Ok(knobs)
+}
+
+/// The plan of a per-node plan's value: `default`, or a class, its axes,
+/// its pattern and its salt, exactly as the plan prints.
+fn parse_hetero(value: &str) -> Result<HeteroPlan, String> {
+    if value == "default" {
+        return Ok(HeteroPlan::DEFAULT);
+    }
+    let invalid =
+        || format!("hetero={value:?} is neither default nor class[axes=..,pat=..,salt=..]");
+    let (class, fields) = value
+        .strip_suffix(']')
+        .and_then(|value| value.split_once('['))
+        .ok_or_else(invalid)?;
+    let mode = match class {
+        "safe" => HeteroMode::LivenessSafe,
+        "aggressive" => HeteroMode::Aggressive,
+        _ => return Err(invalid()),
+    };
+    let mut fields = fields.split(',');
+    let mut field = |key: &str| {
+        fields
+            .next()
+            .and_then(|field| field.strip_prefix(key))
+            .and_then(|field| field.strip_prefix('='))
+            .ok_or_else(invalid)
+    };
+    let (axes, pattern, salt) = (field("axes")?, field("pat")?, field("salt")?);
+    let axes = axes.split('+').try_fold(0u8, |axes, name| {
+        let axis = match name {
+            "lookahead" => LOOKAHEAD,
+            "timers" => TIMERS,
+            "ret" => RETENTION,
+            "fwd" => FORWARDING,
+            "handoff" => HANDOFF,
+            _ => return Err(format!("{name:?} names no axis")),
+        };
+        Ok(axes | axis)
+    })?;
+    let pattern = Pattern::ALL
+        .into_iter()
+        .find(|known| known.name() == pattern)
+        .ok_or_else(|| format!("{pattern:?} names no pattern"))?;
+    let salt = salt
+        .parse::<u8>()
+        .ok()
+        .filter(|salt| *salt < SALTS)
+        .ok_or_else(|| format!("{salt:?} is no salt below {SALTS}"))?;
+    let plan = HeteroPlan::new(mode, axes, pattern, salt);
+    if plan.to_string() != format!("hetero={value}") {
+        return Err(format!(
+            "hetero={value:?} is not as the plan prints: {plan}"
+        ));
+    }
+    Ok(plan)
+}
+
 #[cfg(test)]
 impl ClusterSettings {
     /// Liveness-safe settings that slow every node alike: a 500 ms leader
@@ -1345,6 +1592,120 @@ impl Drop for ForcedSettings {
 #[cfg(test)]
 pub(super) fn force(settings: ClusterSettings) -> ForcedSettings {
     ForcedSettings(FORCED.replace(Some(settings)))
+}
+
+/// A leader timeout below one harness link's latency: no proposal reaches
+/// another engine before its leader timeout fires, so no view gathers a
+/// quorum of notarize votes.
+#[cfg(test)]
+pub(super) const UNSAFE_LEADER_TIMEOUT: Duration = Duration::from_millis(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's engines run the leader timeout's first
+    /// liveness-safe value as [`UNSAFE_LEADER_TIMEOUT`]
+    /// ([`plant_unsafe_leader_timeout`]).
+    static UNSAFE_LEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the leader timeout's first liveness-safe value when dropped.
+#[cfg(test)]
+pub(super) struct PlantedLeaderTimeout(bool);
+
+#[cfg(test)]
+impl Drop for PlantedLeaderTimeout {
+    fn drop(&mut self) {
+        UNSAFE_LEADER.set(self.0);
+    }
+}
+
+/// Files [`UNSAFE_LEADER_TIMEOUT`] as the leader timeout's first
+/// liveness-safe value for the engines of this thread until the returned
+/// guard drops: the registry fault the extreme sweep exists to catch. The
+/// knob vector and the summary still name the registry's value.
+#[cfg(test)]
+pub(super) fn plant_unsafe_leader_timeout() -> PlantedLeaderTimeout {
+    PlantedLeaderTimeout(UNSAFE_LEADER.replace(true))
+}
+
+/// The smallest and the largest liveness-safe value of `knob`, when its
+/// values are times or view counts.
+#[cfg(test)]
+fn safe_bounds(knob: GlueKnob) -> Option<(Pick, Pick)> {
+    let (safe, _) = knob.counts();
+    let picks: Vec<Pick> = (0..safe).map(Pick::Safe).collect();
+    let order = |pick: &Pick| match knob.value(*pick) {
+        KnobValue::Time(duration) => Some(duration.as_millis()),
+        KnobValue::Views(views) => Some(u128::from(views)),
+        KnobValue::Forward(_) | KnobValue::Skip(_) => None,
+    };
+    if !picks.iter().all(|pick| order(pick).is_some()) {
+        return None;
+    }
+    let lowest = *picks.iter().min_by_key(|pick| order(pick))?;
+    let highest = *picks.iter().max_by_key(|pick| order(pick))?;
+    Some((lowest, highest))
+}
+
+/// The liveness-safe extremes of the registry, in registry order: for a knob
+/// whose values are times or view counts, its smallest and its largest
+/// liveness-safe value; for the forwarding and skip policies, every
+/// liveness-safe value.
+#[cfg(test)]
+pub(super) fn liveness_safe_extremes() -> Vec<(GlueKnob, Pick)> {
+    let mut extremes = Vec::new();
+    for knob in GlueKnob::ALL {
+        if let Some((lowest, highest)) = safe_bounds(knob) {
+            extremes.push((knob, lowest));
+            if highest != lowest {
+                extremes.push((knob, highest));
+            }
+        } else {
+            let (safe, _) = knob.counts();
+            extremes.extend((0..safe).map(|index| (knob, Pick::Safe(index))));
+        }
+    }
+    extremes
+}
+
+/// The liveness-safe corners of the registry, where knobs compound: every
+/// time and view count at its smallest liveness-safe value; every one at its
+/// largest, with skips disabled; and every one at its smallest with half the
+/// nodes taking liveness-safe timers of their own.
+#[cfg(test)]
+pub(super) fn liveness_safe_corners() -> [ClusterSettings; 3] {
+    let corner = |largest: bool| {
+        GlueKnob::ALL
+            .into_iter()
+            .fold(EngineKnobs::DEFAULT, |knobs, knob| {
+                safe_bounds(knob).map_or(knobs, |(lowest, highest)| {
+                    knobs.with(knob, if largest { highest } else { lowest })
+                })
+            })
+    };
+    let (skips, _) = GlueKnob::SkipPolicy.counts();
+    let disabled = (0..skips)
+        .map(Pick::Safe)
+        .find(|pick| {
+            GlueKnob::SkipPolicy.value(*pick)
+                == KnobValue::Skip(SkipTracking {
+                    skip: Skip::Disabled,
+                    track: false,
+                })
+        })
+        .expect("skips can be disabled");
+    let fastest = corner(false);
+    [
+        ClusterSettings::new(fastest, HeteroPlan::DEFAULT),
+        ClusterSettings::new(
+            corner(true).with(GlueKnob::SkipPolicy, disabled),
+            HeteroPlan::DEFAULT,
+        ),
+        ClusterSettings::new(
+            fastest,
+            HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::SplitHalf, 0),
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -1846,5 +2207,230 @@ mod tests {
             assert_eq!(ClusterSettings::draw(&[1, 2, 3]), forced);
         }
         assert_eq!(ClusterSettings::draw(&[]), ClusterSettings::DEFAULT);
+    }
+
+    /// Every knob vector and every per-node plan a run prints replays as
+    /// itself through the override, whatever was drawn before it.
+    #[test]
+    fn the_override_replays_every_printed_setting() {
+        let drawn = ClusterSettings::MIXED;
+        for knob in GlueKnob::ALL {
+            for pick in picks(knob) {
+                let settings = ClusterSettings::new(
+                    EngineKnobs::DEFAULT.with(knob, pick),
+                    HeteroPlan::DEFAULT,
+                );
+                let replayed = KnobOverride::parse(&settings.to_string())
+                    .unwrap_or_else(|error| panic!("{settings}: {error}"));
+                assert_eq!(replayed.apply(drawn), settings, "{settings}");
+            }
+        }
+        for mode in [HeteroMode::LivenessSafe, HeteroMode::Aggressive] {
+            for axes in 1..=ALL_AXES {
+                for pattern in Pattern::ALL {
+                    for salt in [0, 17, SALTS - 1] {
+                        let settings = ClusterSettings::new(
+                            ClusterSettings::SLOW.knobs(),
+                            HeteroPlan::new(mode, axes, pattern, salt),
+                        );
+                        let replayed = KnobOverride::parse(&settings.to_string())
+                            .unwrap_or_else(|error| panic!("{settings}: {error}"));
+                        assert_eq!(replayed.apply(drawn), settings, "{settings}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A single knob replaces that knob alone, after what came before it, and
+    /// an empty override changes nothing.
+    #[test]
+    fn the_override_pins_one_knob() {
+        let drawn = ClusterSettings::MIXED;
+        let pinned = KnobOverride::parse("leader_timeout=150ms skip=participants+track")
+            .expect("valid override")
+            .apply(drawn);
+        assert_eq!(
+            pinned.knobs(),
+            drawn
+                .knobs()
+                .with(GlueKnob::LeaderTimeout, Pick::Safe(0))
+                .with(GlueKnob::SkipPolicy, Pick::Safe(0))
+        );
+        assert_eq!(pinned.hetero(), drawn.hetero());
+        let reset = KnobOverride::parse("knobs=default leader_timeout=default fetch_timeout=20ms")
+            .expect("valid override")
+            .apply(drawn);
+        assert_eq!(
+            reset,
+            ClusterSettings::new(
+                EngineKnobs::DEFAULT.with(GlueKnob::FetchTimeout, Pick::Aggressive(0)),
+                drawn.hetero()
+            )
+        );
+        assert!(!reset.is_liveness_safe());
+        let empty = KnobOverride::parse("  ").expect("valid override");
+        assert_eq!(empty, KnobOverride::default());
+        assert_eq!(empty.apply(drawn), drawn);
+    }
+
+    /// An override names a knob, a value, a class, an axis, a pattern and a
+    /// salt the registry has, or it is rejected with the part it got wrong.
+    #[test]
+    fn an_invalid_override_is_rejected() {
+        for (text, error) in [
+            ("leader_timeout", "is not name=value"),
+            ("leader=150ms", "names no knob"),
+            ("leader_timeout=151ms", "is no value of leader_timeout"),
+            (
+                "knobs=liveness_safe[leader_timeout=20ms]",
+                "but holds aggressive values",
+            ),
+            (
+                "knobs=aggressive[leader_timeout=150ms]",
+                "but holds liveness_safe values",
+            ),
+            ("knobs=liveness_safe", "is neither default nor class[...]"),
+            ("knobs=liveness_safe[]", "is not as the vector prints"),
+            (
+                "knobs=liveness_safe[leader_timeout=250ms]",
+                "is not as the vector prints",
+            ),
+            (
+                "knobs=liveness_safe[leader_timeout=500ms,,]",
+                "is not as the vector prints",
+            ),
+            (
+                "knobs=liveness_safe[fetch_timeout=1000ms,leader_timeout=500ms]",
+                "is not as the vector prints",
+            ),
+            (
+                "hetero=safe[axes=timers,pat=split]",
+                "is neither default nor class",
+            ),
+            ("hetero=safe[axes=clock,pat=split,salt=1]", "names no axis"),
+            (
+                "hetero=safe[axes=timers,pat=ring,salt=1]",
+                "names no pattern",
+            ),
+            (
+                "hetero=safe[axes=timers,pat=split,salt=64]",
+                "is no salt below 64",
+            ),
+            (
+                "hetero=aggressive[axes=lookahead,pat=split,salt=1]",
+                "is not as the plan prints",
+            ),
+        ] {
+            let rejected = KnobOverride::parse(text).expect_err(text);
+            assert!(rejected.contains(error), "{text}: {rejected}");
+        }
+    }
+
+    /// The summary names every knob of every node with the value it resolved
+    /// to, then the node's lookahead and handoff decision.
+    #[test]
+    fn the_summary_names_every_resolved_setting() {
+        let nodes = ClusterSettings::MIXED.nodes(base(term(3)), term(3));
+        let summary = resolved_summary(&nodes);
+        let entries: Vec<&str> = summary.split(' ').collect();
+        assert_eq!(entries.len(), nodes.len(), "{summary}");
+        for (index, (entry, node)) in entries.into_iter().zip(&nodes).enumerate() {
+            let fields = entry
+                .strip_prefix(&format!("node{index}["))
+                .and_then(|entry| entry.strip_suffix(']'))
+                .unwrap_or_else(|| panic!("{entry}"));
+            let fields: Vec<&str> = fields.split(',').collect();
+            assert_eq!(fields.len(), KNOB_COUNT + 2, "{entry}");
+            for (field, knob) in fields.iter().zip(GlueKnob::ALL) {
+                assert_eq!(
+                    *field,
+                    format!("{knob}={}", knob.value(node.knobs.pick(knob))),
+                    "{entry}"
+                );
+            }
+            assert_eq!(
+                fields[KNOB_COUNT],
+                format!("lookahead={}", node.optimistic_views.get())
+            );
+            assert!(fields[KNOB_COUNT + 1].starts_with("handoff="), "{entry}");
+        }
+        assert!(
+            summary.starts_with("node0[leader_timeout=500ms,"),
+            "{summary}"
+        );
+        assert_eq!(
+            resolved_summary(&ClusterSettings::DEFAULT.nodes(base(term(1)), term(1)))
+                .split(' ')
+                .count(),
+            NUM_IDENTITIES as usize
+        );
+    }
+
+    /// The sweep covers every knob: the smallest and largest liveness-safe
+    /// value of each time and view count, and every liveness-safe policy.
+    #[test]
+    fn the_extremes_cover_every_knob() {
+        let extremes = liveness_safe_extremes();
+        for knob in GlueKnob::ALL {
+            let (safe, _) = knob.counts();
+            let of: Vec<Pick> = extremes
+                .iter()
+                .filter(|(extreme, _)| *extreme == knob)
+                .map(|(_, pick)| *pick)
+                .collect();
+            let expected = match knob {
+                GlueKnob::ForwardPolicy | GlueKnob::SkipPolicy => usize::from(safe),
+                _ => 2,
+            };
+            assert_eq!(of.len(), expected, "{knob}");
+            assert!(
+                of.iter().all(|pick| matches!(pick, Pick::Safe(_))),
+                "{knob}"
+            );
+            assert!(EngineKnobs::DEFAULT.with(knob, of[0]).is_liveness_safe());
+        }
+        assert!(extremes.contains(&(GlueKnob::LeaderTimeout, Pick::Safe(0))));
+        assert!(extremes.contains(&(GlueKnob::LeaderTimeout, Pick::Safe(1))));
+        assert!(extremes.contains(&(GlueKnob::ViewRetention, Pick::Safe(0))));
+        assert!(extremes.contains(&(GlueKnob::ViewRetention, Pick::Safe(2))));
+        assert!(!extremes.contains(&(GlueKnob::TimeoutRetry, Pick::Safe(1))));
+    }
+
+    /// The corners change every time and view count at once, stay
+    /// liveness-safe, and the slowest one stretches the windows by the
+    /// largest factor.
+    #[test]
+    fn the_corners_compound_every_timer() {
+        let [fastest, slowest, mixed] = liveness_safe_corners();
+        for corner in [fastest, slowest, mixed] {
+            assert!(corner.is_liveness_safe(), "{corner}");
+            for knob in GlueKnob::ALL
+                .into_iter()
+                .filter(|knob| safe_bounds(*knob).is_some())
+            {
+                assert_ne!(corner.knobs().pick(knob), Pick::Default, "{corner}");
+            }
+        }
+        assert!(fastest.hetero().is_homogeneous(), "{fastest}");
+        assert!(slowest.hetero().is_homogeneous(), "{slowest}");
+        assert!(!mixed.hetero().is_homogeneous(), "{mixed}");
+        assert_eq!(slowest.window_scale().pct(), MAX_SCALE_PCT, "{slowest}");
+        assert!(fastest.window_scale().pct() < MAX_SCALE_PCT, "{fastest}");
+    }
+
+    /// The planted unsafe leader timeout replaces the first liveness-safe
+    /// value alone, on this thread, until its guard drops.
+    #[test]
+    fn the_unsafe_leader_timeout_lasts_until_its_guard_drops() {
+        let first = EngineKnobs::DEFAULT.with(GlueKnob::LeaderTimeout, Pick::Safe(0));
+        let second = EngineKnobs::DEFAULT.with(GlueKnob::LeaderTimeout, Pick::Safe(1));
+        {
+            let _planted = plant_unsafe_leader_timeout();
+            assert_eq!(first.leader_timeout(), UNSAFE_LEADER_TIMEOUT);
+            assert_eq!(second.leader_timeout(), Duration::from_millis(500));
+            assert_eq!(EngineKnobs::DEFAULT.leader_timeout(), stack::LEADER_TIMEOUT);
+        }
+        assert_eq!(first.leader_timeout(), Duration::from_millis(150));
     }
 }

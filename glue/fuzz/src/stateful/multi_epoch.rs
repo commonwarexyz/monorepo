@@ -939,7 +939,7 @@ async fn run(
     trace: TraceStorage,
 ) -> (RunReport, Measured) {
     let cluster = runner::setup::<Any, Standard>(&mut context).await;
-    let nodes = settings.nodes(pipeline, input.term_length);
+    let nodes = runner::note_settings(settings.nodes(pipeline, input.term_length));
     let prune = input.prune.map(PruneControls::config);
     let target = input.target_height();
     #[cfg(test)]
