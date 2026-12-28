@@ -516,10 +516,11 @@ pub struct Counts {
     pub correct_nodes: usize,
     /// Distinct heights checked under I1.
     pub chain_heights: usize,
-    /// Peer-synced nodes whose first block could not be linked to the chain
-    /// the other correct nodes delivered, because none of them had delivered
-    /// the height below it by the measurement point. Such a node's anchor
-    /// was not checked, so the run is unmeasured.
+    /// Peer-synced nodes whose first block, or the first block of a resumed
+    /// sync, could not be linked to the chain the other correct nodes
+    /// delivered, because none of them had delivered the height below it by
+    /// the measurement point. Such an anchor was not checked, so the run is
+    /// unmeasured.
     pub unlinked_anchors: usize,
     /// Cross-node database-state comparisons made under I2.
     pub state_comparisons: usize,
@@ -569,21 +570,23 @@ pub(super) type CorrectNode<'a> = (usize, &'a EngineObservations);
 /// sense of the chain-of-blocks method.
 ///
 /// At most one distinct block per height across all correct nodes; each block's
-/// recorded parent is the block at the preceding height, rooted at genesis; and
-/// each node's delivery sequence advances by one height at a time from its
-/// starting anchor. Delivery is at-least-once and restarts make repeats normal,
-/// so an exact repeat of a height already delivered is accepted and a differing
-/// repeat is not. A node that peer synced starts at the floor it synced from
-/// rather than at genesis; its first block must then be the child of the block
-/// the other correct nodes delivered below it, and a sync resumed from a newer
-/// floor restarts its sequence from that floor.
+/// recorded parent, and the parent its embedded consensus context names, is the
+/// block at the preceding height, rooted at genesis; and each node's delivery
+/// sequence advances by one height at a time from its starting anchor. Delivery
+/// is at-least-once and restarts make repeats normal, so an exact repeat of a
+/// height already delivered is accepted and a differing repeat is not. A node
+/// that peer synced starts at the floor it synced from rather than at genesis;
+/// its first block must then be the child of the block the other correct nodes
+/// delivered below it, and a sync resumed from a newer floor restarts its
+/// sequence from that floor, whose first block must be the same.
 ///
 /// Returns the number of distinct heights compared across nodes and the number
-/// of peer-synced nodes whose first block could not be linked because no
-/// correct node had delivered the height below it. Nodes deliver in order, so
-/// that happens only when the synced node is ahead of every other node's
-/// delivery, and then nothing about its anchor can be compared: the caller
-/// reports the run as unmeasured rather than as passing.
+/// of peer-synced nodes whose first block, or the first block of a resumed
+/// sync, could not be linked because no correct node had delivered the height
+/// below it. Nodes deliver in order, so that happens only when the synced node
+/// is ahead of every other node's delivery, and then nothing about that anchor
+/// can be compared: the caller reports the run as unmeasured rather than as
+/// passing.
 pub(super) fn check_chain_of_blocks(nodes: &[CorrectNode<'_>], genesis: Digest) -> (usize, usize) {
     let mut by_height: BTreeMap<Height, Digest> = BTreeMap::new();
     for (_, observations) in nodes {
@@ -677,13 +680,16 @@ fn check_in_order(engine: usize, timeline: &[Event]) {
     }
 }
 
-/// Every pair of consecutively delivered blocks is parent-linked, and the chain
-/// is rooted at genesis: directly, or through the block the other correct
-/// nodes delivered below a peer-synced node's first one.
+/// Every pair of consecutively delivered blocks is parent-linked, by the
+/// block's parent and by the parent its embedded consensus context names, and
+/// the chain is rooted at genesis: directly, or through the block the other
+/// correct nodes delivered below the first block of a sequence a peer sync
+/// began, the node's first block or the first one past the gap a resumed sync
+/// leaves.
 ///
-/// Returns whether the node's first block was linked to the chain. It is not
+/// Returns whether every such sync anchor was linked to the chain. One is not
 /// only when the node peer synced and no correct node delivered the height
-/// below its first block.
+/// below it.
 fn check_parent_linkage(
     engine: usize,
     synced: bool,
@@ -709,18 +715,16 @@ fn check_parent_linkage(
                 height.get(),
                 block.parent,
             );
-        } else if let Some(below) = by_height.get(&Height::new(height.get() - 1)) {
             assert_eq!(
-                block.parent,
-                *below,
-                "I1 violated: engine{engine} synced onto a chain the other correct nodes did not \
-                 deliver: first_height={} parent={} but height {} is {below}",
+                block.context_parent,
+                genesis,
+                "I1 violated: engine{engine} delivered a chain whose embedded consensus parent \
+                 is not genesis: first_height={} context parent={} expected={genesis}",
                 height.get(),
-                block.parent,
-                height.get() - 1,
+                block.context_parent,
             );
         } else {
-            linked = false;
+            linked &= check_sync_anchor(engine, "synced onto", *height, block, by_height);
         }
     }
 
@@ -752,7 +756,56 @@ fn check_parent_linkage(
             next.context_parent,
         );
     }
+
+    // `check_in_order` admits a gap only where a resumed sync began a new
+    // sequence, so a block past one is that sequence's anchor.
+    for (height, block) in blocks.iter().skip(1) {
+        if !blocks.contains_key(&Height::new(height.get() - 1)) {
+            linked &= check_sync_anchor(
+                engine,
+                "resumed peer state sync onto",
+                *height,
+                block,
+                by_height,
+            );
+        }
+    }
     linked
+}
+
+/// Whether `block`, the first of a sequence a peer sync began at `height`, is
+/// the child of the block the correct nodes delivered below it, by its parent
+/// and by its embedded consensus parent. Returns `false`, having compared
+/// nothing, when none of them delivered that height.
+fn check_sync_anchor(
+    engine: usize,
+    sequence: &str,
+    height: Height,
+    block: &Linkage,
+    by_height: &BTreeMap<Height, Digest>,
+) -> bool {
+    let below_height = height.get() - 1;
+    let Some(below) = by_height.get(&Height::new(below_height)) else {
+        return false;
+    };
+    assert_eq!(
+        block.parent,
+        *below,
+        "I1 violated: engine{engine} {sequence} a chain the other correct nodes did not \
+         deliver: first_height={} parent={} but height {below_height} is {below}",
+        height.get(),
+        block.parent,
+    );
+    assert_eq!(
+        block.context_parent,
+        *below,
+        "I1 violated: engine{engine} {sequence} a chain the other correct nodes did not \
+         deliver, by its embedded consensus parent: first_height={} context parent={} but \
+         height {below_height} is {below}",
+        height.get(),
+        block.context_parent,
+    );
+    true
 }
 
 /// At most one distinct block per height across all correct nodes.
@@ -1678,18 +1731,130 @@ mod tests {
     }
 
     /// A serving node that delivered a chain rooted at `genesis` up to
-    /// height 4, and the digest of its block at height 4.
-    fn serving_chain(genesis: Digest) -> (EngineObservations, Digest) {
+    /// `top`, and its blocks, the one at height `h` at index `h - 1`.
+    fn served(genesis: Digest, top: u64) -> (EngineObservations, Vec<Block<Standard>>) {
         let serving = EngineObservations::new();
+        let mut blocks = Vec::new();
         let mut parent = genesis;
-        for height in 1..=4u64 {
-            let mut block = block(height, &height.to_be_bytes());
-            block.parent = parent;
-            block.context.parent.1 = parent;
+        for height in 1..=top {
+            let block = linked(height, &height.to_be_bytes(), parent);
             serving.record_delivery(&block);
             parent = block.digest();
+            blocks.push(block);
         }
-        (serving, parent)
+        (serving, blocks)
+    }
+
+    /// A serving node that delivered a chain rooted at `genesis` up to
+    /// height 4, and the digest of its block at height 4.
+    fn serving_chain(genesis: Digest) -> (EngineObservations, Digest) {
+        let (serving, blocks) = served(genesis, 4);
+        (serving, blocks[3].digest())
+    }
+
+    /// A block at `height` whose parent and embedded consensus parent are
+    /// both `parent`.
+    fn linked(height: u64, label: &[u8], parent: Digest) -> Block<Standard> {
+        let mut block = block(height, label);
+        block.parent = parent;
+        block.context.parent.1 = parent;
+        block
+    }
+
+    /// A node's first block names genesis as its parent and as its embedded
+    /// consensus parent.
+    #[test]
+    fn first_block_names_genesis_in_its_context() {
+        let genesis = digest(b"genesis");
+        let node = EngineObservations::new();
+        node.record_delivery(&linked(1, b"a", genesis));
+        assert_eq!(check_chain_of_blocks(&[(0, &node)], genesis), (1, 0));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "I1 violated: engine0 delivered a chain whose embedded consensus \
+                               parent is not genesis"
+    )]
+    fn first_block_with_another_context_parent_is_rejected() {
+        let genesis = digest(b"genesis");
+        let node = EngineObservations::new();
+        let mut first = linked(1, b"a", genesis);
+        first.context.parent.1 = digest(b"elsewhere");
+        node.record_delivery(&first);
+        check_chain_of_blocks(&[(0, &node)], genesis);
+    }
+
+    /// A joiner that synced to the serving chain `blocks` at height 5,
+    /// delivered its blocks 5 and 6, and resumed its sync at height 9, where
+    /// it delivered `resumed`.
+    fn resumed_joiner(blocks: &[Block<Standard>], resumed: &Block<Standard>) -> EngineObservations {
+        let joiner = EngineObservations::new();
+        joiner.note_startup(sync_start());
+        joiner.record_delivery(&blocks[4]);
+        joiner.record_delivery(&blocks[5]);
+        joiner.note_startup(Startup {
+            resumed: true,
+            ..sync_start()
+        });
+        joiner.record_delivery(resumed);
+        joiner
+    }
+
+    /// The first block of a resumed sync links to what the serving nodes
+    /// delivered below it, by its parent and its embedded consensus parent.
+    #[test]
+    fn resumed_sync_anchor_links_to_the_delivered_chain() {
+        let genesis = digest(b"genesis");
+        let (serving, blocks) = served(genesis, 10);
+        let joiner = resumed_joiner(&blocks, &blocks[8]);
+        assert_eq!(
+            check_chain_of_blocks(&[(0, &serving), (1, &joiner)], genesis),
+            (10, 0)
+        );
+    }
+
+    /// The serving chain up to height 8, and a resumed sync's first block at
+    /// height 9 linked to it, changed by `plant`.
+    fn planted_resume(plant: impl FnOnce(&mut Block<Standard>)) {
+        let genesis = digest(b"genesis");
+        let (serving, blocks) = served(genesis, 8);
+        let mut resumed = linked(9, b"i", blocks[7].digest());
+        plant(&mut resumed);
+        let joiner = resumed_joiner(&blocks, &resumed);
+        check_chain_of_blocks(&[(0, &serving), (1, &joiner)], genesis);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "I1 violated: engine1 resumed peer state sync onto a chain the \
+                               other correct nodes did not deliver: first_height="
+    )]
+    fn resumed_sync_anchor_off_the_delivered_parent_is_rejected() {
+        planted_resume(|resumed| resumed.parent = digest(b"elsewhere"));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "I1 violated: engine1 resumed peer state sync onto a chain the \
+                               other correct nodes did not deliver, by its embedded consensus \
+                               parent: first_height="
+    )]
+    fn resumed_sync_anchor_off_the_delivered_context_parent_is_rejected() {
+        planted_resume(|resumed| resumed.context.parent.1 = digest(b"elsewhere"));
+    }
+
+    /// When no node delivered the height below a resumed sync's first block,
+    /// that anchor is reported unlinked, as a first one is.
+    #[test]
+    fn unlinkable_resumed_sync_anchor_is_unmeasured() {
+        let genesis = digest(b"genesis");
+        let (serving, blocks) = served(genesis, 6);
+        let joiner = resumed_joiner(&blocks, &linked(9, b"i", digest(b"unseen")));
+        assert_eq!(
+            check_chain_of_blocks(&[(0, &serving), (1, &joiner)], genesis),
+            (7, 1)
+        );
     }
 
     /// A synced node's first block links to what the serving nodes delivered
@@ -1700,8 +1865,7 @@ mod tests {
         let (serving, below) = serving_chain(genesis);
         let joiner = EngineObservations::new();
         joiner.note_startup(sync_start());
-        let mut first = block(5, b"e");
-        first.parent = below;
+        let first = linked(5, b"e", below);
         joiner.record_delivery(&first);
         assert_eq!(
             check_chain_of_blocks(&[(0, &serving), (1, &joiner)], genesis),

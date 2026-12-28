@@ -1286,16 +1286,19 @@ liveness-safe engine settings), over all four correct nodes.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
-  correct nodes; each block's recorded parent is the block at the preceding height, rooted at
-  genesis; and each node's delivery sequence advances by one height at a time from its starting
-  anchor. Delivery is at-least-once and restarts make repeats normal, so an exact repeat of a
+  correct nodes; each block's recorded parent, and the parent its embedded consensus context
+  names, is the block at the preceding height, rooted at genesis; and each node's delivery
+  sequence advances by one height at a time from its starting anchor. Delivery is at-least-once
+  and restarts make repeats normal, so an exact repeat of a
   height already delivered MUST be accepted and a differing repeat MUST NOT. A node that peer
   synced starts its sequence at the floor it synced from, and its first block MUST be the child
   of the block the other correct nodes delivered below it; if no correct node has delivered that
   height by the measurement point, which nodes' in-order delivery makes possible only when the
   synced node is ahead of every other node, the anchor cannot be compared and the run MUST be
   reported as unmeasured rather than as passing. A sync resumed after a crash begins a new
-  sequence at its floor, which MUST NOT lie below an earlier one.
+  sequence at its floor, which MUST NOT lie below an earlier one, and the first block of that
+  sequence MUST be the child of the block the other correct nodes delivered below it, as a synced
+  node's first block is; when none delivered that height, the run is unmeasured.
 - **I2 — Database-state agreement.** For every height finalized by two or more correct nodes,
   those nodes' committed database state for that height MUST be identical. The observable is the
   per-height canonical state commitment each node reaches once the height is applied, recorded per
@@ -1787,7 +1790,10 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    a fixed input whose unplanted run passes. The run then fails under the planted invariant with
    its own message, so no check that runs before it fired:
    - I1: one engine records a delivered block whose parent link is broken; only its recorded
-     copy changes, the block it delivered does not.
+     copy changes, the block it delivered does not. Unit tests of the check also give a node's
+     first block an embedded consensus parent other than genesis, and give the first block of a
+     resumed sync a parent or an embedded consensus parent other than the block the other nodes
+     delivered below it.
    - I2: one engine reports a root with one bit flipped after applying a height.
    - I3: one engine records rejecting a block it accepted.
    - I9: one engine reports retaining operations only from above its prune floor.
