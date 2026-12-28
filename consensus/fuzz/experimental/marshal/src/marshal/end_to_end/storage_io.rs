@@ -270,6 +270,15 @@ impl Tasks {
         self.handles.push(handle);
     }
 
+    /// Aborts the first task, the Marshal actor on every stack.
+    #[cfg(test)]
+    fn abort_actor(&self) {
+        self.handles
+            .first()
+            .expect("an incarnation runs its actor")
+            .abort();
+    }
+
     /// Whether one of the tasks ended, by a panic or a return. Polls each once
     /// and never waits.
     fn finished(&mut self) -> bool {
@@ -624,7 +633,11 @@ impl Faults {
                 #[cfg(test)]
                 let carried_after_setup = seams::take(seams::Plant::CarriedAfterSetup);
                 #[cfg(test)]
-                let after_setup = after_setup || carried_after_setup;
+                let held = seams::take(seams::Plant::HeldAcksAfterActorStop);
+                #[cfg(test)]
+                let after_setup = after_setup || carried_after_setup || held;
+                #[cfg(test)]
+                let release = held.then(seams::close_ack_gate);
                 #[cfg(not(test))]
                 let after_setup = false;
                 if !after_setup {
@@ -646,6 +659,13 @@ impl Faults {
                 }
                 if let Some((_, tasks)) = &mut started {
                     self.await_stop(context, tasks).await;
+                }
+                #[cfg(test)]
+                if let (Some(release), Some((_, tasks))) = (release, &started) {
+                    tasks.abort_actor();
+                    reschedule().await;
+                    let _ = release.send(());
+                    reschedule().await;
                 }
                 self.controller.disarm();
                 self.controller.set_swallow(false);
@@ -985,6 +1005,8 @@ fn note(line: String) {
 #[cfg(test)]
 pub(crate) mod seams {
     use super::*;
+    use commonware_consensus::types::Height;
+    use commonware_utils::channel::oneshot;
     use std::cell::RefCell;
 
     /// A fault planted into a run with a plan.
@@ -1027,11 +1049,31 @@ pub(crate) mod seams {
         StrayInEndChecks,
         /// A task outside the victim panics before the crash.
         StrayPanic,
+        /// The faulty restart's setup passes and its sink holds every
+        /// delivery; the victim stops on a failure injected half a window
+        /// later, its actor ends, and the sink then takes what it holds,
+        /// before the abort.
+        HeldAcksAfterActorStop,
+    }
+
+    /// What the sink of a [`Plant::HeldAcksAfterActorStop`] incarnation held
+    /// when its gate opened, and the heights it took after.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Released {
+        pub(crate) held: usize,
+        pub(crate) taken: Vec<Height>,
     }
 
     thread_local! {
         pub(super) static FORCED: Cell<Option<StorageIoPlan>> = const { Cell::new(None) };
         static PLANTS: RefCell<Vec<Plant>> = const { RefCell::new(Vec::new()) };
+        static ACK_GATE: RefCell<Option<oneshot::Receiver<()>>> = const { RefCell::new(None) };
+        static RELEASED: RefCell<Released> = const {
+            RefCell::new(Released {
+                held: 0,
+                taken: Vec::new(),
+            })
+        };
     }
 
     /// The guard of [`force`]: on drop, it lifts the forced plan and every
@@ -1043,6 +1085,7 @@ pub(crate) mod seams {
         fn drop(&mut self) {
             FORCED.set(None);
             PLANTS.with(|plants| plants.borrow_mut().clear());
+            ACK_GATE.with(|gate| *gate.borrow_mut() = None);
         }
     }
 
@@ -1080,6 +1123,37 @@ pub(crate) mod seams {
             let found = plants.iter().position(|planted| *planted == plant);
             found.map(|at| plants.remove(at)).is_some()
         })
+    }
+
+    /// Closes the gate of the next acknowledger that starts, and returns the
+    /// sender that opens it. Clears what an earlier gated sink took.
+    pub(super) fn close_ack_gate() -> oneshot::Sender<()> {
+        take_released();
+        let (open, gate) = oneshot::channel();
+        ACK_GATE.with(|closed| *closed.borrow_mut() = Some(gate));
+        open
+    }
+
+    /// The gate [`close_ack_gate`] closed, once: its acknowledger takes
+    /// nothing until the gate opens.
+    pub(crate) fn take_ack_gate() -> Option<oneshot::Receiver<()>> {
+        ACK_GATE.with(|gate| gate.borrow_mut().take())
+    }
+
+    /// Records that the gated sink held `held` deliveries when its gate opened.
+    pub(crate) fn note_held(held: usize) {
+        RELEASED.with(|released| released.borrow_mut().held = held);
+    }
+
+    /// Records that the gated sink took the delivery at `height` after its
+    /// gate opened.
+    pub(crate) fn note_taken(height: Height) {
+        RELEASED.with(|released| released.borrow_mut().taken.push(height));
+    }
+
+    /// Takes what the gated sink held and took so far.
+    pub(crate) fn take_released() -> Released {
+        RELEASED.with(|released| std::mem::take(&mut *released.borrow_mut()))
     }
 
     /// `tasks`, with a task under `parent` that returns [`STOP_WINDOW`] after

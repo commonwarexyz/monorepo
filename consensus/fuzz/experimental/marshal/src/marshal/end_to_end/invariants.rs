@@ -628,6 +628,21 @@ impl RecoveryBracket {
         }
     }
 
+    /// The bracket of an incarnation that answered `processed` before the cut
+    /// and delivered `delivered` (in order), whose actor recorded `ceiling` as
+    /// its highest processed height.
+    pub(crate) fn with_ceiling<D>(
+        processed: Option<Height>,
+        delivered: &[(Height, D)],
+        ceiling: Option<Height>,
+        max_pending_acks: NonZeroUsize,
+    ) -> Self {
+        Self {
+            min_durable: processed.max(backpressure_floor(delivered, max_pending_acks)),
+            max_acked: ceiling,
+        }
+    }
+
     /// Invariant: recovery_bracket
     ///
     /// The first height node `idx` dispatches after its crash, `from`, is at least

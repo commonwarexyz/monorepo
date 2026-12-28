@@ -13,6 +13,7 @@ use super::{
         finalized_log::{FinalizedLog, LoggedBlocks, LoggedCertificates},
         hetero::PhaseVerifyDelay,
         invariants::Liveness,
+        processed_tap::{ProcessedTap, TappedContext},
         runner::{heal_mode, report_unmeasured},
     },
     B, Ctx, PublicKeyOf, SchemeOf,
@@ -389,6 +390,9 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> TwinsMarshal<P, A> for SelectedMarshal
 /// outside a crash run, and the crash
 /// victim's fail as its storage plan says ([`storage_io::wrap_context`]).
 type StorageContext = StorageFaultContext<YieldingSyncContext<deterministic::Context>>;
+/// The runtime of the marshal actor: a [`StorageContext`] whose
+/// processed-height gauge a [`ProcessedTap`] keeps.
+type ActorContext = StorageFaultContext<YieldingSyncContext<TappedContext<deterministic::Context>>>;
 /// The marshal's finalization store, recording its writes into a
 /// [`FinalizedLog`].
 type Finalizations<P> = LoggedCertificates<
@@ -398,7 +402,7 @@ type Finalizations<P> = LoggedCertificates<
 /// [`FinalizedLog`].
 type FinalizedBlocks<P> = LoggedBlocks<immutable::Archive<StorageContext, Sha256Digest, Arc<B<P>>>>;
 type MarshalActor<P> = Actor<
-    StorageContext,
+    ActorContext,
     Standard<B<P>>,
     ConstantProvider<SchemeOf<P>, Epoch>,
     Finalizations<P>,
@@ -423,6 +427,8 @@ pub struct Validator<P: Simplex> {
     /// The height the marshal dispatches first, as it recovered its storage: one
     /// above its processed height, or 0 when it has processed nothing.
     pub(crate) dispatch_from: Height,
+    /// The processed height its actor records, also after the actor ends.
+    pub(crate) processed: ProcessedTap,
 }
 
 impl<P: Simplex> Validator<P> {
@@ -581,9 +587,22 @@ pub(crate) fn spawn_acknowledger<Bk: Block>(
     ack_delay: Duration,
 ) {
     let acknowledger = application.clone();
+    #[cfg(test)]
+    let gate = super::super::storage_io::seams::take_ack_gate();
     context
         .child("acknowledger")
         .spawn(move |context| async move {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+                super::super::storage_io::seams::note_held(
+                    acknowledger.pending_ack_heights().len(),
+                );
+                loop {
+                    let height = acknowledger.acknowledged().await;
+                    super::super::storage_io::seams::note_taken(height);
+                }
+            }
             if ack_delay.is_zero() {
                 loop {
                     acknowledger.acknowledged().await;
@@ -781,8 +800,12 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .await
     .expect("failed to initialize finalized blocks archive");
 
+    let processed = ProcessedTap::default();
     let (actor, mailbox, floor) = Actor::init(
-        storage_io::wrap_context(context.child("actor"), &config.partition_prefix),
+        storage_io::wrap_context(
+            TappedContext::new(context.child("actor"), processed.clone()),
+            &config.partition_prefix,
+        ),
         log.certificates(finalizations_by_height, provider),
         log.blocks(finalized_blocks),
         config,
@@ -798,6 +821,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         dispatch_from: floor
             .processed()
             .map_or(Height::zero(), |processed| processed.height().next()),
+        processed,
     }
 }
 

@@ -94,6 +94,7 @@ use super::{
         Restart,
     },
     modes, poison_tape,
+    processed_tap::ProcessedTap,
     ring::{NoWorkload, StandardWorkload},
     rollback::{self, Schedule},
     storage_io::{self, Faults, Restarted, Tasks},
@@ -832,12 +833,14 @@ fn crashed_at(faults: &Option<Faults>, context: &deterministic::Context) -> Syst
 
 /// One incarnation that a crashed node started after its crash, as the
 /// recovery check judges it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub(super) struct Recovery {
     /// Where it continues the node's delivery log.
     pub(super) restart: Restart,
     /// The heights it may recover as its first dispatch.
     pub(super) bracket: RecoveryBracket,
+    /// The processed height its actor records, also after the actor ends.
+    pub(super) processed: ProcessedTap,
 }
 
 /// The restarts of `incarnations`, in order.
@@ -927,27 +930,25 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
 
     /// The [`RecoveryBracket`] of the incarnation of the crashed node that starts
     /// now, after `earlier`, the last incarnation that started, if any, given
-    /// what its sink was handed so far (`delivered`, in order) and how many of the
-    /// last ones it still holds (`pending`).
+    /// what its sink was handed so far (`delivered`, in order).
     ///
     /// The first incarnation recovers inside the crash's bracket. A later one
-    /// starts after a storage plan stopped `earlier`, which may advance the
-    /// durable height first: it dispatches the blocks its archives hold above
-    /// the height it recovered, and its sink acknowledges them. The later
-    /// bracket is that of one incarnation that answered the processed height
-    /// `earlier` recovered and delivered what `earlier` delivered:
-    /// - that height is durable, since `earlier` read it back from storage after
+    /// starts after a storage plan stopped `earlier` and the harness aborted
+    /// every task of `earlier`. `earlier` may advance the durable height first:
+    /// it dispatches the blocks its archives hold above the height it
+    /// recovered, and its actor syncs what its sink acknowledges.
+    /// - The floor is that of one incarnation that answered the processed
+    ///   height `earlier` recovered and delivered what `earlier` delivered:
+    ///   that height is durable, since `earlier` read it back from storage after
     ///   the crash and no plan fails a write, and the check of `earlier` keeps it
-    ///   inside its own bracket, so the floor is never below the crash's;
-    /// - the sink holds its unacknowledged deliveries across incarnations and
-    ///   acknowledges them oldest first, so a delivery of an incarnation before
-    ///   `earlier` that the sink takes goes to an actor that no longer runs and
-    ///   advances nothing, and one of `earlier` counts once the sink takes it.
+    ///   inside its own bracket, so the floor is never below the crash's.
+    /// - The ceiling is the processed height the actor of `earlier` recorded
+    ///   last: it records a height before it syncs it, and a handle the sink
+    ///   takes after that actor ended advances nothing.
     pub(super) fn bracket_after<T>(
         &self,
         earlier: Option<&Recovery>,
         delivered: &[(Height, T)],
-        pending: usize,
     ) -> RecoveryBracket {
         let Some(earlier) = earlier else {
             return self.bracket;
@@ -959,12 +960,18 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
             .chain(since.iter().map(|(height, _)| *height))
             .map(|height| (height, ()))
             .collect();
-        RecoveryBracket::new(
-            processed,
-            &handed,
-            pending.min(since.len()),
-            self.max_pending_acks,
-        )
+        // An incarnation is recorded only once its actor's init returned, and
+        // that init registered the gauge.
+        let recorded = earlier
+            .processed
+            .recorded()
+            .expect("an incarnation whose init returned registered its processed height");
+        // The gauge reads 0 both for no processed height and for height 0: it is
+        // no processed height when `earlier` recovered none and was handed
+        // nothing.
+        let ceiling = (recorded > 0 || processed.is_some() || !since.is_empty())
+            .then(|| Height::new(recorded));
+        RecoveryBracket::with_ceiling(processed, &handed, ceiling, self.max_pending_acks)
     }
 
     /// Invariant: crash_recovers_durable_state
@@ -1455,7 +1462,8 @@ where
         // runner's `tap` under a continuation. A restart passes the node's sink as
         // `application` and its `header_mismatch`, so both span its incarnations; a
         // nonzero `ack_delay` makes its application slow to acknowledge.
-        // Returns the sink and the height the node's marshal dispatches first.
+        // Returns the sink, and the height the node's marshal dispatches first
+        // with the processed height its actor records.
         let finalized = invariants::HonestFinalizations::default();
         let log = FinalizedLog::default();
         let start_honest = async |oracle: &mut commonware_p2p::simulated::Oracle<
@@ -1598,7 +1606,7 @@ where
             );
             (
                 node.application,
-                node.dispatch_from,
+                (node.dispatch_from, node.processed),
                 node.mailbox,
                 Tasks::new([actor, engine]),
             )
@@ -1842,15 +1850,25 @@ where
             let mut start = async |parent: &deterministic::Context| {
                 let delivered = application.delivered();
                 let at = delivered.len();
-                let bracket = crashed.bracket_after(
-                    incarnations.last(),
-                    &delivered,
-                    application.pending_ack_heights().len(),
-                );
+                let bracket = crashed.bracket_after(incarnations.last(), &delivered);
+                #[cfg(test)]
+                if let Some(earlier) = incarnations.last() {
+                    seams::push(seams::Event::Retried {
+                        idx,
+                        earlier: earlier.restart,
+                        since: delivered[earlier.restart.at..]
+                            .iter()
+                            .map(|(height, _)| *height)
+                            .collect(),
+                        pending: application.pending_ack_heights().len(),
+                        recorded: earlier.processed.recorded(),
+                        bracket,
+                    });
+                }
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
-                let (_, from, mailbox, tasks) = start_honest(
+                let (_, (from, processed), mailbox, tasks) = start_honest(
                     &mut oracle,
                     parent,
                     idx,
@@ -1867,6 +1885,7 @@ where
                 incarnations.push(Recovery {
                     restart: Restart { at, from },
                     bracket,
+                    processed,
                 });
                 ((from, mailbox), tasks)
             };
@@ -2363,6 +2382,18 @@ pub(crate) mod seams {
         /// A crashed node restarted at the given simulated time, with its restart
         /// marker.
         Restarted(Duration, usize, super::Restart),
+        /// Node `idx` started an incarnation after its crash's `earlier` one,
+        /// whose own deliveries were `since`, of which the sink still held
+        /// `pending`, and whose actor recorded the processed height `recorded`,
+        /// under `bracket`.
+        Retried {
+            idx: usize,
+            earlier: super::Restart,
+            since: Vec<super::Height>,
+            pending: usize,
+            recorded: Option<u64>,
+            bracket: super::RecoveryBracket,
+        },
         /// The shard checks ran at the given simulated time over these cache
         /// gauge samples.
         ShardsChecked(Duration, Vec<String>),
@@ -2973,8 +3004,9 @@ where
         // automaton carry coding commitments, which the taps do not record. A restart
         // passes the node's sink as `application` and its `header_mismatch`, so both
         // span its incarnations; a nonzero `ack_delay` makes its application slow to
-        // acknowledge. Returns the sink, the shard engine's mailbox and the height
-        // the node's marshal dispatches first.
+        // acknowledge. Returns the sink, the shard engine's mailbox, and the height
+        // the node's marshal dispatches first with the processed height its actor
+        // records.
         let finalized = invariants::HonestFinalizations::default();
         let log = FinalizedLog::default();
         let start_honest =
@@ -3029,7 +3061,7 @@ where
                 let built = (
                     node.application.clone(),
                     node.shards.clone(),
-                    node.dispatch_from,
+                    (node.dispatch_from, node.processed.clone()),
                     node.mailbox.clone(),
                 );
                 let [actor, shard_engine] = node.tasks;
@@ -3395,15 +3427,11 @@ where
             let mut start = async |parent: &deterministic::Context| {
                 let delivered = application.delivered();
                 let at = delivered.len();
-                let bracket = crashed.bracket_after(
-                    incarnations.last(),
-                    &delivered,
-                    application.pending_ack_heights().len(),
-                );
+                let bracket = crashed.bracket_after(incarnations.last(), &delivered);
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
                         .await;
-                let (_, shards, from, mailbox, tasks) = start_honest(
+                let (_, shards, (from, processed), mailbox, tasks) = start_honest(
                     &mut oracle,
                     parent,
                     idx,
@@ -3420,6 +3448,7 @@ where
                 incarnations.push(Recovery {
                     restart: Restart { at, from },
                     bracket,
+                    processed,
                 });
                 ((shards, from, mailbox), tasks)
             };
@@ -5232,6 +5261,67 @@ mod tests {
         regressed_retry_run(2);
     }
 
+    /// A faulty restart whose actor ends while its sink holds what it
+    /// delivered, and whose sink takes those deliveries after that and before
+    /// the abort, leaves the retry's ceiling where the actor stopped: the retry
+    /// may recover the height the earlier incarnation recovered, and not one
+    /// above it. The actor's task ends before the sink takes anything, so its
+    /// gauge left the runtime's registry, as when the actor panics.
+    #[test]
+    fn storage_io_retry_ceiling_ignores_acknowledgements_after_the_actor_ends() {
+        let _sizes = sizes::force(sizes::Sizes::default());
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::HeldAcksAfterActorStop);
+        storage_run(
+            0,
+            smoke_input(vec![0], 3),
+            replaying_crash(),
+            super::storage_io::seams::plans()[1],
+        );
+        let released = super::storage_io::seams::take_released();
+        let (idx, earlier, since, pending, recorded, bracket) = seams::take_trace()
+            .into_iter()
+            .find_map(|event| match event {
+                seams::Event::Retried {
+                    idx,
+                    earlier,
+                    since,
+                    pending,
+                    recorded,
+                    bracket,
+                } => Some((idx, earlier, since, pending, recorded, bracket)),
+                _ => None,
+            })
+            .expect("the faulty restart starts again");
+        assert_eq!(
+            since.first(),
+            Some(&earlier.from),
+            "the earlier incarnation delivers the height it recovered"
+        );
+        assert!(
+            released.taken.ends_with(&since),
+            "the sink takes every delivery of the earlier incarnation after its actor ends: \
+             {released:?} {since:?}"
+        );
+        assert!(
+            pending < released.held,
+            "the taken deliveries leave the sink: {pending} of {}",
+            released.held
+        );
+        assert_eq!(
+            recorded,
+            earlier.from.previous().map(Height::get),
+            "the actor records only the height it recovered"
+        );
+        bracket.check(idx, earlier.from, "retry");
+        let above = std::panic::catch_unwind(|| bracket.check(idx, earlier.from.next(), "retry"))
+            .expect_err("the ceiling rejects one above the recovered height");
+        let message = above.downcast_ref::<String>().expect("a formatted panic");
+        assert!(
+            message.contains("is above its highest acknowledged delivery"),
+            "{message}"
+        );
+    }
+
     /// The window of unacknowledged deliveries in the [`AtCrash::bracket_after`]
     /// tests.
     const BRACKET_WINDOW: NonZeroUsize = NZUsize!(4);
@@ -5261,41 +5351,44 @@ mod tests {
         }
     }
 
-    /// The bracket whose durable floor is `min_durable` and whose highest
-    /// acknowledged delivery is `max_acked`.
+    /// The bracket whose durable floor is `min_durable` and whose ceiling is
+    /// `max_acked`.
     fn bracket(min_durable: Option<u64>, max_acked: Option<u64>) -> RecoveryBracket {
-        let delivered: Vec<_> = max_acked
-            .map(|height| (Height::new(height), ()))
-            .into_iter()
-            .collect();
-        RecoveryBracket::new(min_durable.map(Height::new), &delivered, 0, BRACKET_WINDOW)
+        let delivered: [(Height, ()); 0] = [];
+        RecoveryBracket::with_ceiling(
+            min_durable.map(Height::new),
+            &delivered,
+            max_acked.map(Height::new),
+            BRACKET_WINDOW,
+        )
     }
 
     /// An incarnation that started at index `at` of the delivery log and
-    /// recovered height `from`.
-    fn earlier(at: usize, from: u64) -> Recovery {
+    /// recovered height `from`, whose actor recorded the processed height
+    /// `recorded`, if it registered one.
+    fn earlier(at: usize, from: u64, recorded: Option<u64>) -> Recovery {
         Recovery {
             restart: Restart {
                 at,
                 from: Height::new(from),
             },
             bracket: bracket(None, None),
+            processed: recorded.map_or_else(ProcessedTap::default, ProcessedTap::recording),
         }
     }
 
     /// The bracket of a delivery log at the start of an incarnation, given as
-    /// heights, with the last `pending` held.
+    /// heights.
     fn bracket_at(
         crashed: &AtCrash<SchemeOf<SimplexCertificateMock>, Sha256Digest, Sha256Digest>,
         earlier: Option<&Recovery>,
         delivered: &[u64],
-        pending: usize,
     ) -> RecoveryBracket {
         let delivered: Vec<_> = delivered
             .iter()
             .map(|height| (Height::new(*height), ()))
             .collect();
-        crashed.bracket_after(earlier, &delivered, pending)
+        crashed.bracket_after(earlier, &delivered)
     }
 
     /// The first incarnation after a crash recovers inside the crash's bracket.
@@ -5304,7 +5397,7 @@ mod tests {
         let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
         assert_eq!(crashed.bracket, bracket(Some(1), Some(3)));
         assert_eq!(
-            bracket_at(&crashed, None, &[0, 1, 2, 3, 4], 0),
+            bracket_at(&crashed, None, &[0, 1, 2, 3, 4]),
             crashed.bracket
         );
     }
@@ -5315,45 +5408,30 @@ mod tests {
     fn bracket_after_floors_a_retry_at_the_height_the_earlier_one_recovered() {
         let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
         assert_eq!(
-            bracket_at(&crashed, Some(&earlier(5, 4)), &[0, 1, 2, 3, 4], 0),
+            bracket_at(&crashed, Some(&earlier(5, 4, Some(3))), &[0, 1, 2, 3, 4]),
             bracket(Some(3), Some(3))
         );
     }
 
-    /// A delivery from before the crash that the sink takes after it advances
-    /// no retry's ceiling: it goes to an actor that no longer runs.
+    /// A retry's ceiling is the processed height the actor of the incarnation
+    /// before it recorded: a delivery the sink takes after that actor ended
+    /// raises it not.
     #[test]
-    fn bracket_after_ignores_deliveries_from_before_the_earlier_incarnation() {
+    fn bracket_after_caps_a_retry_at_the_height_the_earlier_actor_recorded() {
         let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
         assert_eq!(crashed.bracket, bracket(Some(1), Some(1)));
-        // The earlier incarnation delivers nothing and the sink takes 2 to 4.
+        // The earlier incarnation delivers 2 and the sink takes it after its
+        // actor ended.
         assert_eq!(
-            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4], 0),
+            bracket_at(&crashed, Some(&earlier(5, 2, Some(1))), &[0, 1, 2, 3, 4, 2]),
             bracket(Some(1), Some(1))
         );
-        // It delivers 2 to 4 again and the sink holds them.
-        assert_eq!(
-            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4, 2, 3, 4], 3),
-            bracket(Some(1), Some(1))
-        );
-        // It delivers 2 and the sink holds it with what the crash left.
-        assert_eq!(
-            bracket_at(&crashed, Some(&earlier(5, 2)), &[0, 1, 2, 3, 4, 2], 4),
-            bracket(Some(1), Some(1))
-        );
-    }
-
-    /// A retry's ceiling is the highest delivery of the incarnation before it
-    /// that the sink took.
-    #[test]
-    fn bracket_after_raises_a_retry_ceiling_with_the_earlier_acknowledgements() {
-        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 3);
+        // Its actor took 2 to 4 before it ended.
         assert_eq!(
             bracket_at(
                 &crashed,
-                Some(&earlier(5, 2)),
-                &[0, 1, 2, 3, 4, 2, 3, 4, 5],
-                1
+                Some(&earlier(5, 2, Some(4))),
+                &[0, 1, 2, 3, 4, 2, 3, 4, 5]
             ),
             bracket(Some(1), Some(4))
         );
@@ -5368,12 +5446,37 @@ mod tests {
         assert_eq!(
             bracket_at(
                 &crashed,
-                Some(&earlier(5, 2)),
-                &[0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8],
-                2
+                Some(&earlier(5, 2, Some(6))),
+                &[0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8]
             ),
             bracket(Some(4), Some(6))
         );
+    }
+
+    /// A recorded 0 is no processed height when the incarnation before the
+    /// retry recovered none and was handed nothing, and height 0 once it was
+    /// handed a block.
+    #[test]
+    fn bracket_after_reads_a_recorded_zero_by_what_the_earlier_one_was_handed() {
+        let crashed = crashed_with(None, &[], 0);
+        assert_eq!(crashed.bracket, bracket(None, None));
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(0, 0, Some(0))), &[]),
+            bracket(None, None)
+        );
+        assert_eq!(
+            bracket_at(&crashed, Some(&earlier(0, 0, Some(0))), &[0]),
+            bracket(None, Some(0))
+        );
+    }
+
+    /// An incarnation whose actor registered no processed height fails the
+    /// harness: its init returned, and the init registers it.
+    #[test]
+    #[should_panic(expected = "registered its processed height")]
+    fn bracket_after_requires_the_earlier_actor_to_register_its_height() {
+        let crashed = crashed_with(Some(1), &[0, 1, 2, 3, 4], 1);
+        bracket_at(&crashed, Some(&earlier(5, 2, None)), &[0, 1, 2, 3, 4]);
     }
 
     /// A faulty restart whose setup passes and whose only stop is a task
