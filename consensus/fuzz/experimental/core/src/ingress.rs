@@ -18,16 +18,39 @@
 //! A run opts in with [`checked`]; each target that does states in its code
 //! why it meets both.
 //!
+//! At the end of a run the check needs a sample of the counter exactly when
+//! the current incarnation of a node it judges got a message at its ingress
+//! ([`end_sample`]). The harness hands each such ingress its receiver through
+//! [`counted`], last before the engine, which counts what the receiver
+//! returns. A codec that decodes inline (`Sequential`) decodes each message
+//! it reads, and counts it as `Success`, `Dropped` or `Invalid`, before its
+//! task next waits, so a counted message has a sample by the time another
+//! task reads the metrics; a node's sample goes with its tasks. A judged node
+//! that got a message and has no sample shows a renamed counter or a wrong
+//! node filter. A node that got none, because a cut, a crash, a lossy link or
+//! the end of the run came first, needs none.
+//!
 //! [`Drain`] holds the pacing check (`PACE`) of the drain tests of the
 //! hold-and-release layers, which must keep the second guarantee.
 
-use std::cell::Cell;
+use commonware_p2p::{Message, Receiver};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Suffix of the name of the counter that counts decoded messages by status.
 const DECODE_METRIC: &str = "ingress_decode_total";
 
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ARRIVALS: RefCell<BTreeMap<String, Arc<AtomicU64>>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Runs `f` with the check armed on this thread: [`armed`] is true inside it.
@@ -51,13 +74,75 @@ pub fn armed() -> bool {
 /// When a check needs a sample of the counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sample {
-    /// At the end of a run: some judged node decoded a message, so the check
-    /// saw the counter it reads.
+    /// At the end of a run in which the current incarnation of a judged node
+    /// got a message at its ingress ([`end_sample`]): that node decoded it,
+    /// so the check sees the counter it reads.
     Required,
     /// At a snapshot during a run, which may come before the first message, or
-    /// at the end of a run whose faults may keep every message from every
-    /// judged node.
+    /// at the end of a run in which no judged node's current incarnation got a
+    /// message.
     Optional,
+}
+
+/// Forgets the ingress of every node ([`counted`]). A run calls it when it
+/// sets up its network, before it builds a receiver.
+pub fn forget_arrivals() {
+    ARRIVALS.with_borrow_mut(BTreeMap::clear);
+}
+
+/// The ingress receiver of the current incarnation of `node`: `receiver`,
+/// which counts each message it returns, for [`end_sample`]. What an earlier
+/// incarnation of `node` got no longer counts.
+///
+/// It goes last before the engine whose codec reads it, so that every message
+/// it counts reaches the codec.
+pub fn counted<R>(node: impl std::fmt::Display, receiver: R) -> Counted<R> {
+    let arrivals = Arc::new(AtomicU64::new(0));
+    ARRIVALS.with_borrow_mut(|nodes| nodes.insert(node.to_string(), arrivals.clone()));
+    Counted {
+        inner: receiver,
+        arrivals,
+    }
+}
+
+/// A receiver that counts each message it returns ([`counted`]).
+#[derive(Debug)]
+pub struct Counted<R> {
+    inner: R,
+    arrivals: Arc<AtomicU64>,
+}
+
+impl<R: Receiver> Receiver for Counted<R> {
+    type Error = R::Error;
+    type Name = R::Name;
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.inner.capacity()
+    }
+
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
+        let message = self.inner.recv().await?;
+        self.arrivals.fetch_add(1, Ordering::Relaxed);
+        Ok(message)
+    }
+}
+
+/// The sample the check needs at the end of a run that judges the nodes
+/// `judged`: [`Sample::Required`] when the current incarnation of one of them
+/// got a message at its ingress ([`counted`]), else [`Sample::Optional`].
+pub fn end_sample<T: std::fmt::Display>(judged: &[T]) -> Sample {
+    let got = ARRIVALS.with_borrow(|nodes| {
+        judged.iter().any(|node| {
+            nodes
+                .get(&node.to_string())
+                .is_some_and(|arrivals| arrivals.load(Ordering::Relaxed) > 0)
+        })
+    });
+    if got {
+        Sample::Required
+    } else {
+        Sample::Optional
+    }
 }
 
 /// The check `id`: no sample of `metrics`, the text of `Metrics::encode`, that
@@ -193,6 +278,127 @@ impl Drain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::Encode as _;
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_p2p::utils::{codec::WrappedBackgroundReceiver, mocks::NoopBlocker};
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{
+        Clock as _, IoBuf, Metrics as _, Runner as _, Spawner as _, Supervisor as _, deterministic,
+    };
+    use commonware_utils::{NZUsize, channel::mpsc};
+    use std::{io, time::Duration};
+
+    /// A receiver that returns what its channel holds.
+    #[derive(Debug)]
+    struct Channel(mpsc::UnboundedReceiver<Message<ed25519::PublicKey>>);
+
+    impl Receiver for Channel {
+        type Error = io::Error;
+        type Name = ed25519::PublicKey;
+
+        fn capacity(&self) -> NonZeroUsize {
+            NZUsize!(1)
+        }
+
+        async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
+            self.0
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    fn peer() -> ed25519::PublicKey {
+        ed25519::PrivateKey::from_seed(0).public_key()
+    }
+
+    /// An end check needs a sample only after the current incarnation of a
+    /// judged node got a message; a new incarnation and a new run start with
+    /// none.
+    #[test]
+    fn only_a_judged_arrival_requires_an_end_sample() {
+        deterministic::Runner::default().start(|_| async move {
+            forget_arrivals();
+            assert_eq!(end_sample(&["a"]), Sample::Optional);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut first = counted("a", Channel(rx));
+            assert_eq!(first.capacity(), NZUsize!(1));
+            assert_eq!(end_sample(&["a"]), Sample::Optional);
+            for _ in 0..2 {
+                tx.send((peer(), IoBuf::from(vec![1]))).unwrap();
+            }
+            first.recv().await.unwrap();
+            assert_eq!(end_sample(&["a"]), Sample::Required);
+            assert_eq!(end_sample(&["b", "a"]), Sample::Required);
+            assert_eq!(end_sample(&["b"]), Sample::Optional);
+            assert_eq!(end_sample::<&str>(&[]), Sample::Optional);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let _second = counted("a", Channel(rx));
+            assert_eq!(end_sample(&["a"]), Sample::Optional);
+            first.recv().await.unwrap();
+            assert_eq!(end_sample(&["a"]), Sample::Optional);
+            forget_arrivals();
+            assert_eq!(end_sample(&["a"]), Sample::Optional);
+        });
+    }
+
+    /// The metrics of a run in which an inline codec reads `messages`
+    /// messages through a counted receiver, read by another task as soon as
+    /// the count is above zero, and the sample [`end_sample`] then asks for.
+    fn metrics_at_first_arrival(messages: u64) -> (String, Sample) {
+        deterministic::Runner::default().start(|context| async move {
+            forget_arrivals();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (ingress, mut mailbox) = WrappedBackgroundReceiver::<_, _, _, _, u64, _>::new(
+                context.child("ingress"),
+                counted("me", Channel(rx)),
+                (),
+                NoopBlocker::default(),
+                Sequential,
+            );
+            ingress.start();
+            context
+                .child("consumer")
+                .spawn(move |_| async move { while mailbox.recv().await.is_some() {} });
+            context.child("sender").spawn(move |context| async move {
+                for seq in 0..messages {
+                    context.sleep(Duration::from_millis(3)).await;
+                    tx.send((peer(), IoBuf::from(seq.encode()))).unwrap();
+                }
+                context.sleep(Duration::from_secs(1)).await;
+            });
+            for _ in 0..100 {
+                if end_sample(&["me"]) == Sample::Required {
+                    break;
+                }
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            (context.encode(), end_sample(&["me"]))
+        })
+    }
+
+    /// The codec counts a message the counted receiver returned before the
+    /// next task reads the metrics, so the end check finds the sample it asks
+    /// for; without a message it asks for none.
+    #[test]
+    fn a_counted_arrival_has_its_decode_sample() {
+        let (metrics, sample) = metrics_at_first_arrival(3);
+        assert_eq!(sample, Sample::Required);
+        check_no_dropped("X-1", &metrics, sample, |_| true);
+        let (metrics, sample) = metrics_at_first_arrival(0);
+        assert_eq!(sample, Sample::Optional);
+        check_no_dropped("X-1", &metrics, sample, |_| true);
+    }
+
+    /// Control of [`a_counted_arrival_has_its_decode_sample`]: the same
+    /// metrics with the counter renamed fail as blind.
+    #[test]
+    fn a_counted_arrival_without_its_counter_is_blind() {
+        let (metrics, sample) = metrics_at_first_arrival(3);
+        let renamed = metrics.replace(DECODE_METRIC, "ingress_decoded");
+        let message = panic_of(|| check_no_dropped("X-1", &renamed, sample, |_| true));
+        assert!(message.starts_with("X-1 blind"), "{message}");
+    }
 
     const METRICS: &str = "# TYPE node_broadcast_ingress_decode counter\n\
          node_broadcast_ingress_decode_total{index=\"0\",status=\"Success\"} 9\n\
