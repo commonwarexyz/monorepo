@@ -1270,6 +1270,7 @@ mod tests {
                     // polled to pending before the requeuing tasks start.
                     let polls = Arc::new(AtomicUsize::new(0));
                     let lags = Arc::new(Mutex::new(Vec::new()));
+                    let waiting = Arc::new(AtomicUsize::new(0));
                     let mut senders = Vec::new();
                     let mut waiters = Vec::new();
                     for _ in 0..WAITERS {
@@ -1277,13 +1278,19 @@ mod tests {
                         senders.push(sender);
                         let lags = lags.clone();
                         let polls = polls.clone();
+                        let waiting = waiting.clone();
                         waiters.push(context.child("waiter").spawn(move |_| async move {
+                            waiting.fetch_add(1, Ordering::Relaxed);
                             let before = receiver.await.unwrap();
                             lags.lock().push(polls.load(Ordering::Relaxed) - before);
                         }));
                     }
 
-                    reschedule().await;
+                    // A batch can end before it has polled them all, and those
+                    // left would overflow the run queue with the requeuers.
+                    while waiting.load(Ordering::Relaxed) < WAITERS {
+                        reschedule().await;
+                    }
 
                     // Every poll of a requeuing task counts.
                     let stop = Arc::new(AtomicBool::new(false));
