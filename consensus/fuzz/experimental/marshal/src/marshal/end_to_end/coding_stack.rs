@@ -11,6 +11,7 @@ use super::{
     app::{BlockContextRegistry, BuildableBlock, DeliveryReporter, is_term_end},
     channel_cut,
     finalized_log::FinalizedLog,
+    processed_tap::{ProcessedTap, TappedContext},
     twins::{PublicKeyOf, SchemeOf, stack::spawn_acknowledger},
 };
 use arbitrary::Arbitrary;
@@ -337,6 +338,8 @@ pub(crate) struct CodingValidator<P: Simplex> {
     pub(crate) dispatch_from: Height,
     /// The tasks of its marshal actor and its shard engine.
     pub(crate) tasks: [Handle<()>; 2],
+    /// The processed height its actor records, also after the actor ends.
+    pub(crate) processed: ProcessedTap,
 }
 
 /// Records every peer an honest resolver blocks into the extended poison
@@ -666,8 +669,12 @@ where
     .await
     .expect("failed to initialize finalized blocks archive");
 
+    let processed = ProcessedTap::default();
     let (actor, mailbox, floor) = Actor::init(
-        storage_io::wrap_context(context.child("actor"), &config.partition_prefix),
+        storage_io::wrap_context(
+            TappedContext::new(context.child("actor"), processed.clone()),
+            &config.partition_prefix,
+        ),
         log.certificates(finalizations_by_height, provider),
         log.blocks(finalized_blocks),
         config,
@@ -683,6 +690,7 @@ where
             .processed()
             .map_or(Height::zero(), |processed| processed.height().next()),
         tasks: [actor_task, shard_task],
+        processed,
     }
 }
 

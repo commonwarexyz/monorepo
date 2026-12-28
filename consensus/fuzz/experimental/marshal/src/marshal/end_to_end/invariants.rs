@@ -582,9 +582,11 @@ pub(crate) struct Restart {
 /// before it serves a call), or, when the incarnation delivered more than
 /// `max_pending_acks` distinct heights, the one `max_pending_acks` below its newest
 /// (the actor syncs an acknowledged height before it dispatches past the window).
-/// `max_acked` is the highest height the application acknowledged: an
-/// acknowledgement only signals the actor, which syncs it later, so it bounds what
-/// may be durable from above and not from below.
+/// `max_acked` bounds what may be durable from above and not from below: for a
+/// crash ([`Self::new`]) it is the highest height the application acknowledged,
+/// since an acknowledgement only signals the actor, which syncs it later; for a
+/// retry ([`Self::with_ceiling`]) it is the processed height the earlier
+/// incarnation's actor recorded, which it records before it syncs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryBracket {
     min_durable: Option<Height>,
@@ -625,6 +627,21 @@ impl RecoveryBracket {
         Self {
             min_durable: processed.max(backpressure_floor(delivered, max_pending_acks)),
             max_acked: max_acked(delivered, pending),
+        }
+    }
+
+    /// The bracket of an incarnation that answered `processed` before the cut
+    /// and delivered `delivered` (in order), whose actor recorded `ceiling` as
+    /// its highest processed height.
+    pub(crate) fn with_ceiling<D>(
+        processed: Option<Height>,
+        delivered: &[(Height, D)],
+        ceiling: Option<Height>,
+        max_pending_acks: NonZeroUsize,
+    ) -> Self {
+        Self {
+            min_durable: processed.max(backpressure_floor(delivered, max_pending_acks)),
+            max_acked: ceiling,
         }
     }
 
