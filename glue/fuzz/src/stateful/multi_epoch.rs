@@ -49,7 +49,7 @@ use super::{
     backend::Any,
     framing::{ConfigExtension, FramedInner, FramedInput, framed_arbitrary},
     input::{PruneControls, PruneExt},
-    invariants::EngineObservations,
+    invariants::{self, EngineObservations},
     knobs::{ClusterSettings, EngineKnobs},
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::{Marshal, Standard},
@@ -885,11 +885,7 @@ struct Measured {
 /// report and what it measured of the epochs.
 fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
     let pipeline = input.pipeline();
-    let events = runner::restart_schedule(
-        &mut FuzzRng::new(input.raw_bytes.clone()),
-        input.restarts,
-        NUM_IDENTITIES as usize,
-    );
+    let events = runner::tape_schedule(&input.raw_bytes, input.restarts);
     let restarted = liveness::prune_vulnerable(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
     let mode = liveness::apply_settings(
@@ -912,8 +908,10 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
             MAX_EPOCHS as u8,
         ),
     );
-    let latest_gst =
-        runner::latest_restart_phase(input.restarts) + net_faults::drain_bound(&runner::LINK);
+    let fault_window = net_faults::fault_window_without_restarts(events.len());
+    let latest_gst = runner::latest_restart_phase(input.restarts)
+        + fault_window
+        + net_faults::drain_bound(&runner::LINK);
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
@@ -984,8 +982,12 @@ async fn run(
     // The clogs of a clogged run start at its first applied height.
     net_faults::open_on_progress(&context, &observations);
 
-    // Phases 0 and 1: paced restarts, at most one node down at a time.
+    // Phases 0 and 1: paced restarts, at most one node down at a time. A run
+    // without restarts keeps its temporary clogs and slow links for their
+    // window instead.
+    let fault_window = net_faults::fault_window_without_restarts(events.len());
     runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
+    net_faults::hold_without_restarts(&context, fault_window).await;
 
     // Phase 2: heal barrier, then every watched node below the ceiling must
     // apply the target height and make fresh progress. A heal at GST that
@@ -1096,6 +1098,7 @@ async fn run(
     }
     net_faults::check_ingress(&context, &watched, Sample::Required);
     trace_oracle::check(&trace);
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     if entries {
@@ -1719,18 +1722,16 @@ mod tests {
     }
 
     /// Planted-fault control of I16 and I18 over the never-crashed quorum: a
-    /// pruned run with one restart watches the nodes that never crash. Its
+    /// pruned run with one instant restart, which reaches GST within a few
+    /// heights, below the ceiling, watches the nodes that never crash. Its
     /// victim, isolated at GST, fails neither I16 nor I18 and is reported as
     /// excluded; a never-crashed node isolated at GST fails I16.
     #[test]
     fn a_pruned_single_victim_run_checks_the_three_node_quorum() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let _downtime = runner::force_downtime(Duration::ZERO);
         let inner = input(MAX_EPOCH_LENGTH, 3, 2, 1, Some(AGGRESSIVE_PRUNE), 5);
-        let events = runner::restart_schedule(
-            &mut FuzzRng::new(inner.raw_bytes.clone()),
-            inner.restarts,
-            NUM_IDENTITIES as usize,
-        );
+        let events = runner::tape_schedule(&inner.raw_bytes, inner.restarts);
         let victim = events[0].victim;
 
         let stranded = {
@@ -1759,13 +1760,14 @@ mod tests {
     }
 
     /// Planted-fault control of the heal at GST on the multi-epoch target: an
-    /// unpruned run without restarts, whose GST comes before any clog opens,
-    /// with class-2 slow links and a clog that would hold everything node 1
-    /// sends or receives for the whole clog window, longer than the post-GST
-    /// window. Healing at GST, the clog never holds anything, every ordered
-    /// pair gets the baseline link exactly once after GST, and I16 is checked
-    /// with no node excluded; a node isolated after the heal fails I16.
-    /// Persisting past GST, the run skips I16 as `DegradedNetwork`.
+    /// unpruned run without restarts, with class-2 slow links and a clog that
+    /// would hold everything node 1 sends or receives for the whole clog
+    /// window, longer than the post-GST window. Healing at GST, the clog
+    /// holds node 1 only for the run's fault window, every ordered pair gets
+    /// the baseline link exactly once after GST, and I16 is checked with no
+    /// node excluded; node 1, held below the ceiling until GST and so watched
+    /// after it, fails I16 once it is isolated after the heal. Persisting
+    /// past GST, the run skips I16 as `DegradedNetwork`.
     #[test]
     fn a_temporary_degraded_network_checks_i16() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
@@ -1812,11 +1814,51 @@ mod tests {
             "{persistent}"
         );
 
-        let _planted = plant::report(Reported::StallAfterGst(2));
+        let _planted = plant::report(Reported::StallAfterGst(1));
         let message = runner::failure(|| run_stateful_multi_epoch(faults(true)));
         assert!(
             message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
             "{message}"
+        );
+    }
+
+    /// A run without restarts keeps a temporary plan before it heals at GST:
+    /// a clog of node 1 that starts after the network does engages, at its
+    /// start or later, and holds messages of node 1. A clog that has not
+    /// started at GST never starts, so GST comes after that start. Held below
+    /// the ceiling until the fault window ends, node 1 is watched after GST,
+    /// and I16 is checked.
+    #[test]
+    fn a_run_without_restarts_keeps_its_faults_before_gst() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let start = Duration::from_millis(500);
+        let report = run_stateful_multi_epoch(NetFaults {
+            inner: input(2, 1, 1, 0, None, 9),
+            clogs: ClogPlan::new(vec![Clog {
+                node: 1,
+                dir: Dir::Both,
+                start,
+                length: net_faults::FAULT_WINDOW - start,
+            }]),
+            slow: SlowPlan::default(),
+            heal_at_gst: true,
+        });
+        let log = clog::log();
+        let engaged = log
+            .iter()
+            .find(|(_, node, send, receive)| *node == 1 && *send && *receive)
+            .map(|(at, ..)| *at);
+        assert!(
+            engaged.is_some_and(|at| at >= start),
+            "the clog never engaged before GST: {log:?} {report}"
+        );
+        assert!(report.faults.held > 0, "{report}");
+        assert!(
+            matches!(
+                report.faults.run.liveness,
+                liveness::LivenessOutcome::Checked { .. }
+            ),
+            "{report}"
         );
     }
 }
