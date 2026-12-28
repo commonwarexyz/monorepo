@@ -96,6 +96,11 @@ impl blake3::Backend for Blake3 {
     }
 
     fn hash_subtree(input: &[u8], offset: u64) -> [u8; 32] {
+        // A pair of chunks can be the only work a partition receives.
+        if input.len() > crate::CHUNK_LEN && input.len() <= 2 * crate::CHUNK_LEN {
+            let base = crate::hazmat::subtree_counter(input, offset);
+            return crate::simd::hash_partition_pair(input, base);
+        }
         hash_subtree_non_root(input, offset, Mode::Hash)
     }
 
@@ -171,9 +176,10 @@ fn write_blocks<M: AsRef<[u8]>>(
     rest: &[M],
     out: &mut [[u8; crate::OUT_LEN]],
     strategy: &impl Strategy,
+    handoff: bool,
 ) {
     // Consume each complete group before collecting any remaining views.
-    let (done, next) = crate::block_prefix(first, rest, out);
+    let (done, next) = crate::block_prefix(first, rest, out, handoff);
     let Some(next) = next else { return };
 
     // A lone input can split across workers without building a list of views.
@@ -345,7 +351,8 @@ impl Hasher for Blake3 {
                 messages[start].as_ref()
             };
             let tail = &messages[start + 1..start + out.len()];
-            write_blocks(head, tail, out, strategy);
+            let handoff = out.len() != messages.len();
+            write_blocks(head, tail, out, strategy, handoff);
         };
         whole_messages(messages.len(), crate::BLOCK_LEN, width, strategy, hash)
     }
@@ -518,6 +525,34 @@ mod tests {
         let messages: [_; 62] = core::array::from_fn(|i| &data[i..i + 4 * CHUNK_LEN]);
         let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
         assert_eq!(explore(|s| Blake3::hash_many(&messages, s)), expected);
+    }
+
+    #[test]
+    fn worker_subtrees_match_reference() {
+        // Use an unaligned slice and carry the high word of the chunk counter.
+        let data: Vec<_> = (0..=2 * CHUNK_LEN + 1).map(|i| (i % 251) as u8).collect();
+        for chunks in [0, 2, (1u64 << 32) + 4] {
+            let offset = chunks * CHUNK_LEN as u64;
+            for len in [1024, 1025, 1537, 1984, 1985, 2047, 2048, 2049] {
+                if chunks == 2 && len > 2 * CHUNK_LEN {
+                    continue;
+                }
+                let input = &data[1..=len];
+                let expected = <commonware_cryptography::Blake3 as blake3::Backend>::hash_subtree(
+                    input, offset,
+                );
+                assert_eq!(
+                    <Blake3 as blake3::Backend>::hash_subtree(input, offset),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "max_subtree_len")]
+    fn worker_pair_requires_aligned_offset() {
+        <Blake3 as blake3::Backend>::hash_subtree(&[0; 2 * CHUNK_LEN], CHUNK_LEN as u64);
     }
 
     #[test]
