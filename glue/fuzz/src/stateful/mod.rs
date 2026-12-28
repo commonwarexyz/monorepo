@@ -314,8 +314,13 @@ pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Twins cases sampled before one is selected.
 pub(crate) const MAX_CASES: usize = 64;
 
-/// Storage page size.
+/// Storage page size of every page cache but a cluster engine's database's.
 pub(crate) const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
+
+/// Storage page size of a cluster engine's database partitions (`stack`),
+/// below the size of an operation-log blob, so a closed log blob has
+/// non-final pages a bit flip can land in.
+pub(crate) const QMDB_PAGE_SIZE: NonZeroU16 = NZU16!(128);
 
 /// Storage page cache size.
 pub(crate) const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(8);

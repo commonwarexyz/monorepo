@@ -269,8 +269,10 @@ The timing of a Standard run with a network fault:
 - **Phase 0.** The lead-in waits until any honest reporter has finalized view
   `lead_in_blocks` (0 to 5, drawn from the runtime tape), or until 10 s have
   passed.
-- **Phase 1.** It lasts `fault_duration`: 1 to 5 s, drawn from the runtime tape
-  by `gst_after`.
+- **Phase 1.** It lasts `fault_duration`, drawn from the runtime tape by
+  `gst_after` in whole seconds: 14 to 18 s for one input in four, so every
+  default engine timer (the nullify retry, the skip timeout and the stall
+  timeout) can fire before GST, and 1 to 5 s for every other input.
 - **Phase 2.** In a run that requires its target, the heal reads the baselines
   after the in-flight wait (24 ms on healthy links, up to 7,246 ms with
   degraded links, the slowest class and a 5 s spell), the drain and 100 ms.

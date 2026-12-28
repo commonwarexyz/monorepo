@@ -19,8 +19,8 @@
 //!   enters [`Phase::SafetyOnly`] first, so nothing is refused;
 //! - otherwise the barrier is GST;
 //! - the clogs are fitted into the fault phase ([`FaultEnvelope::fit_clogs`]):
-//!   it lasts 1 to 5 s, and the heal would release clogs drawn over 30 s
-//!   before most of them start;
+//!   it lasts 1 to 5 s, or 14 to 18 s for one input in four, and the heal
+//!   would release clogs drawn over 30 s before most of them start;
 //! - the Byzantine nodes are persistent faults; a cut makes every node
 //!   [`Fault::Partitioned`], degraded links make the victim
 //!   ([`FuzzInput::degraded_victim`]) [`Fault::Slowed`], temporary

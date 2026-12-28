@@ -113,7 +113,7 @@ where
 impl<P, E, L> SafetyObservations<P> for &[RecordingReporter<E, P::Scheme, L, Sha256Digest>]
 where
     P: Simplex,
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     P::Scheme: Scheme<Sha256Digest>,
     L: Elector<P::Scheme>,
 {
@@ -143,7 +143,7 @@ pub fn check_at_stops<P, E, L>(
     stops: &[Vec<usize>],
 ) where
     P: Simplex,
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     P::Scheme: Scheme<Sha256Digest>,
     L: Elector<P::Scheme>,
 {
@@ -167,16 +167,20 @@ pub fn check_at_stops<P, E, L>(
 /// driver that judges the certificate state from states it extracts itself.
 /// `reporters` holds correct engines only. A log that records no application
 /// result (see `AuditLog::records_application`) skips the checks that read
-/// one as evidence and is judged by every other history check.
+/// one as evidence and is judged by every other history check. `handoff` is the
+/// run-wide handoff decision: such a log holds no handoff answer, so a vote it
+/// records counts as a pipelined handoff vote only when the decision of its
+/// node lets that node vote early (`block_relay::may_vote_early_for`).
 pub fn check_history<E, S, L>(
     term_length: TermLength,
+    handoff: Handoff<()>,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
-    check_fuzz_invariants_at(term_length, reporters, &[]);
+    check_fuzz_invariants_at_from(None, term_length, Some(handoff), reporters, &[]);
 }
 
 /// A finalization that a driver builds before the run and hands to every
@@ -225,7 +229,7 @@ pub fn check_with_floor<P, E, L>(
     anchor: Option<&FloorAnchor>,
 ) where
     P: Simplex,
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     P::Scheme: Scheme<Sha256Digest>,
     L: Elector<P::Scheme>,
 {
@@ -235,7 +239,7 @@ pub fn check_with_floor<P, E, L>(
         audited,
         "supplied optimistic lookahead disagrees with the audited electors"
     );
-    check_fuzz_invariants_at_from(anchor, term_length, reporters, stops);
+    check_fuzz_invariants_at_from(anchor, term_length, None, reporters, stops);
     check_basic_invariants_from::<P>(
         anchor,
         configuration,
@@ -264,10 +268,14 @@ pub fn check_recorded_vote_invariants_with_floor<E, S, L>(
     observers: &[Reporter<E, S, L, Sha256Digest>],
     anchor: Option<&FloorAnchor>,
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     let mut reporters = summaries(recorders);
     reporters.extend(observers.iter().cloned());
     check_vote_invariants_with_byzantine_from(
@@ -1197,10 +1205,14 @@ pub fn check_recorded_vote_invariants<E, S, L>(
     handoff: Handoff<()>,
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     check_vote_invariants(
         faults,
         elector,
@@ -1232,7 +1244,7 @@ pub fn check_recorded_vote_invariants_with_byzantine<E, S, L>(
     handoff: Handoff<()>,
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -1267,10 +1279,14 @@ pub fn check_recorded_vote_invariants_with_observers<E, S, L>(
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
     observers: &[Reporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     let mut reporters = summaries(recorders);
     reporters.extend(observers.iter().cloned());
     check_vote_invariants_with_byzantine(
@@ -1301,10 +1317,14 @@ pub fn check_recorded_vote_invariants_with_corrupted<E, S, L>(
     handoff: Handoff<()>,
     recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::VoteWithoutEntry) {
+        plant_vote_without_entry(recorders);
+    }
     check_vote_invariants_with_byzantine(
         byzantine,
         elector,
@@ -1663,6 +1683,109 @@ pub const HONEST_BLOCK: &str = "HONEST-BLOCK violated";
 /// The start of the failure message of [`check_engines_running`].
 pub const ENGINE_RETURNED: &str = "ENGINE-RETURNED violated";
 
+/// A fault a negative control of a runner's checks plants into the recording
+/// reporters a check is given ([`plant`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plant {
+    /// [`returned_engines`] counts the engine of its last reporter as returned.
+    EngineReturned,
+    /// [`check_no_invalid_certificates`] first has its last reporter count one
+    /// invalid certificate, as [`install_certificate_probe`] plants it.
+    InvalidCertificate,
+    /// The vote checks over recording reporters
+    /// (`check_recorded_vote_invariants` and its forms) first have their last
+    /// reporter report a notarize vote its own participant signed for a view it
+    /// never entered ([`plant_vote_without_entry`]).
+    VoteWithoutEntry,
+    /// The history checks of one log at a time ([`check_history`] and the forms
+    /// of [`check`] over recording reporters) first plant the vote of
+    /// [`Plant::VoteWithoutEntry`] in their last reporter.
+    HistoryVoteWithoutEntry,
+    /// The state-bound checks of the drivers first log, in the audit history of
+    /// their last engine, the vote of [`Plant::VoteWithoutEntry`] with another
+    /// participant as its signer: a peer vote beyond any admission bound.
+    PeerVoteBeyondAdmission,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANT: std::cell::Cell<Option<(Plant, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Removes an unspent plant of [`plant`] when dropped.
+#[cfg(test)]
+pub(crate) struct PlantGuard(());
+
+#[cfg(test)]
+impl Drop for PlantGuard {
+    fn drop(&mut self) {
+        PLANT.set(None);
+    }
+}
+
+/// Plants `fault` on this thread in the call of its check numbered `skip`,
+/// counted from 0 among the calls that follow; that call spends it. The guard
+/// removes the plant if no call spent it.
+#[cfg(test)]
+pub(crate) fn plant(fault: Plant, skip: usize) -> PlantGuard {
+    PLANT.set(Some((fault, skip)));
+    PlantGuard(())
+}
+
+/// Whether the current call of the check of `fault` spends the plant.
+#[cfg(test)]
+pub(crate) fn planted(fault: Plant) -> bool {
+    match PLANT.get() {
+        Some((armed, 0)) if armed == fault => {
+            PLANT.set(None);
+            true
+        }
+        Some((armed, skip)) if armed == fault => {
+            PLANT.set(Some((armed, skip - 1)));
+            false
+        }
+        _ => false,
+    }
+}
+
+/// A notarize vote, signed by the participant of `reporter`, for view 1,000,000 of
+/// [`commonware_consensus_fuzz_core::EPOCH`] on parent 999,999, a view no run
+/// enters.
+#[cfg(test)]
+pub(crate) fn unentered_notarize<E, S, L>(
+    reporter: &RecordingReporter<E, S, L, Sha256Digest>,
+) -> Notarize<S, Sha256Digest>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let view = 1_000_000;
+    let proposal = Proposal::new(
+        Round::new(
+            Epoch::new(commonware_consensus_fuzz_core::EPOCH),
+            View::new(view),
+        ),
+        View::new(view - 1),
+        Sha256Digest::from([0x5e; 32]),
+    );
+    Notarize::sign(reporter.scheme(), proposal).expect("an honest engine signs")
+}
+
+/// Has the last of `reporters` report [`unentered_notarize`].
+#[cfg(test)]
+fn plant_vote_without_entry<E, S, L>(reporters: &[RecordingReporter<E, S, L, Sha256Digest>])
+where
+    E: CryptoRng + Send + Sync + 'static,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let mut reporter = reporters.last().expect("a plant needs a reporter").clone();
+    let vote = unentered_notarize(&reporter);
+    reporter.report(Activity::Notarize(vote));
+}
+
 /// Invariant: honest_engines_run_to_the_end
 /// The engine of a correct participant runs until the run stops it. It returns
 /// on its own only when one of its actors stops, and nothing a correct run does
@@ -1690,6 +1813,15 @@ where
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    #[cfg(test)]
+    if planted(Plant::EngineReturned) {
+        return reporters
+            .iter()
+            .enumerate()
+            .filter(|(index, reporter)| *index + 1 == reporters.len() || reporter.engine_returned())
+            .map(|(_, reporter)| usize::from(reporter.me().expect("an honest engine signs")))
+            .collect();
+    }
     reporters
         .iter()
         .filter(|reporter| reporter.engine_returned())
@@ -2392,6 +2524,8 @@ pub fn check_no_invalid_certificates<E, S, L>(
                 .as_mut()
                 .is_some_and(|probe| probe.plant && !std::mem::replace(&mut probe.planted, true))
         });
+        #[cfg(test)]
+        let plant = planted(Plant::InvalidCertificate) || plant;
         if plant {
             plant_invalid_certificate(last);
         }
@@ -3261,7 +3395,7 @@ fn check_fuzz_invariants<E, S, L>(
     term_length: TermLength,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -3279,23 +3413,26 @@ fn check_fuzz_invariants_at<E, S, L>(
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
     stops: &[Vec<usize>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
-    check_fuzz_invariants_at_from(None, term_length, reporters, stops);
+    check_fuzz_invariants_at_from(None, term_length, None, reporters, stops);
 }
 
 /// [`check_fuzz_invariants_at`] for a run whose honest engines all started from
 /// the finalized floor `anchor` (see [`FloorAnchor`]), or from genesis when it
-/// is `None`.
+/// is `None`. `handoff` is the run-wide handoff decision, which a log that
+/// records no application result needs (see [`check_history`]); every
+/// reporter that runs without it must record application results.
 fn check_fuzz_invariants_at_from<E, S, L>(
     anchor: Option<&FloorAnchor>,
     term_length: TermLength,
+    handoff: Option<Handoff<()>>,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
     stops: &[Vec<usize>],
 ) where
-    E: CryptoRng,
+    E: CryptoRng + Send + Sync + 'static,
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
@@ -3306,6 +3443,10 @@ fn check_fuzz_invariants_at_from<E, S, L>(
     type CertifyEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, Sha256Digest), usize>>;
     type AcceptanceEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, View, Sha256Digest), usize>>;
 
+    #[cfg(test)]
+    if planted(Plant::HistoryVoteWithoutEntry) {
+        plant_vote_without_entry(reporters);
+    }
     let correct_observers: HashSet<Vec<u8>> = reporters
         .iter()
         .map(|reporter| reporter.audit().observer().as_ref().to_vec())
@@ -3333,6 +3474,10 @@ fn check_fuzz_invariants_at_from<E, S, L>(
         // An activity-only log holds no application result, so the checks that
         // read one as evidence judge only a log that records them.
         let application = audit.records_application();
+        assert!(
+            application || handoff.is_some(),
+            "a log without application results is judged with the run's handoff decision (check_history)"
+        );
         let log_stops = stops.get(reporter_index).map_or(&[][..], Vec::as_slice);
         let mut pending_stops = log_stops.iter().copied().peekable();
         // The lookahead this node's own engine runs: an engine without one
@@ -3631,11 +3776,15 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                     // consuming the answer, even if the batcher reports it later.
                     //
                     // A log without application results holds no Vote answer,
-                    // so there a vote with the shape of a handoff vote counts as
-                    // one: a term start on the immediately preceding view, held
-                    // as its own notarize vote or an observed notarization.
-                    // Under per-request answers the run's record must also
-                    // hold a Vote answer for that candidate.
+                    // so there a vote counts as a handoff vote when it has the
+                    // shape of one (a term start on the immediately preceding
+                    // view, held as its own notarize vote or an observed
+                    // notarization), the observer is the leader its elector
+                    // elects for that view, the elector pipelines a handoff
+                    // (`Mode::early`), and the observer's handoff decision lets
+                    // it vote early for that candidate
+                    // (`block_relay::may_vote_early_for`: under per-request
+                    // answers a recorded Vote answer, else its static decision).
                     let handoff_vote = match activity {
                         Activity::Notarize(vote)
                             if vote.signer() == observer_idx && application =>
@@ -3664,11 +3813,20 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                                     || observed_notarizations
                                         .iter()
                                         .any(|proposal| proposal.round == parent_round))
-                                && block_relay::per_request_vote(
-                                    &observer_bytes,
-                                    view,
-                                    &vote.proposal.payload,
-                                ) != Some(false)
+                                && handoff.is_some_and(|handoff| {
+                                    block_relay::may_vote_early_for(
+                                        handoff,
+                                        &observer_bytes,
+                                        view,
+                                        &vote.proposal.payload,
+                                    )
+                                })
+                                && <L::Elector as ElectorInstance<S>>::Mode::early().is_some_and(
+                                    |input| {
+                                        reporter.elector().elect(vote.proposal.round, input)
+                                            == observer_idx
+                                    },
+                                )
                         }
                         _ => false,
                     };
@@ -5499,7 +5657,10 @@ mod tests {
 
     use commonware_consensus::{
         simplex::{
-            elector::{Random, RandomVersion, RoundRobin},
+            elector::{
+                Dynamic, Input as ElectorInput, Random, RandomVersion, RoundRobin,
+                RoundRobinElector, Terms,
+            },
             mocks::reporter::Config as ReporterConfig,
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
             types::{
@@ -9671,20 +9832,53 @@ mod tests {
         check_audited_term_start_vote(ParentHold::OwnVote, None);
     }
 
-    /// Activity-only log (no application result) of the leader of term start
-    /// 3 under single-view terms: it notarizes the outgoing view 2 itself and
-    /// then the term-start candidate `(3, 2, 0xB)` while view 2 never
-    /// certifies, then runs the history checks.
-    fn check_activity_only_term_start_vote() {
+    /// Round robin whose built elector declares the `Dynamic` mode: it elects
+    /// the leaders round robin elects, but never names one before the
+    /// certificate that unlocks its view exists, so it never pipelines a
+    /// handoff.
+    #[derive(Clone, Default)]
+    struct DynamicRoundRobin;
+
+    #[derive(Clone)]
+    struct DynamicRoundRobinElector(RoundRobinElector<MockScheme>);
+
+    impl Elector<MockScheme> for DynamicRoundRobin {
+        type Elector = DynamicRoundRobinElector;
+
+        fn build(self, participants: &Set<Ed25519PublicKey>) -> DynamicRoundRobinElector {
+            DynamicRoundRobinElector(RoundRobin::<Sha256>::default().build(participants))
+        }
+    }
+
+    impl ElectorInstance<MockScheme> for DynamicRoundRobinElector {
+        type Mode = Dynamic;
+
+        fn terms(&self) -> Terms {
+            self.0.terms()
+        }
+
+        fn elect(&self, round: Round, _: ElectorInput<'_, MockScheme, Self>) -> Participant {
+            self.0.elect(round, ())
+        }
+    }
+
+    /// Activity-only log (no application result) of `voter` under single-view
+    /// terms: it notarizes the outgoing view 2 itself and then the term-start
+    /// candidate `(3, 2, 0xB)` while view 2 never certifies, then runs the
+    /// history checks with the run-wide decision `handoff`.
+    fn check_activity_only_term_start_vote_by<L: Elector<MockScheme>>(
+        elector: L,
+        voter: usize,
+        handoff: Handoff<()>,
+    ) {
         let (participants, schemes) = vote_fixture();
-        let leader = leader_index(&participants, RoundRobin::default(), 3);
-        let mut reporter = ActivityRecorder::<TestRng, MockScheme, RoundRobin, Sha256Digest>::new(
+        let mut reporter = ActivityRecorder::<TestRng, MockScheme, L, Sha256Digest>::new(
             test_rng(),
-            participants[leader].clone(),
+            participants[voter].clone(),
             ReporterConfig {
                 participants: Set::try_from(participants.to_vec()).expect("unique keys"),
-                scheme: schemes[leader].clone(),
-                elector: RoundRobin::default(),
+                scheme: schemes[voter].clone(),
+                elector,
             },
         )
         .recording()
@@ -9694,33 +9888,108 @@ mod tests {
             &schemes, 1, 0, 0xC,
         )));
         reporter.report(Activity::Notarize(
-            Notarize::sign(&schemes[leader], proposal(2, 1, 0xA)).unwrap(),
+            Notarize::sign(&schemes[voter], proposal(2, 1, 0xA)).unwrap(),
         ));
         reporter.report(Activity::Notarize(
-            Notarize::sign(&schemes[leader], proposal(3, 2, 0xB)).unwrap(),
+            Notarize::sign(&schemes[voter], proposal(3, 2, 0xB)).unwrap(),
         ));
-        check_history(TermLength::ONE, std::slice::from_ref(&reporter));
+        check_history(TermLength::ONE, handoff, std::slice::from_ref(&reporter));
+    }
+
+    /// [`check_activity_only_term_start_vote_by`] for the round-robin leader of
+    /// view 3.
+    fn check_activity_only_term_start_vote(handoff: Handoff<()>) {
+        let (participants, _) = vote_fixture();
+        let leader = leader_index(&participants, RoundRobin::default(), 3);
+        check_activity_only_term_start_vote_by(RoundRobin::<Sha256>::default(), leader, handoff);
     }
 
     #[test]
-    fn activity_only_handoff_shaped_vote_passes() {
-        check_activity_only_term_start_vote();
+    fn activity_only_leader_handoff_vote_passes() {
+        check_activity_only_term_start_vote(Handoff::Vote(()));
     }
 
+    /// A planted control: the run's leaders wait for the parent, so the
+    /// leader's handoff-shaped vote needs entry evidence.
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 3")]
+    fn activity_only_handoff_shaped_vote_without_an_early_handoff_is_rejected() {
+        check_activity_only_term_start_vote(Handoff::Wait);
+    }
+
+    /// A planted control: a staged handoff withholds the leader's vote until
+    /// the parent certifies.
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 3")]
+    fn activity_only_handoff_shaped_vote_under_a_staged_handoff_is_rejected() {
+        check_activity_only_term_start_vote(Handoff::Stage(()));
+    }
+
+    /// A planted control: the voter is not the leader of view 3, so its
+    /// handoff-shaped vote needs entry evidence under an early handoff too.
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 3")]
+    fn activity_only_handoff_shaped_vote_of_a_non_leader_is_rejected() {
+        let (participants, _) = vote_fixture();
+        let leader = leader_index(&participants, RoundRobin::default(), 3);
+        let voter = (leader + 1) % participants.len();
+        check_activity_only_term_start_vote_by(
+            RoundRobin::<Sha256>::default(),
+            voter,
+            Handoff::Vote(()),
+        );
+    }
+
+    /// A planted control: the leader of view 3 under an elector that never
+    /// pipelines a handoff (`Mode::early` is `None`) needs entry evidence
+    /// under an early handoff too.
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 3")]
+    fn activity_only_handoff_shaped_vote_under_an_elector_without_early_handoff_is_rejected() {
+        let (participants, _) = vote_fixture();
+        let leader = leader_index(&participants, RoundRobin::default(), 3);
+        check_activity_only_term_start_vote_by(DynamicRoundRobin, leader, Handoff::Vote(()));
+    }
+
+    /// Per-request answers decide over the static decision: a recorded `Vote`
+    /// answer for this candidate exempts the vote under a run-wide `Wait`.
     #[test]
     fn activity_only_per_request_handoff_vote_for_its_candidate_passes() {
         let _record = leader_voted_for(0xB);
-        check_activity_only_term_start_vote();
+        check_activity_only_term_start_vote(Handoff::Wait);
     }
 
     /// A planted control: under per-request answers the record holds the
     /// leader's `Vote` answer for another candidate at view 3 only, so its
-    /// handoff-shaped vote for this one needs entry evidence.
+    /// handoff-shaped vote for this one needs entry evidence, whatever the
+    /// run-wide decision.
     #[test]
     #[should_panic(expected = "local notarize without entry evidence for view 3")]
     fn activity_only_per_request_handoff_vote_for_a_replaced_candidate_is_rejected() {
         let _record = leader_voted_for(0xC);
-        check_activity_only_term_start_vote();
+        check_activity_only_term_start_vote(Handoff::Vote(()));
+    }
+
+    /// A log without application results judged without the run's handoff
+    /// decision is a harness error.
+    #[test]
+    #[should_panic(
+        expected = "a log without application results is judged with the run's handoff decision"
+    )]
+    fn an_activity_only_log_without_a_handoff_decision_panics() {
+        let (participants, schemes) = vote_fixture();
+        let reporter = ActivityRecorder::<TestRng, MockScheme, RoundRobin, Sha256Digest>::new(
+            test_rng(),
+            participants[0].clone(),
+            ReporterConfig {
+                participants: Set::try_from(participants.to_vec()).expect("unique keys"),
+                scheme: schemes[0].clone(),
+                elector: RoundRobin::default(),
+            },
+        )
+        .recording()
+        .clone();
+        check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
     }
 
     #[test]
@@ -12191,6 +12460,7 @@ mod tests {
         check_fuzz_invariants_at_from(
             Some(&floor_anchor()),
             FLOOR_TERM,
+            None,
             &anchored_audit_reporters(),
             &[],
         );
@@ -12199,7 +12469,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "finalization certificate lacks quorum certification backing")]
     fn the_anchor_finalization_without_the_anchor_needs_backing() {
-        check_fuzz_invariants_at_from(None, FLOOR_TERM, &anchored_audit_reporters(), &[]);
+        check_fuzz_invariants_at_from(None, FLOOR_TERM, None, &anchored_audit_reporters(), &[]);
     }
 
     /// A recording reporter of participant 1 that retains the anchor's

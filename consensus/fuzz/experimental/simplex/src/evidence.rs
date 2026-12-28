@@ -1909,7 +1909,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
             base.handoff,
             &recordings,
         );
-        invariants::check_history(base.term_length, &recordings);
+        invariants::check_history(base.term_length, base.handoff, &recordings);
         invariants::check::<P>(
             config,
             base.term_length,

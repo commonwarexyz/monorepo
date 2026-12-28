@@ -92,6 +92,21 @@ pub fn arm_stall_timeout(tape: &[u8], certification_timeout: Duration) -> StallG
     StallGuard(())
 }
 
+/// Gives the round-robin electors built on this thread, until the returned guard
+/// drops, the stall timeout `stall` for their stable terms, in place of a draw
+/// ([`arm_stall_timeout`]): for a directed run that needs one value.
+///
+/// # Panics
+///
+/// Panics unless `stall` is in [`STALL_TIMEOUT_MS`] and above
+/// `certification_timeout`.
+pub fn force_stall_timeout(stall: Duration, certification_timeout: Duration) -> StallGuard {
+    assert!(STALL_TIMEOUT_MS.contains(&u64::try_from(stall.as_millis()).expect("below 12 s")));
+    assert!(stall > certification_timeout);
+    STALL_TIMEOUT.set(Some(stall));
+    StallGuard(())
+}
+
 /// The stall timeout the round-robin electors built on this thread give their
 /// stable terms: the armed one ([`arm_stall_timeout`]), else
 /// [`DEFAULT_STALL_TIMEOUT`].
@@ -728,6 +743,12 @@ mod tests {
             assert!(stall_timeout() > longest && stall_timeout() <= DEFAULT_STALL_TIMEOUT);
         }
         assert!(drawn.len() > 1);
+        assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
+        let shortest = Duration::from_millis(*STALL_TIMEOUT_MS.start());
+        {
+            let _guard = force_stall_timeout(shortest, default);
+            assert_eq!(stall_timeout(), shortest);
+        }
         assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
     }
 
