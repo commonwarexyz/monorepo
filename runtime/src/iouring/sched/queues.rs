@@ -5,10 +5,10 @@
 //! store the mirror under the queue's lock. After a successful push, the
 //! [pool](super::pool) calls
 //! [`Idle::notify_global`](super::idle::Idle::notify_global), or
-//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair of
-//! spawns, which fences before looking for a published worker to wake. The
-//! pool discards what a closed queue refuses or a close takes. See the pool's
-//! Global queue section for the protocol.
+//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair,
+//! which fences before looking for a published worker to wake. The pool
+//! discards what a closed queue refuses or a close takes. See the pool's Global
+//! queue section for the protocol.
 //!
 //! [`Queues`] holds the global queue with the shared end of every worker's run
 //! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
@@ -143,11 +143,11 @@ impl Global {
         Ok(())
     }
 
-    /// Append two new tasks' first runnables, oldest first, as [`Self::push`]
-    /// does. If the queue was empty, takes return them one at a time, so a
-    /// worker that takes the first does not queue the second behind it, and
-    /// two workers can start them. Behind other runnables they join the queue
-    /// as any push does.
+    /// Append a spawn's runnable, `second`, behind the lone runnable it took
+    /// back from its worker's run queue, `first`, as [`Self::push`] does. If
+    /// the queue was empty, takes return them one at a time, so a worker that
+    /// takes the first does not queue the second behind it, and two workers can
+    /// run them. Behind other runnables they join the queue as any push does.
     pub fn push_pair(&self, first: Runnable, second: Runnable) -> Result<(), [Runnable; 2]> {
         let mut queue = self.lock();
         if !queue.open {

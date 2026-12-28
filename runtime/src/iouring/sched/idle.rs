@@ -56,7 +56,7 @@
 //!
 //! A push into the global queue fences and claims the lowest published worker,
 //! even while another worker searches, so a burst of spawns wakes a worker per
-//! push while idle bits remain. A pair of spawns claims up to two workers
+//! push while idle bits remain. A pair pushed together claims up to two workers
 //! behind one fence ([`Idle::notify_global_n`]). A local push kicks when it
 //! leaves [`KICK`] or more runnables, or when a task or root poll queues a
 //! wake. A kick tries to wake a worker only while the search count is zero.

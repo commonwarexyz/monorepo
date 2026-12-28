@@ -108,10 +108,10 @@
 //! share is one runnable more than an even split between the workers, within
 //! the cap above, and that cap also bounds a take's work under the lock to half
 //! a run queue and one runnable more. A take moves only one runnable of a pair
-//! of spawns pushed into the empty queue (see [Placement](#placement)). The
-//! mirror is stored only under the lock, so its stores follow the queue's own
-//! order. A take stores it after its pushes into the run queue, so a worker
-//! that reads the length a take left also sees the runnables it moved.
+//! pushed into the empty queue (see [Placement](#placement)). The mirror is
+//! stored only under the lock, so its stores follow the queue's own order. A
+//! take stores it after its pushes into the run queue, so a worker that reads
+//! the length a take left also sees the runnables it moved.
 //!
 //! ```text
 //! push   lock, refuse if closed, append, store the length, unlock, fence,
@@ -402,10 +402,12 @@ impl Pool {
         self.inject_batch(iter::once(runnable));
     }
 
-    /// Queue two new tasks' first runnables, oldest first, for any worker under
-    /// one lock and wake up to two parked workers, or discard them once the
-    /// queue has closed. Takes return them one at a time if the queue was
-    /// empty (see [`Global::push_pair`]).
+    /// Queue a pair of runnables, `first` ahead of `second`, for any worker
+    /// under one lock and wake up to two parked workers, or discard them once
+    /// the queue has closed. Takes return them one at a time if the queue was
+    /// empty (see [`Global::push_pair`]). `second` is a new task's first
+    /// runnable, and `first` is the lone marked one its spawn took back,
+    /// normally the poll's first spawn (see [`Self::place`]).
     ///
     /// [`Global::push_pair`]: super::queues::Global::push_pair
     pub fn inject_pair(&self, first: Runnable, second: Runnable) {
@@ -494,8 +496,8 @@ impl Pool {
             // The mirror is only a hint. Takes return a pair one runnable at a
             // time only if its push still finds the global queue empty. The pop
             // finds a lone marked runnable, normally the poll's first spawn,
-            // unless a thief took it or a wake queued another beside it, and
-            // then this spawn goes alone.
+            // but possibly a wake, such as one queued after a thief took that
+            // spawn. Without one, this spawn goes alone.
             Spawn::Later if !self.has_global() => match ready.pop_lone_marked() {
                 Some(first) => Placed::GlobalPair(first, runnable),
                 None => Placed::Global(runnable),

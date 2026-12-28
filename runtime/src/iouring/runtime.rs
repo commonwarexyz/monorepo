@@ -115,11 +115,12 @@
 //! or when nothing else is queued there and it is the first spawn of the poll
 //! running there, or a spawn outside any poll. While the pool's global queue
 //! looks empty, a later spawn of a poll, normally the second, takes back a
-//! spawn still queued alone, normally the first, and pushes both into that
-//! queue as a pair, which wakes up to two parked workers. Takes return the pair
-//! one task at a time if its push still found the queue empty. Every other
-//! spawn, including one from a busy pool worker, goes to the global queue
-//! alone, which wakes a parked worker.
+//! marked task still queued alone, normally the first, and pushes both into
+//! that queue as a pair, which wakes up to two parked workers. A lone spawn is
+//! marked, and so is a task that a poll woke. Takes return the pair one task at
+//! a time if its push still found the queue empty. Every other spawn, including
+//! one from a busy pool worker, goes to the global queue alone, which wakes a
+//! parked worker.
 //!
 //! A wake queues the task in the run queue of the pool worker that wakes it. A
 //! wake from outside the pool or on a closing worker pushes it into the global
@@ -141,7 +142,7 @@
 //! ordinary spawn:
 //!   check Tasks --> factory --> Task::register
 //!     +-- pool worker alone, or quiet on its poll's first spawn --> run queue
-//!     +-- later spawn of a poll, a spawn still queued alone, and the
+//!     +-- later spawn of a poll, a marked task still queued alone, and the
 //!     |     global queue looks empty --> both, as a pair --> global queue
 //!     `-- otherwise --> global queue --> any pool worker
 //!                                          +-- first: poll
@@ -1953,7 +1954,8 @@ impl Worker {
                 // A local wake during this poll sets root_ready again, and a
                 // foreign wake queues a message that sets it when applied.
                 // Pending must not clear a wake caused by the root itself. The
-                // poll's record tracks the root's spawns, as a task's does.
+                // poll's record classifies the root's spawns and its wakes of
+                // tasks for placement, as a task's does.
                 if let Poll::Ready(output) = with_root_poll(|| root.as_mut().poll(&mut cx)) {
                     return Some(output);
                 }
