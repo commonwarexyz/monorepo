@@ -466,6 +466,31 @@ mod tests {
         );
     }
 
+    /// A flip plan at the first restart whose flip the seam draws from the
+    /// victim's voter journal, one section of which it makes longer than a
+    /// page: the replay after the flip passes the judge, and the run passes
+    /// and repeats.
+    #[test]
+    fn a_flip_in_the_voter_journal_passes_and_repeats() {
+        let _journal = seams::flip_journal();
+        let run = || planned(input(DatabaseKind::Any, 3, 1, 2, 5), storage(6, 0, 0));
+        assert_eq!(run(), run());
+    }
+
+    /// The control of the judged flip on the same run: when the read before
+    /// the flip holds a record of a section the flip did not change, which the
+    /// replay after it lacks, the run fails.
+    #[test]
+    fn a_lost_record_of_an_unflipped_journal_section_fails_the_run() {
+        let _journal = seams::flip_journal();
+        planted_failure(
+            input(DatabaseKind::Any, 3, 1, 2, 5),
+            storage(6, 0, 0),
+            seams::Plant::FlipLosesUnflippedRecord,
+            storage_io::FLIP_DIVERGED,
+        );
+    }
+
     /// A flip plan at the last of three restarts of a multi-height unpruned
     /// run, on the `any` and `current` backends: each run measures what it
     /// checks.

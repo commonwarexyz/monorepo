@@ -588,10 +588,19 @@ impl Faults {
             Flipped::Marshal
         };
         let mut outcome = String::from("unread");
-        if let Some(held) = before.get(&partition) {
+        if let Some(held) = before.get_mut(&partition) {
             let section = flip
                 .journal_section()
                 .expect("a voter journal blob is named by its section");
+            #[cfg(test)]
+            if seams::take(seams::Plant::FlipLosesUnflippedRecord) {
+                let later = held
+                    .iter()
+                    .map(|(held_section, _, _)| *held_section)
+                    .fold(section, u64::max)
+                    + 1;
+                held.push((later, 0, Vec::new()));
+            }
             let replay = read(&partition, 2)
                 .await
                 .expect("the journal was read before");
@@ -1014,9 +1023,19 @@ fn note(line: String) {
 #[cfg(test)]
 pub(crate) mod seams {
     use super::*;
-    use commonware_consensus::types::Height;
-    use commonware_runtime::Metrics as _;
-    use commonware_utils::channel::oneshot;
+    use commonware_codec::Read;
+    use commonware_consensus::{
+        simplex::types::Artifact,
+        types::{Epoch, Height, Round, View},
+    };
+    use commonware_consensus_fuzz_core::{PAGE_CACHE_SIZE, PAGE_SIZE};
+    use commonware_cryptography::{
+        Digest,
+        certificate::{Attester as CertificateScheme, ScopeCfg},
+    };
+    use commonware_runtime::{Metrics as _, ReadOptions, buffer::paged::CacheRef};
+    use commonware_storage::journal::segmented::variable::{Config as JournalConfig, Journal};
+    use commonware_utils::{NZUsize, channel::oneshot};
     use std::cell::RefCell;
 
     /// A fault planted into a run with a plan.
@@ -1047,10 +1066,17 @@ pub(crate) mod seams {
         /// A failure delivered to the restarted victim a quarter window after
         /// it started stops only a task outside the victim.
         CarriedPanic,
-        /// The flip draws its blob from the voter journals only.
+        /// The flip draws its blob from the voter journals only, and
+        /// [`pad_journal`] first appends a section of more than one page to
+        /// the victim's journal.
         FlipJournal,
         /// The flip draws its blob from the Marshal partitions only.
         FlipMarshal,
+        /// At a flip in a voter journal, the read before the flip holds one
+        /// more record, in a section after every section it held and the
+        /// flipped one, so the replay after the flip lacks a record of a
+        /// section the flip did not change.
+        FlipLosesUnflippedRecord,
         /// The I/O error plan's one failure fails a sync whose handle is
         /// dropped unawaited.
         DroppedSync,
@@ -1202,6 +1228,71 @@ pub(crate) mod seams {
             let found = plants.iter().position(|planted| *planted == plant);
             found.map(|at| plants.remove(at)).is_some()
         })
+    }
+
+    /// Whether `plant` is planted, without taking it.
+    fn planted(plant: Plant) -> bool {
+        PLANTS.with(|plants| plants.borrow().contains(&plant))
+    }
+
+    /// The certification records [`pad_journal`] appends: a few bytes each,
+    /// together more than two pages.
+    const PADDED_RECORDS: u64 = 512;
+
+    /// Appends, when [`Plant::FlipJournal`] is planted into the bit flip plan
+    /// of `faults`, one section of [`PADDED_RECORDS`] certification records
+    /// after every section of the voter journal in `partition`, whose
+    /// artifacts carry certificates of `scheme` and payloads of type `D`. The
+    /// flip that plant draws from the voter journals then finds a blob of more
+    /// than one page however little the run wrote. Call it once the victim's
+    /// tasks were aborted and the journal was read, before [`Faults::flip`].
+    pub(crate) async fn pad_journal<S, D>(
+        faults: &Faults,
+        context: &deterministic::Context,
+        scheme: &S,
+        partition: &str,
+    ) where
+        S: CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+        D: Digest,
+    {
+        if faults.plan.mode != StorageIoMode::Bitflip || !planted(Plant::FlipJournal) {
+            return;
+        }
+        let mut recovery = Journal::<_, Artifact<S, D>>::init(
+            context.child("pad_journal"),
+            JournalConfig {
+                partition: partition.to_string(),
+                compression: None,
+                codec_config: scheme.certificate_codec_config(),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("unable to open the voter journal {partition}: {error:?}"));
+        while let Some(item) = recovery.next().await {
+            item.unwrap_or_else(|error| {
+                panic!("unable to replay the voter journal {partition}: {error:?}")
+            });
+        }
+        let mut journal = recovery
+            .finish()
+            .unwrap_or_else(|error| panic!("unable to recover {partition}: {error:?}"));
+        let section = journal.newest_section().map_or(0, |newest| newest + 1);
+        for view in 0..PADDED_RECORDS {
+            let round = Round::new(Epoch::zero(), View::new(view));
+            journal = journal
+                .append(section, &Artifact::Certification(round, true))
+                .await
+                .unwrap_or_else(|error| panic!("unable to append to {partition}: {error:?}"))
+                .0;
+        }
+        journal
+            .sync_all()
+            .await
+            .unwrap_or_else(|error| panic!("unable to sync {partition}: {error:?}"));
     }
 
     /// Closes the gate of the next acknowledger that starts, whose finalization
