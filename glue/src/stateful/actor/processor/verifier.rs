@@ -343,7 +343,8 @@ where
             result = execution.fork_batches(&parent) => result?,
         };
 
-        // Record fatal errors before dropping the application call.
+        // Keep the application clone outside the watched call. Its destructor
+        // can block, so the actor must learn of failures before cleanup.
         let mut call = context.child("application").spawn(move |task| {
             let mut app = app;
             let context = (task.with_attribute("round", round), consensus_context);
@@ -354,16 +355,20 @@ where
                     }
                     result
                 };
-                if handoff {
-                    let call = pin!(app.prepare(context, ancestry, batches, input));
-                    record(call.await)
-                } else {
-                    let call = pin!(app.propose(context, ancestry, batches, input));
-                    record(
-                        call.await
-                            .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
-                    )
-                }
+                build_failure
+                    .watch(async {
+                        if handoff {
+                            let call = pin!(app.prepare(context, ancestry, batches, input));
+                            record(call.await)
+                        } else {
+                            let call = pin!(app.propose(context, ancestry, batches, input));
+                            record(
+                                call.await
+                                    .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
+                            )
+                        }
+                    })
+                    .await
             }
             .in_current_span()
         });

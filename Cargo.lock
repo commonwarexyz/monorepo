@@ -2503,6 +2503,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-invariants",
  "commonware-macros",
  "commonware-p2p",
  "commonware-parallel",

@@ -471,6 +471,28 @@ pub(super) struct BuildFailure {
 }
 
 impl BuildFailure {
+    /// Wake the actor before unwinding can block on the application clone's destructor.
+    async fn watch<F: Future>(&self, call: F) -> F::Output {
+        struct FailedPoll<'a>(&'a BuildFailure);
+
+        impl Drop for FailedPoll<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .record("application panicked while building a proposal".into());
+            }
+        }
+
+        let mut call = pin!(call);
+        poll_fn(|cx| {
+            // Disarm on Pending too. Cancellation between polls is ordinary.
+            let failed = FailedPoll(self);
+            let poll = call.as_mut().poll(cx);
+            std::mem::forget(failed);
+            poll
+        })
+        .await
+    }
+
     fn record(&self, message: String) {
         if self.message.set(message).is_ok() {
             self.ready.notify_one();

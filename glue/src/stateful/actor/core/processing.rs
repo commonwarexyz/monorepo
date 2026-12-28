@@ -3129,6 +3129,20 @@ mod tests {
     #[case::durable(BuildRace::Durable)]
     #[case::next_block(BuildRace::NextBlock)]
     fn build_failure_during_clone_cleanup(#[case] race: BuildRace) {
+        check_build_failure(race, false);
+    }
+
+    /// Even a panic must stop processing before the runtime can abort the failed task.
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn build_panic_during_clone_cleanup() {
+        commonware_invariants::assert_aborts("proposal", "actor stopped before cleanup", || {
+            check_build_failure(BuildRace::NextBlock, true);
+        });
+    }
+
+    fn check_build_failure(race: BuildRace, panics: bool) {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             // Hold the build until the actor reaches the selected wait, then hold its cleanup.
             let (building, running) = oneshot::channel();
@@ -3142,6 +3156,9 @@ mod tests {
                     let (building, wait) = build.lock().take().unwrap();
                     building.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(30)).unwrap();
+                    if panics {
+                        panic!("injected application panic");
+                    }
                     Err(ExecutionError::Fatal("failure before cleanup".into()))
                 })
                 .with_build_cleanup(move || {
@@ -3204,18 +3221,25 @@ mod tests {
             if matches!(race, BuildRace::Idle) {
                 entered.await.unwrap();
             }
-            release.send(()).expect("worker must still be in cleanup");
 
             // Neither the pending acknowledgement nor a new apply may pass the failure.
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
             let result = result.expect("actor must stop before acknowledging another block");
             assert!(receipt.await.is_err());
-            assert!(proposal.await.is_none());
             let error = result.expect_err("actor must surface the application failure");
             let message = error
                 .downcast_ref::<String>()
                 .expect("build failure must carry a message");
-            assert!(message.contains("failure before cleanup"), "{message}");
+            if panics {
+                assert!(message.contains("application panicked"), "{message}");
+                // The child can abort as soon as we release cleanup. Only this
+                // marker proves the actor stopped with the receipt cancelled.
+                eprintln!("actor stopped before cleanup");
+            } else {
+                assert!(message.contains("failure before cleanup"), "{message}");
+            }
+            release.send(()).expect("worker must still be in cleanup");
+            assert!(proposal.await.is_none());
         });
     }
 
