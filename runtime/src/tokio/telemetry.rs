@@ -154,6 +154,7 @@ async fn metrics_response(Extension(ctx): Extension<Arc<Context>>) -> Response<B
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::{
         Runner as _,
         telemetry::metrics::{EncodeMetric, MetricEncoder, MetricType},
@@ -195,9 +196,11 @@ mod tests {
         assert_eq!(events.load(Ordering::Relaxed), 6);
     }
 
+    #[cfg(unix)]
     #[derive(Debug)]
     struct FailedMetric;
 
+    #[cfg(unix)]
     impl EncodeMetric for FailedMetric {
         fn encode(&self, _: MetricEncoder<'_>) -> std::fmt::Result {
             panic!("metric encoder failed");
@@ -208,10 +211,11 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn metric_panic_aborts_in_axum_task() {
-        guard::tests::assert_aborts("metrics", "metric encoder failed", || {
+        commonware_invariants::assert_aborts("metrics", "metric encoder failed", || {
             Runner::default().start(|ctx| async move {
                 let _metric = ctx.register("failed", "Panicking metric", FailedMetric);
                 // Match Axum's untracked connection task.

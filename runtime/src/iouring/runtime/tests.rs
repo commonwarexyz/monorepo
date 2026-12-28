@@ -19,12 +19,12 @@ use super::{
     },
     *,
 };
-pub(super) use crate::utils::guard::tests::assert_aborts;
 use crate::{
     Blob as _, IoBufMut, IoBufsMut, Listener as _, Metrics as _, Network as _, ReadOptions,
     Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _, Stream as _,
     WriteOptions, utils::reschedule,
 };
+pub(super) use commonware_invariants::assert_aborts;
 use commonware_parallel::Strategy as _;
 use commonware_utils::{NZDuration, NZUsize, channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{

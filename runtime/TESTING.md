@@ -101,8 +101,9 @@ process. With plain `cargo test`, an abort ends the entire test binary and can
 lose captured diagnostics. Use `cargo test -- --nocapture` to see the message.
 
 Use a subprocess only when the test needs to observe process termination.
-Runtime tests use the private `assert_aborts` helper in
-`src/utils/guard/tests.rs` to check for `SIGABRT` and a diagnostic.
+On Unix, use `commonware_invariants::assert_aborts` to check for `SIGABRT` and
+the expected diagnostic. Give each case a distinct name, and skip subprocess
+tests under Miri.
 
 To inspect an application failure in an unwind build, catch it inside the
 task and return a `Result`. Awaiting a task handle cannot catch its panic.

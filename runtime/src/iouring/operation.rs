@@ -736,7 +736,7 @@ pub mod tests {
     fn test_observer_wake_and_drop_panics_abort() {
         for callback in [Reentrant::WAKE, Reentrant::DROP] {
             let marker = format!("waker callback panic {callback}");
-            crate::utils::guard::tests::assert_aborts(&marker, &marker, || {
+            commonware_invariants::assert_aborts(&marker, &marker, || {
                 let callbacks = Arc::new(Reentrant::default());
                 let (fd, _peer) = socket();
 
@@ -950,7 +950,7 @@ pub mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_queued_forward_wake_panic_aborts() {
         let marker = format!("waker callback panic {}", Reentrant::WAKE);
-        crate::utils::guard::tests::assert_aborts("forward", &marker, || {
+        commonware_invariants::assert_aborts("forward", &marker, || {
             let callbacks = Arc::new(Reentrant::default());
 
             // Keep the operation and its peer past cleanup, so the receiver is

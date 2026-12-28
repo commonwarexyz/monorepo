@@ -111,76 +111,21 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(job(f))
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) mod tests {
-    use crate::{Execution, Runner, Spawner, Supervisor as _, deterministic, reschedule, tokio};
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::{
+        Clock, Execution, Runner, Spawner, Supervisor as _, deterministic, reschedule, tokio,
+    };
+    use commonware_invariants::assert_aborts;
     use commonware_utils::channel::oneshot;
     use futures::FutureExt as _;
     use std::{
-        env,
         future::{Ready, pending, poll_fn},
-        io::Read as _,
-        os::unix::process::ExitStatusExt as _,
         panic::{AssertUnwindSafe, catch_unwind},
-        process::{Command, Stdio},
         task::Poll,
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
-
-    /// Run one case of the current test in a child process. The child must abort
-    /// with the expected diagnostic. Use a distinct name for each case in a test.
-    pub(crate) fn assert_aborts(case: &str, marker: &str, run: impl FnOnce()) {
-        const CASE: &str = "COMMONWARE_ABORT_CASE";
-        if let Ok(selected) = env::var(CASE) {
-            if selected == case {
-                run();
-                std::process::exit(1);
-            }
-            return;
-        }
-
-        // These children abort by design. Suppress core files in the child only.
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", r#"ulimit -c 0 && exec "$@""#, "abort-test"])
-            .arg(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                thread::current().name().unwrap(),
-                "--nocapture",
-                "--include-ignored",
-            ])
-            .env(CASE, case)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipe = child.stderr.take().unwrap();
-        let reader = thread::spawn(move || {
-            let mut output = Vec::new();
-            pipe.read_to_end(&mut output).unwrap();
-            output
-        });
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let status = loop {
-            // A descendant can keep stderr open after the child exits.
-            if reader.is_finished()
-                && let Some(status) = child.try_wait().unwrap()
-            {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{case} timed out");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        let output = reader.join().unwrap();
-        let stderr = String::from_utf8_lossy(&output);
-        assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}: {stderr}");
-        assert!(stderr.contains(marker), "{case}: {stderr}");
-    }
 
     // A task poll must abort before an owning await drops the failed future.
     // Exit with a distinct status in place of a destructor that could block.
@@ -272,7 +217,7 @@ pub(crate) mod tests {
 
     fn panics<R: Runner + Default>()
     where
-        R::Context: Spawner,
+        R::Context: Spawner + Clock,
     {
         assert_aborts("root_factory", "escaped root factory", || {
             R::default().start(|_| -> Ready<()> { panic!("escaped root factory") });
@@ -296,8 +241,11 @@ pub(crate) mod tests {
             let run = |case: &str, marker: &str, f: fn(R::Context)| {
                 assert_aborts(&format!("{execution:?}-{case}"), marker, || {
                     R::default().start(|context| async move {
+                        // A later deterministic stall must not count as the expected abort.
+                        let deadline = context.sleep(Duration::from_secs(30));
                         f(placed(context, execution));
-                        pending::<()>().await;
+                        deadline.await;
+                        std::process::exit(86);
                     });
                 });
             };
@@ -335,7 +283,7 @@ pub(crate) mod tests {
                     "escaped destructor panic",
                     || {
                         R::default().start(|context| async move {
-                            let child = placed(context, execution);
+                            let child = placed(context.child("task"), execution);
                             let (started, live) = oneshot::channel();
                             let (release, wait) = oneshot::channel();
                             let job = child.spawn(move |_| async move {
@@ -349,7 +297,8 @@ pub(crate) mod tests {
                                 "output" => {
                                     drop(job);
                                     release.send(()).unwrap();
-                                    pending::<()>().await;
+                                    context.sleep(Duration::from_secs(30)).await;
+                                    std::process::exit(86);
                                 }
                                 "cancel" => {
                                     job.abort();
@@ -397,25 +346,6 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[should_panic(expected = "wrong marker")]
-    fn rejects_wrong_message() {
-        assert_aborts("wrong marker", "expected text", || {
-            eprintln!("other text");
-            std::process::abort();
-        });
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    #[should_panic(expected = "ordinary panic")]
-    fn rejects_unwind() {
-        assert_aborts("ordinary panic", "panic message", || {
-            panic!("panic message")
-        });
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
     fn tokio_panics() {
         panics::<tokio::Runner>();
     }
@@ -425,6 +355,11 @@ pub(crate) mod tests {
     #[cfg_attr(miri, ignore)]
     fn iouring_panics() {
         panics::<crate::iouring::Runner>();
+        assert_aborts("iouring_queued", "escaped destructor panic", || {
+            queued_drop(crate::iouring::Runner::new(
+                crate::iouring::Config::new().with_max_blocking_threads(std::num::NonZeroU32::MIN),
+            ));
+        });
     }
 
     #[test]
@@ -455,6 +390,10 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn world_aborts_outside_user_polls() {
+        assert_aborts("controller", "escaped controller factory", || {
+            deterministic::Runner::default()
+                .test(|_| -> Ready<()> { panic!("escaped controller factory") });
+        });
         assert_aborts("factory", "escaped child factory", || {
             deterministic::Runner::default().test(|ctx| async move {
                 drop(
@@ -467,6 +406,19 @@ pub(crate) mod tests {
             deterministic::Runner::default().test(|ctx| async move {
                 drop(ctx.child("worker").spawn(|_| async { FailOnDrop }));
                 pending::<()>().await;
+            });
+        });
+        assert_aborts("cancel", "escaped destructor panic", || {
+            deterministic::Runner::default().test(|ctx| async move {
+                let (started, live) = oneshot::channel();
+                let job = ctx.child("worker").spawn(move |_| async move {
+                    let _guard = FailOnDrop;
+                    started.send(()).unwrap();
+                    pending::<()>().await;
+                });
+                live.await.unwrap();
+                job.abort();
+                let _ = job.await;
             });
         });
         assert_aborts("shutdown", "escaped destructor panic", || {
@@ -504,12 +456,6 @@ pub(crate) mod tests {
         assert_aborts("tokio_queued", "escaped destructor panic", || {
             queued_drop(tokio::Runner::new(
                 tokio::Config::new().with_max_blocking_threads(std::num::NonZeroUsize::MIN),
-            ));
-        });
-        #[cfg(target_os = "linux")]
-        assert_aborts("iouring_queued", "escaped destructor panic", || {
-            queued_drop(crate::iouring::Runner::new(
-                crate::iouring::Config::new().with_max_blocking_threads(std::num::NonZeroU32::MIN),
             ));
         });
         assert_aborts("deterministic_queued", "escaped destructor panic", || {

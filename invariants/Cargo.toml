@@ -22,6 +22,9 @@ rand = { workspace = true, features = ["sys_rng"] }
 rand_chacha.workspace = true
 rand_core.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
 rstest.workspace = true

@@ -1547,16 +1547,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn thread_start_hook_panic_aborts() {
-        guard::tests::assert_aborts("thread_start", "thread start failed", || {
+        commonware_invariants::assert_aborts("thread_start", "thread start failed", || {
             let config = Config::new().with_thread_start_hook(|| panic!("thread start failed"));
             Runner::new(config).start(|_| std::future::pending::<()>());
         });
 
         // A failed hook must abort before unwinding can destroy the unpolled task.
-        guard::tests::assert_aborts("dedicated_start", "dedicated start failed", || {
+        commonware_invariants::assert_aborts("dedicated_start", "dedicated start failed", || {
             struct ExitOnDrop;
             impl Drop for ExitOnDrop {
                 fn drop(&mut self) {

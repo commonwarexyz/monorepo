@@ -2540,6 +2540,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn write_worker_panic_aborts() {
@@ -2555,7 +2556,7 @@ mod tests {
             }
         }
 
-        crate::utils::guard::tests::assert_aborts("write", "buffer owner dropped", || {
+        commonware_invariants::assert_aborts("write", "buffer owner dropped", || {
             // Run directly on Tokio. Only the blocking job can protect this panic.
             tokio::runtime::Builder::new_current_thread()
                 .build()

@@ -1012,7 +1012,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn abandoned_storage_job_panic_aborts() {
-        guard::tests::assert_aborts("storage", "filesystem job failed", || {
+        commonware_invariants::assert_aborts("storage", "filesystem job failed", || {
             let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
             let release = block_on(pool.pause());
 

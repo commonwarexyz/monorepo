@@ -1184,10 +1184,11 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn queued_directory_panic_aborts_without_a_caller() {
-        guard::tests::assert_aborts("directory", "directory job failed", || {
+        commonware_invariants::assert_aborts("directory", "directory job failed", || {
             Runner::default().start(|_| async {
                 let directory = env::temp_dir().join(format!("queued_panic_{}", random_suffix()));
                 let storage = Storage::new(Config::new(directory, Layout::ALL));

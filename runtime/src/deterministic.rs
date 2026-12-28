@@ -1179,7 +1179,7 @@ impl Runner {
                                 continue;
                             }
 
-                            // Retire the completed task before notifying subscribers.
+                            // Drop the completed future outside the task lock.
                             executor.tasks.remove(id);
                             let completed = fut_opt.take();
                             drop(fut_opt);
@@ -2444,9 +2444,10 @@ mod tests {
         deterministic, reschedule,
         storage::faulty::{PartialWriteMode, WriteConfig},
         telemetry::metrics::Counter,
-        utils::guard::tests::assert_aborts,
     };
     use bytes::Bytes;
+    #[cfg(unix)]
+    use commonware_invariants::assert_aborts;
     use commonware_macros::test_traced;
     use commonware_parallel::{Strategy, mocks::Explorer};
     #[cfg(feature = "external")]
@@ -3104,6 +3105,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_timeout() {
@@ -3743,6 +3745,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_context_return() {
@@ -3795,6 +3798,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "external"))]
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_stall() {

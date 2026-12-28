@@ -1149,8 +1149,8 @@ pub mod tests {
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::open::Shared},
-        utils::guard::tests::assert_aborts,
     };
+    use commonware_invariants::assert_aborts;
     use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot, sync::Mutex};
     use rand::RngExt as _;
     use std::{
@@ -4269,6 +4269,7 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn dropping_driver_before_target_completion_aborts() {
         assert_aborts("in_flight", "target still pending", || {
             let mut harness = Harness::new(1);
@@ -4285,6 +4286,7 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_dropped_completion_aborts_worker_cleanup() {
         // The lost completion prevents safe retirement of the pending receive.
         assert_aborts("dropped_cqe", &format!("code: {}", libc::EBADR), || {
