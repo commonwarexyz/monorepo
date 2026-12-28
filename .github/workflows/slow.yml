@@ -93,7 +93,7 @@ jobs:
       run: just partition=${{ matrix.partition || '1/1' }} test-benches ${{ matrix.package }} '${{ matrix.test_flags }}'
 
   Fuzz:
-    name: "Fuzz (${{ matrix.fuzz_dir }}${{ matrix.features && format(', features: {0}', matrix.features) }}${{ matrix.platform.os && format(', os: {0}', matrix.platform.os) }}) (partition: ${{ matrix.partition || '1/1' }})"
+    name: "Fuzz (${{ matrix.fuzz_dir }}${{ matrix.features && format(', features: {0}', matrix.features) }}${{ matrix.targets && format(', targets: {0}', matrix.targets) }}${{ matrix.platform.os && format(', os: {0}', matrix.platform.os) }}) (partition: ${{ matrix.partition || '1/1' }})"
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ matrix.platform.os || 'ubuntu-latest' }}
     timeout-minutes: 180
@@ -143,6 +143,14 @@ jobs:
             partition: "3/4"
           - fuzz_dir: cryptography/fuzz
             partition: "4/4"
+          # reed_solomon_engine_neon is an empty stub off aarch64, so the rows above run no NEON
+          # code. This row runs only that target on Linux Arm, on every event that runs this job. Its
+          # cpu-features list is the set that the Linux Arm runners report.
+          - fuzz_dir: cryptography/fuzz
+            targets: reed_solomon_engine_neon
+            platform:
+              os: ubuntu-26.04-arm
+              cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
           - fuzz_dir: cryptography/curve25519/fuzz
           - fuzz_dir: cryptography/ml-dsa/fuzz
           - fuzz_dir: cryptography/ml-kem/fuzz
@@ -220,8 +228,9 @@ jobs:
       run: |
         sanitized_fuzz_dir="$(echo "${{ matrix.fuzz_dir }}" | tr '/' '-')"
         sanitized_features="$(echo "${{ matrix.features || '' }}" | tr ',' '-')"
+        sanitized_targets="$(echo "${{ matrix.targets || '' }}" | tr -s ' /,' '-')"
         sanitized_partition="$(echo "${{ matrix.partition || '1/1' }}" | tr '/' '-')"
-        echo "prefix=${{ runner.os }}-fuzz-corpus-${sanitized_fuzz_dir}${sanitized_features:+-$sanitized_features}-${sanitized_partition}" >> "$GITHUB_OUTPUT"
+        echo "prefix=${{ runner.os }}-fuzz-corpus-${sanitized_fuzz_dir}${sanitized_features:+-$sanitized_features}${sanitized_targets:+-$sanitized_targets}-${sanitized_partition}" >> "$GITHUB_OUTPUT"
     - name: Restore fuzz corpus
       id: fuzz-corpus-restore
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -230,12 +239,16 @@ jobs:
         key: ${{ steps.fuzz-corpus-cache-key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
           ${{ steps.fuzz-corpus-cache-key.outputs.prefix }}-
+    # `just fuzz` lists the targets of the manifest, so it then builds and runs only these.
+    - name: Keep only the selected targets
+      if: ${{ matrix.targets }}
+      run: python3 .github/scripts/keep_fuzz_targets.py ${{ matrix.fuzz_dir }}/Cargo.toml ${{ matrix.targets }}
     - name: Test all targets
       env:
         COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.platform.simd-backend }}
       # Linux runners have 4 vCPUs and 16 GB RAM, enough for 2 concurrent targets at 4 GB RSS each.
       # macOS runners have 7 GB RAM, so keep them sequential.
-      run: just partition=${{ matrix.partition || '1/1' }} features=${{ matrix.features || '' }} fuzz_jobs=${{ matrix.platform.os && '1' || '2' }} fuzz ${{ matrix.fuzz_dir }}
+      run: just partition=${{ matrix.partition || '1/1' }} features=${{ matrix.features || '' }} fuzz_jobs=${{ runner.os == 'macOS' && '1' || '2' }} fuzz ${{ matrix.fuzz_dir }}
     - name: Save fuzz corpus
       if: success() && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
