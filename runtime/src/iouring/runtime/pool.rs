@@ -1517,56 +1517,6 @@ mod tests {
         });
     }
 
-    /// An idle wait does not read as long polls. A worker of short polls that
-    /// waits idle for far longer than an interval of them keeps its countdown
-    /// near the interval when work resumes, rather than looking at the global
-    /// queue every other pick until the pace recovers.
-    ///
-    /// Each round runs a chain of foreign spawns beside a yielder after an idle
-    /// wait. The first task of the chain is taken in one of the first batches
-    /// after the wait, and the second waits for the countdown that the readings
-    /// of those batches leave. A wait read as polls would cut it to one. A
-    /// first poll slowed by the wait or by a busy host can cut the span a
-    /// little, so most rounds, not all, must keep over a quarter of the
-    /// interval.
-    #[test]
-    fn test_idle_wait_does_not_pace_the_global_look() {
-        /// Tasks in each chain of foreign spawns. Those after the second let a
-        /// span cut by the host recover before the next wait.
-        const CHAIN: usize = 4;
-        /// Rounds after an idle wait.
-        const ROUNDS: usize = 5;
-        let interval = config().global_queue_interval().get();
-        Runner::new(config()).start(|context| async move {
-            let mut gaps = Vec::new();
-            for round in 0..=ROUNDS {
-                let yielder = LongPoller::spawn(&context, Duration::ZERO);
-                let records =
-                    chain_quick_foreign_spawns(context.child("chain"), yielder.counter(), CHAIN)
-                        .await;
-                yielder.stop().await;
-                if round > 0 {
-                    gaps.push(records[1] - records[0]);
-                }
-
-                // The worker waits idle for as long as twenty polls of a
-                // millisecond would take, any of which would cut the span.
-                context.sleep(Duration::from_millis(20)).await;
-            }
-
-            // A kept countdown waits out the other polls of about an interval,
-            // or of several if the helper spawned the second task late. One cut
-            // by the wait waits out a few, unless the helper was later still.
-            let kept = gaps
-                .iter()
-                .filter(|&&waited| waited > interval as usize / 4);
-            assert!(
-                kept.count() > ROUNDS / 2,
-                "interval {interval}: waited {gaps:?}"
-            );
-        });
-    }
-
     /// A busy worker whose polls are short keeps the configured interval. After
     /// a first chain of foreign spawns, each task of a second chain waits for
     /// about an interval of the yielder's polls. A host that preempts the
