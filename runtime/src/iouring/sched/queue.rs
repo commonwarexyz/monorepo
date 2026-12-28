@@ -1205,7 +1205,7 @@ pub mod tests {
     /// unmarked one, two values, or a lone value a steal took first leave it
     /// nothing.
     #[test]
-    fn test_pop_lone_marked_takes_only_a_lone_spawn() {
+    fn test_pop_lone_marked_takes_only_a_lone_marked_value() {
         let queue = Queue::shared();
         let destination = Queue::shared();
         let mut owner = queue.owner();

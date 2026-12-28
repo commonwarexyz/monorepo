@@ -169,7 +169,7 @@ cfg_if::cfg_if! {
 /// reference release. For example, a poll can still miss a racing abort after
 /// waking itself. If the task runs again, the next poll acquires the abort's
 /// publication through the state.
-pub(super) struct Polling {
+pub struct Polling {
     /// Header of the task whose poll is running on this thread, null for the
     /// pinned root's poll or no poll.
     task: cell::Cell<*const Header>,
@@ -185,7 +185,7 @@ const ROOT_POLL: u8 = 1 << 1;
 const SPAWNED: u8 = 1 << 2;
 
 /// Which spawn of the poll running on a pool worker's thread a delivery is.
-pub(super) enum Spawn {
+pub enum Spawn {
     /// No task or root poll runs on this thread.
     Outside,
     /// The poll's first spawn.
@@ -230,7 +230,7 @@ impl Polling {
 
     /// Which spawn of the current poll this one is, recording that the poll
     /// has spawned.
-    pub(super) fn on_spawn() -> Spawn {
+    pub fn on_spawn() -> Spawn {
         POLLING
             .try_with(|polling| {
                 let flags = polling.flags.get();
