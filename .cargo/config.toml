@@ -7,6 +7,7 @@
 # add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build errors.
 # Cargo ignores `build.rustflags` and `build.rustdocflags` here, including those from your own Cargo
 # config or `CARGO_BUILD_RUSTFLAGS`. Set them under `[target.'cfg(all())']` there to have them joined.
+# Use an array, because Cargo cannot merge a string with the arrays below.
 [target.'cfg(all())']
 rustflags = ["--cfg", "commonware_stability_WIP"]
 rustdocflags = ["--cfg", "commonware_stability_WIP"]

@@ -88,7 +88,7 @@ By default, `WIP` is left out, so published crates give you `ALPHA` and everythi
 
 If you set `RUSTFLAGS` or `RUSTDOCFLAGS` yourself, Cargo uses yours and drops the repository's flag (target flags, such as `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, are added to it instead). You then have to add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build stops with an error that tells you this. Code at `ALPHA` or above must not use `WIP` code because users cannot compile it, so CI builds at `ALPHA` to catch that.
 
-Cargo ignores flags under `[build]` in your own Cargo config when building this repository. Set them under `[target.'cfg(all())']` instead.
+Cargo ignores flags under `[build]` in your own Cargo config when building this repository. Set them under `[target.'cfg(all())']` instead, as an array (`rustflags = ["-C", "target-cpu=native"]`), because Cargo cannot merge a string with the repository's array.
 
 ## Platform Compatibility
 
