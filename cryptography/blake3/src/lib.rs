@@ -392,12 +392,16 @@ commonware_macros::stability_scope!(ALPHA {
 
             // A singleton needs no array of borrowed views.
             let Some((input, tail)) = rest.split_first() else {
-                outputs[0] = hash(first).0;
+                outputs[0] = if inputs.len() == 1 {
+                    hash(first).0
+                } else {
+                    simd::hash_batch_item(first)
+                };
                 return;
             };
             let second = input.as_ref();
             if second.len() != first.len() {
-                outputs[0] = hash(first).0;
+                outputs[0] = simd::hash_batch_item(first);
                 outputs = &mut outputs[1..];
                 first = second;
                 rest = tail;
@@ -489,7 +493,7 @@ commonware_macros::stability_scope!(ALPHA {
 
     fn hash_each(inputs: &[&[u8]], outputs: &mut [[u8; OUT_LEN]]) {
         for (input, digest) in inputs.iter().zip(outputs) {
-            *digest = hash(input).0;
+            *digest = simd::hash_batch_item(input);
         }
     }
 
@@ -1082,6 +1086,7 @@ commonware_macros::stability_scope!(ALPHA {
             Batch(usize),
             Subtree(u64, usize),
             IndependentTrees,
+            ThreeRows,
         }
 
         thread_local! {
@@ -1154,6 +1159,34 @@ commonware_macros::stability_scope!(ALPHA {
                 assert_eq!(Blake3::hash_many(&messages, strategy), expected);
             });
             assert!(calls.contains(&Kernel::IndependentTrees));
+        }
+
+        #[test]
+        fn mixed_batches_reuse_wide_rows() {
+            // Unequal lengths send both roots through the single-message fallback.
+            let data = pattern(3 * CHUNK_LEN);
+            let messages = [&data[1..], &data[..2 * CHUNK_LEN + 1]];
+            let expected = messages.map(|m| *blake3::hash(m).as_bytes());
+
+            // An isolated three-chunk root uses the narrow rows on AVX-512.
+            let calls = kernels(1, |_| {
+                let mut out = [[0; OUT_LEN]];
+                hash_many(&messages[..1], &mut out);
+                assert_eq!(out[0], expected[0]);
+            });
+            if dispatch(simd::BatchWidth(4 * CHUNK_LEN)).is_some() {
+                assert_eq!(calls, [Kernel::ThreeRows]);
+            }
+
+            // Both batch APIs retain input order and avoid the isolated-root kernel.
+            let calls = kernels(1, |strategy| {
+                let mut out = [[0; OUT_LEN]; 2];
+                hash_many(&messages, &mut out);
+                assert_eq!(out, expected);
+                let digests = Blake3::hash_many(&messages, strategy);
+                assert_eq!(digests.iter().map(|d| d.0).collect::<Vec<_>>(), expected);
+            });
+            assert_eq!(calls, [Batch(2)]);
         }
 
         #[test]
