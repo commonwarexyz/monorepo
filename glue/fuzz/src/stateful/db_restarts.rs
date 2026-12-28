@@ -383,8 +383,9 @@ mod tests {
         assert!(message.starts_with(prefix), "{message}");
     }
 
-    /// Every partition a victim's engine uses is one of the partitions a
-    /// flip draws from, all named by the victim's prefix, for every backend.
+    /// Every partition a victim's engine uses is one of its partitions
+    /// (`stack::partitions`), all named by the victim's prefix, for every
+    /// backend.
     /// The plan is armed for every operation at a rate of zero, so nothing
     /// fails.
     #[test]
@@ -507,7 +508,7 @@ mod tests {
         let physical = storage_io::physical_page_size(QMDB_PAGE_SIZE);
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
             let log = operation_log(database);
-            let _confined = seams::confine(Box::leak(log.clone().into_boxed_str()));
+            let _confined = seams::confine(log.clone());
             let unpruned = StatefulDbRestartsFuzzInput {
                 prune: None,
                 ..input(database, 6, 1, 3, index as u8)

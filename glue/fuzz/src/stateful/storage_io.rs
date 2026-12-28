@@ -1086,29 +1086,31 @@ impl<B: Blob> Blob for StorageFaultBlob<B> {
     }
 }
 
-/// A storage partition and the logical page size a flip slices its blobs by.
+/// A storage partition and the stride a flip slices its blobs by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Partition {
     /// The partition's name.
     pub(crate) name: String,
-    /// The logical page size a flip slices the partition's blobs by, or `None`
-    /// for a metadata partition, whose blobs are unpaged: each holds a whole
-    /// copy of the store under one checksum, and a read of the store falls
-    /// back to the other copy when one fails.
+    /// The logical page size whose physical page is the stride a flip slices
+    /// the partition's blobs by: the page size of a paged partition, or the
+    /// same stride over a partition of framed blobs without pages. `None` for
+    /// a metadata partition, whose blobs are unpaged: each holds a whole copy
+    /// of the store under one checksum, and a read of the store falls back to
+    /// the other copy when one fails.
     pub(crate) page_size: Option<NonZeroU16>,
 }
 
 impl Partition {
-    /// Partition `name`, whose blobs a flip slices in logical pages of
-    /// `page_size` bytes.
-    pub(crate) fn paged(name: impl Into<String>, page_size: NonZeroU16) -> Self {
+    /// Partition `name`, whose blobs a flip slices in strides of the physical
+    /// page of `page_size`.
+    pub(crate) fn sliced(name: impl Into<String>, page_size: NonZeroU16) -> Self {
         Self {
             name: name.into(),
             page_size: Some(page_size),
         }
     }
 
-    /// Metadata partition `name`, whose blobs are unpaged.
+    /// Metadata partition `name`, whose blobs a flip never slices.
     pub(crate) fn metadata(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -1138,13 +1140,12 @@ pub(crate) const fn physical_page_size(page_size: NonZeroU16) -> u64 {
     page_size.get() as u64 + CHECKSUM_SIZE
 }
 
-/// A blob a flip may draw: one of more than one physical page under its
-/// partition's page size.
+/// A blob a flip may draw: one of more than one stride of its partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     /// The blob's partition.
     pub(crate) partition: String,
-    /// The size of a physical page of the partition's blobs.
+    /// The stride: the physical page of the partition's page size.
     pub(crate) physical: u64,
     /// The blob's name.
     pub(crate) name: Vec<u8>,
@@ -1152,9 +1153,9 @@ pub(crate) struct Candidate {
     pub(crate) len: u64,
 }
 
-/// Every blob of the paged partitions of `partitions` that holds more than
-/// one physical page of its partition's page size, in the order of
-/// `partitions` and of their scans. No blob of a metadata partition is one:
+/// Every blob of the sliced partitions of `partitions` that holds more than
+/// one stride, the physical page of its partition's page size, in the order
+/// of `partitions` and of their scans. No blob of a metadata partition is one:
 /// a flip there would make the store's recovery fall back to its other copy,
 /// as it does for a torn write.
 ///
@@ -1199,12 +1200,13 @@ pub(crate) async fn flip_candidates(
     candidates
 }
 
-/// Toggles bit `bit % 8` of one byte in a non-final physical page of one blob
-/// of the paged partitions of `partitions` that holds more than one physical
-/// page ([`flip_candidates`]), and syncs it. Each blob's pages are those of
-/// its partition's page size. The blob, the page and the byte are drawn from
-/// `controller`'s stream. Returns `None`, changing nothing, when no such blob
-/// exists.
+/// Toggles bit `bit % 8` of one byte outside the last stride of one blob of
+/// the sliced partitions of `partitions` that holds more than one stride
+/// ([`flip_candidates`]), and syncs it. A stride is the physical page of the
+/// blob's partition's page size: a page of a paged blob, or a slice of the
+/// same size of a blob of frames. The blob, the stride and the byte are drawn
+/// from `controller`'s stream. Returns `None`, changing nothing, when no such
+/// blob exists.
 ///
 /// Call it on the raw runtime context after every task that owned these blobs
 /// was aborted and its handle awaited. A blob such a task still holds is opened
@@ -2282,7 +2284,7 @@ pub(crate) mod seams {
     thread_local! {
         static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
         static LAST: RefCell<Option<Summary>> = const { RefCell::new(None) };
-        static CONFINED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static CONFINED: RefCell<Option<String>> = const { RefCell::new(None) };
         static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -2331,32 +2333,40 @@ pub(crate) mod seams {
     /// Confines the failures and the flips of the runs on this thread to
     /// partitions that contain `infix` until the returned guard drops.
     #[must_use = "the confinement lasts until the guard drops"]
-    pub(crate) fn confine(infix: &'static str) -> Confined {
+    pub(crate) fn confine(infix: impl Into<String>) -> Confined {
         Confined {
-            previous: CONFINED.replace(Some(infix)),
+            previous: CONFINED.replace(Some(infix.into())),
         }
     }
 
     /// The guard of [`confine`].
     pub(crate) struct Confined {
-        previous: Option<&'static str>,
+        previous: Option<String>,
     }
 
     impl Drop for Confined {
         fn drop(&mut self) {
-            CONFINED.set(self.previous);
+            CONFINED.set(self.previous.take());
         }
+    }
+
+    /// Whether `partition` lies inside the confinement of [`confine`].
+    fn confined(partition: &str) -> bool {
+        CONFINED.with_borrow(|infix| {
+            infix
+                .as_deref()
+                .is_none_or(|infix| partition.contains(infix))
+        })
     }
 
     /// Whether a blob of `partition` may flip under the planted seams.
     pub(super) fn may_flip(partition: &str) -> bool {
-        CONFINED.get().is_none_or(|infix| partition.contains(infix))
+        confined(partition)
     }
 
     /// Whether a failure of `partition` may be drawn under the planted seams.
     pub(super) fn may_fail(partition: &str) -> bool {
-        CONFINED.get().is_none_or(|infix| partition.contains(infix))
-            && (!planted(Plant::FailResolver) || RESOLVER_READ.get())
+        confined(partition) && (!planted(Plant::FailResolver) || RESOLVER_READ.get())
     }
 
     /// The read of [`Plant::FailResolver`] on `controller`'s prefix, the one
@@ -2777,8 +2787,8 @@ mod tests {
             let controller = controller(&[9; 16]);
             let physical = physical_page_size(PAGE_SIZE);
             let partitions = [
-                Partition::paged("engine-2-a", PAGE_SIZE),
-                Partition::paged("engine-2-b", PAGE_SIZE),
+                Partition::sliced("engine-2-a", PAGE_SIZE),
+                Partition::sliced("engine-2-b", PAGE_SIZE),
             ];
             assert_eq!(
                 flip_closed_blob(&context, &partitions, &controller, 0).await,
@@ -2850,8 +2860,8 @@ mod tests {
     fn a_flip_slices_each_blob_by_its_partition_page_size() {
         deterministic::Runner::default().start(|context| async move {
             let controller = controller(&[7; 16]);
-            let engine = Partition::paged("engine-2-simplex", PAGE_SIZE);
-            let database = Partition::paged("engine-2-qmdb-log-journal-blobs", QMDB_PAGE_SIZE);
+            let engine = Partition::sliced("engine-2-simplex", PAGE_SIZE);
+            let database = Partition::sliced("engine-2-qmdb-log-journal-blobs", QMDB_PAGE_SIZE);
             let metadata = Partition::metadata("engine-2-qmdb-mmr-metadata");
             let (large, small) = (
                 physical_page_size(PAGE_SIZE),
@@ -2904,7 +2914,9 @@ mod tests {
                         continue;
                     }
                     assert_eq!(changed, [flip.offset as usize]);
-                    let page_size = partition.page_size.expect("a paged blob flipped");
+                    assert_eq!(flip.len, before.len() as u64);
+                    assert_eq!(before[changed[0]] ^ after[changed[0]], flip.mask);
+                    let page_size = partition.page_size.expect("a sliced blob flipped");
                     let physical = physical_page_size(page_size);
                     let final_page = (before.len() as u64 - 1) / physical;
                     assert!(flip.offset < final_page * physical, "{flip:?}");
@@ -3587,7 +3599,7 @@ mod tests {
             let controller = controller(&[3; 16]);
             flip_judged(
                 &context,
-                &[Partition::paged(JOURNAL, PAGE_SIZE)],
+                &[Partition::sliced(JOURNAL, PAGE_SIZE)],
                 JOURNAL,
                 &controller,
                 0,

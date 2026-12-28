@@ -1433,9 +1433,9 @@ fn standard_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     let log = log_partition(prefix);
     vec![
         Partition::metadata(merkle_partition(prefix)),
-        Partition::paged(format!("{log}-blobs"), page_size),
+        Partition::sliced(format!("{log}-blobs"), page_size),
         Partition::metadata(format!("{log}-metadata")),
-        Partition::paged(log, page_size),
+        Partition::sliced(log, page_size),
     ]
 }
 
@@ -1460,9 +1460,9 @@ fn witness_partition(prefix: &str) -> String {
 fn compact_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     let witness = witness_partition(prefix);
     vec![
-        Partition::paged(format!("{witness}_data"), page_size),
-        Partition::paged(format!("{witness}_offsets"), page_size),
-        Partition::paged(format!("{witness}_offsets-blobs"), page_size),
+        Partition::sliced(format!("{witness}_data"), page_size),
+        Partition::sliced(format!("{witness}_offsets"), page_size),
+        Partition::sliced(format!("{witness}_offsets-blobs"), page_size),
         Partition::metadata(format!("{witness}_offsets-metadata")),
     ]
 }
@@ -2956,9 +2956,9 @@ mod tests {
     /// Every adapter appends, syncs, proves, prunes and recovers on logical
     /// pages of [`QMDB_PAGE_SIZE`]: after heights made durable and a prune to
     /// the last, every blob of its paged partitions is whole physical pages of
-    /// that size with valid checksums, at least one spans more than one page,
-    /// and a reopen restores the committed targets, the canonical root and
-    /// the read-back.
+    /// that size with valid checksums, a blob of its operation log spans more
+    /// than one page, and a reopen restores the committed targets, the
+    /// canonical root and the read-back.
     #[test]
     fn every_adapter_runs_on_the_database_page_size() {
         deterministic::Runner::default().start(|context| async move {
@@ -2988,14 +2988,19 @@ mod tests {
 
                 let page = QMDB_PAGE_SIZE.get() as usize;
                 let physical = storage_io::physical_page_size(QMDB_PAGE_SIZE);
-                let mut spanning = 0;
+                let log = operation_log_partition::<B>(&prefix);
+                let mut log_spans = false;
                 for partition in B::partitions(&prefix, QMDB_PAGE_SIZE) {
                     let Some(page_size) = partition.page_size else {
                         continue;
                     };
                     assert_eq!(page_size, QMDB_PAGE_SIZE);
                     let partition = partition.name;
-                    let names = context.scan(&partition).await.unwrap_or_default();
+                    let names = match context.scan(&partition).await {
+                        Ok(names) => names,
+                        Err(commonware_runtime::Error::PartitionMissing(_)) => continue,
+                        Err(error) => panic!("{}: unable to scan {partition}: {error}", B::NAME),
+                    };
                     for name in names {
                         let (blob, len) = context.open(&partition, &name).await.unwrap();
                         assert!(len > 0 && len % physical == 0, "{partition}: {len}");
@@ -3007,10 +3012,10 @@ mod tests {
                         for chunk in bytes.as_ref().chunks(physical as usize) {
                             assert!(page_len(chunk, page).is_some(), "{partition}");
                         }
-                        spanning += usize::from(len > physical);
+                        log_spans |= partition == log && len > physical;
                     }
                 }
-                assert!(spanning > 0, "{}: no blob spans two pages", B::NAME);
+                assert!(log_spans, "{}: no blob of {log} spans two pages", B::NAME);
 
                 let reopened = Databases::<B>::init(
                     storage_io::passthrough(YieldingSyncContext::new(

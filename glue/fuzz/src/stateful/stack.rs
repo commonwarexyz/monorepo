@@ -255,9 +255,11 @@ const CACHE_ARCHIVES: [&str; 5] = [
 const ARCHIVE_PARTITIONS: [&str; 3] = ["metadata", "key", "value"];
 
 /// Every storage partition of the engine whose partitions start with
-/// `prefix`, over backend `B`, in epoch zero, with the page size a flip
-/// slices its blobs by: [`PAGE_SIZE`] for the Simplex voter journal and the
-/// keys and values of marshal's archives and its epoch cache; none for the
+/// `prefix`, over backend `B`, in epoch zero, with the page size whose
+/// physical page a flip slices its blobs by: [`PAGE_SIZE`] for the Simplex
+/// voter journal and the keys of marshal's archives and its epoch cache, the
+/// page size they are opened with, and for the values of those archives,
+/// framed blobs without pages sliced at the same stride; none for the
 /// metadata of those archives, of marshal's application and epoch cache, and
 /// of the startup plan; and the database's partitions as
 /// [`Backend::partitions`] gives them under [`QMDB_PAGE_SIZE`], the page size
@@ -267,11 +269,11 @@ pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<storage_io::Partition>
         if kind == "metadata" {
             storage_io::Partition::metadata(name)
         } else {
-            storage_io::Partition::paged(name, PAGE_SIZE)
+            storage_io::Partition::sliced(name, PAGE_SIZE)
         }
     };
     let mut partitions = vec![
-        storage_io::Partition::paged(format!("{prefix}-simplex"), PAGE_SIZE),
+        storage_io::Partition::sliced(format!("{prefix}-simplex"), PAGE_SIZE),
         storage_io::Partition::metadata(format!("{prefix}-application-metadata")),
         storage_io::Partition::metadata(format!("{prefix}-cache-metadata")),
         storage_io::Partition::metadata(format!("{prefix}-state_sync_metadata")),
