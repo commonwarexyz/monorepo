@@ -47,7 +47,7 @@
 //! victim task's panic unwind when its message carries the exact error of a
 //! failure delivered to its incarnation, and, once the victim runs on a
 //! flipped blob ([`StorageFaultController::set_replay`]), when it holds one of
-//! the [`CORRUPTION_ERRORS`]. A failed [`Blob::start_sync`] or
+//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. A failed [`Blob::start_sync`] or
 //! [`Blob::start_read_many`] delivers its failure when its handle is awaited.
 //! Every other panic, such as a failed assertion of a victim task, goes to the
 //! previous hook, which in a fuzz binary aborts; [`take_stray_panic`] reports
@@ -485,7 +485,8 @@ impl StorageFaultController {
     }
 
     /// While `replay` is set, the hook of [`scope`] lets the panic of any
-    /// victim task unwind that holds one of the [`CORRUPTION_ERRORS`]: the
+    /// victim task unwind that holds one of the [`CORRUPTION_ERRORS`] or is
+    /// one of the [`CORRUPTION_STOPS`]: the
     /// victim replays a blob whose bit flipped, and a read of it may fail
     /// anywhere. A victim panic with another message stays stray.
     pub(crate) fn set_replay(&self, replay: bool) {
@@ -520,7 +521,8 @@ impl StorageFaultController {
     /// no injected failure is a stop the hook lets unwind: when it carries
     /// the exact error of a failure delivered to the victim's current
     /// incarnation, or, while the victim replays a flipped blob, when it
-    /// holds one of the [`CORRUPTION_ERRORS`].
+    /// holds one of the [`CORRUPTION_ERRORS`] or is one of the
+    /// [`CORRUPTION_STOPS`].
     fn accepts_later_stop(&self, message: Option<&str>) -> bool {
         message.is_some_and(|message| {
             self.carries_delivered(message)
@@ -771,24 +773,48 @@ impl Drop for Scope {
 
 /// The errors that the victim's stack reports when it reads a blob a flip
 /// corrupted, each as an exact fragment of how the stack renders it: a
-/// journal's checksum mismatch, displayed and debug-formatted; a journal's
-/// corruption and a failed page checksum, debug-formatted; and a database that
+/// journal's checksum mismatch, a journal's corruption, a failed page
+/// checksum, an archive record that fails its check, a variable journal whose
+/// offsets and data disagree, and a database or Merkle structure that fails a
+/// consistency check, each displayed and debug-formatted, and a database that
 /// recovers to another target than the one it synced, debug-formatted. While
-/// the victim replays a flipped blob, a panic of its tasks is a stop only when
-/// it holds one of them.
+/// the victim replays a flipped blob, a panic of its tasks is a stop when it
+/// holds one of them.
 pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
     "checksum mismatch: expected=",
     "Journal(ChecksumMismatch(",
+    "corruption detected: ",
     "Journal(Corruption(",
+    "invalid or missing checksum",
     "Runtime(InvalidChecksum)",
     "TargetMismatch { expected: ",
+    "record corrupted",
+    "RecordCorrupted",
+    "offset/data layout mismatch in section ",
+    "OffsetDataMismatch { ",
+    "data corrupted: ",
+    "DataCorrupted(",
 ];
 
-/// Whether `message` holds one of the [`CORRUPTION_ERRORS`].
+/// The whole panic messages of Marshal's epoch cache that fails to initialize
+/// one of its archives, a site that drops the storage error: while the victim
+/// replays a flipped blob, a panic of its tasks is a stop when it equals one
+/// of them.
+pub(crate) const CORRUPTION_STOPS: &[&str] = &[
+    "failed to initialize verified archive",
+    "failed to initialize notarized archive",
+    "failed to initialize certified archive",
+    "failed to initialize notarizations archive",
+    "failed to initialize finalizations archive",
+];
+
+/// Whether `message` holds one of the [`CORRUPTION_ERRORS`] or is one of the
+/// [`CORRUPTION_STOPS`].
 fn holds_corruption(message: &str) -> bool {
     CORRUPTION_ERRORS
         .iter()
         .any(|error| message.contains(error))
+        || CORRUPTION_STOPS.contains(&message)
 }
 
 /// The message of a panic, when its payload is a string.
@@ -1767,8 +1793,9 @@ pub(crate) const FLIP_DIVERGED: &str = "STORAGE-IO violated: flip diverged";
 ///   stays down for the rest of the run, so a journal that lost votes cannot
 ///   make it vote twice, and the journal's replay after the flip must fail or
 ///   return what it held before as its recovery may ([`flip_judged`]). Any
-///   other victim restarts, and a panic of any of its
-///   tasks is accepted from then to the end of the run
+///   other victim restarts, and a panic of any of its tasks that holds one of
+///   the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`] is
+///   accepted from then to the end of the run
 ///   ([`StorageFaultController::set_replay`]), since a flipped page may be read
 ///   at any time; a victim whose engine stops on such a panic stays down. On a
 ///   run whose plan flipped a bit, the other three nodes, a quorum, are held to
@@ -3092,11 +3119,13 @@ mod tests {
     /// victim's context did not spawn are stray. Once a failure is delivered
     /// to the victim's incarnation, a panic of any of its tasks, in any poll,
     /// unwinds into the runtime and is counted when its message carries the
-    /// delivered error, until the next incarnation; a victim panic with
-    /// another message (an unrelated assertion, an index out of bounds, a
-    /// teardown, a corruption error) stays stray. Once the controller accepts
-    /// a replay, a victim panic that holds a corruption error is accepted too,
-    /// and an unrelated one stays stray.
+    /// delivered error, also debug-quoted, until the next incarnation; a
+    /// victim panic with another message (an unrelated assertion, an index out
+    /// of bounds, a teardown, the delivered error followed by more of a
+    /// partition name, a corruption error, a payload that is not a string)
+    /// stays stray. Once the controller accepts a replay, a victim panic that
+    /// holds a corruption error is accepted too, and an unrelated one stays
+    /// stray.
     #[test]
     fn a_later_victim_panic_must_carry_the_failure_or_a_corruption_error() {
         let controller = controller(&[]);
@@ -3110,6 +3139,11 @@ mod tests {
                           message: String| {
                 context.child("task").spawn(move |_| async move {
                     panic!("{message}");
+                })
+            };
+            let panics_any = |context: &StorageFaultContext<deterministic::Context>| {
+                context.child("task").spawn(|_| async move {
+                    panic::panic_any(0usize);
                 })
             };
             let stray = |fragment: &str, accepted: usize| {
@@ -3175,10 +3209,21 @@ mod tests {
                 assert!(panics(&victim, message.into()).await.is_err());
                 stray(message, 2);
             }
+            assert!(panics_any(&victim).await.is_err());
+            stray("panicked at", 2);
+            for longer in [format!("{delivered}-other"), format!("{delivered}0")] {
+                let message = format!("failed to persist: {longer}");
+                assert!(panics(&victim, message).await.is_err());
+                stray(&longer, 2);
+            }
+            let quoted = format!("failed to persist: {:?}", delivered.as_str());
+            assert!(panics(&victim, quoted).await.is_err());
+            assert_eq!(controller.accepted_panics(), 3);
+            assert_eq!(take_stray_panic(), None);
             assert!(panics(&victim, corruption()).await.is_err());
-            stray("InvalidChecksum", 2);
+            stray("InvalidChecksum", 3);
             assert!(panics(&other, carried()).await.is_err());
-            stray("failed to persist", 2);
+            stray("failed to persist", 3);
 
             controller.disarm();
             controller.begin_incarnation();
@@ -3193,20 +3238,31 @@ mod tests {
                 assert!(panics(&victim, message.into()).await.is_err());
                 stray(message, 1);
             }
+            assert!(panics_any(&victim).await.is_err());
+            stray("panicked at", 1);
             assert!(panics(&other, corruption()).await.is_err());
             stray("InvalidChecksum", 1);
         });
     }
 
     /// Each corruption error holds the storage error it names as the
-    /// victim's stack renders it, and none holds an unrelated assertion, an
-    /// index out of bounds or a teardown.
+    /// victim's stack renders it, each corruption stop holds its own message,
+    /// and none holds an unrelated assertion, an index out of bounds, a
+    /// teardown or a corruption stop's text followed by more.
     #[test]
     fn each_corruption_error_holds_the_storage_error_it_names() {
         use commonware_glue::stateful::db::InitError;
-        use commonware_storage::{archive, journal, merkle::mmr, qmdb};
+        use commonware_storage::{archive, journal, merkle, merkle::mmr, qmdb};
         type DbError = InitError<qmdb::Error<mmr::Family>, u8>;
+        let layout = || journal::Error::OffsetDataMismatch {
+            section: 1,
+            offset: 2,
+            expected_len: 3,
+            actual_len: 4,
+        };
         let checksum = || journal::Error::ChecksumMismatch(1, 2);
+        let corruption = || journal::Error::Corruption("a torn blob".into());
+        let page = || journal::Error::Runtime(Error::InvalidChecksum);
         let rendered = [
             format!(
                 "failed to get successor block: journal error: {}",
@@ -3217,16 +3273,20 @@ mod tests {
                 archive::Error::Journal(checksum())
             ),
             format!(
-                "database initialization must succeed: {:?}",
-                DbError::Database(qmdb::Error::Journal(journal::Error::Corruption(
-                    "a torn blob".into()
-                )))
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Journal(corruption())
             ),
             format!(
                 "database initialization must succeed: {:?}",
-                DbError::Database(qmdb::Error::Journal(journal::Error::Runtime(
-                    Error::InvalidChecksum
-                )))
+                DbError::Database(qmdb::Error::Journal(corruption()))
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Journal(page())
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::Journal(page()))
             ),
             format!(
                 "database initialization must succeed: {:?}",
@@ -3235,19 +3295,63 @@ mod tests {
                     recovered: 2,
                 }
             ),
+            format!("failed to get block: {}", archive::Error::RecordCorrupted),
+            format!(
+                "failed to initialize verified archive: {:?}",
+                archive::Error::RecordCorrupted
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Journal(layout())
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::Journal(layout()))
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Merkle(merkle::Error::DataCorrupted(
+                    "could not read digest at requested pos"
+                ))
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::DataCorrupted("a stored root"))
+            ),
         ];
         assert_eq!(CORRUPTION_ERRORS.len(), rendered.len());
         for (error, message) in CORRUPTION_ERRORS.iter().zip(&rendered) {
             assert!(message.contains(error), "{error} in {message}");
             assert!(holds_corruption(message), "{message}");
         }
+        for stop in CORRUPTION_STOPS {
+            assert!(holds_corruption(stop), "{stop}");
+        }
         for unrelated in [
             seams::UNRELATED_ASSERTION,
             "index out of bounds: the len is 2 but the index is 3",
             "mailbox closed",
+            "failed to initialize finalizations archive: mailbox closed",
         ] {
             assert!(!holds_corruption(unrelated), "{unrelated}");
         }
+    }
+
+    /// The corruption stops are the messages of Marshal's epoch cache that
+    /// fails to initialize one of its five archives.
+    #[test]
+    fn the_corruption_stops_are_the_epoch_cache_archives_that_fail_to_initialize() {
+        let messages: Vec<String> = [
+            "verified",
+            "notarized",
+            "certified",
+            "notarizations",
+            "finalizations",
+        ]
+        .iter()
+        .map(|name| format!("failed to initialize {name} archive"))
+        .collect();
+        assert_eq!(CORRUPTION_STOPS, messages);
     }
 
     /// A root spawned for the victim's prefix is a victim task, its children
