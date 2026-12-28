@@ -11,9 +11,10 @@
 //! would silently overwrite them).
 
 use super::{
+    MAX_REQUIRED,
     app::{ApplicationChoice, BlockContextRegistry},
     finalized_log::{FinalizedLog, Link},
-    scenario::{SETTLE, ScenarioOutcome},
+    scenario::{Role, SETTLE, ScenarioOutcome},
     twins::stack::MarshalChoice,
 };
 use commonware_actor::Feedback;
@@ -1701,29 +1702,62 @@ pub(super) fn check_scenario_phases(outcome: &ScenarioOutcome) {
     );
 }
 
-/// Post-GST liveness, measured from each correct node's height at GST.
-///
-/// With one byzantine node out of four, quorum three, and every link healed,
-/// every correct node must deliver one more finalized block than it held at
-/// GST. A run that finalized before GST and stalled afterwards therefore fails
-/// here even though its heights are nonzero. A node already at the single-epoch
-/// boundary this harness can deliver is only required to hold its height.
-/// Returns the stall diagnostic when the window closes short.
-pub(super) fn scenario_progress(outcome: &ScenarioOutcome) -> Result<(), String> {
-    let stalled: Vec<String> = outcome
-        .baselines
+/// What the post-GST check of a scenario run measured.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ScenarioProgress {
+    /// Every correct node below the epoch ceiling at GST made progress.
+    Checked,
+    /// Every correct node was at the epoch ceiling at GST: the nodes and
+    /// their heights. Nothing is measured, so only safety is checked.
+    Unmeasured(Vec<(&'static str, u64)>),
+}
+
+/// The post-GST measurement of correct nodes that held `baselines` at GST and
+/// hold `height` at the end: each node below [`MAX_REQUIRED`] must deliver one
+/// more block ([`ScenarioOutcome::target`]); a node at the ceiling cannot and
+/// is excluded. Returns the stalled nodes when a measured node falls short.
+fn measure_scenario(
+    baselines: &[(&'static str, u64)],
+    height: impl Fn(&str) -> u64,
+) -> Result<ScenarioProgress, Vec<String>> {
+    let (measured, saturated): (Vec<_>, Vec<_>) = baselines
+        .iter()
+        .copied()
+        .partition(|(_, baseline)| *baseline < MAX_REQUIRED);
+    if measured.is_empty() {
+        return Ok(ScenarioProgress::Unmeasured(saturated));
+    }
+    let stalled: Vec<String> = measured
         .iter()
         .filter_map(|(label, baseline)| {
             let target = ScenarioOutcome::target(*baseline);
-            let current = outcome.height(label);
+            let current = height(label);
             (current < target).then(|| {
                 format!("{label}{{baseline={baseline} target={target} current={current}}}")
             })
         })
         .collect();
     if stalled.is_empty() {
-        return Ok(());
+        Ok(ScenarioProgress::Checked)
+    } else {
+        Err(stalled)
     }
+}
+
+/// Post-GST liveness, measured from each correct node's height at GST.
+///
+/// With one byzantine node out of four, quorum three, and every link healed,
+/// every correct node must deliver one more finalized block than it held at
+/// GST. A run that finalized before GST and stalled afterwards therefore fails
+/// here even though its heights are nonzero. A node already at the single-epoch
+/// boundary this harness can deliver is excluded, and a run whose every
+/// correct node is there measures nothing ([`ScenarioProgress::Unmeasured`]).
+/// Returns the stall diagnostic when the window closes short.
+pub(super) fn scenario_progress(outcome: &ScenarioOutcome) -> Result<ScenarioProgress, String> {
+    let stalled = match measure_scenario(&outcome.baselines, |label| outcome.height(label)) {
+        Ok(progress) => return Ok(progress),
+        Err(stalled) => stalled,
+    };
     Err(format!(
         "no post-GST progress within {SETTLE:?}: template={} actions={} forwarding={:?} \
          byzantine_policy={:?} stalled={stalled:?} heights={:?} baselines={:?} \
@@ -1745,10 +1779,22 @@ pub(super) fn scenario_progress(outcome: &ScenarioOutcome) -> Result<(), String>
 }
 
 /// Panicking form of [`scenario_progress`]: the crash oracle of the scenario
-/// target.
+/// target. A measured run records its liveness as checked; a run that measures
+/// nothing is reported and recorded as unmeasured
+/// ([`super::runner::report_unmeasured`]).
 pub(super) fn check_scenario_progress(outcome: &ScenarioOutcome) {
-    if let Err(diagnostic) = scenario_progress(outcome) {
-        panic!("marshal scenario: {diagnostic}");
+    match scenario_progress(outcome) {
+        Ok(ScenarioProgress::Checked) => {
+            reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+        }
+        Ok(ScenarioProgress::Unmeasured(saturated)) => {
+            let saturated: Vec<(usize, u64)> = saturated
+                .iter()
+                .map(|(label, height)| (Role::index_of(label), *height))
+                .collect();
+            super::runner::report_unmeasured(&saturated);
+        }
+        Err(diagnostic) => panic!("marshal scenario: {diagnostic}"),
     }
 }
 
@@ -1784,6 +1830,36 @@ mod tests {
     type TestContext = SimplexContext<Sha256Digest, Ed25519PublicKey>;
     type ContextBlock = MockBlock<Sha256Digest, TestContext>;
     type TestCommitment = CommitmentOf<SimplexCertificateMock>;
+
+    /// A scenario's post-GST check measures every correct node below the
+    /// epoch ceiling, excludes a node at it, and measures nothing when every
+    /// correct node is there.
+    #[test]
+    fn the_scenario_check_excludes_nodes_at_the_epoch_ceiling() {
+        let top = MAX_REQUIRED;
+        let at = |below: u64| move |label: &str| if label == "H1" { below } else { top };
+        let saturated = vec![("H0", top), ("H1", top), ("V", top)];
+        assert_eq!(
+            measure_scenario(&saturated, |_| top),
+            Ok(ScenarioProgress::Unmeasured(saturated.clone()))
+        );
+        let mixed = [("H0", top), ("H1", 5), ("V", top)];
+        assert_eq!(
+            measure_scenario(&mixed, at(6)),
+            Ok(ScenarioProgress::Checked)
+        );
+        let stalled = measure_scenario(&mixed, at(5)).expect_err("H1 made no progress");
+        assert_eq!(stalled, ["H1{baseline=5 target=6 current=5}"]);
+        let below = [("H0", top - 1), ("H1", top - 1), ("V", top - 1)];
+        assert_eq!(
+            measure_scenario(&below, |_| top),
+            Ok(ScenarioProgress::Checked)
+        );
+        assert_eq!(
+            measure_scenario(&below, |_| top - 1).map_err(|stalled| stalled.len()),
+            Err(3)
+        );
+    }
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest([byte; 32])

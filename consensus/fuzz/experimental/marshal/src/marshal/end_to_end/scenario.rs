@@ -120,6 +120,19 @@ impl Role {
         }
     }
 
+    /// The index of the node labelled `label`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no role has the label.
+    pub(super) fn index_of(label: &str) -> usize {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.label() == label)
+            .map(Self::index)
+            .expect("a scenario node label")
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::HolderA => "H0",
@@ -913,6 +926,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock,
         clog::{Clog, ClogPlan, Clogged, Dir},
+        reach::{self, labels::oracle},
     };
 
     /// The connected scenario (GST after 5 s of stages) with holder A clogged in
@@ -949,6 +963,91 @@ mod tests {
         assert_eq!(calls, vec![(0, true, true), (0, false, false)]);
         assert!(clog::held_messages() > 0);
         assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
+    }
+
+    /// A passing scenario run records its liveness measurement once: checked,
+    /// or unmeasured when every correct node was at the epoch ceiling at GST.
+    #[test]
+    fn a_scenario_run_records_its_liveness_measurement() {
+        reach::reset();
+        let outcome =
+            run_checked_scenario::<SimplexCertificateMock>(&NotarizationBlockSplitScenarioInput {
+                raw_bytes: vec![0; 8],
+                template: ScenarioTemplate::Connected,
+                actions: Vec::new(),
+                byzantine_policy: ByzantinePolicy::ALL,
+                forwarding: ForwardPolicy::SilentVoters,
+            });
+        let measured = outcome
+            .baselines
+            .iter()
+            .any(|(_, baseline)| *baseline < MAX_REQUIRED);
+        assert_eq!(reach::count(oracle::LIVENESS_CHECKED), u64::from(measured));
+        assert_eq!(
+            reach::count(oracle::LIVENESS_UNMEASURED),
+            u64::from(!measured)
+        );
+    }
+
+    /// The post-GST check of a scenario outcome: with every correct node at
+    /// the epoch ceiling at GST the run is reported and recorded as unmeasured,
+    /// a measured run that progresses is recorded as checked, and a measured
+    /// run that stalls fails with the named failure.
+    #[test]
+    fn the_scenario_check_records_each_measurement() {
+        const SATURATED: &str = "marshal_post_gst_unmeasured_saturated";
+        let outcome = |baseline: u64, height: u64| {
+            let correct = ["H0", "H1", "V"];
+            ScenarioOutcome {
+                template: ScenarioTemplate::Connected,
+                actions: 0,
+                forwarding: ForwardPolicy::SilentVoters,
+                byzantine_policy: ByzantinePolicy::ALL,
+                baselines: correct.map(|label| (label, baseline)).to_vec(),
+                heights: correct.map(|label| (label, height)).to_vec(),
+                unhealed_links: Vec::new(),
+                honest_drops_pre_gst: 0,
+                honest_drops_post_gst: 0,
+                byzantine_withholds: 0,
+                resolver_drops: 0,
+                ledger: Vec::new(),
+                events: Vec::new(),
+                requests: Vec::new(),
+                attack_payload: None,
+            }
+        };
+        assert_eq!(
+            ["H0", "B", "H1", "V"].map(Role::index_of),
+            Role::ALL.map(Role::index)
+        );
+
+        reach::reset();
+        invariants::check_scenario_progress(&outcome(MAX_REQUIRED, MAX_REQUIRED));
+        assert_eq!(reach::count(SATURATED), 1);
+        assert_eq!(reach::count(oracle::LIVENESS_UNMEASURED), 1);
+        assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0);
+
+        reach::reset();
+        invariants::check_scenario_progress(&outcome(MAX_REQUIRED - 1, MAX_REQUIRED));
+        assert_eq!(reach::count(SATURATED), 0);
+        assert_eq!(reach::count(oracle::LIVENESS_UNMEASURED), 0);
+        assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 1);
+
+        reach::reset();
+        let stalled = outcome(MAX_REQUIRED - 1, MAX_REQUIRED - 1);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            invariants::check_scenario_progress(&stalled);
+        }))
+        .expect_err("a measured run without progress must fail");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the progress check fails with a formatted message");
+        assert!(
+            message.starts_with("marshal scenario: no post-GST progress within "),
+            "{message}"
+        );
+        assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0);
+        assert_eq!(reach::count(oracle::LIVENESS_UNMEASURED), 0);
     }
 
     /// A live control of the post-GST progress check under the early settle
