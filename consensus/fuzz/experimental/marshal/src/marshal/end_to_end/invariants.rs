@@ -1539,19 +1539,22 @@ mod tests {
     use super::{
         super::{
             app::BuildableBlock,
-            coding_stack::{CodingB, CodingCtx, CommitmentOf},
+            coding_stack::{CodingB, CodingCtx, CodingSchemeOf, CommitmentOf},
         },
         *,
     };
     use commonware_consensus::{
         simplex::marshal::{
             Update,
-            mocks::block::{Block as MockBlock, EmptyBlock, ready},
+            coding::types::coding_config_for_participants,
+            mocks::block::{Block as MockBlock, EmptyBlock, encode_block, ready},
         },
         types::{Epoch, View},
     };
     use commonware_consensus_fuzz_core::{SimplexCertificateMock, simplex_certificate_mock};
-    use commonware_cryptography::{Sha256, ed25519::PublicKey as Ed25519PublicKey};
+    use commonware_cryptography::{
+        Committable as _, Sha256, ed25519::PublicKey as Ed25519PublicKey,
+    };
     use commonware_utils::{Acknowledgement as _, NZUsize, acknowledgement::Exact, test_rng};
 
     type TestContext = SimplexContext<Sha256Digest, Ed25519PublicKey>;
@@ -2208,13 +2211,11 @@ mod tests {
 
     type TestCodingBlock = CodingB<SimplexCertificateMock>;
 
+    /// The commitment the coding stack gives `block` for four participants: it
+    /// binds the block's digest, its shards and its embedded context.
     fn commitment_of(block: &TestCodingBlock) -> TestCommitment {
-        TestCommitment::from((
-            block.digest(),
-            digest(0xE0),
-            digest(0xE1),
-            commonware_consensus::simplex::marshal::mocks::harness::GENESIS_CODING_CONFIG,
-        ))
+        encode_block::<_, CodingSchemeOf, Sha256>(block.clone(), coding_config_for_participants(4))
+            .commitment()
     }
 
     /// Records a coded genesis block, its child of view 1, and a block of view 2
