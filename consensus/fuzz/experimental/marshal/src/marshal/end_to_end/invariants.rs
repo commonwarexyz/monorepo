@@ -24,7 +24,7 @@ use commonware_consensus::{
         marshal::mocks::application::Application,
         types::{Activity, Context as SimplexContext},
     },
-    types::{Height, Round, TermLength, ViewDelta, coding::Commitment},
+    types::{Epocher, Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{
     N4F1C3,
@@ -1338,6 +1338,61 @@ fn check_delivered_finalized(
     }
 }
 
+/// Invariant (`inline_rejected_rounds_finalize_boundaries`): under the Inline
+/// wrapper no round whose view the honest applications reject (`rejects`)
+/// finalizes a block other than the last block of the round's
+/// epoch under `epocher`. Inline verifies a block under the consensus context
+/// and runs the application on every block but the re-proposal of that last
+/// block, and the application's verdict depends on the view alone, so an
+/// honest node votes for no other block at such a round, and a finalization
+/// needs more votes than the Byzantine nodes give.
+///
+/// The finalizations are those the honest Simplex engines reported and every
+/// one a marshal of the run stored whose certificate verifies, as `log` kept
+/// them. A block's height comes from `heights`, the heights of the blocks a
+/// fuzz application or a leading Disrupter built or an always-accepting
+/// application verified, else from the links `log` kept. A finalized block an application never built nor verified fails when
+/// its round is rejected: a finalization needs honest votes, and an honest
+/// node votes for a block its own application built, one its application
+/// accepted, or the re-proposal of a block it voted for before. So a block's
+/// height is known before any engine reports its finalization, even when the
+/// run ends before a marshal stores the block.
+pub(crate) fn check_inline_rejected_rounds(
+    finalized: &HonestFinalizations,
+    log: &FinalizedLog,
+    heights: impl Fn(&Sha256Digest) -> Option<Height>,
+    epocher: &impl Epocher,
+    rejects: impl Fn(Round) -> bool,
+    stack: &str,
+) {
+    let mut finalizations = log.certified();
+    finalizations.extend(finalized.0.lock().iter().copied());
+    for (round, digest) in finalizations {
+        #[cfg(test)]
+        let rejected = plant::rejected(rejects(round));
+        #[cfg(not(test))]
+        let rejected = rejects(round);
+        if !rejected {
+            continue;
+        }
+        let last = epocher.last(round.epoch());
+        let height = heights(&digest).or_else(|| log.link_of(&digest).map(|(height, _)| height));
+        assert!(
+            height.is_some() && height == last,
+            "Invariant violation: inline_rejected_rounds_finalize_boundaries: round {round}, \
+             whose view the honest applications reject, finalized {digest:?} at height {:?}, \
+             not the last height {:?} of its epoch; stack={stack}",
+            height.map(Height::get),
+            last.map(Height::get),
+        );
+        reach::record(INLINE_REJECTED_BOUNDARY);
+    }
+}
+
+/// Reach label of an epoch's last block finalized at a round the honest
+/// applications reject, which [`check_inline_rejected_rounds`] allows.
+pub(crate) const INLINE_REJECTED_BOUNDARY: &str = "marshal_inline_rejected_round_boundary";
+
 /// RF-8: no honest node blocked another honest node. `blocked` holds the
 /// network's `(blocker, blocked)` pairs, and `honest` tells which indexes of
 /// `participants` are honest. A pair with a compromised side passes: a
@@ -1392,9 +1447,9 @@ pub(crate) async fn check_network_blocks<K: Array>(
 }
 
 /// Faults planted in what the end-of-run checks read: the honest engines'
-/// finalizations and the links of [`check_finalized_delivery`], the
-/// acknowledgement window and the network's blocks, for their live controls.
-/// Reachable from tests only, so no fuzz input changes.
+/// finalizations and the links of [`check_finalized_delivery`], the Inline
+/// round verdicts, the acknowledgement window and the network's blocks, for
+/// their live controls. Reachable from tests only, so no fuzz input changes.
 #[cfg(test)]
 pub(crate) mod plant {
     use super::{BTreeSet, Height, Link, Round, Sha256Digest};
@@ -1437,6 +1492,9 @@ pub(crate) mod plant {
         /// Whether a Twins floor node is checked against the height above its
         /// anchor.
         static SHIFTED_FLOOR: Cell<bool> = const { Cell::new(false) };
+        /// Whether the Inline round check treats every round as one the honest
+        /// applications reject.
+        static REJECTED: Cell<bool> = const { Cell::new(false) };
     }
 
     thread_local! {
@@ -1504,6 +1562,18 @@ pub(crate) mod plant {
         fn drop(&mut self) {
             BLOCK.set(self.0);
         }
+    }
+
+    /// Makes the Inline round check on this thread treat every round as one
+    /// the honest applications reject, until the returned guard drops.
+    pub(crate) fn rejected_rounds() -> Flag {
+        Flag(&REJECTED, REJECTED.replace(true))
+    }
+
+    /// Whether the Inline round check treats a round as rejected, out of the
+    /// applications' verdict `rejected`.
+    pub(super) fn rejected(rejected: bool) -> bool {
+        rejected || REJECTED.get()
     }
 
     /// Records every block an ancestry walk on this thread reaches below the
@@ -1717,6 +1787,72 @@ mod tests {
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest([byte; 32])
+    }
+
+    /// Runs the Inline round check on `finalized` with the heights
+    /// `heights`, epochs of four heights and view 3 the only rejected one.
+    fn inline_rounds(finalized: &[(Round, Sha256Digest)], heights: &[(Sha256Digest, u64)]) {
+        let record = HonestFinalizations::default();
+        for (round, block) in finalized {
+            record.record(*round, *block);
+        }
+        let heights: HashMap<_, _> = heights
+            .iter()
+            .map(|(block, height)| (*block, Height::new(*height)))
+            .collect();
+        check_inline_rejected_rounds(
+            &record,
+            &FinalizedLog::default(),
+            |block| heights.get(block).copied(),
+            &commonware_consensus::types::FixedEpocher::new(commonware_utils::NZU64!(4)),
+            |round| round.view() == View::new(3),
+            "test",
+        );
+    }
+
+    /// A rejected round may finalize the last block of its epoch, which no
+    /// marshal stored, and an accepted round any block.
+    #[test]
+    fn an_inline_rejected_round_may_finalize_its_epochs_last_block() {
+        reach::reset();
+        inline_rounds(
+            &[
+                (Round::new(Epoch::new(1), View::new(2)), digest(1)),
+                (Round::new(Epoch::new(1), View::new(3)), digest(2)),
+            ],
+            &[(digest(1), 5), (digest(2), 7)],
+        );
+        assert_eq!(reach::count(INLINE_REJECTED_BOUNDARY), 1);
+    }
+
+    /// A rejected round that finalizes a block below its epoch's last height
+    /// fails.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_rejected_round_that_finalizes_a_lower_block_fails() {
+        inline_rounds(
+            &[(Round::new(Epoch::new(1), View::new(3)), digest(2))],
+            &[(digest(2), 6)],
+        );
+    }
+
+    /// The boundary is the last height of the round's own epoch: the last
+    /// block of the epoch before fails.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_rejected_round_that_finalizes_the_previous_boundary_fails() {
+        inline_rounds(
+            &[(Round::new(Epoch::new(1), View::new(3)), digest(2))],
+            &[(digest(2), 3)],
+        );
+    }
+
+    /// A rejected round that finalizes a block no application built or
+    /// verified, and no marshal stored, fails.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_rejected_round_that_finalizes_an_unseen_block_fails() {
+        inline_rounds(&[(Round::new(Epoch::new(1), View::new(3)), digest(2))], &[]);
     }
 
     fn leader() -> Ed25519PublicKey {

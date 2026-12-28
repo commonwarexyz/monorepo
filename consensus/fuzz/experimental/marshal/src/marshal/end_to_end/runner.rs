@@ -1958,7 +1958,8 @@ where
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             // Inline verifies under the consensus context, never the one a delivered
             // block embeds, so only Deferred's deliveries answer for the
-            // application's verdict on the embedded context.
+            // application's verdict on the embedded context; Inline answers for
+            // it by the rounds it finalizes.
             invariants::check_all_blocks(
                 &honest_apps,
                 genesis_commitment,
@@ -1971,6 +1972,22 @@ where
                 None,
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            if marshal == MarshalChoice::Inline {
+                invariants::check_inline_rejected_rounds(
+                    &finalized,
+                    &log,
+                    |digest| block_contexts.height_of(digest),
+                    &FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    |round| {
+                        <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::rejects_round(
+                            application_choice,
+                            faulty_config,
+                            round,
+                        )
+                    },
+                    &stack_label,
+                );
+            }
             invariants::check_network_blocks(&oracle, &participants, |index| {
                 honest_apps.iter().any(|(idx, _)| *idx == index)
             })
@@ -4070,6 +4087,39 @@ mod tests {
                 None,
             );
         }
+    }
+
+    /// The healthy side of the Inline round control: an Inline run under the
+    /// faulty application passes the round check.
+    #[test]
+    fn a_rejecting_inline_run_passes_the_round_check() {
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..smoke_input(vec![0], 6)
+        };
+        let _ = run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+            MarshalChoice::Inline,
+            input,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// A live control of the Inline round check: with every round counted as
+    /// one the applications reject, the blocks the run finalizes below the
+    /// epoch's last height fail it.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_run_finalizing_rejected_rounds_fails_the_round_check() {
+        let _plant = invariants::plant::rejected_rounds();
+        let _ = run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+            MarshalChoice::Inline,
+            smoke_input(vec![0], 6),
+            None,
+            None,
+            None,
+        );
     }
 
     /// A live control of RF-8 on the standard disrupter runner: an honest node

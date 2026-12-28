@@ -375,12 +375,16 @@ pub(crate) struct BlockLink {
 }
 
 /// Out-of-band registry of blocks constructed by the fuzz applications (their
-/// contexts, and the parent and height of each block recorded whole), and of
-/// those the compromised proposer corrupted.
+/// contexts, and the parent and height of each block recorded whole), of
+/// those the compromised proposer corrupted, and of the height of every block
+/// a fuzz application or a leading Disrupter built or an
+/// [`AlwaysAcceptBlockBuilderApp`] verified. A faulty application's rejection
+/// never reaches the inner application, so it records no height.
 pub struct BlockContextRegistry<C> {
     contexts: Arc<Mutex<HashMap<Sha256Digest, C>>>,
     links: Arc<Mutex<HashMap<Sha256Digest, BlockLink>>>,
     corrupted: Arc<Mutex<HashSet<Sha256Digest>>>,
+    heights: Arc<Mutex<HashMap<Sha256Digest, Height>>>,
 }
 
 impl<C> Default for BlockContextRegistry<C> {
@@ -389,6 +393,7 @@ impl<C> Default for BlockContextRegistry<C> {
             contexts: Arc::new(Mutex::new(HashMap::new())),
             links: Arc::new(Mutex::new(HashMap::new())),
             corrupted: Arc::new(Mutex::new(HashSet::new())),
+            heights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -399,6 +404,7 @@ impl<C> Clone for BlockContextRegistry<C> {
             contexts: self.contexts.clone(),
             links: self.links.clone(),
             corrupted: self.corrupted.clone(),
+            heights: self.heights.clone(),
         }
     }
 }
@@ -431,6 +437,19 @@ impl<C> BlockContextRegistry<C> {
     /// The parent and the height of the block `digest`, when recorded.
     pub(crate) fn link(&self, digest: &Sha256Digest) -> Option<BlockLink> {
         self.links.lock().get(digest).copied()
+    }
+
+    /// Records `height` as the height of the block `digest`, which a fuzz
+    /// application or a leading Disrupter built or an
+    /// [`AlwaysAcceptBlockBuilderApp`] verified.
+    pub(crate) fn record_height(&self, digest: Sha256Digest, height: Height) {
+        self.heights.lock().insert(digest, height);
+    }
+
+    /// The height of the block `digest`, if a fuzz application or a leading
+    /// Disrupter built it or an [`AlwaysAcceptBlockBuilderApp`] verified it.
+    pub(crate) fn height_of(&self, digest: &Sha256Digest) -> Option<Height> {
+        self.heights.lock().get(digest).copied()
     }
 
     /// Marks `digest` as a block the compromised proposer corrupted.
@@ -566,6 +585,7 @@ where
     if let Some(block_contexts) = block_contexts {
         block_contexts.record_link(parent);
         block_contexts.record_block(&block);
+        block_contexts.record_height(block.digest(), height);
     }
     Some(ready(block))
 }
@@ -647,7 +667,11 @@ where
         }
         // The stream head is the block under verification, followed by the
         // parent the wrapper fetched.
-        let _ = walk_ancestry(&runtime, ancestry, self.ancestry_depth).await;
+        let walked = walk_ancestry(&runtime, ancestry, self.ancestry_depth).await;
+        if let (Some(block_contexts), Some(head)) = (&self.block_contexts, walked.first()) {
+            let block = head.inner();
+            block_contexts.record_height(block.digest(), block.height());
+        }
         true
     }
 }
@@ -708,6 +732,18 @@ impl ApplicationChoice {
         match selector % 2 {
             0 => Self::AlwaysAccept,
             _ => Self::Faulty,
+        }
+    }
+
+    /// Whether the application this choice selects, configured by `config`,
+    /// rejects every block it verifies under `context`.
+    pub(crate) fn rejects<C>(self, config: FaultyConfig, context: &C) -> bool
+    where
+        C: Codec<Cfg = ()> + Viewable,
+    {
+        match self {
+            Self::AlwaysAccept => false,
+            Self::Faulty => config.rejects(context),
         }
     }
 }
@@ -1084,10 +1120,7 @@ where
     where
         C: Codec<Cfg = ()> + Viewable,
     {
-        match choice {
-            ApplicationChoice::AlwaysAccept => false,
-            ApplicationChoice::Faulty => config.rejects(context),
-        }
+        choice.rejects(config, context)
     }
 }
 

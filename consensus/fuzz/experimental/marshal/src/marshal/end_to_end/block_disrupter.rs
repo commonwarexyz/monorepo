@@ -563,6 +563,7 @@ fn lead_block<P: Simplex>(
     };
     let block = B::<P>::new::<Sha256>(context, parent, height, seed);
     block_contexts.record(block.digest(), block.context.clone());
+    block_contexts.record_height(block.digest(), height);
     Some(block)
 }
 

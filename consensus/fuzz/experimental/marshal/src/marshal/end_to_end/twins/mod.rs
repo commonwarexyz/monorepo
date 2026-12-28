@@ -23,6 +23,7 @@ mod observer;
 pub mod stack;
 
 use super::{
+    BLOCKS_PER_EPOCH,
     app::{
         AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
         FaultTable, FaultyConfig, NodeRole, SelectedBlockBuilderApp,
@@ -51,7 +52,7 @@ use commonware_consensus::{
         mocks::twins,
         types::Context as SimplexContext,
     },
-    types::{Epoch, Height, TermLength, View, ViewDelta},
+    types::{Epoch, FixedEpocher, Height, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
     NAMESPACE, NetworkChannels, SimplexCertificateMock, TwinsBackend, TwinsCase, TwinsDisrupter,
@@ -954,7 +955,8 @@ where
         }
         // Inline verifies under the consensus context, never the one a delivered
         // block embeds, so only Deferred's deliveries answer for the
-        // application's verdict on the embedded context.
+        // application's verdict on the embedded context; Inline answers for it
+        // by the rounds it finalizes.
         let rejects = |context: &Ctx<P>| {
             self.marshal_choice == MarshalChoice::Deferred
                 && A::rejects(self.application_choice, self.app_config, context)
@@ -986,6 +988,16 @@ where
             &state.log,
             &self.stack_label,
         );
+        if self.marshal_choice == MarshalChoice::Inline {
+            invariants::check_inline_rejected_rounds(
+                &state.finalized,
+                &state.log,
+                |digest| state.block_contexts.height_of(digest),
+                &FixedEpocher::new(BLOCKS_PER_EPOCH),
+                |round| A::rejects_round(self.application_choice, self.app_config, round),
+                &self.stack_label,
+            );
+        }
     }
 
     async fn check_blocks(
@@ -1592,6 +1604,19 @@ mod tests {
                 "{marshal:?}: {expected} not in {labels:?}"
             );
         }
+    }
+
+    /// A live control of the Inline round check on the standard Twins
+    /// runner: with every round counted as one the applications reject, the
+    /// blocks the run finalizes below the epoch's last height fail it.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_twins_run_finalizing_rejected_rounds_fails_the_round_check() {
+        let _plant = invariants::plant::rejected_rounds();
+        fuzz_marshal_standard_twins(MarshalTwinsInput {
+            marshal: MarshalMode::StandardInline,
+            ..twins_input(2)
+        });
     }
 
     /// A live control of RF-8 on the standard Twins runner: an honest node

@@ -145,6 +145,10 @@ pub trait TwinsBlockBuilder<P: Simplex>:
     fn with_phase_delay(self, phase_delay: Option<PhaseVerifyDelay>) -> Self;
 
     fn rejects(choice: ApplicationChoice, config: FaultyConfig, context: &Ctx<P>) -> bool;
+
+    /// Whether this application, selected by `choice` and configured by
+    /// `config`, rejects every block it verifies at `round`.
+    fn rejects_round(choice: ApplicationChoice, config: FaultyConfig, round: Round) -> bool;
 }
 
 impl<P: Simplex> TwinsBlockBuilder<P> for AlwaysAcceptBlockBuilderApp<Ctx<P>, SchemeOf<P>> {
@@ -170,6 +174,10 @@ impl<P: Simplex> TwinsBlockBuilder<P> for AlwaysAcceptBlockBuilderApp<Ctx<P>, Sc
     }
 
     fn rejects(_choice: ApplicationChoice, _config: FaultyConfig, _context: &Ctx<P>) -> bool {
+        false
+    }
+
+    fn rejects_round(_choice: ApplicationChoice, _config: FaultyConfig, _round: Round) -> bool {
         false
     }
 }
@@ -204,6 +212,10 @@ impl<P: Simplex> TwinsBlockBuilder<P> for SelectedBlockBuilderApp<Ctx<P>, Scheme
 
     fn rejects(choice: ApplicationChoice, config: FaultyConfig, context: &Ctx<P>) -> bool {
         Self::rejects(choice, config, context)
+    }
+
+    fn rejects_round(choice: ApplicationChoice, config: FaultyConfig, round: Round) -> bool {
+        choice.rejects(config, &round)
     }
 }
 
