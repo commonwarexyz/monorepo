@@ -5995,7 +5995,12 @@ mod test {
     #[test]
     fn spawn_allows_a_local_catch() {
         fn check(strategy: impl Strategy) {
-            let job = strategy.spawn(1, |_| panic::catch_unwind(|| panic!("local")).is_err());
+            let job = strategy.spawn(1, |strategy| {
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    strategy.join(|| (), || panic!("local"));
+                }))
+                .is_err()
+            });
             assert!(futures::executor::block_on(job));
         }
 
