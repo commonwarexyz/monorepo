@@ -9,6 +9,9 @@
 //! The core abstraction is the [`Strategy`] trait, which provides several operations:
 //!
 //! **Core Operations:**
+//! - [`spawn`](Strategy::spawn) and [`try_spawn`](Strategy::try_spawn) run owned jobs inline
+//!   or on a worker. A panic escaping a job aborts the process even if its caller has
+//!   dropped the result future.
 //! - [`run`](Strategy::run): Chooses between serial and parallel operation bodies
 //! - [`run_batches`](Strategy::run_batches): Runs an operation over batches of its input
 //! - [`run_tiles`](Strategy::run_tiles): Runs an operation over tiles of several passes over
@@ -5989,6 +5992,124 @@ mod test {
 
         assert_eq!(result, Some(7));
         assert_eq!(policy_len(&strategy), 0);
+    }
+
+    #[cfg(unix)]
+    mod abort {
+        use super::*;
+        use commonware_invariants::assert_aborts;
+        use std::{
+            sync::mpsc,
+            task::{Context, Wake, Waker},
+            thread,
+        };
+
+        // The parent enforces the timeout. Keep the worker and its pool alive.
+        fn wait_for_abort() -> ! {
+            loop {
+                thread::park();
+            }
+        }
+
+        /// A job panic is fatal on the caller, on a worker, and after its waiter leaves.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn strategy_job_panics_abort() {
+            assert_aborts("sequential", "sequential job failed", || {
+                drop(Sequential.spawn(1, |_| panic!("sequential job failed")));
+            });
+            assert_aborts("try_spawn", "fallible job failed", || {
+                drop(Sequential.try_spawn::<_, (), ()>(1, |_| panic!("fallible job failed")));
+            });
+            assert_aborts("pool", "pooled job failed", || {
+                // Unwinding past the result sender would wake its waiter before aborting.
+                struct Waiter;
+
+                impl Wake for Waiter {
+                    fn wake(self: Arc<Self>) {
+                        std::process::exit(86);
+                    }
+                }
+
+                let strategy = Explorer::parallel(&parallel_strategy());
+                let (release, wait) = mpsc::channel();
+                let mut job = std::pin::pin!(strategy.spawn(1, move |_| {
+                    wait.recv().unwrap();
+                    panic!("pooled job failed")
+                }));
+
+                let waker = Waker::from(Arc::new(Waiter));
+                assert!(
+                    job.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                release.send(()).unwrap();
+                wait_for_abort();
+            });
+            assert_aborts("detached", "detached job failed", || {
+                let strategy = Explorer::parallel(&parallel_strategy());
+                let (release, wait) = mpsc::channel();
+
+                // Drop the receiver before the job fails. No waiter can propagate its panic.
+                drop(strategy.spawn(1, move |_| {
+                    wait.recv().unwrap();
+                    panic!("detached job failed")
+                }));
+                release.send(()).unwrap();
+                wait_for_abort();
+            });
+            assert_aborts("started", "started job failed", || {
+                let strategy = Explorer::parallel(&parallel_strategy());
+                let (started, running) = mpsc::channel();
+                let (release, wait) = mpsc::channel();
+                let job = strategy.try_spawn::<_, (), ()>(1, move |_| {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    panic!("started job failed")
+                });
+
+                // A queued try_spawn can be cancelled. Once it starts, dropping
+                // the waiter must not hide an escaping panic.
+                running.recv().unwrap();
+                drop(job);
+                release.send(()).unwrap();
+                wait_for_abort();
+            });
+        }
+
+        /// A detached job must abort even when a scoped caller runs it while yielding.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn detached_pool_jobs_abort_inside_install() {
+            let run = |broadcast| {
+                let pool = ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap();
+                pool.install(|| {
+                    if broadcast {
+                        pool.spawn_broadcast(|_| panic!("broadcast failed"));
+                    } else {
+                        pool.spawn(|| panic!("detached job failed"));
+                    }
+                    let _ = pool.yield_now();
+                });
+            };
+
+            assert_aborts("spawn", "detached job failed", || run(false));
+            assert_aborts("broadcast", "broadcast failed", || run(true));
+        }
+
+        /// A panic during pool startup cannot silently leave a missing worker.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn pool_start_handler_panic_aborts() {
+            assert_aborts("start", "worker startup failed", || {
+                let _pool = ThreadPoolBuilder::new(NZUsize!(1))
+                    .start_handler(|_| panic!("worker startup failed"))
+                    .build()
+                    .unwrap();
+                wait_for_abort();
+            });
+        }
     }
 
     /// A job can recover locally before a panic escapes to the strategy.

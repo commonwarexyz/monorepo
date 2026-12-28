@@ -118,14 +118,13 @@ mod tests {
         reschedule, tokio,
     };
     use commonware_invariants::assert_aborts;
-    use commonware_parallel::{Sequential, Strategy as _, mocks, rayon::ThreadPoolBuilder};
+    use commonware_parallel::Strategy as _;
     use commonware_utils::{NZUsize, channel::oneshot};
     use futures::FutureExt as _;
     use std::{
         future::{Ready, pending, poll_fn},
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
+        task::Poll,
         thread,
         time::Duration,
     };
@@ -405,9 +404,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn strategy_job_panics_abort() {
-        assert_aborts("sequential", "sequential job failed", || {
-            drop(Sequential.spawn(1, |_| panic!("sequential job failed")));
-        });
         assert_aborts("inline", "inline job failed", || {
             deterministic::Runner::default().orchestrate(|world| async move {
                 let host = world.host([127, 0, 0, 1].into());
@@ -422,83 +418,6 @@ mod tests {
                 // Reaching the watch would mean the panic escaped the job.
                 crashed.await.unwrap();
             });
-        });
-        assert_aborts("try_spawn", "fallible job failed", || {
-            mocks::explore(|strategy| {
-                // The first run is serial, so the closure runs during submission.
-                drop(strategy.try_spawn::<_, (), ()>(1, |_| panic!("fallible job failed")));
-            });
-        });
-        assert_aborts("pool", "pooled job failed", || {
-            // Unwinding past the result sender would wake its waiter before aborting.
-            struct Waiter;
-
-            impl Wake for Waiter {
-                fn wake(self: Arc<Self>) {
-                    std::process::exit(86);
-                }
-            }
-
-            let strategy = mocks::Explorer::parallel(&mocks::pooled(NZUsize!(2), NZUsize!(2)));
-            let (release, wait) = std::sync::mpsc::channel();
-            let mut job = std::pin::pin!(strategy.spawn(1, move |_| {
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                panic!("pooled job failed")
-            }));
-
-            let waker = Waker::from(Arc::new(Waiter));
-            assert!(
-                job.as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            release.send(()).unwrap();
-            thread::sleep(Duration::from_secs(5));
-        });
-        assert_aborts("detached", "detached job failed", || {
-            let strategy = mocks::Explorer::parallel(&mocks::pooled(NZUsize!(2), NZUsize!(2)));
-            let (release, wait) = std::sync::mpsc::channel();
-
-            // Drop the receiver before the job fails. No waiter can propagate its panic.
-            drop(strategy.spawn(1, move |_| {
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                panic!("detached job failed")
-            }));
-            release.send(()).unwrap();
-            thread::sleep(Duration::from_secs(5));
-        });
-    }
-
-    /// A detached job must abort even when a scoped caller runs it while yielding.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn detached_pool_jobs_abort_inside_install() {
-        let run = |broadcast| {
-            let pool = ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap();
-            pool.install(|| {
-                if broadcast {
-                    pool.spawn_broadcast(|_| panic!("broadcast failed"));
-                } else {
-                    pool.spawn(|| panic!("detached job failed"));
-                }
-                let _ = pool.yield_now();
-            });
-        };
-
-        assert_aborts("spawn", "detached job failed", || run(false));
-        assert_aborts("broadcast", "broadcast failed", || run(true));
-    }
-
-    /// A panic during pool startup cannot silently leave a missing worker.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn pool_start_handler_panic_aborts() {
-        assert_aborts("start", "worker startup failed", || {
-            let _pool = ThreadPoolBuilder::new(NZUsize!(1))
-                .start_handler(|_| panic!("worker startup failed"))
-                .build()
-                .unwrap();
-            thread::sleep(Duration::from_secs(5));
         });
     }
 
