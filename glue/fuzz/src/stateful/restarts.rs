@@ -249,7 +249,7 @@ async fn run<B: Backend>(
     trace: TraceStorage,
 ) -> RunReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
-    let nodes = settings.nodes(pipeline, input.term_length);
+    let nodes = runner::note_settings(settings.nodes(pipeline, input.term_length));
     let prune = input.prune.map(PruneControls::config);
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
@@ -427,7 +427,10 @@ pub(super) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::{input::MAX_RESTARTS, knobs};
+    use crate::stateful::{
+        input::MAX_RESTARTS,
+        knobs::{self, EngineKnobs, HeteroPlan},
+    };
     use commonware_consensus::types::TermLength;
     use commonware_macros::test_group;
     use commonware_utils::NZU32;
@@ -900,6 +903,91 @@ mod tests {
             reported_failure(unpruned, Reported::StallAfterGst(0))
         };
         assert!(safety_first.starts_with("I14 violated:"), "{safety_first}");
+    }
+
+    /// One run of the extreme sweep under `settings`, unpruned so
+    /// post-GST liveness (I16) is held over all four nodes, quiet with no
+    /// restart or with one restart before GST.
+    fn extreme_run(settings: ClusterSettings, restarts: u8) -> RunReport {
+        let _knobs = knobs::force(settings);
+        let mut input = input(2, 2, restarts, 3);
+        input.prune = None;
+        run_stateful_restarts(input)
+    }
+
+    /// Runs `settings` quiet and with one restart before GST, and asserts
+    /// each run measured, checked post-GST liveness over all four nodes and
+    /// held it, and executed its restart on a node with state.
+    fn sweep(settings: ClusterSettings) {
+        use crate::stateful::liveness::LivenessOutcome;
+        for restarts in [0, 1] {
+            let report = extreme_run(settings, restarts);
+            println!("{settings} restarts={restarts}: {report}");
+            assert!(
+                report.measured(),
+                "{settings} restarts={restarts}: {report}"
+            );
+            assert!(
+                matches!(report.liveness, LivenessOutcome::Checked { watched: 4, .. }),
+                "{settings} restarts={restarts}: {report}"
+            );
+            assert_eq!(
+                report.counts.restarts,
+                usize::from(restarts),
+                "{settings} restarts={restarts}: {report}"
+            );
+            assert_eq!(
+                report.counts.live_restarts,
+                usize::from(restarts),
+                "{settings} restarts={restarts}: {report}"
+            );
+        }
+    }
+
+    /// Every liveness-safe extreme of the knob registry, on every node, keeps
+    /// post-GST liveness checked over all four nodes, and holding, in a quiet
+    /// run and in a run that restarts a node before GST.
+    #[test]
+    fn every_liveness_safe_extreme_keeps_post_gst_liveness() {
+        for (knob, pick) in knobs::liveness_safe_extremes() {
+            sweep(ClusterSettings::new(
+                EngineKnobs::DEFAULT.with(knob, pick),
+                HeteroPlan::DEFAULT,
+            ));
+        }
+    }
+
+    /// The liveness-safe corners of the knob registry, where every time and
+    /// view count changes at once, keep post-GST liveness as the extremes do.
+    #[test]
+    fn every_liveness_safe_corner_keeps_post_gst_liveness() {
+        for settings in knobs::liveness_safe_corners() {
+            sweep(settings);
+        }
+    }
+
+    /// The extreme sweep catches a misfiled timer: the quiet run of the leader
+    /// timeout's smallest extreme holds post-GST liveness, and with a leader
+    /// timeout no engine progresses under filed as that first liveness-safe
+    /// value, the same run fails it.
+    #[test]
+    fn a_misfiled_unsafe_leader_timeout_fails_the_extreme_sweep() {
+        use crate::stateful::liveness::LivenessOutcome;
+        let extreme = (knobs::GlueKnob::LeaderTimeout, knobs::Pick::Safe(0));
+        assert!(knobs::liveness_safe_extremes().contains(&extreme));
+        let settings = ClusterSettings::new(
+            EngineKnobs::DEFAULT.with(extreme.0, extreme.1),
+            HeteroPlan::DEFAULT,
+        );
+        let honest = extreme_run(settings, 0);
+        assert!(honest.measured(), "{honest}");
+        assert!(
+            matches!(honest.liveness, LivenessOutcome::Checked { watched: 4, .. }),
+            "{honest}"
+        );
+        let _planted = knobs::plant_unsafe_leader_timeout();
+        let message = runner::failure(|| extreme_run(settings, 0));
+        assert!(message.starts_with("I16 violated:"), "{message}");
     }
 
     /// A restart of `victim` after one of its heights, down for 500 ms.

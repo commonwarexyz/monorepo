@@ -224,14 +224,13 @@ mod tests {
         }
     }
 
-    /// The adapters that keep history read their state back at every
-    /// application (I14); the compact ones read nothing and report no
-    /// read-back. The adapters that keep history record the oldest retained
-    /// location at every application, so I9 checks each application of a
-    /// correct node once: as many read-backs as I9 checks means every
-    /// application was read back.
+    /// Every adapter reads its state back at every application (I14); the
+    /// compact ones read no key or write. The adapters that keep history
+    /// record the oldest retained location at every application, so I9
+    /// checks each application of a correct node once: as many read-backs as
+    /// I9 checks means every application was read back.
     #[test]
-    fn backends_with_history_read_back_their_state() {
+    fn every_backend_reads_back_its_state() {
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
             let report = measured(input(database, 3, 1, 2, index as u8));
             match database {
@@ -246,8 +245,9 @@ mod tests {
                     assert_eq!(checks, report.counts.retention_checks, "{report}");
                     assert!(report.counts.fold_keys >= checks, "{report}");
                 }
-                _ => {
-                    assert_eq!(report.counts.fold_checks, None, "{report}");
+                DatabaseKind::ImmutableCompact | DatabaseKind::KeylessCompact => {
+                    let checks = report.counts.fold_checks.expect("compact log");
+                    assert!(checks > 0, "{report}");
                     assert_eq!(report.counts.fold_keys, 0, "{report}");
                 }
             }
@@ -350,6 +350,33 @@ mod tests {
                 found.starts_with("the proof failed: ")
                     && found.ends_with("did not verify against the root")
             });
+        }
+    }
+
+    /// A negative control of I14 at the observation boundary of the compact
+    /// adapters: the root the first engine to apply height 4 compares with
+    /// its block's committed root has one byte flipped, with the check
+    /// itself unchanged; every compact adapter fails on its root, and passes
+    /// the same input unplanted.
+    #[test]
+    fn a_root_corrupted_where_a_compact_root_is_checked_fails_the_fold() {
+        use crate::stateful::backend::plant;
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        for database in [DatabaseKind::ImmutableCompact, DatabaseKind::KeylessCompact] {
+            let honest = run_stateful_db_restarts(input(database, 5, 1, 1, 0));
+            assert!(
+                honest.counts.fold_checks.is_some_and(|checks| checks > 0),
+                "{honest}"
+            );
+            let _planted = plant::observe(plant::Observed::RootCorrupted(4));
+            let message = crate::stateful::runner::failure(|| {
+                run_stateful_db_restarts(input(database, 5, 1, 1, 0))
+            });
+            assert!(message.starts_with("I14 violated: "), "{message}");
+            assert!(
+                message.contains(" but the database's root is "),
+                "{message}"
+            );
         }
     }
 

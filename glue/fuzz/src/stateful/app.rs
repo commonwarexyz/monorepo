@@ -409,6 +409,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
                 self.branch_key
                     .then(|| branch_tag(&block.parent, block.context.round.view())),
             )
+            .with_root(block.commitment.root)
         });
         let (root, oldest_retained, fold) = {
             let db = readers

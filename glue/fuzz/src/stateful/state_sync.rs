@@ -201,7 +201,7 @@ async fn run(
         prune,
         pipeline,
         input.sync_batch,
-        settings.nodes(pipeline, input.term_length),
+        runner::note_settings(settings.nodes(pipeline, input.term_length)),
     );
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)

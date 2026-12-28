@@ -9,8 +9,8 @@
 //! judge them against the keyed workload's closed form; the standard
 //! append-only adapters, immutable and keyless, read their writes back from
 //! the operation log and judge them against the append-only closed form; the
-//! compact adapters support no historical reads and read nothing back. The
-//! commitment itself is one
+//! compact adapters support no historical reads and judge only their log's
+//! size and their root. The commitment itself is one
 //! type for every backend, so the block consensus carries does not vary with
 //! the backend. Everything else (runtime setup, networking, scheduling,
 //! waiters, reporting, and the invariants) is shared, and the stateful actor
@@ -363,8 +363,8 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     const READS_BACK: bool;
 
     /// Read the applied database's state back and judge it against the
-    /// closed form of `plan`, or `None` for an adapter that supports no
-    /// historical reads, which reads nothing.
+    /// closed form of `plan`. `None` means the adapter has nothing to read
+    /// back.
     fn read_back(db: &Self::Db, plan: &FoldPlan) -> impl Future<Output = Option<StateFold>> + Send;
 }
 
@@ -401,18 +401,20 @@ macro_rules! compact_retention {
     };
 }
 
-/// The read-back of a compact adapter, which supports no historical reads.
+/// The read-back of a compact adapter, which supports no historical reads:
+/// it reads no write, and judges the log's size and the root
+/// ([`FoldPlan::judge_compact`]).
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
     feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
-macro_rules! no_read_back {
+macro_rules! compact_read_back {
     () => {
-        const READS_BACK: bool = false;
+        const READS_BACK: bool = true;
 
-        async fn read_back(_db: &Self::Db, _plan: &FoldPlan) -> Option<StateFold> {
-            None
+        async fn read_back(db: &Self::Db, plan: &FoldPlan) -> Option<StateFold> {
+            Some(plan.judge_compact(db.size().as_u64(), proof_root(plan.height, db.root())))
         }
     };
 }
@@ -656,6 +658,8 @@ pub(super) enum FoldMismatch {
     /// The append-only log did not have the size or layout the closed form
     /// gives it.
     Log(String),
+    /// The database's root was not the root the applied block committed to.
+    Root { committed: Digest, found: Digest },
 }
 
 impl fmt::Display for FoldMismatch {
@@ -679,6 +683,10 @@ impl fmt::Display for FoldMismatch {
             ),
             Self::Proof(error) => write!(f, "the proof failed: {error}"),
             Self::Log(error) => write!(f, "the log departed from its layout: {error}"),
+            Self::Root { committed, found } => write!(
+                f,
+                "the database's root is {found}, the block committed to {committed}"
+            ),
         }
     }
 }
@@ -710,6 +718,9 @@ type Writes = (Vec<Option<Digest>>, Vec<Option<Digest>>);
 /// - in an append-only workload, the write of every `k` in `1..=height` at
 ///   location `2k - 1` with `k + 1`, behind the initial commit and with a
 ///   commit after each write, and nothing beyond location `2 * height`.
+///
+/// A compact adapter keeps no history, so its read-back judges only the
+/// log's size and, when the plan names one, the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FoldPlan {
     height: u64,
@@ -721,6 +732,9 @@ pub(super) struct FoldPlan {
     sweep: bool,
     /// Under the branch key, the [`branch_tag`] of the block at `height`.
     branch: Option<u64>,
+    /// The root the block at `height` committed to, which a compact
+    /// adapter's database must hold.
+    root: Option<Digest>,
 }
 
 impl FoldPlan {
@@ -735,6 +749,7 @@ impl FoldPlan {
             highest: absent_through.max(height),
             sweep,
             branch: None,
+            root: None,
         }
     }
 
@@ -746,6 +761,14 @@ impl FoldPlan {
     /// judged.
     pub(super) const fn with_branch(mut self, branch: Option<u64>) -> Self {
         self.branch = branch;
+        self
+    }
+
+    /// This read-back of the database that applied the block committing to
+    /// `root`. Only a compact adapter judges it: the others prove what they
+    /// read against the database's root instead.
+    pub(super) const fn with_root(mut self, root: Digest) -> Self {
+        self.root = Some(root);
         self
     }
 
@@ -930,6 +953,32 @@ impl FoldPlan {
         fold
     }
 
+    /// Judge a compact append-only log of `size` operations whose root is
+    /// `root`: first its size against the closed form, then, when the plan
+    /// names one, its root against the block's committed root. It reads no
+    /// write.
+    fn judge_compact(&self, size: u64, root: Digest) -> StateFold {
+        let expected_size = 2 * self.height + 1;
+        let mismatch = if size == expected_size {
+            self.root
+                .filter(|committed| *committed != root)
+                .map(|committed| FoldMismatch::Root {
+                    committed,
+                    found: root,
+                })
+        } else {
+            Some(FoldMismatch::Log(format!(
+                "{size} operations, expected {expected_size}"
+            )))
+        };
+        StateFold {
+            height: self.height,
+            counter: None,
+            keys: 0,
+            mismatch,
+        }
+    }
+
     /// Whether `found` is the append-only write of `height`: its value
     /// `height + 1`, tagged under the branch key as [`Self::with_branch`]
     /// says.
@@ -967,8 +1016,9 @@ impl FoldKey {
     }
 }
 
-/// The root a proof is checked against: the database's, unless a test plants
-/// a corrupted one at this height.
+/// The root a proof, or a compact adapter's committed root, is checked
+/// against: the database's, unless a test plants a corrupted one at this
+/// height.
 fn proof_root(height: u64, root: Digest) -> Digest {
     #[cfg(test)]
     if let Some(corrupted) = plant::corrupted_root(height, root) {
@@ -1058,7 +1108,8 @@ pub(super) mod plant {
     pub(in super::super) enum Observed {
         /// The first value read is one above what the database returned.
         ValueAbove(u64),
-        /// The root the proofs are checked against has one byte flipped.
+        /// The root the proofs, or a compact adapter's committed root, are
+        /// checked against has one byte flipped.
         RootCorrupted(u64),
     }
 
@@ -1223,8 +1274,8 @@ pub(super) mod plant {
         WORKLOAD.get().filter(|planted| planted.height() == height)
     }
 
-    /// The corrupted root the first proof check at `height` sees, if planted;
-    /// the plant is then spent.
+    /// The corrupted root the first proof or committed-root check at
+    /// `height` sees, if planted; the plant is then spent.
     pub(super) fn corrupted_root(height: u64, root: Digest) -> Option<Digest> {
         (OBSERVED.get() == Some(Observed::RootCorrupted(height))).then(|| {
             OBSERVED.set(None);
@@ -1233,7 +1284,7 @@ pub(super) mod plant {
     }
 
     /// `digest` with its last bit flipped.
-    fn flipped(digest: Digest) -> Digest {
+    pub(super) fn flipped(digest: Digest) -> Digest {
         let mut bytes: [u8; 32] = digest.as_ref().try_into().expect("digest is 32 bytes");
         bytes[31] ^= 1;
         Digest::from(bytes)
@@ -1892,7 +1943,8 @@ mod immutable_backend {
     }
 
     /// The compact immutable adapter, which retains only the current Merkle
-    /// peaks and supports no historical reads.
+    /// peaks and supports no historical reads; its read-back judges its
+    /// size and root.
     #[derive(Clone, Copy, Debug, Default)]
     pub(in super::super) struct ImmutableCompact;
 
@@ -1945,7 +1997,7 @@ mod immutable_backend {
 
         compact_retention!();
 
-        no_read_back!();
+        compact_read_back!();
     }
 }
 
@@ -2062,7 +2114,8 @@ mod keyless_backend {
     }
 
     /// The compact keyless adapter, which retains only the current Merkle
-    /// peaks and supports no historical reads.
+    /// peaks and supports no historical reads; its read-back judges its
+    /// size and root.
     #[derive(Clone, Copy, Debug, Default)]
     pub(in super::super) struct KeylessCompact;
 
@@ -2114,7 +2167,7 @@ mod keyless_backend {
 
         compact_retention!();
 
-        no_read_back!();
+        compact_read_back!();
     }
 }
 
@@ -2295,11 +2348,11 @@ mod tests {
     /// heights, which open and move every account and insert, delete, and
     /// re-insert every pool slot: the four adapters that keep history hold
     /// the closed form on a sweep and on a read of one height, and the
-    /// compact adapters read nothing.
+    /// compact adapters, which read no key or write, hold its size.
     #[test]
     fn every_adapter_reads_back_its_closed_form() {
         deterministic::Runner::default().start(|context| async move {
-            async fn check<B: Backend>(context: &deterministic::Context, keys: u64) {
+            async fn check<B: Backend>(context: &deterministic::Context, keys: Option<u64>) {
                 for sweep in [true, false] {
                     let prefix = format!("read-back-{sweep}");
                     let folds = read_backs::<B>(context, &prefix, 9, |height| {
@@ -2307,34 +2360,89 @@ mod tests {
                     })
                     .await;
                     for (height, fold) in (1..).zip(folds) {
-                        if !B::READS_BACK {
-                            assert_eq!(fold, None);
-                            continue;
-                        }
                         let fold = fold.expect("the backend reads back");
                         assert_eq!(fold.mismatch, None, "{} at {height}", B::NAME);
-                        let read = if sweep { height } else { 1 };
-                        assert_eq!(fold.keys as u64, keys + read, "{} at {height}", B::NAME);
+                        let read = match keys {
+                            Some(keys) => keys + if sweep { height } else { 1 },
+                            None => 0,
+                        };
+                        assert_eq!(fold.keys as u64, read, "{} at {height}", B::NAME);
                     }
                 }
             }
-            check::<Any>(&context, 1 + ACCOUNTS + POOL + 2).await;
-            check::<Current>(&context, 1 + ACCOUNTS + POOL + 2).await;
-            check::<ImmutableStandard>(&context, 0).await;
-            check::<KeylessStandard>(&context, 0).await;
-            check::<ImmutableCompact>(&context, 0).await;
-            check::<KeylessCompact>(&context, 0).await;
+            check::<Any>(&context, Some(1 + ACCOUNTS + POOL + 2)).await;
+            check::<Current>(&context, Some(1 + ACCOUNTS + POOL + 2)).await;
+            check::<ImmutableStandard>(&context, Some(0)).await;
+            check::<KeylessStandard>(&context, Some(0)).await;
+            check::<ImmutableCompact>(&context, None).await;
+            check::<KeylessCompact>(&context, None).await;
+        });
+    }
+
+    /// The compact read-back after every one of five heights: it holds when
+    /// the plan names the database's root or none, and departs with the
+    /// root when the plan names another, and with the log's size when the
+    /// plan names a height the database does not hold.
+    #[test]
+    fn compact_adapters_judge_their_size_and_root() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) {
+                let mut databases = fresh::<B>(context, "compact").await;
+                for height in 1..=5 {
+                    databases = apply_height::<B>(databases, height).await;
+                    let reader = databases.reader();
+                    let db = reader.read().await.expect("database writer is live");
+                    let root = B::canonical_root(&db);
+                    let judged = async |plan: FoldPlan| {
+                        B::read_back(&db, &plan)
+                            .await
+                            .expect("the backend reads back")
+                            .mismatch
+                    };
+                    let plan = FoldPlan::new(height, height, true);
+                    assert_eq!(judged(plan).await, None, "{} at {height}", B::NAME);
+                    assert_eq!(
+                        judged(plan.with_root(root)).await,
+                        None,
+                        "{} at {height}",
+                        B::NAME
+                    );
+                    let other = plant::flipped(root);
+                    assert_eq!(
+                        judged(plan.with_root(other)).await,
+                        Some(FoldMismatch::Root {
+                            committed: other,
+                            found: root,
+                        }),
+                        "{} at {height}",
+                        B::NAME
+                    );
+                    let size = 2 * height + 1;
+                    assert_eq!(
+                        judged(FoldPlan::new(height + 1, height + 1, true).with_root(root)).await,
+                        Some(FoldMismatch::Log(format!(
+                            "{size} operations, expected {}",
+                            size + 2
+                        ))),
+                        "{} at {height}",
+                        B::NAME
+                    );
+                }
+            }
+            check::<ImmutableCompact>(&context).await;
+            check::<KeylessCompact>(&context).await;
         });
     }
 
     /// Under the branch key, the read-back of I14 holds on every adapter after
     /// every height, on a sweep and on a read of one height, when the plan
     /// names the tag of the block at its height, and departs at the first
-    /// height when it names another.
+    /// height when it names another on every adapter that reads a key or
+    /// write; a compact adapter reads none.
     #[test]
     fn every_adapter_reads_back_its_branch_key() {
         deterministic::Runner::default().start(|context| async move {
-            async fn check<B: Backend>(context: &deterministic::Context) {
+            async fn check<B: Backend>(context: &deterministic::Context, reads: bool) {
                 let tag = |height: u64| branch_tag(&u64_to_digest(height - 1), View::new(height));
                 for sweep in [true, false] {
                     let prefix = format!("branch-{sweep}");
@@ -2343,10 +2451,7 @@ mod tests {
                     })
                     .await;
                     for (height, fold) in (1..).zip(folds) {
-                        let Some(fold) = fold else {
-                            assert!(!B::READS_BACK, "{}", B::NAME);
-                            continue;
-                        };
+                        let fold = fold.expect("the backend reads back");
                         assert_eq!(fold.mismatch, None, "{} at {height}", B::NAME);
                     }
                 }
@@ -2354,16 +2459,19 @@ mod tests {
                     FoldPlan::new(height, height, true).with_branch(Some(tag(height) ^ 1))
                 })
                 .await;
-                if let Some(fold) = folds.into_iter().next().flatten() {
-                    assert!(fold.mismatch.is_some(), "{}", B::NAME);
-                }
+                let fold = folds
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .expect("the backend reads back");
+                assert_eq!(fold.mismatch.is_some(), reads, "{}", B::NAME);
             }
-            check::<Any>(&context).await;
-            check::<Current>(&context).await;
-            check::<ImmutableStandard>(&context).await;
-            check::<KeylessStandard>(&context).await;
-            check::<ImmutableCompact>(&context).await;
-            check::<KeylessCompact>(&context).await;
+            check::<Any>(&context, true).await;
+            check::<Current>(&context, true).await;
+            check::<ImmutableStandard>(&context, true).await;
+            check::<KeylessStandard>(&context, true).await;
+            check::<ImmutableCompact>(&context, false).await;
+            check::<KeylessCompact>(&context, false).await;
         });
     }
 

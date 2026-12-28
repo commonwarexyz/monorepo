@@ -201,6 +201,7 @@ produces, and on whether a block verifies.
     nodes when `prune == None` or `L` does not crash, and over the surviving 3-node quorum (`P`,
     `O1`, `O2`) when `prune == Some(_)` and `L` crashes (since `L` can legally fall behind the
     marshal prune boundary while down, whereas `P`, `O1`, and `O2` never crash and hold a quorum).
+    The crashed `L` is then waited for without being watched (`excluded: Some(PruneEnabled)`).
   - Clogs and slow links that heal at GST are healed before the heal barrier to the baseline
     full-mesh `LINK` (R28), so an unpruned run is held to I16 as one without them; a pruned run
     with any clog or slow link armed stays safety-only under rule 2 above.
@@ -448,7 +449,7 @@ produces, and on whether a block verifies.
   - post-GST liveness (I16) applies on every run whose engine settings are liveness-safe
     (`HealMode::Progress`, R8): over all four nodes when `prune == None` or `L` does not crash,
     and over the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and `L`
-    crashes;
+    crashes, `L` then waited for but not watched;
   - all four identities are correct, and `L`'s restart is the run's only one;
   - the plan and the partition are re-derived in `glue/fuzz`.
 
@@ -591,7 +592,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `stack.rs` — construction of one engine: channels, dissemination, archives, marshal, Stateful,
   QMDB, and the Simplex engine, plus the restart path.
 - `knobs.rs` — the engine settings of §11: the knob registry and its rows, the run's draw, the
-  per-node plan, and the window scale.
+  per-node plan, the window scale, the resolved summary a failure prints, and the
+  `GLUE_FUZZ_KNOB_OVERRIDE` replay override.
 - `marshal.rs` — the standard and coding marshal variants (payload, dissemination, wrapper, and
   dissemination-channel routing) and the type-erased application and reporter of R23.
 - `app.rs` — the correct application and the faulty application.
@@ -616,6 +618,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   orchestrator each node runs in place of one Simplex engine, I18, I19, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
   database-adapter, torn-crash, and rollback targets.
+- `soak.rs` — the multi-cycle soak test of §10: repeated network cuts, heals and restarts of the
+  restart cluster, then a read-back of every node's reopened database.
 - `liveness.rs` — the unified three-phase GST heal barrier, the mode rules of R8
   (`classify_prune_mode`, `apply_settings`), fresh `Application::finalized` baseline capture,
   target policy, timer-aware post-GST recovery window, the safety-only wait for restarted nodes,
@@ -877,8 +881,7 @@ byte 6.
    `HealMode::SafetyOnly`, the driver runs a bounded safety-only tail until every node applies the
    required heights and every restarted node one height above its baseline at GST, or the tail
    cap expires, reporting `LivenessOutcome::Skipped` with its reason and never failing on timeout.
-   I1-I4 and I9 are checked using the same observations and predicates as before, and I14 for
-   every adapter but the compact ones.
+   I1-I4, I9 and I14 are checked using the same observations and predicates as before.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
@@ -1023,9 +1026,8 @@ Input: `RunBaseExt`, `StateSyncExt` and `PruneExt`, a 6-byte prefix with the tap
    anchor, nothing is left to advance through, and the set is reopened there. Otherwise a runtime
    crash comes in a second pass (step 5), and the set is then rewound to the anchor and advanced
    again. Every re-executed height MUST reproduce the recorded targets and roots. The synced
-   set's members whose adapter is not compact are read back (I14) after convergence, after the
-   prune, after every re-executed height, and after every reopen. The serving and divergent sets
-   are not read.
+   set's members are read back (I14) after convergence, after the prune, after every re-executed
+   height, and after every reopen. The serving and divergent sets are not read.
 5. **Crash.** A height above the anchor and a crash point are drawn from the runtime RNG. The
    set is reopened at the anchor on a context whose syncs suspend, a crash plan is drawn and
    armed, and the set re-executes the heights below the drawn one, each finalization awaited,
@@ -1088,17 +1090,18 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    traffic from `O1` and `O2` remain unfiltered (a 3-of-4 quorum), so staying inside the target
    term past the cap plus the post-GST window is the deadlock the rollback target exists to catch.
 4. **Post-GST recovery and measurement (Phase 2).** With liveness-safe engine settings (R8) the
-   driver enters `HealMode::Progress`, watching all four nodes when `prune == None` or `L` did
-   not crash, and watching the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)`
-   and `L` crashed. It waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
-   per-node `max_applied` baselines, and requires every watched node to advance strictly above
+   driver enters `HealMode::Progress` and waits for all four nodes, watching all four when
+   `prune == None` or `L` did not crash, and watching the surviving 3-node quorum (`P`, `O1`,
+   `O2`) when `prune == Some(_)` and `L` crashed, `L` then waited for but not watched. It waits
+   `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh per-node `max_applied`
+   baselines, and requires every watched node to advance strictly above
    `global_max` and apply `required_heights` distinct heights in views after the target term
    within the timer-derived post-GST recovery window (I16). Otherwise it enters
    `HealMode::SafetyOnly(AggressiveKnobs)`: every node is watched, and the tail waits, at most
    `SAFETY_TAIL_WINDOW`, until every node applies `required_heights` distinct heights in views
    after the target term and a crashed `L` one height above its baseline at GST; the run reports
-   `LivenessOutcome::Skipped` and never fails on timeout. I1-I4, I9 and I13 are checked over all
-   four nodes as in §7.2, and I14 for every adapter but the compact ones.
+   `LivenessOutcome::Skipped` and never fails on timeout. I1-I4, I9, I13 and I14 are checked over
+   all four nodes as in §7.2.
 5. **Report.** The rollback **staged** if all of these hold:
    - `L` sent its notarize vote for a proposal of `v`;
    - `P`'s application accepted that proposal;
@@ -1143,8 +1146,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    A persistent run heals nothing at GST. A temporary run heals at GST as R28 states. A restart
    re-registers the node's channels behind the same clogs. No other link change happens before
    GST, so a spell never meets another one.
-3. **Measurement.** As in §7.2: I1-I4, I9 and I13 are checked, and I14 for every adapter but the
-   compact ones. I15 is checked before each restart and at the measurement point. Whenever a
+3. **Measurement.** As in §7.2: I1-I4, I9, I13 and I14 are checked. I15 is checked before
+   each restart and at the measurement point. Whenever a
    non-empty clog or slow plan persists past GST, Phase 2 runs in
    `HealMode::SafetyOnly(DegradedNetwork)`: a stalled run is not a liveness failure. A run whose
    plans heal at GST runs Phase 2 as §7.2 does, except that a pruned one is safety-only
@@ -1241,8 +1244,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    (`HealMode::SafetyOnly(PruneEnabled)`), or else with an aggressive engine setting
    (`HealMode::SafetyOnly(AggressiveKnobs)`), the tail waits, at most `SAFETY_TAIL_WINDOW`, until
    every node applies the required heights and one height above its baseline at GST, reports
-   `LivenessOutcome::Skipped`, and never fails on timeout. I17, then I1-I3, I9, I13, and I14 for
-   every adapter but the compact ones, are checked before a missed post-GST window fails I16.
+   `LivenessOutcome::Skipped`, and never fails on timeout. I17, then I1-I3, I9, I13, and I14 are
+   checked before a missed post-GST window fails I16.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
    storage, so a crash lands while syncs are in flight and can tear the writes they cover. Every
    crash counts as a stop and a restart of every node, and I13 is checked over each.
@@ -1260,13 +1263,12 @@ to every target. I7-I8 apply to the probe target. I9 applies to every cluster ta
 I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
 and to every cluster target. I13 applies to the restart, database-adapter, state-sync, and
 rollback targets. I14 applies to correct nodes in the Twins, restart, database-adapter,
-state-sync, and rollback targets whose adapter is `any`, `current`, immutable standard, or
-keyless standard, and to the members of those adapters in the database-set target. The compact
-adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
-of the clogged database-adapter and multi-epoch targets. I16 applies to the Twins runs whose
-prefix has a bound and whose engines run neither `Handoff::Vote` nor an aggressive engine setting
-(§7.1), over the three correct identities, and to the runs of the restart,
-database-adapter, clogged database-adapter, state-sync and multi-epoch targets in
+state-sync, and rollback targets, and to every member of the synced set in the database-set
+target. The compact adapters support no historical reads (R19), so they read no key or write.
+I15 applies to the correct nodes of the clogged database-adapter and multi-epoch targets. I16
+applies to the Twins runs whose prefix has a bound and whose engines run neither `Handoff::Vote`
+nor an aggressive engine setting (§7.1), over the three correct identities, and to the runs of
+the restart, database-adapter, clogged database-adapter, state-sync and multi-epoch targets in
 `HealMode::Progress` (R8): over all four correct nodes, except the state-sync joiner when its
 sync had not finished at GST (§7.4), when `prune == None`, and over the nodes that never crash
 when `prune == Some(_)`; and to the `rollback_db` runs in `HealMode::Progress`, every run with
@@ -1286,16 +1288,19 @@ liveness-safe engine settings), over all four correct nodes.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
-  correct nodes; each block's recorded parent is the block at the preceding height, rooted at
-  genesis; and each node's delivery sequence advances by one height at a time from its starting
-  anchor. Delivery is at-least-once and restarts make repeats normal, so an exact repeat of a
+  correct nodes; each block's recorded parent, and the parent its embedded consensus context
+  names, is the block at the preceding height, rooted at genesis; and each node's delivery
+  sequence advances by one height at a time from its starting anchor. Delivery is at-least-once
+  and restarts make repeats normal, so an exact repeat of a
   height already delivered MUST be accepted and a differing repeat MUST NOT. A node that peer
   synced starts its sequence at the floor it synced from, and its first block MUST be the child
   of the block the other correct nodes delivered below it; if no correct node has delivered that
   height by the measurement point, which nodes' in-order delivery makes possible only when the
   synced node is ahead of every other node, the anchor cannot be compared and the run MUST be
   reported as unmeasured rather than as passing. A sync resumed after a crash begins a new
-  sequence at its floor, which MUST NOT lie below an earlier one.
+  sequence at its floor, which MUST NOT lie below an earlier one, and the first block of that
+  sequence MUST be the child of the block the other correct nodes delivered below it, as a synced
+  node's first block is; when none delivered that height, the run is unmeasured.
 - **I2 — Database-state agreement.** For every height finalized by two or more correct nodes,
   those nodes' committed database state for that height MUST be identical. The observable is the
   per-height canonical state commitment each node reaches once the height is applied, recorded per
@@ -1401,7 +1406,9 @@ liveness-safe engine settings), over all four correct nodes.
   The append-only workloads write, at height `k`, one value, `k` plus the bump, under a fresh
   key or as an append, and commit: a node of immutable or keyless standard that applied `h` MUST
   hold that value in the write at location `2k - 1` for every `k` in `1..=h` its log retains,
-  and exactly `2h + 1` operations. Under the branch key the write of `h` MUST carry the tag of
+  and exactly `2h + 1` operations. A node of immutable or keyless compact that applied `h` MUST
+  hold exactly `2h + 1` operations and, in `finalized`, the root the block it applied at `h`
+  committed to. Under the branch key the write of `h` MUST carry the tag of
   the block applied at `h`; an older write carries the tag of a block the read-back does not
   name, so only its value is judged. Apart from the tag of the block at `h`, these closed forms
   are functions of `h` alone. A fold over a
@@ -1411,8 +1418,9 @@ liveness-safe engine settings), over all four correct nodes.
   exactly height `h`, and recorded with the height. On `any` and `current`, every application
   of a height reads the counter, the accounts, the pool, the height key of `h`, and the height
   keys of `h + 1..=m`. On immutable and keyless standard, every application of a height reads
-  the write of `h`, proven against the database's root, and the log's size. The compact
-  adapters read nothing back. The first application after each start, and every application
+  the write of `h`, proven against the database's root, and the log's size. On the compact
+  adapters, every application of a height reads the log's size and the database's root, and
+  no write: they keep no history. The first application after each start, and every application
   of a height that is a power of two, sweep: they read every height key, or every retained
   write, of `1..=h`, and the keyed adapters then prove what they read against the database's
   root. On `any` the sweep proves every operation from the inactivity floor to the tip and
@@ -1421,9 +1429,11 @@ liveness-safe engine settings), over all four correct nodes.
   root, and finds no proof for each key it does not hold. A read or a proof that fails, accounts
   whose total is not the opening total, a key or write the closed form holds that is absent or
   holds another value, a key it does not hold that is present, and a log of another size each
-  violate I14. In the database-set target the same closed forms hold for every synced member
-  that keeps history, at every point §7.5 names, each read a sweep, with the absent keys running
-  to the newest height the serving set applied. The canonical root authenticates the operation
+  violate I14, and so does a compact database whose root is not the one its block committed
+  to. In the database-set target the same closed forms hold for every synced member, at every
+  point §7.5 names, each read a sweep, with the absent keys running to the newest height the
+  serving set applied; a compact member's root is held to the served one by I11, so its
+  read-back judges the log's size alone. The canonical root authenticates the operation
   log but not the index that `get` searches, so a key the index lost or kept after a rewind
   leaves every root, and with it I2, unchanged. A state that every correct node holds
   identically wrong is invisible to I2; I14 checks it against the model.
@@ -1706,13 +1716,46 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    - one decoded input whose scaled clog plan holds messages.
 
    Each explicit plan runs with pruning, holds messages, slows links by class, installs spells,
-   and restarts nodes. Each reads state back (I14), except over the compact adapters, which have
-   none to read. The plan over `any` also moves its oldest retained height. A run without plans
+   and restarts nodes. Each reads state back (I14), over the compact adapters their size and root
+   alone. The plan over `any` also moves its oldest retained height. A run without plans
    measures exactly what the database-adapter target measures on the same input. Unit tests and
    controls verify that the tagged pipeline stream reaches every handoff decision and lookahead
    range, that `round_robin` and `Scripted` propagate optimistic lookahead into `Terms`, and that
    `CorrectApp::prepare` and `FaultyApp::prepare` return early handoffs while keeping faulty
    deviations inside A2 and A3.
+
+   The extreme sweep runs every liveness-safe extreme of the knob registry, the smallest and the
+   largest liveness-safe value of each time and view count and every liveness-safe forwarding and
+   skip policy, on every node of an unpruned restart run, quiet and with one restart before GST:
+   each run holds I16, checked over all four nodes, and its restart, if any, meets a node with
+   state. It runs three corners where the knobs compound the same way: every time and view count
+   at its smallest liveness-safe value, every one at its largest with skips disabled, which
+   stretches the windows by the largest factor, and every one at its smallest with half the nodes
+   taking liveness-safe timers of their own. With a 1 ms leader timeout, below one link's
+   latency, filed as the leader timeout's first liveness-safe value, the quiet run of that extreme
+   holds I16 without the fault and panics with `I16 violated` with it. Unit tests verify that
+   every knob vector and per-node plan a run prints replays as itself through
+   `GLUE_FUZZ_KNOB_OVERRIDE`, that a single knob replaces that knob alone, that a value outside
+   the registry or a vector or plan not as it prints is rejected, and that the summary a failure
+   prints names every knob of every node.
+
+   The soak runs the restart cluster, unpruned, over `any`, immutable compact and keyless
+   standard through three cycles, each cutting one node's links while the other three apply new
+   heights, restoring them until every node applies new heights, then crashing and restarting
+   another node until every node applies new heights again. Every link is then cut, and the soak
+   waits until every node applied every height it was delivered and none recorded anything for a
+   quiet period, so no engine is applying a height it has not recorded. I20 is checked, every
+   engine stops, the end-of-run checks run, and every node's database is opened at its latest
+   checkpoint outside its engine: the soak checks that its root is one a correct node
+   applied (I2), that height no lower than the highest the node applied less `W`, since marshal
+   hands out a height only while fewer than `W` acknowledgements are outstanding and the
+   application acknowledges a height only once it is durable, and no higher than that highest,
+   since no soak node peer syncs and every node settled before it stopped (I13), and its state the
+   closed form of that height (I14). Each negative control first runs the same soak without its
+   fault, which passes. With the root one node's reopened read-back checks against flipped by one
+   byte, the soak fails I14 on that node; with one node's reopened database read as the
+   checkpoint of the lowest height it applied, or with its highest application unrecorded, it
+   fails I13 on that node.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
@@ -1750,8 +1793,7 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    I14 (`fold_checks`, `fold_keys`; the database-set target reports `read_backs`). Across the
    suite every one of these counts MUST be above zero. A run that stalled and measured nothing
    MUST be reported as unmeasured, with its reason, and never counted as passing; a cluster run
-   over an adapter that is not compact, and a database-set run whose set holds one, with no I14
-   read-back is unmeasured too.
+   and a database-set run with no I14 read-back is unmeasured too.
 
    As a negative control, an auditor perturbs the database root observed for one correct engine at
    one height, after Stateful's sync-target validation, and confirms the suite fails under I2 while
@@ -1768,8 +1810,8 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    fails, with the accounts' total for the transfer, in a cluster target and in the
    database-set target, where the serving and synced sets agree and I11 passes too. At the
    observation boundary, after the database answered, the value one engine reads at one height
-   is perturbed, or the root its proofs are checked against has one byte flipped: I14 fails, I1
-   and I2 pass, and `invariants.rs` is unchanged.
+   is perturbed, or the root its proofs, or a compact adapter's committed root, are checked
+   against has one byte flipped: I14 fails, I1 and I2 pass, and `invariants.rs` is unchanged.
 
    The branch key has an ancestry control: on an unpruned restart run under the branch key, the
    first engine to execute height 2 builds and processes every block at that height as a sibling
@@ -1787,7 +1829,10 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    a fixed input whose unplanted run passes. The run then fails under the planted invariant with
    its own message, so no check that runs before it fired:
    - I1: one engine records a delivered block whose parent link is broken; only its recorded
-     copy changes, the block it delivered does not.
+     copy changes, the block it delivered does not. Unit tests of the check also give a node's
+     first block an embedded consensus parent other than genesis, and give the first block of a
+     resumed sync a parent or an embedded consensus parent other than the block the other nodes
+     delivered below it.
    - I2: one engine reports a root with one bit flipped after applying a height.
    - I3: one engine records rejecting a block it accepted.
    - I9: one engine reports retaining operations only from above its prune floor.
@@ -1822,13 +1867,13 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      GST, pass and replay identically; the waiter test in `liveness.rs` checks the wait and its
      bound in isolation. The database-adapter target shares `restarts::execute` and is covered by both
      the restart control and live equivalence tests. On a pruned crashing rollback run, isolating
-     the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`
-     while isolating `P` panics with `I16 violated`. On the standard and coding Twins targets, a
-     checked run (bounded prefix, `Wait` or `Stage`) whose correct nodes cannot reach their
-     post-prefix height count panics with `I16 violated: glue twins: no post-prefix progress`;
-     with a workload fault (I14) planted on the same stalled run, `I14 violated` fires first; and
-     with the same unreachable count, a run without a bound and a `Vote` run pass and record
-     `LivenessOutcome::Skipped(SafetyOnlyTarget)`.
+     the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`,
+     `L` waited for but not watched, while isolating `P` panics with `I16 violated`. On the standard
+     and coding Twins targets, a checked run (bounded prefix, `Wait` or `Stage`) whose correct nodes
+     cannot reach their post-prefix height count panics with
+     `I16 violated: glue twins: no post-prefix progress`; with a workload fault (I14) planted on the
+     same stalled run, `I14 violated` fires first; and with the same unreachable count, a run
+     without a bound and a `Vote` run pass and record `LivenessOutcome::Skipped(SafetyOnlyTarget)`.
      On an unpruned whole-cluster torn-crash run, isolating one node at GST panics with
      `I16 violated`, and with a workload fault (I14) planted on the same run, `I14 violated` fires
      first.
@@ -1908,8 +1953,11 @@ reference implementation and may change without amending this document.
   and a restart.
 - **Engine settings.** Every cluster target MUST draw its engine settings from its tape alone,
   through streams tagged `GLUE_KNOBS_TAG` (0x5e) and `GLUE_HETERO_TAG` (0x5f), distinct from every
-  other stream, so no target's structured input or prefix changes. An empty tape draws the
-  defaults, the stack constants. The settings fix eleven knobs of every engine: the leader timeout,
+  other stream, so no target's structured input or prefix changes, except that when the replay
+  variable `GLUE_FUZZ_KNOB_OVERRIDE` is set its replacements (a printed knob vector, a printed
+  per-node plan, or single knobs) then apply to the drawn settings; unset, it changes nothing, and
+  a value it cannot parse stops the run. An empty tape draws the defaults, the stack constants.
+  The settings fix eleven knobs of every engine: the leader timeout,
   the certification timeout as a gap above it, the timeout retry, the skip timeout as a margin
   above the larger of the certification timeout and the timeout retry, the Simplex fetch timeout
   and fetch retry delay, the resolver timeout and retry of marshal and the database resolver, the
@@ -1939,4 +1987,5 @@ reference implementation and may change without amending this document.
   about what should have been delivered. Records MUST be keyed by engine.
 - **Failure reporting.** A violated invariant MUST panic with a message naming the invariant, the
   engines involved, and the height at which they diverged, and the harness MUST print the
-  reproducing input bytes before the process aborts.
+  reproducing input bytes before the process aborts, and on a cluster target every node's
+  resolved engine settings: each knob's value, the lookahead and the handoff decision.

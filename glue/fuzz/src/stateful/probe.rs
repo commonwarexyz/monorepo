@@ -765,8 +765,11 @@ impl Harness {
                     }
                 })
             };
-            let receiver = Observed::new(receiver, (index == 0).then(|| ledger.clone()));
-            let blocker = ObservedBlocker::new(oracle.control(identity.clone()), ledger.clone());
+            // Only the discovering probe is witnessed: the ledger records its
+            // traffic and its blocks alone.
+            let witness = (index == 0).then(|| ledger.clone());
+            let receiver = Observed::new(receiver, witness.clone());
+            let blocker = ObservedBlocker::new(oracle.control(identity.clone()), witness);
             let (probe, mailbox) = Probe::new(ProbeConfig {
                 context: node.child("probe"),
                 provider: provider.clone(),

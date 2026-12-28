@@ -80,17 +80,20 @@ impl<W: Witness> commonware_p2p::Receiver for Observed<W> {
     }
 }
 
-/// An actor's blocker: reports every block to the witness, then places it on
-/// the simulated network.
+/// An actor's blocker: with a witness it reports every block to it, then
+/// places the block on the simulated network; without one it only places it.
 #[derive(Clone)]
 pub(crate) struct ObservedBlocker<W> {
     inner: Control<PublicKey, deterministic::Context>,
-    witness: W,
+    witness: Option<W>,
 }
 
 impl<W> ObservedBlocker<W> {
-    /// Wrap `inner`, reporting to `witness`.
-    pub(crate) const fn new(inner: Control<PublicKey, deterministic::Context>, witness: W) -> Self {
+    /// Wrap `inner`, reporting to `witness` if there is one.
+    pub(crate) const fn new(
+        inner: Control<PublicKey, deterministic::Context>,
+        witness: Option<W>,
+    ) -> Self {
         Self { inner, witness }
     }
 }
@@ -101,7 +104,9 @@ impl<W: Witness> Blocker for ObservedBlocker<W> {
     // The actor has already logged the block it places; this only forwards it.
     #[allow(clippy::disallowed_methods)]
     fn block(&mut self, peer: PublicKey) -> Feedback {
-        self.witness.blocked(&peer);
+        if let Some(witness) = &self.witness {
+            witness.blocked(&peer);
+        }
         self.inner.block(peer)
     }
 
