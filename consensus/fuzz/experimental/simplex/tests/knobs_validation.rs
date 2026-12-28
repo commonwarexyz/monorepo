@@ -1,0 +1,564 @@
+//! The liveness-safe knob values against the claim of their class
+//! (`core/src/knobs.rs`): on the harness network, engines that take
+//! liveness-safe values keep every liveness check of a run. A case runs one
+//! knob plan in one engine mode on one of two networks:
+//!
+//! - quiet: four honest validators, connected, with the slow certifier pair.
+//!   The run must finalize its containers with no nullification;
+//! - split then heal: four honest validators split into two pairs until GST.
+//!   Neither pair is a quorum, so the run must make its progress after the
+//!   heal.
+//!
+//! The plans are every liveness-safe value of every knob alone, and a pairwise
+//! set of the smallest and largest liveness-safe values of the six timer and
+//! retention knobs; each runs in every handoff at every term length of
+//! [`MODES`], on runtime seeds that answer every handoff request in the case's
+//! own handoff ([`static_handoff_seeds`]). A failed case names the plan's knob vector, every value it
+//! resolves to; a case whose run passed without reaching its checks fails as
+//! blind. The planted control claims an unsafe leader timeout as
+//! liveness-safe ([`Pick::Planted`]), and the quiet case must report it.
+
+#![cfg(feature = "mocks")]
+
+use commonware_consensus::{
+    Handoff,
+    simplex::ForwardPolicy,
+    types::{TermLength, ViewDelta},
+};
+use commonware_consensus_fuzz_core::{
+    BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, FUZZ_LOG_ENV, N4F0C4, ReporterWiring,
+    block_relay,
+    channel_cut::ChannelCutPlan,
+    congestion::CongestionPlan,
+    fault_profile::FaultProfilePlan,
+    hetero::HeteroPlan,
+    knobs::{Knob, KnobPlan, MAX_CHANGED, Pick},
+    reach::{self, labels},
+    storage_io::StorageIoPlan,
+    strategy::StrategyChoice,
+    utils::{Partition, SetPartition},
+};
+use commonware_consensus_fuzz_simplex::{
+    CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, fuzz,
+};
+use commonware_utils::NZU32;
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt,
+    panic::{self, AssertUnwindSafe},
+    process::Command,
+};
+
+/// The engine modes of the cases: each handoff at single-view terms, at
+/// three-view terms and at the longest term length the inputs draw.
+const MODES: [(Handoff<()>, u32); 9] = [
+    (Handoff::Wait, 1),
+    (Handoff::Stage(()), 1),
+    (Handoff::Vote(()), 1),
+    (Handoff::Wait, 3),
+    (Handoff::Stage(()), 3),
+    (Handoff::Vote(()), 3),
+    (Handoff::Wait, 5),
+    (Handoff::Stage(()), 5),
+    (Handoff::Vote(()), 5),
+];
+
+/// The containers a case requires per view of its term length, so a run
+/// spans at least four terms.
+const CONTAINERS_PER_TERM_VIEW: u64 = 4;
+
+/// The containers a case requires on top of [`CONTAINERS_PER_TERM_VIEW`].
+const EXTRA_CONTAINERS: u64 = 4;
+
+/// The two pairs {0, 1} and {2, 3} of [`SetPartition::N4`]: neither holds a
+/// quorum of four validators.
+const SPLIT: usize = 5;
+
+/// The timer and retention knobs of the pairwise set.
+const PAIRWISE: [Knob; 6] = [
+    Knob::LeaderTimeout,
+    Knob::CertificationGap,
+    Knob::TimeoutRetry,
+    Knob::SkipMargin,
+    Knob::FetchTimeout,
+    Knob::ViewRetention,
+];
+
+/// The network of a case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Network {
+    /// Connected, with the slow certifier pair: the run is checked as quiet.
+    Quiet,
+    /// The two pairs of [`SPLIT`] until GST, then connected.
+    SplitThenHeal,
+}
+
+/// One validation run of a plan.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    network: Network,
+    handoff: Handoff<()>,
+    term: u32,
+    /// The runtime tape is its eight bytes.
+    seed: u64,
+}
+
+impl Case {
+    /// The input of the case under `plan`.
+    fn input(&self, plan: KnobPlan) -> FuzzInput {
+        let term = u64::from(self.term);
+        FuzzInput {
+            required_containers: CONTAINERS_PER_TERM_VIEW * term + EXTRA_CONTAINERS,
+            term_length: TermLength::new(NZU32!(self.term)),
+            optimistic_views: ViewDelta::new(if term == 1 { 0 } else { term }),
+            slow_certifiers: self.network == Network::Quiet,
+            handoff: self.handoff,
+            degraded_network: false,
+            degraded_victim: N4F0C4.n as usize - 1,
+            configuration: N4F0C4,
+            partition: match self.network {
+                Network::Quiet => Partition::Connected,
+                Network::SplitThenHeal => Partition::Static(SetPartition::n4(SPLIT)),
+            },
+            strategy: StrategyChoice::AnyScope,
+            mailbox_size: DEFAULT_MAILBOX_SIZE,
+            forwarding: ForwardPolicy::Disabled,
+            certify: CertifyChoice::Always,
+            block_filter: BlockFilterChoice::None,
+            reporting: ReporterWiring::Solo,
+            sizes_enable: false,
+            knobs: plan,
+            congestion: CongestionPlan::default(),
+            hetero: HeteroPlan::default(),
+            channel_cut: ChannelCutPlan::default(),
+            storage_io: StorageIoPlan::default(),
+            fault_profile: FaultProfilePlan::default(),
+            tape: Vec::new(),
+            raw_bytes: self.seed.to_be_bytes().to_vec(),
+        }
+    }
+
+    /// The checks a passing run of the case must have reached.
+    fn witnesses(&self) -> &'static [&'static str] {
+        match self.network {
+            Network::Quiet => &[
+                labels::oracle::QUIET_CHECKED,
+                labels::oracle::LIVENESS_CHECKED,
+            ],
+            Network::SplitThenHeal => &[
+                labels::mode::PARTITION_STATIC,
+                labels::oracle::LIVENESS_CHECKED,
+            ],
+        }
+    }
+
+    /// Runs `plan` on the case. The error names the case, the plan's knob
+    /// vector and why the run fails the class: its panic, or a check it
+    /// passed without reaching.
+    fn run(&self, plan: KnobPlan) -> Result<(), String> {
+        let input = self.input(plan);
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(input)
+        }));
+        let failure = |why: String| format!("{self} {plan}: {why}");
+        if reach::count(labels::mode::HANDOFF_PER_REQUEST) != 0 {
+            return Err(failure(format!(
+                "blind: the run answered handoff requests per request, not with {}",
+                name(self.handoff)
+            )));
+        }
+        if let Err(payload) = result {
+            return Err(failure(panic_text(payload)));
+        }
+        for label in self.witnesses() {
+            if reach::count(label) == 0 {
+                return Err(failure(format!("blind: the run passed without {label}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Case {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let network = match self.network {
+            Network::Quiet => "quiet",
+            Network::SplitThenHeal => "split_then_heal",
+        };
+        let handoff = name(self.handoff);
+        write!(
+            f,
+            "network={network} handoff={handoff} term={} seed={}",
+            self.term, self.seed
+        )
+    }
+}
+
+/// The name of `handoff`.
+const fn name(handoff: Handoff<()>) -> &'static str {
+    match handoff {
+        Handoff::Wait => "wait",
+        Handoff::Stage(()) => "stage",
+        Handoff::Vote(()) => "vote",
+    }
+}
+
+/// The text of a panic payload.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_else(|| "<a panic without text>".to_owned())
+}
+
+/// The runtime seeds, in order, whose tape keeps the case's own handoff: for
+/// one tape in four the runner answers each handoff request with a drawn
+/// decision instead ([`block_relay::arm_per_request`]).
+fn static_handoff_seeds() -> impl Iterator<Item = u64> {
+    (0..).filter(|seed: &u64| block_relay::arm_per_request(&seed.to_be_bytes()).is_none())
+}
+
+/// Every plan of `plans` in every mode of [`MODES`], each case on the next of
+/// [`static_handoff_seeds`].
+fn cases(plans: &[KnobPlan], network: Network) -> Vec<(KnobPlan, Case)> {
+    plans
+        .iter()
+        .flat_map(|plan| MODES.map(|mode| (*plan, mode)))
+        .zip(static_handoff_seeds())
+        .map(|((plan, (handoff, term)), seed)| {
+            let case = Case {
+                network,
+                handoff,
+                term,
+                seed,
+            };
+            (plan, case)
+        })
+        .collect()
+}
+
+/// Runs every case of `plans` on `network` ([`cases`]) and panics with every
+/// failed one.
+fn sweep(plans: &[KnobPlan], network: Network) {
+    let cases = cases(plans, network);
+    assert!(!cases.is_empty());
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(plan, case)| case.run(*plan).err())
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases fail the liveness-safe class:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every liveness-safe value of every knob, alone.
+fn every_safe_value() -> Vec<KnobPlan> {
+    Knob::ALL
+        .into_iter()
+        .flat_map(|knob| {
+            let (safe, _) = knob.counts();
+            (0..safe).map(move |index| KnobPlan::DEFAULT.with(knob, Pick::Safe(index)))
+        })
+        .collect()
+}
+
+/// The liveness-safe picks of `knob` with its smallest and its largest value.
+fn extremes(knob: Knob) -> [Pick; 2] {
+    let (safe, _) = knob.counts();
+    let raw = |pick: &Pick| knob.value(*pick).raw().expect("a timer or a count");
+    let smallest = (0..safe).map(Pick::Safe).min_by_key(raw);
+    let largest = (0..safe).map(Pick::Safe).max_by_key(raw);
+    [
+        smallest.expect("a liveness-safe value"),
+        largest.expect("a liveness-safe value"),
+    ]
+}
+
+/// The pairwise set: plans of three knobs of [`PAIRWISE`] at extremes that
+/// together hold every pair of extremes of two of them. Built greedily: each
+/// row is the first that holds the most pairs no earlier row holds.
+fn pairwise_set() -> Vec<KnobPlan> {
+    let count = PAIRWISE.len();
+    let mut open = BTreeSet::new();
+    for a in 0..count {
+        for b in a + 1..count {
+            for ends in 0..4 {
+                open.insert((a, b, ends & 1, ends >> 1));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    while !open.is_empty() {
+        let mut best: Option<(usize, [(usize, usize); 3])> = None;
+        for a in 0..count {
+            for b in a + 1..count {
+                for c in b + 1..count {
+                    for ends in 0..8 {
+                        let row = [(a, ends & 1), (b, (ends >> 1) & 1), (c, ends >> 2)];
+                        let held = pairs(&row).filter(|pair| open.contains(pair)).count();
+                        if best.is_none_or(|(most, _)| held > most) {
+                            best = Some((held, row));
+                        }
+                    }
+                }
+            }
+        }
+        let (_, row) = best.expect("a row");
+        for pair in pairs(&row) {
+            open.remove(&pair);
+        }
+        rows.push(row.iter().fold(KnobPlan::DEFAULT, |plan, (knob, end)| {
+            let knob = PAIRWISE[*knob];
+            plan.with(knob, extremes(knob)[*end])
+        }));
+    }
+    rows
+}
+
+/// The pairs of extremes of two knobs a row holds, as `(a, b, end of a, end
+/// of b)` with `a < b`.
+fn pairs(row: &[(usize, usize); 3]) -> impl Iterator<Item = (usize, usize, usize, usize)> + '_ {
+    (0..3).flat_map(move |i| (i + 1..3).map(move |j| (row[i].0, row[j].0, row[i].1, row[j].1)))
+}
+
+/// The pairwise cases hold every pair of extremes of two of its knobs in
+/// every handoff at every term length of [`MODES`], each plan is a
+/// liveness-safe plan the knob extension could draw, and the set has fewer
+/// plans than there are such pairs.
+#[test]
+fn the_pairwise_cases_hold_every_pair_of_extremes_in_every_mode() {
+    let set = pairwise_set();
+    let mut held = HashSet::new();
+    for (plan, case) in cases(&set, Network::Quiet) {
+        assert!(plan.is_liveness_safe(), "{plan}");
+        assert_eq!(plan.changed().count(), MAX_CHANGED, "{plan}");
+        let changed: Vec<Knob> = plan.changed().collect();
+        for (i, a) in changed.iter().enumerate() {
+            for b in &changed[i + 1..] {
+                held.insert((
+                    *a,
+                    plan.pick(*a),
+                    *b,
+                    plan.pick(*b),
+                    name(case.handoff),
+                    case.term,
+                ));
+            }
+        }
+    }
+    for (i, a) in PAIRWISE.iter().enumerate() {
+        for b in &PAIRWISE[i + 1..] {
+            for x in extremes(*a) {
+                for y in extremes(*b) {
+                    for (handoff, term) in MODES {
+                        assert!(
+                            held.contains(&(*a, x, *b, y, name(handoff), term)),
+                            "{a}={x:?} {b}={y:?} {handoff:?} {term}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let knob_pairs = PAIRWISE.len() * (PAIRWISE.len() - 1) / 2;
+    assert!(set.len() < knob_pairs * 4, "{}", set.len());
+}
+
+/// The extremes are distinct liveness-safe values, the smaller first.
+#[test]
+fn the_extremes_are_the_ends_of_each_safe_table() {
+    for knob in PAIRWISE {
+        let [low, high] = extremes(knob).map(|pick| knob.value(pick).raw().expect("a value"));
+        assert!(low < high, "{knob}");
+        let (safe, _) = knob.counts();
+        for index in 0..safe {
+            let value = knob.value(Pick::Safe(index)).raw().expect("a value");
+            assert!((low..=high).contains(&value), "{knob}");
+        }
+    }
+}
+
+#[commonware_macros::test_group("slow")]
+#[test]
+fn every_liveness_safe_value_keeps_a_quiet_run_quiet() {
+    sweep(&every_safe_value(), Network::Quiet);
+}
+
+#[commonware_macros::test_group("slow")]
+#[test]
+fn every_liveness_safe_value_makes_progress_after_a_heal() {
+    sweep(&every_safe_value(), Network::SplitThenHeal);
+}
+
+#[commonware_macros::test_group("slow")]
+#[test]
+fn the_pairwise_set_keeps_a_quiet_run_quiet() {
+    sweep(&pairwise_set(), Network::Quiet);
+}
+
+#[commonware_macros::test_group("slow")]
+#[test]
+fn the_pairwise_set_makes_progress_after_a_heal() {
+    sweep(&pairwise_set(), Network::SplitThenHeal);
+}
+
+/// Planted fault: a leader timeout of 30 ms. A slow incoming leader of a
+/// waiting handoff certifies its parent for about 80 ms before it proposes,
+/// so its peers nullify the views it leads. The planted pick claims the
+/// unlisted value as liveness-safe, so the quiet case must report it with its
+/// knob vector. The healthy side is the same case at the default plan.
+#[test]
+fn a_leader_timeout_below_the_certifier_lag_fails_the_quiet_case() {
+    let (plan, case) = planted_case();
+    case.run(KnobPlan::DEFAULT)
+        .expect("the default plan passes the quiet case");
+    assert!(plan.is_liveness_safe(), "{plan}");
+    let failure = case.run(plan).expect_err("the planted timeout must fail");
+    assert!(
+        failure.starts_with(&format!("{case} {plan}: quiet run:")),
+        "{failure}"
+    );
+}
+
+/// The planted case of [`a_leader_timeout_below_the_certifier_lag_fails_the_quiet_case`].
+fn planted_case() -> (KnobPlan, Case) {
+    let case = Case {
+        network: Network::Quiet,
+        handoff: Handoff::Wait,
+        term: 1,
+        seed: first_static_seed(),
+    };
+    (
+        KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Planted(30)),
+        case,
+    )
+}
+
+/// The first of [`static_handoff_seeds`].
+fn first_static_seed() -> u64 {
+    static_handoff_seeds().next().expect("a seed")
+}
+
+/// Set in a child process's environment, so
+/// [`a_child_process_runs_the_planted_case`] runs only there.
+const CHILD_ENV: &str = "KNOBS_VALIDATION_TEST_CHILD";
+
+/// The entry of the child process of
+/// [`a_failed_run_prints_its_knob_vector`], a no-op outside it: the planted
+/// case, uncaught, so the run prints its own failure line.
+#[test]
+fn a_child_process_runs_the_planted_case() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let (plan, case) = planted_case();
+    fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(case.input(plan));
+}
+
+/// A failed run's own failure line, and its configuration line in the fuzz
+/// log, name its plan's knob vector, every value the plan resolves to.
+#[test]
+fn a_failed_run_prints_its_knob_vector() {
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "a_child_process_runs_the_planted_case",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(FUZZ_LOG_ENV, "1")
+        .output()
+        .expect("the child process runs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (plan, case) = planted_case();
+    let vector = plan.to_string();
+    assert!(
+        vector.contains(",track_historical_votes=false,certification_timeout=1030ms,"),
+        "{vector}"
+    );
+    let raw_bytes = case.input(plan).raw_bytes;
+    assert!(
+        stderr.contains(&format!("Panicked with raw_bytes: {raw_bytes:?} {plan} ")),
+        "{stderr}"
+    );
+    let configuration = stderr
+        .lines()
+        .find(|line| line.starts_with("consensus fuzz configuration: "))
+        .expect("the fuzz log prints the configuration");
+    assert!(
+        configuration.contains(&format!(" {plan} input=")),
+        "{configuration}"
+    );
+}
+
+/// An aggressive plan makes the run safety-only, so a case on either network
+/// reports it as blind: it passed without its liveness check.
+#[test]
+fn a_case_reports_a_run_without_its_checks() {
+    let plan = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Aggressive(0));
+    for network in [Network::Quiet, Network::SplitThenHeal] {
+        let case = Case {
+            network,
+            handoff: Handoff::Wait,
+            term: 1,
+            seed: first_static_seed(),
+        };
+        let failure = case.run(plan).expect_err("a safety-only run is blind");
+        assert!(
+            failure.starts_with(&format!("{case} {plan}: blind:")),
+            "{failure}"
+        );
+    }
+}
+
+/// A run whose tape answers handoff requests per request does not run in its
+/// case's handoff, so the case reports it as blind whatever its outcome.
+#[test]
+fn a_case_reports_a_run_outside_its_handoff() {
+    let seed = (0..)
+        .find(|seed: &u64| block_relay::arm_per_request(&seed.to_be_bytes()).is_some())
+        .expect("a tape that answers per request");
+    let case = Case {
+        network: Network::Quiet,
+        handoff: Handoff::Wait,
+        term: 1,
+        seed,
+    };
+    let failure = case
+        .run(KnobPlan::DEFAULT)
+        .expect_err("a run outside its handoff is blind");
+    assert!(
+        failure.starts_with(&format!(
+            "{case} {}: blind: the run answered handoff requests per request",
+            KnobPlan::DEFAULT
+        )),
+        "{failure}"
+    );
+}
+
+/// Every case of the sweeps runs on a tape that keeps its own handoff.
+#[test]
+fn every_case_keeps_its_handoff() {
+    for network in [Network::Quiet, Network::SplitThenHeal] {
+        for (_, case) in cases(&every_safe_value(), network)
+            .into_iter()
+            .chain(cases(&pairwise_set(), network))
+        {
+            assert!(
+                block_relay::arm_per_request(&case.seed.to_be_bytes()).is_none(),
+                "{case}"
+            );
+        }
+    }
+}
