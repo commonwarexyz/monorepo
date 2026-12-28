@@ -28,14 +28,16 @@
 //! height's targets and roots, and re-executes forward from there before the
 //! reopen at the anchor.
 //!
-//! At every one of those points the synced set's members that keep history
-//! are read back against their closed form (I14), each read a sweep that
-//! also proves what it reads against the member's root. A keyed member, `any`
-//! or `current`, holds the counter, the accounts with their opening total,
-//! the pool, and every height key up to the height the set holds, and no
-//! height key above it. An append-only member, immutable or keyless
-//! standard, holds the write of every height it retains and no operation
-//! beyond that height's commit. Compact members read nothing back.
+//! At every one of those points the synced set's members are read back
+//! against their closed form (I14), each read of a member that keeps history
+//! a sweep that also proves what it reads against the member's root. A keyed
+//! member, `any` or `current`, holds the counter, the accounts with their
+//! opening total, the pool, and every height key up to the height the set
+//! holds, and no height key above it. An append-only member, immutable or
+//! keyless standard, holds the write of every height it retains and no
+//! operation beyond that height's commit. A compact member keeps no history
+//! and reads no write: its log holds exactly the operations up to that
+//! height's commit.
 //!
 //! The set shapes cover the single-database implementation for every adapter
 //! class and the tuple implementation, whose generation coordinator regroups
@@ -1355,9 +1357,9 @@ async fn replay<S: Shape>(
 /// I14: every database of `set` whose state is read back holds its closed
 /// form at `height`, every height key or write from 1 through `height` read
 /// and proven, and no height key above it through `newest`, the newest
-/// height the serving set applied. `point` names where in the run the set is
-/// read. Adds the read-backs judged to `read_backs`; a shape of compact
-/// databases reads nothing.
+/// height the serving set applied; a compact database holds the log size of
+/// `height`. `point` names where in the run the set is read. Adds the
+/// read-backs judged to `read_backs`.
 async fn read_back<S: Shape>(
     set: &S::Set,
     height: Height,
@@ -1556,39 +1558,36 @@ mod tests {
         }
     }
 
-    /// The databases of the synced set whose state is read back, every one
-    /// but the compact ones.
+    /// The databases of the synced set, every one of which is read back.
     const fn read_back_members(shape: SetShape) -> usize {
         match shape {
-            SetShape::Single(DatabaseKind::ImmutableCompact | DatabaseKind::KeylessCompact) => 0,
-            SetShape::Triple => 2,
-            _ => 1,
+            SetShape::Single(_) => 1,
+            SetShape::Pair => 2,
+            SetShape::Triple => 3,
         }
     }
 
-    /// Every database of the synced set that keeps history is read back at
-    /// every point of the run (I14): after convergence, after the prune,
-    /// after the reopen at the anchor before the crash, after the reopen at
-    /// the last durable height, after the final reopen at the anchor, and
-    /// after every re-executed height. The compact shapes read nothing.
+    /// Every database of the synced set is read back at every point of the
+    /// run (I14): after convergence, after the prune, after the reopen at
+    /// the anchor before the crash, after the reopen at the last durable
+    /// height, after the final reopen at the anchor, and after every
+    /// re-executed height.
     #[test]
     fn the_synced_set_is_read_back() {
         for shape in SetShape::ALL {
             let report = measured(input(shape, 4, 0, 4, 0, 0, 1));
             assert!(report.crash.is_some(), "{report}");
-            match read_back_members(shape) {
-                0 => assert_eq!(report.read_backs, None, "{report}"),
-                members => assert_eq!(
-                    report.read_backs,
-                    Some(members * (report.reproduced + 5)),
-                    "{report}"
-                ),
-            }
+            assert_eq!(
+                report.read_backs,
+                Some(read_back_members(shape) * (report.reproduced + 5)),
+                "{report}"
+            );
         }
     }
 
     /// A run over a shape whose state is read back is unmeasured without a
-    /// read-back; a run over a compact shape is not held to it.
+    /// read-back; a report of a shape that reads nothing (`None`) is not
+    /// held to it.
     #[test]
     fn a_keyed_run_without_read_backs_is_unmeasured() {
         let report = |read_backs| DbSyncReport {

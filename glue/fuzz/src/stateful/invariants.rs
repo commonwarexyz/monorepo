@@ -540,8 +540,8 @@ pub struct Counts {
     /// crashed: it had been delivered a block above genesis or applied a
     /// height since that start, or that start chose peer state sync.
     pub live_restarts: usize,
-    /// Read-backs of the applied state judged under I14, or `None` for a
-    /// compact adapter, which supports no historical reads.
+    /// Read-backs of the applied state judged under I14, or `None` for an
+    /// adapter that reads nothing back.
     pub fold_checks: Option<usize>,
     /// Keys those read-backs read.
     pub fold_keys: usize,
@@ -2085,7 +2085,8 @@ mod tests {
     }
 
     /// A run over an adapter whose state is read back is unmeasured without a
-    /// read-back; a run over a compact adapter is not held to it.
+    /// read-back; a run over an adapter that reads nothing back (`None`) is
+    /// not held to it.
     #[test]
     fn a_keyed_run_without_read_backs_is_unmeasured() {
         let counts = |fold_checks| Counts {
