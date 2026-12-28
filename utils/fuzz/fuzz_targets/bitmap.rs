@@ -5,8 +5,20 @@ use commonware_codec::{
     Error,
     codec::{EncodeSize, Read, Write},
 };
-use commonware_utils::bitmap::{Atomic, Readable};
+use commonware_utils::{
+    bitmap::{Atomic, Readable},
+    sync::Mutex,
+};
 use libfuzzer_sys::fuzz_target;
+use std::{
+    cell::Cell,
+    panic,
+    sync::{
+        Arc, LazyLock,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread,
+};
 
 const MAX_SIZE: usize = 100_000;
 /// Maximum number of threads setting bits of an [Atomic] bitmap.
@@ -655,32 +667,113 @@ fn check_atomic(len: u64, threads: u8, bits: Vec<u64>) {
     // Threads take interleaved bits, so they race on the same words.
     let atomic = Atomic::zeroes(len);
     let threads = usize::from(threads % MAX_ATOMIC_THREADS) + 1;
-    if threads == 1 {
+    let atomic = if threads == 1 {
         bits.iter().for_each(|&bit| atomic.set(bit));
+        atomic
     } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|stripe| {
-                    let (atomic, bits) = (&atomic, &bits);
-                    scope.spawn(move || {
-                        for &bit in bits.iter().skip(stripe).step_by(threads) {
-                            atomic.set(bit);
-                        }
-                    })
-                })
-                .collect();
-            // The scope returns when the closures are done, which is before the threads exit.
-            // A join waits for the exit, so no thread outlives the input and its leak check.
-            for handle in handles {
-                handle.join().expect("setter thread panicked");
-            }
-        });
-    }
+        set_concurrently(atomic, bits, threads)
+    };
 
     let bitmap = atomic.into_bitmap();
     assert_eq!(bitmap, BitMap::from(&model));
     let ones = model.iter().filter(|&&bit| bit).count() as u64;
     assert_eq!(bitmap.count_ones(), ones);
+}
+
+/// A job of a setter thread: set every `step`-th bit of the input's bits, from index `stripe`.
+struct Job {
+    input: Arc<(Atomic, Vec<u64>)>,
+    stripe: usize,
+    step: usize,
+}
+
+/// The setter threads of [FuzzInput::Atomic]. The first input that needs them starts them and
+/// every later input reuses them, so a process starts at most [MAX_ATOMIC_THREADS] setter threads
+/// whatever the number of inputs it runs.
+struct Setters {
+    /// The job channel of each setter thread.
+    jobs: [SyncSender<Job>; MAX_ATOMIC_THREADS as usize],
+    /// Where the setter threads report each finished job.
+    done: Receiver<thread::Result<()>>,
+}
+
+thread_local! {
+    /// Whether the current thread is a setter thread.
+    static SETTER: Cell<bool> = const { Cell::new(false) };
+}
+
+static SETTERS: LazyLock<Mutex<Setters>> = LazyLock::new(|| {
+    // libFuzzer's panic hook aborts the process. When several setters panic at once, a second
+    // abort can end the process before the first writes the crash input. So a setter's panic only
+    // prints and unwinds into its job, and the fuzzing thread panics once for all of them.
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if SETTER.get() {
+            eprintln!("setter thread {info}");
+        } else {
+            hook(info);
+        }
+    }));
+    let (report, done) = sync_channel(MAX_ATOMIC_THREADS.into());
+    let jobs = core::array::from_fn(|_| {
+        let (jobs, inbox) = sync_channel(1);
+        let report = report.clone();
+        thread::spawn(move || {
+            SETTER.set(true);
+            run_jobs(&inbox, &report);
+        });
+        jobs
+    });
+    Mutex::new(Setters { jobs, done })
+});
+
+/// Runs the jobs that reach a setter thread. The thread lets go of a job's input before it
+/// reports the job, so it holds nothing of an input between inputs.
+fn run_jobs(inbox: &Receiver<Job>, report: &SyncSender<thread::Result<()>>) {
+    for Job {
+        input,
+        stripe,
+        step,
+    } in inbox
+    {
+        let result = panic::catch_unwind(|| {
+            let (atomic, bits) = &*input;
+            for &bit in bits.iter().skip(stripe).step_by(step) {
+                atomic.set(bit);
+            }
+        });
+        drop(input);
+        if report.send(result).is_err() {
+            return;
+        }
+    }
+}
+
+/// Sets `bits` from `threads` setter threads, each taking every `threads`-th bit, and returns
+/// `atomic` once every thread has reported its job.
+fn set_concurrently(atomic: Atomic, bits: Vec<u64>, threads: usize) -> Atomic {
+    let input = Arc::new((atomic, bits));
+    let result = {
+        let setters = SETTERS.lock();
+        for (stripe, jobs) in setters.jobs[..threads].iter().enumerate() {
+            let job = Job {
+                input: Arc::clone(&input),
+                stripe,
+                step: threads,
+            };
+            jobs.send(job).expect("setter thread exited");
+        }
+        // Each report orders the relaxed sets of its job before the conversion to a bitmap.
+        let mut result = Ok(());
+        for _ in 0..threads {
+            let report = setters.done.recv().expect("setter thread exited");
+            result = result.and(report);
+        }
+        result
+    };
+    result.expect("setter thread panicked");
+    let (atomic, _) = Arc::into_inner(input).expect("setter thread kept the input");
+    atomic
 }
 
 #[derive(Arbitrary, Debug)]
