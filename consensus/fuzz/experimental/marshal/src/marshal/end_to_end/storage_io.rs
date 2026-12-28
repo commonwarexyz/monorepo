@@ -42,8 +42,8 @@
 //!   [`JournalFlipPolicy::AllowFlippedPrefix`], or [`FLIP_DIVERGED`]). A flip
 //!   in a Marshal partition
 //!   restarts the victim on the corrupted storage, with every panic of its
-//!   tasks that holds one of the [`CORRUPTION_ERRORS`] accepted for the rest
-//!   of the run: it may stop at the restart or later, when it reads the
+//!   tasks that holds one of the [`CORRUPTION_ERRORS`] or is one of the
+//!   [`CORRUPTION_STOPS`] accepted for the rest of the run: it may stop at the restart or later, when it reads the
 //!   corruption, and then stays down. A run whose flip changed a blob checks
 //!   safety only.
 //!
@@ -56,7 +56,7 @@
 //! lets a panic unwind that carries the exact error of a failure that was not
 //! swallowed and reached the victim in its incarnation, and, in a corrupted
 //! incarnation, a victim task's panic that holds one of the
-//! [`CORRUPTION_ERRORS`]. Any other panic, such as a failed assertion of a
+//! [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. Any other panic, such as a failed assertion of a
 //! victim task, is stray and fails the run at its next check with
 //! [`STRAY_PANIC`]. A storage-owning task of the victim that ends without such
 //! a panic fails it with [`UNEXPECTED_EXIT`]. The run checks for both before
@@ -131,14 +131,36 @@ pub(crate) const RESTART_FAILURE_SWALLOWED: &str =
 pub(crate) const STRAY_PANIC: &str = "MARSHAL-STORAGE-IO violated: stray panic";
 
 /// The errors that the victim's stack reports when it reads a Marshal blob a
-/// flip corrupted, each as an exact fragment of how the stack renders it: a
-/// journal's checksum mismatch, displayed and debug-formatted, and a journal's
-/// corruption, debug-formatted. A victim task's panic in a corrupted
-/// incarnation is a stop only when it holds one of them.
+/// flip corrupted, each as an exact fragment of how the stack renders it,
+/// displayed and debug-formatted: a journal's checksum mismatch, a journal's
+/// corruption, a page that fails its checksum, an archive record that fails
+/// its check, an ordinal record that fails its check, and a freezer whose
+/// stored data does not match its checkpoint. A victim task's panic in a
+/// corrupted incarnation is a stop when it holds one of them.
 pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
     "checksum mismatch: expected=",
     "Journal(ChecksumMismatch(",
+    "corruption detected: ",
     "Journal(Corruption(",
+    "invalid or missing checksum",
+    "Runtime(InvalidChecksum)",
+    "record corrupted",
+    "RecordCorrupted",
+    "invalid record: ",
+    "InvalidRecord(",
+    "checkpoint does not match stored data",
+    "CheckpointMismatch",
+];
+
+/// The whole panic messages of the epoch cache that fails to initialize one of
+/// its archives, a site that drops the storage error: a victim task's panic in
+/// a corrupted incarnation is a stop when it equals one of them.
+pub(crate) const CORRUPTION_STOPS: &[&str] = &[
+    "failed to initialize verified archive",
+    "failed to initialize notarized archive",
+    "failed to initialize certified archive",
+    "failed to initialize notarizations archive",
+    "failed to initialize finalizations archive",
 ];
 
 /// The prefix of the failure of a victim task that returned without a panic
@@ -215,13 +237,15 @@ pub(crate) const EPOCH_CACHE: &str = "-cache-cache-";
 /// victim on the same error. So is a panic of any task that carries it: the
 /// victim's Marshal application wrapper runs outside its storage stack and
 /// awaits the syncs of its writes. In a corrupted incarnation, a panic of its
-/// tasks is accepted when it holds one of the [`CORRUPTION_ERRORS`].
+/// tasks is accepted when it holds one of the [`CORRUPTION_ERRORS`] or is one
+/// of the [`CORRUPTION_STOPS`].
 fn controller(prefixes: Vec<String>, tape: &[u8]) -> StorageFaultController {
     let controller = StorageFaultController::new_prefixes(prefixes, tape);
     controller.exempt(Ops::SCAN, EPOCH_CACHE);
     controller.set_accept_after_delivery(true);
     controller.set_accept_carried_failures(true);
     controller.set_corruption_errors(CORRUPTION_ERRORS);
+    controller.set_corruption_stops(CORRUPTION_STOPS);
     controller
 }
 
@@ -1231,8 +1255,15 @@ mod tests {
     /// of bounds, a teardown or a planted stop without a storage error.
     #[test]
     fn each_corruption_error_holds_the_storage_error_it_names() {
-        use commonware_storage::{archive, freezer, journal};
+        use commonware_runtime::Error as RuntimeError;
+        use commonware_storage::{archive, freezer, journal, ordinal};
         let checksum = || journal::Error::ChecksumMismatch(1, 2);
+        let corruption = || journal::Error::Corruption("a torn section".into());
+        let page = || {
+            archive::Error::Freezer(freezer::Error::Journal(journal::Error::Runtime(
+                RuntimeError::InvalidChecksum,
+            )))
+        };
         let rendered = [
             format!(
                 "failed to get block: freezer error: journal error: {}",
@@ -1243,10 +1274,38 @@ mod tests {
                 archive::Error::Journal(checksum())
             ),
             format!(
+                "failed to get block: {}",
+                archive::Error::Journal(corruption())
+            ),
+            format!(
                 "failed to initialize finalizations by height archive: {:?}",
-                archive::Error::Freezer(freezer::Error::Journal(journal::Error::Corruption(
-                    "a torn section".into()
-                )))
+                archive::Error::Freezer(freezer::Error::Journal(corruption()))
+            ),
+            format!("failed to get finalization: {}", page()),
+            format!(
+                "failed to initialize finalized blocks archive: {:?}",
+                page()
+            ),
+            format!("failed to get block: {}", archive::Error::RecordCorrupted),
+            format!(
+                "failed to initialize verified archive: {:?}",
+                archive::Error::RecordCorrupted
+            ),
+            format!(
+                "failed to get finalization: {}",
+                archive::Error::Ordinal(ordinal::Error::InvalidRecord(4))
+            ),
+            format!(
+                "failed to initialize finalizations by height archive: {:?}",
+                archive::Error::Ordinal(ordinal::Error::InvalidRecord(4))
+            ),
+            format!(
+                "failed to get block: {}",
+                archive::Error::Freezer(freezer::Error::CheckpointMismatch)
+            ),
+            format!(
+                "failed to initialize finalized blocks archive: {:?}",
+                archive::Error::Freezer(freezer::Error::CheckpointMismatch)
             ),
         ];
         assert_eq!(CORRUPTION_ERRORS.len(), rendered.len());
@@ -1271,7 +1330,31 @@ mod tests {
                     .any(|error| unrelated.contains(error)),
                 "{unrelated}"
             );
+            assert!(!CORRUPTION_STOPS.contains(&unrelated), "{unrelated}");
         }
+    }
+
+    /// The corruption stops are the messages of the epoch cache that fails to
+    /// initialize one of its five archives, and a stop of the stack's own
+    /// archive whose message starts with the same text and debug-formats an
+    /// injected failure is none of them.
+    #[test]
+    fn the_corruption_stops_are_the_epoch_cache_archives_that_fail_to_initialize() {
+        let archives = [
+            "verified",
+            "notarized",
+            "certified",
+            "notarizations",
+            "finalizations",
+        ];
+        let messages: Vec<String> = archives
+            .iter()
+            .map(|name| format!("failed to initialize {name} archive"))
+            .collect();
+        assert_eq!(CORRUPTION_STOPS, messages);
+        let injected = "failed to initialize finalizations archive: Journal(Runtime(Io(Custom { \
+            kind: Other, error: \"storage_io: injected read failure\" })))";
+        assert!(!CORRUPTION_STOPS.contains(&injected));
     }
 
     #[test]
