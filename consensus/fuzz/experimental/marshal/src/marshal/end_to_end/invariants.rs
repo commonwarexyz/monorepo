@@ -1538,14 +1538,19 @@ pub(super) fn check_scenario_progress(outcome: &ScenarioOutcome) {
 mod tests {
     use super::{
         super::{
-            app::BuildableBlock,
-            coding_stack::{CodingB, CodingCtx, CodingSchemeOf, CommitmentOf},
+            app::{AlwaysAcceptBlockBuilderApp, BuildableBlock, NodeRole},
+            coding_stack::{
+                CodingB, CodingCtx, CodingSchemeOf, CommitmentOf, FaultScope, FaultyProposer,
+                ProposalFault,
+            },
+            twins::SchemeOf,
         },
         *,
     };
     use commonware_consensus::{
+        Application as _,
         simplex::marshal::{
-            Update,
+            Update, ancestry,
             coding::types::coding_config_for_participants,
             mocks::block::{Block as MockBlock, EmptyBlock, encode_block, ready},
         },
@@ -1555,6 +1560,7 @@ mod tests {
     use commonware_cryptography::{
         Committable as _, Sha256, ed25519::PublicKey as Ed25519PublicKey,
     };
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{Acknowledgement as _, NZUsize, acknowledgement::Exact, test_rng};
 
     type TestContext = SimplexContext<Sha256Digest, Ed25519PublicKey>;
@@ -2288,6 +2294,87 @@ mod tests {
     )]
     fn refused_valid_block_after_a_header_mismatch_is_rejected() {
         let (invariant, payload, header) = coded_chain(None, 2);
+        invariant.record_verify(header, payload);
+
+        invariant.check_certification(round(2), payload, false);
+    }
+
+    /// The view-2 proposal of a compromised proposer with `fault` over a
+    /// view-1 block, with only what the proposer and its inner application record.
+    /// Returns the invariant over that registry, the proposal's commitment
+    /// and a view-2 header other than its embedded one.
+    fn faulty_proposal(
+        fault: Option<ProposalFault>,
+    ) -> (
+        HeaderMismatchInvariant<SimplexCertificateMock, (), TestCommitment>,
+        TestCommitment,
+        CodingCtx<SimplexCertificateMock>,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let genesis = TestCodingBlock::build(
+                coding_context(0, commitment(0)),
+                digest(0),
+                Height::zero(),
+                0,
+            );
+            let first = TestCodingBlock::build(
+                coding_context(1, commitment_of(&genesis)),
+                genesis.digest(),
+                Height::new(1),
+                1,
+            );
+            let registry = BlockContextRegistry::default();
+            let inner = AlwaysAcceptBlockBuilderApp::<
+                CodingCtx<SimplexCertificateMock>,
+                SchemeOf<SimplexCertificateMock>,
+                TestCodingBlock,
+            >::new(NodeRole::Compromised, Handoff::Wait, None)
+            .with_block_contexts(registry.clone());
+            let mut proposer = FaultyProposer::<SimplexCertificateMock, _>::new(
+                inner,
+                fault,
+                FaultScope::Term,
+                TermLength::new(commonware_utils::NZU32!(1)),
+                registry.clone(),
+            );
+            let embedded = coding_context(2, commitment_of(&first));
+            let block = proposer
+                .propose(
+                    (context.child("propose"), embedded.clone()),
+                    ancestry::from_iter([ready(first)]),
+                    (),
+                )
+                .await
+                .expect("the proposer builds on its parent");
+            let mut header = embedded;
+            header.parent = (View::zero(), commitment_of(&genesis));
+            let invariant = HeaderMismatchInvariant::coding(
+                ApplicationChoice::AlwaysAccept,
+                (),
+                |_, _, _| false,
+                registry,
+                "test".into(),
+            );
+            (invariant, commitment_of(block.inner()), header)
+        })
+    }
+
+    #[test]
+    fn refused_faulty_proposals_after_a_header_mismatch_pass() {
+        for fault in [ProposalFault::SkippedHeight, ProposalFault::WrongParent] {
+            let (invariant, payload, header) = faulty_proposal(Some(fault));
+            invariant.record_verify(header, payload);
+
+            invariant.check_certification(round(2), payload, false);
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "marshal invariant violated: certification reused a header-scoped verification rejection"
+    )]
+    fn refused_honest_proposal_after_a_header_mismatch_is_rejected() {
+        let (invariant, payload, header) = faulty_proposal(None);
         invariant.record_verify(header, payload);
 
         invariant.check_certification(round(2), payload, false);
