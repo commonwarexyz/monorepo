@@ -53,14 +53,19 @@ pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 /// [`BUDGET`]: crate::iouring::wheel::BUDGET
 pub(super) const BACKLOG_SLICE: Duration = Duration::from_micros(50);
 
+/// Most polls a batch makes between two reads of the clock, and so the most
+/// long polls that a run of short ones can hide.
+const MAX_STEP: u64 = 16;
+
 /// The poll count at which a batch reads the clock again, after `polled` polls
 /// in `elapsed` with `left` until its end. It waits for half of the polls that
-/// still fit at this rate, at least one and at most twice as many as were made,
-/// so a few short polls cannot hide many long ones behind them.
+/// still fit at this rate, but for at least one, and for at most twice as many
+/// as were made or [`MAX_STEP`], whichever is fewer. Neither a few short polls
+/// nor a long run of them can then hide many long ones behind them.
 fn recheck(polled: usize, elapsed: Duration, left: Duration) -> usize {
     let polls = polled as u64;
     let fit = left.as_nanos() as u64 * polls / (elapsed.as_nanos() as u64).max(1);
-    polled + (fit / 2).clamp(1, 2 * polls) as usize
+    polled + (fit / 2).clamp(1, (2 * polls).min(MAX_STEP)) as usize
 }
 
 /// The threads of the pool workers after worker zero, which runs on the
@@ -136,7 +141,9 @@ impl Worker {
     /// The batch times itself. It reads the clock at its start, after its first
     /// poll, and then where [`recheck`] places the next read from the rate of
     /// its polls so far. Short polls cost few reads, and polls of a steady
-    /// length overrun the end by at most about one of them.
+    /// length overrun the end by at most about one of them. While a backlog is
+    /// left, the batch reads the clock after every poll, so polls of any length
+    /// overrun the slice by at most one.
     ///
     /// A batch past its end goes on until the run queue has room. A pass into a
     /// full queue still fires one due sleep, whose wake would overflow the
@@ -171,7 +178,11 @@ impl Worker {
             if polled == check {
                 let now = Instant::now();
                 if now < end {
-                    check = recheck(polled, now - start, end - now);
+                    check = if self.backlog {
+                        polled + 1
+                    } else {
+                        recheck(polled, now - start, end - now)
+                    };
                 } else if self.local.borrow().ready().room() > 0 {
                     break;
                 } else {
@@ -1373,24 +1384,95 @@ mod tests {
     }
 
     /// A batch reads the clock again after half of the polls that still fit at
-    /// its rate so far, but after at least one poll and at most twice as many
-    /// as it has made.
+    /// its rate so far, but after at least one poll, and after at most twice as
+    /// many as it has made and at most [`MAX_STEP`].
     #[test]
     fn test_recheck_halves_the_polls_that_fit() {
         let us = Duration::from_micros;
 
-        // Of the 40 polls of 10 us that fit after the first 10, wait for 20,
-        // then for 10 of the 20 that fit after 30.
-        assert_eq!(recheck(10, us(100), us(400)), 30);
-        assert_eq!(recheck(30, us(300), us(200)), 40);
+        // Of the 20 polls of 10 us that fit after the first 10, wait for 10,
+        // then for 5 of the 10 that fit after 20.
+        assert_eq!(recheck(10, us(100), us(200)), 20);
+        assert_eq!(recheck(20, us(200), us(100)), 25);
 
         // Once at most three fit, read the clock after each poll.
         assert_eq!(recheck(40, us(400), us(39)), 41);
         assert_eq!(recheck(1, us(500), us(1)), 2);
 
-        // Polls too short to measure at most triple the count.
+        // Polls too short to measure at most triple the count, and never hide
+        // more than `MAX_STEP` polls.
         assert_eq!(recheck(1, Duration::ZERO, BATCH_TIME), 3);
-        assert_eq!(recheck(9, Duration::ZERO, BATCH_TIME), 27);
+        assert_eq!(recheck(3, Duration::ZERO, BATCH_TIME), 9);
+        assert_eq!(recheck(9, Duration::ZERO, BATCH_TIME), 25);
+        assert_eq!(recheck(41, Duration::ZERO, BATCH_TIME), 57);
+    }
+
+    /// While a backlog is left, a batch lasts its slice, although the bound the
+    /// backlog leaves is due from the start, and ends after the first poll that
+    /// outlasts the slice, however short the polls before it were.
+    ///
+    /// Many timers due at once, whose wakes do nothing, keep a backlog over
+    /// several passes while one task requeues itself. In each batch, its first
+    /// polls are short and those after them outlast the slice.
+    #[test]
+    fn test_backlog_slice_ends_after_the_first_long_poll() {
+        /// Due timers, enough for several passes of at most a budget each.
+        const TIMERS: usize = 16 * BUDGET as usize;
+
+        /// Short polls at the start of each batch.
+        const SHORT: usize = 3;
+
+        Runner::new(config()).start(|context| async move {
+            let poller = LongPoller::spawn_until(
+                &context,
+                Duration::ZERO,
+                (Runs::default(), None, 0usize),
+                |(runs, inserted, longest)| {
+                    let (turn, run) = runs.count();
+                    let local = Local::current().unwrap();
+                    if inserted.is_none() {
+                        let mut local = local.borrow_mut();
+                        for _ in 0..TIMERS {
+                            local.timers_mut().insert_due(Waker::noop().clone());
+                        }
+
+                        *inserted = Some(turn);
+                        return false;
+                    }
+
+                    // The batch that inserted the timers began without a
+                    // backlog.
+                    if *inserted == Some(turn) {
+                        return false;
+                    }
+
+                    // The backlog has drained once no due bound is left.
+                    let bound = local.borrow().next_deadline();
+                    if bound.is_none_or(|bound| bound > Instant::now()) {
+                        return true;
+                    }
+
+                    *longest = run.max(*longest);
+                    if run > SHORT {
+                        let began = Instant::now();
+                        while began.elapsed() < 2 * BACKLOG_SLICE {
+                            std::hint::spin_loop();
+                        }
+                    }
+
+                    false
+                },
+            );
+            let (_, _, longest) = poller.finish().await;
+
+            // Were each batch cut at the due bound, it would hold one poll.
+            // Were the clock read where `recheck` places it, long polls would
+            // hide behind the short ones.
+            assert!(
+                (2..=SHORT + 1).contains(&longest),
+                "longest run of polls between passes beside a backlog: {longest}"
+            );
+        });
     }
 
     /// A sleep that comes due during a burst of short polls after an idle wait
