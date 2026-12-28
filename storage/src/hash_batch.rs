@@ -85,3 +85,36 @@ impl HashBatch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::hasher::{HINTED_PAIRS, HINTED_SLOTS, Usable};
+    use commonware_cryptography::Sha256;
+    use commonware_parallel::Sequential;
+
+    #[test]
+    fn width_mismatch_restarts_the_unfinished_group() {
+        // The last pair has the expected total length but needs different slot widths.
+        //
+        //   prefix bytes   2 2 2 2 | 2 2   1 3 | 2
+        //   execution      packed  | pair pair | single
+        let prefixes: [&[u8]; 9] = [
+            b"aa", b"bb", b"cc", b"dd", b"ee", b"ff", b"g", b"hhh", b"ii",
+        ];
+        let mut out = prefixes.map(|prefix| Sha256::hash(&[prefix]));
+        let expected: [_; 9] =
+            core::array::from_fn(|i| Sha256::hash(&[prefixes[i], out[i].as_ref()]));
+
+        // Restarting the group must use the original digests of its first two slots.
+        let batch = HashBatch::new::<Usable>(2, out.len()).unwrap();
+        HINTED_SLOTS.set(0);
+        HINTED_PAIRS.set(0);
+        batch.hash::<Usable, _>(&Sequential, &mut Vec::new(), &mut out, |i, digest| {
+            (prefixes[i], digest)
+        });
+        assert_eq!(out, expected);
+        assert_eq!(HINTED_SLOTS.get(), 4);
+        assert_eq!(HINTED_PAIRS.get(), 2);
+    }
+}
