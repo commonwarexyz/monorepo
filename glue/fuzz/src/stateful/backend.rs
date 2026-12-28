@@ -1111,6 +1111,10 @@ pub(super) mod plant {
         /// The named eligible node is isolated at GST by removing all of its
         /// links right at the heal barrier (I16).
         StallAfterGst(usize),
+        /// Once the run's network starts, identity `blocker` blocks identity
+        /// `blocked` through its network control, as an engine that judged
+        /// what the peer sent invalid does (I20).
+        Blocks { blocker: usize, blocked: usize },
     }
 
     /// How far [`Reported::InflatedProcessed`] raises a processed height:
@@ -1242,6 +1246,18 @@ pub(super) mod plant {
             REPORTED.set(None);
         }
         hit
+    }
+
+    /// The pair of identities to block if [`Reported::Blocks`] is planted;
+    /// the plant is then spent.
+    pub(in super::super) fn blocks() -> Option<(usize, usize)> {
+        match REPORTED.get() {
+            Some(Reported::Blocks { blocker, blocked }) => {
+                REPORTED.set(None);
+                Some((blocker, blocked))
+            }
+            _ => None,
+        }
     }
 
     /// The node to isolate at GST if [`Reported::StallAfterGst`] is planted;

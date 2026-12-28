@@ -36,13 +36,13 @@ use super::{
     JOINER_CRASH_STEP, NUM_IDENTITIES,
     backend::Any,
     input::{PruneControls, StatefulStateSyncFuzzInput},
-    invariants::EngineObservations,
+    invariants::{self, EngineObservations},
     knobs::{ClusterSettings, NodeSettings},
     liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, Watch},
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{PipelineConfig, SYNC_CONFIG},
-    trace_oracle, yielding_sync,
+    tags, trace_oracle, yielding_sync,
 };
 use commonware_consensus::{
     simplex::elector::RoundRobin,
@@ -88,7 +88,7 @@ pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
 fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineConfig) -> RunReport {
     // The joiner crash draws its downtime from the restart stream before the
     // schedule draws its events.
-    let mut restart_rng = FuzzRng::new(input.raw_bytes.clone());
+    let mut restart_rng = tags::tagged(&input.raw_bytes, tags::RESTART_SCHEDULE_TAG);
     let joiner = input
         .joiner_crash
         .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
@@ -325,6 +325,7 @@ async fn run(
     .await;
 
     trace_oracle::check(&trace);
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts)

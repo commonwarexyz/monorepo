@@ -151,6 +151,7 @@ pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;
 mod storage_io;
+mod tags;
 mod torn_crash;
 mod trace_oracle;
 #[cfg(any(

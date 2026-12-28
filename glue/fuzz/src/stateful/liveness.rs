@@ -761,6 +761,87 @@ fn format_stall(phase: &Phase<'_>, watches: &[Watch], current: &[u64], extra: &s
     )
 }
 
+/// The heal modes of uniformly drawn inputs, by cause, for the tests that
+/// measure how many runs of a target check liveness.
+#[cfg(test)]
+pub(super) mod shares {
+    use super::HealMode;
+    use rand::{Rng as _, RngExt as _};
+    use std::{collections::BTreeMap, fmt};
+
+    /// The inputs a measurement draws.
+    pub(crate) const INPUTS: usize = 1024;
+
+    /// The longest input a measurement draws.
+    const MAX_LEN: usize = 256;
+
+    /// How far, in percentage points, a measured share may stray from the
+    /// share the draws give: four standard deviations of a share near one
+    /// half over [`INPUTS`] inputs, plus the inputs whose draws the analytic
+    /// share leaves out, such as those that arm no network plan.
+    pub(crate) const TOLERANCE: f64 = 7.0;
+
+    /// The bytes of [`INPUTS`] inputs from the test rng, each of a uniform
+    /// length up to [`MAX_LEN`] with uniform bytes.
+    pub(crate) fn inputs() -> impl Iterator<Item = Vec<u8>> {
+        let mut rng = commonware_utils::test_rng();
+        (0..INPUTS).map(move |_| {
+            let mut bytes = vec![0; rng.random_range(0..=MAX_LEN)];
+            rng.fill_bytes(&mut bytes);
+            bytes
+        })
+    }
+
+    /// How many runs take each heal mode: `progress`, or the reason a run
+    /// checks safety only.
+    pub(crate) struct Shares {
+        counts: BTreeMap<String, usize>,
+        total: usize,
+    }
+
+    impl Shares {
+        pub(crate) fn of(modes: impl IntoIterator<Item = HealMode>) -> Self {
+            let mut counts = BTreeMap::new();
+            let mut total = 0;
+            for mode in modes {
+                let cause = match mode {
+                    HealMode::Progress => "progress".to_string(),
+                    HealMode::SafetyOnly(skip) => skip.to_string(),
+                };
+                *counts.entry(cause).or_default() += 1;
+                total += 1;
+            }
+            Self { counts, total }
+        }
+
+        /// The share of the runs that take `cause`, in percent.
+        pub(crate) fn percent(&self, cause: &str) -> f64 {
+            let count = self.counts.get(cause).copied().unwrap_or(0);
+            100.0 * count as f64 / self.total as f64
+        }
+
+        /// Asserts that `cause` takes `expected` percent of the runs, within
+        /// [`TOLERANCE`].
+        pub(crate) fn assert_near(&self, cause: &str, expected: f64) {
+            let measured = self.percent(cause);
+            assert!(
+                (measured - expected).abs() <= TOLERANCE,
+                "{cause}: {measured:.1} % measured, {expected:.1} % expected: {self}"
+            );
+        }
+    }
+
+    impl fmt::Display for Shares {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{} inputs:", self.total)?;
+            for cause in self.counts.keys() {
+                write!(f, " {cause}={:.1}%", self.percent(cause))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
