@@ -134,9 +134,11 @@ impl Worker {
     /// The batch ends [`BATCH_TIME`] after it starts, or [`BACKLOG_SLICE`]
     /// after while the latest service pass left work behind (see
     /// [`Worker::backlog`]). It ends sooner if the worker's next sleep or
-    /// request deadline comes due in between, since only a pass fires it. That
-    /// deadline is the cached bound at the start, which can be early, costing
-    /// an extra pass, and misses registrations made during the batch.
+    /// request deadline comes due in between, since only a pass fires it, and
+    /// after one poll if that deadline came due between the latest pass and the
+    /// start. The deadline is the cached bound at the start, which can be
+    /// early, costing an extra pass, and misses registrations made during the
+    /// batch.
     ///
     /// The batch times itself. It reads the clock at its start, after its first
     /// poll, and then where [`recheck`] places the next read from the rate of
@@ -166,8 +168,9 @@ impl Worker {
             BATCH_TIME
         };
         let mut end = start + time;
+        // A backlog keeps its bound due, so only a later one cuts its slice.
         if let Some(deadline) = self.local.borrow().next_deadline()
-            && deadline > start
+            && (deadline > start || !self.backlog)
         {
             end = end.min(deadline);
         }
@@ -1535,6 +1538,59 @@ mod tests {
             late.sort_unstable();
             let median = late[ROUNDS / 2];
             assert!(median <= 6, "median lateness of {median} polls");
+        });
+    }
+
+    /// A deadline that comes due between a pass that left no backlog and the
+    /// next batch ends that batch after one poll, so the sleep fires before the
+    /// second. The polls are short, so without the deadline the batch would
+    /// make many of them first.
+    #[test]
+    fn test_deadline_due_before_a_batch_ends_it_after_one_poll() {
+        Runner::new(config()).start(|context| async move {
+            // A sleeper that waits for its waker, which a timer will hold.
+            let pool = context.shared.pool.clone();
+            let mut sleeper = Recorded::spawn(&context, 1);
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while sleeper.wakers.lock().is_empty() {
+                assert!(Instant::now() < deadline, "the sleeper must poll once");
+                reschedule().await;
+            }
+
+            // Once the turn's own pass is over, register a timer for the
+            // sleeper that is already due.
+            let due = Arc::new(AtomicBool::new(false));
+            on_next_park(&pool, 0, ParkPoint::AfterMessages, {
+                let waker = sleeper.wakers.lock().pop().unwrap();
+                let due = due.clone();
+                move || {
+                    let local = Local::current().unwrap();
+                    local.borrow_mut().timers_mut().insert_due(waker);
+                    due.store(true, Ordering::Relaxed);
+                }
+            });
+
+            // Count the polls of a task that requeues itself from then until
+            // the sleeper has run.
+            let poller = LongPoller::spawn_until(&context, Duration::ZERO, 0usize, {
+                let ran = sleeper.ran.clone();
+                move |waited| {
+                    let ran = ran.load(Ordering::SeqCst) == 1;
+                    if due.load(Ordering::Relaxed) && !ran {
+                        *waited += 1;
+                    }
+
+                    ran
+                }
+            });
+            let waited = poller.finish().await;
+            for task in mem::take(&mut sleeper.tasks) {
+                task.await.unwrap();
+            }
+
+            // One poll ends the batch, and one more runs ahead of the sleeper,
+            // which the pass in between wakes to the tail of the run queue.
+            assert!(waited <= 2, "a due sleep waited for {waited} polls");
         });
     }
 
