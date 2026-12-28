@@ -909,6 +909,11 @@ pub mod tests {
             }
         }
 
+        /// Push a new task's runnable into the global queue.
+        fn push_global(&mut self) {
+            self.tasks.push(push(&self.pool, &self.set));
+        }
+
         /// Discard `runnable` and return its task's name.
         fn discard(&self, runnable: Runnable) -> usize {
             let polled = task_of(&runnable).as_ptr();
@@ -927,10 +932,17 @@ pub mod tests {
                 queued.push(self.discard(runnable));
             }
             assert_eq!(queued, tasks);
+        }
+    }
 
-            for task in self.tasks {
+    impl Drop for Placer {
+        /// Dispose of every task, also when a failed assertion unwinds. A task
+        /// freed with its future would panic again and abort the test binary.
+        fn drop(&mut self) {
+            for task in &self.tasks {
                 task.clear();
             }
+            self.ready.discard();
         }
     }
 
@@ -955,16 +967,15 @@ pub mod tests {
     #[test]
     fn test_second_spawn_exports_no_pair_behind_global_work() {
         let mut placer = Placer::new(3);
-        let queued = push(&placer.pool, &placer.set);
+        placer.push_global();
 
         with_root_poll(|| {
             assert_eq!(placer.place(Origin::Spawn), Put::Local);
-            assert_eq!(placer.place(Origin::Spawn), Put::Global(1));
+            assert_eq!(placer.place(Origin::Spawn), Put::Global(2));
         });
 
-        placer.pool.pop().unwrap().discard();
-        queued.clear();
-        placer.finish(&[0]);
+        assert_eq!(placer.discard(placer.pool.pop().unwrap()), 0);
+        placer.finish(&[1]);
     }
 
     /// A poll's second spawn takes back no lone wake queued after a thief took
@@ -1006,14 +1017,17 @@ pub mod tests {
     fn test_unwound_root_poll_leaves_no_record() {
         let mut placer = Placer::new(3);
 
+        // Checked after the unwind, which would hide a failed check.
+        let mut puts = Vec::new();
         let unwound = catch_unwind(AssertUnwindSafe(|| {
             with_root_poll(|| {
-                assert_eq!(placer.place(Origin::Spawn), Put::Local);
-                assert_eq!(placer.place(Origin::Spawn), Put::Pair(0, 1));
+                puts.push(placer.place(Origin::Spawn));
+                puts.push(placer.place(Origin::Spawn));
                 panic!("the root poll unwinds");
             })
         }));
         assert!(unwound.is_err());
+        assert_eq!(puts, [Put::Local, Put::Pair(0, 1)]);
 
         // A spawn outside a poll stays local in an empty run queue, and the
         // next takes nothing back.
@@ -1033,16 +1047,20 @@ pub mod tests {
             move || placer.lock().place(Origin::Spawn)
         };
 
-        // Poll a task that spawns twice and completes.
+        // Poll a task that spawns twice and completes, and return where its
+        // spawns went. The poll contains panics, so the caller checks them.
         let set = Tasks::new(1);
-        let burst = |pair| {
+        let burst = || {
             let spawn = spawn.clone();
+            let (put, puts) = mpsc::channel();
             let future = async move {
-                assert_eq!(spawn(), Put::Local);
-                assert_eq!(spawn(), pair);
+                for _ in 0..2 {
+                    put.send(spawn()).unwrap();
+                }
             };
             let (_, runnable) = Task::new(future, &set, Weak::new());
             assert!(matches!(runnable.poll(set.id()), AfterPoll::Retire(_)));
+            puts.try_iter().collect::<Vec<_>>()
         };
 
         with_root_poll(|| {
@@ -1050,8 +1068,8 @@ pub mod tests {
             assert_eq!(spawn(), Put::Pair(0, 1));
 
             // Neither the outer poll's spawns nor an earlier task's count.
-            burst(Put::Pair(2, 3));
-            burst(Put::Pair(4, 5));
+            assert_eq!(burst(), [Put::Local, Put::Pair(2, 3)]);
+            assert_eq!(burst(), [Put::Local, Put::Pair(4, 5)]);
 
             // The outer poll has still spawned.
             assert_eq!(spawn(), Put::Global(6));
