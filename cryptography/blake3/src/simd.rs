@@ -4743,7 +4743,7 @@ pub(crate) fn hash_slice_single_dispatch(
                 flags,
                 is_root,
             },
-            partition: false,
+            isolated: is_root,
         }),
         4096 => dispatch(Hash4ChunksOp {
             key,
@@ -6547,7 +6547,24 @@ impl HashSliceOp<'_> {
 // Two through four chunks fit in one group and need no stack of pending subtrees.
 struct ShortTree<'a> {
     tree: HashSliceOp<'a>,
-    partition: bool,
+    isolated: bool,
+}
+
+// Consecutive roots can reuse the wide lanes even when their lengths differ.
+pub(super) fn hash_batch_item(input: &[u8]) -> [u8; 32] {
+    if !(1025..=4095).contains(&input.len()) {
+        return *crate::hash(input).as_bytes();
+    }
+    dispatch(ShortTree {
+        tree: HashSliceOp {
+            key: &IV,
+            input,
+            base_counter: 0,
+            flags: 0,
+            is_root: true,
+        },
+        isolated: false,
+    })
 }
 
 // Two independent 128-bit rows can process an isolated pair on one worker.
@@ -6560,7 +6577,7 @@ pub(super) fn hash_partition_pair(input: &[u8], base_counter: u64) -> [u8; 32] {
             flags: 0,
             is_root: false,
         },
-        partition: true,
+        isolated: true,
     })
 }
 
@@ -6577,12 +6594,11 @@ impl<S: Simd> Operation<S> for ShortTree<'_> {
     where
         S: X86V4C,
     {
-        // A root or an isolated worker can start with the wide lanes idle.
-        // A stream can reuse them across subtrees with two substantial children.
+        // A single root or an isolated worker can start with the wide lanes idle.
+        // Streams and batches can reuse them across consecutive trees.
         let tree = self.tree;
         let len = tree.input.len();
-        if self.partition
-            || (tree.is_root && len <= 2 * crate::CHUNK_LEN)
+        if (self.isolated && len <= 2 * crate::CHUNK_LEN)
             || len <= crate::CHUNK_LEN + crate::CHUNK_LEN / 2
         {
             return crate::compress::two_chunks(
@@ -6596,7 +6612,11 @@ impl<S: Simd> Operation<S> for ShortTree<'_> {
         }
 
         // Three independent rows can finish a root without a fourth input.
-        let pair = if tree.is_root && len <= 3 * crate::CHUNK_LEN {
+        let pair = if self.isolated && len <= 3 * crate::CHUNK_LEN {
+            debug_assert!(tree.is_root);
+            #[cfg(test)]
+            crate::tests::record(crate::tests::Kernel::ThreeRows);
+
             crate::compress::three_chunks(simd, tree.key, tree.input, tree.flags)
         } else {
             short_rows::<_, false>(simd, tree.key, tree.input, tree.base_counter, tree.flags)
@@ -10872,9 +10892,10 @@ mod tests {
                     reference.finalize_non_root()
                 };
 
-                // A worker can finish both chunks in the same paired block.
-                for partition in [false, true] {
-                    if partition && (root || len > 2 * crate::CHUNK_LEN) {
+                // Batches and isolated calls share root semantics. Only a pair
+                // can reach an isolated worker at a nonzero chunk offset.
+                for isolated in [false, true] {
+                    if isolated && !root && len > 2 * crate::CHUNK_LEN {
                         continue;
                     }
                     let tree = ShortTree {
@@ -10885,12 +10906,12 @@ mod tests {
                             flags: crate::compress::KEYED_HASH,
                             is_root: root,
                         },
-                        partition,
+                        isolated,
                     };
                     assert_eq!(
                         EmulatedX86V4C.execute(tree),
                         expected,
-                        "{len} bytes at {base}, partition = {partition}"
+                        "{len} bytes at {base}, isolated = {isolated}"
                     );
                 }
             }
