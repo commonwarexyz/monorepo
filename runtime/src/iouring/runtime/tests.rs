@@ -1263,19 +1263,6 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
     });
 }
 
-/// Spin until `flag` is set or the test's timeout passes. Returns whether it
-/// was set.
-pub(super) fn wait_for(flag: &AtomicBool) -> bool {
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    while !flag.load(Ordering::SeqCst) {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::hint::spin_loop();
-    }
-    true
-}
-
 /// An identity no request has, so neither its cancellation nor its forward
 /// makes the worker that applies it ready.
 pub(super) fn stale_waiter() -> WaiterId {
@@ -1394,7 +1381,7 @@ fn claim_then_mail() -> [Turn; 2] {
 /// sync after its permit is released or a turn that must finish without the
 /// inbox lock another thread holds, before it gives up. It is well before
 /// worker zero's ten second process metrics tick.
-const RESCUE: Duration = Duration::from_secs(5);
+pub(super) const RESCUE: Duration = Duration::from_secs(5);
 
 /// Unpark the worker of `unparker` unless `progress` reports within
 /// [`RESCUE`], recording in `rescued` that it needed the notification.

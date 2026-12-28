@@ -2534,7 +2534,9 @@ mod tests {
     /// children and stays in its poll. The pair's push claims worker one first,
     /// which keeps the count the claim brings until it is released, so no
     /// return of a count can hand the search on. Only the push's own wake of
-    /// worker two can start the children.
+    /// worker two can start the children. The root gives up on them before
+    /// worker one's hold times out, which fails the test as well, so worker one
+    /// cannot run them instead.
     #[test]
     fn test_pair_wakes_a_second_worker_for_its_children() {
         Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
@@ -2546,7 +2548,10 @@ mod tests {
                 let (held, released) = (held.clone(), released.clone());
                 move || {
                     held.store(true, Ordering::SeqCst);
-                    let _ = wait_for(&released);
+                    spin_until(
+                        || released.load(Ordering::SeqCst),
+                        "the root must release worker one",
+                    );
                 }
             });
             let spawner = context.child("trigger");
@@ -2573,11 +2578,16 @@ mod tests {
                     })
                 })
                 .collect();
-            spin_until(
-                || started.load(Ordering::SeqCst) == 2,
-                "the pair's second wake must start the children",
-            );
+
+            // Release worker one before the check, so a failure here does not
+            // leave it held through the shutdown.
+            let deadline = Instant::now() + RESCUE;
+            while started.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            let started = started.load(Ordering::SeqCst);
             released.store(true, Ordering::SeqCst);
+            assert_eq!(started, 2, "the pair's second wake must start the children");
 
             for child in children {
                 assert_ne!(child.await.unwrap(), root);
