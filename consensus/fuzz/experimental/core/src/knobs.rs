@@ -5,19 +5,32 @@
 //!
 //! Each knob has a default, liveness-safe values and, for the seven timer and
 //! retention knobs, aggressive values. A plan changes at most three knobs. A
-//! plan with an aggressive value makes its run safety-only
-//! ([`KnobPlan::is_liveness_safe`]). The two timeouts that are sums keep the
-//! engine's timeout rules for every plan:
+//! plan with an aggressive value, or with an unlisted value a replay override
+//! pins, makes its run safety-only ([`KnobPlan::is_liveness_safe`]). The two
+//! timeouts that are sums keep the engine's timeout rules for every plan:
 //!
 //! - certification timeout = leader timeout + certification gap;
 //! - skip timeout = max(certification timeout, timeout retry) + skip margin.
 //!
 //! The liveness-safe values are safe on the harness network (10 ms links), with
 //! 10 ms proposal latency and 80 ms slow certifiers.
+//!
+//! A plan's `Display` names every value it resolves to, for the fuzz log and
+//! a failure report. At replay, [`KNOB_OVERRIDE_ENV`] pins knobs of the plan
+//! [`KnobsExt`] draws ([`KnobOverride`]), so a replay can test whether a
+//! failure needs a value. A planted control claims a value outside the
+//! registry as liveness-safe ([`Pick::Planted`]), so the liveness checks must
+//! report it when it is unsafe.
 
 use crate::framing::{ConfigExtension, Draft};
 use commonware_consensus::simplex::{SkipBudget, SkipPolicy};
-use std::{fmt, num::NonZeroU64, time::Duration};
+use std::{
+    fmt::{self, Write as _},
+    num::NonZeroU64,
+    ops::RangeInclusive,
+    sync::OnceLock,
+    time::Duration,
+};
 
 /// The fallback tag of [`KnobsExt`].
 pub const KNOBS_TAG: u8 = 0x1e;
@@ -30,6 +43,9 @@ pub const AGGRESSIVE_KNOBS: usize = 7;
 
 /// The most knobs one plan changes.
 pub const MAX_CHANGED: usize = 3;
+
+/// The environment variable of the replay override ([`KnobOverride`]).
+pub const KNOB_OVERRIDE_ENV: &str = "CONSENSUS_FUZZ_KNOB_OVERRIDE";
 
 /// One engine setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,8 +129,18 @@ impl Knob {
     ///
     /// # Panics
     ///
-    /// Panics if `pick` is outside the knob's tables.
+    /// Panics if `pick` is outside the knob's tables, or is unlisted or
+    /// planted for a knob without an unlisted value ([`Self::unlisted_range`]).
     pub const fn value(self, pick: Pick) -> KnobValue {
+        if let Pick::Unlisted(raw) | Pick::Planted(raw) = pick {
+            return match self {
+                Self::ViewRetention => KnobValue::Views(raw),
+                Self::SkipPolicy | Self::SkipBudget | Self::TrackHistoricalVotes => {
+                    panic!("the knob has no unlisted value")
+                }
+                _ => KnobValue::Time(Duration::from_millis(raw)),
+            };
+        }
         match self {
             Self::LeaderTimeout => KnobValue::Time(LEADER_TIMEOUT.get(pick)),
             Self::CertificationGap => KnobValue::Time(CERTIFICATION_GAP.get(pick)),
@@ -126,6 +152,125 @@ impl Knob {
             Self::SkipPolicy => KnobValue::Skip(SKIP_ENABLED.get(pick)),
             Self::SkipBudget => KnobValue::Budget(SKIP_BUDGET.get(pick)),
             Self::TrackHistoricalVotes => KnobValue::Tracking(TRACK_HISTORICAL_VOTES.get(pick)),
+        }
+    }
+
+    /// Every listed pick of the knob: the default, then the liveness-safe and
+    /// the aggressive values.
+    fn listed(self) -> impl Iterator<Item = Pick> {
+        let (safe, aggressive) = self.counts();
+        std::iter::once(Pick::Default)
+            .chain((0..safe).map(Pick::Safe))
+            .chain((0..aggressive).map(Pick::Aggressive))
+    }
+
+    /// The values a replay override may give the knob outside its registry
+    /// row, in the unit of [`Pick::Unlisted`]: from the engine's lower limit, 1
+    /// (0 for the fetch retry delay), to the knob's largest listed value. So a
+    /// plan keeps the engine's timeout rules and the stall timeout bound.
+    /// `None` for the switches and the skip budget, whose unlisted values
+    /// [`Self::value`] does not take, and for a range that holds no unlisted
+    /// value.
+    pub fn unlisted_range(self) -> Option<RangeInclusive<u64>> {
+        if matches!(
+            self,
+            Self::SkipPolicy | Self::SkipBudget | Self::TrackHistoricalVotes
+        ) {
+            return None;
+        }
+        let listed: Vec<u64> = self
+            .listed()
+            .filter_map(|pick| self.value(pick).raw())
+            .collect();
+        let range = u64::from(self != Self::FetchRetryDelay)..=*listed.iter().max()?;
+        let held = listed.iter().filter(|raw| range.contains(*raw)).count();
+        (range.end() - range.start() >= held as u64).then_some(range)
+    }
+
+    /// The largest default or liveness-safe value of the knob, in the unit of
+    /// [`Pick::Unlisted`]: a planted value is at most this, so the window
+    /// scale of its plan stays within the registry's.
+    fn largest_safe(self) -> Option<u64> {
+        let (safe, _) = self.counts();
+        std::iter::once(Pick::Default)
+            .chain((0..safe).map(Pick::Safe))
+            .filter_map(|pick| self.value(pick).raw())
+            .max()
+    }
+
+    /// The form of a value of the knob in an override.
+    const fn form(self) -> &'static str {
+        match self.value(Pick::Default) {
+            KnobValue::Time(_) => "milliseconds, such as `500ms`",
+            KnobValue::Views(_) => "a whole number, such as `8`",
+            KnobValue::Skip(_) => "`enabled` or `disabled`",
+            KnobValue::Budget(_) => "`participants` or a whole number, such as `2`",
+            KnobValue::Tracking(_) => "`true` or `false`",
+        }
+    }
+
+    /// The values of the knob, for an error: the listed ones with their class,
+    /// then the unlisted range.
+    fn legal(self) -> String {
+        let mut text = String::new();
+        for pick in self.listed() {
+            let class = match pick {
+                Pick::Default => "default",
+                Pick::Safe(_) => "liveness-safe",
+                Pick::Aggressive(_) => "aggressive",
+                Pick::Unlisted(_) | Pick::Planted(_) => unreachable!("a listed pick"),
+            };
+            let _ = write!(text, "{} ({class}), ", self.value(pick));
+        }
+        match self.unlisted_range() {
+            Some(range) => {
+                let value = |raw| self.value(Pick::Unlisted(raw));
+                let _ = write!(
+                    text,
+                    "or an unlisted value from {} to {}, which checks safety only",
+                    value(*range.start()),
+                    value(*range.end())
+                );
+            }
+            None => text.truncate(text.len() - 2),
+        }
+        text
+    }
+
+    /// The pick of `text`, a value in the text of [`KnobValue`]'s `Display`:
+    /// the listed pick of that value, or [`Pick::Unlisted`] for another value
+    /// within [`Self::unlisted_range`].
+    fn parse_pick(self, text: &str) -> Result<Pick, String> {
+        let malformed = || format!("{self}={text}: a value is {}", self.form());
+        let number = |text: &str| text.parse::<u64>().map_err(|_| malformed());
+        let switch = |on: &str, off: &str| {
+            if text == on {
+                Ok(true)
+            } else if text == off {
+                Ok(false)
+            } else {
+                Err(malformed())
+            }
+        };
+        let value = match self.value(Pick::Default) {
+            KnobValue::Time(_) => KnobValue::Time(Duration::from_millis(number(
+                text.strip_suffix("ms").ok_or_else(malformed)?,
+            )?)),
+            KnobValue::Views(_) => KnobValue::Views(number(text)?),
+            KnobValue::Skip(_) => KnobValue::Skip(switch("enabled", "disabled")?),
+            KnobValue::Budget(_) if text == "participants" => KnobValue::Budget(None),
+            KnobValue::Budget(_) => match NonZeroU64::new(number(text)?) {
+                Some(budget) => KnobValue::Budget(Some(budget)),
+                None => return Err(format!("{self}={text}: the values are {}", self.legal())),
+            },
+            KnobValue::Tracking(_) => KnobValue::Tracking(switch("true", "false")?),
+        };
+        if let Some(pick) = self.listed().find(|pick| self.value(*pick) == value) {
+            return Ok(pick);
+        }
+        match (value.raw(), self.unlisted_range()) {
+            (Some(raw), Some(range)) if range.contains(&raw) => Ok(Pick::Unlisted(raw)),
+            _ => Err(format!("{self}={text}: the values are {}", self.legal())),
         }
     }
 }
@@ -146,6 +291,17 @@ pub enum Pick {
     Safe(u8),
     /// The aggressive value at this index: the run checks safety only.
     Aggressive(u8),
+    /// A value outside the registry row, within [`Knob::unlisted_range`], in
+    /// milliseconds for a timer and as a count otherwise. A replay override
+    /// ([`KnobOverride`]) sets one. The registry claims nothing for it, so the
+    /// run checks safety only.
+    Unlisted(u64),
+    /// A value outside the registry row, in the unit of [`Self::Unlisted`],
+    /// within [`Knob::unlisted_range`] and at most the knob's largest default
+    /// or liveness-safe value, that the plan claims as liveness-safe: the run
+    /// keeps every liveness check, so the checks must report an unsafe value.
+    /// Only a planted control sets one; no input and no override does.
+    Planted(u64),
 }
 
 /// The value of one knob. Its [`fmt::Display`] text holds no space.
@@ -161,6 +317,29 @@ pub enum KnobValue {
     Budget(Option<NonZeroU64>),
     /// Whether historical votes are tracked.
     Tracking(bool),
+}
+
+impl KnobValue {
+    /// The value in the unit of [`Pick::Unlisted`]: `None` for a switch and
+    /// for the skip budget of the number of participants.
+    pub fn raw(self) -> Option<u64> {
+        match self {
+            Self::Time(duration) => {
+                Some(u64::try_from(duration.as_millis()).expect("a knob timer fits u64 ms"))
+            }
+            Self::Views(views) => Some(views),
+            Self::Budget(budget) => budget.map(NonZeroU64::get),
+            Self::Skip(_) | Self::Tracking(_) => None,
+        }
+    }
+}
+
+/// The value of a timer knob.
+const fn time(value: KnobValue) -> Duration {
+    match value {
+        KnobValue::Time(duration) => duration,
+        _ => panic!("a timer knob"),
+    }
 }
 
 impl fmt::Display for KnobValue {
@@ -190,6 +369,7 @@ impl<T: Copy> Row<T> {
             Pick::Default => self.default,
             Pick::Safe(index) => self.safe[index as usize],
             Pick::Aggressive(index) => self.aggressive[index as usize],
+            Pick::Unlisted(_) | Pick::Planted(_) => panic!("an unlisted value is outside the row"),
         }
     }
 }
@@ -295,9 +475,32 @@ impl KnobPlan {
     ///
     /// # Panics
     ///
-    /// Panics if `pick` is outside the knob's tables.
-    pub const fn with(mut self, knob: Knob, pick: Pick) -> Self {
-        let _ = knob.value(pick);
+    /// Panics if `pick` is outside the knob's tables, or is unlisted or
+    /// planted and holds a listed value or one outside
+    /// [`Knob::unlisted_range`], or is planted above the knob's largest
+    /// default or liveness-safe value.
+    pub fn with(mut self, knob: Knob, pick: Pick) -> Self {
+        if let Pick::Unlisted(raw) | Pick::Planted(raw) = pick {
+            let range = knob.unlisted_range();
+            assert!(range.is_some(), "{knob} has no unlisted value");
+            let value = knob.value(pick);
+            assert!(
+                range.is_some_and(|range| range.contains(&raw)),
+                "{knob}={value} is outside the unlisted range"
+            );
+            assert!(
+                knob.listed().all(|listed| knob.value(listed) != value),
+                "{knob}={value} is a listed value"
+            );
+            if let Pick::Planted(_) = pick {
+                assert!(
+                    knob.largest_safe().is_some_and(|largest| raw <= largest),
+                    "{knob}={value} is above the largest liveness-safe value"
+                );
+            }
+        } else {
+            let _ = knob.value(pick);
+        }
         self.picks[knob as usize] = pick;
         self
     }
@@ -324,47 +527,68 @@ impl KnobPlan {
         self.changed().next().is_none()
     }
 
-    /// Whether no knob holds an aggressive value: then the run checks
-    /// liveness as it would with the defaults, in windows scaled by
-    /// [`Self::scale_window`]. A run with an aggressive value checks safety
-    /// only.
+    /// Whether no knob holds an aggressive or an unlisted value: then the
+    /// run checks liveness as it would with the defaults, in windows scaled by
+    /// [`Self::scale_window`]. A planted value counts as liveness-safe. A run
+    /// with an aggressive or an unlisted value checks safety only.
     pub fn is_liveness_safe(&self) -> bool {
         !self
             .picks
             .iter()
-            .any(|pick| matches!(pick, Pick::Aggressive(_)))
+            .any(|pick| matches!(pick, Pick::Aggressive(_) | Pick::Unlisted(_)))
+    }
+
+    /// The class of the plan: `aggressive` or `unlisted` when it holds such a
+    /// value (aggressive first), `planted` when it holds a planted value, and
+    /// otherwise `default` or `liveness_safe`.
+    fn class(&self) -> &'static str {
+        let holds = |class: fn(&Pick) -> bool| self.picks.iter().any(class);
+        if holds(|pick| matches!(pick, Pick::Aggressive(_))) {
+            "aggressive"
+        } else if holds(|pick| matches!(pick, Pick::Unlisted(_))) {
+            "unlisted"
+        } else if holds(|pick| matches!(pick, Pick::Planted(_))) {
+            "planted"
+        } else if self.is_default() {
+            "default"
+        } else {
+            "liveness_safe"
+        }
     }
 
     /// The leader timeout.
     pub const fn leader_timeout(&self) -> Duration {
-        LEADER_TIMEOUT.get(self.pick(Knob::LeaderTimeout))
+        time(self.value(Knob::LeaderTimeout))
     }
 
     /// The certification timeout: the leader timeout plus the certification
     /// gap, so it is above the leader timeout.
     pub const fn certification_timeout(&self) -> Duration {
         self.leader_timeout()
-            .saturating_add(CERTIFICATION_GAP.get(self.pick(Knob::CertificationGap)))
+            .saturating_add(time(self.value(Knob::CertificationGap)))
     }
 
     /// The timeout retry.
     pub const fn timeout_retry(&self) -> Duration {
-        TIMEOUT_RETRY.get(self.pick(Knob::TimeoutRetry))
+        time(self.value(Knob::TimeoutRetry))
     }
 
     /// The fetch timeout.
     pub const fn fetch_timeout(&self) -> Duration {
-        FETCH_TIMEOUT.get(self.pick(Knob::FetchTimeout))
+        time(self.value(Knob::FetchTimeout))
     }
 
     /// The fetch retry delay.
     pub const fn fetch_retry_delay(&self) -> Duration {
-        FETCH_RETRY_DELAY.get(self.pick(Knob::FetchRetryDelay))
+        time(self.value(Knob::FetchRetryDelay))
     }
 
     /// The view retention, in views.
     pub const fn view_retention(&self) -> u64 {
-        VIEW_RETENTION.get(self.pick(Knob::ViewRetention))
+        match self.value(Knob::ViewRetention) {
+            KnobValue::Views(views) => views,
+            _ => panic!("a view count"),
+        }
     }
 
     /// The skip policy. When enabled its timeout is the larger of the
@@ -374,15 +598,16 @@ impl KnobPlan {
         if !SKIP_ENABLED.get(self.pick(Knob::SkipPolicy)) {
             return SkipPolicy::Disabled;
         }
-        let margin = SKIP_MARGIN.get(self.pick(Knob::SkipMargin));
+        let margin = time(self.value(Knob::SkipMargin));
+        let KnobValue::Budget(budget) = self.value(Knob::SkipBudget) else {
+            unreachable!("a skip budget");
+        };
         SkipPolicy::Enabled {
             timeout: self
                 .certification_timeout()
                 .max(self.timeout_retry())
                 .saturating_add(margin),
-            budget: SKIP_BUDGET
-                .get(self.pick(Knob::SkipBudget))
-                .map_or(SkipBudget::Participants, SkipBudget::Fixed),
+            budget: budget.map_or(SkipBudget::Participants, SkipBudget::Fixed),
         }
     }
 
@@ -426,30 +651,157 @@ impl KnobPlan {
     pub fn scale_window(&self, window: Duration) -> Duration {
         window.saturating_mul(self.liveness_scale_pct()) / 100
     }
+
+    /// The plan with the knobs of the environment's replay override pinned
+    /// ([`KnobOverride::from_env`]): the plan itself when [`KNOB_OVERRIDE_ENV`]
+    /// is unset.
+    ///
+    /// # Panics
+    ///
+    /// As [`KnobOverride::from_env`].
+    pub fn with_env_override(self) -> Self {
+        KnobOverride::from_env().map_or(self, |pins| pins.apply(self))
+    }
 }
 
-/// The knob vector: `knobs=default`, or the class of the plan and every knob
-/// that does not hold its default, as `knobs=liveness_safe[leader_timeout=500ms]`
-/// or `knobs=aggressive[leader_timeout=20ms,certification_gap=1ms]`. It holds
-/// no space.
+/// The knob vector: the plan's class ([`KnobPlan::is_liveness_safe`]), every
+/// knob's value in registry order, then the certification and skip timeouts
+/// the engines derive and [`KnobPlan::liveness_scale_pct`], as
+/// `knobs=liveness_safe[leader_timeout=500ms,...,track_historical_votes=false,certification_timeout=1500ms,skip_timeout=11000ms,window_scale_pct=100]`.
+/// The class is `default`, `liveness_safe`, `planted`, `unlisted` or
+/// `aggressive`. It holds no space, and its knob pairs are a [`KnobOverride`]
+/// that pins the plan's values, a planted one as unlisted.
 impl fmt::Display for KnobPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_default() {
-            return f.write_str("knobs=default");
+        write!(f, "knobs={}[", self.class())?;
+        for knob in Knob::ALL {
+            write!(f, "{knob}={},", self.value(knob))?;
         }
-        let class = if self.is_liveness_safe() {
-            "liveness_safe"
-        } else {
-            "aggressive"
-        };
-        write!(f, "knobs={class}[")?;
-        for (index, knob) in self.changed().enumerate() {
-            if index > 0 {
-                f.write_str(",")?;
+        write!(
+            f,
+            "certification_timeout={},skip_timeout=",
+            KnobValue::Time(self.certification_timeout())
+        )?;
+        match self.skip() {
+            SkipPolicy::Enabled { timeout, .. } => write!(f, "{}", KnobValue::Time(timeout))?,
+            SkipPolicy::Disabled => f.write_str("disabled")?,
+        }
+        write!(f, ",window_scale_pct={}]", self.liveness_scale_pct())
+    }
+}
+
+/// A replay override: knobs pinned to values, read from [`KNOB_OVERRIDE_ENV`]
+/// as comma-separated `name=value` pairs in the text of [`KnobPlan`]'s
+/// `Display`, such as `leader_timeout=2000ms,view_retention=4`.
+///
+/// A value of the knob's registry row pins that pick: an aggressive value
+/// makes the run safety-only, a default or liveness-safe one keeps its checks.
+/// Another value within [`Knob::unlisted_range`] pins [`Pick::Unlisted`], for
+/// which the registry claims nothing, so the run checks safety only. An
+/// override may change more than [`MAX_CHANGED`] knobs. It pins the run's own
+/// plan; a heterogeneous plan ([`crate::hetero::HeteroPlan`]) still changes
+/// some engines' values from there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnobOverride {
+    pins: [Option<Pick>; KNOB_COUNT],
+}
+
+impl KnobOverride {
+    /// Parses `text`. Blank text pins nothing.
+    ///
+    /// # Errors
+    ///
+    /// On a pair that is not `name=value`, an unknown knob, a knob named
+    /// twice, or a value that is malformed, or neither listed nor within
+    /// [`Knob::unlisted_range`]. The error names the legal knobs or values.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut pins = [None; KNOB_COUNT];
+        if text.trim().is_empty() {
+            return Ok(Self { pins });
+        }
+        for pair in text.split(',') {
+            let pair = pair.trim();
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("`{pair}` is not a `name=value` pair"))?;
+            let name = name.trim();
+            let knob = Knob::ALL
+                .into_iter()
+                .find(|knob| knob.name() == name)
+                .ok_or_else(|| {
+                    let names: Vec<_> = Knob::ALL.iter().map(|knob| knob.name()).collect();
+                    format!("`{name}` is not a knob; the knobs are {}", names.join(", "))
+                })?;
+            let slot = &mut pins[knob as usize];
+            if slot.is_some() {
+                return Err(format!("{knob} is pinned twice"));
             }
-            write!(f, "{knob}={}", self.value(knob))?;
+            *slot = Some(knob.parse_pick(value.trim())?);
         }
-        f.write_str("]")
+        Ok(Self { pins })
+    }
+
+    /// Whether the override pins no knob.
+    pub fn is_empty(&self) -> bool {
+        self.pins.iter().all(Option::is_none)
+    }
+
+    /// `plan` with every pinned knob at its pinned value.
+    pub fn apply(&self, plan: KnobPlan) -> KnobPlan {
+        Knob::ALL
+            .into_iter()
+            .fold(plan, |plan, knob| match self.pins[knob as usize] {
+                Some(pick) => plan.with(knob, pick),
+                None => plan,
+            })
+    }
+
+    /// The override [`KNOB_OVERRIDE_ENV`] holds, read once per process and
+    /// printed on standard error when it pins a knob: `None` when the variable
+    /// is unset or pins nothing, so a run pays one cached check.
+    ///
+    /// # Panics
+    ///
+    /// Panics, naming the variable, when it holds text that is not unicode or
+    /// that [`Self::parse`] rejects.
+    pub fn from_env() -> Option<&'static Self> {
+        static OVERRIDE: OnceLock<Option<KnobOverride>> = OnceLock::new();
+        OVERRIDE
+            .get_or_init(|| {
+                let text = match std::env::var(KNOB_OVERRIDE_ENV) {
+                    Ok(text) => text,
+                    Err(std::env::VarError::NotPresent) => return None,
+                    Err(std::env::VarError::NotUnicode(text)) => {
+                        panic!("{KNOB_OVERRIDE_ENV}={text:?} is not unicode")
+                    }
+                };
+                let pins = Self::parse(&text)
+                    .unwrap_or_else(|error| panic!("{KNOB_OVERRIDE_ENV}={text:?}: {error}"));
+                if pins.is_empty() {
+                    return None;
+                }
+                eprintln!("{KNOB_OVERRIDE_ENV}: pins {pins}");
+                Some(pins)
+            })
+            .as_ref()
+    }
+}
+
+/// The pinned knobs as `name=value` pairs in registry order, the text
+/// [`KnobOverride::parse`] reads.
+impl fmt::Display for KnobOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for knob in Knob::ALL {
+            if let Some(pick) = self.pins[knob as usize] {
+                if !first {
+                    f.write_str(",")?;
+                }
+                first = false;
+                write!(f, "{knob}={}", knob.value(pick))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -480,7 +832,8 @@ pub enum KnobMode {
 /// an aggressive plan picks one of the [`AGGRESSIVE_KNOBS`] knobs with
 /// aggressive values and an aggressive value; its later slots pick among the
 /// liveness-safe and then the aggressive values of their knob. The all-zero
-/// bytes are mild.
+/// bytes are mild. The plan it gives a run is the one the bytes select with
+/// the replay override pinned ([`KnobPlan::with_env_override`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KnobsExt {
     /// The four wire bytes.
@@ -566,7 +919,7 @@ impl ConfigExtension for KnobsExt {
     }
 
     fn fill(&self, draft: &mut Draft) {
-        draft.knobs = self.resolve();
+        draft.knobs = self.resolve().with_env_override();
     }
 }
 
@@ -825,33 +1178,73 @@ mod tests {
         );
     }
 
+    /// The knob pairs of a plan's knob vector and the pairs the engines
+    /// derive after them.
+    fn vector_pairs(plan: &KnobPlan) -> (String, Vec<String>) {
+        let text = plan.to_string();
+        let (class, rest) = text
+            .strip_prefix("knobs=")
+            .and_then(|rest| rest.split_once('['))
+            .expect("a class");
+        let pairs = rest.strip_suffix(']').expect("a closed vector");
+        (
+            class.to_owned(),
+            pairs.split(',').map(str::to_owned).collect(),
+        )
+    }
+
     #[test]
-    fn the_knob_vector_names_the_class_and_the_changed_knobs() {
-        assert_eq!(KnobPlan::DEFAULT.to_string(), "knobs=default");
+    fn the_knob_vector_names_the_class_and_every_resolved_value() {
+        assert_eq!(
+            KnobPlan::DEFAULT.to_string(),
+            "knobs=default[leader_timeout=1000ms,certification_gap=1000ms,\
+             timeout_retry=10000ms,skip_margin=1000ms,fetch_timeout=1000ms,\
+             fetch_retry_delay=100ms,view_retention=10,skip_policy=enabled,\
+             skip_budget=participants,track_historical_votes=false,\
+             certification_timeout=2000ms,skip_timeout=11000ms,window_scale_pct=100]"
+        );
         let safe = KnobPlan::DEFAULT
             .with(Knob::LeaderTimeout, Pick::Safe(0))
-            .with(Knob::ViewRetention, Pick::Safe(0));
-        assert_eq!(
-            safe.to_string(),
-            "knobs=liveness_safe[leader_timeout=500ms,view_retention=4]"
+            .with(Knob::SkipPolicy, Pick::Safe(0));
+        let text = safe.to_string();
+        assert!(
+            text.starts_with("knobs=liveness_safe[leader_timeout=500ms,"),
+            "{text}"
         );
-        let aggressive = KnobPlan::DEFAULT
-            .with(Knob::CertificationGap, Pick::Aggressive(0))
-            .with(Knob::LeaderTimeout, Pick::Aggressive(0));
-        assert_eq!(
-            aggressive.to_string(),
-            "knobs=aggressive[leader_timeout=20ms,certification_gap=1ms]"
+        assert!(
+            text.ends_with(
+                ",certification_timeout=1500ms,skip_timeout=disabled,window_scale_pct=150]"
+            ),
+            "{text}"
         );
-        let switches = KnobPlan::DEFAULT
-            .with(Knob::SkipPolicy, Pick::Safe(0))
-            .with(Knob::SkipBudget, Pick::Safe(1))
-            .with(Knob::TrackHistoricalVotes, Pick::Safe(0));
-        assert_eq!(
-            switches.to_string(),
-            "knobs=liveness_safe[skip_policy=disabled,skip_budget=2,track_historical_votes=true]"
-        );
-        for (_, plan) in every_plan() {
+        let classes = [
+            (Pick::Aggressive(0), "aggressive"),
+            (Pick::Unlisted(250), "unlisted"),
+            (Pick::Planted(250), "planted"),
+        ];
+        for (pick, class) in classes {
+            let plan = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, pick);
+            assert_eq!(vector_pairs(&plan).0, class, "{plan}");
+        }
+        let both = KnobPlan::DEFAULT
+            .with(Knob::LeaderTimeout, Pick::Unlisted(250))
+            .with(Knob::CertificationGap, Pick::Aggressive(0));
+        assert_eq!(vector_pairs(&both).0, "aggressive");
+    }
+
+    /// The knob vector of every plan the extension draws holds no space,
+    /// names each knob once, and its knob pairs pin the plan's values again.
+    #[test]
+    fn every_knob_vector_pins_its_plan_again() {
+        for (ext, plan) in every_plan().into_iter().step_by(7) {
             assert!(!plan.to_string().contains(' '), "{plan}");
+            let (class, pairs) = vector_pairs(&plan);
+            assert_eq!(class, plan.class(), "{plan}");
+            assert_eq!(pairs.len(), KNOB_COUNT + 3, "{plan}");
+            let pinned = KnobOverride::parse(&pairs[..KNOB_COUNT].join(","))
+                .expect("the knob pairs of a vector")
+                .apply(KnobPlan::DEFAULT);
+            assert_eq!(pinned, plan, "{ext:?}");
         }
     }
 
@@ -888,5 +1281,319 @@ mod tests {
     #[should_panic]
     fn a_pick_outside_the_tables_panics() {
         let _ = KnobPlan::DEFAULT.with(Knob::SkipPolicy, Pick::Aggressive(0));
+    }
+
+    /// The text of the pair `knob=value`.
+    fn pair(knob: Knob, pick: Pick) -> String {
+        format!("{knob}={}", knob.value(pick))
+    }
+
+    /// Every listed pick of every knob.
+    fn every_listed() -> Vec<(Knob, Pick)> {
+        Knob::ALL
+            .into_iter()
+            .flat_map(|knob| knob.listed().map(move |pick| (knob, pick)))
+            .collect()
+    }
+
+    /// The text of every listed value parses back to its pick, so a value of
+    /// the registry keeps its class under an override.
+    #[test]
+    fn every_listed_value_parses_to_its_pick() {
+        for (knob, pick) in every_listed() {
+            let pins = KnobOverride::parse(&pair(knob, pick)).expect("a listed value");
+            assert_eq!(pins.apply(KnobPlan::DEFAULT).pick(knob), pick, "{knob}");
+            assert_eq!(pins.to_string(), pair(knob, pick));
+        }
+    }
+
+    #[test]
+    fn an_override_pins_its_knobs_and_keeps_the_others() {
+        let drawn = KnobPlan::DEFAULT
+            .with(Knob::LeaderTimeout, Pick::Safe(0))
+            .with(Knob::ViewRetention, Pick::Safe(1));
+        let pins = KnobOverride::parse(
+            " leader_timeout = 250ms , fetch_timeout=20ms,skip_policy=disabled",
+        )
+        .expect("a valid override");
+        let plan = pins.apply(drawn);
+        assert_eq!(plan.leader_timeout(), Duration::from_millis(250));
+        assert_eq!(plan.pick(Knob::LeaderTimeout), Pick::Unlisted(250));
+        assert_eq!(plan.pick(Knob::FetchTimeout), Pick::Aggressive(0));
+        assert_eq!(plan.pick(Knob::SkipPolicy), Pick::Safe(0));
+        assert_eq!(plan.pick(Knob::ViewRetention), Pick::Safe(1));
+        assert_eq!(plan.changed().count(), 4);
+        assert_eq!(
+            pins.to_string(),
+            "leader_timeout=250ms,fetch_timeout=20ms,skip_policy=disabled"
+        );
+        assert!(KnobOverride::parse("").expect("blank").is_empty());
+        assert!(KnobOverride::parse(" ").expect("blank").is_empty());
+        assert_eq!(KnobOverride::default().apply(drawn), drawn);
+    }
+
+    /// An override's class follows its values: an aggressive or an unlisted
+    /// value makes the plan safety-only, and only a listed default or
+    /// liveness-safe value keeps or restores its liveness checks, so no value
+    /// between two listed ones claims more than its neighbours.
+    #[test]
+    fn an_override_keeps_the_class_consistent() {
+        let pinned = |text: &str, plan| {
+            KnobOverride::parse(text)
+                .expect("a valid override")
+                .apply(plan)
+        };
+        let aggressive = pinned("certification_gap=1ms", KnobPlan::DEFAULT);
+        assert!(!aggressive.is_liveness_safe());
+        assert_eq!(aggressive.liveness_scale_pct(), 100);
+        let safe = pinned("certification_gap=2000ms", aggressive);
+        assert!(safe.is_liveness_safe());
+        assert_eq!(safe.liveness_scale_pct(), 150);
+        assert!(pinned("certification_gap=1000ms", aggressive).is_default());
+        for (text, liveness_safe) in [
+            ("leader_timeout=19ms", false),
+            ("leader_timeout=20ms", false),
+            ("leader_timeout=21ms", false),
+            ("leader_timeout=499ms", false),
+            ("leader_timeout=500ms", true),
+            ("leader_timeout=501ms", false),
+            ("timeout_retry=9ms", false),
+            ("timeout_retry=10ms", false),
+            ("timeout_retry=11ms", false),
+            ("fetch_timeout=19ms", false),
+            ("fetch_timeout=20ms", false),
+            ("fetch_timeout=21ms", false),
+            ("certification_gap=1500ms", false),
+            ("view_retention=3", false),
+        ] {
+            let plan = pinned(text, KnobPlan::DEFAULT);
+            assert_eq!(plan.is_liveness_safe(), liveness_safe, "{text}");
+            if !liveness_safe {
+                assert_eq!(plan.liveness_scale_pct(), 100, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_override_rejects_bad_text_with_the_legal_choices() {
+        let error = |text: &str| KnobOverride::parse(text).expect_err(text);
+        assert!(error("leadr_timeout=500ms").starts_with(
+            "`leadr_timeout` is not a knob; the knobs are leader_timeout, certification_gap,"
+        ));
+        assert_eq!(
+            error("leader_timeout"),
+            "`leader_timeout` is not a `name=value` pair"
+        );
+        assert_eq!(
+            error("leader_timeout=500ms,"),
+            "`` is not a `name=value` pair"
+        );
+        assert_eq!(
+            error("leader_timeout=500ms,leader_timeout=2000ms"),
+            "leader_timeout is pinned twice"
+        );
+        for (text, form) in [
+            ("leader_timeout=2s", "milliseconds"),
+            ("leader_timeout=ms", "milliseconds"),
+            ("leader_timeout=-5ms", "milliseconds"),
+            ("view_retention=4ms", "a whole number"),
+            ("skip_policy=off", "`enabled` or `disabled`"),
+            ("skip_budget=many", "`participants`"),
+            ("track_historical_votes=1", "`true` or `false`"),
+        ] {
+            assert!(
+                error(text).starts_with(&format!("{text}: a value is {form}")),
+                "{text}: {}",
+                error(text)
+            );
+        }
+        assert_eq!(
+            error("leader_timeout=0ms"),
+            "leader_timeout=0ms: the values are 1000ms (default), 500ms (liveness-safe), \
+             2000ms (liveness-safe), 20ms (aggressive), 5000ms (aggressive), or an unlisted \
+             value from 1ms to 5000ms, which checks safety only"
+        );
+        assert_eq!(
+            error("skip_budget=3"),
+            "skip_budget=3: the values are participants (default), 1 (liveness-safe), \
+             2 (liveness-safe)"
+        );
+        for text in [
+            "leader_timeout=5001ms",
+            "fetch_retry_delay=2001ms",
+            "view_retention=0",
+            "view_retention=21",
+            "skip_budget=0",
+            "skip_budget=3",
+        ] {
+            assert!(
+                error(text).starts_with(&format!("{text}: the values are ")),
+                "{text}"
+            );
+        }
+    }
+
+    /// The unlisted range runs from the engine's lower limit to the largest
+    /// listed value, and the switches and the skip budget, whose ranges hold
+    /// only listed values, have none.
+    #[test]
+    fn the_unlisted_ranges_end_at_the_largest_listed_value() {
+        assert_eq!(
+            Knob::ALL.map(Knob::unlisted_range),
+            [
+                Some(1..=5_000),
+                Some(1..=5_000),
+                Some(1..=30_000),
+                Some(1..=10_000),
+                Some(1..=5_000),
+                Some(0..=2_000),
+                Some(1..=20),
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    /// The smallest and the largest value of `knob` within its unlisted range
+    /// and at most `cap` that no registry row lists.
+    fn unlisted_ends(knob: Knob, cap: u64) -> Option<[u64; 2]> {
+        let range = knob.unlisted_range()?;
+        let listed: Vec<u64> = knob
+            .listed()
+            .filter_map(|pick| knob.value(pick).raw())
+            .collect();
+        let mut unlisted =
+            (*range.start()..=cap.min(*range.end())).filter(|raw| !listed.contains(raw));
+        let smallest = unlisted.next()?;
+        Some([smallest, unlisted.next_back().unwrap_or(smallest)])
+    }
+
+    /// The knobs with unlisted values, each with the ends of its unlisted
+    /// values and of its planted ones.
+    fn unlisted_knobs() -> Vec<(Knob, [u64; 2], [u64; 2])> {
+        Knob::ALL
+            .into_iter()
+            .filter_map(|knob| {
+                let unlisted = unlisted_ends(knob, u64::MAX)?;
+                let planted = unlisted_ends(knob, knob.largest_safe()?)?;
+                Some((knob, unlisted, planted))
+            })
+            .collect()
+    }
+
+    /// Whether `plan` meets the engine's timeout rules and the stall timeout
+    /// bound.
+    fn keeps_the_engine_rules(plan: &KnobPlan) -> bool {
+        let skip = match plan.skip() {
+            SkipPolicy::Enabled { timeout, .. } => {
+                timeout > plan.certification_timeout() && timeout > plan.timeout_retry()
+            }
+            SkipPolicy::Disabled => true,
+        };
+        let _ = crate::EngineSettings::from_knobs(plan);
+        plan.leader_timeout() > Duration::ZERO
+            && plan.certification_timeout() > plan.leader_timeout()
+            && plan.certification_timeout() < Duration::from_secs(12)
+            && plan.timeout_retry() > Duration::ZERO
+            && plan.fetch_timeout() > Duration::ZERO
+            && plan.view_retention() > 0
+            && skip
+    }
+
+    /// Every drawn plan with each knob that has unlisted values pinned alone,
+    /// and with all of them pinned at once, to the smallest and to the largest
+    /// of its unlisted values and of its planted ones, holds the pinned picks
+    /// and keeps the engine's rules. An unlisted plan checks safety only; a
+    /// planted plan keeps its checks with a window scale within the
+    /// registry's.
+    #[test]
+    fn unlisted_and_planted_values_keep_the_engine_rules() {
+        let knobs = unlisted_knobs();
+        assert_eq!(
+            knobs.iter().map(|(knob, ..)| *knob).collect::<Vec<_>>(),
+            &Knob::ALL[..AGGRESSIVE_KNOBS]
+        );
+        for (ext, drawn) in every_plan().into_iter().step_by(97) {
+            for end in 0..2 {
+                for planted in [false, true] {
+                    let pick = |(_, unlisted, plants): &(Knob, [u64; 2], [u64; 2])| {
+                        if planted {
+                            Pick::Planted(plants[end])
+                        } else {
+                            Pick::Unlisted(unlisted[end])
+                        }
+                    };
+                    let alone = knobs.iter().map(|entry| vec![entry]);
+                    for pinned in alone.chain([knobs.iter().collect()]) {
+                        let plan = pinned
+                            .iter()
+                            .fold(drawn, |plan, entry| plan.with(entry.0, pick(entry)));
+                        for entry in &pinned {
+                            assert_eq!(plan.pick(entry.0), pick(entry), "{plan}");
+                        }
+                        assert!(keeps_the_engine_rules(&plan), "{ext:?} {plan}");
+                        let aggressive = Knob::ALL
+                            .into_iter()
+                            .any(|knob| matches!(plan.pick(knob), Pick::Aggressive(_)));
+                        assert_eq!(plan.is_liveness_safe(), planted && !aggressive, "{plan}");
+                        let class = match (aggressive, planted) {
+                            (true, _) => "aggressive",
+                            (false, false) => "unlisted",
+                            (false, true) => "planted",
+                        };
+                        assert_eq!(plan.class(), class, "{plan}");
+                        let scale = plan.liveness_scale_pct();
+                        assert!((100..=250).contains(&scale), "{plan}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "track_historical_votes has no unlisted value")]
+    fn an_unlisted_switch_panics() {
+        let _ = KnobPlan::DEFAULT.with(Knob::TrackHistoricalVotes, Pick::Unlisted(1));
+    }
+
+    /// The skip budget lists every value of its range, so none is unlisted,
+    /// and zero does not stand for the number of participants.
+    #[test]
+    #[should_panic(expected = "skip_budget has no unlisted value")]
+    fn an_unlisted_skip_budget_panics() {
+        let _ = KnobPlan::DEFAULT.with(Knob::SkipBudget, Pick::Unlisted(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "leader_timeout=500ms is a listed value")]
+    fn an_unlisted_pick_of_a_listed_value_panics() {
+        let _ = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Unlisted(500));
+    }
+
+    #[test]
+    #[should_panic(expected = "view_retention=21 is outside the unlisted range")]
+    fn an_unlisted_pick_outside_its_range_panics() {
+        let _ = KnobPlan::DEFAULT.with(Knob::ViewRetention, Pick::Unlisted(21));
+    }
+
+    #[test]
+    #[should_panic(expected = "leader_timeout=3000ms is above the largest liveness-safe value")]
+    fn a_planted_pick_above_the_largest_safe_value_panics() {
+        let _ = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Planted(3_000));
+    }
+
+    /// A planted value keeps the liveness checks, and an override never
+    /// builds one: the same text pins an unlisted value.
+    #[test]
+    fn only_a_planted_pick_claims_an_unlisted_value_as_safe() {
+        let planted = KnobPlan::DEFAULT.with(Knob::LeaderTimeout, Pick::Planted(30));
+        assert!(planted.is_liveness_safe());
+        let (_, pairs) = vector_pairs(&planted);
+        let pinned = KnobOverride::parse(&pairs[..KNOB_COUNT].join(","))
+            .expect("the knob pairs of a vector")
+            .apply(KnobPlan::DEFAULT);
+        assert_eq!(pinned.pick(Knob::LeaderTimeout), Pick::Unlisted(30));
+        assert!(!pinned.is_liveness_safe());
     }
 }
