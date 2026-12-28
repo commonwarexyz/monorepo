@@ -88,6 +88,8 @@ By default, `WIP` is left out, so published crates give you `ALPHA` and everythi
 
 If you set `RUSTFLAGS` or `RUSTDOCFLAGS` yourself, Cargo uses yours and drops the repository's flag (target flags, such as `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, are added to it instead). You then have to add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build stops with an error that tells you this. Code at `ALPHA` or above must not use `WIP` code because users cannot compile it, so CI builds at `ALPHA` to catch that.
 
+Cargo ignores flags under `[build]` in your own Cargo config when building this repository. Set them under `[target.'cfg(all())']` instead.
+
 ## Platform Compatibility
 
 The Commonware Library supports Linux and macOS, although only Linux is recommended for production use. Select primitives also support `wasm32-unknown-unknown` and `no_std` (for browsers and zkVMs).

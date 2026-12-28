@@ -5,6 +5,8 @@
 # target here keeps it when you set `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` or `target.<triple>.rustflags`.
 # Rustdoc flags work the same way. When you set `RUSTFLAGS`, `RUSTDOCFLAGS` or their encoded forms,
 # add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build errors.
+# Cargo ignores `build.rustflags` and `build.rustdocflags` here, including those from your own Cargo
+# config or `CARGO_BUILD_RUSTFLAGS`. Set them under `[target.'cfg(all())']` there to have them joined.
 [target.'cfg(all())']
 rustflags = ["--cfg", "commonware_stability_WIP"]
 rustdocflags = ["--cfg", "commonware_stability_WIP"]
