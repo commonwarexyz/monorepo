@@ -485,6 +485,7 @@ impl Strategy for Explorer {
 ///
 /// When `f` unwinds, the run's rule is printed on stderr before the panic propagates. To reproduce
 /// a seeded run, use [`Explorer::seeded`] with its seed on a strategy planning [`TASKS`] tasks.
+/// A panic escaping a [spawned job](Strategy::spawn) aborts before the rule can be printed.
 ///
 /// Each call builds that strategy and drops it on return. The pool outlives the call only while
 /// `f` keeps a clone of an [`Explorer`] or a job `f` handed off is still finishing.

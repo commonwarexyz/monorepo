@@ -104,11 +104,21 @@ commonware_macros::stability_scope!(BETA {
             extern crate alloc;
             use alloc::vec::Vec;
 
-            // Without std::process::abort, use a non-unwinding ABI for the call.
-            // This private function is only called from Rust.
             #[inline]
-            extern "C" fn run_job<F: FnOnce() -> T, T>(job: F) -> T {
-                job()
+            fn run_job<F: FnOnce() -> T, T>(job: F) -> T {
+                // The C ABI aborts on unwind without requiring std. Only pass references
+                // across it, since arbitrary Rust job and result types may lack a C ABI.
+                #[inline]
+                extern "C" fn invoke<F: FnOnce() -> T, T>(
+                    job: &mut Option<F>,
+                    result: &mut Option<T>,
+                ) {
+                    *result = Some(job.take().unwrap()());
+                }
+
+                let mut result = None;
+                invoke(&mut Some(job), &mut result);
+                result.unwrap()
             }
         }
     }
@@ -698,6 +708,7 @@ commonware_macros::stability_scope!(BETA {
         /// `len` groups successful jobs. Elapsed time is only recorded on success, so inputs that
         /// fail early cannot teach the adaptive policy that a job is cheap. A job whose future is
         /// dropped before it starts never runs, so abandoned jobs do not hold up later ones.
+        /// As with [`spawn`](Self::spawn), a panic escaping `f` aborts the process.
         #[track_caller]
         fn try_spawn<F, R, E>(
             &self,

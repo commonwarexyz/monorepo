@@ -499,8 +499,8 @@ impl Policy {
         }
     }
 
-    /// Releases an in-flight cold-seed slot when a measured spawn fails or is cancelled before its
-    /// round trip is recorded.
+    /// Releases the cold-seed slot when a job returns an error or its future is dropped
+    /// before recording the round trip.
     fn cancel_spawn_seed(
         &self,
         caller: &'static Location<'static>,

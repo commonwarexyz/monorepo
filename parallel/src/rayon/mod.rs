@@ -62,8 +62,8 @@
 //! - Adapted unsafe blocks, borrowing, and syntax to Rust 2024 and workspace lints. Added `SAFETY`
 //!   comments and local lint allowances for upstream `std::sync` primitives. List collection uses
 //!   `Vec::with_capacity` in place of `new` followed by `reserve`.
-//! - Adapted docs to the retained API, clarified queued join execution, removed inaccessible
-//!   doctests and section banners, and named the scheduler in its abort message.
+//! - Adapted docs to the retained API, clarified queued join execution, and removed
+//!   inaccessible doctests and section banners.
 //! - Workers form fixed groups with separate Local and Wide deques. Local jobs stay within one
 //!   group. Wide jobs can run on any worker. Jobs carry their placement through stealing,
 //!   nested helping, and unwinding. The bridge's splitter sizes its split budget by the width
