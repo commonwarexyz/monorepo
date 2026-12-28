@@ -118,6 +118,10 @@ impl<C: Mutable> AppendUsing<C> for () {
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
 type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
+/// The batch and post-apply root returned by journal hashing.
+type MerkleizeResult<F, H, Item, S> =
+    Result<(MerkleizedBatchArc<F, H, Item, S>, <H as Hasher>::Digest), merkle::Error<F>>;
+
 /// A speculative batch whose root digest has not yet been computed,
 /// in contrast to [`MerkleizedBatch`].
 pub struct UnmerkleizedBatch<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> {
@@ -164,17 +168,35 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
     /// Merkleize the batch.
     /// `base` provides committed node data as fallback during hash computation.
     pub fn merkleize(self, base: &Mem<F, H::Digest>) -> MerkleizedBatchArc<F, H, Item, S> {
+        self.merkleize_with(base, None)
+    }
+
+    /// With an external batch, hash the same immutable items the caller is encoding.
+    fn merkleize_with(
+        self,
+        base: &Mem<F, H::Digest>,
+        shared: Option<Arc<Vec<Item>>>,
+    ) -> MerkleizedBatchArc<F, H, Item, S> {
         let Self {
-            inner,
+            mut inner,
             hasher,
             items,
             parent,
         } = self;
+        let items = if let Some(shared) = shared {
+            assert!(
+                items.is_empty(),
+                "an external batch may not replace pending items"
+            );
+            inner = inner.add_many(&hasher, &shared);
+            shared
+        } else {
+            Arc::new(items)
+        };
 
         let ancestor_items = parent
             .as_ref()
             .map_or_else(Vec::new, Self::collect_ancestor_items);
-        let items = Arc::new(items);
         let merkle = inner.merkleize(base, &hasher);
         Arc::new(MerkleizedBatch {
             inner: merkle,
@@ -190,6 +212,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
     /// # Panics
     ///
     /// Panics if items were previously added via [`add`](Self::add).
+    #[cfg(test)]
     pub(crate) fn add_many(mut self, items: Vec<Item>) -> Self {
         assert!(
             self.items.is_empty(),
@@ -414,7 +437,22 @@ where
         batch: UnmerkleizedBatch<F, H, C::Item, S>,
         items: Vec<C::Item>,
         inactive_peaks: usize,
-    ) -> Result<(MerkleizedBatchArc<F, H, C::Item, S>, H::Digest), merkle::Error<F>>
+    ) -> MerkleizeResult<F, H, C::Item, S>
+    where
+        C::Item: 'static,
+    {
+        self.merkleize_shared(batch, Arc::new(items), inactive_peaks)
+            .await
+    }
+
+    /// Start hashing an immutable list that may also be read by an encoder.
+    /// Submission happens before the caller first polls the returned future.
+    pub(crate) fn merkleize_shared(
+        &self,
+        batch: UnmerkleizedBatch<F, H, C::Item, S>,
+        items: Arc<Vec<C::Item>>,
+        inactive_peaks: usize,
+    ) -> impl Future<Output = MerkleizeResult<F, H, C::Item, S>> + Send
     where
         C::Item: 'static,
     {
@@ -422,14 +460,12 @@ where
         let mem = self.merkle.view();
         let hasher = self.hasher.clone();
         let strategy = self.strategy().clone();
-        strategy
-            .spawn(items.len(), move |_| {
-                let merkleized = batch.add_many(items).merkleize(&mem);
-                let root = merkleized.root(&hasher, inactive_peaks)?;
-                drop(ancestors);
-                Ok((merkleized, root))
-            })
-            .await
+        strategy.spawn(items.len(), move |_| {
+            let merkleized = batch.merkleize_with(&mem, Some(items));
+            let root = merkleized.root(&hasher, inactive_peaks)?;
+            drop(ancestors);
+            Ok((merkleized, root))
+        })
     }
 
     /// Create an owned [`MerkleizedBatch`] representing the current committed state.

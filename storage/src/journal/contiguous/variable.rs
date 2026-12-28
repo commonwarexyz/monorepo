@@ -2073,11 +2073,18 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         &self,
         items: Many<'_, V>,
     ) -> Result<PreparedAppend<V>, Error> {
+        Self::encode_append::<COMPACT>(self.compression, items)
+    }
+
+    fn encode_append<const COMPACT: bool>(
+        compression: Option<u8>,
+        items: Many<'_, V>,
+    ) -> Result<PreparedAppend<V>, Error> {
         let mut encoded = Vec::new();
         let mut item_starts = Vec::with_capacity(items.len());
         let mut encode = |item: &V| {
             item_starts.push(encoded.len());
-            encode_frame_into(self.compression, item, &mut encoded)
+            encode_frame_into(compression, item, &mut encoded)
         };
         match items {
             Many::Flat(items) => {
@@ -2098,7 +2105,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         // that compression left mostly unused (see PREPARED_SPARE_LIMIT). Do it here, while
         // the buffer is still a local. Doing it on the returned PreparedAppend in
         // Journal::prepare_append adds a struct copy to every call, including uncompressed ones.
-        if COMPACT && self.compression.is_some() {
+        if COMPACT && compression.is_some() {
             let (len, capacity) = (encoded.len(), encoded.capacity());
             if capacity - len > PREPARED_SPARE_LIMIT && len <= capacity / 4 {
                 encoded.shrink_to_fit();
@@ -2108,7 +2115,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         Ok(PreparedAppend {
             encoded,
             item_starts,
-            compressed: self.compression.is_some(),
+            compressed: compression.is_some(),
             _marker: PhantomData,
         })
     }
@@ -2863,6 +2870,18 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
         let (inner, position) = self.0.append_many(items).await?;
         self.0 = inner;
         Ok((self, position))
+    }
+
+    /// Capture the encoding settings without retaining a borrow of the journal.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn encoder(
+        &self,
+    ) -> impl FnOnce(&[V]) -> Result<PreparedAppend<V>, Error> + Send + 'static + use<E, V>
+    where
+        V: 'static,
+    {
+        let compression = self.0.compression;
+        move |items| Inner::<E, V>::encode_append::<true>(compression, Many::Flat(items))
     }
 
     /// Encode `items` into a buffer that can be appended later with [`Self::append_prepared`].
@@ -5565,6 +5584,13 @@ mod tests {
                 }
                 assert_eq!(prepared.encoded, expected);
                 assert_eq!(prepared.item_starts, starts);
+
+                // An encoder sent to a worker must use the journal's compression settings.
+                let encode = journal.encoder();
+                let detached = encode(&batch).unwrap();
+                assert!(detached.compressed);
+                assert_eq!(detached.encoded, expected);
+                assert_eq!(detached.item_starts, starts);
 
                 let len = prepared.encoded.len();
                 let spare = prepared.encoded.capacity() - len;

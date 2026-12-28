@@ -658,6 +658,10 @@ type AncestorBatch<F, H, U, S> = Arc<MerkleizedBatch<F, H, U, S>>;
 /// Result of merkleizing a batch.
 type MerkleizeResult<F, H, U, S> = Result<Arc<MerkleizedBatch<F, H, U, S>>, crate::qmdb::Error<F>>;
 
+/// The hash result and the value returned by the operation consumer.
+type WithOperations<F, H, U, S, R> =
+    Result<(Arc<MerkleizedBatch<F, H, U, S>>, R), crate::qmdb::Error<F>>;
+
 /// Batch-infrastructure state used during merkleization.
 ///
 /// Created by [`UnmerkleizedBatch::into_parts()`], which separates the pending mutations
@@ -1399,13 +1403,14 @@ where
     }
 
     /// Append the Commit and sort the diff while the journal computes the batch root.
-    async fn finish<E, C, I, const N: usize>(
+    async fn finish<E, C, I, const N: usize, R: Send>(
         self,
         walked: Walked<F, U>,
         mut floor: Location<F>,
         metadata: Option<U::Value>,
         db: Compatible<'_, Db<F, E, C, I, H, U, S, N>>,
-    ) -> MerkleizeResult<F, H, U, S>
+        start: impl FnOnce(Arc<Vec<Operation<F, U>>>) -> R + Send,
+    ) -> WithOperations<F, H, U, S, R>
     where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
@@ -1453,12 +1458,14 @@ where
         let leaves = commit_loc + 1;
         let inactive_peaks = F::inactive_peaks(leaves, floor);
 
-        // Leaf and node hashing dominate merkleization, so run them as one job through the
-        // strategy (see `Journal::merkleize`).
-        let (journal, root) = db
+        // Both jobs can read the final operations. Submit hashing first so any inline
+        // work in `start` overlaps the hash job before its wait timer starts.
+        let ops = Arc::new(ops);
+        let hashing = db
             .log
-            .merkleize(self.journal_batch, ops, inactive_peaks)
-            .await?;
+            .merkleize_shared(self.journal_batch, Arc::clone(&ops), inactive_peaks);
+        let output = start(ops);
+        let (journal, root) = hashing.await?;
         if let Some(job) = diff_sort {
             diff = job.await;
         }
@@ -1498,7 +1505,7 @@ where
                 "retained diffs must have retained operations"
             );
         }
-        Ok(batch)
+        Ok((batch, output))
     }
 }
 
@@ -2460,7 +2467,9 @@ where
         // Advance the floor and emit any deferred decisions.
         let (floor, decided) = m.walk(&mut walked, policy, prefetched, source, db).await?;
         walked.emit(decided);
-        m.finish(walked, floor, metadata, db).await
+        m.finish(walked, floor, metadata, db, drop)
+            .await
+            .map(|(batch, ())| batch)
     }
 }
 
@@ -2537,11 +2546,27 @@ where
     /// updates also skip the index probe) and walking the floor with `policy` over the candidates
     /// `source` supplies under the [`Candidates`] contract.
     pub(crate) async fn walk_floor_and_merkleize<T: Candidates<F>, P>(
-        mut self,
+        self,
         staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
         source: T,
         policy: &mut P,
     ) -> MerkleizeResult<F, H, update::Ordered<K, V>, S>
+    where
+        P: Policy<F, K, V::Value>,
+    {
+        self.walk_floor_and_merkleize_with(staged_updates, source, policy, drop)
+            .await
+            .map(|(batch, ())| batch)
+    }
+
+    /// Give the consumer the final operation list after submitting journal hashing.
+    pub(crate) async fn walk_floor_and_merkleize_with<T: Candidates<F>, P, R: Send>(
+        mut self,
+        staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
+        source: T,
+        policy: &mut P,
+        start: impl FnOnce(Arc<Vec<Operation<F, update::Ordered<K, V>>>>) -> R + Send,
+    ) -> WithOperations<F, H, update::Ordered<K, V>, S, R>
     where
         P: Policy<F, K, V::Value>,
     {
@@ -2558,7 +2583,7 @@ where
         let (floor, decided) = m.walk(&mut walked, policy, prefetched, source, db).await?;
         let decided = m.repair_links(&walked, decided, db).await?;
         walked.emit(decided);
-        m.finish(walked, floor, metadata, db).await
+        m.finish(walked, floor, metadata, db, start).await
     }
 
     /// Emit ordered mutations with their successors in the resulting key set.
