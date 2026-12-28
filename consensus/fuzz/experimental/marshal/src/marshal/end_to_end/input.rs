@@ -500,10 +500,12 @@ pub struct MarshalDisrupterInput {
     /// block, relative to the contiguous child height; the other targets
     /// ignore it.
     pub height_offset: HeightOffset,
-    /// The honest application of the block-dissemination target. Under
-    /// `Faulty` it rejects the byzantine leader's first view, so the block that
-    /// leader disseminates is one the application rejects; the other targets
-    /// always accept.
+    /// The honest application. Under `Faulty` the block-dissemination
+    /// target's rejects the byzantine leader's first view, so the block that
+    /// leader disseminates is one the application rejects, and the plain
+    /// standard and coding disrupters' rejects the last view of every term in
+    /// the fault window. A base that forces the always-accepting application
+    /// ignores it.
     pub application: ApplicationChoice,
     pub degraded_network: bool,
     /// The honest validator whose links a degraded network makes lossy.
@@ -1215,8 +1217,9 @@ pub struct MarshalTwinsInput {
     pub trailing_blocks: u8,
     /// Simplex forwarding policy used by every engine.
     pub forwarding: ForwardPolicy,
-    /// Honest node that joins late from a floor instead of genesis. Only the
-    /// general standard Twins target honors it.
+    /// Honest node that joins late from a floor instead of genesis. The general
+    /// standard and coding Twins targets and the standard workload target
+    /// honor it, without a continuation.
     pub floor: Option<FloorStart>,
     /// Leadership term length every engine runs; the scripted prefix spans
     /// `rounds * term_length` views.

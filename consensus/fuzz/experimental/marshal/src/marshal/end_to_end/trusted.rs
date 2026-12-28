@@ -328,7 +328,8 @@ fn split_header_with_prefix<X, O>(
 }
 
 /// [super::fuzz_marshal_coding_twins] with a prefix. The input's `marshal` field is set to
-/// coding; the stack selector is the last raw byte the prefix leaves. B's actors from the release: the twin pair, a primary coding
+/// coding; the stack selector is the last raw byte the prefix leaves, and no node is held
+/// back for a floor. B's actors from the release: the twin pair, a primary coding
 /// engine over B's own coding marshal, which runs from the start, and the coding
 /// double-voter as its secondary, its sampled views moved past the highest view finalized
 /// at the release.

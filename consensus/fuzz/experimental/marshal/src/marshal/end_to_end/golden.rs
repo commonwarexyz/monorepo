@@ -167,14 +167,23 @@ fn ordinary_runs() -> Vec<(&'static str, String)> {
     let mut coding = twins_input(vec![0], 1);
     coding.marshal = MarshalMode::Coding;
     coding.strategy = small(1);
-    let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding, None);
+    let (_, state, _) = run_coding_twins::<SimplexCertificateMock>(coding, None);
     runs.push(("coding twins", state));
     // The faulty application (selector bit 0).
     let mut coding_faulty = twins_input(vec![1], 1);
     coding_faulty.marshal = MarshalMode::Coding;
     coding_faulty.strategy = small(1);
-    let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding_faulty, None);
+    let (_, state, _) = run_coding_twins::<SimplexCertificateMock>(coding_faulty, None);
     runs.push(("coding twins faulty", state));
+    // The coding floor start, on the input of the floor-join test.
+    let mut coding_floored = twins_input(vec![0, 0], 1);
+    coding_floored.marshal = MarshalMode::Coding;
+    coding_floored.strategy = small(1);
+    coding_floored.trailing_blocks = 2;
+    coding_floored.floor = Some(FloorStart { slot: 1, height: 3 });
+    let (floor, state, _) = run_coding_twins::<SimplexCertificateMock>(coding_floored, None);
+    assert!(floor.is_some(), "no node joined from the floor");
+    runs.push(("coding twins floor", state));
     runs
 }
 

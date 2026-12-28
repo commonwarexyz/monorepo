@@ -19,7 +19,7 @@
 use super::{
     hetero::PhaseVerifyDelay,
     input::MAX_TWINS_ROUNDS,
-    invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
+    invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT, REJECTED_VIEW_BUILD},
 };
 use arbitrary::Arbitrary;
 use commonware_actor::Feedback;
@@ -906,6 +906,20 @@ where
         self
     }
 
+    /// Whether the application builds nothing in `context`: a context it rejects
+    /// or one whose proposal it omits. An honest node's refusal in a rejected
+    /// context counts under [`REJECTED_VIEW_BUILD`].
+    fn refuses_build(&self, context: &C) -> bool
+    where
+        C: Viewable,
+    {
+        let rejects = self.config.rejects(context);
+        if rejects && self.inner.role == NodeRole::Honest {
+            reach::record(REJECTED_VIEW_BUILD);
+        }
+        rejects || self.config.omit_proposal(context)
+    }
+
     pub(crate) fn with_reporter(mut self, reporter: DeliveryReporter<B>) -> Self {
         self.inner = self.inner.with_reporter(reporter);
         self
@@ -961,7 +975,7 @@ where
         input: Self::Input,
     ) -> Handoff<Digested<Self::Block>> {
         // As for `propose`: a proposer commits to verifying its own block.
-        if self.config.rejects(&context.1) || self.config.omit_proposal(&context.1) {
+        if self.refuses_build(&context.1) {
             return Handoff::Wait;
         }
         self.inner.prepare(context, ancestry, input).await
@@ -975,7 +989,7 @@ where
     ) -> Option<Digested<Self::Block>> {
         // A proposer commits to verifying its own block, so skip contexts this
         // application would permanently reject.
-        if self.config.rejects(&context.1) || self.config.omit_proposal(&context.1) {
+        if self.refuses_build(&context.1) {
             return None;
         }
         self.inner.propose(context, ancestry, input).await
@@ -1155,10 +1169,24 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use commonware_consensus::types::Epoch;
+    use super::{
+        super::{
+            coding_stack::{CodingB, CodingCtx, CommitmentOf},
+            twins::SchemeOf,
+        },
+        *,
+    };
+    use commonware_consensus::{
+        simplex::{
+            marshal::{ancestry, mocks::harness::GENESIS_CODING_CONFIG},
+            types::Context as SimplexContext,
+        },
+        types::Epoch,
+    };
+    use commonware_consensus_fuzz_core::{SimplexCertificateMock, simplex_certificate_mock};
     use commonware_cryptography::Digestible as _;
-    use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
+    use commonware_runtime::Runner as _;
+    use commonware_utils::{Acknowledgement as _, acknowledgement::Exact, test_rng};
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest([byte; 32])
@@ -1170,6 +1198,56 @@ mod tests {
 
     fn reporter() -> DeliveryReporter<Block<Sha256Digest, u8>> {
         DeliveryReporter::new(0, SinkApplication::default(), None, "test".into())
+    }
+
+    /// A coding context in view 1, the first view of the first fault round.
+    fn coding_context() -> CodingCtx<SimplexCertificateMock> {
+        let leader = simplex_certificate_mock::fixture_with::<false, true, true, _>(
+            &mut test_rng(),
+            b"marshal-app",
+            1,
+        )
+        .participants
+        .remove(0);
+        let parent = CommitmentOf::<SimplexCertificateMock>::from((
+            digest(0),
+            digest(1),
+            digest(2),
+            GENESIS_CODING_CONFIG,
+        ));
+        SimplexContext {
+            round: round(1),
+            leader,
+            parent: (View::zero(), parent),
+        }
+    }
+
+    /// The coding stack's selected application, asked to verify a block offered
+    /// in a view `FaultyConfig::rejecting_term_ends` rejects, rejects it when
+    /// faulty and accepts it when always accepting.
+    #[test]
+    fn the_faulty_coding_application_rejects_an_offer_in_a_rejected_view() {
+        type P = SimplexCertificateMock;
+        let config = FaultyConfig::rejecting_term_ends(1, TermLength::ONE);
+        let context = coding_context();
+        assert!(config.rejects(&context));
+        let verify = |choice| {
+            let context = context.clone();
+            deterministic::Runner::default().start(|runtime| async move {
+                let mut application = SelectedBlockBuilderApp::<
+                    CodingCtx<P>,
+                    SchemeOf<P>,
+                    CodingB<P>,
+                >::new(
+                    NodeRole::Honest, choice, config, None, Handoff::Wait
+                );
+                application
+                    .verify((runtime, context), ancestry::from_iter(Vec::new()))
+                    .await
+            })
+        };
+        assert!(!verify(ApplicationChoice::Faulty));
+        assert!(verify(ApplicationChoice::AlwaysAccept));
     }
 
     #[test]

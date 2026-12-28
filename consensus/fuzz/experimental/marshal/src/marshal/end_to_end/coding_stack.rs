@@ -313,6 +313,10 @@ pub(crate) type CodingVariant<P> = Coding<CodingB<P>, CodingSchemeOf, Sha256, Pu
 /// marshal delivers to the application sink.
 pub(crate) type CodingCoded<P> = CodedBlock<CodingB<P>, CodingSchemeOf, Sha256>;
 
+/// Where a coding marshal starts: from the genesis coded block or from a
+/// finalization of a coding commitment.
+pub(crate) type CodingStart<P> = Start<SchemeOf<P>, CommitmentOf<P>, Arc<CodingCoded<P>>>;
+
 /// Shard dissemination mailbox handed to the marshal actor and the engine.
 pub(crate) type ShardsMailbox<P> = shards::Mailbox<CodingB<P>, CodingSchemeOf, Sha256>;
 
@@ -393,16 +397,16 @@ where
 /// channel carries shards rather than buffered blocks. With honest replica
 /// `tap`, the backfill and shard receivers sit behind its marshal gate and the
 /// resolver's and shard engine's blockers are recorded by it; without one the
-/// wrappers only forward. The marshal actor reports to what `reporter` makes
-/// of the validator's delivery reporter, and its finalized stores record their
-/// writes into `log`.
+/// wrappers only forward. The marshal actor starts from `start`, reports to
+/// what `reporter` makes of the validator's delivery reporter, and its finalized
+/// stores record their writes into `log`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding<P: Simplex, R>(
     context: deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: PublicKeyOf<P>,
     provider: ConstantProvider<SchemeOf<P>, Epoch>,
-    genesis: CodingCoded<P>,
+    start: CodingStart<P>,
     max_pending_acks: NonZeroUsize,
     pending_ack_invariant_limit: Option<NonZeroUsize>,
     validator_idx: usize,
@@ -421,7 +425,7 @@ where
         oracle,
         validator,
         provider,
-        genesis,
+        start,
         max_pending_acks,
         pending_ack_invariant_limit,
         validator_idx,
@@ -437,8 +441,9 @@ where
     .await
 }
 
-/// [`setup_validator_coding`], whose resolver blocks are also recorded into the
-/// extended poison records when `participants` is given. A restart passes the
+/// [`setup_validator_coding`] from the `genesis` coded block, whose resolver
+/// blocks are also recorded into the extended poison records when
+/// `participants` is given. A restart passes the
 /// node's `application`, so that its sink keeps every delivery; without one the
 /// node gets a new sink. `ack_delay` paces its acknowledgements as
 /// [`spawn_acknowledger`] does.
@@ -468,7 +473,7 @@ where
         oracle,
         validator,
         provider,
-        genesis,
+        Start::Genesis(Arc::new(genesis)),
         max_pending_acks,
         pending_ack_invariant_limit,
         validator_idx,
@@ -484,15 +489,15 @@ where
     .await
 }
 
-/// [`setup_validator_coding_recorded`] whose marshal actor reports to what
-/// `reporter` makes of the validator's delivery reporter.
+/// [`setup_validator_coding_recorded`] whose marshal actor starts from `start`
+/// and reports to what `reporter` makes of the validator's delivery reporter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
     context: deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: PublicKeyOf<P>,
     provider: ConstantProvider<SchemeOf<P>, Epoch>,
-    genesis: CodingCoded<P>,
+    start: CodingStart<P>,
     max_pending_acks: NonZeroUsize,
     pending_ack_invariant_limit: Option<NonZeroUsize>,
     validator_idx: usize,
@@ -520,7 +525,7 @@ where
     let config = Config {
         provider: provider.clone(),
         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
-        start: Start::Genesis(genesis.into()),
+        start,
         mailbox_size: sizes::mailbox(NZUsize!(100)),
         view_retention: ViewDelta::new(10),
         max_repair: sizes::max_repair(NZUsize!(10)),
@@ -1028,9 +1033,9 @@ where
     }
 }
 
-/// Starts a coding Simplex engine on caller-supplied network channels, with
-/// `blocker`, and its timers, view retention, skip policy and vote tracking
-/// from `knobs`; returns the engine's task.
+/// Starts a coding Simplex engine from `floor` on caller-supplied network
+/// channels, with `blocker`, and its timers, view retention, skip policy and
+/// vote tracking from `knobs`; returns the engine's task.
 ///
 /// Twins uses this entry point after splitting the compromised validator's
 /// vote, certificate, and resolver channels.
@@ -1044,7 +1049,7 @@ pub(crate) fn start_engine_coding_with_networks<P: Simplex, EC, A, R, X>(
     automaton: A,
     relay: R,
     reporter: impl Reporter<Activity = Activity<SchemeOf<P>, CommitmentOf<P>>>,
-    genesis_commitment: CommitmentOf<P>,
+    floor: Floor<SchemeOf<P>, CommitmentOf<P>>,
     forwarding: ForwardPolicy,
     knobs: &KnobPlan,
     vote: (
@@ -1077,7 +1082,7 @@ where
         automaton,
         relay,
         reporter,
-        genesis_commitment,
+        floor,
         forwarding,
         knobs,
         vote,
@@ -1098,7 +1103,7 @@ pub(crate) fn start_engine_coding_with_partition<P: Simplex, EC, A, R, X>(
     automaton: A,
     relay: R,
     reporter: impl Reporter<Activity = Activity<SchemeOf<P>, CommitmentOf<P>>>,
-    genesis_commitment: CommitmentOf<P>,
+    floor: Floor<SchemeOf<P>, CommitmentOf<P>>,
     forwarding: ForwardPolicy,
     knobs: &KnobPlan,
     vote: (
@@ -1134,7 +1139,7 @@ where
             partition,
             mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
-            floor: Floor::Genesis(genesis_commitment),
+            floor,
             leader_timeout: NonZeroDuration::new_panic(knobs.leader_timeout()),
             certification_timeout: knobs.certification_timeout(),
             timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),

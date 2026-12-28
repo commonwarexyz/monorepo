@@ -431,9 +431,9 @@ fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
-/// The labels of a compound seed for the stack `coding`, as the reach audit
-/// decoder of the compound targets records them.
-fn inspect_compound(data: &[u8], coding: bool) -> Result<SeedSummary, String> {
+/// The labels of a compound seed, as the reach audit decoder of the compound
+/// targets records them.
+fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
     let envelope = decoded::<FramedCompoundDisrupter>(data)?.into_inner();
     let summary = resolved(
         envelope_params(&envelope, params_of(&envelope.inner)),
@@ -442,7 +442,7 @@ fn inspect_compound(data: &[u8], coding: bool) -> Result<SeedSummary, String> {
     );
     let input = envelope.inner.clone();
     let axes = reach_axes(|| {
-        let _ = compound::run(envelope, coding, |input| {
+        let _ = compound::run(envelope, |input| {
             record_disrupter(&input);
         });
     });
@@ -472,7 +472,6 @@ fn inspect_ring_compound(data: &[u8]) -> Result<SeedSummary, String> {
     let axes = reach_axes(|| {
         let _ = compound::run_with(
             envelope,
-            false,
             |input| &mut input.base,
             |input| record_disrupter(&input.base),
         );
@@ -495,7 +494,6 @@ fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
     let axes = reach_axes(|| {
         let _ = compound::run_with(
             envelope,
-            false,
             |input| &mut input.base,
             |input| record_disrupter(&input.base),
         );
@@ -1303,7 +1301,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        |data| inspect_compound(data, true),
+        inspect_compound,
         |data| {
             run(data, |input: FramedCompoundDisrupter| {
                 let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(input.into_inner());
@@ -1557,7 +1555,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        |data| inspect_compound(data, false),
+        inspect_compound,
         |data| {
             run(data, |input: FramedCompoundDisrupter| {
                 let _ =

@@ -7,9 +7,9 @@
 //! selects an Inline or Deferred wrapper and uses the general Disrupter;
 //! coding uses Marshaled directly and a Commitment-typed double-voter.
 //!
-//! The general standard campaign may hold one honest node back and start it
-//! from a floor once the cluster has finalized the anchor, so marshal syncs
-//! from a finalization instead of genesis.
+//! The general standard and coding campaigns may hold one honest node back and
+//! start it from a floor once the cluster has finalized the anchor, so marshal
+//! syncs from a finalization instead of genesis.
 //!
 //! Under a trusted continuation (see `trusted`) the honest replicas run
 //! behind the runner's engine gates, elector, automaton and reporter (standard)

@@ -19,9 +19,8 @@
 //! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
-//! - a run that checks only safety (a faulty application on the standard
-//!   stack, or [`Settings`] that make it safety-only, below) enters
-//!   [`Phase::SafetyOnly`] first;
+//! - a run that checks only safety (a faulty application, or [`Settings`]
+//!   that make it safety-only, below) enters [`Phase::SafetyOnly`] first;
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
@@ -159,7 +158,7 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
     ingress::checked(|| {
-        run(envelope, false, |input| {
+        run(envelope, |input| {
             let _ = run_standard_disrupter::<P>(input, None, None, None);
         })
     })
@@ -174,25 +173,26 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// shard mailbox no more than one quota burst per origin at once. Under a
 /// persistent channel cut or persistent congestion that can keep every shard
 /// from every honest node (`channel_cut::may_starve_ingress`,
-/// `congestion::may_starve_ingress`), RD-1 needs no decoded shard at the end
-/// of the run, and a run whose congestion bursts checks no RD-1.
+/// `congestion::may_starve_ingress`), and under the faulty application, whose
+/// safety-only run can end before an honest leader proposes, RD-1 needs no
+/// decoded shard at the end of the run, and a run whose congestion bursts
+/// checks no RD-1.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
-    run(envelope, true, |input| {
+    run(envelope, |input| {
         let _ = run_coding_disrupter::<P>(input, false, None);
     })
 }
 
-/// The run `f` of the prepared input; `coding` names the coding stack.
+/// The run `f` of the prepared input.
 pub(crate) fn run(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
-    coding: bool,
     f: impl FnOnce(MarshalDisrupterInput),
 ) -> Report {
-    let (envelope, crash, mut budget, settings, cut) = prepare(envelope, coding);
+    let (envelope, crash, mut budget, settings, cut) = prepare(envelope);
     let congestion = congestion_of(envelope.axes, &envelope.inner.raw_bytes, &mut budget);
     run_prepared(envelope, crash, budget, settings, cut, congestion, f)
 }
@@ -202,11 +202,10 @@ pub(crate) fn run(
 /// [`prepare_with`] takes them, and `f` runs on the whole input.
 pub(crate) fn run_with<I>(
     envelope: FaultEnvelope<I>,
-    coding: bool,
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
     f: impl FnOnce(I),
 ) -> Report {
-    let (mut envelope, crash, mut budget, settings, cut) = prepare_with(envelope, coding, &base);
+    let (mut envelope, crash, mut budget, settings, cut) = prepare_with(envelope, &base);
     let raw_bytes = &base(&mut envelope.inner).raw_bytes;
     let congestion = congestion_of(envelope.axes, raw_bytes, &mut budget);
     run_prepared(envelope, crash, budget, settings, cut, congestion, f)
@@ -275,9 +274,9 @@ pub(crate) fn run_prepared<I>(
 
 /// Whether the disrupter run of `input` under `settings` checks progress: as
 /// the runners decide it for the plain disrupter.
-fn liveness(input: &MarshalDisrupterInput, coding: bool, settings: &Settings) -> Liveness {
+fn liveness(input: &MarshalDisrupterInput, settings: &Settings) -> Liveness {
     let mode = ModeLivenessInput {
-        accepting_application: coding || input.application == ApplicationChoice::AlwaysAccept,
+        accepting_application: input.application == ApplicationChoice::AlwaysAccept,
         ..Liveness::mode(input.handoff, input.optimistic_views, input.term_length)
     };
     settings.liveness(mode, input.term_length, hetero::base(input))
@@ -288,7 +287,6 @@ fn liveness(input: &MarshalDisrupterInput, coding: bool, settings: &Settings) ->
 /// grants.
 pub(crate) fn prepare(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
-    coding: bool,
 ) -> (
     FaultEnvelope<MarshalDisrupterInput>,
     Option<Crash>,
@@ -296,7 +294,7 @@ pub(crate) fn prepare(
     Settings,
     ChannelCutPlan,
 ) {
-    prepare_with(envelope, coding, |input| input)
+    prepare_with(envelope, |input| input)
 }
 
 /// [`prepare`] for an input `I` that holds the disrupter input `base` gives:
@@ -305,7 +303,6 @@ pub(crate) fn prepare(
 /// settings, which its runtime tape draws ([`Settings::draw`]).
 pub(crate) fn prepare_with<I>(
     mut envelope: FaultEnvelope<I>,
-    coding: bool,
     base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
 ) -> (
     FaultEnvelope<I>,
@@ -334,7 +331,7 @@ pub(crate) fn prepare_with<I>(
         )) as usize,
     )
     .with_barrier(FAULT_PHASE);
-    if liveness(input, coding, &settings) == Liveness::SafetyOnly {
+    if liveness(input, &settings) == Liveness::SafetyOnly {
         budget.enter(Phase::SafetyOnly);
     }
     grant(
@@ -451,9 +448,8 @@ pub(crate) mod tests {
     }
 
     /// The budget follows the liveness contract: a `Stage` or a `Vote` run over
-    /// a multi-view term with lookahead keeps the measured window on both
-    /// stacks, while a faulty application on the standard stack checks safety
-    /// only. The coding stack always runs the always-accepting application.
+    /// a multi-view term with lookahead keeps the measured window, while a
+    /// faulty application checks safety only.
     #[test]
     fn prepare_keeps_checked_budget_for_stage_and_stable_terms() {
         let stage = MarshalDisrupterInput {
@@ -470,17 +466,14 @@ pub(crate) mod tests {
             application: ApplicationChoice::Faulty,
             ..stage.clone()
         };
-        let phase = |input: &MarshalDisrupterInput, coding: bool| {
+        let phase = |input: &MarshalDisrupterInput| {
             let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
-            let (_, _, budget, _, _) = prepare(envelope, coding);
+            let (_, _, budget, _, _) = prepare(envelope);
             budget.phase()
         };
-        for coding in [false, true] {
-            assert_eq!(phase(&stage, coding), Phase::PreGst, "coding={coding}");
-            assert_eq!(phase(&vote, coding), Phase::PreGst, "coding={coding}");
-        }
-        assert_eq!(phase(&faulty, false), Phase::SafetyOnly);
-        assert_eq!(phase(&faulty, true), Phase::PreGst);
+        assert_eq!(phase(&stage), Phase::PreGst);
+        assert_eq!(phase(&vote), Phase::PreGst);
+        assert_eq!(phase(&faulty), Phase::SafetyOnly);
     }
 
     /// The budget follows the settings and the channel cut a run with an axis
@@ -496,45 +489,39 @@ pub(crate) mod tests {
         for seed in 0..256 {
             let data = bytes(seed, 64);
             let input = checked(data.clone(), 3);
-            for coding in [false, true] {
-                let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
-                let axes = envelope.axes;
-                assert_ne!(axes.bits(), 0);
-                let (_, _, budget, settings, cut) = prepare(envelope, coding);
-                assert_eq!(settings, Settings::draw(axes, &data));
-                assert!(
-                    cut == channel_cut::plan_of(axes, &data) || cut == ChannelCutPlan::OFF,
-                    "seed {seed} coding={coding}: {cut}"
-                );
-                let handoffs = handoffs(settings, &input);
-                let aggressive = matches!(settings.hetero.mode(), HeteroMode::Aggressive);
-                let phase = if aggressive || cut.is_persistent() {
-                    Phase::SafetyOnly
-                } else {
-                    Phase::PreGst
-                };
-                assert_eq!(
-                    budget.phase(),
-                    phase,
-                    "seed {seed} coding={coding}: {settings} {cut}"
-                );
-                if aggressive {
-                    seen.insert("aggressive");
-                    if cut.is_temporary() {
-                        seen.insert("temporary_cut_safety_only");
-                    }
-                } else if cut.is_persistent() {
-                    seen.insert("persistent_cut_checked");
-                } else {
-                    if handoffs.contains(&Handoff::Stage(())) {
-                        seen.insert("stage");
-                    }
-                    if handoffs.contains(&Handoff::Vote(())) {
-                        seen.insert("vote");
-                    }
-                    if !settings.verify_delay.is_off() {
-                        seen.insert("slow");
-                    }
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let axes = envelope.axes;
+            assert_ne!(axes.bits(), 0);
+            let (_, _, budget, settings, cut) = prepare(envelope);
+            assert_eq!(settings, Settings::draw(axes, &data));
+            assert!(
+                cut == channel_cut::plan_of(axes, &data) || cut == ChannelCutPlan::OFF,
+                "seed {seed}: {cut}"
+            );
+            let handoffs = handoffs(settings, &input);
+            let aggressive = matches!(settings.hetero.mode(), HeteroMode::Aggressive);
+            let phase = if aggressive || cut.is_persistent() {
+                Phase::SafetyOnly
+            } else {
+                Phase::PreGst
+            };
+            assert_eq!(budget.phase(), phase, "seed {seed}: {settings} {cut}");
+            if aggressive {
+                seen.insert("aggressive");
+                if cut.is_temporary() {
+                    seen.insert("temporary_cut_safety_only");
+                }
+            } else if cut.is_persistent() {
+                seen.insert("persistent_cut_checked");
+            } else {
+                if handoffs.contains(&Handoff::Stage(())) {
+                    seen.insert("stage");
+                }
+                if handoffs.contains(&Handoff::Vote(())) {
+                    seen.insert("vote");
+                }
+                if !settings.verify_delay.is_off() {
+                    seen.insert("slow");
                 }
             }
         }
@@ -565,7 +552,7 @@ pub(crate) mod tests {
         let data = bytes(seed, 64);
         let envelope = FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0));
         seams::reset();
-        let report = run(envelope, coding, |input| stack(input, coding));
+        let report = run(envelope, |input| stack(input, coding));
         let restarts = seams::take_trace()
             .into_iter()
             .filter(|event| matches!(event, seams::Event::Restarted(..)))
@@ -585,7 +572,7 @@ pub(crate) mod tests {
     #[test]
     fn the_empty_input_runs_the_fault_free_baseline() {
         for coding in [false, true] {
-            let (envelope, crash, budget, settings, cut) = prepare(decode(&[]), coding);
+            let (envelope, crash, budget, settings, cut) = prepare(decode(&[]));
             assert!(!envelope.inner.degraded_network && crash.is_none());
             assert_eq!(settings, Settings::OFF);
             assert_eq!(cut, ChannelCutPlan::OFF);
@@ -652,6 +639,108 @@ pub(crate) mod tests {
         }
     }
 
+    /// A compound run under the faulty application checks safety only on both
+    /// stacks: its budget ends safety-only, the honest applications refuse to
+    /// build in the views they reject, and the run measures safety and gives
+    /// no checked liveness verdict. The input's empty raw bytes draw no channel
+    /// cut and no congestion, the envelope's settings are liveness-safe, and the
+    /// same envelope under the always-accepting application keeps its liveness
+    /// check, so the application alone makes the run safety-only.
+    #[test]
+    fn a_faulty_compound_run_checks_safety_only() {
+        use crate::marshal::end_to_end::REJECTED_VIEW_BUILD;
+        use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..checked(Vec::new(), 3)
+        };
+        let accepting = MarshalDisrupterInput {
+            application: ApplicationChoice::AlwaysAccept,
+            ..input.clone()
+        };
+        let (_, _, budget, _, _) = prepare(FaultEnvelope::new(accepting, Plans::of(&data, 0)));
+        assert_eq!(budget.phase(), Phase::PreGst);
+        for coding in [false, true] {
+            reach::reset();
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let report = if coding {
+                fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+            } else {
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+            };
+            assert!(
+                !matches!(report.hetero.mode(), HeteroMode::Aggressive),
+                "coding={coding}: {}",
+                report.hetero
+            );
+            assert!(!report.channel_cut.is_persistent(), "coding={coding}");
+            assert!(!report.congestion.is_persistent(), "coding={coding}");
+            assert_eq!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+            assert!(reach::count(REJECTED_VIEW_BUILD) > 0, "coding={coding}");
+            assert_eq!(
+                reach::count(oracle::LIVENESS_SAFETY_ONLY),
+                1,
+                "coding={coding}"
+            );
+            assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0, "coding={coding}");
+            assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
+        }
+        reach::reset();
+    }
+
+    /// The healthy side of [`a_faulty_compound_run_checks_safety_only`]: on the
+    /// same input and envelope under the always-accepting application, the
+    /// compound run of each stack checks liveness and measures safety.
+    #[test]
+    fn an_accepting_compound_run_checks_liveness() {
+        use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::AlwaysAccept,
+            ..checked(Vec::new(), 3)
+        };
+        for coding in [false, true] {
+            reach::reset();
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let report = if coding {
+                fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+            } else {
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+            };
+            assert_ne!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+            assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 1, "coding={coding}");
+            assert_eq!(
+                reach::count(oracle::LIVENESS_SAFETY_ONLY),
+                0,
+                "coding={coding}"
+            );
+            assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
+        }
+        reach::reset();
+    }
+
+    /// Planted control of the rejected-delivery check through the coding
+    /// compound entry: on the input of [`a_faulty_compound_run_checks_safety_only`],
+    /// with the honest applications accepting every block while the check
+    /// keeps the faulty application's verdict, the honest leaders build in the
+    /// views the faulty application rejects, and the check fails the run on
+    /// their delivered blocks.
+    #[test]
+    #[should_panic(expected = "delivered a block its application rejects")]
+    fn a_faulty_coding_compound_run_fails_under_an_accepting_application() {
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..checked(Vec::new(), 3)
+        };
+        let _planted = seams::plant_accepting_application();
+        let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(FaultEnvelope::new(
+            input,
+            Plans::of(&data, 0),
+        ));
+    }
+
     /// A crash run of the checked input with a slow spell on every pair, from
     /// before its cut to after its restart, ends with the same links and the
     /// same end-of-run steps when it runs again, on either stack.
@@ -709,7 +798,7 @@ pub(crate) mod tests {
             let data = bytes(PINNED[0], 64);
             let input = checked(data.clone(), 3);
             let (envelope, crash, mut budget, settings, cut) =
-                prepare(FaultEnvelope::new(input, Plans::of(&data, 0)), coding);
+                prepare(FaultEnvelope::new(input, Plans::of(&data, 0)));
             let victim = crash
                 .expect("a crash")
                 .plan(&envelope.inner.partition)
@@ -755,17 +844,16 @@ pub(crate) mod tests {
     fn a_compound_stall_after_gst_names_its_failure() {
         for coding in [false, true] {
             let data = bytes(PINNED[0], 64);
-            let (_, crash, _, _, _) = prepare(
-                FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0)),
-                coding,
-            );
+            let (_, crash, _, _, _) = prepare(FaultEnvelope::new(
+                checked(data.clone(), 3),
+                Plans::of(&data, 0),
+            ));
             let victim = crash.expect("a crash").plan(&Partition::Connected).victim;
             seams::reset();
             seams::force_phase2_miss(vec![victim]);
             let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 run(
                     FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0)),
-                    coding,
                     |input| stack(input, coding),
                 )
             }))
@@ -933,7 +1021,7 @@ pub(crate) mod tests {
         for coding in [false, true] {
             for (settings, input, verdict) in runs.clone() {
                 assert_eq!(
-                    liveness(&input, coding, &settings),
+                    liveness(&input, &settings),
                     verdict,
                     "coding={coding}: {settings}"
                 );
@@ -1129,11 +1217,9 @@ pub(crate) mod tests {
     /// The run of `input` with `plan` forced and no other fault.
     fn cut_run_of(input: MarshalDisrupterInput, plan: ChannelCutPlan, coding: bool) -> Report {
         let _forced = channel_cut::seams::force(plan);
-        run(
-            FaultEnvelope::new(input, Plans::of(&[], 0)),
-            coding,
-            |input| stack(input, coding),
-        )
+        run(FaultEnvelope::new(input, Plans::of(&[], 0)), |input| {
+            stack(input, coding)
+        })
     }
 
     /// A crash from 1 s, isolated for 500 ms and down for 1 s.
@@ -1159,7 +1245,7 @@ pub(crate) mod tests {
     /// [`prepare_with`] grants them.
     fn crash_run(coding: bool, missed: Vec<usize>) -> (Report, usize) {
         let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
-        let (envelope, _, mut budget, settings, cut) = prepare(envelope, coding);
+        let (envelope, _, mut budget, settings, cut) = prepare(envelope);
         let plan = CRASH.plan(&envelope.inner.partition);
         grant(
             &mut budget,
@@ -1224,19 +1310,17 @@ pub(crate) mod tests {
     /// safety-only and a temporary one makes node 1 channel-cut until GST.
     #[test]
     fn prepare_admits_the_channel_cut() {
-        for coding in [false, true] {
-            for (mode, phase, cut_node) in [
-                (ChannelCutMode::Temporary, Phase::PreGst, true),
-                (ChannelCutMode::Persistent, Phase::SafetyOnly, false),
-            ] {
-                let plan = cut(mode, RELAY | BACKFILL, Direction::Inbound);
-                let _forced = channel_cut::seams::force(plan);
-                let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
-                let (_, _, budget, _, admitted) = prepare(envelope, coding);
-                assert_eq!(admitted, plan);
-                assert_eq!(budget.phase(), phase);
-                assert_eq!(budget.faults(1).contains(&Fault::ChannelCut), cut_node);
-            }
+        for (mode, phase, cut_node) in [
+            (ChannelCutMode::Temporary, Phase::PreGst, true),
+            (ChannelCutMode::Persistent, Phase::SafetyOnly, false),
+        ] {
+            let plan = cut(mode, RELAY | BACKFILL, Direction::Inbound);
+            let _forced = channel_cut::seams::force(plan);
+            let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+            let (_, _, budget, _, admitted) = prepare(envelope);
+            assert_eq!(admitted, plan);
+            assert_eq!(budget.phase(), phase);
+            assert_eq!(budget.faults(1).contains(&Fault::ChannelCut), cut_node);
         }
     }
 
@@ -1249,7 +1333,7 @@ pub(crate) mod tests {
         let input = Unstructured::new(&[0x12, 0x01]);
         let framed = crate::marshal::FramedCompoundDisrupter::arbitrary_take_rest(input)
             .expect("every input decodes");
-        let (_, _, budget, _, cut) = prepare(framed.into_inner(), false);
+        let (_, _, budget, _, cut) = prepare(framed.into_inner());
         assert!(cut.is_persistent(), "{cut}");
         assert!(cut.channels.contains(Channel::Recovered), "{cut}");
         assert_eq!(budget.phase(), Phase::SafetyOnly);
@@ -1336,6 +1420,23 @@ pub(crate) mod tests {
         assert_eq!(envelope.inner.application, ApplicationChoice::Faulty);
         assert_eq!(envelope.inner.term_length, TermLength::ONE);
         let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope);
+    }
+
+    /// Regression input: the coding compound run of a safety-only input (a
+    /// faulty application under single-view terms) that ends inside the views
+    /// in which the application refuses every proposal, before any honest
+    /// shard engine decodes a shard. RD-1 checks drops without an end-of-run
+    /// sample.
+    #[test]
+    fn a_faulty_application_run_without_a_shard_passes_rd1() {
+        let envelope = decode(&[
+            0x94, 0x43, 0x85, 0x0f, 0x0d, 0x4c, 0x67, 0x45, 0xba, 0xd3, 0x7c, 0x9e, 0x9c, 0x9c,
+            0x5b, 0xa5, 0x73, 0xed, 0xca, 0x26, 0x9b, 0xf9, 0x73, 0x9e, 0xc1, 0x48, 0xd7, 0x19,
+            0x36, 0xc7,
+        ]);
+        assert_eq!(envelope.inner.application, ApplicationChoice::Faulty);
+        assert_eq!(envelope.inner.term_length, TermLength::ONE);
+        let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope);
     }
 
     /// Control of the blind guard on the standard runner: a checked run under a
@@ -1572,32 +1673,30 @@ pub(crate) mod tests {
     /// safety-only, and a run without an axis draws none.
     #[test]
     fn prepare_admits_the_congestion() {
-        for coding in [false, true] {
+        let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
+        let (envelope, _, mut budget, _, _) = prepare(envelope);
+        let raw_bytes = &envelope.inner.raw_bytes;
+        assert_eq!(
+            congestion_of(envelope.axes, raw_bytes, &mut budget),
+            CongestionPlan::OFF
+        );
+        for (mode, phase, congested) in [
+            (CongestionMode::Temporary, Phase::PreGst, true),
+            (CongestionMode::Persistent, Phase::SafetyOnly, false),
+        ] {
+            let plan = congestion_plan(mode, CongestionScope::PairHonest, 0);
+            let _forced = congestion::seams::force(plan);
             let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
-            let (envelope, _, mut budget, _, _) = prepare(envelope, coding);
+            let (envelope, _, mut budget, _, _) = prepare(envelope);
             let raw_bytes = &envelope.inner.raw_bytes;
-            assert_eq!(
-                congestion_of(envelope.axes, raw_bytes, &mut budget),
-                CongestionPlan::OFF
-            );
-            for (mode, phase, congested) in [
-                (CongestionMode::Temporary, Phase::PreGst, true),
-                (CongestionMode::Persistent, Phase::SafetyOnly, false),
-            ] {
-                let plan = congestion_plan(mode, CongestionScope::PairHonest, 0);
-                let _forced = congestion::seams::force(plan);
-                let envelope = FaultEnvelope::new(checked(bytes(1, 64), 3), Plans::of(&[], 0));
-                let (envelope, _, mut budget, _, _) = prepare(envelope, coding);
-                let raw_bytes = &envelope.inner.raw_bytes;
-                assert_eq!(congestion_of(envelope.axes, raw_bytes, &mut budget), plan);
-                assert_eq!(budget.phase(), phase);
-                for node in 0..NUM_VALIDATORS as usize {
-                    assert_eq!(
-                        budget.faults(node).contains(&Fault::Congested),
-                        congested && (node == 1 || node == 2),
-                        "{plan} {node}"
-                    );
-                }
+            assert_eq!(congestion_of(envelope.axes, raw_bytes, &mut budget), plan);
+            assert_eq!(budget.phase(), phase);
+            for node in 0..NUM_VALIDATORS as usize {
+                assert_eq!(
+                    budget.faults(node).contains(&Fault::Congested),
+                    congested && (node == 1 || node == 2),
+                    "{plan} {node}"
+                );
             }
         }
     }
@@ -1695,7 +1794,7 @@ pub(crate) mod tests {
                     ));
                     seams::reset();
                     ingress::checked(|| {
-                        run(envelope, coding, |input| {
+                        run(envelope, |input| {
                             assert!(!clog::paced() && congestion::bursts());
                             stack(input, coding);
                         })

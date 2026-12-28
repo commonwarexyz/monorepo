@@ -525,7 +525,7 @@ pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
 ) -> Report {
     ingress::checked(|| {
         let (envelope, crash, mut budget, settings, cut) =
-            compound::prepare_with(envelope, false, |input| &mut input.base);
+            compound::prepare_with(envelope, |input| &mut input.base);
         if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
             budget.enter(BudgetPhase::SafetyOnly);
         }
