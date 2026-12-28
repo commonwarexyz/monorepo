@@ -383,7 +383,7 @@ commonware_macros::stability_scope!(ALPHA {
         loop {
             // Resume the full-block path after each change of length.
             if outputs.len() >= simd::MIN_BLOCKS && first.len() == BLOCK_LEN {
-                let (done, next) = block_prefix(first, rest, outputs);
+                let (done, next) = block_prefix(first, rest, outputs, false);
                 let Some(view) = next else { return };
                 first = view;
                 rest = &rest[done..];
@@ -446,11 +446,12 @@ commonware_macros::stability_scope!(ALPHA {
         first: &'a [u8],
         rest: &'a [T],
         outputs: &mut [[u8; OUT_LEN]],
+        handoff: bool,
     ) -> (usize, Option<&'a [u8]>) {
         let Ok(block) = first.try_into() else {
             return (0, Some(first));
         };
-        commonware_simd::dispatch(simd::RawBlocks { block, rest, outputs })
+        commonware_simd::dispatch(simd::RawBlocks { block, rest, outputs, handoff })
     }
 
     fn hash_slices(inputs: &[&[u8]], mut outputs: &mut [[u8; OUT_LEN]]) {
@@ -975,20 +976,9 @@ commonware_macros::stability_scope!(ALPHA {
             }
         }
 
-        /// Computes the non-root [ChainingValue] for a contiguous subtree at byte position
-        /// `input_offset`.
-        ///
-        /// # Panics
-        ///
-        /// Panics if `input` is empty or `input_offset` is not a multiple of [CHUNK_LEN].
-        /// At a nonzero offset, the input length must also fit within the largest power
-        /// of two that divides the byte offset.
+        // A nonzero chunk counter limits the largest aligned subtree at this offset.
         #[inline]
-        pub fn hash_subtree_non_root(
-            input: &[u8],
-            input_offset: u64,
-            mode: Mode<'_>,
-        ) -> ChainingValue {
+        pub(super) fn subtree_counter(input: &[u8], input_offset: u64) -> u64 {
             assert!(!input.is_empty(), "non-root subtree must contain input");
             assert_eq!(
                 input_offset % (CHUNK_LEN as u64),
@@ -1005,6 +995,24 @@ commonware_macros::stability_scope!(ALPHA {
                     "subtree input must not exceed max_subtree_len for input_offset"
                 );
             }
+            base_counter
+        }
+
+        /// Computes the non-root [ChainingValue] for a contiguous subtree at byte position
+        /// `input_offset`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `input` is empty or `input_offset` is not a multiple of [CHUNK_LEN].
+        /// At a nonzero offset, the input length must also fit within the largest power
+        /// of two that divides the byte offset.
+        #[inline]
+        pub fn hash_subtree_non_root(
+            input: &[u8],
+            input_offset: u64,
+            mode: Mode<'_>,
+        ) -> ChainingValue {
+            let base_counter = subtree_counter(input, input_offset);
             let (key, flags) = mode.key_and_flags();
             compress_subtree_non_root(&key, input, base_counter, flags)
         }
@@ -1375,7 +1383,10 @@ commonware_macros::stability_scope!(ALPHA {
         fn keyed_hash_and_derive_key_match_reference() {
             // Check both keyed modes on empty inputs, full chunks, and partial tails.
             let key = [0x42u8; 32];
-            for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000, 128 * CHUNK_LEN + 1] {
+            for len in [
+                0, 1, 64, 65, 1024, 1025, 2048, 2049, 3072, 4097, 5120, 5121, 16384, 35000,
+                128 * CHUNK_LEN + 1,
+            ] {
                 let data = pattern(len);
                 assert_eq!(
                     keyed_hash(&key, &data).as_bytes(),
