@@ -582,7 +582,9 @@ async fn disrupt_shards<P: Simplex>(
 /// claims `expected.block()`, so only the recomputed coding root (untrusted
 /// decoding) or the recomputed commitment (trusted decoding) exposes it.
 ///
-/// Also returns the digest of the block the bytes carry, as built.
+/// Also returns the digest of the block the bytes carry, as built. That block
+/// is at height 1 under a round-zero context, which no proposal names, so no
+/// honest block shares its digest.
 pub(crate) fn poisoned_block<P: Simplex>(
     leader: &PublicKeyOf<P>,
     expected: CommitmentOf<P>,
@@ -1335,16 +1337,13 @@ async fn poison_backfill<P: Simplex>(
         let accepted = !sender
             .send(Recipients::One(peer.clone()), response.encode(), false)
             .is_empty();
-        if extended.is_none() && !cfg!(test) {
-            continue;
-        }
         if extended.is_some()
             && accepted
             && let Some(label) = answer.kind.label()
         {
             byzantine::record(label);
         }
-        let record = AnswerRecord {
+        record_answer(extended.is_some(), answer.embedded, || AnswerRecord {
             requester: schemes[0].participants().position(&peer),
             requested: answer.requested,
             kind: answer.kind,
@@ -1352,14 +1351,25 @@ async fn poison_backfill<P: Simplex>(
             at: context.current().epoch(),
             accepted,
             bytes: answer.bytes,
-        };
-        with_records(|records| {
-            if extended.is_some() {
-                records.embedded.extend(answer.embedded);
-            }
-            records.answers.push(record);
         });
     }
+}
+
+/// Records an answer of the poisoner: the block it `embedded`, in every poison
+/// run, so RF-9 judges every delivery against it; and the answer itself in an
+/// `extended` run or under test. No honest block shares an embedded block's
+/// digest (see [`poisoned_block`] and [`embedded_block`]).
+fn record_answer(
+    extended: bool,
+    embedded: Option<Sha256Digest>,
+    answer: impl FnOnce() -> AnswerRecord,
+) {
+    with_records(|records| {
+        records.embedded.extend(embedded);
+        if extended || cfg!(test) {
+            records.answers.push(answer());
+        }
+    });
 }
 
 /// Starts a Byzantine identity that only poisons block backfill on `backfill`,
@@ -1748,6 +1758,39 @@ mod tests {
     use commonware_runtime::Runner as _;
 
     type TestCommitment = CommitmentOf<SimplexCertificateMock>;
+
+    /// An answer of the poisoner to a block request, for the record tests.
+    fn block_answer() -> AnswerRecord {
+        AnswerRecord {
+            requester: Some(1),
+            requested: Requested::Block,
+            kind: AnswerKind::PoisonedBlock,
+            legacy_draw: BackfillPoison::WrongBlock,
+            at: Duration::ZERO,
+            accepted: true,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// RF-9 in a poison run that is not extended: a delivery of the block an
+    /// answer embedded fails.
+    #[test]
+    #[should_panic(expected = "RF-9 violated")]
+    fn a_delivery_of_a_block_a_legacy_answer_embedded_fails_rf9() {
+        reset_records();
+        let embedded = Sha256::hash(&[b"embedded"]);
+        record_answer(false, Some(embedded), block_answer);
+        check_not_embedded(1, embedded);
+    }
+
+    /// The healthy side: after the same answer, a delivery of another block
+    /// passes.
+    #[test]
+    fn a_delivery_of_another_block_passes_rf9() {
+        reset_records();
+        record_answer(false, Some(Sha256::hash(&[b"embedded"])), block_answer);
+        check_not_embedded(1, Sha256::hash(&[b"delivered"]));
+    }
 
     #[test]
     fn conflicting_coding_proposal_preserves_shape_but_changes_payload() {

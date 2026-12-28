@@ -2865,8 +2865,8 @@ pub(crate) struct CodingRun {
 /// A poison run without a hook first chooses its mode ([`ExtendedPoison::select`]).
 /// An extended run gives the poisoner its extended answers, gives every honest
 /// node claims of being ahead ([`coding_disrupter::start_claims`]) and records its
-/// resolver's blocks, and at the end checks RF-9 over every honest delivery
-/// history. Every run checks RF-8 over the network's blocks at the end.
+/// resolver's blocks. Every poison run checks RF-9 on every honest delivery, and
+/// every run checks RF-8 over the network's blocks at the end.
 pub(crate) fn run_coding_disrupter_observed<P>(
     input: MarshalDisrupterInput,
     poison: bool,
@@ -3626,11 +3626,6 @@ where
                     .iter()
                     .map(|(blocker, peer)| (index(blocker), index(peer)))
                     .collect();
-                for (idx, app) in &honest_apps {
-                    for (_, digest) in app.delivered() {
-                        coding_disrupter::check_not_embedded(*idx, digest);
-                    }
-                }
             }
             // The victim may have stopped while the oracle answered: settle it
             // before reading which shard engines are left.
