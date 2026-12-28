@@ -3203,7 +3203,8 @@ mod tests {
 
             // Wake both tasks into this worker's run queue. The kick finds the
             // count held. Once worker one has taken a count to search, this
-            // worker polls both tasks, so the search finds nothing.
+            // worker polls both tasks, so the search finds nothing. A batch can
+            // end after one poll, so that may take the root several turns.
             backlog.wake();
             woke.store(true, Ordering::SeqCst);
             spin_until(
@@ -3211,8 +3212,11 @@ mod tests {
                 "worker one must take a count to search",
             );
 
-            reschedule().await;
-            assert_eq!(backlog.ran(), 2);
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while backlog.ran() < 2 {
+                assert!(Instant::now() < deadline, "both tasks must run");
+                reschedule().await;
+            }
 
             // The failed search left worker one published and without a count.
             spin_until(
