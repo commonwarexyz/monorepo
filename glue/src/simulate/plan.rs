@@ -217,9 +217,11 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     }
 
     /// Enable deterministic storage fault injection for the simulation.
-    /// A validator panic fails the entire run, even if a restart is scheduled.
-    /// To test recovery from a fatal error, isolate the validator on a
-    /// [deterministic::World] host and register [deterministic::World::expect_panic].
+    ///
+    /// Validators share a single host. An escaping panic aborts the process,
+    /// even if a restart is scheduled. To test recovery from a fatal error,
+    /// use [deterministic::Runner::orchestrate] directly and register
+    /// [deterministic::World::expect_panic] on the affected validator's host.
     pub const fn with_storage_fault(mut self, faults: deterministic::FaultConfig) -> Self {
         self.storage_fault = Some(faults);
         self

@@ -53,8 +53,9 @@
 //!
 //! Custom wakers and destructors must not panic. For example, Tokio can invoke a timer
 //! waker on its own driver, outside a Commonware task. An unwind there can be contained
-//! by Tokio and leave the runtime unable to make progress. The same callback on a
-//! Commonware io_uring worker aborts the process.
+//! by Tokio and leave the runtime unable to make progress. On io_uring the process
+//! aborts if the panic escapes the worker. A library can catch a callback panic
+//! before it reaches that boundary, as shared completions do when waking observers.
 //!
 //! Panics provide no guarantee of graceful shutdown or cleanup. A hook or destructor can
 //! run or block before an unwind reaches the runtime. Catching a panic across Commonware
