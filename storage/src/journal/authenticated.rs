@@ -171,7 +171,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
         self.merkleize_with(base, None)
     }
 
-    /// With an external batch, hash the same immutable items the caller is encoding.
+    /// When provided, `shared` supplies the items for both hashing and the resulting batch.
     fn merkleize_with(
         self,
         base: &Mem<F, H::Digest>,
