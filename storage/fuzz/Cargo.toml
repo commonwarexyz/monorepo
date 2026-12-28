@@ -336,3 +336,10 @@ path = "fuzz_targets/qmdb_current_recovery.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "qmdb_lawful"
+path = "fuzz_targets/qmdb_lawful.rs"
+test = false
+doc = false
+bench = false

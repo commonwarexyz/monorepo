@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "sake_lawful"
+path = "fuzz_targets/sake_lawful.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "secp256r1_recoverable_decode"
 path = "fuzz_targets/secp256r1_recoverable_decode.rs"
 test = false

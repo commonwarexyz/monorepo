@@ -8,7 +8,7 @@ proofs, beside this checkout.
 ```sh
 cargo lawful check -p commonware-storage # the proofs of one package, or of all without -p
 cargo lawful lint                        # the layout of lawful modules, and that production is upstream's
-just check-lawful                        # tests and proofs
+just check-lawful                        # tests, fuzz targets and proofs
 ```
 
 ## Targets

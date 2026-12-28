@@ -210,8 +210,18 @@ test-lawful:
     cargo test --locked -p commonware-coding --lib reed_solomon
     cargo test --locked -p commonware-parallel --lib lawful
 
+# Run each storage fuzz target for the given number of seconds.
+fuzz-lawful seconds=env("FUZZ_SECONDS", "60"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"
+    cd storage/fuzz
+    for target in proofs_malleability qmdb_keyless_operations qmdb_any_unordered_operations qmdb_any_ordered_operations qmdb_lawful; do
+        cargo {{nightly_version}} fuzz run "$target" --fuzz-dir . -- -max_total_time={{quote(seconds)}} -rss_limit_mb=4000
+    done
+
 # Run all lawful checks. For proofs alone, use cargo lawful check.
-check-lawful: test-lawful
+check-lawful: test-lawful fuzz-lawful
     cargo lawful check
 
 # Check law metadata and public entrypoints against the current extraction.
