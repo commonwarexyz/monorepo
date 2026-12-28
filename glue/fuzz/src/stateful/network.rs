@@ -31,7 +31,7 @@
 // bindings below stay so the shape survives a scheme whose configuration is not.
 #![allow(clippy::let_unit_value)]
 
-use super::{Digest, MAX_CASES, MAX_PREFIX_ROUNDS, PublicKey, Scheme, marshal::Marshal};
+use super::{Digest, MAX_CASES, MAX_PREFIX_ROUNDS, PublicKey, Scheme, marshal::Marshal, tags};
 use commonware_codec::{Decode, DecodeExt, Read};
 use commonware_consensus::{
     Viewable,
@@ -53,7 +53,7 @@ use commonware_p2p::{
 };
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_runtime::IoBuf;
-use commonware_utils::{FuzzRng, ordered::Set, sequence::U64};
+use commonware_utils::{ordered::Set, sequence::U64};
 use std::{iter, sync::Arc};
 
 /// Draw the twins cases of `rounds` adversarial rounds from `entropy` and
@@ -68,7 +68,7 @@ pub(crate) fn select_case(
     sustained: bool,
     case_selector: u16,
 ) -> Option<(usize, Scenario)> {
-    let mut scenario_rng = FuzzRng::new(entropy);
+    let mut scenario_rng = tags::tagged(&entropy, tags::TWINS_SCENARIO_TAG);
     let cases = twins::cases(
         &mut scenario_rng,
         twins::Framework {
@@ -774,15 +774,29 @@ mod tests {
         }
     }
 
+    /// Each part of a sampled script is drawn from a stream of its own. Two
+    /// parts drawn apart may still match on one tape, so the check reads
+    /// sixteen tapes: a script whose later part repeated its first would
+    /// repeat it on all of them.
     #[test]
     fn later_part_of_a_sampled_script_is_drawn_on_its_own() {
         let identities = identities(4);
-        let script = script(identities.len(), Some(MAX_PREFIX_ROUNDS), false);
         let part = u64::from(PART_ROUNDS);
         assert!(
-            (1..=part).any(|view| {
-                script.partitions(View::new(view), ONE, &identities)
-                    != script.partitions(View::new(view + part), ONE, &identities)
+            (0..16u8).any(|fill| {
+                let script = TwinsScript::select(
+                    vec![fill; 64],
+                    identities.len(),
+                    Some(MAX_PREFIX_ROUNDS),
+                    false,
+                    3,
+                )
+                .expect("the generator yields cases")
+                .1;
+                (1..=part).any(|view| {
+                    script.partitions(View::new(view), ONE, &identities)
+                        != script.partitions(View::new(view + part), ONE, &identities)
+                })
             }),
             "the second part repeats the first"
         );

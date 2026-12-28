@@ -445,7 +445,7 @@ pub(crate) type RestartsLayout = (RunBaseExt, RestartsExt, PruneExt<false>);
 
 /// The extensions of the database-adapter restart target and of the inner
 /// input of the clogged one (5 bytes).
-pub(crate) type DbRestartsLayout = (DatabaseExt, RunBaseExt, RestartsExt, PruneExt<false>);
+pub(crate) type DbRestartsLayout = (DatabaseExt, RunBaseExt, RestartsExt, PruneExt<true>);
 
 /// The extensions of the rollback target (4 bytes).
 pub(crate) type RollbackDbLayout = (DatabaseExt, RunBaseExt, PruneExt<false>);
@@ -1730,6 +1730,21 @@ mod tests {
         }
         assert_eq!(restart_none, 64);
         assert_eq!(rollback_none, 64);
+    }
+
+    /// With the rest of the input zero, exactly half of the values of the
+    /// first prune byte (byte 3) give no pruning on the database-adapter
+    /// input, which the clogged and torn-crash targets read as well.
+    #[test]
+    fn database_adapter_prune_none_share_is_one_half() {
+        let none = (0..=u8::MAX)
+            .filter(|selector| {
+                let mut raw = [0u8; 5 + MIN_TAPE_LEN];
+                raw[3] = *selector;
+                StatefulDbRestartsFuzzInput::decode(&raw).prune.is_none()
+            })
+            .count();
+        assert_eq!(none, 128);
     }
 
     /// Exactly half of the values of the first prune byte (byte 4) give no

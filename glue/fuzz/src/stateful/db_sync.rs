@@ -50,7 +50,7 @@ use super::{
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
     runner::{self, Reportable},
-    storage_io,
+    storage_io, tags,
     torn_crash::{self, Phase, TornCrash},
     yielding_sync::{self, YieldingSyncContext},
 };
@@ -856,7 +856,7 @@ async fn run<S: Shape>(
     ));
     let context =
         storage_io::passthrough(YieldingSyncContext::new(context, yielding_sync::turns()));
-    let mut rng = FuzzRng::new(entropy);
+    let mut rng = tags::tagged(&entropy, tags::DB_SYNC_TAG);
     let sync_config = SyncEngineConfig {
         fetch_batch_size: input.sync.fetch_batch_size,
         apply_batch_size: input.sync.apply_batch_size,
@@ -1458,11 +1458,18 @@ mod tests {
     /// A compact source serves only its current size, so a served height that
     /// is never announced leaves the coordinator waiting on a target no peer
     /// can answer. The driver therefore always announces the last height it
-    /// serves during the sync. This input, once a 12-byte fuzzer finding, ends
-    /// its live heights with an unannounced one under the old rule.
+    /// serves during the sync. The last live height of this input draws no
+    /// announcement: after the peer schedule, each live height draws two
+    /// bytes, and a second byte of 0 mod 8 announces nothing.
     #[test]
     fn terminal_tip_is_announced() {
-        let report = measured(terminal_tip());
+        use rand::Rng as _;
+        let input = terminal_tip();
+        let live = usize::from(input.extra_heights - 1);
+        let mut draws = vec![0u8; PEER_SCHEDULE_LEN + 2 * live];
+        tags::tagged(&input.raw_bytes, tags::DB_SYNC_TAG).fill_bytes(&mut draws);
+        assert_eq!(draws.last().map(|byte| byte % 8), Some(0), "{draws:?}");
+        let report = measured(input);
         assert_eq!(report.converged, 11, "{report}");
     }
 
@@ -1483,7 +1490,7 @@ mod tests {
                 divergent: 0,
                 delayed: 4,
             },
-            raw_bytes: vec![0x27],
+            raw_bytes: vec![0x27 ^ tags::DB_SYNC_TAG],
         }
     }
 

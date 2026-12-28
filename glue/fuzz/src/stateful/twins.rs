@@ -30,7 +30,7 @@ use super::{
     app::{Block, CorrectApp, FaultSchedule, FaultyApp},
     backend::{Any, Backend},
     input::StatefulTwinsFuzzInput,
-    invariants::EngineObservations,
+    invariants::{self, EngineObservations},
     knobs::{ClusterSettings, NodeSettings, WindowScale},
     liveness::{self, LivenessOutcome, LivenessSkip, WaitResult},
     marshal::Marshal,
@@ -45,6 +45,7 @@ use super::{
         PipelineConfig, SKIP_TIMEOUT, SYNC_CONFIG, TERM_STALL_TIMEOUT, node_elector,
         register_channels, spawn_engine,
     },
+    tags,
 };
 use commonware_consensus::{
     Handoff,
@@ -535,7 +536,7 @@ where
         primary_channels,
     ));
 
-    let mut fault_rng = FuzzRng::new(entropy);
+    let mut fault_rng = tags::tagged(&entropy, tags::TWINS_FAULT_TAG);
     let schedule = FaultSchedule::new(&mut fault_rng, input.faults);
     drop(spawn_engine::<B, M, _, _, _, _, _, _, _>(
         node_context.child("secondary"),
@@ -633,6 +634,7 @@ where
     if matches!(wait, WaitResult::Stalled(_)) {
         let _ = runner::check_invariants(&correct, &observations, &cluster.genesis, None);
     }
+    invariants::check_no_correct_blocked(&cluster.oracle, &participants, Some(compromised)).await;
     let (outcome, liveness) = wait.finish();
     runner::measure(
         target,
@@ -979,6 +981,34 @@ mod tests {
                             .restarts,
                         0
                     );
+                }
+
+                /// I20 on a Twins run: a correct identity's block of the
+                /// compromised identity passes, and its block of another
+                /// correct identity fails with `I20 violated:`.
+                #[test]
+                fn only_a_block_of_the_compromised_identity_passes_i20() {
+                    use crate::stateful::backend::plant::{self, Reported};
+                    let control = || input(0, false, ALL_FAULTS, 1, 1, 0);
+                    let compromised = compromised(&control());
+                    let correct: Vec<usize> = (0..NUM_IDENTITIES as usize)
+                        .filter(|identity| *identity != compromised)
+                        .collect();
+                    {
+                        let _planted = plant::report(Reported::Blocks {
+                            blocker: correct[0],
+                            blocked: compromised,
+                        });
+                        measured(control());
+                    }
+                    let message = {
+                        let _planted = plant::report(Reported::Blocks {
+                            blocker: correct[0],
+                            blocked: correct[1],
+                        });
+                        runner::failure(|| $run(control()))
+                    };
+                    assert!(message.starts_with("I20 violated:"), "{message}");
                 }
 
                 /// I6: a replayed input fails, or passes, identically.

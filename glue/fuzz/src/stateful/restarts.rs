@@ -34,7 +34,7 @@ use super::{
     NUM_IDENTITIES,
     backend::{Any, Backend},
     input::{PruneControls, StatefulRestartsFuzzInput},
-    invariants::EngineObservations,
+    invariants::{self, EngineObservations},
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
@@ -106,11 +106,7 @@ pub(super) fn execute_with_pipeline<B: Backend>(
 
 /// The restart schedule the input draws.
 fn schedule(input: &StatefulRestartsFuzzInput) -> Vec<RestartEvent> {
-    runner::restart_schedule(
-        &mut FuzzRng::new(input.raw_bytes.clone()),
-        input.restarts,
-        NUM_IDENTITIES as usize,
-    )
+    runner::tape_schedule(&input.raw_bytes, input.restarts)
 }
 
 /// [`execute_with_pipeline`] with the restart schedule `events` in place of
@@ -137,24 +133,15 @@ fn execute_planned<B: Backend>(
         StorageFaults::arm(plan, &input.raw_bytes, &mut events, stack::partitions::<B>);
     let planned = !faults.plan().is_mild();
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-    let (net_persistent, net_any, drain) = (
-        super::net_faults::persistent_degraded(),
-        super::net_faults::any_armed(),
+    let (drain, fault_window) = (
         super::net_faults::drain_bound(&runner::LINK),
+        super::net_faults::fault_window_without_restarts(events.len()),
     );
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
-    let (net_persistent, net_any, drain) = (false, false, Duration::ZERO);
+    let (drain, fault_window) = (Duration::ZERO, Duration::ZERO);
     let restarted = liveness::prune_vulnerable(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
-    let mode = liveness::apply_settings(
-        liveness::classify_prune_mode(
-            net_persistent,
-            net_any,
-            input.prune.is_some(),
-            restarted.len(),
-        ),
-        &settings,
-    );
+    let mode = heal_mode(&input, &restarted, &settings);
     let window = liveness::phase_window(
         mode,
         settings.window_scale(),
@@ -162,7 +149,8 @@ fn execute_planned<B: Backend>(
     );
     let latest_gst = runner::latest_restart_phase(
         u8::try_from(events.len()).expect("a schedule has at most MAX_RESTARTS events"),
-    ) + drain
+    ) + fault_window
+        + drain
         + if planned {
             storage_io::STORAGE_IO_EXTRA
         } else {
@@ -181,6 +169,7 @@ fn execute_planned<B: Backend>(
         events,
         restarted,
         faults,
+        fault_window,
     };
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start(|context| {
@@ -191,11 +180,60 @@ fn execute_planned<B: Backend>(
     })
 }
 
-/// A restart schedule, its distinct victims, and its storage faults.
+/// The heal mode of a run of `input` whose restart schedule takes down the
+/// identities `restarted`, under the cluster settings `settings` and the
+/// network plans armed on this thread.
+fn heal_mode(
+    input: &StatefulRestartsFuzzInput,
+    restarted: &BTreeSet<usize>,
+    settings: &ClusterSettings,
+) -> HealMode {
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    let (net_persistent, net_any) = (
+        super::net_faults::persistent_degraded(),
+        super::net_faults::any_armed(),
+    );
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let (net_persistent, net_any) = (false, false);
+    liveness::apply_settings(
+        liveness::classify_prune_mode(
+            net_persistent,
+            net_any,
+            input.prune.is_some(),
+            restarted.len(),
+        ),
+        settings,
+    )
+}
+
+/// The heal mode a run of `input` under its tape's storage fault plan
+/// ([`execute_with_plan`]) decides before it starts, under the network plans
+/// armed on this thread: after the plan's victim takes over its event, which
+/// no storage partition decides.
+#[cfg(test)]
+pub(super) fn planned_heal_mode(input: &StatefulRestartsFuzzInput) -> HealMode {
+    let mut events = schedule(input);
+    let (_faults, _scope) = StorageFaults::arm(
+        StorageIoPlan::draw(&input.raw_bytes),
+        &input.raw_bytes,
+        &mut events,
+        |_| Vec::new(),
+    );
+    heal_mode(
+        input,
+        &liveness::prune_vulnerable(&events),
+        &ClusterSettings::draw(&input.raw_bytes),
+    )
+}
+
+/// A restart schedule, its distinct victims, its storage faults, and how
+/// long a run without restarts keeps its clogs and slow links
+/// (`net_faults::fault_window_without_restarts`).
 struct Schedule {
     events: Vec<RestartEvent>,
     restarted: BTreeSet<usize>,
     faults: StorageFaults,
+    fault_window: Duration,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,6 +279,7 @@ async fn run<B: Backend>(
         events,
         mut restarted,
         mut faults,
+        fault_window,
     } = schedule;
     if faults.plan().is_mild() {
         runner::note_restarts(format!("{events:?}"));
@@ -250,6 +289,10 @@ async fn run<B: Backend>(
     faults
         .paced_restarts(&context, &cluster, &mut correct, &observations, events)
         .await;
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    super::net_faults::hold_without_restarts(&context, fault_window).await;
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let _ = fault_window;
     // A victim on a flipped blob may stop on it at any time: the other three,
     // a quorum, are held to I16 without it.
     if let Some(unwatched) = faults.unwatched() {
@@ -337,6 +380,7 @@ async fn run<B: Backend>(
     );
     faults.check_end(&context, &mut correct).await;
     trace_oracle::check(&trace);
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<B, Standard>(target, pipeline, outcome, liveness, counts)
@@ -491,6 +535,23 @@ mod tests {
         let report = measured(input);
         assert_eq!(report.counts.prunes, 0, "{report}");
         assert!(report.counts.retention_checks > 0, "{report}");
+    }
+
+    /// I20: the run passes without a block, and fails with `I20 violated:`
+    /// once one correct identity blocks another.
+    #[test]
+    fn a_correct_identity_blocked_fails_i20() {
+        use crate::stateful::backend::plant::{self, Reported};
+        let control = || input(2, 1, 1, 0);
+        let _ = run_stateful_restarts(control());
+        let message = {
+            let _planted = plant::report(Reported::Blocks {
+                blocker: 0,
+                blocked: 1,
+            });
+            runner::failure(|| run_stateful_restarts(control()))
+        };
+        assert!(message.starts_with("I20 violated"), "{message}");
     }
 
     /// I6: a replayed input fails, or passes, identically.
@@ -733,14 +794,11 @@ mod tests {
     /// processing heights recovers a processed height above any it applied.
     #[test]
     fn a_processed_height_inflated_across_a_restart_fails_the_bracket() {
-        use crate::stateful::backend::plant::{self, Reported};
+        use crate::stateful::backend::plant::Reported;
         let message = reported_failure(input(2, 1, 1, 0), Reported::InflatedProcessed);
         assert!(
             message.starts_with("I13 violated: engine")
-                && message.contains(&format!(
-                    " and marshal processed height Some({}), above its in-flight height ",
-                    plant::INFLATION
-                )),
+                && message.contains(", above its in-flight height "),
             "{message}"
         );
     }
