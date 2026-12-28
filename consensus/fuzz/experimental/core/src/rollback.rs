@@ -271,14 +271,26 @@ impl Roles {
 /// The leader of each view of a run whose engines use `P`'s elector with
 /// `term_length` and `optimistic_views`, in epoch `epoch`, as an index of
 /// `participants`. The elector is built here, as the engines build theirs; this
-/// holds for an elector whose schedule does not depend on certificates, which
-/// every fuzzed elector is.
+/// holds for an elector whose schedule does not depend on certificates.
+///
+/// # Panics
+///
+/// Panics if `P`'s elector is of the `Dynamic` mode, which elects from the
+/// certificate that unlocks each view.
 pub fn leaders<P: Simplex>(
     participants: &[PublicKeyOf<P>],
     term_length: TermLength,
     optimistic_views: ViewDelta,
     epoch: Epoch,
 ) -> impl Fn(View) -> usize + Send + 'static + use<P> {
+    // A `Scheduled` elector elects before the unlocking certificate exists; a
+    // `Dynamic` one does not, and has no schedule to compute here.
+    assert!(
+        <<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<P::Scheme>>::Mode::early::<()>()
+            .is_some(),
+        "rollback leaders need an elector of the Scheduled mode: a Dynamic elector elects from \
+         the certificate that unlocks each view"
+    );
     let set: Set<PublicKeyOf<P>> = participants
         .iter()
         .cloned()
@@ -713,6 +725,17 @@ mod tests {
     use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _};
     use commonware_utils::sync::Mutex;
     use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
+
+    #[test]
+    #[should_panic(expected = "rollback leaders need an elector of the Scheduled mode")]
+    fn a_dynamic_elector_has_no_leader_schedule() {
+        let _ = leaders::<crate::simplex::SimplexBls12381ThresholdVrf>(
+            &[],
+            TermLength::ONE,
+            ViewDelta::zero(),
+            Epoch::zero(),
+        );
+    }
 
     fn plan(term_offset: u8, peer: u8) -> RollbackPlan {
         RollbackPlan {
