@@ -2058,9 +2058,7 @@ impl Worker {
                 searcher.leave_search();
 
                 #[cfg(test)]
-                if !self.local.borrow().ready().is_empty() {
-                    tests::at_park(tests::ParkPoint::Took);
-                }
+                tests::at_park(tests::ParkPoint::Took);
 
                 if owed {
                     self.catch_up(None);

@@ -2759,6 +2759,11 @@ mod tests {
             on_next_park(&pool, 1, ParkPoint::Took, {
                 let (thief, ran_on, looked) = (thief.clone(), ran_on.clone(), looked.clone());
                 move || {
+                    let local = Local::current().unwrap();
+                    assert!(
+                        !local.borrow().ready().is_empty(),
+                        "worker one must have stolen the task"
+                    );
                     *thief.lock() = Some(thread::current().id());
                     spin_until(
                         || looked.load(Ordering::SeqCst) || ran_on.lock().is_some(),

@@ -512,9 +512,10 @@ fn kernel_service() -> (bool, bool) {
 /// A point in a pool worker's park sequence where a test hook runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParkPoint {
-    /// After a search or a last look took work and the worker returned its
-    /// search count, before the catch-up of a deferred kernel enter and the
-    /// worker's next poll. Reached only when its run queue holds a runnable.
+    /// After a search or a last look sent the worker round again and it
+    /// returned its search count, before the catch-up of a deferred kernel
+    /// enter and its next poll. Its run queue is empty if it stole nothing, as
+    /// when the last look found only global work.
     Took,
     /// After a turn's service, messages and callbacks, before the worker
     /// decides whether to go round again, for pending work or a deadline that
