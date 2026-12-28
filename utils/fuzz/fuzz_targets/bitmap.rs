@@ -11,6 +11,7 @@ use commonware_utils::{
 };
 use libfuzzer_sys::fuzz_target;
 use std::{
+    cell::Cell,
     panic,
     sync::{
         Arc, LazyLock,
@@ -696,12 +697,31 @@ struct Setters {
     done: Receiver<thread::Result<()>>,
 }
 
+thread_local! {
+    /// Whether the current thread is a setter thread.
+    static SETTER: Cell<bool> = const { Cell::new(false) };
+}
+
 static SETTERS: LazyLock<Mutex<Setters>> = LazyLock::new(|| {
+    // libFuzzer's panic hook aborts the process. When several setters panic at once, a second
+    // abort can end the process before the first writes the crash input. So a setter's panic only
+    // prints and unwinds into its job, and the fuzzing thread panics once for all of them.
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if SETTER.get() {
+            eprintln!("setter thread {info}");
+        } else {
+            hook(info);
+        }
+    }));
     let (report, done) = sync_channel(MAX_ATOMIC_THREADS.into());
     let jobs = core::array::from_fn(|_| {
         let (jobs, inbox) = sync_channel(1);
         let report = report.clone();
-        thread::spawn(move || run_jobs(&inbox, &report));
+        thread::spawn(move || {
+            SETTER.set(true);
+            run_jobs(&inbox, &report);
+        });
         jobs
     });
     Mutex::new(Setters { jobs, done })
