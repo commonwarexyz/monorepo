@@ -80,10 +80,7 @@ use commonware_utils::sync::Mutex;
 use futures::StreamExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -226,9 +223,6 @@ struct RingRun {
     marks: Mutex<HashMap<(u64, u64), u32>>,
     /// The Byzantine blocks that are not valid and have no header fault.
     refused_blocks: RefusedBlocks,
-    /// Set once the Byzantine identity built a block that is not valid and
-    /// has no header fault.
-    safety_only: Arc<AtomicBool>,
     /// The blocks honest nodes verified, by round.
     verified: Mutex<BTreeMap<(u64, u64), Vec<Sha256Digest>>>,
     /// The rounds already counted under [RING_SPLIT_VALIDITY].
@@ -256,7 +250,6 @@ impl RingRun {
             byzantine: Mutex::new(HashMap::new()),
             marks: Mutex::new(HashMap::new()),
             refused_blocks: Arc::new(Mutex::new(HashSet::new())),
-            safety_only: Arc::new(AtomicBool::new(false)),
             verified: Mutex::new(BTreeMap::new()),
             split: Mutex::new(BTreeSet::new()),
             ledgers: Mutex::new(Vec::new()),
@@ -362,16 +355,16 @@ impl RingRun {
     }
 
     /// Records that a Byzantine block `digest` of `round` was built. A block
-    /// that is not valid enters the refused-block record and makes the run
-    /// safety-only, unless it has a header fault: honest nodes refuse such a
-    /// block for its header and never judge its operation.
+    /// that is not valid enters the refused-block record, unless it has a
+    /// header fault: honest nodes refuse such a block for its header and never
+    /// judge its operation. Neither makes the run safety-only: the honest nodes
+    /// refuse the block and finalize without it.
     fn record_built(&self, digest: Sha256Digest, entry: ByzantineEntry, header_fault: bool) {
         self.byzantine.lock().insert(digest, entry.valid);
         self.built.lock().push(entry);
         if !entry.valid {
             if !header_fault {
                 self.refused_blocks.lock().insert(digest);
-                self.safety_only.store(true, Ordering::Relaxed);
             }
             byzantine::record(RING_FORGED_INVALID);
         }
@@ -842,7 +835,6 @@ impl<P: Simplex> TwinsBlockBuilder<P> for RingApp<StandardApp<P>> {
 pub(crate) struct RingWorkload {
     run: Arc<RingRun>,
     stamps: Option<BlockStamps>,
-    safety_only: bool,
 }
 
 impl<P: Simplex> StandardWorkload<P> for RingWorkload {
@@ -873,7 +865,7 @@ impl<P: Simplex> StandardWorkload<P> for RingWorkload {
     }
 
     fn safety_only(&self) -> bool {
-        self.safety_only
+        false
     }
 
     fn judges_contents(&self) -> bool {
@@ -1021,7 +1013,6 @@ pub(crate) fn run_standard_block_dissemination_ring<P: Simplex>(
             run: run.clone(),
             blocks,
         })),
-        safety_only: fixed.iter().any(|entry| !entry.valid),
         run,
     };
     run_standard_disrupter_workload::<P, DeferredMarshal, _>(
@@ -1039,7 +1030,8 @@ pub(crate) fn run_standard_block_dissemination_ring<P: Simplex>(
 /// the same run, with a ring operation in every block. The Byzantine leader's
 /// blocks carry valid or forged operations, one half each, except in a
 /// late-delivery run (`LateEvict`), where every operation is valid and the
-/// degraded network is off. A run with a forged operation checks safety only.
+/// degraded network is off. Honest nodes refuse a block with a forged
+/// operation, and the run keeps the liveness check of the basic target.
 /// Instantiate with the `P` of the basic target.
 pub fn fuzz_marshal_standard_block_dissemination_ring<P: Simplex>(input: RingDisrupterInput) {
     let _ = run_standard_block_dissemination_ring::<P>(input);
@@ -1081,7 +1073,6 @@ where
     let workload = RingWorkload {
         run: Arc::new(RingRun::new(first, input.bytes, Some(marshal), None)),
         stamps: None,
-        safety_only: false,
     };
     run_standard_disrupter_workload::<P, M, _>(marshal, input.base, None, None, None, workload)
 }
@@ -1329,10 +1320,6 @@ pub(crate) trait StandardTwinsWorkload<P: Simplex, A> {
     /// The blocks every honest application refuses for the workload.
     fn refused_blocks(&self) -> Option<RefusedBlocks>;
 
-    /// Set when the run checks safety only, read when the liveness check of
-    /// the basic target would fail the run.
-    fn excused(&self) -> Option<Arc<AtomicBool>>;
-
     /// The end check of the workload. Panics when it fails.
     fn check_end(&self);
 }
@@ -1375,10 +1362,6 @@ impl<P: Simplex, A> StandardTwinsWorkload<P, A> for NoWorkload {
     }
 
     fn refused_blocks(&self) -> Option<RefusedBlocks> {
-        None
-    }
-
-    fn excused(&self) -> Option<Arc<AtomicBool>> {
         None
     }
 
@@ -1453,10 +1436,6 @@ pub(crate) trait CodingTwinsWorkload<P: Simplex> {
     /// The blocks every honest application refuses for the workload.
     fn refused_blocks(&self) -> Option<RefusedBlocks>;
 
-    /// Set when the run checks safety only, read when the liveness check of
-    /// the basic target would fail the run.
-    fn excused(&self) -> Option<Arc<AtomicBool>>;
-
     /// The end check of the workload. Panics when it fails.
     fn check_end(&self);
 
@@ -1499,10 +1478,6 @@ impl<P: Simplex> CodingTwinsWorkload<P> for NoWorkload {
     }
 
     fn refused_blocks(&self) -> Option<RefusedBlocks> {
-        None
-    }
-
-    fn excused(&self) -> Option<Arc<AtomicBool>> {
         None
     }
 
@@ -1602,10 +1577,6 @@ impl<P: Simplex> StandardTwinsWorkload<P, RingApp<StandardApp<P>>> for RingTwins
         Some(self.run.refused_blocks.clone())
     }
 
-    fn excused(&self) -> Option<Arc<AtomicBool>> {
-        Some(self.run.safety_only.clone())
-    }
-
     fn check_end(&self) {
         self.run.check_end();
     }
@@ -1660,10 +1631,6 @@ impl<P: Simplex> CodingTwinsWorkload<P> for RingTwinsWorkload {
 
     fn refused_blocks(&self) -> Option<RefusedBlocks> {
         Some(self.run.refused_blocks.clone())
-    }
-
-    fn excused(&self) -> Option<Arc<AtomicBool>> {
-        Some(self.run.safety_only.clone())
     }
 
     fn check_end(&self) {
@@ -1740,7 +1707,8 @@ pub(crate) fn run_standard_twins_ring(input: RingTwinsInput) -> TwinsRun {
 /// place of the basic target's second instance: both instances of the
 /// Byzantine identity build and propose their own blocks, each to its half of
 /// the split. Every Byzantine block carries a valid or a forged operation, one
-/// half each; a run in which one is not valid checks safety only. A node
+/// half each; honest nodes refuse a block that is not valid, and the run keeps
+/// the liveness check of the basic target. A node
 /// that starts from a floor takes its ring state from the honest node with the
 /// lowest index that started at genesis.
 pub fn fuzz_marshal_standard_twins_ring(input: RingTwinsInput) {
@@ -1780,8 +1748,9 @@ where
 /// in place of the double voter: both instances of the Byzantine identity
 /// build and propose their own blocks, each to its half of the split. Every
 /// Byzantine block carries a valid or a forged operation, one half each, put
-/// in after its header fault; a run in which one without a header fault is not
-/// valid checks safety only. Instantiate with the `P` of the basic target.
+/// in after its header fault; honest nodes refuse a block that is not valid,
+/// for its operation or for its header, and the run keeps the liveness check
+/// of the basic target. Instantiate with the `P` of the basic target.
 pub fn fuzz_marshal_coding_twins_ring<P>(input: RingTwinsInput)
 where
     P: Simplex,
@@ -1818,6 +1787,7 @@ mod tests {
         SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
         byzantine::{TwinNotarize, TwinRecord},
         fault_envelope::{self, Axes},
+        workloads::ByzantineKind,
     };
     use commonware_cryptography::Digestible as _;
 
@@ -1839,7 +1809,6 @@ mod tests {
                 None,
             )),
             stamps: None,
-            safety_only: false,
         };
         assert!(StandardWorkload::<SimplexCertificateMock>::judges_contents(
             &workload
@@ -2015,10 +1984,142 @@ mod tests {
             run.built.lock().iter().any(|entry| !entry.valid),
             "no header-faulted Byzantine block was built"
         );
-        assert!(!run.safety_only.load(Ordering::Relaxed), "liveness excused");
         assert!(
             run.refused_blocks.lock().is_empty(),
             "refused blocks recorded"
+        );
+    }
+
+    /// Runs the Twins ring workload on the coding or the standard stack: the
+    /// basic input of the zero bytes, with `trailing_blocks` past the prefix
+    /// when given, and the ring stream of [forged_twins_bytes]. Returns the
+    /// ring run and the run's panic, if any.
+    fn forged_twins_run(
+        coding: bool,
+        trailing_blocks: Option<u8>,
+    ) -> (Arc<RingRun>, Option<String>) {
+        let mut input = RingTwinsInput {
+            bytes: forged_twins_bytes(),
+            base: decode_twins(&[0u8; 64]).base,
+        };
+        if let Some(trailing_blocks) = trailing_blocks {
+            input.base.trailing_blocks = trailing_blocks;
+        }
+        let (size, stream) = RingStream::open(input.bytes.clone());
+        let marshal = if coding {
+            None
+        } else {
+            input.base.marshal.standard()
+        };
+        let run = Arc::new(RingRun::new(
+            Ring::first(size),
+            input.bytes.clone(),
+            marshal,
+            Some(stream),
+        ));
+        let workload = RingTwinsWorkload { run: run.clone() };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if coding {
+                let mut base = input.base;
+                base.marshal = MarshalMode::Coding;
+                run_coding_twins_workload::<SimplexCertificateMock, _>(
+                    base,
+                    None,
+                    workload,
+                    SecondInstance::Engine,
+                );
+            } else {
+                run_standard_twins_workload::<RingApp<StandardApp<SimplexCertificateMock>>, _>(
+                    input.base,
+                    None,
+                    workload,
+                    SecondInstance::Engine,
+                );
+            }
+        }));
+        let panic = result.err().map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default()
+        });
+        (run, panic)
+    }
+
+    /// The ring stream of [forged_twins_run]: the bytes of
+    /// [header_faulted_blocks_keep_the_liveness_check].
+    fn forged_twins_bytes() -> Vec<u8> {
+        vec![1u8; 64]
+    }
+
+    /// A built Byzantine block enters the refused-block record only when it is
+    /// not valid and has no header fault, and no recorded block makes the ring
+    /// workload safety-only.
+    #[test]
+    fn only_forged_blocks_without_a_header_fault_are_refused_blocks() {
+        let (size, _) = RingStream::open(vec![0; 8]);
+        let run = Arc::new(RingRun::new(Ring::first(size), vec![0; 8], None, None));
+        let entry = |kind, valid| ByzantineEntry {
+            round: (0, 1),
+            kind,
+            valid,
+        };
+        let digest = |byte| Sha256Digest::from([byte; 32]);
+        run.record_built(digest(1), entry(ByzantineKind::Valid, true), false);
+        run.record_built(digest(2), entry(ByzantineKind::WrongReadSet, false), true);
+        run.record_built(digest(3), entry(ByzantineKind::WrongReadSet, false), false);
+        run.record_built(digest(4), entry(ByzantineKind::Replay, false), false);
+        assert_eq!(
+            *run.refused_blocks.lock(),
+            HashSet::from([digest(3), digest(4)])
+        );
+        let workload = RingWorkload { run, stamps: None };
+        assert!(!StandardWorkload::<SimplexCertificateMock>::safety_only(
+            &workload
+        ));
+    }
+
+    /// A Twins ring run on each stack, over the ring stream of
+    /// [forged_twins_bytes], keeps the liveness check of the basic target and
+    /// passes it.
+    #[test]
+    fn twins_ring_runs_keep_the_liveness_check() {
+        for coding in [false, true] {
+            reach::reset();
+            byzantine::reset();
+            let (_, panic) = forged_twins_run(coding, None);
+            assert_eq!(panic, None, "coding={coding}");
+            assert_eq!(
+                reach::count(reach::labels::oracle::LIVENESS_CHECKED),
+                1,
+                "coding={coding}: {:?}",
+                reach::snapshot()
+            );
+            assert_eq!(
+                reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY),
+                0,
+                "coding={coding}"
+            );
+        }
+    }
+
+    /// Planted control of [twins_ring_runs_keep_the_liveness_check]: the same
+    /// standard Twins ring run with more blocks past the prefix than an epoch
+    /// holds fails with the named failure, although the Byzantine identity
+    /// built a forged block without a header fault.
+    #[test]
+    fn a_forged_block_run_that_stalls_fails_liveness() {
+        let unreachable = u8::try_from(super::super::MAX_REQUIRED + 1).expect("an epoch fits u8");
+        let (run, panic) = forged_twins_run(false, Some(unreachable));
+        assert!(
+            !run.refused_blocks.lock().is_empty(),
+            "no forged Byzantine block without a header fault was built"
+        );
+        let panic = panic.expect("a forged-block run without progress must fail");
+        assert!(
+            panic.starts_with("marshal Twins mutator made no post-prefix progress"),
+            "{panic}"
         );
     }
 
@@ -2742,8 +2843,7 @@ mod tests {
     #[ignore]
     fn diag_twins_sweep() {
         for coding in [false, true] {
-            let (mut runs, mut split, mut forged, mut refused, mut floor, mut safety) =
-                (0, 0, 0, 0, 0, 0);
+            let (mut runs, mut split, mut forged, mut refused, mut floor) = (0, 0, 0, 0, 0);
             let (mut split_runs, mut double_rounds) = (0, 0);
             let mut kinds = BTreeMap::new();
             for bytes in diag_inputs() {
@@ -2792,7 +2892,6 @@ mod tests {
                 refused +=
                     reach::count(WORKLOAD_REFUSED) + reach::count(WORKLOAD_REFUSED_AT_CERTIFY);
                 floor += reach::count(WORKLOAD_FLOOR_APPLIED);
-                safety += usize::from(run.safety_only.load(Ordering::Relaxed));
                 for entry in run.built.lock().iter() {
                     *kinds
                         .entry(format!("{}/{}", entry.kind, entry.valid))
@@ -2802,7 +2901,7 @@ mod tests {
             println!(
                 "coding={coding}: runs={runs} split_rounds={split} split_runs={split_runs} \
                  rounds_with_two_byzantine_blocks={double_rounds} forged_invalid={forged} \
-                 refused={refused} floor_applied={floor} safety_only_runs={safety} kinds={kinds:?}"
+                 refused={refused} floor_applied={floor} kinds={kinds:?}"
             );
         }
     }

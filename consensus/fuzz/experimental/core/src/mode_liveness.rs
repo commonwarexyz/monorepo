@@ -20,7 +20,7 @@ pub enum SafetyOnlyReason {
     WithheldBlock,
     /// The honest application rejects some blocks.
     RejectingApplication,
-    /// The workload forges an operation or a block height.
+    /// The run forges a block height, or its workload makes it safety-only.
     ForgedWorkload,
     /// An engine knob takes an aggressive value.
     AggressiveKnobs,
@@ -93,7 +93,8 @@ pub struct ModeLivenessInput {
     pub optimistic_views: ViewDelta,
     /// Whether every honest application accepts every valid block.
     pub accepting_application: bool,
-    /// Whether the workload forges an operation or a block height.
+    /// Whether the run forges a block height, or its workload makes it
+    /// safety-only.
     pub forged_workload: bool,
     /// Whether a Byzantine node withholds its blocks from some honest nodes.
     pub withheld_block: bool,

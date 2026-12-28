@@ -12,9 +12,9 @@
 //! every honest marshal delivers a target number of ordered finalized blocks
 //! (sampled within a single-epoch bound). It runs under every handoff, term
 //! length and lookahead, as the round-robin elector is cyclic; a faulty
-//! application on the disrupter targets, a forged height or a forged workload
-//! operation makes the run safety-only (see `invariants::Liveness` and the
-//! shared table `mode_liveness`). A node
+//! application on the disrupter targets or a forged height makes the run
+//! safety-only, and a forged workload operation does not (see
+//! `invariants::Liveness` and the shared table `mode_liveness`). A node
 //! at the epoch's last height counts as done; a check in which every node is
 //! there before it measures anything is reported as unmeasured.
 //!

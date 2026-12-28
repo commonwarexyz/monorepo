@@ -1449,7 +1449,7 @@ fn r14_workload_checks_safety_only_not_progress() {
 }
 
 // ---------------------------------------------------------------------------
-// R15: Liveness kept when valid, switched to safety-only when forged
+// R15: Liveness kept when valid and when honest nodes refuse a forged block
 // ---------------------------------------------------------------------------
 
 #[test_group("slow")]
@@ -1492,9 +1492,9 @@ fn r15_liveness_kept_on_disrupter_and_valid_block_dissemination() {
 
 #[test_group("slow")]
 #[test]
-fn r15_liveness_safety_only_when_forged_on_first_and_standard_twins() {
-    // First target: forged Byzantine block with pinned extensions switches to safety-only
-    // (does NOT fail liveness even at required_containers = 20).
+fn r15_liveness_kept_when_forged_on_first_and_standard_twins() {
+    // First target: a forged Byzantine block with pinned extensions keeps the
+    // liveness check, so an unreachable target fails it.
     let mut block_forged_20 = decode::<RingDisrupterInput>(&R24_BLOCK_DISSEMINATION_BYTES);
     assert_eq!(block_forged_20.base.term_length, TermLength::ONE);
     assert!(block_forged_20.base.optimistic_views.is_zero());
@@ -1505,40 +1505,59 @@ fn r15_liveness_safety_only_when_forged_on_first_and_standard_twins() {
         ApplicationChoice::AlwaysAccept
     );
     block_forged_20.base.required_containers = 20;
+    let mut msg_block = String::new();
     let (byz, _) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            block_forged_20,
-        );
+        msg_block = expect_panic(|| {
+            fuzz_marshal_standard_block_dissemination_ring::<
+                SimplexCertificateMockByzantineFirstLeader,
+            >(block_forged_20);
+        });
     });
     assert!(
         byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0,
-        "first-target safety-only test must actually build a forged Byzantine block"
+        "the forged first-target run must actually build a forged Byzantine block"
+    );
+    assert!(
+        msg_block.contains("no post-GST progress"),
+        "forged first-target run must keep liveness check: {msg_block}"
     );
 
-    // Standard Twins (Deferred and Inline): forged Byzantine block switches to safety-only
-    // even with pinned extensions and trailing_blocks = 20.
+    // Standard Twins (Deferred and Inline): a forged Byzantine block keeps the
+    // liveness check with pinned extensions, so trailing_blocks = 20 fails it.
     for bytes in [
         R24_STANDARD_TWINS_DEFERRED_BYTES,
         R24_STANDARD_TWINS_INLINE_BYTES,
     ] {
         let mut twins_20 = decode::<RingTwinsInput>(&bytes);
         twins_20.base.trailing_blocks = 20;
+        let mut msg_twins = String::new();
         let (byz, _) = run_observed(|| {
-            fuzz_marshal_standard_twins_ring(twins_20);
+            msg_twins = expect_panic(|| fuzz_marshal_standard_twins_ring(twins_20));
         });
         assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
+        assert!(
+            msg_twins.contains("made no post-prefix progress"),
+            "forged standard Twins run must keep liveness check: {msg_twins}"
+        );
     }
 }
 
 #[test_group("slow")]
 #[test]
-fn r15_liveness_safety_only_when_forged_on_coding_twins() {
+fn r15_liveness_kept_when_forged_on_coding_twins() {
     let mut coding_20 = decode::<RingTwinsInput>(&R24_CODING_TWINS_BYTES);
     coding_20.base.trailing_blocks = 20;
+    let mut msg_coding = String::new();
     let (byz, _) = run_observed(|| {
-        fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(coding_20);
+        msg_coding = expect_panic(|| {
+            fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(coding_20);
+        });
     });
     assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
+    assert!(
+        msg_coding.contains("made no post-prefix progress"),
+        "forged coding Twins run must keep liveness check: {msg_coding}"
+    );
 }
 
 // ---------------------------------------------------------------------------

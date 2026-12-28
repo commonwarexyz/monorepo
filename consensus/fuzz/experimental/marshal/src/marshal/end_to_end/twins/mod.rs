@@ -925,7 +925,6 @@ where
                 self.input.optimistic_views,
                 self.input.term_length,
             ),
-            self.workload.excused(),
         )
         .await;
     }
@@ -1317,14 +1316,13 @@ mod tests {
         }
     }
 
-    /// A checked post-prefix wait whose stall the workload excuses records
-    /// the run as safety-only and not as checked.
+    /// A checked post-prefix wait whose honest node delivers nothing past the
+    /// prefix fails with the named failure.
     #[test]
-    fn an_excused_stall_records_no_checked_liveness() {
+    #[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]
+    fn a_checked_wait_without_progress_fails() {
         deterministic::Runner::default().start(|context| async move {
             let honest = vec![(1, Application::<B<SimplexCertificateMock>>::manual_ack())];
-            let excused = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            reach::reset();
             wait_for_liveness(
                 &context,
                 &honest,
@@ -1332,12 +1330,8 @@ mod tests {
                 1,
                 Arc::from("test"),
                 Liveness::Checked,
-                Some(excused),
             )
             .await;
-            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
-            assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
-            reach::reset();
         });
     }
 
