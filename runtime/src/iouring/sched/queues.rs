@@ -280,6 +280,9 @@ impl Patience {
 /// Spin for [`GRACE`]. The queue is not read meanwhile, so its cache lines
 /// stay with the owner.
 fn grace() {
+    #[cfg(test)]
+    super::idle::tests::at_wake_point(super::idle::tests::WakePoint::Grace);
+
     let start = Instant::now();
     while start.elapsed() < GRACE {
         hint::spin_loop();

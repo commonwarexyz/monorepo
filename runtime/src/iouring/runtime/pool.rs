@@ -20,7 +20,7 @@ use crate::{
         engine::park::Parker,
         panics::Panics,
         sched::{
-            idle::Searcher,
+            idle::{Park, Searcher},
             local::Local,
             pool::{Pick, Pool, Shift},
             task::{AfterPoll, Runnable},
@@ -268,29 +268,32 @@ impl Worker {
     }
 
     /// Try to steal from the other run queues, then publish this worker idle
-    /// and look once more. Returns whether to run again instead of waiting,
-    /// because the search stole or observed work or a claim answered the last
-    /// look, even if that work is gone by the next turn. `searcher` must be
-    /// this worker's, with its run queue empty and Local unborrowed. A true
-    /// result leaves no publication but may hold a search count. A false result
-    /// leaves a live publication for the caller to end through
-    /// [`Searcher::finish_park`] once its wait or spin returns.
-    pub(super) fn search_before_park(&self, searcher: &mut Searcher<'_>) -> bool {
+    /// and look once more. `searcher` must be this worker's, with its run
+    /// queue empty and Local unborrowed.
+    ///
+    /// [`Park::Run`] means run again instead of waiting, because the search
+    /// stole or observed work or a claim answered the last look, even if that
+    /// work is gone by the next turn. It leaves no publication but may hold a
+    /// search count. [`Park::Wait`] leaves a live publication for the caller to
+    /// end through [`Searcher::finish_park`] once its wait or spin returns.
+    /// [`Park::Search`] means every search failed, and leaves no publication
+    /// and a held count for the next search.
+    pub(super) fn search_before_park(&self, searcher: &mut Searcher<'_>) -> Park {
         if searcher.search(self.local.borrow_mut().ready_mut()) {
-            return true;
+            return Park::Run;
         }
 
         #[cfg(test)]
         super::tests::at_park(super::tests::ParkPoint::BeforeIdle);
 
-        if searcher.publish_and_look(self.local.borrow_mut().ready_mut()) {
-            return true;
-        }
+        let park = searcher.publish_and_look(self.local.borrow_mut().ready_mut());
 
         #[cfg(test)]
-        super::tests::at_park(super::tests::ParkPoint::BeforeWait);
+        if park == Park::Wait {
+            super::tests::at_park(super::tests::ParkPoint::BeforeWait);
+        }
 
-        false
+        park
     }
 
     /// Wait for the pool to close, stop the peer pool workers on worker zero,

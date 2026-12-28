@@ -346,7 +346,7 @@ use super::{
     },
     panics::{Panic, Panics},
     sched::{
-        idle::{MAX_WORKERS, Searcher},
+        idle::{MAX_WORKERS, Park, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
         pool::{Pool, Shift},
         task::{Finishing, Task, with_root_poll},
@@ -2065,18 +2065,31 @@ impl Worker {
             // Steal, then publish idleness before the last look for work. A
             // push racing this look either shows up here or leaves some worker,
             // not necessarily this one, woken or running to take it.
-            if let Some(searcher) = &mut searcher
-                && self.search_before_park(searcher)
-            {
-                // Running again ends a search, and the catch-up's callbacks run
-                // user code.
-                searcher.leave_search();
+            if let Some(searcher) = &mut searcher {
+                match self.search_before_park(searcher) {
+                    Park::Run => {
+                        // Running again ends a search, and the catch-up's
+                        // callbacks run user code.
+                        searcher.leave_search();
 
-                if owed {
-                    self.catch_up(None);
+                        if owed {
+                            self.catch_up(None);
+                        }
+
+                        continue;
+                    }
+
+                    // Serve this worker's own work before the next search,
+                    // keeping the count unless a callback runs.
+                    Park::Search => {
+                        if owed {
+                            self.catch_up(Some(searcher));
+                        }
+
+                        continue;
+                    }
+                    Park::Wait => {}
                 }
-
-                continue;
             }
 
             #[cfg(test)]

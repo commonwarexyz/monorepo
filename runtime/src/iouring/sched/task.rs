@@ -2779,7 +2779,7 @@ mod loom_tests {
                 continue;
             }
 
-            if searcher.search(ready) || searcher.publish_and_look(ready) {
+            if searcher.search(ready) || searcher.publish_and_look(ready) != Park::Wait {
                 searcher.leave_search();
                 continue;
             }
@@ -2837,7 +2837,7 @@ mod loom_tests {
                 continue;
             }
 
-            if searcher.search(ready) || searcher.publish_and_look(ready) {
+            if searcher.search(ready) || searcher.publish_and_look(ready) != Park::Wait {
                 searcher.leave_search();
                 continue;
             }
@@ -3461,7 +3461,7 @@ mod loom_tests {
             let mut r1 = pool.queue(1).owner();
             let mut searcher = Searcher::new(&pool, 1);
             let seen = p1.observe();
-            assert!(searcher.publish_and_look(&mut r1));
+            assert_eq!(searcher.publish_and_look(&mut r1), Park::Run);
             assert!(r1.is_empty(), "the claimed lap must not steal");
             assert!(!pool.idle().is_idle(1));
             assert!(pool.idle().is_idle(3));
