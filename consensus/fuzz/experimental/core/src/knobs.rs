@@ -817,10 +817,15 @@ pub enum KnobMode {
     Aggressive,
 }
 
+/// The lane bit of [`KnobsExt`] byte 0: set, the input draws every fault
+/// extension at a mode that keeps its liveness check
+/// ([`KnobsExt::liveness_lane`]).
+pub const LIVENESS_LANE: u8 = 0x40;
+
 /// The engine knobs of a run (4 bytes), kept raw:
 ///
 /// ```text
-/// Byte 0:     [ mode (4b: 0..3) | count (2b: 4..5) | slack (2b: 6..7) ]
+/// Byte 0:     [ mode (4b: 0..3) | count (2b: 4..5) | lane (1b: 6) | slack (1b: 7) ]
 /// Bytes 1..3: [ knob (4b: 0..3) | value (4b: 4..7) ], one slot each
 /// ```
 ///
@@ -833,7 +838,8 @@ pub enum KnobMode {
 /// aggressive values and an aggressive value; its later slots pick among the
 /// liveness-safe and then the aggressive values of their knob. The all-zero
 /// bytes are mild. The plan it gives a run is the one the bytes select with
-/// the replay override pinned ([`KnobPlan::with_env_override`]).
+/// the replay override pinned ([`KnobPlan::with_env_override`]), drawn as a
+/// liveness-safe plan in the liveness lane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KnobsExt {
     /// The four wire bytes.
@@ -859,9 +865,30 @@ impl KnobsExt {
         }
     }
 
-    /// The plan the bytes select.
+    /// Whether the input draws from the liveness lane: the lane bit
+    /// ([`LIVENESS_LANE`]) is set. The framed decoder then draws every fault
+    /// extension at a mode that keeps the run's liveness check
+    /// ([`crate::framing::FramedInput::into_fuzz_input`]).
+    pub const fn liveness_lane(&self) -> bool {
+        self.raw[0] & LIVENESS_LANE != 0
+    }
+
+    /// The plan the bytes select, outside the liveness lane.
     pub fn resolve(&self) -> KnobPlan {
-        let mode = self.mode();
+        self.resolve_as(self.mode())
+    }
+
+    /// The plan the bytes select in the liveness lane: an aggressive plan
+    /// draws as a liveness-safe one from the same slots.
+    pub fn resolve_in_lane(&self) -> KnobPlan {
+        match self.mode() {
+            KnobMode::Aggressive => self.resolve_as(KnobMode::LivenessSafe),
+            mode => self.resolve_as(mode),
+        }
+    }
+
+    /// The plan of the count and the slots under `mode`.
+    fn resolve_as(&self, mode: KnobMode) -> KnobPlan {
         let mut plan = KnobPlan::DEFAULT;
         if mode == KnobMode::Mild {
             return plan;
@@ -919,7 +946,13 @@ impl ConfigExtension for KnobsExt {
     }
 
     fn fill(&self, draft: &mut Draft) {
-        draft.knobs = self.resolve().with_env_override();
+        draft.liveness_lane = self.liveness_lane();
+        let plan = if draft.liveness_lane {
+            self.resolve_in_lane()
+        } else {
+            self.resolve()
+        };
+        draft.knobs = plan.with_env_override();
     }
 }
 
@@ -939,6 +972,36 @@ mod tests {
                 slot(slots[2]),
             ],
         }
+    }
+
+    /// The liveness lane draws an aggressive plan as the liveness-safe plan of
+    /// the same count and slots, keeps every other mode, and is read from
+    /// bit 6 of byte 0 only.
+    #[test]
+    fn the_liveness_lane_draws_aggressive_plans_as_liveness_safe() {
+        let slots = [(3, 9), (7, 2), (12, 15)];
+        for count in 0..4 {
+            for mode in 0..16 {
+                let drawn = raw(mode, count, slots);
+                let mut lane = drawn;
+                lane.raw[0] |= LIVENESS_LANE;
+                assert!(!drawn.liveness_lane() && lane.liveness_lane());
+                assert_eq!(lane.mode(), drawn.mode());
+                assert_eq!(lane.resolve(), drawn.resolve());
+                let expected = match drawn.mode() {
+                    KnobMode::Aggressive => raw(10, count, slots).resolve(),
+                    _ => drawn.resolve(),
+                };
+                assert_eq!(lane.resolve_in_lane(), expected, "{mode} {count}");
+                assert!(lane.resolve_in_lane().is_liveness_safe());
+            }
+        }
+        assert!(
+            !KnobsExt {
+                raw: [0x80, 0, 0, 0]
+            }
+            .liveness_lane()
+        );
     }
 
     /// Every plan the extension can resolve: each mode with each count, and
