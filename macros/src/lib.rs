@@ -259,6 +259,12 @@ pub use commonware_macros_impl::select_loop;
 /// marked `ALPHA` or higher. `WIP` items are the exception. They are compiled only when
 /// `commonware_stability_WIP` is set (and no other level is).
 ///
+/// A level written `prefix::LEVEL` is gated by `<prefix>_stability_*` cfgs instead, so a
+/// downstream repository can keep stability levels independent of `commonware_stability_*`.
+/// The prefix is a lowercase ASCII identifier starting with a letter. Omitting it selects
+/// `commonware`. A crate using its own prefix declares those cfgs (each level and `RESERVED`)
+/// in its `unexpected_cfgs` `check-cfg` list.
+///
 /// See [commonware README](https://github.com/commonwarexyz/monorepo#stability) for stability level definitions.
 ///
 /// # Example
@@ -270,6 +276,9 @@ pub use commonware_macros_impl::select_loop;
 ///
 /// #[stability(WIP)]  // excluded unless commonware_stability_WIP is set
 /// pub struct UnreleasedApi { }
+///
+/// #[stability(app::BETA)]  // excluded at app_stability_{GAMMA,DELTA,EPSILON}
+/// pub struct AppApi { }
 /// ```
 ///
 /// # Limitation: `#[macro_export]` macros
@@ -313,7 +322,8 @@ pub use commonware_macros_impl::stability;
 /// less than N are excluded.
 ///
 /// `WIP` modules are compiled only when `commonware_stability_WIP` is set (and no other level
-/// is). See [macro@stability].
+/// is). A level written `prefix::LEVEL` uses `<prefix>_stability_*` cfgs instead. See
+/// [macro@stability].
 ///
 /// # Example
 /// ```rust,ignore
@@ -328,7 +338,8 @@ pub use commonware_macros_impl::stability_mod;
 /// less than N are excluded.
 ///
 /// `WIP` items are compiled only when `commonware_stability_WIP` is set (and no other level
-/// is). See [macro@stability].
+/// is). A level written `prefix::LEVEL` uses `<prefix>_stability_*` cfgs instead. See
+/// [macro@stability].
 ///
 /// # Example
 /// ```rust,ignore
