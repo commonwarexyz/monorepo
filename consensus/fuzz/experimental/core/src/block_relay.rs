@@ -6,7 +6,10 @@ use commonware_consensus::{
     Automaton as Au, CertifiableAutomaton as CAu, Handoff, Relay as Re,
     simplex::{
         Plan,
-        mocks::application::{self, Certifier},
+        mocks::{
+            application::{self, Certifier},
+            relay as mock_relay,
+        },
         types::{Context, Proposal},
     },
     types::{Epoch, Round, View},
@@ -886,15 +889,22 @@ impl<E: Clock + Rng + Spawner, P: Array> Application<E, P> {
                             continue;
                         }
                         let digest = self.propose(context).await;
-                        if matches!(decision, Handoff::Vote(())) {
-                            record_vote(self.me.as_ref(), round.view().get(), digest);
+                        // Consensus drops the receiver of a request it no
+                        // longer waits for: an answer it never reads casts no
+                        // vote, so only a delivered one counts and is recorded.
+                        if !response.send_lossy(decision.map(|()| digest)) {
+                            continue;
                         }
                         match decision {
-                            Handoff::Vote(()) if honest => reach::record(HANDOFF_VOTE),
+                            Handoff::Vote(()) => {
+                                if honest {
+                                    reach::record(HANDOFF_VOTE);
+                                }
+                                record_vote(self.me.as_ref(), round.view().get(), digest);
+                            }
                             Handoff::Stage(()) if honest => reach::record(HANDOFF_STAGE),
                             _ => {}
                         }
-                        response.send_lossy(decision.map(|()| digest));
                     }
                     Message::Propose { context, response } => {
                         let digest = self.propose(context).await;
@@ -999,11 +1009,61 @@ pub(crate) fn genesis_backed_mock_block(
     ))
 }
 
+/// Counts each block [`forward_genesis_blocks`] forwards.
+pub const FORWARDED_GENESIS_BLOCK: &str = "forwarded_genesis_block";
+
+/// Whether `contents` is a mock block whose parent is the genesis block of its
+/// round's epoch.
+fn builds_on_genesis(contents: &Bytes) -> bool {
+    <(Round, Sha256Digest, u64)>::decode(contents.clone())
+        .is_ok_and(|(round, parent, _)| parent == genesis_payload(round.epoch()))
+}
+
+/// Forwards into `mock`, the relay the consensus mock applications listen on,
+/// each block that `relay` delivers to one of `recipients` and whose parent is
+/// the genesis block of its epoch, from `sender` to that recipient alone. A
+/// block on another parent is not forwarded, and `sender` itself is no
+/// recipient. Each recipient's forwarding task is a child of `context` and ends
+/// once `relay` drops.
+pub fn forward_genesis_blocks<P, E>(
+    context: &E,
+    relay: &Relay<P>,
+    mock: &Arc<mock_relay::Relay<Sha256Digest, P>>,
+    sender: &P,
+    recipients: &[P],
+) where
+    P: Array,
+    E: Spawner,
+{
+    for recipient in recipients.iter().filter(|recipient| *recipient != sender) {
+        let (_, mut blocks) = relay.register_with_tag(recipient.clone(), 0);
+        let mock = mock.clone();
+        let sender = sender.clone();
+        let recipient = recipient.clone();
+        context
+            .child("genesis_block_forwarder")
+            .spawn(move |_| async move {
+                while let Some((payload, contents)) = blocks.recv().await {
+                    if !builds_on_genesis(&contents) {
+                        continue;
+                    }
+                    reach::record(FORWARDED_GENESIS_BLOCK);
+                    mock.broadcast(
+                        &sender,
+                        Recipients::One(recipient.clone()),
+                        (payload, contents),
+                    );
+                }
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::simplex_certificate_mock as cert_mock;
     use commonware_p2p::Recipients;
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::test_rng;
 
     #[test]
@@ -1039,6 +1099,53 @@ mod tests {
         );
         assert!(primary_rx.try_recv().is_err());
         assert!(secondary_rx.try_recv().is_ok());
+    }
+
+    /// A block a Disrupter publishes on genesis through the fuzz block relay
+    /// reaches the honest applications' mock relay, only at the recipients the
+    /// Disrupter addressed; a block on another parent reaches none, and the
+    /// sender, given as a recipient, gets nothing.
+    #[test]
+    fn a_genesis_block_reaches_the_honest_mock_relay() {
+        deterministic::Runner::default().start(|context| async move {
+            let fixture = cert_mock::fixture(&mut test_rng(), b"block-relay", 3);
+            let byzantine = fixture.participants[0].clone();
+            let honest = [
+                fixture.participants[1].clone(),
+                fixture.participants[2].clone(),
+            ];
+            let relay = Arc::new(Relay::new());
+            let mock = Arc::new(mock_relay::Relay::new());
+            let mut first = mock.register(honest[0].clone());
+            let mut second = mock.register(honest[1].clone());
+            let mut own = mock.register(byzantine.clone());
+            reach::reset();
+            // The sender is among the recipients given and gets nothing.
+            forward_genesis_blocks(&context, &relay, &mock, &byzantine, &fixture.participants);
+
+            let epoch = Epoch::zero();
+            let round = |view| Round::new(epoch, View::new(view));
+            let to_first = mock_block(round(1), genesis_payload(epoch), 7);
+            let to_both = mock_block(round(1), genesis_payload(epoch), 8);
+            let on_a_parent = mock_block(round(2), to_both.0, 9);
+            relay.broadcast(
+                &byzantine,
+                Recipients::One(honest[0].clone()),
+                to_first.clone(),
+            );
+            relay.broadcast(&byzantine, Recipients::All, to_both.clone());
+            relay.broadcast(&byzantine, Recipients::All, on_a_parent);
+            // Long enough for every forwarding task to drain its blocks.
+            context.sleep(Duration::from_secs(1)).await;
+
+            assert_eq!(first.try_recv().ok(), Some(to_first));
+            assert_eq!(first.try_recv().ok(), Some(to_both.clone()));
+            assert!(first.try_recv().is_err());
+            assert_eq!(second.try_recv().ok(), Some(to_both));
+            assert!(second.try_recv().is_err());
+            assert!(own.try_recv().is_err());
+            assert_eq!(reach::count(FORWARDED_GENESIS_BLOCK), 3);
+        });
     }
 
     /// Some tapes arm per-request answers and others do not; an armed run
@@ -1136,6 +1243,113 @@ mod tests {
         }
         assert!(armed > 0);
         assert!(!per_request_armed());
+    }
+
+    /// A handoff answer counts and a `Vote` is recorded only when consensus
+    /// still waits for it: with the receiver of every request dropped before
+    /// the application answers, the same tape counts no answer, records no vote
+    /// and excuses no view or candidate, while with every receiver open it
+    /// counts each answer and records exactly the views and candidates answered
+    /// `Vote`.
+    #[test]
+    fn a_cancelled_prepare_records_no_vote() {
+        const REQUESTS: u64 = 32;
+        // `probes` are the candidates whose excuse is read; a run without
+        // them reads its own answers.
+        let run = |cancel: bool, probes: Option<Vec<(u64, Sha256Digest)>>| {
+            deterministic::Runner::default().start(|context| async move {
+                reach::reset();
+                let _guard = arm_per_request_forced(&[0x5a; 64]).expect("a non-empty tape");
+                let fixture = cert_mock::fixture(&mut test_rng(), b"block-relay", 1);
+                let me = fixture.participants[0].clone();
+                let (actor, mut mailbox) = Application::new(
+                    context.child("application"),
+                    Config {
+                        relay: Arc::new(Relay::new()),
+                        me: me.clone(),
+                        propose_latency: (1.0, 0.0),
+                        verify_latency: (1.0, 0.0),
+                        certify_latency: (1.0, 0.0),
+                        should_certify: Certifier::Always,
+                    },
+                );
+                actor.start();
+                let parent = Sha256Digest::from([0; 32]);
+                let mut answered = Vec::new();
+                let mut staged = 0;
+                for view in 1..=REQUESTS {
+                    let receiver = mailbox
+                        .prepare(Context {
+                            round: Round::new(Epoch::zero(), View::new(view)),
+                            leader: me.clone(),
+                            parent: (View::new(view - 1), parent),
+                        })
+                        .await;
+                    if cancel {
+                        drop(receiver);
+                        continue;
+                    }
+                    match receiver.await.expect("an answer") {
+                        Handoff::Vote(digest) => answered.push((view, digest)),
+                        Handoff::Stage(_) => staged += 1,
+                        Handoff::Wait => {}
+                    }
+                }
+                context.sleep(Duration::from_secs(REQUESTS)).await;
+                let recorded = PER_REQUEST.with(|armed| {
+                    armed
+                        .borrow()
+                        .as_ref()
+                        .expect("armed")
+                        .votes
+                        .iter()
+                        .map(|(_, view, digest)| (*view, *digest))
+                        .collect::<HashSet<_>>()
+                });
+                let early: Vec<u64> = (1..=REQUESTS)
+                    .filter(|view| may_vote_early(Handoff::Wait, me.as_ref(), *view))
+                    .collect();
+                let early_for: Vec<(u64, Sha256Digest)> = probes
+                    .unwrap_or_else(|| answered.clone())
+                    .into_iter()
+                    .filter(|(view, digest)| {
+                        may_vote_early_for(Handoff::Wait, me.as_ref(), *view, digest)
+                    })
+                    .collect();
+                let counted = (reach::count(HANDOFF_VOTE), reach::count(HANDOFF_STAGE));
+                (answered, staged, recorded, early, early_for, counted)
+            })
+        };
+
+        let (answered, staged, recorded, early, early_for, counted) = run(false, None);
+        assert!(
+            !answered.is_empty(),
+            "the tape answers no request with Vote"
+        );
+        assert!(staged > 0, "the tape answers no request with Stage");
+        assert_eq!(counted, (answered.len() as u64, staged));
+        assert_eq!(recorded, answered.iter().copied().collect::<HashSet<_>>());
+        assert_eq!(
+            early,
+            answered.iter().map(|(view, _)| *view).collect::<Vec<_>>()
+        );
+        assert_eq!(early_for, answered);
+
+        let (cancelled, _, recorded, early, early_for, counted) = run(true, Some(answered));
+        assert!(cancelled.is_empty());
+        assert_eq!(counted, (0, 0), "a cancelled Prepare counts its answers");
+        assert!(
+            recorded.is_empty(),
+            "a cancelled Prepare recorded {recorded:?}"
+        );
+        assert!(
+            early.is_empty(),
+            "a cancelled Prepare excuses views {early:?}"
+        );
+        assert!(
+            early_for.is_empty(),
+            "a cancelled Prepare excuses candidates {early_for:?}"
+        );
     }
 
     /// Per-node decisions answer the checks for each node by its own decision,

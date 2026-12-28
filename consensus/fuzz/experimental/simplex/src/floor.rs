@@ -48,6 +48,7 @@ use commonware_consensus_fuzz_core::{
     reach, sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag,
     state_bounds,
     utils::{self, BaselineTopology, Partition, SetPartition},
+    yielding_sync,
 };
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
@@ -368,6 +369,8 @@ fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
 /// One floor run, checked by the audited Standard oracles with the floor
 /// extensions.
 fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
+    // Syncs of every engine suspend, so a restart can land while one is in flight.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.base.runtime_tape());
     // The engines take a stall timeout drawn per input for their stable terms.
     let _stall = simplex::arm_stall_timeout(
@@ -992,10 +995,11 @@ pub fn restart_deadline(now: SystemTime, gst: Option<SystemTime>) -> SystemTime 
 /// The wait (until a view above the floor, at most [`RESTART_WAIT`], and about
 /// half a second or more when a fault phase runs) also lets the voter finish its
 /// startup, which reports the floor before it journals it, so both checks
-/// judge a started engine. Syncs never
-/// suspend in this runner, so a reported artifact is almost always journaled
-/// already and the durability check judges little; the floor check has its
-/// own planted control (a journal removed before the restart).
+/// judge a started engine. Syncs suspend in this runner
+/// ([`yielding_sync::SYNC_SUSPEND_TURNS`]), so the crash can land while a
+/// journal sync is in flight and the durability check judges what the voter
+/// reported before that sync completed; the floor check has its own planted
+/// control (a journal removed before the restart).
 async fn restart_joiner<P, F>(
     context: &deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,

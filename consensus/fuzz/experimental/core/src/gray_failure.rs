@@ -271,6 +271,24 @@ impl GrayFailurePlan {
             .collect()
     }
 
+    /// Takes the participants in `excluded` out of [`Self::peers`]. When every
+    /// peer the mask holds is excluded, the peers are every participant other
+    /// than the victim that is not excluded; when there is none, the mask is
+    /// unchanged.
+    pub fn exclude_peers(&mut self, excluded: &[usize]) {
+        let allowed = self
+            .healthy()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, node)| !excluded.contains(node))
+            .fold(0u8, |mask, (bit, _)| mask | (1 << bit));
+        if allowed == 0 {
+            return;
+        }
+        let kept = self.peer_mask & allowed;
+        self.peer_mask = if kept == 0 { allowed } else { kept };
+    }
+
     /// The degraded directed pairs, each a sender and a receiver: the victim is
     /// one of the two.
     pub fn pairs(&self) -> Vec<(usize, usize)> {
@@ -1213,6 +1231,35 @@ mod tests {
         let base: Vec<u64> = (0..4).map(|_| base.random_range(0..u64::MAX)).collect();
         let gray: Vec<u64> = (0..4).map(|_| gray.random_range(0..u64::MAX)).collect();
         assert_ne!(base, gray);
+    }
+
+    #[test]
+    fn excluded_participants_are_never_peers() {
+        let plan = GrayFailurePlan {
+            nodes: NODES,
+            victim: 3,
+            kind: GrayKind::Hold,
+            direction: Direction::Both,
+            peer_mask: 0b011,
+            start: StartTrigger::Genesis,
+            pattern: Pattern::Continuous,
+        };
+        let mut kept = plan;
+        kept.exclude_peers(&[0]);
+        assert_eq!(kept.peers(), [1]);
+        assert_eq!(kept.pairs(), [(1, 3), (3, 1)]);
+        // Every peer of the mask excluded: the other allowed participant.
+        let mut replaced = plan;
+        replaced.exclude_peers(&[0, 1]);
+        assert_eq!(replaced.peers(), [2]);
+        // No allowed participant: the mask stays.
+        let mut unchanged = plan;
+        unchanged.exclude_peers(&[0, 1, 2]);
+        assert_eq!(unchanged.peers(), [0, 1]);
+        // Excluding the victim or nobody changes nothing.
+        let mut same = plan;
+        same.exclude_peers(&[3]);
+        assert_eq!(same, plan);
     }
 
     #[test]

@@ -616,9 +616,10 @@ impl Admitted {
 /// persistent for the gray failure of a persistent profile. A family is armed
 /// only when every request it makes is granted, and it is left out when an
 /// outer wrapper applies it or the run cannot take it: a gray failure with
-/// no honest validator or fewer than 2 or more than [`MAX_PARTITION_NODES`]
-/// validators, slow links and a cut outside that range, a cut on a network
-/// that is not connected, and a rollback on fewer than [`rollback::NODES`].
+/// fewer than 2 honest validators (its honest victim needs an honest peer) or
+/// fewer than 2 or more than [`MAX_PARTITION_NODES`] validators, slow links
+/// and a cut outside that range, a cut on a network that is not connected,
+/// and a rollback on fewer than [`rollback::NODES`].
 /// The cut is the sampled one, all-singleton and no-quorum shapes included,
 /// also beside a gray failure: an admitted family may meet no traffic on a
 /// seed.
@@ -676,10 +677,13 @@ pub fn admit(
                     admitted.slow = Some(links);
                 }
             }
-            FaultFamily::GrayFailure if !run.outer.gray && sized && run.faults < n => {
+            // The victim is honest and needs an honest peer: a degraded pair
+            // with a Byzantine peer slows no honest link.
+            FaultFamily::GrayFailure if !run.outer.gray && sized && run.faults < n - 1 => {
                 let mut stream = FuzzRng::new(plan.stream(run.tape, FP_GRAY_TAG));
                 let mut gray = GrayFailurePlan::draw_for(&mut stream, n, run.target);
                 gray.victim = run.faults + gray.victim % (n - run.faults);
+                gray.exclude_peers(&(0..run.faults).collect::<Vec<_>>());
                 let lifetime = if plan.profile.persistent() {
                     Lifetime::Persistent
                 } else {
@@ -1107,6 +1111,12 @@ mod tests {
                     if let Some(gray) = admitted.gray {
                         assert_eq!(gray.nodes, n);
                         assert!((faults..n).contains(&gray.victim), "{gray:?}");
+                        let peers = gray.peers();
+                        assert!(!peers.is_empty(), "{gray:?}");
+                        assert!(
+                            peers.iter().all(|peer| (faults..n).contains(peer)),
+                            "{gray:?}"
+                        );
                     }
                     if let Some(rollback) = admitted.rollback {
                         assert_eq!(rollback.nodes, n);
@@ -1116,6 +1126,28 @@ mod tests {
                         assert!(cut.block_count() >= 2);
                     }
                     assert_eq!(budget.refused(), 0, "{profile:?}");
+                }
+            }
+        }
+    }
+
+    /// A run whose only honest validator would be the gray victim has no
+    /// honest peer for it, and a fault count of at least the committee is
+    /// malformed, so no profile arms a gray failure in either.
+    #[test]
+    fn a_victim_without_an_honest_peer_gets_no_gray_failure() {
+        for seed in 0u8..32 {
+            let tape: Vec<u8> = (0..16u8).map(|i| i.wrapping_mul(37) ^ seed).collect();
+            // `usize::MAX` is a malformed count: rejected, not overflowed.
+            for (n, faults) in [(2, 1), (4, 3), (4, usize::MAX)] {
+                for profile in Profile::ALL {
+                    let run = admission(&tape, n, faults);
+                    let admitted = admit(plan(profile, seed), &run, |_, _, _| Decision::Granted);
+                    assert!(admitted.gray.is_none(), "{profile:?} n={n}");
+                    assert!(
+                        !admitted.families().contains(&FaultFamily::GrayFailure),
+                        "{profile:?} n={n}"
+                    );
                 }
             }
         }

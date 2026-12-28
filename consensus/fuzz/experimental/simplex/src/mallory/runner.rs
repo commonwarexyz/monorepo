@@ -584,7 +584,13 @@ async fn restart<P: Simplex>(
         .child("validator")
         .with_attribute("public_key", &validator);
     let existing = if amnesia { None } else { Some(mv.reporter()) };
-    let scheme = mv.scheme().clone();
+    // A durable restart signs with what its journal replays; an amnesiac one
+    // keeps the signer it had, since it has no journal to recover from.
+    let scheme = if amnesia {
+        mv.scheme().clone()
+    } else {
+        P::restart_scheme(mv.scheme(), commonware_consensus_fuzz_core::NAMESPACE)
+    };
     let partition = if amnesia {
         lifecycle::amnesia_partition(&validator, mv.generation().wrapping_add(1))
     } else {
@@ -885,8 +891,9 @@ fn run_inner<P: Simplex>(
             // multiplexer is the single owner of those single-consumer mailboxes and
             // spawns the INITIAL profile's actor; nothing is pushed to `managed`. The
             // Equivocator shares the honest nodes' relay and leader schedule (built
-            // from the same term length the honest validators build with); the
-            // other roles ignore both.
+            // from the same term length the honest validators build with), the
+            // Disrupter hands its genesis blocks to the honest applications on that
+            // relay, and the other roles ignore both.
             if byz && i == BYZANTINE_IDX {
                 multiplexer = Some(multiplexer::RoleMultiplexer::new(
                     &context,
@@ -1337,7 +1344,8 @@ fn run_inner<P: Simplex>(
                 .filter(|&k| matches!(managed[k].lifecycle(), ValidatorLifecycle::Running))
                 .map(|k| reporters[k].recording().inner().clone())
                 .collect();
-            let effect_state = state::state_descriptor::<P>(&effect_reporters, n) ^ tag;
+            let effect_state =
+                state::state_descriptor::<P>(&effect_reporters, n, term_length, baseline) ^ tag;
             let reward = if matches!(chooser, Chooser::Input) {
                 let campaign = policy::campaign(fault::N_FAULTS);
                 let mut c = campaign.lock();
@@ -1725,11 +1733,29 @@ fn run_inner<P: Simplex>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus::{Handoff, simplex::ForwardPolicy, types::TermLength};
-    use commonware_consensus_fuzz_core::{
-        BlockFilterChoice, CertifyChoice, FuzzInput, N4F0C4, ReporterWiring,
-        simplex::SimplexCertificateMock, strategy::StrategyChoice, utils::Partition,
+    use commonware_codec::Encode as _;
+    use commonware_consensus::{
+        Automaton as _, Handoff,
+        simplex::{
+            ForwardPolicy,
+            mocks::application,
+            types::{Certificate, Context, Nullification, Nullify},
+        },
+        types::{Round, TermLength},
     };
+    use commonware_consensus_fuzz_core::{
+        BlockFilterChoice, CertifyChoice, FuzzInput, N4F0C4, ReporterWiring, block_relay,
+        disrupter,
+        simplex::{
+            SimplexCertificateMock, SimplexCertificateMockCountingRestarts, restart_schemes,
+        },
+        strategy::StrategyChoice,
+        utils::Partition,
+    };
+    use commonware_cryptography::Sha256;
+    use commonware_p2p::{Recipients, Sender as _};
+    use commonware_parallel::Sequential;
+    use commonware_utils::non_empty;
     use std::num::NonZeroUsize;
 
     thread_local! {
@@ -1987,9 +2013,112 @@ mod tests {
             .collect()
     }
 
+    /// The Disrupter role, spawned as an episode spawns it, hands the block of a
+    /// proposal it builds on genesis to the honest applications: led by a
+    /// forced plan, it proposes for view 2 on the genesis block once it sees a
+    /// nullification of view 1, the block arrives on an honest participant's
+    /// mock relay, and that participant's mock application verifies it as the
+    /// Disrupter's proposal on genesis.
+    #[test]
+    fn the_disrupter_role_hands_a_verifiable_genesis_block_to_an_honest_application() {
+        let _plan = disrupter::force(disrupter::Plan {
+            always_active: true,
+            noise: false,
+            lead: true,
+            receivers: disrupter::Receivers::Both,
+            join: false,
+        });
+        let input = mallory_input(1);
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_oracle, participants, schemes, mut registrations) =
+                commonware_consensus_fuzz_core::setup_network::<SimplexCertificateMock>(
+                    &mut context,
+                    &input,
+                )
+                .await;
+            let relay = Arc::new(relay::Relay::<Sha256Digest, _>::new());
+            let honest = participants[1].clone();
+            let mut observed = relay.register(honest.clone());
+            let (application, mut mailbox) = application::Application::<_, Sha256, _>::new(
+                context.child("honest_application"),
+                application::Config {
+                    relay: relay.clone(),
+                    me: honest,
+                    propose_latency: (1.0, 0.0),
+                    verify_latency: (1.0, 0.0),
+                    certify_latency: (1.0, 0.0),
+                    should_certify: application::Certifier::Always,
+                },
+            );
+            application.start();
+            let byzantine = participants[BYZANTINE_IDX].clone();
+            let term_length = SimplexCertificateMock::effective_term_length(input.term_length);
+            let _adversary = adversary::spawn_adversary::<SimplexCertificateMock>(
+                adversary::AdversaryRole::Disrupter,
+                context.child("adversary"),
+                schemes[BYZANTINE_IDX].clone(),
+                input.required_containers,
+                relay.clone(),
+                SimplexCertificateMock::elector(term_length, input.optimistic_views),
+                registrations.remove(&byzantine).expect("registered"),
+            );
+
+            // An honest quorum nullifies view 1, so view 2 builds on genesis.
+            let epoch = Epoch::new(commonware_consensus_fuzz_core::EPOCH);
+            let nullifies: Vec<_> = schemes[1..]
+                .iter()
+                .map(|scheme| {
+                    Nullify::sign::<Sha256Digest>(scheme, Round::new(epoch, View::new(1)))
+                        .expect("a participant signs")
+                })
+                .collect();
+            let nullification = Certificate::<
+                <SimplexCertificateMock as Simplex>::Scheme,
+                Sha256Digest,
+            >::Nullification(
+                Nullification::from_nullifies(&schemes[1], non_empty![@&nullifies], &Sequential)
+                    .expect("a quorum"),
+            )
+            .encode();
+            let (_, (mut certificates, _), _) =
+                registrations.remove(&participants[2]).expect("registered");
+            assert_eq!(
+                certificates.send(Recipients::One(byzantine.clone()), nullification, true),
+                vec![byzantine.clone()]
+            );
+
+            let (payload, contents) = select! {
+                block = observed.recv() => block.expect("the relay stays open"),
+                _ = context.sleep(Duration::from_secs(60)) => {
+                    panic!("no Disrupter block reached the honest relay")
+                },
+            };
+            let view = block_relay::mock_block_view(&contents).expect("a mock block");
+            assert_eq!(view, View::new(2));
+            let genesis = application::genesis::<Sha256>(epoch);
+            let verified = mailbox
+                .verify(
+                    Context {
+                        round: Round::new(epoch, view),
+                        leader: byzantine,
+                        parent: (View::zero(), genesis),
+                    },
+                    payload,
+                )
+                .await
+                .await
+                .expect("an answer");
+            assert!(
+                verified,
+                "the honest application rejects the Disrupter's block"
+            );
+        });
+    }
+
     /// An Honest episode that restarts node 0 durably, which judges its voter journal
-    /// before the replay (`check_durable_restart`), then on fresh storage, which does not.
-    /// Both restarts hold the oracle.
+    /// before the replay (`check_durable_restart`) and rebuilds its scheme through
+    /// `Simplex::restart_scheme`, then on fresh storage, which does neither. Both
+    /// restarts hold the oracle.
     #[test]
     fn durable_then_amnesiac_restart_holds_the_oracle() {
         let honest = fault::legal_mask(false, false, false, false);
@@ -2002,7 +2131,9 @@ mod tests {
         let mut input = mallory_input_with_actions(1, &actions);
         input.required_containers = 4;
         // The input chooser enacts the schedule whatever the campaign learned.
-        run_with::<SimplexCertificateMock>(input, Chooser::Input, TEST_STEPS);
+        let rebuilt = restart_schemes();
+        run_with::<SimplexCertificateMockCountingRestarts>(input, Chooser::Input, TEST_STEPS);
+        let rebuilt = restart_schemes() - rebuilt;
         let log = log::take();
         for fault in ["fault=CrashRestartDurable", "fault=AmnesiaRestart"] {
             assert!(
@@ -2011,6 +2142,7 @@ mod tests {
                 "the episode must apply {fault}: {log:#?}"
             );
         }
+        assert_eq!(rebuilt, 1, "only the durable restart rebuilds the scheme");
         let summary = take_hb_summary().expect("mallory episode must record hb summary");
         assert_eq!(
             summary.node_count(),

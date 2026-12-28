@@ -595,7 +595,7 @@ pub(crate) mod seams {
 /// it runs in and the stream its plans are drawn from, or nothing outside a
 /// tear scope, and the gate of the episode's channel cut, which the restarted
 /// incarnations' receivers sit behind.
-struct Tears<K> {
+pub(super) struct Tears<K> {
     armed: Option<(ShadowStorage, FuzzRng)>,
     channel_cut: Option<Arc<ChannelCutGate<K>>>,
 }
@@ -605,7 +605,7 @@ impl<K> Tears<K> {
     /// [`TEAR_TAG`], so they neither shift the input's decoding nor draw from
     /// the runtime's random stream. The scope's shadows are reset: the episode
     /// runs on a new runtime.
-    fn new(input: &commonware_consensus_fuzz_core::FuzzInput) -> Self {
+    pub(super) fn new(input: &commonware_consensus_fuzz_core::FuzzInput) -> Self {
         let armed = single_node_tear::current().map(|shadow| {
             shadow.reset();
             #[cfg(test)]
@@ -624,7 +624,7 @@ impl<K> Tears<K> {
     /// Draws the plan of a crash of the node on `partition`. A plan that
     /// targets unsynced work first waits for some on that partition, for a
     /// bounded simulated time.
-    async fn plan(
+    pub(super) async fn plan(
         &mut self,
         context: &deterministic::Context,
         partition: &str,
@@ -648,7 +648,7 @@ impl<K> Tears<K> {
 
     /// Tears the partition of node `node`, whose tasks were aborted and their
     /// handles awaited, under `plan`, and logs what the tear did.
-    async fn tear(
+    pub(super) async fn tear(
         &mut self,
         context: &deterministic::Context,
         node: usize,

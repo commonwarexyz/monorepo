@@ -3,10 +3,11 @@
 This note covers the single-node tear primitive
 (`consensus/fuzz/experimental/core/src/single_node_tear.rs`), its place in the
 engine's context stack (`consensus/fuzz/experimental/core/src/lib.rs`,
-`start_validator_engine_with_settings`), and its first driver, the Simplex
-Chaos crash driver of `exp_simplex_cert_mock_chaos`
+`start_validator_engine_with_settings`), and its drivers: the Simplex Chaos
+crash driver of `exp_simplex_cert_mock_chaos`
 (`consensus/fuzz/experimental/simplex/src/chaos/runner.rs`, `Tears` and its
-`Crashes` impl).
+`Crashes` impl) and the crash of `exp_simplex_cert_mock_chaos_twins`
+(`consensus/fuzz/experimental/simplex/src/chaos/twins.rs`, `run`).
 
 ## Decision
 
@@ -258,6 +259,17 @@ inside the scope records into the same storage, keyed by its partition.
 The wait for unsynced work runs on the deterministic clock, so a saved input
 replays the same crash points and the same images.
 
+## The ChaosTwins integration
+
+- `chaos::twins::run` holds `single_node_tear::scope()` beside
+  `yielding_sync::scope(SYNC_SUSPEND_TURNS)` and builds one `Tears` of the
+  Chaos integration per episode, with the same plan stream.
+- Its one crash, of the honest node the episode picked, is a Chaos `Kill(i)`:
+  the plan, the wait for unsynced work, `crash_stop`, and the tear of the
+  node's partition. The durable restart (`restart_honest`) then aborts nothing
+  more and its `check_durable_restart` reads the torn journal.
+- The tear pushes the same `tear node=<i> ...` line to the decision log.
+
 ## Calibration contract
 
 Calibration is evidence for a change, not a test:
@@ -276,6 +288,9 @@ Calibration is evidence for a change, not a test:
   when it is 1, every partial image is a torn write.
 - Zero false alarms. A failure first gets a decision: a harness error is fixed;
   a failure that looks like a product defect is kept with its input and reported.
+
+The same contract holds for `exp_simplex_cert_mock_chaos_twins`, with the
+`chaos: tear` lines of its runs.
 
 No test asserts a live count, an outcome or a reach of the tear.
 
@@ -338,6 +353,13 @@ Tests in `chaos/runner.rs`:
   scope too: the same inputs give the same auditor state as a standalone run and
   as a second pass.
 
+Tests in `chaos/twins.rs`:
+
+- `a_tear_that_cuts_synced_votes_fails_the_restart`: the same planted fault
+  on a ChaosTwins episode; the run logs a tear of its crashed node and fails
+  the durability check of the restart with the `Invariant violation:
+  validator ` prefix.
+
 ## Design choices and rejected alternatives
 
 - An open always takes a fresh durable image. Rejected: keeping the old image
@@ -373,9 +395,9 @@ Tests in `chaos/runner.rs`:
   printed on standard error with `CONSENSUS_FUZZ_LOG`, so calibration counts
   crashes from a real build. Rejected: logging only tears that rewrote a blob.
 - The tear sits in Chaos's Kill and Reload (the `kill` and `reload` of
-  `impl Crashes for Tears`; `enact` only dispatches), not in
-  `restart_durable`, which Rollback and Blackout also call; those drivers stay
-  unchanged.
+  `impl Crashes for Tears`; `enact` only dispatches) and in the ChaosTwins
+  crash, not in `restart_durable`, which Rollback and Blackout also call; those
+  drivers stay unchanged.
 - Chaos runs its full safety suite at episode end
   (`chaos-audit-at-episode-end.md`) and only the overwritable-state checks at
   each step; the durability check of a restart runs in place, so it reads the
@@ -386,7 +408,7 @@ Tests in `chaos/runner.rs`:
 - Injected I/O errors and garbage bytes: they need fail-stop recovery contracts
   of their own.
 - Other drivers. Follow-ups, each with its own calibration: the sibling Simplex
-  crash drivers (ChaosTwins, Mallory, Rollback) and the Marshal single-node crash
+  crash drivers (Mallory, Rollback) and the Marshal single-node crash
   and compound targets, through `tear_matching` over the victim's partitions; a
   self-contained copy for the Glue Stateful restart, rollback and state-sync
   drivers; and a Chaos instance over the WOTS+C Simplex backend.

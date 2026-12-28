@@ -57,7 +57,9 @@ pub(crate) struct RoleMultiplexer<P: Simplex> {
     scheme: P::Scheme,
     /// Oracle clone used to re-register `BYZANTINE_IDX`'s channels on a switch.
     oracle: Oracle<PublicKeyOf<P>, deterministic::Context>,
-    /// Shared relay the [`AdversaryRole::Equivocator`] broadcasts through.
+    /// Shared relay the [`AdversaryRole::Equivocator`] broadcasts through and the
+    /// [`AdversaryRole::Disrupter`] hands its genesis blocks to the honest
+    /// applications on.
     relay: Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
     /// The disrupter's finalization target (ignored by the other profiles).
     required_containers: u64,
