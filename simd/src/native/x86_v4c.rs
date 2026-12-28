@@ -886,6 +886,30 @@ impl ClMul for NativeX86V4C {
 }
 
 impl X86V4C for NativeX86V4C {
+    #[cfg(all(feature = "std", not(miri)))]
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn demote_lines<'a>(self, lines: impl Iterator<Item = &'a u8>) {
+        // CLDEMOTE is optional even on CPUs with the full vector profile.
+        static SUPPORTED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| __cpuid_count(7, 0).ecx & (1 << 25) != 0);
+        if !*SUPPORTED {
+            return;
+        }
+
+        // Issue one hint for each address the caller supplied.
+        for byte in lines {
+            // SAFETY: CPUID established CLDEMOTE support and the reference is valid for one byte.
+            unsafe {
+                core::arch::asm!(
+                    "cldemote [{p}]",
+                    p = in(reg) core::ptr::from_ref(byte),
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+        }
+    }
+
     #[inline]
     fn u32_load_be(self, input: &[u8]) -> __m512i {
         assert!(input.len() >= 64);
