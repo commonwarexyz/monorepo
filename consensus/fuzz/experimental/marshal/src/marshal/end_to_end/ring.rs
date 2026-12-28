@@ -1442,6 +1442,9 @@ pub(crate) trait CodingTwinsWorkload<P: Simplex> {
 
     /// The end check of the workload. Panics when it fails.
     fn check_end(&self);
+
+    /// Whether the run may hold an honest node back to start from a floor.
+    fn holds_floor_node(&self) -> bool;
 }
 
 impl<P: Simplex> CodingTwinsWorkload<P> for NoWorkload {
@@ -1487,6 +1490,10 @@ impl<P: Simplex> CodingTwinsWorkload<P> for NoWorkload {
     }
 
     fn check_end(&self) {}
+
+    fn holds_floor_node(&self) -> bool {
+        true
+    }
 }
 
 /// A marshal actor's reporter that hands each delivery to the ledger of its
@@ -1645,6 +1652,12 @@ impl<P: Simplex> CodingTwinsWorkload<P> for RingTwinsWorkload {
     fn check_end(&self) {
         self.run.check_end();
     }
+
+    // The ledger of each node follows its deliveries from genesis, with no
+    // copy of the chain below a floor.
+    fn holds_floor_node(&self) -> bool {
+        false
+    }
 }
 
 /// Input of a workload target whose basic target takes a
@@ -1734,15 +1747,12 @@ pub fn fuzz_marshal_standard_twins_ring_clog(input: Clogged<RingTwinsInput>) {
 
 /// Runs one case of the coding Twins workload target; returns what
 /// [`run_coding_twins_workload`] returns.
-pub(crate) fn run_coding_twins_ring<P>(mut input: RingTwinsInput) -> (String, Duration)
+pub(crate) fn run_coding_twins_ring<P>(mut input: RingTwinsInput) -> TwinsRun
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
     input.base.marshal = MarshalMode::Coding;
-    // The coding workload has no floor copy for a node that starts from a
-    // floor, so every honest node starts from genesis.
-    input.base.floor = None;
     let workload = twins_workload(input.bytes, None);
     run_coding_twins_workload::<P, _>(input.base, None, workload, SecondInstance::Engine)
 }
@@ -1923,6 +1933,43 @@ mod tests {
         assert!(reach::count(WORKLOAD_APPLIED) > 0, "coding");
     }
 
+    /// The coding Twins workload follows every honest node from genesis, so a
+    /// run of it holds no node back for a floor: on an input whose slot-1 node
+    /// waits for the first finalized block, every honest node starts from
+    /// genesis and the run passes every check.
+    #[test]
+    fn a_coding_twins_workload_run_starts_every_node_from_genesis() {
+        let input = MarshalTwinsInput {
+            marshal: MarshalMode::Coding,
+            raw_bytes: vec![0, 0],
+            rounds: 1,
+            case_selector: 0,
+            sustained: false,
+            strategy: commonware_consensus_fuzz_core::strategy::StrategyChoice::SmallScope {
+                fault_rounds: 1,
+                fault_rounds_bound: 1,
+            },
+            trailing_blocks: 2,
+            forwarding: commonware_consensus::simplex::ForwardPolicy::Disabled,
+            floor: Some(super::super::FloorStart { slot: 1, height: 1 }),
+            term_length: commonware_consensus::types::TermLength::ONE,
+            optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+            handoff: Handoff::Wait,
+            fault_table: super::super::app::FaultTable::Sampled,
+            fault_scope: super::super::coding_stack::FaultScope::Term,
+        };
+        let bytes = vec![1u8; 64];
+        let (size, stream) = RingStream::open(bytes.clone());
+        let run = Arc::new(RingRun::new(Ring::first(size), bytes, None, Some(stream)));
+        let (floor, _, _) = run_coding_twins_workload::<SimplexCertificateMock, _>(
+            input,
+            None,
+            RingTwinsWorkload { run },
+            SecondInstance::Engine,
+        );
+        assert_eq!(floor, None);
+    }
+
     /// A coding Twins ring run in which every Byzantine block has the
     /// `WrongParent` header fault, in the configuration whose liveness the
     /// basic target checks: honest nodes refuse those blocks for their
@@ -2083,7 +2130,9 @@ mod tests {
     #[test]
     fn coding_twins_ring_replays_the_same_run() {
         assert_target_replays("coding twins", |bytes| {
-            run_coding_twins_ring::<SimplexCertificateMock>(decode_twins(bytes))
+            let (_, state, end) =
+                run_coding_twins_ring::<SimplexCertificateMock>(decode_twins(bytes));
+            (state, end)
         });
     }
 

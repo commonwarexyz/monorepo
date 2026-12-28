@@ -104,10 +104,7 @@ fn drive_twins<X: Prefix<Mock>>(
         Twins::Inline => {
             run_split_header_twins::<InlineMarshal>(input, MarshalChoice::Inline, hook)
         }
-        Twins::Coding => {
-            let (state, end) = run_coding_twins::<Mock>(input, hook);
-            (None, state, end)
-        }
+        Twins::Coding => run_coding_twins::<Mock>(input, hook),
     }
 }
 

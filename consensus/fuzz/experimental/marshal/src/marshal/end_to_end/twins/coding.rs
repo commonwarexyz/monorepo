@@ -29,7 +29,8 @@ use super::{
         trusted::CodingReads,
     },
     DEEP_PENDING_ACKS, FLOOR_START_DEADLINE, MAX_CASES, MarshalTwinsInputDebug, ObservedMarshal,
-    PendingFloorNode, PublicKeyOf, SchemeOf, SecondInstance, VERIFY_PROBE, record_case_outcome,
+    PendingFloorNode, PublicKeyOf, SchemeOf, SecondInstance, TwinsRun, VERIFY_PROBE,
+    record_case_outcome,
     stack::{
         DEFAULT_MAX_PENDING_ACKS, POLL, register_engine_networks, setup_network,
         setup_network_links, wait_for_liveness,
@@ -75,7 +76,6 @@ use std::{
     marker::PhantomData,
     num::NonZeroUsize,
     sync::Arc,
-    time::Duration,
 };
 
 type PrimaryApp<P> = AlwaysAcceptBlockBuilderApp<CodingCtx<P>, SchemeOf<P>, CodingB<P>>;
@@ -111,6 +111,8 @@ struct CodingTwinsBackend<P: Simplex, W = NoWorkload> {
     /// The honest node held back for a floor start, by honest spawn order,
     /// and its anchor height.
     floor: Option<FloorStart>,
+    /// The node that started from a floor, and its anchor height.
+    floor_node: Option<(usize, Height)>,
     /// The workload the run takes; [NoWorkload] leaves the run as it is.
     workload: W,
     /// The second instance of the Byzantine identity.
@@ -146,14 +148,20 @@ struct CodingTwinsState<P: Simplex> {
 
 impl<P: Simplex, W> CodingTwinsBackend<P, W> {
     fn new(
-        input: MarshalTwinsInput,
+        mut input: MarshalTwinsInput,
         selection: CodingStackSelection,
         probe_input: Arc<str>,
         stack_label: Arc<str>,
         entropy: Vec<u8>,
         workload: W,
         second: SecondInstance,
-    ) -> Self {
+    ) -> Self
+    where
+        W: CodingTwinsWorkload<P>,
+    {
+        if !workload.holds_floor_node() {
+            input.floor = None;
+        }
         let mut rng = FuzzRng::new(entropy);
         // The sampled table is drawn either way, so the shard mailbox keeps its sample.
         let sampled = FaultyConfig::new(&mut rng, input.rounds, input.term_length);
@@ -174,6 +182,7 @@ impl<P: Simplex, W> CodingTwinsBackend<P, W> {
             stack_label,
             view_offset: 0,
             floor,
+            floor_node: None,
             workload,
             second,
             _marker: PhantomData,
@@ -341,10 +350,9 @@ where
         let floor = match anchor {
             Some(finalization) => {
                 // The genesis-started marshal actor and shard engine have run
-                // since setup. They stop before their replacement opens the
-                // same partitions, and the executor drops them in one more
-                // pass, so the floor actor recovers only the stored genesis
-                // block.
+                // since setup and hold the node's partitions. They stop, and
+                // the executor drops them in one more pass, before their
+                // replacement opens the same partitions from `Start::Floor`.
                 let [actor, shards] = state.validators.remove(pending.idx).tasks;
                 actor.abort();
                 shards.abort();
@@ -371,6 +379,7 @@ where
                 .await;
                 state.validators.insert(pending.idx, validator);
                 state.floor_node = Some((pending.idx, pending.height));
+                self.floor_node = state.floor_node;
                 reach::record(FLOOR_START);
                 Floor::Finalized(finalization)
             }
@@ -893,13 +902,10 @@ where
 }
 
 /// Runs one coding Twins case, as a trusted continuation with `hook` (see
-/// [run_twins_with_backend_and_hook]); returns the runtime's auditor state and the
-/// simulated time at its end. The input's `marshal` field must be
-/// [MarshalMode::Coding].
-pub(crate) fn run_coding_twins<P>(
-    input: MarshalTwinsInput,
-    hook: Option<Hook<P>>,
-) -> (String, Duration)
+/// [run_twins_with_backend_and_hook]); returns the node that started from a
+/// floor with its anchor height, the runtime's auditor state and the simulated
+/// time at its end. The input's `marshal` field must be [MarshalMode::Coding].
+pub(crate) fn run_coding_twins<P>(input: MarshalTwinsInput, hook: Option<Hook<P>>) -> TwinsRun
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -914,7 +920,7 @@ pub(crate) fn run_coding_twins_workload<P, W>(
     hook: Option<Hook<P>>,
     workload: W,
     second: SecondInstance,
-) -> (String, Duration)
+) -> TwinsRun
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -967,7 +973,11 @@ where
         );
         run_twins_with_backend_and_hook::<P, _>(&mut context, &mut backend, scenario_entropy, hook)
             .await;
-        (context.auditor().state(), context.current().epoch())
+        (
+            backend.floor_node,
+            context.auditor().state(),
+            context.current().epoch(),
+        )
     })
 }
 
@@ -1065,7 +1075,8 @@ mod tests {
     #[test]
     fn coding_twins_floor_start_passes_every_check() {
         reach::reset();
-        let _ = run_coding_twins::<SimplexCertificateMock>(floor_input(), None);
+        let (floor, _, _) = run_coding_twins::<SimplexCertificateMock>(floor_input(), None);
+        assert_eq!(floor.map(|(_, height)| height), Some(Height::new(3)));
         assert_eq!(reach::count(FLOOR_START), 1);
         reach::reset();
     }

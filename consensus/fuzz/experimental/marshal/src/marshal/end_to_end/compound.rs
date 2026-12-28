@@ -19,9 +19,8 @@
 //! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
-//! - a run that checks only safety (a faulty application on the standard
-//!   stack, or [`Settings`] that make it safety-only, below) enters
-//!   [`Phase::SafetyOnly`] first;
+//! - a run that checks only safety (a faulty application, or [`Settings`]
+//!   that make it safety-only, below) enters [`Phase::SafetyOnly`] first;
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
@@ -174,8 +173,10 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// shard mailbox no more than one quota burst per origin at once. Under a
 /// persistent channel cut or persistent congestion that can keep every shard
 /// from every honest node (`channel_cut::may_starve_ingress`,
-/// `congestion::may_starve_ingress`), RD-1 needs no decoded shard at the end
-/// of the run, and a run whose congestion bursts checks no RD-1.
+/// `congestion::may_starve_ingress`), and under the faulty application, whose
+/// safety-only run can end before an honest leader proposes, RD-1 needs no
+/// decoded shard at the end of the run, and a run whose congestion bursts
+/// checks no RD-1.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
@@ -639,16 +640,27 @@ pub(crate) mod tests {
     }
 
     /// A compound run under the faulty application checks safety only on both
-    /// stacks: its budget ends safety-only, and the run measures safety and
-    /// gives no checked liveness verdict.
+    /// stacks: its budget ends safety-only, the honest applications refuse to
+    /// build in the views they reject, and the run measures safety and gives
+    /// no checked liveness verdict. The input's empty raw bytes draw no channel
+    /// cut and no congestion, the envelope's settings are liveness-safe, and the
+    /// same envelope under the always-accepting application keeps its liveness
+    /// check, so the application alone makes the run safety-only.
     #[test]
     fn a_faulty_compound_run_checks_safety_only() {
+        use crate::marshal::end_to_end::REJECTED_VIEW_BUILD;
         use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
         let data = bytes(7, 64);
         let input = MarshalDisrupterInput {
             application: ApplicationChoice::Faulty,
-            ..checked(data.clone(), 3)
+            ..checked(Vec::new(), 3)
         };
+        let accepting = MarshalDisrupterInput {
+            application: ApplicationChoice::AlwaysAccept,
+            ..input.clone()
+        };
+        let (_, _, budget, _, _) = prepare(FaultEnvelope::new(accepting, Plans::of(&data, 0)));
+        assert_eq!(budget.phase(), Phase::PreGst);
         for coding in [false, true] {
             reach::reset();
             let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
@@ -657,7 +669,15 @@ pub(crate) mod tests {
             } else {
                 fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
             };
+            assert!(
+                !matches!(report.hetero.mode(), HeteroMode::Aggressive),
+                "coding={coding}: {}",
+                report.hetero
+            );
+            assert!(!report.channel_cut.is_persistent(), "coding={coding}");
+            assert!(!report.congestion.is_persistent(), "coding={coding}");
             assert_eq!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+            assert!(reach::count(REJECTED_VIEW_BUILD) > 0, "coding={coding}");
             assert_eq!(
                 reach::count(oracle::LIVENESS_SAFETY_ONLY),
                 1,
@@ -667,6 +687,58 @@ pub(crate) mod tests {
             assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
         }
         reach::reset();
+    }
+
+    /// The healthy side of [`a_faulty_compound_run_checks_safety_only`]: on the
+    /// same input and envelope under the always-accepting application, the
+    /// compound run of each stack checks liveness and measures safety.
+    #[test]
+    fn an_accepting_compound_run_checks_liveness() {
+        use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::AlwaysAccept,
+            ..checked(Vec::new(), 3)
+        };
+        for coding in [false, true] {
+            reach::reset();
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&data, 0));
+            let report = if coding {
+                fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope)
+            } else {
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope)
+            };
+            assert_ne!(report.budget.phase(), Phase::SafetyOnly, "coding={coding}");
+            assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 1, "coding={coding}");
+            assert_eq!(
+                reach::count(oracle::LIVENESS_SAFETY_ONLY),
+                0,
+                "coding={coding}"
+            );
+            assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
+        }
+        reach::reset();
+    }
+
+    /// Planted control of the rejected-delivery check through the coding
+    /// compound entry: on the input of [`a_faulty_compound_run_checks_safety_only`],
+    /// with the honest applications accepting every block while the check
+    /// keeps the faulty application's verdict, the honest leaders build in the
+    /// views the faulty application rejects, and the check fails the run on
+    /// their delivered blocks.
+    #[test]
+    #[should_panic(expected = "delivered a block its application rejects")]
+    fn a_faulty_coding_compound_run_fails_under_an_accepting_application() {
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..checked(Vec::new(), 3)
+        };
+        let _planted = seams::plant_accepting_application();
+        let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(FaultEnvelope::new(
+            input,
+            Plans::of(&data, 0),
+        ));
     }
 
     /// A crash run of the checked input with a slow spell on every pair, from
@@ -1348,6 +1420,23 @@ pub(crate) mod tests {
         assert_eq!(envelope.inner.application, ApplicationChoice::Faulty);
         assert_eq!(envelope.inner.term_length, TermLength::ONE);
         let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope);
+    }
+
+    /// Regression input: the coding compound run of a safety-only input (a
+    /// faulty application under single-view terms) that ends inside the views
+    /// in which the application refuses every proposal, before any honest
+    /// shard engine decodes a shard. RD-1 checks drops without an end-of-run
+    /// sample.
+    #[test]
+    fn a_faulty_application_run_without_a_shard_passes_rd1() {
+        let envelope = decode(&[
+            0x94, 0x43, 0x85, 0x0f, 0x0d, 0x4c, 0x67, 0x45, 0xba, 0xd3, 0x7c, 0x9e, 0x9c, 0x9c,
+            0x5b, 0xa5, 0x73, 0xed, 0xca, 0x26, 0x9b, 0xf9, 0x73, 0x9e, 0xc1, 0x48, 0xd7, 0x19,
+            0x36, 0xc7,
+        ]);
+        assert_eq!(envelope.inner.application, ApplicationChoice::Faulty);
+        assert_eq!(envelope.inner.term_length, TermLength::ONE);
+        let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope);
     }
 
     /// Control of the blind guard on the standard runner: a checked run under a

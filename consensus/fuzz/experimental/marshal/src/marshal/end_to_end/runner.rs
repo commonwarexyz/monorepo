@@ -2107,6 +2107,25 @@ pub(super) fn check_ingress_at_end<T: std::fmt::Display>(
     );
 }
 
+/// RD-1's check at the end of a coding run whose honest application is
+/// `application`. A faulty application refuses every proposal in the views its
+/// table rejects, and its run checks safety only, so the run can end inside
+/// them before any honest engine decodes a shard. A persistent channel cut or
+/// persistent congestion can keep every shard from every honest engine
+/// ([`channel_cut::may_starve_ingress`], [`congestion::may_starve_ingress`]).
+/// RD-1 needs no sample at the end of either run; every other run keeps its
+/// blind guard.
+fn end_shard_check(application: ApplicationChoice) -> fn(&str) {
+    if application == ApplicationChoice::Faulty
+        || channel_cut::may_starve_ingress()
+        || congestion::may_starve_ingress()
+    {
+        coding_disrupter::check_no_dropped_shards_so_far
+    } else {
+        coding_disrupter::check_no_dropped_shards
+    }
+}
+
 /// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3`, disrupter only (no Twins).
 /// Liveness: checked under every handoff with the always-accepting
 /// application; the faulty application makes the run safety-only. App:
@@ -2451,14 +2470,14 @@ pub(crate) mod seams {
         static ACCEPTING_PLANT: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// The guard of [`plant_accepting_application`]: on drop, the honest
-    /// applications follow the input again.
+    /// The guard of [`plant_accepting_application`]: on drop, the plant goes
+    /// back to the state it had before.
     #[must_use = "the plant clears when the guard drops"]
-    pub(crate) struct AcceptingPlanted;
+    pub(crate) struct AcceptingPlanted(bool);
 
     impl Drop for AcceptingPlanted {
         fn drop(&mut self) {
-            ACCEPTING_PLANT.set(false);
+            ACCEPTING_PLANT.set(self.0);
         }
     }
 
@@ -2466,8 +2485,7 @@ pub(crate) mod seams {
     /// this thread while its checks keep the input's application, for the life
     /// of the guard.
     pub(crate) fn plant_accepting_application() -> AcceptingPlanted {
-        ACCEPTING_PLANT.set(true);
-        AcceptingPlanted
+        AcceptingPlanted(ACCEPTING_PLANT.replace(true))
     }
 
     /// The application an honest node of the coding disrupter runs for the
@@ -3411,7 +3429,8 @@ where
             // holds of its shard engine, frozen first so that no hold reaches that
             // incarnation after its judgment, the others on its metrics, which go
             // with its tasks. A crash can come before the first decode, so RD-1 here
-            // needs no sample; the end check keeps its blind guard.
+            // needs no sample; the end check keeps its blind guard where
+            // `end_shard_check` keeps it.
             let frozen = held.lock().freeze(idx);
             let log = leader_log.lock().clone();
             check_eviction::<P>(&context, &frozen, &log).await;
@@ -3599,16 +3618,7 @@ where
                 eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
             }
             let end = context.current().epoch();
-            // Under a persistent channel cut or persistent congestion that can
-            // keep every shard from every honest engine
-            // (`channel_cut::may_starve_ingress`,
-            // `congestion::may_starve_ingress`), RD-1 needs no sample at the end.
-            let no_dropped_shards: fn(&str) =
-                if channel_cut::may_starve_ingress() || congestion::may_starve_ingress() {
-                    coding_disrupter::check_no_dropped_shards_so_far
-                } else {
-                    coding_disrupter::check_no_dropped_shards
-                };
+            let no_dropped_shards = end_shard_check(application_choice);
             // A victim that stays down has no shard engine left.
             let down = down();
             check_shard_engines(
@@ -3704,7 +3714,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        super::input::LAST_VALIDATOR,
+        super::{input::LAST_VALIDATOR, invariants::REJECTED_VIEW_BUILD},
         crash::{Crash, Crashed},
         *,
     };
@@ -3825,8 +3835,9 @@ mod tests {
     }
 
     /// The healthy side of [coding_vote_stall_fails_liveness]: the coding
-    /// disrupter runs the faulty application its input selects, which checks
-    /// safety only, so the same unreachable target passes every safety check.
+    /// disrupter runs the faulty application its input selects, whose honest
+    /// instances refuse to build in the views it rejects. The run checks safety
+    /// only, so the same unreachable target passes every safety check.
     #[test]
     fn coding_faulty_vote_stall_stays_safety_only() {
         let input = MarshalDisrupterInput {
@@ -3835,9 +3846,38 @@ mod tests {
         };
         reach::reset();
         fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+        assert!(reach::count(REJECTED_VIEW_BUILD) > 0);
         assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 1);
         assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 0);
         assert_eq!(reach::count(reach::labels::oracle::SAFETY_MEASURED), 1);
+        reach::reset();
+    }
+
+    /// Planted control of the rejection witness: with the honest applications
+    /// accepting every block, no honest node refuses to build, so the run of
+    /// [coding_faulty_vote_stall_stays_safety_only] counts no rejected-view
+    /// build before its rejected-delivery check fails it.
+    #[test]
+    fn coding_rejection_witness_is_silent_under_an_accepting_application() {
+        let _planted = seams::plant_accepting_application();
+        reach::reset();
+        let payload = std::panic::catch_unwind(|| {
+            fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(MarshalDisrupterInput {
+                application: ApplicationChoice::Faulty,
+                ..vote_input(MAX_REQUIRED + 1)
+            });
+        })
+        .expect_err("the rejected-delivery check passed");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("delivered a block its application rejects"),
+            "{message}"
+        );
+        assert_eq!(reach::count(REJECTED_VIEW_BUILD), 0);
         reach::reset();
     }
 
@@ -4822,6 +4862,22 @@ mod tests {
             );
             check_shard_engines(&context, 0, coding_disrupter::check_no_dropped_shards);
         });
+    }
+
+    /// The end-of-run RD-1 check of a faulty application's run passes on
+    /// metrics without a decode sample.
+    #[test]
+    fn a_faulty_application_run_needs_no_shard_at_the_end() {
+        end_shard_check(ApplicationChoice::Faulty)("");
+    }
+
+    /// Control of the blind guard: the end-of-run RD-1 check of an
+    /// always-accepting run without a fault that starves ingress fails as
+    /// blind on the same metrics.
+    #[test]
+    #[should_panic(expected = "RD-1 blind")]
+    fn an_always_accepting_run_keeps_the_rd1_blind_guard() {
+        end_shard_check(ApplicationChoice::AlwaysAccept)("");
     }
 
     /// The liveness check of a coding crash run covers the restarted node.
