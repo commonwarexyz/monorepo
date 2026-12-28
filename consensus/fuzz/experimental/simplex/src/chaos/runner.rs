@@ -495,6 +495,24 @@ pub(crate) mod seams {
         /// returns as with [`Plant::ReturnBeforeAbort`], and a task that is
         /// not the victim's panics.
         StrayPanicBeforeAbort,
+        /// At the faulty restart of a storage restart plan, the controller is
+        /// disarmed as soon as it is armed, so the faulty incarnation meets no
+        /// failure and runs until its crash.
+        NoRestartFailure,
+        /// In the window of the faulty incarnation of a storage restart plan,
+        /// a task of the victim panics on an assertion unrelated to storage.
+        UnrelatedInFaultyWindow,
+        /// After the crash of the faulty incarnation of a storage restart
+        /// plan, every blob of the victim's voter journal is removed before
+        /// the read-back.
+        ReadbackLosesJournal,
+        /// After the crash of the faulty incarnation of a storage restart
+        /// plan, the read-back returns a record of the ground truth with one
+        /// bit of its first byte flipped.
+        ReadbackChangesRecord,
+        /// After the crash of the faulty incarnation of a storage restart
+        /// plan, the read-back fails.
+        ReadbackFails,
     }
 
     /// A receiver of validator 0 on a channel no engine reads, wrapped as a
@@ -2779,6 +2797,124 @@ pub(super) mod tests {
         assert!(
             stops.len() == 1 && !stops[0].ends_with("accepted=0"),
             "{stops:?}"
+        );
+        let readbacks = lines(&log, "storage_io readback ");
+        assert!(
+            readbacks.len() == 1
+                && readbacks[0].starts_with(&format!("storage_io readback node={victim} held="))
+                && !readbacks[0].contains("held=0 "),
+            "{readbacks:?}"
+        );
+    }
+
+    /// The input of [`a_restart_failure_stops_the_victim_and_a_clean_restart_recovers`]:
+    /// a restart plan at the first Start or Reload of the unfaulted episode,
+    /// and its victim.
+    fn restart_input() -> (FuzzInput, usize) {
+        let (_, unfaulted) = storage_episode(&storage_input());
+        let (step, victim) = first_action(&unfaulted, &["Start", "Reload"]);
+        let mut input = storage_input();
+        input.storage_io = storage_plan(StorageIoMode::IoErrorOnRestart, RESTART_OPS, victim, step);
+        (input, victim)
+    }
+
+    /// Runs the episode of `input` twice with `plant` planted in each: it
+    /// passes every check and replays exactly. Returns its decision log.
+    fn planted_passes_and_replays(input: &FuzzInput, plant: seams::Plant) -> Vec<String> {
+        let run = || {
+            let _planted = seams::plant(plant);
+            storage_episode(input)
+        };
+        let (first, first_log) = run();
+        let (second, second_log) = run();
+        assert_eq!(first, second, "a replay must reach the same state");
+        assert_eq!(
+            first_log, second_log,
+            "a replay must take the same decisions"
+        );
+        first_log
+    }
+
+    /// A faulty incarnation that meets no failure runs until the end of the
+    /// restart window, is crashed, read back and restarted without faults,
+    /// and the episode passes every check.
+    #[test]
+    fn a_faulty_incarnation_without_a_failure_is_crashed_and_read_back() {
+        let _episode = crate::chaos::episode_held();
+        let (input, victim) = restart_input();
+        let log = planted_passes_and_replays(&input, seams::Plant::NoRestartFailure);
+        let restarts = lines(&log, "storage_io restart ");
+        assert!(
+            restarts.len() == 1
+                && restarts[0].contains(" injected=0 ")
+                && restarts[0].ends_with(" returned=false"),
+            "{restarts:?}"
+        );
+        let readbacks = lines(&log, "storage_io readback ");
+        assert!(
+            readbacks.len() == 1
+                && readbacks[0].starts_with(&format!("storage_io readback node={victim} held=")),
+            "{readbacks:?}"
+        );
+    }
+
+    /// A read-back that fails after the faulty incarnation's crash leaves
+    /// the victim down, and the other three validators pass every check and
+    /// the terminal liveness gate.
+    #[test]
+    fn a_failed_readback_leaves_the_victim_down_and_the_survivors_live() {
+        let _episode = crate::chaos::episode_held();
+        let (input, victim) = restart_input();
+        let log = planted_passes_and_replays(&input, seams::Plant::ReadbackFails);
+        let readbacks = lines(&log, "storage_io readback ");
+        assert_eq!(
+            readbacks,
+            [&format!(
+                "storage_io readback node={victim} failed: a planted read failure"
+            )],
+            "{log:?}"
+        );
+    }
+
+    /// The control of the read-back check: a record of the ground truth
+    /// that returns changed fails the episode.
+    #[test]
+    fn a_readback_that_changes_a_held_record_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (input, _) = restart_input();
+        let message = planted_storage_failure(&input, seams::Plant::ReadbackChangesRecord);
+        assert!(
+            message.starts_with(super::super::storage::READBACK_DIVERGED),
+            "{message}"
+        );
+    }
+
+    /// The control of the read-back check on storage: a voter journal whose
+    /// blobs are all removed after the faulty incarnation's crash reads back
+    /// as empty, and the episode fails.
+    #[test]
+    fn a_readback_of_a_removed_journal_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (input, _) = restart_input();
+        let message = planted_storage_failure(&input, seams::Plant::ReadbackLosesJournal);
+        assert!(
+            message.starts_with(super::super::storage::READBACK_DIVERGED),
+            "{message}"
+        );
+    }
+
+    /// The control of the panic filter in the faulty incarnation: a task of
+    /// the victim that panics on an assertion unrelated to storage inside
+    /// the restart window fails the episode.
+    #[test]
+    fn an_unrelated_victim_panic_in_the_faulty_window_fails_the_episode() {
+        let _episode = crate::chaos::episode_held();
+        let (input, _) = restart_input();
+        let message = planted_storage_failure(&input, seams::Plant::UnrelatedInFaultyWindow);
+        assert!(
+            message.starts_with(super::super::storage::STRAY_PANIC)
+                && message.contains(super::super::storage::UNRELATED_ASSERTION),
+            "{message}"
         );
     }
 
