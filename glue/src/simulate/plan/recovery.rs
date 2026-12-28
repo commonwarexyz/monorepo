@@ -61,7 +61,11 @@ impl<D: EngineDefinition> PlanBuilder<D> {
             });
         }
 
-        assert!(crashes > 0, "no validator hit a sync fault");
+        assert!(
+            crashes > 0,
+            "no validator hit a sync fault with {}",
+            std::any::type_name::<D>()
+        );
     }
 }
 

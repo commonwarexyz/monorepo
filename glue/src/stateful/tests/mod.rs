@@ -442,7 +442,7 @@ where
 {
     finalize_plan(engine)
         .timeout(Duration::from_secs(45))
-        .run_with_sync_failures(Duration::from_secs(1), probability!(0.01));
+        .run_with_sync_failures(Duration::from_secs(1), probability!(0.1));
 }
 
 fn finalize_plan<D>(engine: D) -> PlanBuilder<D>
