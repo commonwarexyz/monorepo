@@ -78,10 +78,13 @@
 //! run queue, its own included, and wakes nobody if none holds work a peer
 //! could take. A runnable stolen alone would otherwise wait before its poll
 //! while its thief wakes a worker for no queued work, and the count passed to
-//! that worker would suppress other kicks. A count that ends otherwise, as by a
-//! take from the global queue, wakes a worker without looking, since pushes
-//! there often come in streams, and a peer that is already up spares the next
-//! push its wake.
+//! that worker would suppress other kicks. A worker whose claim ended an idle
+//! wait of at least [`REST`] looks first as well ([`Searcher::rested`]), so the
+//! runnable of a lone wake from outside the pool does not wait behind a wake
+//! for no queued work. A count that ends otherwise, as by a take from the
+//! global queue after a shorter wait, wakes a worker without looking, since
+//! pushes there often come in streams, and a peer that is already up spares the
+//! next push its wake.
 //!
 //! A parking worker publishes its idle bit, returns its count without handing
 //! it on, fences, and looks once more. A global runnable sends it back to work.
@@ -172,7 +175,7 @@
 
 use super::queues::{Queues, Ready};
 use crate::iouring::engine::park::Unparker;
-use std::{mem, thread};
+use std::{mem, thread, time::Duration};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -185,6 +188,12 @@ cfg_if::cfg_if! {
 /// Maximum number of workers in one pool, since the idle set gives each worker
 /// one bit of a `u64`.
 pub const MAX_WORKERS: usize = 64;
+
+/// Shortest idle wait after which a worker that a wake claimed looks for work
+/// before it wakes another (see [`Searcher::rested`]). A shorter one, such as a
+/// refused park or a spin that soon saw a notification, can be a gap in a
+/// stream of pushes.
+pub const REST: Duration = Duration::from_micros(10);
 
 /// The idle set and search count of a pool, kept on one cache line, with the
 /// slice of the unparkers of the workers it wakes. Each unparker is a handle to
@@ -244,8 +253,8 @@ impl Idle {
     }
 
     /// Hand on the duty of the last search count, which the caller has just
-    /// returned after a steal: wake a parked worker as [`Self::kick`] does, but
-    /// only if `queues` hold work it could take.
+    /// returned after a steal or an idle wait: wake a parked worker as
+    /// [`Self::kick`] does, but only if `queues` hold work it could take.
     ///
     /// A push whose kick that count suppressed fenced before it read the count,
     /// so the look below sees the push or what became of it. A later push kicks
@@ -516,6 +525,10 @@ pub struct Searcher<'a> {
     /// Whether the search under the held count stole. Cleared when the count is
     /// returned.
     stole: bool,
+    /// Whether the held count came from a claim that ended an idle wait of at
+    /// least [`REST`] (see [`Self::rested`]). Cleared when the count is
+    /// returned.
+    rested: bool,
     /// State of the xorshift generator that picks where each search starts.
     rng: u32,
 }
@@ -534,6 +547,7 @@ impl<'a> Searcher<'a> {
             published: false,
             searching: false,
             stole: false,
+            rested: false,
             // Zero is the generator's fixed point.
             rng: index + 1,
         }
@@ -602,7 +616,7 @@ impl<'a> Searcher<'a> {
     /// The caller holds exactly one count. A worker returning the last count
     /// was the one other workers relied on to find what they kicked, so it
     /// fences and wakes a parked worker to carry on the search, after a steal
-    /// only if some queue still holds work.
+    /// or an idle wait only if some queue still holds work.
     #[inline(never)]
     fn end_search(&mut self) {
         // A published worker returns its count in its park. That park's last
@@ -614,7 +628,7 @@ impl<'a> Searcher<'a> {
         );
 
         self.searching = false;
-        let stole = mem::take(&mut self.stole);
+        let look = mem::take(&mut self.stole) | mem::take(&mut self.rested);
         let idle = self.idle;
 
         // Release publishes a successful steal's claim release and destination
@@ -629,8 +643,9 @@ impl<'a> Searcher<'a> {
             tests::at_wake_point(tests::WakePoint::LastSearchReturn);
 
             // That was the last count, so wake a parked worker, if any, to carry
-            // on the search. After a steal, first check that it left something.
-            if stole {
+            // on the search. After a steal or an idle wait, first check that
+            // something is left.
+            if look {
                 idle.hand_on(self.queues);
             } else {
                 idle.kick();
@@ -672,6 +687,7 @@ impl<'a> Searcher<'a> {
         // return is relaxed because it has nothing to publish.
         let last =
             mem::take(&mut self.searching) && idle.searching.fetch_sub(1, Ordering::Relaxed) == 1;
+        self.rested = false;
 
         // Pairs with the fences in `Idle::notify_global_n`, `Idle::kick`, and
         // `Idle::undo_claim`. Either the loads after their fence see the bit
@@ -777,6 +793,17 @@ impl<'a> Searcher<'a> {
     /// there is no live publication.
     pub fn finish_park(&mut self) {
         self.withdraw();
+    }
+
+    /// Record that the wait which just ended lasted `waited`. If that is at
+    /// least [`REST`] and a claim ended it, a last return of the claim's count
+    /// looks for work before it wakes another worker. A worker that was idle so
+    /// long shows no stream of pushes, so a peer woken for the next one would
+    /// likely find nothing, and its wake would delay the poll of what this push
+    /// queued.
+    #[inline]
+    pub fn rested(&mut self, waited: Duration) {
+        self.rested = self.searching && waited >= REST;
     }
 
     /// Clear the worker's idle bit, ending its publication. Returns whether a
@@ -1058,6 +1085,46 @@ pub mod tests {
             assert_eq!(pool.idle().search_count(), 0);
             drop((thief, parked));
             release(&pool, &mut [&mut zero, &mut one], tasks);
+        }
+    }
+
+    /// A worker that a push into the global queue claimed during an idle wait
+    /// leaves the other worker parked if it took the only runnable. It wakes
+    /// that worker if another runnable is queued, or if its wait was short.
+    #[test]
+    fn test_last_return_after_an_idle_wait_wakes_only_for_work() {
+        let short = REST - Duration::from_nanos(1);
+        for (waited, queued, wakes) in [(REST, 1, false), (REST, 2, true), (short, 1, true)] {
+            let pool = pool(3);
+            let set = Tasks::new(1);
+            let (one, two) = (ready(&pool, 1), ready(&pool, 2));
+            let mut claimed = Searcher::new(&pool, 1);
+            let mut parked = Searcher::new(&pool, 2);
+
+            // The first push claims worker one before worker two parks.
+            assert_eq!(claimed.prepare_park(&one), Park::Wait);
+            let mut tasks = vec![push(&pool, &set)];
+            claimed.finish_park();
+            claimed.rested(waited);
+            pool.pop().expect("the push must be queued").discard();
+            assert_eq!(parked.prepare_park(&two), Park::Wait);
+
+            // A second push has stored its length but not yet woken a worker.
+            for _ in 1..queued {
+                let (task, runnable) = task(&set);
+                assert!(claimed.queues.global().push(iter::once(runnable)).is_ok());
+                tasks.push(task);
+            }
+
+            claimed.leave_search();
+            assert_eq!(notified(&pool, 2), wakes);
+            assert_eq!(pool.idle().search_count(), usize::from(wakes));
+
+            parked.finish_park();
+            parked.leave_search();
+            assert_eq!(pool.idle().search_count(), 0);
+            drop((claimed, parked));
+            release(&pool, &mut [], tasks);
         }
     }
 

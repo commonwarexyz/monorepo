@@ -2132,6 +2132,12 @@ impl Worker {
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
             self.local.borrow_mut().mark_clock_stale();
+
+            // A worker claimed from a long wait looks before it hands its duty
+            // on. The time since `now` includes the search before the wait.
+            if let Some(searcher) = &mut searcher {
+                searcher.rested(now.elapsed());
+            }
         }
     }
 }

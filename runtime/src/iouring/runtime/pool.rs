@@ -357,7 +357,10 @@ mod tests {
             operation::Operation,
             runtime::{tests::*, *},
             sched::{
-                idle::tests::{WakePoint, on_wake_point},
+                idle::{
+                    REST,
+                    tests::{WakePoint, on_wake_point},
+                },
                 pool::{MIN_SPAN, tests::on_next_overflow},
                 queue::CAPACITY,
                 task::tests::{AFTER_INSERT, cancelled},
@@ -3191,6 +3194,35 @@ mod tests {
             // Worker zero is still polling the root, so only the parked peer
             // can run the wakee.
             spin_until(|| wakee.ran() == 1, "the parked peer must run the wakee");
+            for task in wakee.tasks {
+                task.await.unwrap();
+            }
+        });
+    }
+
+    /// A wake from outside the pool that ends an idle wait notifies only the
+    /// worker that runs the task. That worker finds nothing else queued when it
+    /// returns its search count before the poll, so the other parked worker is
+    /// left alone.
+    #[test]
+    fn test_foreign_wake_after_an_idle_wait_wakes_one_worker() {
+        Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
+            let pool = context.shared.pool.clone();
+            let wakee = Recorded::spawn(&context, 1);
+            every_worker_waits(&pool).await;
+            let notified = notifications(&pool.mailbox(2).unparker);
+
+            // Workers one and two were seen waiting, so from here on both have
+            // waited for at least this long.
+            thread::sleep(REST);
+
+            // This root poll holds worker zero, so the wake claims worker one.
+            thread::scope(|scope| {
+                scope.spawn(|| wakee.wake());
+            });
+            spin_until(|| wakee.ran() == 1, "worker one must run the wakee");
+            assert_eq!(notifications(&pool.mailbox(2).unparker), notified);
+
             for task in wakee.tasks {
                 task.await.unwrap();
             }
