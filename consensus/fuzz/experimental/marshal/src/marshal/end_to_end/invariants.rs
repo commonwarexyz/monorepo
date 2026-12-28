@@ -876,6 +876,8 @@ pub(super) fn check_pending_acks<B: Block>(
     max_pending_acks: NonZeroUsize,
     stack: &str,
 ) {
+    #[cfg(test)]
+    let max_pending_acks = plant::pending_ack_window(max_pending_acks);
     let Some(acknowledged_through) = height.get().checked_sub(max_pending_acks.get() as u64) else {
         return;
     };
@@ -1390,13 +1392,13 @@ pub(crate) async fn check_network_blocks<K: Array>(
 }
 
 /// Faults planted in what the end-of-run checks read: the honest engines'
-/// finalizations and the links of [`check_finalized_delivery`] and the
-/// network's blocks, for their live controls. Reachable from tests only, so no
-/// fuzz input changes.
+/// finalizations and the links of [`check_finalized_delivery`], the
+/// acknowledgement window and the network's blocks, for their live controls.
+/// Reachable from tests only, so no fuzz input changes.
 #[cfg(test)]
 pub(crate) mod plant {
     use super::{BTreeSet, Height, Link, Round, Sha256Digest};
-    use std::cell::Cell;
+    use std::{cell::Cell, num::NonZeroUsize};
 
     thread_local! {
         /// `None` when unarmed; armed, the round whose finalizations are
@@ -1435,6 +1437,35 @@ pub(crate) mod plant {
         /// Whether a Twins floor node is checked against the height above its
         /// anchor.
         static SHIFTED_FLOOR: Cell<bool> = const { Cell::new(false) };
+    }
+
+    thread_local! {
+        /// The window the acknowledgement check holds marshal to, in place
+        /// of the one marshal runs with.
+        static WINDOW: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+    }
+
+    /// Makes the acknowledgement check on this thread hold every marshal to
+    /// `window` in place of the window it runs with, until the returned guard
+    /// drops, also on unwind.
+    pub(crate) fn checked_window(window: NonZeroUsize) -> Window {
+        Window(WINDOW.replace(Some(window)))
+    }
+
+    /// The window the acknowledgement check holds a marshal running with
+    /// `window` to.
+    pub(super) fn pending_ack_window(window: NonZeroUsize) -> NonZeroUsize {
+        WINDOW.get().unwrap_or(window)
+    }
+
+    /// Guard of [`checked_window`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Window(Option<NonZeroUsize>);
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            WINDOW.set(self.0);
+        }
     }
 
     /// The peer a planted block blocks.

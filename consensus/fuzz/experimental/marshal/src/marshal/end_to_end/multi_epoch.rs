@@ -190,7 +190,8 @@ const NAMESPACE_PREFIX: &str = "_COMMONWARE_MARSHAL_FUZZ_MULTI_EPOCH_E";
 const STALE_TAG: u8 = 0x3d;
 /// Draws of the stale stream: one in this many disrupters above epoch 0 is stale.
 const STALE_ONE_IN: u8 = 4;
-/// Marshal backlog of every honest node.
+/// Marshal backlog of every honest node, unless the run's size plan gives a
+/// smaller one (`sizes::max_pending_acks`).
 const MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(64);
 /// Heights per section of the finalized archives, small so that a prune at
 /// these low heights removes sections.
@@ -1113,6 +1114,8 @@ struct Cluster<P: Simplex> {
     faulty_config: FaultyConfig,
     /// The highest epoch an honest node entered.
     cluster_epoch: Arc<AtomicU64>,
+    /// The acknowledgement window of every honest marshal.
+    max_pending_acks: NonZeroUsize,
     nodes: Vec<NodeState<P>>,
 }
 
@@ -1156,7 +1159,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             mailbox_size: sizes::mailbox(NZUsize!(100)),
             view_retention: ViewDelta::new(10),
             max_repair: sizes::max_repair(NZUsize!(10)),
-            max_pending_acks: MAX_PENDING_ACKS,
+            max_pending_acks: self.max_pending_acks,
             block_codec_config: (),
             partition_prefix: prefix.clone(),
             prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
@@ -1259,7 +1262,12 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             self.faulty_config,
             None,
             self.block_contexts.clone(),
-            DeliveryReporter::new(idx, node.application.clone(), None, self.stack.clone()),
+            DeliveryReporter::new(
+                idx,
+                node.application.clone(),
+                Some(self.max_pending_acks),
+                self.stack.clone(),
+            ),
             config.handoff,
         )
         .with_phase_delay(hetero::verify_delay(
@@ -1938,6 +1946,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             input: input.clone(),
             faulty_config,
             cluster_epoch: Arc::new(AtomicU64::new(0)),
+            max_pending_acks: sizes::max_pending_acks(MAX_PENDING_ACKS),
             nodes: (0..participants.len()).map(|_| NodeState::new()).collect(),
         };
 
@@ -2059,7 +2068,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             let mut at_crash = before.claiming(
                 |height| stores.durable_finalization(height),
                 &node.application,
-                MAX_PENDING_ACKS,
+                cluster.max_pending_acks,
             );
             #[cfg(test)]
             let plant = super::runner::seams::take_crash_plant();

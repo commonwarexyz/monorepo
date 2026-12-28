@@ -183,9 +183,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Marshal backlog for the disrupter and coding configurations.
-///
-/// Pending-ack invariant coverage uses the Twins target's reachable windows.
+/// Marshal backlog for the disrupter and coding configurations, unless the
+/// run's knobs or size plan give another one (`sizes::max_pending_acks`); the
+/// acknowledgement check holds every honest marshal to the window it runs with.
 const MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(64);
 /// Marshal's post-GST recovery budget on its ordinary simulated links.
 pub(super) const MARSHAL_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
@@ -1541,7 +1541,12 @@ where
                     faulty_config,
                     None,
                     block_contexts.clone(),
-                    DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
+                    DeliveryReporter::new(
+                        idx,
+                        node.application.clone(),
+                        Some(max_pending_acks),
+                        stack_label.clone(),
+                    ),
                     config.handoff,
                 )
                 .with_phase_delay(hetero::verify_delay(
@@ -3115,7 +3120,7 @@ where
                     provider.clone(),
                     genesis.clone(),
                     max_pending_acks,
-                    None,
+                    Some(max_pending_acks),
                     idx,
                     stack_label.clone(),
                     shards_mailbox_size,
