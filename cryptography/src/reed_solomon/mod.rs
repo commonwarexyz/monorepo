@@ -106,6 +106,11 @@ commonware_macros::stability_mod!(ALPHA, pub mod fuzz);
 
 mod decoder_result;
 mod encoder_result;
+commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "fuzz", lawful, all(test, feature = "std"))) {
+    mod lawful;
+    #[cfg(feature = "fuzz")]
+    pub use lawful::fuzz::{fuzz_engine_laws, fuzz_rate_laws};
+});
 mod plan;
 mod wrappers;
 

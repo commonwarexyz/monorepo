@@ -46,6 +46,12 @@ commonware_macros::stability_mod!(ALPHA, mod keyed);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, mod tree);
 
+// The lawful module states laws that cargo lawful extracts from this crate with
+// `--cfg lawful` and proves in Lean.
+commonware_macros::stability_scope!(ALPHA, cfg(any(test, lawful)) {
+    mod lawful;
+});
+
 commonware_macros::stability_scope!(ALPHA {
     #[cfg(not(feature = "std"))]
     extern crate alloc;

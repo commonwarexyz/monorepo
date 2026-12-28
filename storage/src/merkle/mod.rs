@@ -13,6 +13,11 @@ pub mod hasher;
 mod persisted;
 #[cfg(feature = "std")]
 pub use persisted::{compact, full};
+#[cfg(any(feature = "fuzzing", lawful))]
+pub mod lawful;
+// The proof internals that the laws of other lawful modules state.
+#[cfg(any(feature = "fuzzing", lawful))]
+pub(crate) use lawful::environment::proof::{FamilyNodes, range::range_root};
 mod location;
 pub mod mem;
 pub mod mmb;

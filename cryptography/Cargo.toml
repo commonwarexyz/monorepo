@@ -78,7 +78,7 @@ commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-invariants.workspace = true
 commonware-math = { workspace = true, features = ["arbitrary"] }
-commonware-parallel = { workspace = true, features = ["test-utils"] }
+commonware-parallel = { workspace = true, features = ["fuzz", "test-utils"] }
 criterion.workspace = true
 ecdsa = { workspace = true, features = ["alloc"] }
 rstest.workspace = true

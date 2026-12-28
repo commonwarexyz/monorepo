@@ -4,6 +4,8 @@ use crate::{
     compress::{CHUNK_END, CHUNK_START, IV, KEYED_HASH, ROOT, unroll_rounds},
     simd::{g4_vec, xor_rotate},
 };
+#[cfg(lawful)]
+use commonware_simd::Execute as _;
 use commonware_simd::{ArmV9, Operation, Simd};
 
 /// Keyed BLAKE3 for one full block per lane. The last `WORDS` little-endian words

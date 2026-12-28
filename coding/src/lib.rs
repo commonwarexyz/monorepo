@@ -9,6 +9,14 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+// The hash model of the lawful modules, at the path that the verification crates mount it.
+#[cfg(any(test, feature = "fuzzing", lawful))]
+use commonware_cryptography::lawful::environment as lawful_hash;
+
+commonware_macros::stability_scope!(ALPHA, cfg(feature = "fuzzing") {
+    pub use crate::reed_solomon::lawful::fuzz::fuzz as fuzz_lawful;
+});
+
 commonware_macros::stability_scope!(BETA {
     use commonware_codec::{Buf, Codec, FixedSize, Read, Write};
     use commonware_cryptography::Digest;

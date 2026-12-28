@@ -133,6 +133,8 @@ pub mod floor;
 pub mod immutable;
 mod index_build;
 pub mod keyless;
+#[cfg(any(feature = "fuzzing", lawful))]
+pub mod lawful;
 mod metrics;
 pub mod operation;
 pub mod store;

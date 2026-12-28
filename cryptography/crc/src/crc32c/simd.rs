@@ -91,9 +91,11 @@ impl<S: Simd, F: FnOnce() -> u32, D: AsRef<[u8]>> Operation<S> for Update<F, D> 
     }
 }
 
+#[cfg(not(lawful))]
 #[derive(Clone, Copy)]
 struct Parts<'a>(&'a [&'a [u8]]);
 
+#[cfg(not(lawful))]
 impl<S: Simd> Operation<S> for Parts<'_> {
     type Output = u32;
 
@@ -119,9 +121,20 @@ impl<S: Simd> Operation<S> for Parts<'_> {
     }
 }
 
+#[cfg(not(lawful))]
 #[inline]
 pub(super) fn checksum_parts(parts: &[&[u8]]) -> u32 {
     dispatch(Parts(parts))
+}
+
+#[cfg(lawful)]
+#[inline]
+pub(super) fn checksum_parts(parts: &[&[u8]]) -> u32 {
+    let mut crc = u32::MAX;
+    for part in parts {
+        crc = portable(crc, part);
+    }
+    !crc
 }
 
 #[inline]
@@ -579,6 +592,12 @@ fn full_words<S: Simd>(simd: S, mut crc: u32, words: &[[u8; 8]]) -> u32 {
         crc = simd.crc32c_u64(crc, u64::from_le_bytes(word));
     }
     crc
+}
+
+#[cfg(any(test, lawful))]
+#[inline(always)]
+pub(super) fn full_words_checked<S: Simd>(simd: S, crc: u32, words: &[[u8; 8]]) -> u32 {
+    full_words(simd, crc, words)
 }
 
 #[inline(always)]

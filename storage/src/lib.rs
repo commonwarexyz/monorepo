@@ -10,6 +10,10 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+// The hash model of the lawful modules, at the path that the verification crates mount it.
+#[cfg(any(feature = "fuzzing", lawful))]
+use commonware_cryptography::lawful::environment as lawful_hash;
+
 commonware_macros::stability_scope!(ALPHA, cfg(feature = "std") {
     pub mod cache;
     pub mod queue;

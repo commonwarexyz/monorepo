@@ -60,6 +60,12 @@ commonware_macros::stability_scope!(ALPHA {
     pub mod bloomfilter;
     pub use crate::bloomfilter::BloomFilter;
 
+    #[cfg(any(test, feature = "fuzz", lawful))]
+    pub mod lawful;
+    // The hash model of the lawful modules, at the path that the verification crates mount it.
+    #[cfg(any(test, feature = "fuzz", lawful))]
+    use crate::lawful::environment as lawful_hash;
+
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
 

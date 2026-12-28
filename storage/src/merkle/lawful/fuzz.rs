@@ -1,0 +1,312 @@
+//! Runs the laws of `super` on production's structures, for the `proofs_malleability` fuzz
+//! target. `Law` and `check` run any law on production's nodes and hasher; the builders turn
+//! production's proofs and honest structures into the laws' inputs; `check_range_verifier` and
+//! `check_multi_verifier` compare production's verifiers with the reconstructions the laws are
+//! about. This glue is not extracted or proved.
+
+use super::{
+    environment::{
+        model::family::AssumedFamily,
+        proof::{
+            FamilyNodes,
+            element::Nodes as _,
+            multi::{Multi, multi_root},
+            range::range_root,
+        },
+    },
+    laws::{self, attacker, inputs},
+};
+use crate::merkle::{
+    Family, Location,
+    hasher::{Hasher, Standard},
+    mmb, mmr,
+    proof::Proof,
+};
+use alloc::vec::Vec;
+use commonware_cryptography::Digest;
+
+/// A law of `super::laws` with its input, for elements of bytes, the family `F` and digests `D`.
+#[cfg_attr(
+    feature = "arbitrary",
+    derive(arbitrary::Arbitrary),
+    arbitrary(bound = "F: Family, D: Digest + for<'b> arbitrary::Arbitrary<'b>")
+)]
+pub enum Law<F: Family, D: Digest> {
+    /// `laws::multi_completeness`.
+    MultiCompleteness(inputs::MultiCompleteness<F, Vec<u8>>),
+    /// `laws::verify_range_binding`.
+    VerifyRangeBinding(inputs::VerifyRangeBinding<F, D, Vec<u8>>),
+    /// `laws::verify_multi_binding`.
+    VerifyMultiBinding(inputs::VerifyMultiBinding<F, D, Vec<u8>>),
+    /// `laws::range_completeness`.
+    RangeCompleteness(inputs::RangeCompleteness<Vec<u8>>),
+    /// `mmr::lawful::laws::peaks_split`.
+    MmrPeaksSplit(mmr::lawful::laws::inputs::PeaksSplit),
+    /// `mmr::lawful::laws::children_split`.
+    MmrChildrenSplit(mmr::lawful::laws::inputs::ChildrenSplit),
+    /// `mmr::lawful::laws::peaks_tile`.
+    MmrPeaksTile(mmr::lawful::laws::inputs::PeaksTile),
+    /// `mmr::lawful::laws::children_halve`.
+    MmrChildrenHalve(mmr::lawful::laws::inputs::ChildrenHalve),
+    /// `mmr::lawful::laws::nodes_differ`.
+    MmrNodesDiffer(mmr::lawful::laws::inputs::NodesDiffer),
+    /// `mmb::lawful::laws::peaks_split`.
+    MmbPeaksSplit(mmb::lawful::laws::inputs::PeaksSplit),
+    /// `mmb::lawful::laws::children_split`.
+    MmbChildrenSplit(mmb::lawful::laws::inputs::ChildrenSplit),
+    /// `mmb::lawful::laws::peaks_tile`.
+    MmbPeaksTile(mmb::lawful::laws::inputs::PeaksTile),
+    /// `mmb::lawful::laws::children_halve`.
+    MmbChildrenHalve(mmb::lawful::laws::inputs::ChildrenHalve),
+    /// `mmb::lawful::laws::nodes_differ`.
+    MmbNodesDiffer(mmb::lawful::laws::inputs::NodesDiffer),
+}
+
+/// Whether `law` holds on production's verifiers of family `F` with `hasher`. Lean proves every law true: with SHA-256, a binding law that
+/// fails would show a hash collision, and a completeness law that fails would mean the extracted
+/// code is not the code that runs.
+pub fn check<F: AssumedFamily, H: commonware_cryptography::Hasher>(
+    hasher: &Standard<H>,
+    law: &Law<F, H::Digest>,
+) -> bool {
+    match law {
+        Law::MultiCompleteness(input) => laws::multi_completeness(hasher, input),
+        Law::VerifyRangeBinding(input) => laws::verify_range_binding(hasher, input),
+        Law::VerifyMultiBinding(input) => laws::verify_multi_binding(hasher, input),
+        Law::RangeCompleteness(input) => laws::range_completeness::<F, _, _>(hasher, input),
+        Law::MmrPeaksSplit(input) => mmr::lawful::laws::peaks_split(input),
+        Law::MmrChildrenSplit(input) => mmr::lawful::laws::children_split(input),
+        Law::MmrPeaksTile(input) => mmr::lawful::laws::peaks_tile(input),
+        Law::MmrChildrenHalve(input) => mmr::lawful::laws::children_halve(input),
+        Law::MmrNodesDiffer(input) => mmr::lawful::laws::nodes_differ(input),
+        Law::MmbPeaksSplit(input) => mmb::lawful::laws::peaks_split(input),
+        Law::MmbChildrenSplit(input) => mmb::lawful::laws::children_split(input),
+        Law::MmbPeaksTile(input) => mmb::lawful::laws::peaks_tile(input),
+        Law::MmbChildrenHalve(input) => mmb::lawful::laws::children_halve(input),
+        Law::MmbNodesDiffer(input) => mmb::lawful::laws::nodes_differ(input),
+    }
+}
+
+/// The digest positions that `super::super::multi_proof_positions` reads for `locations` in a
+/// proof of `leaves` leaves, or `None` if it rejects them.
+fn positions<F: Family>(leaves: Location<F>, locations: &[u64]) -> Option<Vec<u64>> {
+    let typed: Vec<Location<F>> = locations.iter().map(|l| Location::new(*l)).collect();
+    super::super::multi_proof_positions(leaves, &typed)
+        .ok()
+        .map(|positions| positions.iter().map(|p| **p).collect())
+}
+
+/// The laws about range verification, a single element included, on two range proofs of the
+/// structure of family `F` whose leaf at each location `i` holds `elements[i]`: `honest`, the
+/// structure's proof of the `count` elements from location `start`, and `other`, the adversary's
+/// proof of `other_elements` from `other_start`. They are `laws::verify_range_binding` against
+/// `root` at every location both ranges hold.
+///
+/// # Panics
+///
+/// Panics if `count` is zero or if the range is not within `elements`.
+#[allow(clippy::too_many_arguments)]
+pub fn range_laws<F: Family, D: Digest>(
+    elements: &[Vec<u8>],
+    root: &D,
+    start: u64,
+    count: u64,
+    honest: &Proof<F, D>,
+    other_start: u64,
+    other_elements: &[Vec<u8>],
+    other: &Proof<F, D>,
+) -> Vec<Law<F, D>> {
+    let leaves = elements.len() as u64;
+    assert!(
+        count > 0 && start < leaves && count <= leaves - start,
+        "{count} elements from {start} are not leaves of {leaves}"
+    );
+    let honest_elements = &elements[start as usize..(start + count) as usize];
+    let mut laws = Vec::new();
+
+    // Binding at every location both ranges hold.
+    let other_end = other_start.saturating_add(other_elements.len() as u64);
+    for location in start.max(other_start)..(start + count).min(other_end) {
+        laws.push(Law::VerifyRangeBinding(inputs::VerifyRangeBinding {
+            root: *root,
+            location,
+            a: attacker::RangeInclusion {
+                proof: honest.clone(),
+                start: Location::new(start),
+                elements: honest_elements.to_vec(),
+            },
+            b: attacker::RangeInclusion {
+                proof: other.clone(),
+                start: Location::new(other_start),
+                elements: other_elements.to_vec(),
+            },
+        }));
+    }
+    laws
+}
+
+/// Compare production's `verify_range_inclusion` with the `range_root` that Lean proves the
+/// laws about: it accepts `elements` from location `start` with `proof` under `root` exactly
+/// when `range_root` gives `root` for them, compared by bytes, and so must
+/// `verify_element_inclusion` for one element. Returns production's verdict, or `None` if any
+/// two disagree.
+pub fn check_range_verifier<F: AssumedFamily, H: Hasher<F>>(
+    hasher: &H,
+    root: &H::Digest,
+    proof: &Proof<F, H::Digest>,
+    start: u64,
+    elements: &[Vec<u8>],
+) -> Option<bool> {
+    let nodes = FamilyNodes::<F, H>::new(hasher);
+    let accepted = proof.verify_range_inclusion(hasher, Location::new(start), elements, root);
+    let mut unused = Vec::new();
+    let reconstructed = range_root(
+        &nodes,
+        *proof.leaves,
+        proof.inactive_peaks,
+        start,
+        elements.len() as u64,
+        elements,
+        &proof.digests,
+        false,
+        &mut unused,
+    );
+    let mut agree = true;
+    if let [element] = elements {
+        agree &=
+            accepted == proof.verify_element_inclusion(hasher, Location::new(start), element, root);
+    }
+    (agree && accepted == reconstructed.is_ok_and(|r| crate::lawful_hash::same(&r, root)))
+        .then_some(accepted)
+}
+
+/// The multi-proof binding law on two multi-proofs of the structure of family `F`, at
+/// `location`: `honest` of `honest_elements` at `honest_locations`, and `other` of
+/// `other_elements` at `other_locations`, each at the first index that lists `location`:
+/// `laws::verify_multi_binding` against `root`. Returns `None` if a proof does not select
+/// `location`, and no law if the locations and elements of a proof differ in number.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_binding_laws<F: Family, D: Digest>(
+    root: &D,
+    location: u64,
+    honest_locations: &[u64],
+    honest_elements: &[Vec<u8>],
+    honest: &Proof<F, D>,
+    other_locations: &[u64],
+    other_elements: &[Vec<u8>],
+    other: &Proof<F, D>,
+) -> Option<Vec<Law<F, D>>> {
+    let index = |locations: &[u64]| locations.iter().position(|l| *l == location);
+    let (index_a, index_b) = (index(honest_locations)?, index(other_locations)?);
+    let inclusion =
+        |proof: &Proof<F, D>, locations: &[u64], elements: &[Vec<u8>]| attacker::MultiInclusion {
+            proof: proof.clone(),
+            elements: pairs(locations, elements),
+        };
+    let mut laws = Vec::new();
+    if honest_locations.len() == honest_elements.len()
+        && other_locations.len() == other_elements.len()
+    {
+        laws.push(Law::VerifyMultiBinding(inputs::VerifyMultiBinding {
+            root: *root,
+            location,
+            a: inclusion(honest, honest_locations, honest_elements),
+            index_a,
+            b: inclusion(other, other_locations, other_elements),
+            index_b,
+        }));
+    }
+    Some(laws)
+}
+
+/// The pairs of `locations` and `elements` that production's `verify_multi_inclusion` takes.
+fn pairs<F: Family>(locations: &[u64], elements: &[Vec<u8>]) -> Vec<(Location<F>, Vec<u8>)> {
+    locations
+        .iter()
+        .map(|l| Location::new(*l))
+        .zip(elements.iter().cloned())
+        .collect()
+}
+
+/// Compare production's `verify_multi_inclusion` with the `multi_root` that Lean proves the
+/// laws about: it accepts `elements` at `locations` with `proof` under `root` exactly when
+/// `multi_root` gives `root` over the digest positions that
+/// `super::super::multi_proof_positions` reads for `locations`. `locations` and `elements` are
+/// the adversary's, so they may repeat, descend or differ in length; the proof's digests are not
+/// checked against the positions here. Production's family must also keep its promise of at most
+/// `MAX_PINNED_NODES` peaks at the proof's leaf count, which `laws::verify_multi_binding`
+/// assumes. Returns `false` if either fails.
+pub fn check_multi_verifier<F: AssumedFamily, H: Hasher<F>>(
+    hasher: &H,
+    locations: &[u64],
+    elements: &[Vec<u8>],
+    proof: &Proof<F, H::Digest>,
+    root: &H::Digest,
+) -> bool {
+    let positions = positions(proof.leaves, locations);
+    let nodes = FamilyNodes::<F, H>::new(hasher);
+    // Production reads the elements as a list of pairs, so it needs one for each location.
+    if locations.len() != elements.len() || locations.is_empty() {
+        return true;
+    }
+    let pairs: Vec<(Location<F>, &Vec<u8>)> = locations
+        .iter()
+        .map(|l| Location::new(*l))
+        .zip(elements)
+        .collect();
+    let accepted = proof.verify_multi_inclusion(hasher, &pairs, root);
+    if proof.leaves.is_valid() && nodes.peaks(*proof.leaves).is_none() {
+        return false;
+    }
+    let expected = positions.is_some_and(|positions| {
+        positions.len() == proof.digests.len()
+            && multi_root(
+                &nodes,
+                *proof.leaves,
+                proof.inactive_peaks,
+                &Multi {
+                    locations,
+                    elements,
+                    positions: &positions,
+                    digests: &proof.digests,
+                },
+            )
+            .is_some_and(|reconstructed| reconstructed == *root)
+    });
+    accepted == expected
+}
+
+/// The multi-proof completeness law on the structure whose leaf at each location `i` holds
+/// `elements[i]`, with `inactive` inactive peaks, for `locations` and the elements there. The
+/// law runs on no digest of the input, so it fits a `Law` of any digest type.
+pub fn multi_completeness_law<F: Family, D: Digest>(
+    elements: &[Vec<u8>],
+    inactive: usize,
+    locations: &[u64],
+) -> Law<F, D> {
+    Law::MultiCompleteness(inputs::MultiCompleteness {
+        inactive,
+        elements: elements.to_vec(),
+        chosen: locations
+            .iter()
+            .filter_map(|l| Some((Location::new(*l), elements.get(*l as usize)?.clone())))
+            .collect(),
+    })
+}
+
+/// The range completeness law on the structure of family `F` whose leaf at each location `i`
+/// holds `elements[i]`, with `inactive` inactive peaks, for the `count` locations from `start`.
+/// The law runs on no digest of the input, so it fits a `Law` of any digest type.
+pub fn range_completeness_law<F: Family, D: Digest>(
+    elements: &[Vec<u8>],
+    inactive: usize,
+    start: u64,
+    count: u64,
+) -> Law<F, D> {
+    Law::RangeCompleteness(inputs::RangeCompleteness {
+        inactive,
+        elements: elements.to_vec(),
+        start,
+        count,
+    })
+}
