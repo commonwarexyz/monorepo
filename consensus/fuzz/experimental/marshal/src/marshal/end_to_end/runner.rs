@@ -5129,6 +5129,49 @@ mod tests {
         super::storage_io::seams::plant(super::storage_io::seams::Plant::StrayPanic);
         storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
     }
+
+    /// Runs `run`, which must fail with a stray panic of the planted unrelated
+    /// assertion.
+    fn assert_unrelated_stray(run: impl FnOnce()) {
+        let payload =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).expect_err("the run fails");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.starts_with(super::storage_io::STRAY_PANIC)
+                && message.contains(super::storage_io::seams::UNRELATED_ASSERTION),
+            "{message}"
+        );
+    }
+
+    /// A task of the victim that panics on an unrelated assertion once a live
+    /// failure reached the victim fails the run: the failure excuses only a
+    /// panic that carries its error.
+    #[test]
+    fn storage_io_rejects_an_unrelated_victim_panic_after_a_live_failure() {
+        assert_unrelated_stray(|| {
+            let (input, crash) = storage_case();
+            super::storage_io::seams::plant(super::storage_io::seams::Plant::UnrelatedAfterFailure);
+            storage_run(0, input, crash, super::storage_io::seams::plans()[0]);
+        });
+    }
+
+    /// A task of a victim restarted on a flipped Marshal blob that panics on
+    /// an unrelated assertion inside the window fails the run: the corruption
+    /// excuses only a panic that holds a corruption error. The flip lands in a
+    /// planted blob of three pages, so the control needs no live blob of two.
+    #[test]
+    fn storage_io_rejects_an_unrelated_victim_panic_in_the_corrupted_window() {
+        assert_unrelated_stray(|| {
+            let (input, crash) = storage_case();
+            super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipPlanted);
+            super::storage_io::seams::plant(super::storage_io::seams::Plant::UnrelatedInWindow);
+            storage_run(0, input, crash, super::storage_io::seams::plans()[2]);
+        });
+    }
 }
 
 #[cfg(test)]
