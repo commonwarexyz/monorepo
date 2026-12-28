@@ -44,7 +44,7 @@ use commonware_consensus_fuzz_core::{
     channel_cut::Channel as CutChannel,
     clog,
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
-    gray_failure,
+    gray_failure, ingress,
     knobs::KnobPlan,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     progress::{self, Phase, Watch},
@@ -510,6 +510,7 @@ pub async fn setup_network<P: Simplex>(
     participants: Vec<PublicKeyOf<P>>,
 ) -> Oracle<PublicKeyOf<P>, deterministic::Context> {
     let clogs = clog::armed().then(|| context.child("clogs"));
+    ingress::forget_arrivals();
     channel_cut::attach(&context, &participants);
     let (network, oracle) = SimulatedNetwork::new_with_peers(
         context,
@@ -741,7 +742,10 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
             wedge,
             WedgeChannel::MarshalBroadcast,
         ));
-    broadcast_engine.start((broadcast_sender, broadcast_receiver));
+    broadcast_engine.start((
+        broadcast_sender,
+        ingress::counted(&validator, broadcast_receiver),
+    ));
 
     let finalizations_by_height = immutable::Archive::init(
         storage_io::wrap_context(

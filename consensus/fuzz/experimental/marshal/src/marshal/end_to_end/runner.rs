@@ -2008,7 +2008,6 @@ where
                 &context,
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
-                liveness,
             );
             (state, context.current().epoch(), honest_apps)
         };
@@ -2124,46 +2123,33 @@ pub(super) fn check_ingress<T: std::fmt::Display>(
 }
 
 /// RD-2 at the end of a run ([`check_ingress`]) over `honest`, the honest
-/// nodes still up, with the sample [`congestion::end_sample`] asks for under
-/// `liveness`. A run whose congestion bursts skips it, as [`check_ingress`]
-/// does.
+/// nodes still up, with the sample [`ingress::end_sample`] asks for: one when
+/// the current incarnation of one of them got a block at its broadcast
+/// engine. A run whose congestion bursts skips it, as [`check_ingress`] does.
 pub(super) fn check_ingress_at_end<T: std::fmt::Display>(
     context: &deterministic::Context,
     label: &str,
     honest: &[T],
-    liveness: Liveness,
 ) {
     if !ingress::armed() || congestion::bursts() {
         return;
     }
+    let sample = ingress::end_sample(honest);
     let metrics = context.encode();
     let judged: Vec<String> = honest.iter().map(ToString::to_string).collect();
     #[cfg(test)]
     let (metrics, judged) = seams::plant_ingress(label, metrics, judged);
-    ingress::check_no_dropped(
-        "RD-2",
-        &metrics,
-        congestion::end_sample(liveness),
-        ingress::labelled(label, &judged),
-    );
+    ingress::check_no_dropped("RD-2", &metrics, sample, ingress::labelled(label, &judged));
 }
 
-/// RD-1's check at the end of a coding run whose honest application is
-/// `application`. A faulty application refuses every proposal in the views its
-/// table rejects, and its run checks safety only, so the run can end inside
-/// them before any honest engine decodes a shard. A persistent channel cut or
-/// persistent congestion can keep every shard from every honest engine
-/// ([`channel_cut::may_starve_ingress`], [`congestion::may_starve_ingress`]).
-/// RD-1 needs no sample at the end of either run; every other run keeps its
-/// blind guard.
-fn end_shard_check(application: ApplicationChoice) -> fn(&str) {
-    if application == ApplicationChoice::Faulty
-        || channel_cut::may_starve_ingress()
-        || congestion::may_starve_ingress()
-    {
-        coding_disrupter::check_no_dropped_shards_so_far
-    } else {
-        coding_disrupter::check_no_dropped_shards
+/// RD-1's check at the end of a coding run over `honest`, the honest nodes
+/// whose shard engines are still up: with its blind guard when the current
+/// incarnation of one of them got a shard at its shard engine
+/// ([`ingress::end_sample`]), else without it.
+fn end_shard_check<T: std::fmt::Display>(honest: &[T]) -> fn(&str) {
+    match ingress::end_sample(honest) {
+        Sample::Required => coding_disrupter::check_no_dropped_shards,
+        Sample::Optional => coding_disrupter::check_no_dropped_shards_so_far,
     }
 }
 
@@ -2501,6 +2487,9 @@ pub(crate) mod seams {
         /// The metrics gain a sample of the first judged node that counts one
         /// decoded message dropped at a full ingress mailbox.
         Dropped,
+        /// The metrics lose every sample of the decode counter, as a renamed
+        /// counter would.
+        NoDecodeSample,
     }
 
     /// A fault planted into the next labelled shard check
@@ -2520,6 +2509,7 @@ pub(crate) mod seams {
 
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static EXTENDED: Cell<u64> = const { Cell::new(0) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
         static INGRESS_PLANT: RefCell<Option<IngressPlant>> = const { RefCell::new(None) };
@@ -2645,6 +2635,13 @@ pub(crate) mod seams {
                     "planted_ingress_decode_total{{{label}=\"{node}\",status=\"Dropped\"}} 1\n"
                 ));
             }
+            Some(IngressPlant::NoDecodeSample) => {
+                metrics = metrics
+                    .lines()
+                    .filter(|line| !line.contains("ingress_decode_total"))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+            }
             None => {}
         }
         (metrics, judged)
@@ -2681,10 +2678,17 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses, the crash, RD-2 and shard plants and the
-    /// trace.
+    /// Raises the phase-2 target of every node by `heights` on this thread's
+    /// later runs, up to [`super::MAX_REQUIRED`], so the run ends later.
+    pub(crate) fn extend_phase2(heights: u64) {
+        EXTENDED.set(heights);
+    }
+
+    /// Clears the forced misses, the extension, the crash, RD-2 and shard
+    /// plants and the trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
+        extend_phase2(0);
         CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
         INGRESS_PLANT.with(|planted| *planted.borrow_mut() = None);
         SHARD_PLANT.set(None);
@@ -2707,6 +2711,8 @@ pub(crate) mod seams {
             for watch in watches.iter_mut() {
                 if raised.contains(&watch.node) {
                     watch.target = u64::MAX;
+                } else if EXTENDED.get() > 0 {
+                    watch.target = (watch.target + EXTENDED.get()).min(super::MAX_REQUIRED);
                 }
             }
         });
@@ -2775,13 +2781,31 @@ pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
 }
 
 /// RD-1, as `no_dropped_shards` judges it, and RB-1 over the current metrics of
-/// `context`, which hold `engines` honest shard engines.
-fn check_shard_engines(
+/// `context`, which hold `engines` honest shard engines. `end` holds the nodes
+/// judged at the end of a run, where a shard fault planted at
+/// [`ShardSite::End`] applies; `None` for a check during a run.
+fn check_shard_engines<T: std::fmt::Display>(
     context: &deterministic::Context,
     engines: usize,
     no_dropped_shards: fn(&str),
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "read by the shard plant")
+    )]
+    end: Option<&[T]>,
 ) {
     let metrics = context.encode();
+    #[cfg(test)]
+    let metrics = match end {
+        Some(judged) => seams::plant_shards(
+            "public_key",
+            ShardSite::End,
+            judged.first().map(ToString::to_string),
+            metrics.lines().map(str::to_string).collect(),
+        )
+        .join("\n"),
+        None => metrics,
+    };
     #[cfg_attr(not(test), expect(unused_variables, reason = "read by the test trace"))]
     let lines = check_shard_metrics(&metrics, engines, no_dropped_shards);
     #[cfg(test)]
@@ -3594,15 +3618,16 @@ where
             // holds of its shard engine, frozen first so that no hold reaches that
             // incarnation after its judgment, the others on its metrics, which go
             // with its tasks. A crash can come before the first decode, so RD-1 here
-            // needs no sample; the end check keeps its blind guard where
-            // `end_shard_check` keeps it.
+            // needs no sample; the end check keeps its blind guard when a judged
+            // incarnation got a shard (`end_shard_check`).
             let frozen = held.lock().freeze(idx);
             let log = leader_log.lock().clone();
             check_eviction::<P>(&context, &frozen, &log).await;
-            check_shard_engines(
+            check_shard_engines::<String>(
                 &context,
                 honest,
                 coding_disrupter::check_no_dropped_shards_so_far,
+                None,
             );
             #[cfg(test)]
             storage_io::seams::stray_panic(&context).await;
@@ -3788,13 +3813,18 @@ where
                 eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
             }
             let end = context.current().epoch();
-            let no_dropped_shards = end_shard_check(application_choice);
             // A victim that stays down has no shard engine left.
             let down = down();
+            let up: Vec<PublicKeyOf<P>> = honest_apps
+                .iter()
+                .filter(|(idx, _)| down != Some(*idx))
+                .map(|(idx, _)| participants[*idx].clone())
+                .collect();
             check_shard_engines(
                 &context,
                 honest - usize::from(down.is_some()),
-                no_dropped_shards,
+                end_shard_check(&up),
+                Some(&up),
             );
 
             let log = leader_log.lock().clone();
@@ -3897,7 +3927,10 @@ mod tests {
         strategy::StrategyChoice,
         utils::Partition,
     };
+    use commonware_cryptography::{Signer as _, ed25519};
     use commonware_macros::test_group;
+    use commonware_p2p::{Message, Receiver};
+    use commonware_runtime::IoBuf;
 
     fn smoke_input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput {
         MarshalDisrupterInput {
@@ -5098,29 +5131,78 @@ mod tests {
     #[should_panic(expected = "RD-1 blind")]
     fn shard_checks_need_a_decode_only_at_the_end() {
         deterministic::Runner::default().start(|context| async move {
-            check_shard_engines(
+            check_shard_engines::<String>(
                 &context,
                 0,
                 coding_disrupter::check_no_dropped_shards_so_far,
+                None,
             );
-            check_shard_engines(&context, 0, coding_disrupter::check_no_dropped_shards);
+            check_shard_engines::<String>(
+                &context,
+                0,
+                coding_disrupter::check_no_dropped_shards,
+                None,
+            );
         });
     }
 
-    /// The end-of-run RD-1 check of a faulty application's run passes on
-    /// metrics without a decode sample.
-    #[test]
-    fn a_faulty_application_run_needs_no_shard_at_the_end() {
-        end_shard_check(ApplicationChoice::Faulty)("");
+    /// A shard ingress that got `messages` shards: the receiver of `node`'s
+    /// current incarnation ([`ingress::counted`]), read that often.
+    fn arrive(node: &str, messages: usize) {
+        #[derive(Debug)]
+        struct Shards(
+            commonware_utils::channel::mpsc::UnboundedReceiver<Message<ed25519::PublicKey>>,
+        );
+        impl Receiver for Shards {
+            type Error = std::io::Error;
+            type Name = ed25519::PublicKey;
+            fn capacity(&self) -> std::num::NonZeroUsize {
+                NZUsize!(1)
+            }
+            async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
+                self.0
+                    .recv()
+                    .await
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+        }
+        let node = node.to_string();
+        deterministic::Runner::default().start(|_| async move {
+            let (tx, rx) = commonware_utils::channel::mpsc::unbounded_channel();
+            let mut receiver = ingress::counted(node, Shards(rx));
+            let peer = ed25519::PrivateKey::from_seed(0).public_key();
+            for _ in 0..messages {
+                tx.send((peer.clone(), IoBuf::from(vec![0]))).unwrap();
+                receiver.recv().await.unwrap();
+            }
+        });
     }
 
-    /// Control of the blind guard: the end-of-run RD-1 check of an
-    /// always-accepting run without a fault that starves ingress fails as
-    /// blind on the same metrics.
+    /// The end-of-run RD-1 check passes on metrics without a decode sample
+    /// when no judged node's current incarnation got a shard: none got one,
+    /// only a node it does not judge got one, or the node got one in an
+    /// earlier incarnation.
+    #[test]
+    fn a_run_without_a_judged_shard_needs_no_sample_at_the_end() {
+        ingress::forget_arrivals();
+        end_shard_check(&["a"])("");
+        arrive("a", 0);
+        arrive("b", 2);
+        end_shard_check(&["a"])("");
+        arrive("b", 0);
+        end_shard_check(&["a", "b"])("");
+        ingress::forget_arrivals();
+    }
+
+    /// Control of the blind guard: the end-of-run RD-1 check fails as blind on
+    /// the same metrics once a judged node's current incarnation got a shard.
     #[test]
     #[should_panic(expected = "RD-1 blind")]
-    fn an_always_accepting_run_keeps_the_rd1_blind_guard() {
-        end_shard_check(ApplicationChoice::AlwaysAccept)("");
+    fn a_judged_shard_keeps_the_rd1_blind_guard() {
+        ingress::forget_arrivals();
+        arrive("b", 1);
+        arrive("a", 1);
+        end_shard_check(&["a"])("");
     }
 
     /// The liveness check of a coding crash run covers the restarted node.

@@ -149,11 +149,14 @@ impl fmt::Display for Report {
 /// change only the simulated network's transport, which drops what a full
 /// backlog cannot queue and, when the limits lift, delivers what they held
 /// to the same receivers; a channel cut only drops messages; the crashed
-/// node is checked before its abort. Only the end of a checked run needs a
-/// decoded message (`congestion::end_sample`, `channel_cut::end_sample`). A
-/// run whose congestion bursts ([`clog::with_burst_release`]) hands the
-/// mailbox a clog's whole backlog in one poll, so it checks no RD-2
-/// (`congestion::bursts`).
+/// node is checked before its abort. The end of a run needs a decoded
+/// message only when the current incarnation of a judged node got a block
+/// at its broadcast engine ([`ingress::end_sample`]): a run can end before
+/// one does, as when the leader holds its own blocks, the crash victim
+/// restarts, a lossy link or a cut drops the broadcasts and backfill brings
+/// the blocks. A run whose congestion bursts
+/// ([`clog::with_burst_release`]) hands the mailbox a clog's whole backlog
+/// in one poll, so it checks no RD-2 (`congestion::bursts`).
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -170,13 +173,11 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// RD-1 is checked as in every coding run. The stacked faults keep its
 /// precondition as RD-2's above: the clog layer and each receiver pace what
 /// they release, so a slow spell's or a lifted limit's backlog reaches the
-/// shard mailbox no more than one quota burst per origin at once. Under a
-/// persistent channel cut or persistent congestion that can keep every shard
-/// from every honest node (`channel_cut::may_starve_ingress`,
-/// `congestion::may_starve_ingress`), and under the faulty application, whose
-/// safety-only run can end before an honest leader proposes, RD-1 needs no
-/// decoded shard at the end of the run, and a run whose congestion bursts
-/// checks no RD-1.
+/// shard mailbox no more than one quota burst per origin at once. As RD-2
+/// above, RD-1 needs a decoded shard at the end of the run only when the
+/// current incarnation of a judged node got a shard at its shard engine
+/// ([`ingress::end_sample`]), and a run whose congestion bursts checks no
+/// RD-1.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
@@ -377,7 +378,10 @@ pub(crate) mod tests {
     use crate::marshal::end_to_end::{
         HeightOffset,
         input::LAST_VALIDATOR,
-        runner::{MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, seams},
+        runner::{
+            MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, ShardSite,
+            seams::{self, ShardPlant},
+        },
     };
     use commonware_consensus::{
         Handoff,
@@ -1324,25 +1328,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// The input `12 01` of the standard compound target, read as the target
-    /// reads it, draws a persistent cut that contains the certificates: the
-    /// run checks safety only, and RD-2 needs no sample at its end.
+    /// Regression input: the input `12 01` of the standard compound target,
+    /// read as the target reads it, draws a persistent cut that contains the
+    /// certificates, so the run checks safety only and ends without a panic.
     #[test]
-    fn a_compound_input_with_a_persistent_certificate_cut_needs_no_end_sample() {
+    fn a_compound_input_with_a_persistent_certificate_cut_passes() {
         use arbitrary::{Arbitrary as _, Unstructured};
-        let input = Unstructured::new(&[0x12, 0x01]);
-        let framed = crate::marshal::FramedCompoundDisrupter::arbitrary_take_rest(input)
-            .expect("every input decodes");
-        let (_, _, budget, _, cut) = prepare(framed.into_inner());
+        let decoded = || {
+            let input = Unstructured::new(&[0x12, 0x01]);
+            crate::marshal::FramedCompoundDisrupter::arbitrary_take_rest(input)
+                .expect("every input decodes")
+                .into_inner()
+        };
+        let (_, _, budget, _, cut) = prepare(decoded());
         assert!(cut.is_persistent(), "{cut}");
         assert!(cut.channels.contains(Channel::Recovered), "{cut}");
         assert_eq!(budget.phase(), Phase::SafetyOnly);
-        let _armed = channel_cut::arm(cut);
-        assert!(channel_cut::may_starve_ingress(), "{cut}");
-        assert_eq!(
-            channel_cut::end_sample(Liveness::Checked),
-            ingress::Sample::Optional
-        );
+        let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(decoded());
     }
 
     /// Runs with a channel cut and no other fault end without a panic: on
@@ -1437,6 +1439,213 @@ pub(crate) mod tests {
         assert_eq!(envelope.inner.application, ApplicationChoice::Faulty);
         assert_eq!(envelope.inner.term_length, TermLength::ONE);
         let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(envelope);
+    }
+
+    /// A coding compound input whose run checks safety only (aggressive
+    /// timers) under a temporary cut of the outbound broadcast of every
+    /// honest node: the run can end before a shard reaches an honest shard
+    /// engine.
+    const CODING_CUT: [u8; 30] = [
+        0x79, 0x51, 0x04, 0x00, 0x01, 0xef, 0x80, 0xdd, 0xb4, 0x83, 0x01, 0x66, 0xad, 0xfe, 0xf3,
+        0xd6, 0xe6, 0xe6, 0xb4, 0x83, 0x01, 0x66, 0x48, 0xcc, 0xf3, 0xd6, 0xdd, 0xb4, 0x83, 0x01,
+    ];
+
+    /// A longer coding compound input of the same kind as [`CODING_CUT`],
+    /// whose cut also takes the certificates and the certificate backfill,
+    /// under temporary congestion of every node.
+    const CODING_CUT_LONG: [u8; 144] = [
+        0x79, 0x51, 0x04, 0x00, 0x01, 0xef, 0x80, 0x25, 0x30, 0x3b, 0x46, 0x51, 0x5c, 0x67, 0x72,
+        0x7d, 0x88, 0x93, 0x9e, 0xa9, 0x4c, 0x42, 0xb7, 0x59, 0x2e, 0xd4, 0x48, 0xcc, 0x5d, 0x34,
+        0x1b, 0xb5, 0x6b, 0xe9, 0xb7, 0x76, 0xd5, 0x58, 0x7e, 0xab, 0xb8, 0x4e, 0xdb, 0xfe, 0x43,
+        0xa2, 0xca, 0xe0, 0x54, 0x49, 0x10, 0x0f, 0x04, 0xe4, 0x16, 0x6f, 0xc2, 0x70, 0x47, 0xf6,
+        0x71, 0x74, 0x38, 0x35, 0x04, 0x45, 0xe9, 0x4b, 0x9c, 0x7b, 0xa0, 0x4c, 0x1f, 0x90, 0xad,
+        0x3e, 0x2b, 0xf5, 0xe1, 0xe2, 0xb6, 0xe7, 0xdb, 0x29, 0x3b, 0x82, 0x5f, 0x32, 0x77, 0xed,
+        0x42, 0x5d, 0xcb, 0x6d, 0x9e, 0x77, 0x23, 0xa9, 0xa5, 0x70, 0x3a, 0x6a, 0xe8, 0x7a, 0xdd,
+        0xb4, 0x83, 0x01, 0x66, 0x28, 0xad, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6,
+        0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6,
+        0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xe6, 0xf3, 0xd6,
+    ];
+
+    /// A standard compound input whose checked crash run can reach its
+    /// targets before an honest node's current incarnation gets a broadcast
+    /// block: the leader holds its own blocks, the crash victim restarts and
+    /// the degraded victim's copies are lost, so backfill brings the blocks.
+    const STANDARD_CRASH: [u8; 122] = [
+        0xf8, 0xb7, 0x01, 0x08, 0x01, 0x08, 0x99, 0x56, 0x03, 0x0e, 0x19, 0x24, 0x2f, 0x3a, 0x45,
+        0x50, 0x5b, 0x66, 0x71, 0x7c, 0x87, 0x92, 0x9d, 0xa8, 0xb6, 0x73, 0x45, 0x73, 0x58, 0x25,
+        0x47, 0x3c, 0x4c, 0xec, 0x42, 0x9b, 0xc8, 0xd5, 0xff, 0xfe, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x9a, 0xce, 0x4c, 0x74, 0xb8, 0xf7, 0x2a, 0x28, 0xe3, 0xd6, 0x6e, 0x6f,
+        0x64, 0x65, 0x53, 0x68, 0x32, 0x56, 0x2b, 0xcd, 0xf8, 0xf5, 0x56, 0x4c, 0x5f, 0x72, 0x65,
+        0x71, 0x75, 0x65, 0x73, 0x74, 0x73, 0x66, 0x69, 0x6e, 0x61, 0x6c, 0x72, 0x26, 0xd3, 0xe7,
+        0xf1, 0xdb, 0x9b, 0x72, 0x48, 0xbc, 0xd7, 0x36, 0xd9, 0x42, 0xaa, 0xef, 0x6b, 0x35, 0x72,
+        0x26, 0xd3, 0xd9, 0x42, 0xaa, 0xef, 0x6b, 0x35, 0x72, 0x26, 0xd3, 0xef, 0x6b, 0x35, 0x72,
+        0x26, 0xd3,
+    ];
+
+    /// A longer standard compound input of the same kind as
+    /// [`STANDARD_CRASH`].
+    const STANDARD_CRASH_LONG: [u8; 192] = [
+        0xf8, 0xb7, 0x01, 0x08, 0x01, 0x08, 0x99, 0x56, 0x03, 0x0e, 0x19, 0x24, 0x2f, 0x3a, 0x45,
+        0x50, 0x5b, 0x66, 0x71, 0x7c, 0x87, 0x92, 0x9d, 0xa8, 0xb6, 0x73, 0x45, 0x73, 0x58, 0x25,
+        0x47, 0x3c, 0x4c, 0xec, 0x42, 0x9b, 0xc8, 0xd5, 0xff, 0xfe, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x9a, 0xce, 0x4c, 0x74, 0xb8, 0xf7, 0x2a, 0x28, 0xe3, 0xd6, 0x6e, 0x6f,
+        0x64, 0x65, 0x5f, 0x76, 0x61, 0x6c, 0x69, 0x64, 0x61, 0x74, 0x6f, 0x72, 0x5f, 0x65, 0x6e,
+        0x67, 0x69, 0x6e, 0x65, 0x5f, 0x72, 0x65, 0x73, 0x6f, 0x6c, 0x76, 0x65, 0x72, 0x5f, 0x72,
+        0x65, 0x73, 0x6f, 0x6c, 0x76, 0x65, 0x72, 0x5f, 0x66, 0x65, 0x74, 0x63, 0x68, 0x65, 0x72,
+        0x5f, 0x72, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x73, 0x66, 0x69, 0x6e, 0x61, 0x6c, 0x69,
+        0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x6c, 0x61, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x71,
+        0x25, 0xff, 0x12, 0x4e, 0xb1, 0x37, 0x32, 0xbf, 0xce, 0xac, 0xde, 0x78, 0xd4, 0x64, 0x44,
+        0x18, 0x53, 0x24, 0xce, 0x92, 0xb2, 0x2b, 0xd1, 0x68, 0x32, 0x56, 0x2b, 0xcd, 0xf8, 0xf5,
+        0x56, 0x4c, 0x98, 0x97, 0xac, 0x38, 0xee, 0x99, 0x42, 0xe7, 0xf1, 0xdb, 0x9b, 0x72, 0x48,
+        0xbc, 0xd7, 0x36, 0xd9, 0x42, 0xaa, 0xef, 0x6b, 0x35, 0x72, 0x26, 0xd3,
+    ];
+
+    /// The coding input `data` is a safety-only input (aggressive timers)
+    /// under a temporary cut of the outbound broadcast of every honest node.
+    fn assert_coding_cut(data: &[u8]) {
+        let (_, _, _, settings, cut) = prepare(decode(data));
+        assert!(
+            matches!(settings.hetero.mode(), HeteroMode::Aggressive),
+            "{settings:?}"
+        );
+        assert!(cut.is_temporary(), "{cut}");
+        assert!(cut.channels.contains(Channel::BlockRelay), "{cut}");
+        assert_eq!(cut.direction, Direction::Outbound, "{cut}");
+        assert_eq!(cut.scope, Scope::All, "{cut}");
+    }
+
+    /// The standard input `data` is a checked crash input with a degraded
+    /// victim, an always-accepting application and no channel cut.
+    fn assert_standard_crash(data: &[u8]) {
+        let envelope = decode(data);
+        assert_eq!(envelope.inner.application, ApplicationChoice::AlwaysAccept);
+        assert!(envelope.inner.degraded_network);
+        let (_, crash, _, settings, cut) = prepare(envelope);
+        assert!(crash.is_some());
+        assert_eq!(cut, ChannelCutPlan::OFF);
+        assert!(settings.hetero.is_homogeneous(), "{settings:?}");
+    }
+
+    /// The panic message of `f`, which must panic.
+    fn panic_of(f: impl FnOnce() + panic::UnwindSafe) -> String {
+        let payload = panic::catch_unwind(f).expect_err("the run must fail");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Regression input: the coding compound run of [`CODING_CUT`] can end
+    /// before a shard reaches an honest shard engine, so RD-1 needs no
+    /// decode sample at its end.
+    #[test]
+    fn a_safety_only_coding_run_under_an_all_node_cut_passes_rd1() {
+        assert_coding_cut(&CODING_CUT);
+        let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(decode(&CODING_CUT));
+    }
+
+    /// Regression input: the coding compound run of [`CODING_CUT_LONG`], as
+    /// [`CODING_CUT`]'s.
+    #[test]
+    fn a_longer_safety_only_coding_run_under_an_all_node_cut_passes_rd1() {
+        assert_coding_cut(&CODING_CUT_LONG);
+        let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(decode(&CODING_CUT_LONG));
+    }
+
+    /// Regression input: the standard compound run of [`STANDARD_CRASH`] can
+    /// reach its targets before a judged node's current incarnation gets a
+    /// broadcast block, so RD-2 needs no decode sample at its end.
+    #[test]
+    fn a_checked_crash_run_without_a_judged_broadcast_passes_rd2() {
+        assert_standard_crash(&STANDARD_CRASH);
+        let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH));
+    }
+
+    /// Regression input: the standard compound run of
+    /// [`STANDARD_CRASH_LONG`], as [`STANDARD_CRASH`]'s.
+    #[test]
+    fn a_longer_checked_crash_run_without_a_judged_broadcast_passes_rd2() {
+        assert_standard_crash(&STANDARD_CRASH_LONG);
+        let _ =
+            fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH_LONG));
+    }
+
+    /// Control of the drop checks: a `Dropped` sample planted at the end of
+    /// the regression runs fails RD-1 on [`CODING_CUT`] and RD-2 on
+    /// [`STANDARD_CRASH`], though neither needs a decode sample.
+    #[test]
+    fn a_dropped_message_fails_the_regression_runs() {
+        let message = panic_of(|| {
+            let _planted = seams::plant_shard_fault(ShardPlant::Dropped, ShardSite::End);
+            let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(decode(&CODING_CUT));
+        });
+        assert!(message.starts_with("RD-1 violated"), "{message}");
+        let message = panic_of(|| {
+            let _planted = seams::plant_ingress_fault(seams::IngressPlant::Dropped);
+            let _ =
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH));
+        });
+        assert!(message.starts_with("RD-2 violated"), "{message}");
+    }
+
+    /// Control of the blind guard: a checked run without a fault, in which
+    /// the honest nodes get blocks and shards, fails as blind once its
+    /// metrics lose the decode counter, as a renamed counter would, on both
+    /// stacks.
+    #[test]
+    fn a_checked_run_without_its_decode_counter_fails_blind() {
+        let message = panic_of(|| {
+            let _planted = seams::plant_shard_fault(ShardPlant::NoDecodeSample, ShardSite::End);
+            let _ = cut_run(ChannelCutPlan::OFF, true);
+        });
+        assert!(message.starts_with("RD-1 blind"), "{message}");
+        let message = panic_of(|| {
+            let _planted = seams::plant_ingress_fault(seams::IngressPlant::NoDecodeSample);
+            let _ = ingress::checked(|| cut_run(ChannelCutPlan::OFF, false));
+        });
+        assert!(message.starts_with("RD-2 blind"), "{message}");
+    }
+
+    /// Control of the blind guard under a cut: a run under a temporary cut
+    /// of the broadcast into every honest node, which heals before the run
+    /// ends so that the honest nodes get blocks and shards, needs a decode
+    /// sample at its end: it fails as blind once its metrics lose the decode
+    /// counter, on both stacks.
+    #[test]
+    fn a_judged_block_after_an_all_node_cut_requires_a_sample() {
+        let plan = cut_of(
+            ChannelCutMode::Temporary,
+            RELAY,
+            Direction::Inbound,
+            Scope::All,
+        );
+        let message = panic_of(|| {
+            let _planted = seams::plant_shard_fault(ShardPlant::NoDecodeSample, ShardSite::End);
+            let _ = cut_run(plan, true);
+        });
+        assert!(message.starts_with("RD-1 blind"), "{message}");
+        let message = panic_of(|| {
+            let _planted = seams::plant_ingress_fault(seams::IngressPlant::NoDecodeSample);
+            let _ = ingress::checked(|| cut_run(plan, false));
+        });
+        assert!(message.starts_with("RD-2 blind"), "{message}");
+    }
+
+    /// Control of the end sample: [`STANDARD_CRASH`] with two more heights
+    /// to reach after GST, so that the honest nodes get broadcast blocks,
+    /// passes RD-2 with its decode sample and fails as blind once its
+    /// metrics lose the decode counter.
+    #[test]
+    fn a_longer_tail_of_the_crash_run_requires_and_gets_a_sample() {
+        seams::extend_phase2(2);
+        let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH));
+        let message = panic_of(|| {
+            let _planted = seams::plant_ingress_fault(seams::IngressPlant::NoDecodeSample);
+            let _ =
+                fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH));
+        });
+        seams::reset();
+        assert!(message.starts_with("RD-2 blind"), "{message}");
     }
 
     /// Control of the blind guard on the standard runner: a checked run under a
@@ -1735,19 +1944,11 @@ pub(crate) mod tests {
 
     /// A run under persistent congestion, zero bandwidth on every node,
     /// checks safety only and ends without a panic on both stacks, RD-1 and
-    /// RD-2 checked with no decoded message needed at the end.
+    /// RD-2 checked as in the targets.
     #[test]
     fn a_persistent_congestion_run_checks_safety_only() {
         use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
         let plan = congestion_plan(CongestionMode::Persistent, CongestionScope::All, 0);
-        {
-            let _armed = congestion::arm(plan);
-            assert!(congestion::may_starve_ingress());
-            assert_eq!(
-                congestion::end_sample(Liveness::Checked),
-                ingress::Sample::Optional
-            );
-        }
         for coding in [false, true] {
             let report = congestion_run(plan, coding);
             assert_eq!(report.congestion, plan, "coding={coding}");
