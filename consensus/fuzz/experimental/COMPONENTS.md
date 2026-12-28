@@ -479,7 +479,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **When to use:** A new simplex target is a `fuzz_target!` that calls `fuzz::<P, M, C>(input)`. The modes:
   - Standard: honest nodes plus a Disrupter.
   - FaultyNet: partitions per view.
-  - TwinsMutator: a twin engine plus a Disrupter twin. A run with four nodes and one fault, single-view terms, no lookahead, a handoff other than `Vote`, a Disrupter that acts only on the fault views it samples (`SmallScope` or `FutureScope`), no withheld block, every honest application certifying and liveness-safe knobs and heterogeneous settings (`should_check_twins_mutator_liveness`) checks post-prefix progress as a campaign does (B18); every other run checks safety only. A Disrupter without a fault bound acts on every view after the prefix and can slow the honest finalizations past the window without stopping them.
+  - TwinsMutator: a twin engine plus a Disrupter twin. A run with four nodes and one fault, a Disrupter that acts only on the fault views it samples (`SmallScope` or `FutureScope`), every honest application certifying and a decision the shared table checks (`should_check_twins_mutator_liveness`, `should_bound_standard_liveness_for`) checks post-prefix progress as a campaign does (B18), under every term length, lookahead and handoff the table admits; every other run checks safety only. A Disrupter without a fault bound acts on every view after the prefix and can slow the honest finalizations past the window without stopping them.
   - TwinsCampaign: both twins are full engines.
   - Byzzfuzz (C5), MalloryContainer (C6), Chaos and ChaosTwins (C7).
   
