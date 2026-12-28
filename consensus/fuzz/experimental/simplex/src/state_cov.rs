@@ -1214,6 +1214,11 @@ simplex_voter_timeouts{leader="d",reason="IgnoredProposal"} 1
             assert!(tokens.contains(&format!("warn_event:batcher:invalid_{kind}")));
             assert!(tokens.contains(&format!("warn_event_view_bucket:batcher:invalid_{kind}:3")));
         }
+
+        // A certificate type the matcher does not name lights `other`.
+        let unknown = warn_event_tokens(&[invalid_certificate("unknown")]);
+        assert!(unknown.contains(&"warn_event:batcher:other".to_string()));
+        assert!(!unknown.iter().any(|token| token.contains("invalid_")));
     }
 
     #[test]

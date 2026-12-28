@@ -513,6 +513,15 @@ pub mod capture {
             self.0.lock().iter().map(|ev| ev.kind).collect()
         }
 
+        /// Whether `node` logged an event of `kind` at `view`.
+        #[cfg(test)]
+        pub(crate) fn has(&self, node: u32, view: u64, kind: EventKind) -> bool {
+            self.0
+                .lock()
+                .iter()
+                .any(|ev| ev.node == node && ev.view == view && ev.kind == kind)
+        }
+
         /// Record an externally-captured event (e.g. from the p2p-boundary
         /// sniffer) into the shared ordered log.
         pub fn record(&self, ev: Event) {

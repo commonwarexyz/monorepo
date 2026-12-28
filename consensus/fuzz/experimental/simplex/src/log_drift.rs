@@ -32,14 +32,17 @@
 //!   answers one of them with the notarization it holds, its payload changed,
 //!   and the other with the notarization unchanged.
 //! - The automaton of engine 1 rejects the proposal of the first view that
-//!   engine 2 leads, and that of engine 2 drops the certification of the first
-//!   view that engine 1 leads. Engine 2 stays in that view until the other two
-//!   engines and `S` finalize it.
+//!   engine 2 leads and drops the verification of the first view that engine 3
+//!   leads, and that of engine 2 drops the certification of the first view that
+//!   engine 1 leads. Engine 2 stays in that view until the other two engines
+//!   and `S` finalize it. Each fault is checked at its own engine and view, so
+//!   each of the voter's four verification and certification failure messages
+//!   is checked on its own.
 //!
 //! Every engine blocks with a [`NoopBlocker`], so blocking `S` changes nothing.
 //!
-//! A control run leaves two steps out ([`Omit`]) and checks that the kinds
-//! those steps force are reported missing.
+//! A control run leaves two steps out ([`Omit`]) and checks that exactly the
+//! kinds those steps force are reported missing.
 
 use crate::{
     SniffChannel, SniffingReceiver,
@@ -160,16 +163,38 @@ const KINDS: [EventKind; 27] = [
     EventKind::EnterView,
 ];
 
-/// The state-coverage tokens of the batcher's invalid-certificate warning, one
-/// per certificate type.
-const INVALID_CERTIFICATE_TOKENS: [&str; 3] = [
-    "warn_event:batcher:invalid_notarization",
-    "warn_event:batcher:invalid_nullification",
-    "warn_event:batcher:invalid_finalization",
+/// The state-coverage keys (`actor:kind`) of the batcher's invalid-certificate
+/// warning, one per certificate type.
+const INVALID_CERTIFICATE_WARNINGS: [&str; 3] = [
+    "batcher:invalid_notarization",
+    "batcher:invalid_nullification",
+    "batcher:invalid_finalization",
 ];
 
-/// The kinds and tokens that have not fired yet.
-fn missing(log: &EventLog, events: &[RecordedEvent]) -> Vec<String> {
+/// The state-coverage keys (`actor:kind`) of the voter's verification and
+/// certification warnings.
+const VOTER_WARNINGS: [&str; 2] = [
+    "voter:proposal_failed_verification",
+    "voter:proposal_failed_certification",
+];
+
+/// The state-coverage tokens of `key` in `family` that did not fire: the event
+/// token, and the prefix of its view bucket when no bucket fired.
+fn unfired(fired: &[String], family: &str, key: &str) -> Vec<String> {
+    let token = format!("{family}:{key}");
+    let bucket = format!("{family}_view_bucket:{key}:");
+    let mut unfired = Vec::new();
+    if !fired.contains(&token) {
+        unfired.push(token);
+    }
+    if !fired.iter().any(|fired| fired.starts_with(&bucket)) {
+        unfired.push(bucket);
+    }
+    unfired
+}
+
+/// The kinds, planted failures and tokens that have not fired yet.
+fn missing(log: &EventLog, events: &[RecordedEvent], plan: &Plan) -> Vec<String> {
     for kind in KINDS {
         match kind {
             EventKind::Propose
@@ -207,32 +232,52 @@ fn missing(log: &EventLog, events: &[RecordedEvent]) -> Vec<String> {
         .filter(|kind| !kinds.contains(kind))
         .map(|kind| format!("{kind:?}"))
         .collect();
+    for (index, view, fault) in plan.faults() {
+        let kind = fault.logged();
+        if !log.has(index as u32, view.get(), kind) {
+            missing.push(format!(
+                "{kind:?} of engine {index} at its {fault:?} in {view}"
+            ));
+        }
+    }
     let warn = state_cov::warn_event_tokens(events);
-    missing.extend(
-        INVALID_CERTIFICATE_TOKENS
-            .into_iter()
-            .filter(|token| !warn.iter().any(|fired| fired == token))
-            .map(String::from),
-    );
+    for key in INVALID_CERTIFICATE_WARNINGS
+        .into_iter()
+        .chain(VOTER_WARNINGS)
+    {
+        missing.extend(unfired(&warn, "warn_event", key));
+    }
     let trace = state_cov::trace_event_tokens(events);
-    missing.extend(
-        state_cov::TRACE_KINDS
-            .into_iter()
-            .map(|(_, kind)| format!("trace_event:{kind}"))
-            .filter(|token| !trace.contains(token)),
-    );
+    for (_, kind) in state_cov::TRACE_KINDS {
+        missing.extend(unfired(&trace, "trace_event", kind));
+    }
     missing
 }
 
-/// What the automaton of one honest engine does wrong, at one view.
+/// What the automaton of one honest engine does wrong, at one view. The voter
+/// logs a different message for each.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
-    /// Answers false to the verification.
+    /// Answers false to the verification (`proposal failed verification`).
     RejectVerify,
-    /// Drops the certification request without an answer.
+    /// Drops the verification request without an answer (`failed to verify
+    /// proposal`).
+    DropVerify,
+    /// Drops the certification request without an answer (`failed to certify
+    /// proposal`).
     DropCertify,
-    /// Answers false to the certification.
+    /// Answers false to the certification (`proposal failed certification`).
     RejectCertify,
+}
+
+impl Fault {
+    /// The happens-before kind of the failure the voter logs.
+    const fn logged(self) -> EventKind {
+        match self {
+            Self::RejectVerify | Self::DropVerify => EventKind::VerifyFailed,
+            Self::DropCertify | Self::RejectCertify => EventKind::CertifyFailed,
+        }
+    }
 }
 
 /// The mock application's automaton, with [`Fault`]s at some views.
@@ -281,6 +326,7 @@ impl Automaton for Planted {
     ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
         match self.fault(context.round) {
             Some(Fault::RejectVerify) => Either::Left(rejected()),
+            Some(Fault::DropVerify) => Either::Left(dropped()),
             _ => Either::Right(self.inner.verify(context, payload)),
         }
     }
@@ -300,8 +346,8 @@ impl CertifiableAutomaton for Planted {
         payload: Self::Digest,
     ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
         match self.fault(round) {
-            Some(Fault::RejectCertify) => Either::Left(Either::Left(rejected())),
-            Some(Fault::DropCertify) => Either::Left(Either::Right(dropped())),
+            Some(Fault::RejectCertify) => Either::Left(rejected()),
+            Some(Fault::DropCertify) => Either::Left(dropped()),
             _ => Either::Right(self.inner.certify(round, payload)),
         }
     }
@@ -331,6 +377,8 @@ struct Plan {
     misled: usize,
     /// The first view engine 2 leads: engine 1 rejects its proposal.
     rejected: View,
+    /// The first view engine 3 leads: engine 1 drops its verification.
+    dropped_verify: View,
     /// The first view engine 1 leads: engine 2 drops its certification.
     dropped: View,
 }
@@ -360,11 +408,13 @@ impl Plan {
             refuser,
             misled,
             rejected: first_led(2, View::new(1)),
+            dropped_verify: first_led(3, View::new(1)),
             dropped: first_led(1, View::new(1)),
         };
         assert!(
             leader(withheld) != Participant::from_usize(SCRIPTED)
                 && plan.rejected < withheld
+                && plan.dropped_verify < withheld
                 && plan.dropped < withheld,
             "the leader schedule does not fit the scenario: {plan:?}"
         );
@@ -376,6 +426,7 @@ impl Plan {
         let mut plants = Vec::new();
         if index == 1 {
             plants.push((self.rejected, Fault::RejectVerify));
+            plants.push((self.dropped_verify, Fault::DropVerify));
         }
         if index == 2 {
             plants.push((self.dropped, Fault::DropCertify));
@@ -384,6 +435,15 @@ impl Plan {
             plants.push((self.withheld, Fault::RejectCertify));
         }
         plants
+    }
+
+    /// Every planted fault, with its honest engine and view.
+    fn faults(&self) -> impl Iterator<Item = (usize, View, Fault)> + '_ {
+        (1..N4F1C3.n as usize).flat_map(move |index| {
+            self.plants(index)
+                .into_iter()
+                .map(move |(view, fault)| (index, view, fault))
+        })
     }
 }
 
@@ -776,7 +836,7 @@ fn run(omit: Omit, log: EventLog, store: TraceStorage, collector: Dispatch) -> V
 
         let deadline = context.current() + DEADLINE;
         loop {
-            let missing = missing(&log, &store.get_all());
+            let missing = missing(&log, &store.get_all(), &plan);
             if missing.is_empty() || context.current() >= deadline {
                 drop((oracle, engines));
                 return missing;
@@ -808,17 +868,17 @@ fn production_logs_reach_every_modelled_kind() {
 #[test]
 fn omitted_steps_leave_their_kinds_missing() {
     // The far-view copies are the only invalid certificates and the
-    // invalid-parent proposal is the only ancestry the voters reject.
-    let missing = capture(Omit {
+    // invalid-parent proposal is the only ancestry the voters reject. Every
+    // other kind still fires, so a control run that stalls fails too.
+    let missing: BTreeSet<String> = capture(Omit {
         far_copies: true,
         invalid_parent: true,
-    });
-    let omitted = std::iter::once(format!("{:?}", EventKind::ProposalInvalid))
-        .chain(INVALID_CERTIFICATE_TOKENS.map(String::from));
-    for kind in omitted {
-        assert!(
-            missing.contains(&kind),
-            "{kind} reported as fired: {missing:?}"
-        );
+    })
+    .into_iter()
+    .collect();
+    let mut omitted = BTreeSet::from([format!("{:?}", EventKind::ProposalInvalid)]);
+    for key in INVALID_CERTIFICATE_WARNINGS {
+        omitted.extend(unfired(&[], "warn_event", key));
     }
+    assert_eq!(missing, omitted);
 }
