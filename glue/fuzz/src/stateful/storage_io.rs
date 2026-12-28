@@ -23,8 +23,10 @@
 //!   storage.
 //! - [`StorageIoMode::Bitflip`]: at the victim's first crash from a drawn step
 //!   on, one bit of a non-final page of one of its closed blobs flips. A
-//!   victim whose voter journal flipped stays down; any other victim restarts,
-//!   and must stop on the flipped page or keep state the checks accept.
+//!   victim whose voter journal flipped stays down, and a read of the journal
+//!   must fail or return the records it held before the flip as its recovery
+//!   may ([`flip_judged`]); any other victim restarts, and must stop on the
+//!   flipped page or keep state the checks accept.
 //! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a
 //!   drawn step on, the first of its opens, reads and scans that its draw at a
 //!   drawn rate hits fails. The victim must stop if one failed; the driver then
@@ -60,7 +62,7 @@
 //! forwards ([`passthrough`]).
 
 use super::{
-    NUM_IDENTITIES, PAGE_SIZE, Scheme,
+    IO_BUFFER_SIZE, NUM_IDENTITIES, PAGE_CACHE_SIZE, PAGE_SIZE, Scheme,
     app::Block,
     backend::Backend,
     invariants::EngineObservations,
@@ -72,16 +74,23 @@ use super::{
     stack::ElectorConfig,
     yielding_sync::{self, YieldingSyncContext},
 };
-use commonware_consensus::simplex::marshal::{
-    ancestry::BlockProvider, core::Mailbox as MarshalMailbox,
+use commonware_codec::Encode as _;
+use commonware_consensus::simplex::{
+    marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
+    types::Artifact,
 };
+use commonware_cryptography::{Digest as DigestTrait, certificate::Verifier as _};
 use commonware_runtime::{
     Blob, BlobVersion, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, Name, ReadOptions,
     Spawner, Storage, Supervisor, WriteOptions,
-    buffer::paged::CHECKSUM_SIZE,
+    buffer::paged::{CHECKSUM_SIZE, CacheRef},
     deterministic, reschedule,
     signal::Signal,
     telemetry::metrics::{Metric, Registered},
+};
+use commonware_storage::journal::{
+    Error as JournalError,
+    segmented::variable::{Config as JournalConfig, Journal, Recovery},
 };
 use commonware_utils::{
     FuzzRng,
@@ -90,6 +99,7 @@ use commonware_utils::{
 use rand::{RngExt as _, TryCryptoRng, TryRng};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fmt,
     future::Future,
     io,
@@ -1208,6 +1218,340 @@ async fn open_released(
     }
 }
 
+/// One record of a voter journal: its section, its offset in the section and
+/// its encoded artifact.
+pub(crate) type JournalRecord = (u64, u64, Vec<u8>);
+
+/// Which truncation of the flipped section [`judge_journal_replay`] accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JournalFlipPolicy {
+    /// The flipped section may replay any prefix of the records it held.
+    AllowFlippedPrefix,
+    /// The flipped section may replay a shorter prefix of the records it held
+    /// only when no later section held a record: recovery may truncate only
+    /// the journal's tail, and damage to an earlier section must fail the
+    /// replay.
+    RejectNonTailTruncation,
+}
+
+/// A replay of a flipped journal that [`judge_journal_replay`] accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JournalReplay {
+    /// Whether no section after the flipped one held a record before the flip.
+    pub(crate) tail: bool,
+    /// The count of records the journal held before the flip.
+    pub(crate) held: usize,
+    /// The count of records the replay returned, or the error that stopped it.
+    pub(crate) kept: Result<usize, String>,
+}
+
+impl fmt::Display for JournalReplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kept {
+            Ok(kept) => write!(f, "kept({kept}/{})", self.held)?,
+            Err(error) => write!(f, "rejected({error})")?,
+        }
+        write!(f, " tail={}", self.tail)
+    }
+}
+
+/// A replay of a flipped journal that [`judge_journal_replay`] rejects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JournalFlipDivergence {
+    /// The record at `section` and `offset` replays after the record at
+    /// `previous`, which does not come before it.
+    OutOfOrder {
+        section: u64,
+        offset: u64,
+        previous: (u64, u64),
+    },
+    /// Section `section` replays records, and it held none.
+    UnheldSection { section: u64 },
+    /// Section `section`, which the flip did not change, replays `replayed`
+    /// records that are not the `held` records it held.
+    ChangedSection {
+        section: u64,
+        replayed: usize,
+        held: usize,
+    },
+    /// The flipped section `section` replays `replayed` records that are not a
+    /// prefix of the `held` records it held.
+    NotAPrefix {
+        section: u64,
+        replayed: usize,
+        held: usize,
+    },
+    /// The flipped section `section`, which a later section follows, replays
+    /// `kept` of the `had` records it held.
+    TruncatedNonTail {
+        section: u64,
+        kept: usize,
+        had: usize,
+    },
+}
+
+impl fmt::Display for JournalFlipDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfOrder {
+                section,
+                offset,
+                previous: (previous_section, previous_offset),
+            } => write!(
+                f,
+                "the record at section {section} offset {offset} replays after section \
+                 {previous_section} offset {previous_offset}"
+            ),
+            Self::UnheldSection { section } => write!(f, "section {section} was not held"),
+            Self::ChangedSection {
+                section,
+                replayed,
+                held,
+            } => write!(
+                f,
+                "unflipped section {section} replays {replayed} records that are not the {held} \
+                 it held"
+            ),
+            Self::NotAPrefix {
+                section,
+                replayed,
+                held,
+            } => write!(
+                f,
+                "flipped section {section} replays {replayed} records that are not a prefix of \
+                 the {held} it held"
+            ),
+            Self::TruncatedNonTail { section, kept, had } => write!(
+                f,
+                "flipped section {section}, which a later section follows, replays {kept} of \
+                 the {had} records it held"
+            ),
+        }
+    }
+}
+
+/// Judges `replay`, the replay of a segmented journal after a flip changed its
+/// section `flipped`, against `held`, the records it replayed before the flip.
+/// A failed replay passes. A replay that returns records passes only as the
+/// journal's recovery may return them: in strictly increasing (section,
+/// offset) order, with no section that held no record, every other section
+/// exactly as held, and the flipped section a prefix of what it held (empty
+/// for a flip in its first page), which `policy` may require to be all of it.
+pub(crate) fn judge_journal_replay<E: fmt::Display>(
+    held: &[JournalRecord],
+    flipped: u64,
+    replay: Result<Vec<JournalRecord>, E>,
+    policy: JournalFlipPolicy,
+) -> Result<JournalReplay, JournalFlipDivergence> {
+    let tail = held.iter().all(|(section, _, _)| *section <= flipped);
+    let after = match replay {
+        Ok(after) => after,
+        Err(error) => {
+            return Ok(JournalReplay {
+                tail,
+                held: held.len(),
+                kept: Err(error.to_string()),
+            });
+        }
+    };
+    if let Some(pair) = after
+        .windows(2)
+        .find(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
+    {
+        return Err(JournalFlipDivergence::OutOfOrder {
+            section: pair[1].0,
+            offset: pair[1].1,
+            previous: (pair[0].0, pair[0].1),
+        });
+    }
+    let (kept, replayed) = (by_section(held), by_section(&after));
+    if let Some(&section) = replayed.keys().find(|section| !kept.contains_key(section)) {
+        return Err(JournalFlipDivergence::UnheldSection { section });
+    }
+    for (&section, records) in &kept {
+        let again = replayed.get(&section).map_or(&[][..], Vec::as_slice);
+        if section != flipped {
+            if records.as_slice() != again {
+                return Err(JournalFlipDivergence::ChangedSection {
+                    section,
+                    replayed: again.len(),
+                    held: records.len(),
+                });
+            }
+        } else if !records.starts_with(again) {
+            return Err(JournalFlipDivergence::NotAPrefix {
+                section,
+                replayed: again.len(),
+                held: records.len(),
+            });
+        } else if policy == JournalFlipPolicy::RejectNonTailTruncation
+            && !tail
+            && again.len() < records.len()
+        {
+            return Err(JournalFlipDivergence::TruncatedNonTail {
+                section,
+                kept: again.len(),
+                had: records.len(),
+            });
+        }
+    }
+    Ok(JournalReplay {
+        tail,
+        held: held.len(),
+        kept: Ok(after.len()),
+    })
+}
+
+/// `records` grouped by section, each group in the order of `records`.
+fn by_section(records: &[JournalRecord]) -> BTreeMap<u64, Vec<&JournalRecord>> {
+    let mut sections: BTreeMap<u64, Vec<&JournalRecord>> = BTreeMap::new();
+    for record in records {
+        sections.entry(record.0).or_default().push(record);
+    }
+    sections
+}
+
+/// Reads the voter journal in `partition` ([`open_journal`]) on a child of
+/// `context` with the attribute `read = read`, and returns every record it
+/// replays, in replay order, or the error that stopped the open or the
+/// replay. The open runs the journal's recovery, as the engine's next start
+/// would.
+///
+/// # Panics
+///
+/// As [`open_journal`].
+pub(crate) async fn read_journal<D: DigestTrait>(
+    context: &deterministic::Context,
+    scheme: &Scheme,
+    partition: &str,
+    read: u64,
+) -> Result<Vec<JournalRecord>, String> {
+    let context = context.child("storage_io").with_attribute("read", read);
+    let mut replay = open_journal::<D>(&context, scheme, partition)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let mut records = Vec::new();
+    while let Some(item) = replay.next().await {
+        let (section, offset, _, artifact) = item.map_err(|error| format!("{error:?}"))?;
+        records.push((section, offset, artifact.encode().to_vec()));
+    }
+    Ok(records)
+}
+
+/// Opens the voter journal in `partition` on a child of `context` as the
+/// engine opens it (`stack::start_simplex`), for proposals that carry payloads
+/// of type `D` and certificates of `scheme`, and returns its recovery or the
+/// error of the open. While the runtime reports one of its blobs as open, it
+/// waits one executor turn and opens it again.
+///
+/// # Panics
+///
+/// Panics when a blob of the journal is still open after [`RELEASE_PASSES`]
+/// executor turns.
+async fn open_journal<D: DigestTrait>(
+    context: &deterministic::Context,
+    scheme: &Scheme,
+    partition: &str,
+) -> Result<Recovery<deterministic::Context, Artifact<Scheme, D>>, JournalError> {
+    let mut passes = 0;
+    loop {
+        let opened = Journal::<_, Artifact<Scheme, D>>::init(
+            context.child("journal"),
+            JournalConfig {
+                partition: partition.to_string(),
+                compression: None,
+                codec_config: scheme.certificate_codec_config(),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: IO_BUFFER_SIZE,
+                replay_buffer: IO_BUFFER_SIZE,
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await;
+        match opened {
+            Err(JournalError::Runtime(Error::BlobAlreadyOpen(..))) => {
+                assert!(
+                    passes < RELEASE_PASSES,
+                    "storage_io: the voter journal {partition} is still open after {passes} \
+                     executor passes: it has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            opened => return opened,
+        }
+    }
+}
+
+/// [`flip_closed_blob`] over `partitions`, which the voter journal `journal`
+/// may be one of, with the journal's replay judged when the flip changed one of
+/// its blobs: `read` replays the journal in a numbered read, before the flip
+/// and after it, and the replay after it must be one the journal's recovery may
+/// return ([`judge_journal_replay`] under
+/// [`JournalFlipPolicy::AllowFlippedPrefix`]).
+///
+/// # Panics
+///
+/// Panics as [`flip_closed_blob`] does, when the journal does not replay before
+/// the flip, and with [`FLIP_DIVERGED`] on a replay after it that the judge
+/// rejects.
+pub(crate) async fn flip_judged<R>(
+    context: &deterministic::Context,
+    partitions: &[String],
+    journal: &str,
+    controller: &StorageFaultController,
+    bit: u8,
+    read: R,
+) -> Option<Flip>
+where
+    R: AsyncFn(u64) -> Result<Vec<JournalRecord>, String>,
+{
+    let held = if partitions.iter().any(|partition| partition == journal) {
+        Some(read(0).await.unwrap_or_else(|error| {
+            panic!(
+                "storage_io: the voter journal {journal} does not replay before the flip: {error}"
+            )
+        }))
+    } else {
+        None
+    };
+    let flip = flip_closed_blob(context, partitions, controller, bit).await?;
+    if flip.partition != journal {
+        return Some(flip);
+    }
+    #[allow(unused_mut, reason = "planted into by tests")]
+    let mut held = held.expect("the journal is one of the partitions");
+    let section = <[u8; 8]>::try_from(flip.name.as_slice())
+        .map(u64::from_be_bytes)
+        .expect("a voter journal blob is named by its section");
+    #[cfg(test)]
+    if seams::take(seams::Plant::FlipLosesUnflippedRecord) {
+        let later = held
+            .iter()
+            .map(|(held_section, _, _)| *held_section)
+            .fold(section, u64::max)
+            + 1;
+        held.push((later, 0, Vec::new()));
+    }
+    let replay = judge_journal_replay(
+        &held,
+        section,
+        read(1).await,
+        JournalFlipPolicy::AllowFlippedPrefix,
+    )
+    .unwrap_or_else(|divergence| {
+        panic!(
+            "{FLIP_DIVERGED}: partition {journal}, section {section}, flipped offset {} mask \
+             {:#04x}: {divergence}",
+            flip.offset, flip.mask,
+        )
+    });
+    note(format!(
+        "flip judged partition={journal} section={section} replay={replay}"
+    ));
+    Some(flip)
+}
+
 /// How long the victim's engine may take to stop after a failure was injected
 /// into it, and how long a replay of a flipped blob is watched.
 pub(crate) const STOP_WINDOW: Duration = Duration::from_secs(1);
@@ -1243,6 +1587,10 @@ pub(crate) const STRAY_PANIC: &str = "STORAGE-IO violated: stray panic";
 /// failure that excuses it.
 pub(crate) const UNEXPECTED_EXIT: &str = "STORAGE-IO violated: unexpected engine exit";
 
+/// The prefix of the failure of a flipped voter journal whose replay is not
+/// one its recovery may return.
+pub(crate) const FLIP_DIVERGED: &str = "STORAGE-IO violated: flip diverged";
+
 /// The storage faults of one run of the database-adapter restart driver, on
 /// one victim identity's partitions:
 ///
@@ -1267,7 +1615,9 @@ pub(crate) const UNEXPECTED_EXIT: &str = "STORAGE-IO violated: unexpected engine
 /// - A bit flip plan flips one bit in a non-final page of one of the victim's
 ///   closed blobs at that crash. A victim whose Simplex voter journal flipped
 ///   stays down for the rest of the run, so a journal that lost votes cannot
-///   make it vote twice. Any other victim restarts, and a panic of any of its
+///   make it vote twice, and the journal's replay after the flip must fail or
+///   return what it held before as its recovery may ([`flip_judged`]). Any
+///   other victim restarts, and a panic of any of its
 ///   tasks is accepted from then to the end of the run
 ///   ([`StorageFaultController::set_replay`]), since a flipped page may be read
 ///   at any time; a victim whose engine stops on such a panic stays down. On a
@@ -1658,10 +2008,18 @@ impl StorageFaults {
         controller.begin_incarnation();
         if flip {
             self.spent = true;
-            self.flipped =
-                flip_closed_blob(context, &self.partitions, &controller, self.plan.bit).await;
-            note(format!("flip node={} {:?}", node.engine, self.flipped));
             let journal = format!("{}-simplex", controller.prefix());
+            let scheme = node.scheme().clone();
+            self.flipped = flip_judged(
+                context,
+                &self.partitions,
+                &journal,
+                &controller,
+                self.plan.bit,
+                async |read| read_journal::<M::Payload>(context, &scheme, &journal, read).await,
+            )
+            .await;
+            note(format!("flip node={} {:?}", node.engine, self.flipped));
             if self
                 .flipped
                 .as_ref()
@@ -1829,6 +2187,11 @@ pub(crate) mod seams {
         /// first poll and panics on a failure, as a failed serve does; no
         /// other victim operation fails ([`fail_resolver`]).
         FailResolver,
+        /// At a flip in the voter journal, the read before the flip holds one
+        /// more record, in a section after every section it held and the
+        /// flipped one, so the replay after the flip lacks a record of a
+        /// section the flip did not change.
+        FlipLosesUnflippedRecord,
     }
 
     /// What the plan of a run did.
@@ -1948,12 +2311,14 @@ pub(crate) mod seams {
 mod tests {
     use super::*;
     use crate::stateful::{
+        Digest, NAMESPACE,
         framing::{ConfigExtension as _, PROBE_TAPE_TAG, TAPE_PAD_TAG},
         input::{
             DatabaseExt, DbSyncExt, ProbeHeaderExt, PruneExt, RestartsExt, RunBaseExt,
             StateSyncExt, TwinsExt,
         },
     };
+    use commonware_consensus::types::{Epoch, Round, View};
     use commonware_runtime::Runner as _;
     use std::collections::BTreeSet;
 
@@ -2805,5 +3170,288 @@ mod tests {
             assert!(current().is_some_and(|c| Arc::ptr_eq(&c, &outer)));
         }
         assert!(current().is_none());
+    }
+
+    /// Both policies of the journal replay judge.
+    const POLICIES: [JournalFlipPolicy; 2] = [
+        JournalFlipPolicy::AllowFlippedPrefix,
+        JournalFlipPolicy::RejectNonTailTruncation,
+    ];
+
+    fn record(section: u64, offset: u64) -> JournalRecord {
+        (section, offset, vec![section as u8, offset as u8])
+    }
+
+    /// A journal of three sections: three records, two, and one.
+    fn held() -> Vec<JournalRecord> {
+        [(0, 0), (0, 8), (0, 16), (1, 0), (1, 8), (2, 0)]
+            .into_iter()
+            .map(|(section, offset)| record(section, offset))
+            .collect()
+    }
+
+    /// The records of [`held`] at `indices`.
+    fn held_at(indices: &[usize]) -> Vec<JournalRecord> {
+        let held = held();
+        indices.iter().map(|&i| held[i].clone()).collect()
+    }
+
+    fn judge(
+        flipped: u64,
+        after: Vec<JournalRecord>,
+        policy: JournalFlipPolicy,
+    ) -> Result<JournalReplay, JournalFlipDivergence> {
+        judge_journal_replay(&held(), flipped, Ok::<_, String>(after), policy)
+    }
+
+    fn kept(kept: usize, tail: bool) -> Result<JournalReplay, JournalFlipDivergence> {
+        Ok(JournalReplay {
+            tail,
+            held: 6,
+            kept: Ok(kept),
+        })
+    }
+
+    #[test]
+    fn a_whole_or_a_failed_replay_passes_under_both_policies() {
+        for policy in POLICIES {
+            for flipped in 0..=2 {
+                let tail = flipped == 2;
+                assert_eq!(judge(flipped, held(), policy), kept(6, tail), "{policy:?}");
+                let failed = judge_journal_replay(&held(), flipped, Err("checksum"), policy);
+                assert_eq!(
+                    failed,
+                    Ok(JournalReplay {
+                        tail,
+                        held: 6,
+                        kept: Err("checksum".into()),
+                    }),
+                    "{policy:?}"
+                );
+            }
+        }
+        let shown = |flipped, replay: Result<Vec<JournalRecord>, &str>| {
+            judge_journal_replay(
+                &held(),
+                flipped,
+                replay,
+                JournalFlipPolicy::AllowFlippedPrefix,
+            )
+            .unwrap()
+            .to_string()
+        };
+        assert_eq!(shown(0, Ok(held_at(&[3, 4, 5]))), "kept(3/6) tail=false");
+        assert_eq!(shown(2, Err("checksum")), "rejected(checksum) tail=true");
+    }
+
+    #[test]
+    fn an_out_of_order_replay_diverges_under_both_policies() {
+        for policy in POLICIES {
+            assert_eq!(judge(0, held(), policy), kept(6, false));
+            assert_eq!(
+                judge(0, held_at(&[0, 2, 1, 3, 4, 5]), policy),
+                Err(JournalFlipDivergence::OutOfOrder {
+                    section: 0,
+                    offset: 8,
+                    previous: (0, 16),
+                })
+            );
+            assert_eq!(
+                judge(0, held_at(&[3, 0, 4, 5]), policy),
+                Err(JournalFlipDivergence::OutOfOrder {
+                    section: 0,
+                    offset: 0,
+                    previous: (1, 0),
+                })
+            );
+            assert_eq!(
+                judge(0, held_at(&[0, 0, 3, 4, 5]), policy),
+                Err(JournalFlipDivergence::OutOfOrder {
+                    section: 0,
+                    offset: 0,
+                    previous: (0, 0),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_loss_in_an_unflipped_section_diverges_under_both_policies() {
+        for policy in POLICIES {
+            assert_eq!(judge(1, held(), policy), kept(6, false));
+            assert_eq!(
+                judge(1, held_at(&[0, 1, 3, 4, 5]), policy),
+                Err(JournalFlipDivergence::ChangedSection {
+                    section: 0,
+                    replayed: 2,
+                    held: 3,
+                })
+            );
+            assert_eq!(
+                judge(1, held_at(&[0, 1, 2, 3, 4]), policy),
+                Err(JournalFlipDivergence::ChangedSection {
+                    section: 2,
+                    replayed: 0,
+                    held: 1,
+                })
+            );
+            let mut changed = held();
+            changed[5].2 = vec![9];
+            assert_eq!(
+                judge(1, changed, policy),
+                Err(JournalFlipDivergence::ChangedSection {
+                    section: 2,
+                    replayed: 1,
+                    held: 1,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_gap_inside_the_flipped_section_diverges_under_both_policies() {
+        for policy in POLICIES {
+            assert_eq!(judge(0, held(), policy), kept(6, false));
+            assert_eq!(
+                judge(0, held_at(&[0, 2, 3, 4, 5]), policy),
+                Err(JournalFlipDivergence::NotAPrefix {
+                    section: 0,
+                    replayed: 2,
+                    held: 3,
+                })
+            );
+            let mut changed = held_at(&[0, 1, 3, 4, 5]);
+            changed[1].2 = vec![9];
+            assert_eq!(
+                judge(0, changed, policy),
+                Err(JournalFlipDivergence::NotAPrefix {
+                    section: 0,
+                    replayed: 2,
+                    held: 3,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_section_that_held_no_record_diverges_under_both_policies() {
+        for policy in POLICIES {
+            assert_eq!(judge(2, held(), policy), kept(6, true));
+            let mut after = held();
+            after.push(record(3, 0));
+            assert_eq!(
+                judge(2, after, policy),
+                Err(JournalFlipDivergence::UnheldSection { section: 3 })
+            );
+        }
+    }
+
+    /// A flipped section that a later section follows, truncated to a prefix
+    /// of what it held (to nothing for a flip in its first page), passes only
+    /// under [`JournalFlipPolicy::AllowFlippedPrefix`]; the last section may
+    /// replay a prefix under both.
+    #[test]
+    fn a_truncated_section_before_the_tail_diverges_only_when_non_tail_truncation_is_rejected() {
+        let allow = JournalFlipPolicy::AllowFlippedPrefix;
+        let reject = JournalFlipPolicy::RejectNonTailTruncation;
+        for (flipped, after, kept_in_section, had) in [
+            (0, held_at(&[0, 3, 4, 5]), 1, 3),
+            (0, held_at(&[3, 4, 5]), 0, 3),
+            (1, held_at(&[0, 1, 2, 5]), 0, 2),
+        ] {
+            assert_eq!(judge(flipped, held(), reject), kept(6, false));
+            assert_eq!(
+                judge(flipped, after.clone(), allow),
+                kept(after.len(), false)
+            );
+            assert_eq!(
+                judge(flipped, after, reject),
+                Err(JournalFlipDivergence::TruncatedNonTail {
+                    section: flipped,
+                    kept: kept_in_section,
+                    had,
+                })
+            );
+        }
+        for policy in POLICIES {
+            assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4]), policy), kept(5, true));
+        }
+    }
+
+    /// The voter journal partition of the synthetic journal tests.
+    const JOURNAL: &str = "engine-2-simplex";
+
+    /// The certification records the synthetic voter journal holds in each
+    /// of its two sections: about six bytes each, so they fill more than two
+    /// pages.
+    const JOURNAL_RECORDS: u64 = 512;
+
+    /// Writes [`JOURNAL_RECORDS`] certification records into each of sections
+    /// 0 and 1 of the voter journal [`JOURNAL`], opened as the engine opens
+    /// it, and syncs them.
+    async fn write_journal(context: &deterministic::Context, scheme: &Scheme) {
+        let writer = context.child("writer");
+        let mut recovery = open_journal::<Digest>(&writer, scheme, JOURNAL)
+            .await
+            .expect("a new journal opens");
+        while recovery.next().await.is_some() {}
+        let mut journal = recovery.finish().expect("a new journal replays nothing");
+        for section in 0..2 {
+            for view in 0..JOURNAL_RECORDS {
+                let round = Round::new(Epoch::zero(), View::new(section * JOURNAL_RECORDS + view));
+                journal = journal
+                    .append(section, &Artifact::Certification(round, true))
+                    .await
+                    .expect("the append succeeds")
+                    .0;
+            }
+        }
+        journal.sync_all().await.expect("the sync succeeds");
+    }
+
+    /// Writes the synthetic voter journal and flips one bit of it with the
+    /// replay judged ([`flip_judged`]), reading it with the engine's reader;
+    /// returns the flip.
+    fn flip_synthetic_journal() -> Option<Flip> {
+        deterministic::Runner::default().start(|mut context| async move {
+            let scheme = commonware_consensus::simplex::mocks::scheme::fixture_with::<
+                false,
+                true,
+                true,
+                _,
+            >(&mut context, NAMESPACE, NUM_IDENTITIES)
+            .schemes
+            .remove(2);
+            write_journal(&context, &scheme).await;
+            let controller = controller(&[3; 16]);
+            flip_judged(
+                &context,
+                &[JOURNAL.to_string()],
+                JOURNAL,
+                &controller,
+                0,
+                async |read| read_journal::<Digest>(&context, &scheme, JOURNAL, read).await,
+            )
+            .await
+        })
+    }
+
+    /// A flip in a non-final page of a synthetic voter journal of two
+    /// sections, read with the engine's reader: the replay after it is one
+    /// the journal's recovery may return, and the judged flip passes.
+    #[test]
+    fn a_flipped_voter_journal_replays_what_its_recovery_may_return() {
+        let flip = flip_synthetic_journal().expect("each section has more than one page");
+        assert_eq!(flip.partition, JOURNAL);
+    }
+
+    /// The control of the judged flip: when the read before the flip holds a
+    /// record of a section the flip did not change, which the replay after it
+    /// lacks, the flip fails with [`FLIP_DIVERGED`].
+    #[test]
+    fn a_lost_record_of_an_unflipped_journal_section_fails_the_flip() {
+        let _planted = seams::plant(seams::Plant::FlipLosesUnflippedRecord);
+        let message = runner::failure(flip_synthetic_journal);
+        assert!(message.starts_with(FLIP_DIVERGED), "{message}");
     }
 }

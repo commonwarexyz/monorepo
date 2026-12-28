@@ -523,6 +523,11 @@ where
         }
     }
 
+    /// The engine's signing scheme.
+    pub(super) const fn scheme(&self) -> &Scheme {
+        &self.scheme
+    }
+
     /// Whether this engine's task has ended: stopped ([`Self::stop`]), or
     /// returned after one of the actors that own its storage ended. Polls the
     /// task once and never waits.

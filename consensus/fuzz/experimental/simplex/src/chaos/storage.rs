@@ -20,9 +20,12 @@
 //!   victim then restarts without faults.
 //! - A bit flip plan flips one bit in a non-final page of one of the victim's
 //!   closed journal blobs at its first crash from the trigger step on. A read
-//!   of the journal must then fail or replay only records it held before the
-//!   flip. The victim stays down for the rest of the episode, and the terminal
-//!   liveness gate judges the other validators.
+//!   of the journal must then fail or replay the records it held before the
+//!   flip as its recovery may: in order, the flipped section a prefix of what
+//!   it held, and every other section unchanged ([`judge_journal_replay`]
+//!   under [`JournalFlipPolicy::AllowFlippedPrefix`]). The victim stays down
+//!   for the rest of the episode, and the terminal liveness gate judges the
+//!   other validators.
 //!
 //! The victim's crash at a Kill or Reload and its restart begin a new
 //! incarnation of the controller
@@ -56,7 +59,8 @@ use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, JournalRecord, PublicKeyOf,
     simplex::Simplex,
     storage_io::{
-        self, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan, flip_closed_blob,
+        self, JournalFlipPolicy, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan,
+        flip_closed_blob, judge_journal_replay,
     },
     try_journaled_votes,
 };
@@ -65,7 +69,7 @@ use commonware_p2p::simulated::Oracle;
 #[cfg(test)]
 use commonware_runtime::Spawner as _;
 use commonware_runtime::{Clock, Supervisor, deterministic};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// How long the victim's engine may take to return after a failure was
 /// injected into it.
@@ -100,10 +104,10 @@ pub(super) const LIVE_FAILURE_SWALLOWED: &str =
 pub(super) const RESTART_FAILURE_SWALLOWED: &str =
     "storage_io: an injected restart failure did not stop the victim";
 
-/// The prefix of the failure of a flipped journal that replayed a changed or
-/// new record.
+/// The prefix of the failure of a flipped journal whose replay is not one its
+/// recovery may return.
 pub(super) const FLIP_DIVERGED: &str =
-    "storage_io: a flipped closed blob replayed a record the journal did not hold";
+    "storage_io: a flipped closed blob replayed records its recovery may not return";
 
 /// The prefix of the failure of a panic the controller's hook did not let
 /// unwind.
@@ -508,8 +512,10 @@ impl StorageFaults {
 
     /// Flips one bit of a non-final page of one of the crashed victim `mv`'s
     /// closed journal blobs and judges the journal's replay against the read
-    /// before the flip. Returns whether a blob was flipped; the victim then
-    /// stays down.
+    /// before the flip ([`judge_journal_replay`]). The decision log records
+    /// the replay's outcome: whether it failed or how many of the records
+    /// held it kept, and whether the flipped section was the journal's last.
+    /// Returns whether a blob was flipped; the victim then stays down.
     async fn flip<P: Simplex>(
         &mut self,
         mv: &mut ChaosValidator<P>,
@@ -533,32 +539,43 @@ impl StorageFaults {
             note(format!("storage_io flip node={} none", mv.idx()));
             return false;
         };
-        // Each replayed record takes its match out, so a replay that repeats a
-        // record diverges too.
-        let mut held: BTreeSet<_> = before.iter().collect();
+        let section = flip
+            .journal_section()
+            .expect("a voter journal blob is named by its section");
+        #[allow(unused_mut, reason = "planted into by tests")]
+        let mut held = before;
         #[cfg(test)]
         if seams::take(|plant| plant == seams::Plant::FlipAddsRecord).is_some() {
             held.clear();
         }
-        let outcome = match read_journal(context, mv, 1).await {
-            Err(error) => format!("rejected({error})"),
-            Ok(after) => {
-                if let Some((section, offset, _)) = after.iter().find(|record| !held.remove(record))
-                {
-                    panic!(
-                        "{FLIP_DIVERGED}: validator {}, blob {:02x?}, flipped offset {} mask \
-                         {:#04x}: record at section {section} offset {offset}",
-                        mv.idx(),
-                        flip.name,
-                        flip.offset,
-                        flip.mask,
-                    );
-                }
-                format!("kept({}/{})", after.len(), before.len())
-            }
-        };
+        #[cfg(test)]
+        if seams::take(|plant| plant == seams::Plant::FlipLosesUnflippedRecord).is_some() {
+            let later = held
+                .iter()
+                .map(|(held_section, _, _)| *held_section)
+                .fold(section, u64::max)
+                + 1;
+            held.push((later, 0, Vec::new()));
+        }
+        let replay = judge_journal_replay(
+            &held,
+            section,
+            read_journal(context, mv, 1).await,
+            JournalFlipPolicy::AllowFlippedPrefix,
+        )
+        .unwrap_or_else(|divergence| {
+            panic!(
+                "{FLIP_DIVERGED}: validator {}, blob {:02x?}, flipped offset {} mask {:#04x}: \
+                 {divergence}",
+                mv.idx(),
+                flip.name,
+                flip.offset,
+                flip.mask,
+            )
+        });
         note(format!(
-            "storage_io flip node={} blob={:02x?} offset={} mask={:#04x} replay={outcome}",
+            "storage_io flip node={} blob={:02x?} section={section} offset={} mask={:#04x} \
+             replay={replay}",
             mv.idx(),
             flip.name,
             flip.offset,
