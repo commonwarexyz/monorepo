@@ -11,6 +11,7 @@ Fuzz targets for the `commonware-p2p` crate, built with `cargo-fuzz`.
 | `lookup_hosts` | `lookup` with one simulated machine per peer and a fault plan. |
 | `discovery_hosts` | `discovery` with one simulated machine per peer and a fault plan. |
 | `mux` | The subchannel multiplexer (`utils::mux`) of two peers over an in-memory wire. |
+| `transport_boundary` | `lookup` with one simulated machine per peer, small buffers, a Byzantine peer, blocks and a fault plan. |
 
 ## Simulated target
 
@@ -115,6 +116,54 @@ Two checks judge each run:
   registered, so the peers close the links under rotated keys and connect again under the keys
   of the rounds. That round sends its first probe after one probe interval, when those links
   are closed.
+
+## Transport boundary target
+
+The harness is `src/transport_boundary.rs`. Four or five peers run `lookup`, each on its own host
+of the deterministic runtime. The middle peer (`peers / 2`) is Byzantine: its network runs the
+honest code, but it sends invalid application payloads and opens raw connections that write random
+bytes to an honest listener without a handshake. An honest peer's application blocks the sender of
+an invalid payload. `lookup` has no option to keep a blocked peer connected: a block closes every
+connection with the peer and refuses it until the block ends, which is after the run. Each peer
+registers one peer set in which it dials the peers numbered below it and accepts those above it,
+so a block stops both the Byzantine peer's dials to the honest peers below it and the dials of the
+honest peers above it.
+
+Each run picks the number of peers, the actors' mailbox size (32, 4 or 1), the send window and
+read buffer of every socket (64 KiB, 4 KiB or 256 B), and optionally one peer whose channel quota
+is 2 messages per second instead of 16. These settings follow the runtime seed at the start of the
+input. The operations send payloads, read one message at every peer that expects one, send bursts
+of up to 32 payloads past the sender's quota (waiting at the retry time its sender returns, or
+skipping the send), pause a peer's application, send invalid payloads from the Byzantine peer,
+make an honest peer block the Byzantine peer, and write random bytes to an honest listener. The
+last bytes of the input give the fault plan of the host targets; a restart keeps the machine's
+port. The empty input runs one send among four peers with no fault. After the last operation, one
+heal lifts every fault, restarts every machine that is down and ends every pause. A run that is
+still executing after twice the longest time its steps can take panics with `runtime timeout`.
+
+Six checks judge each run:
+
+- `INTEGRITY`: as in the host targets, every received message was accepted for its receiver by its
+  sender, in order for each pair of peers, each at most once. A message may be lost.
+- `BLOCK`: an honest peer's network never reports an honest peer as blocked, and no network reports
+  a peer its application did not ask it to block since its last start. The harness reads the
+  blocked sets after every operation, before every crash and throughout the recovery check.
+- `ISOLATION`: a requested block is reported within 10 seconds. From one second after that,
+  nothing the blocked peer sends reaches the blocker until the blocker restarts. Before it asks
+  for a block, the harness waits up to 30 seconds for the blocker to read a message the blocked
+  peer sends it, which shows a working connection. Right after the grace, the blocked peer sends
+  the blocker one message, which the harness reads for one second after a witnessed block. Each
+  probe round of the recovery check sends one more such message for every block in force. Every
+  block an application asks for, during the operations or the recovery check, goes through these
+  steps.
+- `RATE`: when a sender's check refuses a recipient, the retry time it returns is after the check
+  and at most one refill interval later, and a check at that time admits the recipient.
+- `RECOVERY`: after the heal, every ordered pair of honest peers delivers a fresh message within a
+  bound derived from the configuration: the reconnect bound of `lookup_hosts`, one socket read or
+  write timeout, and one refill interval of the slowest quota for each message the pair's sender
+  accepted before. The time the harness spends carrying out a block during the check extends the
+  bound. While a block is in force, the check runs until that bound ends.
+- `RUNNING`: the channel of a peer whose network runs never closes.
 
 ## Mux target
 

@@ -78,3 +78,10 @@ path = "fuzz_targets/mux.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "transport_boundary"
+path = "fuzz_targets/transport_boundary.rs"
+test = false
+doc = false
+bench = false

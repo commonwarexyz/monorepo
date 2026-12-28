@@ -69,10 +69,10 @@ const PLAN_TAIL_BYTES: usize = 16;
 const PLAN_TAG: u8 = 0xb7;
 
 /// Most fault events in one plan.
-const MAX_FAULTS: usize = 6;
+pub(crate) const MAX_FAULTS: usize = 6;
 
 /// What the controller sleeps after applying a fault, chosen per event.
-const FAULT_DELAYS: [Duration; 6] = [
+pub(crate) const FAULT_DELAYS: [Duration; 6] = [
     Duration::ZERO,
     Duration::from_millis(100),
     Duration::from_secs(1),
@@ -86,7 +86,7 @@ const BANDWIDTH_CAPS: [Option<usize>; 4] =
     [None, Some(2 * 1024), Some(16 * 1024), Some(128 * 1024)];
 
 /// Port of every peer before it moves; a move adds one.
-const BASE_PORT: u16 = 63000;
+pub(crate) const BASE_PORT: u16 = 63000;
 
 /// Index of the first fresh peer set: above every index that setup, or a `RegisterPeers` operation
 /// before the first `RotateKeys`, uses. A tracker accepts only an index above every one it
@@ -99,14 +99,14 @@ const FIRST_FRESH_INDEX: u64 = {
 };
 
 /// Time between two rounds of probes during the reconnect check: short against the bound.
-const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Payload size of a probe.
 const PROBE_BYTES: usize = 16;
 
 /// Connection attempt cycles the reconnect bound allows: two attempts and one to spare
 /// ([HostScheme::reconnect_bound]).
-const RECONNECT_CYCLES: u32 = 3;
+pub(crate) const RECONNECT_CYCLES: u32 = 3;
 
 /// The direction of a link that a [Fault::OneWay] breaks, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,7 +302,11 @@ pub trait HostScheme: NetworkScheme {
 
 /// One connection attempt: the cooldown, the dial jitter of up to half of it, the dial timeout
 /// and the handshake timeout.
-fn cycle(cooldown: Duration, dial_timeout: Duration, handshake_timeout: Duration) -> Duration {
+pub(crate) fn cycle(
+    cooldown: Duration,
+    dial_timeout: Duration,
+    handshake_timeout: Duration,
+) -> Duration {
     cooldown + cooldown / 2 + dial_timeout + handshake_timeout
 }
 
@@ -316,7 +320,7 @@ fn bound_address() -> SocketAddr {
 }
 
 /// Address of a peer on the host at `ip` after `moves` restarts on a new port.
-fn address_after(ip: IpAddr, moves: u16) -> SocketAddr {
+pub(crate) fn address_after(ip: IpAddr, moves: u16) -> SocketAddr {
     SocketAddr::new(ip, BASE_PORT + moves)
 }
 
@@ -475,6 +479,13 @@ pub struct Expected {
     fresh: bool,
 }
 
+impl Expected {
+    /// Whether the message is a probe of a reconnect or recovery check.
+    pub(crate) const fn fresh(&self) -> bool {
+        self.fresh
+    }
+}
+
 /// Why a delivered message breaks the `INTEGRITY` oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Violation {
@@ -601,7 +612,7 @@ pub const fn pair(a: u8, b: u8, peers: usize) -> (usize, usize) {
 }
 
 /// The address of peer `id`'s machine.
-fn host_ip(id: usize) -> IpAddr {
+pub(crate) fn host_ip(id: usize) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, id as u8 + 1, 1))
 }
 
@@ -662,7 +673,7 @@ type Read<N> = (
 
 /// The faults a heal must lift.
 #[derive(Default)]
-struct Faults {
+pub(crate) struct Faults {
     partitions: BTreeSet<(usize, usize)>,
     offline: BTreeSet<usize>,
     /// Directed links that exist apart from the default link.
@@ -685,7 +696,7 @@ impl Faults {
 
     /// Applies `fault` to the network of the machines at `ips`, one per peer. A crash or a
     /// restart changes no link, so the caller applies it.
-    fn apply(&mut self, network: &Oracle, ips: &[IpAddr], fault: Fault) {
+    pub(crate) fn apply(&mut self, network: &Oracle, ips: &[IpAddr], fault: Fault) {
         let peers = ips.len();
         let one = |peer: u8| peer as usize % peers;
         match fault {
@@ -741,7 +752,7 @@ impl Faults {
 
     /// Lifts every fault [Self::apply] made; with `restore_links` false, leaves changed links as
     /// they are.
-    fn lift(&mut self, network: &Oracle, ips: &[IpAddr], restore_links: bool) {
+    pub(crate) fn lift(&mut self, network: &Oracle, ips: &[IpAddr], restore_links: bool) {
         if restore_links {
             for (from, to) in self.links.clone() {
                 self.set_link(network, ips, from, to, Link::ZERO);
