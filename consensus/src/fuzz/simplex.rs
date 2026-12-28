@@ -4,6 +4,8 @@ mod bounds;
 mod connected;
 mod disrupter;
 mod invariants;
+#[cfg(test)]
+mod planted;
 mod schemes;
 mod strategy;
 mod types;
@@ -512,6 +514,8 @@ fn run<P: Simplex>(input: FuzzInput) -> Outcome {
     executor.start(|mut context| async move {
         let (mut oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
+        #[cfg(test)]
+        planted::cut(&mut oracle, &participants, &input).await;
 
         let relay = Arc::new(relay::Relay::<Sha256Digest, _>::new());
         let mut reporters = Vec::new();
@@ -646,7 +650,11 @@ async fn await_finalizers<P: Simplex>(
         _ = context.sleep(pre_gst) => {},
     }
 
-    link_peers(oracle, participants, Action::Update(FAST_LINK), None).await;
+    #[cfg(test)]
+    let link = planted::heal_link();
+    #[cfg(not(test))]
+    let link = FAST_LINK;
+    link_peers(oracle, participants, Action::Update(link), None).await;
 
     let window = post_gst_liveness_window(input.required_containers);
     select! {
@@ -713,6 +721,8 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) -> Outcome {
             input.partition.filter(),
         )
         .await;
+        #[cfg(test)]
+        planted::cut(&mut oracle, participants.as_ref(), &input).await;
 
         let relay = Arc::new(relay::Relay::<Sha256Digest, _>::new());
         let mut reporters = Vec::new();

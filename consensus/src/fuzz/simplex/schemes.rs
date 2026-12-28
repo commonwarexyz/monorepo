@@ -416,6 +416,7 @@ mod tests {
             MIN_PRE_GST_DURATION, MIN_REQUIRED_CONTAINERS, Mode, NAMESPACE, Outcome,
             POST_GST_LIVENESS_WINDOW, Scheme,
             connected::{ConnectedPlan, TERM_LENGTH_BOUNDARIES, connected_input},
+            planted::{self, Stall},
             post_gst_liveness_window, pre_gst_heal_after, run_simulation,
             strategy::StrategyChoice,
         },
@@ -725,6 +726,23 @@ mod tests {
         }
     }
 
+    /// Planted fault: a network cut until GST keeps every correct validator in its first view,
+    /// where it signs at most two votes. Finalizing the required view takes at least two correct
+    /// votes in every view up to it, more than the slots of all correct validators, so the run
+    /// ends as `Outcome::SlotsExhausted` after GST.
+    #[test]
+    fn test_wots_c_exhaustion_after_gst_ends_run() {
+        const CONTAINERS: u64 = 3 * TreeLayout::<2, 3>::SLOTS as u64;
+        let _stall = planted::set(Stall::Cut);
+        for mode in [Mode::Standard, Mode::Twin] {
+            let input = connected_input(SEED, CONTAINERS, TermLength::ONE);
+            assert_eq!(
+                run_simulation::<SimplexWotsCSmall>(input, mode),
+                Outcome::SlotsExhausted
+            );
+        }
+    }
+
     /// The FN-DSA container bound maps drawn inputs into the bound and keeps the fault window
     /// inside the run, leaves inputs within the bound and the shared bound unchanged, and
     /// leaves the counts that tests and plans set themselves alone.
@@ -868,6 +886,38 @@ mod tests {
             Scheme::MultisigMinSig.run(decode(&MULTISIG_MINSIG_TWIN_DEGRADED_INPUT), Mode::Twin),
             Outcome::Finalized
         );
+    }
+
+    /// A network that loses every message before GST finalizes after the heal, with one-view
+    /// and multi-view terms.
+    #[test]
+    fn test_cut_until_gst_finalizes() {
+        let _stall = planted::set(Stall::Cut);
+        for mode in [Mode::Standard, Mode::Twin] {
+            for term_length in TERM_LENGTH_BOUNDARIES {
+                let input = connected_input(SEED, MIN_REQUIRED_CONTAINERS, term_length);
+                assert_eq!(Scheme::Ed25519.run(input, mode), Outcome::Finalized);
+            }
+        }
+    }
+
+    /// Planted fault: a network that keeps losing every message after GST fails the
+    /// post-GST liveness check.
+    #[test]
+    #[should_panic(expected = "Invariant violation: liveness failure after GST heal")]
+    fn test_cut_through_gst_fails_liveness_standard() {
+        let _stall = planted::set(Stall::CutThroughGst);
+        let input = connected_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE);
+        Scheme::Ed25519.run(input, Mode::Standard);
+    }
+
+    /// Planted fault: as above, in twin mode.
+    #[test]
+    #[should_panic(expected = "Invariant violation: liveness failure after GST heal")]
+    fn test_cut_through_gst_fails_liveness_twin() {
+        let _stall = planted::set(Stall::CutThroughGst);
+        let input = connected_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE);
+        Scheme::Ed25519.run(input, Mode::Twin);
     }
 
     const SMOKE_INPUTS: usize = 50;
