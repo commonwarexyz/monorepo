@@ -9,8 +9,8 @@
 
 #[cfg(feature = "mocks")]
 fn main() -> std::process::ExitCode {
-    use commonware_consensus_fuzz_simplex::reach_audit::TARGETS;
-    commonware_consensus_fuzz_core::reach::audit::main(&TARGETS)
+    use commonware_consensus_fuzz_simplex::reach_audit::{JOINTS, TARGETS};
+    commonware_consensus_fuzz_core::reach::audit::main_with(&TARGETS, &JOINTS)
 }
 
 #[cfg(not(feature = "mocks"))]
