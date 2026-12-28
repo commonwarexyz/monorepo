@@ -618,6 +618,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   orchestrator each node runs in place of one Simplex engine, I18, I19, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
   database-adapter, torn-crash, and rollback targets.
+- `soak.rs` — the multi-cycle soak test of §10: repeated network cuts, heals and restarts of the
+  restart cluster, then a read-back of every node's reopened database.
 - `liveness.rs` — the unified three-phase GST heal barrier, the mode rules of R8
   (`classify_prune_mode`, `apply_settings`), fresh `Application::finalized` baseline capture,
   target policy, timer-aware post-GST recovery window, the safety-only wait for restarted nodes,
@@ -1736,6 +1738,24 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    `GLUE_FUZZ_KNOB_OVERRIDE`, that a single knob replaces that knob alone, that a value outside
    the registry or a vector or plan not as it prints is rejected, and that the summary a failure
    prints names every knob of every node.
+
+   The soak runs the restart cluster, unpruned, over `any`, immutable compact and keyless
+   standard through three cycles, each cutting one node's links while the other three apply new
+   heights, restoring them until every node applies new heights, then crashing and restarting
+   another node until every node applies new heights again. Every link is then cut, and the soak
+   waits until every node applied every height it was delivered and none recorded anything for a
+   quiet period, so no engine is applying a height it has not recorded. I20 is checked, every
+   engine stops, the end-of-run checks run, and every node's database is opened at its latest
+   checkpoint outside its engine: the soak checks that its root is one a correct node
+   applied (I2), that height no lower than the highest the node applied less `W`, since marshal
+   hands out a height only while fewer than `W` acknowledgements are outstanding and the
+   application acknowledges a height only once it is durable, and no higher than that highest,
+   since no soak node peer syncs and every node settled before it stopped (I13), and its state the
+   closed form of that height (I14). Each negative control first runs the same soak without its
+   fault, which passes. With the root one node's reopened read-back checks against flipped by one
+   byte, the soak fails I14 on that node; with one node's reopened database read as the
+   checkpoint of the lowest height it applied, or with its highest application unrecorded, it
+   fails I13 on that node.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no

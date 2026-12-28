@@ -84,6 +84,9 @@
 //!   role-aware fault: the leader of a target term reaches one peer alone,
 //!   the other three supersede the term, and the leader crashes and restarts
 //!   or runs on.
+//! - `soak`, a test module, runs the restart cluster through repeated cycles
+//!   of a network cut, its heal and a restart, then reopens every node's
+//!   database outside its engine and reads it back.
 //! - `db_sync` drives a database set through state sync, pruning, replay,
 //!   and a reopen at the anchor with no consensus above it, against peers
 //!   that are sometimes slow and sometimes serve a divergent history.
@@ -147,6 +150,8 @@ mod restarts;
 mod rollback;
 pub(crate) mod runner;
 pub(crate) mod sizes;
+#[cfg(all(test, feature = "stateful-cert-mock-restarts-db"))]
+mod soak;
 pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;

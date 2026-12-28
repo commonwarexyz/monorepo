@@ -294,6 +294,24 @@ impl EngineObservations {
         self.0.lock().max_applied.map_or(0, |height| height.get())
     }
 
+    /// The highest height marshal delivered to this engine, across restarts;
+    /// zero before its first delivery.
+    #[cfg(all(test, feature = "stateful-cert-mock-restarts-db"))]
+    pub(super) fn max_delivered(&self) -> u64 {
+        self.0
+            .lock()
+            .blocks
+            .keys()
+            .next_back()
+            .map_or(0, |height| height.get())
+    }
+
+    /// How many starts, deliveries and applications this engine recorded.
+    #[cfg(all(test, feature = "stateful-cert-mock-restarts-db"))]
+    pub(super) fn events(&self) -> usize {
+        self.0.lock().timeline.len()
+    }
+
     /// How many starts this engine has recorded.
     pub(super) fn starts(&self) -> usize {
         self.0
@@ -377,7 +395,8 @@ impl EngineObservations {
         self.0.lock().tip
     }
 
-    fn states(&self) -> BTreeMap<Height, BTreeSet<Digest>> {
+    /// Every database commitment this engine reached, by height.
+    pub(super) fn states(&self) -> BTreeMap<Height, BTreeSet<Digest>> {
         self.0.lock().states.clone()
     }
 
