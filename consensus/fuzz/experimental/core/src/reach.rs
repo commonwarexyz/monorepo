@@ -30,7 +30,11 @@ use commonware_consensus::{
     simplex::ForwardPolicy,
     types::{TermLength, ViewDelta},
 };
-use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 thread_local! {
     static COUNTS: RefCell<BTreeMap<&'static str, u64>> = const { RefCell::new(BTreeMap::new()) };
@@ -305,6 +309,107 @@ pub mod labels {
             QUIET_CHECKED,
         ];
     }
+
+    /// The values of a run that the mode labels class but do not name: the
+    /// effective term length, the effective lookahead and the elector kind.
+    /// A reach audit records them beside the labels its runner records
+    /// ([`super::record_audit_modes`]), from the decoded input and the
+    /// target's scheme; a fuzz run records none of them.
+    pub mod audit {
+        pub const TERM_1: &str = "audit_term_1";
+        pub const TERM_2: &str = "audit_term_2";
+        pub const TERM_3: &str = "audit_term_3";
+        pub const TERM_4: &str = "audit_term_4";
+        pub const TERM_5: &str = "audit_term_5";
+        pub const LOOKAHEAD_0: &str = "audit_lookahead_0";
+        pub const LOOKAHEAD_1: &str = "audit_lookahead_1";
+        pub const LOOKAHEAD_2: &str = "audit_lookahead_2";
+        pub const LOOKAHEAD_3: &str = "audit_lookahead_3";
+        pub const LOOKAHEAD_4: &str = "audit_lookahead_4";
+        pub const LOOKAHEAD_5: &str = "audit_lookahead_5";
+        pub const LOOKAHEAD_6: &str = "audit_lookahead_6";
+        pub const LOOKAHEAD_7: &str = "audit_lookahead_7";
+        pub const ELECTOR_CYCLIC: &str = "audit_elector_cyclic";
+        pub const ELECTOR_DYNAMIC: &str = "audit_elector_dynamic";
+        pub const ELECTOR_SCHEDULED_NON_CYCLIC: &str = "audit_elector_scheduled_non_cyclic";
+        /// Every audit label.
+        pub const ALL: &[&str] = &[
+            TERM_1,
+            TERM_2,
+            TERM_3,
+            TERM_4,
+            TERM_5,
+            LOOKAHEAD_0,
+            LOOKAHEAD_1,
+            LOOKAHEAD_2,
+            LOOKAHEAD_3,
+            LOOKAHEAD_4,
+            LOOKAHEAD_5,
+            LOOKAHEAD_6,
+            LOOKAHEAD_7,
+            ELECTOR_CYCLIC,
+            ELECTOR_DYNAMIC,
+            ELECTOR_SCHEDULED_NON_CYCLIC,
+        ];
+
+        /// The label of a term of `views` views, if it has one.
+        pub const fn term(views: u64) -> Option<&'static str> {
+            match views {
+                1 => Some(TERM_1),
+                2 => Some(TERM_2),
+                3 => Some(TERM_3),
+                4 => Some(TERM_4),
+                5 => Some(TERM_5),
+                _ => None,
+            }
+        }
+
+        /// The label of a lookahead of `views` views, if it has one.
+        pub const fn lookahead(views: u64) -> Option<&'static str> {
+            match views {
+                0 => Some(LOOKAHEAD_0),
+                1 => Some(LOOKAHEAD_1),
+                2 => Some(LOOKAHEAD_2),
+                3 => Some(LOOKAHEAD_3),
+                4 => Some(LOOKAHEAD_4),
+                5 => Some(LOOKAHEAD_5),
+                6 => Some(LOOKAHEAD_6),
+                7 => Some(LOOKAHEAD_7),
+                _ => None,
+            }
+        }
+
+        /// The label of an elector of kind `kind`.
+        pub const fn elector(kind: crate::mode_liveness::ElectorKind) -> &'static str {
+            use crate::mode_liveness::ElectorKind;
+            match kind {
+                ElectorKind::Cyclic => ELECTOR_CYCLIC,
+                ElectorKind::Dynamic => ELECTOR_DYNAMIC,
+                ElectorKind::ScheduledNonCyclic => ELECTOR_SCHEDULED_NON_CYCLIC,
+            }
+        }
+    }
+}
+
+/// Records the [`labels::audit`] labels of a run under the effective term
+/// length `term_length`, the lookahead `optimistic_views` and an elector of
+/// kind `elector`. A single-view term has no lookahead, as in
+/// [`record_term_and_lookahead`].
+pub fn record_audit_modes(
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    elector: crate::mode_liveness::ElectorKind,
+) {
+    use labels::audit;
+    let term = term_length.get();
+    if let Some(label) = audit::term(term) {
+        record(label);
+    }
+    let lookahead = if term == 1 { 0 } else { optimistic_views.get() };
+    if let Some(label) = audit::lookahead(lookahead) {
+        record(label);
+    }
+    record(audit::elector(elector));
 }
 
 /// Records the modes and the fault plans that `input` carries, for a run under
@@ -495,6 +600,9 @@ pub struct CampaignReport {
     pub total_hits: BTreeMap<String, u64>,
     /// Number of distinct runs in which each label fired at least once.
     pub runs_reached: BTreeMap<String, u64>,
+    /// The joint witnesses of the runs, for a report that tracks a joint
+    /// profile ([`Self::with_joint`]); `None` otherwise.
+    pub joint: Option<JointWitnesses>,
 }
 
 /// The input lengths of a [`CampaignReport`]: nearest-rank quantiles over the
@@ -515,6 +623,15 @@ impl CampaignReport {
         Self {
             target: target.into(),
             ..Self::default()
+        }
+    }
+
+    /// An empty report of `target` that also keeps, for each run, the labels
+    /// of `profile` the run reached ([`JointWitnesses`]).
+    pub fn with_joint(target: impl Into<String>, profile: &'static JointProfile) -> Self {
+        Self {
+            joint: Some(JointWitnesses::new(profile)),
+            ..Self::new(target)
         }
     }
 
@@ -546,6 +663,9 @@ impl CampaignReport {
         *run.entry(class.to_string()).or_insert(0) += 1;
         for (actor, hits) in byzantine {
             *run.entry(format!("{BYZANTINE_PREFIX}{actor}")).or_insert(0) += hits;
+        }
+        if let Some(joint) = &mut self.joint {
+            joint.record(|label| run.get(label).is_some_and(|hits| *hits > 0));
         }
         for (label, hits) in run.into_iter().filter(|(_, hits)| *hits > 0) {
             *self.total_hits.entry(label.clone()).or_insert(0) += hits;
@@ -592,6 +712,13 @@ impl CampaignReport {
         } else {
             Err(missing)
         }
+    }
+
+    /// The valid cells of the joint profile that no run witnessed with its
+    /// oracles ([`JointWitnesses::missing_pairs`]); `None` for a report that
+    /// tracks no joint profile.
+    pub fn missing_pairs(&self) -> Option<Vec<MissingCell>> {
+        self.joint.as_ref().map(JointWitnesses::missing_pairs)
     }
 
     /// The report as text: the target, the runs, the lengths, every reached
@@ -716,6 +843,747 @@ fn json_strings(values: &[&str]) -> String {
     format!("[{}]", items.join(","))
 }
 
+/// One value of a [`JointAxis`]. A run takes it when the run reached every
+/// label of `all`, a label of `any` unless `any` is empty, and no label of
+/// `none`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxisValue {
+    /// The name of the value, unique among the axis values of its profile.
+    pub name: &'static str,
+    pub all: &'static [&'static str],
+    pub any: &'static [&'static str],
+    pub none: &'static [&'static str],
+    /// Whether every run that takes the value checks safety only
+    /// ([`crate::progress::HealMode::SafetyOnly`]): a cell with such a value
+    /// takes its witnesses from [`JointProfile::safety_only_oracle`].
+    pub safety_only: bool,
+}
+
+impl AxisValue {
+    /// Whether a run takes the value; `reached` tells whether the run reached
+    /// a label.
+    pub fn holds(&self, reached: impl Fn(&str) -> bool) -> bool {
+        self.all.iter().all(|label| reached(label))
+            && (self.any.is_empty() || self.any.iter().any(|label| reached(label)))
+            && !self.none.iter().any(|label| reached(label))
+    }
+
+    fn labels(&self) -> impl Iterator<Item = &'static str> {
+        self.all.iter().chain(self.any).chain(self.none).copied()
+    }
+}
+
+/// One axis of a [`JointProfile`]: its name and its values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JointAxis {
+    pub name: &'static str,
+    pub values: &'static [AxisValue],
+}
+
+/// A cell of more than two values of a [`JointProfile`], and the runtime
+/// events a witness of it also reaches: those that show the run executed the
+/// interaction its values configure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraCell {
+    pub values: &'static [AxisValue],
+    pub events: &'static [&'static str],
+}
+
+/// Two axis values, by name, that no valid run takes together, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exclusion {
+    pub first: &'static str,
+    pub second: &'static str,
+    pub reason: &'static str,
+}
+
+/// A mode space whose interactions a batch of runs must witness: its axes,
+/// the value pairs outside it, the cells of more than two values it must also
+/// reach, and the oracle labels that make a run a witness.
+///
+/// A cell is a value of each of two axes (a pair cell) or one of `extra`. A
+/// run reaches a cell when it takes every value of the cell. It witnesses the
+/// cell when it also reached every label of `oracle`, or of
+/// `safety_only_oracle` for a cell with a safety-only value, and every event
+/// of its extra cell. A run executed the cell when it reached a label of
+/// either oracle, so a decode-mode audit reaches cells and executes none. A
+/// pair cell is valid unless `excluded` names its two values. Every
+/// constraint of the space is such a pair, so a row (one value of each axis)
+/// is valid when none of its pairs is excluded. A run that takes a
+/// safety-only value of any axis witnesses only the cells with one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JointProfile {
+    pub name: &'static str,
+    pub axes: &'static [JointAxis],
+    pub excluded: &'static [Exclusion],
+    pub extra: &'static [ExtraCell],
+    /// The labels a witness of a cell without a safety-only value reaches.
+    pub oracle: &'static [&'static str],
+    /// The labels a witness of a cell with a safety-only value reaches.
+    pub safety_only_oracle: &'static [&'static str],
+    /// Labels whose runs each cell also counts, for the report.
+    pub shown: &'static [&'static str],
+}
+
+/// A pair cell of a [`JointProfile`]: value `first.1` of axis `first.0` and
+/// value `second.1` of axis `second.0`, as indices, with `first.0 < second.0`.
+type PairCell = ((usize, usize), (usize, usize));
+
+impl JointProfile {
+    /// `Err` naming the first fault of the profile: fewer than two axes, an
+    /// axis without values, an axis or value name used twice, an empty oracle,
+    /// a label `shown` twice, an extra cell without values, with a value
+    /// twice, with two values of one axis, with a value that shares a name
+    /// with a different axis value or with an excluded pair, an exclusion of
+    /// an unknown value or of two values of one axis, a pair excluded twice
+    /// (in either order), or a valid pair cell that no valid row of its class
+    /// takes.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.axes.len() < 2 {
+            return Err(format!("{}: fewer than two axes", self.name));
+        }
+        let mut axes = BTreeSet::new();
+        let mut values: BTreeMap<&str, (usize, &AxisValue)> = BTreeMap::new();
+        for (index, axis) in self.axes.iter().enumerate() {
+            if !axes.insert(axis.name) {
+                return Err(format!("axis {} twice", axis.name));
+            }
+            if axis.values.is_empty() {
+                return Err(format!("axis {} has no value", axis.name));
+            }
+            for value in axis.values {
+                if values.insert(value.name, (index, value)).is_some() {
+                    return Err(format!("value {} twice", value.name));
+                }
+            }
+        }
+        for (list, labels) in [
+            ("oracle", self.oracle),
+            ("safety-only oracle", self.safety_only_oracle),
+        ] {
+            if labels.is_empty() {
+                return Err(format!("{}: an empty {list}", self.name));
+            }
+        }
+        let mut shown = BTreeSet::new();
+        if let Some(label) = self.shown.iter().find(|label| !shown.insert(**label)) {
+            return Err(format!("shown label {label} twice"));
+        }
+        for cell in self.extra {
+            if cell.values.is_empty() {
+                return Err(format!("{}: an extra cell without values", self.name));
+            }
+            for (index, value) in cell.values.iter().enumerate() {
+                if values
+                    .get(value.name)
+                    .is_some_and(|(_, known)| *known != value)
+                {
+                    return Err(format!(
+                        "extra value {} differs from its axis value",
+                        value.name
+                    ));
+                }
+                let axis = values.get(value.name).map(|(axis, _)| *axis);
+                if let Some(other) = cell.values[index + 1..].iter().find(|other| {
+                    other.name == value.name
+                        || axis.is_some_and(|axis| {
+                            values.get(other.name).map(|(other, _)| *other) == Some(axis)
+                        })
+                }) {
+                    return Err(format!(
+                        "extra cell takes {} and {} of one axis",
+                        value.name, other.name
+                    ));
+                }
+                if let Some(other) = cell.values[index + 1..]
+                    .iter()
+                    .find(|other| self.exclusion(value.name, other.name).is_some())
+                {
+                    return Err(format!(
+                        "extra cell takes the excluded pair {} x {}",
+                        value.name, other.name
+                    ));
+                }
+            }
+        }
+        let mut pairs = BTreeSet::new();
+        for exclusion in self.excluded {
+            let first = values.get(exclusion.first);
+            let second = values.get(exclusion.second);
+            match (first, second) {
+                (Some((a, _)), Some((b, _))) if a != b => {
+                    let pair = if exclusion.first < exclusion.second {
+                        (exclusion.first, exclusion.second)
+                    } else {
+                        (exclusion.second, exclusion.first)
+                    };
+                    if !pairs.insert(pair) {
+                        return Err(format!(
+                            "exclusion {} x {} twice",
+                            exclusion.first, exclusion.second
+                        ));
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "exclusion {} x {} on one axis",
+                        exclusion.first, exclusion.second
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "exclusion {} x {} names an unknown value",
+                        exclusion.first, exclusion.second
+                    ));
+                }
+            }
+        }
+        for cell in self.valid_pair_cells() {
+            let mut row = self.start_row(cell);
+            if !self.completes(&mut row, self.safety_only(cell)) {
+                return Err(format!(
+                    "{} x {} has no valid row",
+                    self.value(cell.0).name,
+                    self.value(cell.1).name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The exclusion of the values named `first` and `second`, in either
+    /// order.
+    pub fn exclusion(&self, first: &str, second: &str) -> Option<&'static Exclusion> {
+        self.excluded.iter().find(|exclusion| {
+            (exclusion.first == first && exclusion.second == second)
+                || (exclusion.first == second && exclusion.second == first)
+        })
+    }
+
+    /// Every label a value, an extra cell, an oracle or `shown` names: the
+    /// labels a [`JointWitnesses`] keeps for each run.
+    pub fn labels(&self) -> BTreeSet<&'static str> {
+        let axis_values = self.axes.iter().flat_map(|axis| axis.values);
+        let extra_values = self.extra.iter().flat_map(|cell| cell.values);
+        axis_values
+            .chain(extra_values)
+            .flat_map(AxisValue::labels)
+            .chain(
+                self.extra
+                    .iter()
+                    .flat_map(|cell| cell.events.iter().copied()),
+            )
+            .chain(self.oracle.iter().copied())
+            .chain(self.safety_only_oracle.iter().copied())
+            .chain(self.shown.iter().copied())
+            .collect()
+    }
+
+    fn value(&self, (axis, value): (usize, usize)) -> &'static AxisValue {
+        &self.axes[axis].values[value]
+    }
+
+    fn excludes(&self, first: (usize, usize), second: (usize, usize)) -> bool {
+        self.exclusion(self.value(first).name, self.value(second).name)
+            .is_some()
+    }
+
+    /// Whether the pair cell has a safety-only value.
+    fn safety_only(&self, (first, second): PairCell) -> bool {
+        self.value(first).safety_only || self.value(second).safety_only
+    }
+
+    /// Every pair cell, valid or not, in the order of the axes and of their
+    /// values.
+    fn pair_cells(&self) -> Vec<PairCell> {
+        let mut cells = Vec::new();
+        for (a, first) in self.axes.iter().enumerate() {
+            for (b, second) in self.axes.iter().enumerate().skip(a + 1) {
+                for x in 0..first.values.len() {
+                    for y in 0..second.values.len() {
+                        cells.push(((a, x), (b, y)));
+                    }
+                }
+            }
+        }
+        cells
+    }
+
+    fn valid_pair_cells(&self) -> impl Iterator<Item = PairCell> + '_ {
+        self.pair_cells()
+            .into_iter()
+            .filter(|(first, second)| !self.excludes(*first, *second))
+    }
+
+    /// A partial row that takes the two values of `cell`.
+    fn start_row(&self, ((a, x), (b, y)): PairCell) -> Vec<Option<usize>> {
+        let mut row = vec![None; self.axes.len()];
+        row[a] = Some(x);
+        row[b] = Some(y);
+        row
+    }
+
+    /// Whether value `value` of axis `axis` can join the partial `row` of a
+    /// row whose class is `safety_only`: it forms no excluded pair with a
+    /// chosen value, and it is safety-only only in a safety-only row.
+    fn admits(
+        &self,
+        row: &[Option<usize>],
+        (axis, value): (usize, usize),
+        safety_only: bool,
+    ) -> bool {
+        (safety_only || !self.value((axis, value)).safety_only)
+            && row.iter().enumerate().all(|(other, chosen)| {
+                chosen.is_none_or(|chosen| {
+                    other == axis || !self.excludes((other, chosen), (axis, value))
+                })
+            })
+    }
+
+    /// Whether the partial `row` extends to a valid row whose class is
+    /// `safety_only`, trying the values of each open axis in order. `row` is
+    /// unchanged on return.
+    fn completes(&self, row: &mut [Option<usize>], safety_only: bool) -> bool {
+        let Some(axis) = row.iter().position(Option::is_none) else {
+            return true;
+        };
+        for value in 0..self.axes[axis].values.len() {
+            if !self.admits(row, (axis, value), safety_only) {
+                continue;
+            }
+            row[axis] = Some(value);
+            let complete = self.completes(row, safety_only);
+            row[axis] = None;
+            if complete {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A 2-wise covering array of the valid rows: every row takes one value
+    /// of each axis, in axis order, and no excluded pair, and every valid pair
+    /// cell lies in a row of its class (with a safety-only value or without).
+    /// A row whose first cell has no safety-only value takes none, and a row
+    /// covers only the cells of its class. Deterministic: each row starts from
+    /// the first pair cell no earlier row covers, and fills each other axis, in
+    /// axis order, with the first value that still leaves the row a valid
+    /// completion and covers the most new pair cells with the values already
+    /// chosen.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a valid pair cell has no valid row of its class, a profile
+    /// [`Self::validate`] refuses.
+    pub fn covering_rows(&self) -> Vec<Vec<&'static AxisValue>> {
+        let mut uncovered: BTreeSet<PairCell> = self.valid_pair_cells().collect();
+        let mut rows = Vec::new();
+        while let Some(&cell) = uncovered.iter().next() {
+            let safety_only = self.safety_only(cell);
+            let mut row = self.start_row(cell);
+            for axis in 0..self.axes.len() {
+                if row[axis].is_some() {
+                    continue;
+                }
+                let mut best: Option<(usize, usize)> = None;
+                for value in 0..self.axes[axis].values.len() {
+                    if !self.admits(&row, (axis, value), safety_only) {
+                        continue;
+                    }
+                    let gain = row
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(other, chosen)| chosen.map(|chosen| (other, chosen)))
+                        .map(|other| {
+                            if other.0 < axis {
+                                (other, (axis, value))
+                            } else {
+                                ((axis, value), other)
+                            }
+                        })
+                        .filter(|pair| {
+                            self.safety_only(*pair) == safety_only && uncovered.contains(pair)
+                        })
+                        .count();
+                    row[axis] = Some(value);
+                    let complete = self.completes(&mut row, safety_only);
+                    row[axis] = None;
+                    if complete && best.is_none_or(|(most, _)| gain > most) {
+                        best = Some((gain, value));
+                    }
+                }
+                let (_, value) = best.unwrap_or_else(|| {
+                    panic!(
+                        "{}: {} x {} has no valid row",
+                        self.name,
+                        self.value(cell.0).name,
+                        self.value(cell.1).name
+                    )
+                });
+                row[axis] = Some(value);
+            }
+            let row: Vec<usize> = row.into_iter().map(|v| v.expect("filled")).collect();
+            for a in 0..row.len() {
+                for b in a + 1..row.len() {
+                    let pair = ((a, row[a]), (b, row[b]));
+                    if self.safety_only(pair) == safety_only {
+                        uncovered.remove(&pair);
+                    }
+                }
+            }
+            rows.push(
+                row.iter()
+                    .enumerate()
+                    .map(|(axis, value)| self.value((axis, *value)))
+                    .collect(),
+            );
+        }
+        rows
+    }
+}
+
+/// The joint witnesses of a batch of runs under one [`JointProfile`]: for each
+/// run, the set of the profile's labels the run reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JointWitnesses {
+    pub profile: &'static JointProfile,
+    /// Each distinct set of the profile's labels that one run reached, with
+    /// the runs that reached exactly it.
+    pub tuples: BTreeMap<BTreeSet<&'static str>, u64>,
+    /// The profile's labels ([`JointProfile::labels`]).
+    labels: BTreeSet<&'static str>,
+}
+
+/// Why a valid cell has no oracle-witnessed run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// No run took every value of the cell.
+    NotReached,
+    /// Runs took every value of the cell, but none of them reached an oracle
+    /// label: decoded, or run without its checks.
+    DecodedOnly,
+    /// Runs executed the cell, but none of them reached the cell's oracle and
+    /// events: another liveness verdict, a missing safety check, or a missing
+    /// runtime event.
+    Unwitnessed,
+}
+
+impl Gap {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::NotReached => "not reached",
+            Self::DecodedOnly => "decoded only",
+            Self::Unwitnessed => "unwitnessed",
+        }
+    }
+}
+
+/// A valid cell no run witnessed with its oracles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCell {
+    /// The names of the cell's values.
+    pub values: Vec<&'static str>,
+    pub gap: Gap,
+}
+
+impl std::fmt::Display for MissingCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.values.join(" x "), self.gap.text())
+    }
+}
+
+/// The runs of one cell of a [`JointWitnesses`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellReport {
+    /// The names of the cell's values.
+    pub values: Vec<&'static str>,
+    /// Why no valid run takes the cell, for an excluded pair cell.
+    pub excluded: Option<&'static str>,
+    /// Whether the cell has a safety-only value.
+    pub safety_only: bool,
+    /// The runs that took every value of the cell.
+    pub runs: u64,
+    /// The runs of `runs` that reached an oracle label.
+    pub executed: u64,
+    /// The runs of `runs` that reached the cell's oracle and events.
+    pub witnessed: u64,
+    /// For each label of the profile's `shown`, the runs of `runs` that
+    /// reached it.
+    pub shown: Vec<(&'static str, u64)>,
+}
+
+impl CellReport {
+    /// The gap of a valid cell without an oracle-witnessed run.
+    pub fn gap(&self) -> Option<Gap> {
+        match (self.excluded, self.witnessed, self.executed, self.runs) {
+            (Some(_), _, _, _) | (None, 1.., _, _) => None,
+            (None, 0, _, 0) => Some(Gap::NotReached),
+            (None, 0, 0, _) => Some(Gap::DecodedOnly),
+            (None, 0, _, _) => Some(Gap::Unwitnessed),
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.excluded.is_some() {
+            return "--".to_string();
+        }
+        let mut out = format!("{}/{}", self.witnessed, self.runs);
+        for (label, runs) in &self.shown {
+            let _ = write!(out, " {label}={runs}");
+        }
+        match self.gap() {
+            Some(Gap::NotReached) => out.push_str(" EMPTY"),
+            Some(Gap::DecodedOnly) => out.push_str(" DECODED-ONLY"),
+            Some(Gap::Unwitnessed) => out.push_str(" UNWITNESSED"),
+            None => {}
+        }
+        out
+    }
+}
+
+impl JointWitnesses {
+    /// No run of `profile` yet.
+    pub fn new(profile: &'static JointProfile) -> Self {
+        Self {
+            profile,
+            tuples: BTreeMap::new(),
+            labels: profile.labels(),
+        }
+    }
+
+    /// Adds one run; `reached` tells whether the run reached a label.
+    pub fn record(&mut self, reached: impl Fn(&str) -> bool) {
+        let tuple = self
+            .labels
+            .iter()
+            .copied()
+            .filter(|label| reached(label))
+            .collect();
+        *self.tuples.entry(tuple).or_insert(0) += 1;
+    }
+
+    /// The runs, the executed and the witnessed runs and the shown counts of
+    /// the runs that take every value of `values`; a witness also reached
+    /// every label of `events`, and takes a safety-only value, of an axis or
+    /// of `values`, exactly when the cell has one.
+    fn tally(
+        &self,
+        values: &[&'static AxisValue],
+        events: &[&'static str],
+        excluded: Option<&'static str>,
+    ) -> CellReport {
+        let profile = self.profile;
+        let safety_only = values.iter().any(|value| value.safety_only);
+        let oracle = if safety_only {
+            profile.safety_only_oracle
+        } else {
+            profile.oracle
+        };
+        let mut cell = CellReport {
+            values: values.iter().map(|value| value.name).collect(),
+            excluded,
+            safety_only,
+            runs: 0,
+            executed: 0,
+            witnessed: 0,
+            shown: profile.shown.iter().map(|label| (*label, 0)).collect(),
+        };
+        for (tuple, runs) in &self.tuples {
+            let reached = |label: &str| tuple.contains(label);
+            if !values.iter().all(|value| value.holds(reached)) {
+                continue;
+            }
+            cell.runs += runs;
+            if profile
+                .oracle
+                .iter()
+                .chain(profile.safety_only_oracle)
+                .any(|label| reached(label))
+            {
+                cell.executed += runs;
+            }
+            let run_safety_only = profile
+                .axes
+                .iter()
+                .flat_map(|axis| axis.values)
+                .chain(values.iter().copied())
+                .any(|value| value.safety_only && value.holds(reached));
+            if run_safety_only == safety_only
+                && oracle.iter().chain(events).all(|label| reached(label))
+            {
+                cell.witnessed += runs;
+            }
+            for (label, count) in &mut cell.shown {
+                if reached(label) {
+                    *count += runs;
+                }
+            }
+        }
+        cell
+    }
+
+    /// Every pair cell, in the order of the axes and of their values, then
+    /// every extra cell, in profile order.
+    pub fn cells(&self) -> Vec<CellReport> {
+        let profile = self.profile;
+        let pairs = profile.pair_cells().into_iter().map(|(first, second)| {
+            let (first, second) = (profile.value(first), profile.value(second));
+            let excluded = profile
+                .exclusion(first.name, second.name)
+                .map(|exclusion| exclusion.reason);
+            self.tally(&[first, second], &[], excluded)
+        });
+        let extra = profile.extra.iter().map(|cell| {
+            let values: Vec<&'static AxisValue> = cell.values.iter().collect();
+            self.tally(&values, cell.events, None)
+        });
+        pairs.chain(extra).collect()
+    }
+
+    /// The valid cells, pair cells first, that no run witnessed with the
+    /// profile's oracles, with their gaps.
+    pub fn missing_pairs(&self) -> Vec<MissingCell> {
+        self.cells()
+            .into_iter()
+            .filter_map(|cell| {
+                cell.gap().map(|gap| MissingCell {
+                    values: cell.values,
+                    gap,
+                })
+            })
+            .collect()
+    }
+
+    /// The witnesses as text: one matrix per pair of axes, a row per value of
+    /// the first axis and a cell per value of the second, then the extra
+    /// cells, the exclusions and the valid cells without a witness.
+    pub fn format_text(&self) -> String {
+        let profile = self.profile;
+        let cells = self.cells();
+        let mut out = String::new();
+        let _ = writeln!(out, "joint: {}", profile.name);
+        let _ = writeln!(
+            out,
+            "cell: witnessed/runs [label=runs]; -- excluded; EMPTY no run; DECODED-ONLY no run reached an oracle label; UNWITNESSED no run reached the cell's oracle and events"
+        );
+        let safety_only: Vec<&str> = profile
+            .axes
+            .iter()
+            .flat_map(|axis| axis.values)
+            .filter(|value| value.safety_only)
+            .map(|value| value.name)
+            .collect();
+        let _ = write!(out, "witness: {}", profile.oracle.join(" "));
+        if !safety_only.is_empty() {
+            let _ = write!(
+                out,
+                "; with a safety-only value ({}): {}",
+                safety_only.join(" "),
+                profile.safety_only_oracle.join(" ")
+            );
+        }
+        out.push('\n');
+        let mut index = 0;
+        for (a, first) in profile.axes.iter().enumerate() {
+            for second in &profile.axes[a + 1..] {
+                let _ = writeln!(out, "pair {} x {}:", first.name, second.name);
+                for value in first.values {
+                    let row: Vec<String> = second
+                        .values
+                        .iter()
+                        .map(|other| {
+                            let text = format!("{} {}", other.name, cells[index].text());
+                            index += 1;
+                            text
+                        })
+                        .collect();
+                    let _ = writeln!(out, "  {}: {}", value.name, row.join(" | "));
+                }
+            }
+        }
+        if !profile.extra.is_empty() {
+            let _ = writeln!(out, "extra:");
+            for (cell, extra) in cells[index..].iter().zip(profile.extra) {
+                let _ = writeln!(
+                    out,
+                    "  {} [{}]: {}",
+                    cell.values.join(" x "),
+                    extra.events.join(" "),
+                    cell.text()
+                );
+            }
+        }
+        if !profile.excluded.is_empty() {
+            let _ = writeln!(out, "excluded:");
+            for exclusion in profile.excluded {
+                let _ = writeln!(
+                    out,
+                    "  {} x {}: {}",
+                    exclusion.first, exclusion.second, exclusion.reason
+                );
+            }
+        }
+        let missing = self.missing_pairs();
+        if missing.is_empty() {
+            let _ = writeln!(out, "missing pairs: none");
+        } else {
+            let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+            let _ = writeln!(out, "missing pairs: {}", missing.join(", "));
+        }
+        out
+    }
+
+    /// The witnesses of [`Self::format_text`] as one JSON object, with its
+    /// keys and its cells in a fixed order.
+    pub fn format_json(&self) -> String {
+        let mut out = String::from("{");
+        let _ = write!(out, "\"joint\":{}", json_string(self.profile.name));
+        out.push_str(",\"cells\":[");
+        for (index, cell) in self.cells().iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let excluded = cell
+                .excluded
+                .map_or_else(|| "null".to_string(), json_string);
+            let _ = write!(
+                out,
+                "{{\"values\":{},\"excluded\":{excluded},\"safety_only\":{},\"runs\":{},\"executed\":{},\"witnessed\":{},\"shown\":{{",
+                json_strings(&cell.values),
+                cell.safety_only,
+                cell.runs,
+                cell.executed,
+                cell.witnessed
+            );
+            for (index, (label, runs)) in cell.shown.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}:{runs}", json_string(label));
+            }
+            out.push_str("}}");
+        }
+        out.push_str("],\"missing\":[");
+        for (index, cell) in self.missing_pairs().iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let gap = match cell.gap {
+                Gap::NotReached => "not_reached",
+                Gap::DecodedOnly => "decoded_only",
+                Gap::Unwitnessed => "unwitnessed",
+            };
+            let _ = write!(
+                out,
+                "{{\"values\":{},\"gap\":\"{gap}\"}}",
+                json_strings(&cell.values)
+            );
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
 /// The labels a target's corpus must reach: in decode mode `decode_required`,
 /// in execute mode those and `execute_required`.
 #[derive(Clone, Copy, Debug)]
@@ -761,7 +1629,7 @@ pub fn decode_input<'a, T: Arbitrary<'a>>(data: &'a [u8]) -> Option<T> {
 /// target's decoder ([`audit::Mode::Decode`]) or its runner
 /// ([`audit::Mode::Execute`]).
 pub mod audit {
-    use super::{CampaignReport, RequiredProfile};
+    use super::{CampaignReport, JointProfile, RequiredProfile};
     use std::{
         collections::BTreeMap,
         fs,
@@ -776,7 +1644,7 @@ pub mod audit {
     pub const MAX_FILE_BYTES: u64 = 1 << 20;
 
     /// The command line.
-    pub const USAGE: &str = "usage: reach_audit --target <name> --corpus <dir> [--mode decode|execute] [--limit <N>] [--check-gate] [--json]\n       reach_audit --list-targets\n";
+    pub const USAGE: &str = "usage: reach_audit --target <name> --corpus <dir> [--mode decode|execute] [--limit <N>] [--check-gate] [--json] [--joint]\n       reach_audit --list-targets\n";
 
     /// The exit code of a finished audit, and of a failed gate without
     /// `--check-gate`.
@@ -808,6 +1676,14 @@ pub mod audit {
         pub execute: fn(&[u8]),
     }
 
+    /// The joint profile of the target named `target`
+    /// ([`super::CampaignReport::with_joint`]).
+    #[derive(Clone, Copy)]
+    pub struct Joint {
+        pub target: &'static str,
+        pub profile: &'static JointProfile,
+    }
+
     /// The reach and Byzantine counts of one input read in `mode`, each
     /// restarted before.
     pub fn run_one(
@@ -830,7 +1706,21 @@ pub mod audit {
         mode: Mode,
         inputs: impl IntoIterator<Item = &'a [u8]>,
     ) -> CampaignReport {
-        let mut report = CampaignReport::new(target.profile.target);
+        audit_into(
+            CampaignReport::new(target.profile.target),
+            target,
+            mode,
+            inputs,
+        )
+    }
+
+    /// `report` with the runs of `inputs` read in `mode` added.
+    pub fn audit_into<'a>(
+        mut report: CampaignReport,
+        target: &Target,
+        mode: Mode,
+        inputs: impl IntoIterator<Item = &'a [u8]>,
+    ) -> CampaignReport {
         for data in inputs {
             let (reach, byzantine) = run_one(target, mode, data);
             report.record_run(
@@ -878,6 +1768,7 @@ pub mod audit {
         limit: Option<usize>,
         check_gate: bool,
         json: bool,
+        joint: bool,
         list_targets: bool,
     }
 
@@ -910,6 +1801,7 @@ pub mod audit {
                 }
                 "--check-gate" => options.check_gate = true,
                 "--json" => options.json = true,
+                "--joint" => options.joint = true,
                 "--list-targets" => options.list_targets = true,
                 other => return Err(format!("unknown argument {other}")),
             }
@@ -917,7 +1809,7 @@ pub mod audit {
         Ok(options)
     }
 
-    fn list(targets: &[Target], out: &mut dyn Write) -> io::Result<()> {
+    fn list(targets: &[Target], joints: &[Joint], out: &mut dyn Write) -> io::Result<()> {
         for target in targets {
             let profile = &target.profile;
             let prefix = profile
@@ -934,18 +1826,44 @@ pub mod audit {
                 "  execute_required: {}",
                 profile.execute_required.join(", ")
             )?;
+            if let Some(joint) = joint_of(joints, profile.target) {
+                writeln!(out, "  joint: {}", joint.name)?;
+            }
         }
         Ok(())
+    }
+
+    fn joint_of(joints: &[Joint], target: &str) -> Option<&'static JointProfile> {
+        joints
+            .iter()
+            .find(|joint| joint.target == target)
+            .map(|joint| joint.profile)
     }
 
     /// Runs the command line `args` (without the program name) over
     /// `targets`, writing the report to `out` and every error to `err`, and
     /// returns the exit code ([`EXIT_OK`], [`EXIT_GATE`], [`EXIT_USAGE`]).
     /// An input that panics in execute mode is named on `err` and the panic
-    /// goes on.
+    /// goes on. No target has a joint profile, so `--joint` is refused.
     pub fn run(
         args: &[String],
         targets: &[Target],
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> i32 {
+        run_with(args, targets, &[], out, err)
+    }
+
+    /// [`run`] with the joint profiles `joints`. With `--joint`, the target
+    /// must have one: the report also keeps each run's joint witnesses and
+    /// ends with their matrix ([`super::JointWitnesses::format_text`]), or,
+    /// with `--json`, with their JSON object on a line of its own; with
+    /// `--check-gate`, a valid cell without an oracle-witnessed run also
+    /// fails the gate.
+    pub fn run_with(
+        args: &[String],
+        targets: &[Target],
+        joints: &[Joint],
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> i32 {
@@ -958,7 +1876,7 @@ pub mod audit {
             Err(message) => return usage(err, &message),
         };
         if options.list_targets {
-            return match list(targets, out) {
+            return match list(targets, joints, out) {
                 Ok(()) => EXIT_OK,
                 Err(error) => usage(err, &error.to_string()),
             };
@@ -968,6 +1886,11 @@ pub mod audit {
         };
         let Some(target) = targets.iter().find(|target| target.profile.target == name) else {
             return usage(err, &format!("unknown target {name}; see --list-targets"));
+        };
+        let joint = match (options.joint, joint_of(joints, target.profile.target)) {
+            (false, _) => None,
+            (true, Some(joint)) => Some(joint),
+            (true, None) => return usage(err, &format!("{name} has no joint profile")),
         };
         let Some(corpus) = options.corpus else {
             return usage(err, "--corpus is required");
@@ -996,7 +1919,10 @@ pub mod audit {
                 Err(error) => return usage(err, &format!("{}: {error}", file.display())),
             }
         }
-        let mut report = CampaignReport::new(target.profile.target);
+        let mut report = match joint {
+            Some(joint) => CampaignReport::with_joint(target.profile.target, joint),
+            None => CampaignReport::new(target.profile.target),
+        };
         for file in files {
             let data = match read_bounded(&file) {
                 Ok(Some(data)) => data,
@@ -1020,38 +1946,64 @@ pub mod audit {
             );
         }
         let required = target.profile.required(mode);
-        let text = if options.json {
+        let mut text = if options.json {
             let mut json = report.format_json(&required);
             json.push('\n');
             json
         } else {
             report.format_text(&required)
         };
+        if let Some(witnesses) = &report.joint {
+            if options.json {
+                text.push_str(&witnesses.format_json());
+                text.push('\n');
+            } else {
+                text.push_str(&witnesses.format_text());
+            }
+        }
         if let Err(error) = out.write_all(text.as_bytes()) {
             return usage(err, &error.to_string());
         }
-        match report.check_gate(&required) {
-            Err(missing) if options.check_gate => {
-                let _ = writeln!(
-                    err,
-                    "reach_audit: gate failed, missing {}",
-                    missing.join(", ")
-                );
-                EXIT_GATE
-            }
-            _ => EXIT_OK,
+        if !options.check_gate {
+            return EXIT_OK;
         }
+        let mut code = EXIT_OK;
+        if let Err(missing) = report.check_gate(&required) {
+            let _ = writeln!(
+                err,
+                "reach_audit: gate failed, missing {}",
+                missing.join(", ")
+            );
+            code = EXIT_GATE;
+        }
+        if let Some(missing) = report.missing_pairs().filter(|missing| !missing.is_empty()) {
+            let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                err,
+                "reach_audit: joint gate failed, missing {}",
+                missing.join(", ")
+            );
+            code = EXIT_GATE;
+        }
+        code
     }
 
     /// The `main` of a `reach_audit` tool over `targets`.
     pub fn main(targets: &[Target]) -> ExitCode {
+        main_with(targets, &[])
+    }
+
+    /// The `main` of a `reach_audit` tool over `targets` with the joint
+    /// profiles `joints` ([`run_with`]).
+    pub fn main_with(targets: &[Target], joints: &[Joint]) -> ExitCode {
         let args: Vec<String> = std::env::args_os()
             .skip(1)
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let code = run(
+        let code = run_with(
             &args,
             targets,
+            joints,
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
         );
@@ -1552,11 +2504,12 @@ mod tests {
 
     #[test]
     fn label_lists_are_unique_and_prefixed() {
-        let lists: [(&[&str], &str); 4] = [
+        let lists: [(&[&str], &str); 5] = [
             (labels::input::ALL, "input_"),
             (labels::mode::ALL, "mode_"),
             (labels::fault::ALL, "fault_"),
             (labels::oracle::ALL, "oracle_"),
+            (labels::audit::ALL, "audit_"),
         ];
         let mut seen = BTreeSet::new();
         for (list, prefix) in lists {
@@ -1784,8 +2737,595 @@ mod tests {
         assert_eq!(profile.prefix_plus_min_tape(), Some(20 + MIN_TAPE_LEN));
     }
 
+    mod joint {
+        use super::{
+            super::{
+                AxisValue, CampaignReport, Exclusion, ExtraCell, Gap, JointAxis, JointProfile,
+                JointWitnesses, MissingCell, labels, record_audit_modes,
+            },
+            counts, labels_of, term,
+        };
+        use crate::mode_liveness::ElectorKind;
+        use commonware_consensus::types::ViewDelta;
+        use labels::oracle;
+        use std::collections::BTreeSet;
+
+        const fn value(name: &'static str, all: &'static [&'static str]) -> AxisValue {
+            AxisValue {
+                name,
+                all,
+                any: &[],
+                none: &[],
+                safety_only: false,
+            }
+        }
+
+        const X0: AxisValue = value("x0", &["label_x0"]);
+        const X1: AxisValue = value("x1", &["label_x1"]);
+        const Y0: AxisValue = value("y0", &["label_y0"]);
+        const Y1: AxisValue = AxisValue {
+            name: "y1",
+            all: &[],
+            any: &["label_y1", "label_y1_alias"],
+            none: &["label_y0"],
+            safety_only: false,
+        };
+        const Z0: AxisValue = value("z0", &["label_z0"]);
+        const Z1: AxisValue = value("z1", &["label_z1"]);
+        const Z2: AxisValue = AxisValue {
+            safety_only: true,
+            ..value("z2", &["label_z2"])
+        };
+
+        const CHECKED: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
+        const SAFETY_ONLY: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_SAFETY_ONLY];
+
+        static PROFILE: JointProfile = JointProfile {
+            name: "test",
+            axes: &[
+                JointAxis {
+                    name: "x",
+                    values: &[X0, X1],
+                },
+                JointAxis {
+                    name: "y",
+                    values: &[Y0, Y1],
+                },
+                JointAxis {
+                    name: "z",
+                    values: &[Z0, Z1, Z2],
+                },
+            ],
+            excluded: &[Exclusion {
+                first: "x1",
+                second: "z2",
+                reason: "x1 has no z2",
+            }],
+            extra: &[ExtraCell {
+                values: &[X0, Y1, Z1],
+                events: &["label_event"],
+            }],
+            oracle: CHECKED,
+            safety_only_oracle: SAFETY_ONLY,
+            shown: &[oracle::LIVENESS_CHECKED],
+        };
+
+        /// The joint witnesses of runs that each reached `labels` and, when
+        /// `executed` is set, the safety label and the liveness verdict its
+        /// modes give: safety only beside `label_z2`, checked otherwise.
+        fn witnesses(runs: &[(&[&'static str], bool)]) -> JointWitnesses {
+            let mut report = CampaignReport::with_joint("test", &PROFILE);
+            for (labels, executed) in runs {
+                let mut reached: Vec<(&'static str, u64)> =
+                    labels.iter().map(|label| (*label, 1)).collect();
+                if *executed {
+                    reached.push((oracle::SAFETY_MEASURED, 1));
+                    reached.push(if labels.contains(&"label_z2") {
+                        (oracle::LIVENESS_SAFETY_ONLY, 1)
+                    } else {
+                        (oracle::LIVENESS_CHECKED, 1)
+                    });
+                }
+                report.record_run(40, None, &counts(&reached), &counts(&[]));
+            }
+            report.joint.expect("a joint report")
+        }
+
+        fn gap(witnesses: &JointWitnesses, values: &[&str]) -> Option<Gap> {
+            witnesses
+                .missing_pairs()
+                .into_iter()
+                .find(|cell| cell.values == values)
+                .map(|cell| cell.gap)
+        }
+
+        #[test]
+        fn the_test_profile_is_valid() {
+            assert_eq!(PROFILE.validate(), Ok(()));
+        }
+
+        /// A run that takes `x0` alone and another that takes `y0` alone
+        /// witness neither pair cell of both; one run that takes both and
+        /// reaches the oracle witnesses it.
+        #[test]
+        fn a_pair_needs_one_run_with_both_values() {
+            let apart = witnesses(&[(&["label_x0"], true), (&["label_y0"], true)]);
+            assert_eq!(gap(&apart, &["x0", "y0"]), Some(Gap::NotReached));
+            let together = witnesses(&[(&["label_x0", "label_y0"], true)]);
+            assert_eq!(gap(&together, &["x0", "y0"]), None);
+        }
+
+        /// A run that takes both values but reaches no oracle label, as a
+        /// decode audit does, leaves the cell decoded only; a run that reaches
+        /// one oracle label of two leaves it unwitnessed.
+        #[test]
+        fn a_witness_needs_every_oracle_label() {
+            let decoded = witnesses(&[(&["label_x0", "label_y0"], false)]);
+            assert_eq!(gap(&decoded, &["x0", "y0"]), Some(Gap::DecodedOnly));
+            for partial in [oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED] {
+                let run = witnesses(&[(&["label_x0", "label_y0", partial], false)]);
+                assert_eq!(
+                    gap(&run, &["x0", "y0"]),
+                    Some(Gap::Unwitnessed),
+                    "{partial}"
+                );
+            }
+            let both = witnesses(&[(&["label_x0", "label_y0", CHECKED[0], CHECKED[1]], false)]);
+            assert_eq!(gap(&both, &["x0", "y0"]), None);
+        }
+
+        /// A cell without a safety-only value needs a checked run that takes
+        /// no safety-only value, and one with `z2` a safety-only run: another
+        /// verdict, an unmeasured run, or a run that takes `z2` beside a cell
+        /// without it, leaves the cell unwitnessed.
+        #[test]
+        fn a_cell_needs_the_verdict_of_its_class() {
+            let checked = |values: &'static [&'static str]| [values, CHECKED].concat();
+            let safety_only = |values: &'static [&'static str]| [values, SAFETY_ONLY].concat();
+            let unmeasured = |values: &'static [&'static str]| {
+                [
+                    values,
+                    &[oracle::SAFETY_MEASURED, oracle::LIVENESS_UNMEASURED],
+                ]
+                .concat()
+            };
+            let cases: [(Vec<&'static str>, &[&str], Option<Gap>); 8] = [
+                (checked(&["label_x0", "label_y0"]), &["x0", "y0"], None),
+                (
+                    safety_only(&["label_x0", "label_y0"]),
+                    &["x0", "y0"],
+                    Some(Gap::Unwitnessed),
+                ),
+                (
+                    unmeasured(&["label_x0", "label_y0"]),
+                    &["x0", "y0"],
+                    Some(Gap::Unwitnessed),
+                ),
+                (safety_only(&["label_x0", "label_z2"]), &["x0", "z2"], None),
+                (
+                    checked(&["label_x0", "label_z2"]),
+                    &["x0", "z2"],
+                    Some(Gap::Unwitnessed),
+                ),
+                (
+                    unmeasured(&["label_x0", "label_z2"]),
+                    &["x0", "z2"],
+                    Some(Gap::Unwitnessed),
+                ),
+                // A run that takes `z2` is safety-only, whatever its verdict:
+                // it witnesses no cell without a safety-only value.
+                (
+                    checked(&["label_x0", "label_y0", "label_z2"]),
+                    &["x0", "y0"],
+                    Some(Gap::Unwitnessed),
+                ),
+                (
+                    safety_only(&["label_x0", "label_y0", "label_z2"]),
+                    &["x0", "y0"],
+                    Some(Gap::Unwitnessed),
+                ),
+            ];
+            for (labels, cell, expected) in cases {
+                let run = witnesses(&[(&labels, false)]);
+                assert_eq!(gap(&run, cell), expected, "{labels:?}");
+            }
+        }
+
+        /// A value of `any` and `none` labels: `y1` holds with either alias
+        /// and never beside `label_y0`.
+        #[test]
+        fn a_value_holds_on_its_label_predicate() {
+            let reached =
+                |labels: &'static [&'static str]| move |label: &str| labels.contains(&label);
+            assert!(Y1.holds(reached(&["label_y1"])));
+            assert!(Y1.holds(reached(&["label_y1_alias"])));
+            assert!(!Y1.holds(reached(&[])));
+            assert!(!Y1.holds(reached(&["label_y1", "label_y0"])));
+            assert!(X0.holds(reached(&["label_x0", "other"])));
+        }
+
+        /// An excluded pair is never missing and prints as excluded; an extra
+        /// cell needs one run with all of its values that also reached its
+        /// events.
+        #[test]
+        fn exclusions_are_not_required_and_extra_cells_are() {
+            let none = witnesses(&[]);
+            let missing = none.missing_pairs();
+            assert!(missing.iter().all(|cell| cell.values != ["x1", "z2"]));
+            assert!(missing.contains(&MissingCell {
+                values: vec!["x0", "y1", "z1"],
+                gap: Gap::NotReached,
+            }));
+            // 2*2 + 2*3 + 2*3 pair cells, one excluded, and one extra cell.
+            assert_eq!(missing.len(), 16 - 1 + 1);
+            let pairs = witnesses(&[
+                (&["label_x0", "label_y1"], true),
+                (&["label_y1", "label_z1"], true),
+                (&["label_x0", "label_z1"], true),
+            ]);
+            assert_eq!(gap(&pairs, &["x0", "y1"]), None);
+            assert_eq!(gap(&pairs, &["x0", "y1", "z1"]), Some(Gap::NotReached));
+            let triple = witnesses(&[(&["label_x0", "label_y1", "label_z1"], true)]);
+            assert_eq!(gap(&triple, &["x0", "y1"]), None);
+            assert_eq!(gap(&triple, &["x0", "y1", "z1"]), Some(Gap::Unwitnessed));
+            let event = witnesses(&[(&["label_x0", "label_y1", "label_z1", "label_event"], true)]);
+            assert_eq!(gap(&event, &["x0", "y1", "z1"]), None);
+            let text = none.format_text();
+            let empty = "0/0 oracle_liveness_checked=0 EMPTY";
+            assert!(
+                text.contains(&format!("  x1: z0 {empty} | z1 {empty} | z2 --\n")),
+                "{text}"
+            );
+            assert!(text.contains("  x1 x z2: x1 has no z2\n"), "{text}");
+            assert!(
+                text.contains(&format!("  x0 x y1 x z1 [label_event]: {empty}\n")),
+                "{text}"
+            );
+            assert!(
+                text.contains("witness: oracle_safety_measured oracle_liveness_checked; with a safety-only value (z2): oracle_safety_measured oracle_liveness_safety_only\n"),
+                "{text}"
+            );
+        }
+
+        /// The labels of the values of `row`.
+        fn row_run(row: &[&'static AxisValue]) -> Vec<&'static str> {
+            row.iter()
+                .flat_map(|value| value.all.iter().chain(value.any.iter().take(1)))
+                .copied()
+                .collect()
+        }
+
+        /// The rows of the covering array each take one value of every axis,
+        /// no excluded pair and a safety-only value only beside the safety-only
+        /// value of their first cell, and running each row once with the
+        /// verdict of its class witnesses every valid pair cell.
+        #[test]
+        fn the_covering_rows_cover_every_valid_pair() {
+            let rows = PROFILE.covering_rows();
+            assert_eq!(rows, PROFILE.covering_rows());
+            for row in &rows {
+                assert_eq!(row.len(), PROFILE.axes.len());
+                for (axis, value) in PROFILE.axes.iter().zip(row) {
+                    assert!(axis.values.contains(value), "{row:?}");
+                }
+                for (index, first) in row.iter().enumerate() {
+                    for second in &row[index + 1..] {
+                        assert!(
+                            PROFILE.exclusion(first.name, second.name).is_none(),
+                            "{row:?}"
+                        );
+                    }
+                }
+            }
+            let labels: Vec<Vec<&'static str>> = rows.iter().map(|row| row_run(row)).collect();
+            let runs: Vec<(&[&'static str], bool)> = labels
+                .iter()
+                .map(|labels| (labels.as_slice(), true))
+                .collect();
+            let missing = witnesses(&runs).missing_pairs();
+            // The extra cell is not a pair; every pair is witnessed.
+            assert!(
+                missing.iter().all(|cell| cell.values.len() == 3),
+                "{missing:?}"
+            );
+            // Four checked rows take the four x by y cells; two safety-only
+            // rows take z2 beside x0 and both y values.
+            assert!(rows.len() <= 4 + 2 + 1, "{} rows", rows.len());
+        }
+
+        /// Axes `a`, `b` and `c` of two values and `d` of three, with
+        /// `a0 x d0`, `c0 x d1` and `b0 x d2` excluded: a row that starts from
+        /// `a0 x b0` and takes `c0`, the first of two values of equal gain, has
+        /// no `d` value left, though `a0 x c0` lies in the row
+        /// `a0 b1 c0 d2`. The rows take only values that keep a valid
+        /// completion, and cover every valid pair. Without `d2`, `a0 x c0`
+        /// has no valid row, and the profile is refused.
+        #[test]
+        fn the_covering_rows_take_only_completable_values() {
+            const A: [AxisValue; 2] = [value("a0", &["a0"]), value("a1", &["a1"])];
+            const B: [AxisValue; 2] = [value("b0", &["b0"]), value("b1", &["b1"])];
+            const C: [AxisValue; 2] = [value("c0", &["c0"]), value("c1", &["c1"])];
+            const D: [AxisValue; 3] = [
+                value("d0", &["d0"]),
+                value("d1", &["d1"]),
+                value("d2", &["d2"]),
+            ];
+            const fn exclusion(first: &'static str, second: &'static str) -> Exclusion {
+                Exclusion {
+                    first,
+                    second,
+                    reason: "",
+                }
+            }
+            static PROFILE: JointProfile = JointProfile {
+                name: "dead_end",
+                axes: &[
+                    JointAxis {
+                        name: "a",
+                        values: &A,
+                    },
+                    JointAxis {
+                        name: "b",
+                        values: &B,
+                    },
+                    JointAxis {
+                        name: "c",
+                        values: &C,
+                    },
+                    JointAxis {
+                        name: "d",
+                        values: &D,
+                    },
+                ],
+                excluded: &[
+                    exclusion("a0", "d0"),
+                    exclusion("c0", "d1"),
+                    exclusion("b0", "d2"),
+                ],
+                extra: &[],
+                oracle: CHECKED,
+                safety_only_oracle: SAFETY_ONLY,
+                shown: &[],
+            };
+            assert_eq!(PROFILE.validate(), Ok(()));
+            let rows = PROFILE.covering_rows();
+            let mut report = CampaignReport::with_joint("dead_end", &PROFILE);
+            for row in &rows {
+                for (index, first) in row.iter().enumerate() {
+                    for second in &row[index + 1..] {
+                        assert!(
+                            PROFILE.exclusion(first.name, second.name).is_none(),
+                            "{row:?}"
+                        );
+                    }
+                }
+                let run: Vec<(&'static str, u64)> = row_run(row)
+                    .into_iter()
+                    .chain(CHECKED.iter().copied())
+                    .map(|label| (label, 1))
+                    .collect();
+                report.record_run(40, None, &counts(&run), &counts(&[]));
+            }
+            assert_eq!(report.missing_pairs(), Some(Vec::new()), "{rows:?}");
+            static UNCOVERABLE: JointProfile = JointProfile {
+                axes: &[
+                    PROFILE.axes[0],
+                    PROFILE.axes[1],
+                    PROFILE.axes[2],
+                    JointAxis {
+                        name: "d",
+                        values: D.split_at(2).0,
+                    },
+                ],
+                excluded: &[exclusion("a0", "d0"), exclusion("c0", "d1")],
+                ..PROFILE
+            };
+            assert_eq!(
+                UNCOVERABLE.validate(),
+                Err("a0 x c0 has no valid row".to_string())
+            );
+        }
+
+        #[test]
+        fn a_faulty_profile_is_refused() {
+            let refused = |profile: JointProfile, expected: &str| {
+                let err = profile.validate().unwrap_err();
+                assert!(err.contains(expected), "{err}");
+            };
+            let mut faulty = PROFILE;
+            faulty.excluded = &[Exclusion {
+                first: "x0",
+                second: "x1",
+                reason: "",
+            }];
+            refused(faulty, "on one axis");
+            faulty.excluded = &[Exclusion {
+                first: "x0",
+                second: "w",
+                reason: "",
+            }];
+            refused(faulty, "unknown value");
+            const X1_Z2: Exclusion = Exclusion {
+                first: "x1",
+                second: "z2",
+                reason: "",
+            };
+            const Z2_X1: Exclusion = Exclusion {
+                first: "z2",
+                second: "x1",
+                reason: "",
+            };
+            faulty.excluded = &[X1_Z2, X1_Z2];
+            refused(faulty, "exclusion x1 x z2 twice");
+            faulty.excluded = &[X1_Z2, Z2_X1];
+            refused(faulty, "exclusion z2 x x1 twice");
+            let mut faulty = PROFILE;
+            faulty.oracle = &[];
+            refused(faulty, "an empty oracle");
+            let mut faulty = PROFILE;
+            faulty.safety_only_oracle = &[];
+            refused(faulty, "an empty safety-only oracle");
+            let mut faulty = PROFILE;
+            faulty.shown = &[oracle::LIVENESS_CHECKED, oracle::LIVENESS_CHECKED];
+            refused(faulty, "shown label oracle_liveness_checked twice");
+            let mut faulty = PROFILE;
+            const OTHER_X0: AxisValue = value("x0", &["other"]);
+            faulty.extra = &[ExtraCell {
+                values: &[OTHER_X0],
+                events: &[],
+            }];
+            refused(faulty, "differs");
+            faulty.extra = &[ExtraCell {
+                values: &[],
+                events: &[],
+            }];
+            refused(faulty, "an extra cell without values");
+            faulty.extra = &[ExtraCell {
+                values: &[X1, Y0, Z2],
+                events: &[],
+            }];
+            refused(faulty, "extra cell takes the excluded pair x1 x z2");
+            faulty.extra = &[ExtraCell {
+                values: &[X0, Y0, X1],
+                events: &[],
+            }];
+            refused(faulty, "extra cell takes x0 and x1 of one axis");
+            const W: AxisValue = value("w", &["label_w"]);
+            faulty.extra = &[ExtraCell {
+                values: &[W, Y0, W],
+                events: &[],
+            }];
+            refused(faulty, "extra cell takes w and w of one axis");
+            let mut faulty = PROFILE;
+            faulty.axes = &[
+                JointAxis {
+                    name: "x",
+                    values: &[X0, X0],
+                },
+                JointAxis {
+                    name: "y",
+                    values: &[Y0],
+                },
+            ];
+            refused(faulty, "x0 twice");
+            // `x1 x y0` is valid, but `x1` admits no `z` value of its class.
+            let mut faulty = PROFILE;
+            faulty.excluded = &[
+                Exclusion {
+                    first: "x1",
+                    second: "z0",
+                    reason: "",
+                },
+                Exclusion {
+                    first: "x1",
+                    second: "z1",
+                    reason: "",
+                },
+            ];
+            refused(faulty, "x1 x y0 has no valid row");
+        }
+
+        /// A report with a joint profile formats its labels as one without.
+        #[test]
+        fn the_joint_leaves_the_label_report_unchanged() {
+            let runs: [&[(&'static str, u64)]; 2] = [
+                &[("label_x0", 1), (oracle::SAFETY_MEASURED, 1)],
+                &[("mode_n4", 2)],
+            ];
+            let mut plain = CampaignReport::new("t");
+            let mut joint = CampaignReport::with_joint("t", &PROFILE);
+            for run in runs {
+                plain.record_run(30, Some(28), &counts(run), &counts(&[]));
+                joint.record_run(30, Some(28), &counts(run), &counts(&[]));
+            }
+            assert_eq!(
+                plain.format_text(&["mode_n4"]),
+                joint.format_text(&["mode_n4"])
+            );
+            assert_eq!(
+                plain.format_json(&["mode_n4"]),
+                joint.format_json(&["mode_n4"])
+            );
+            assert_eq!(plain.missing_pairs(), None);
+            assert!(joint.missing_pairs().is_some());
+        }
+
+        /// A run keeps only the profile's labels, and the formats do not
+        /// depend on the order of the runs.
+        #[test]
+        fn the_joint_formats_are_deterministic() {
+            let runs: [(&[&'static str], bool); 3] = [
+                (&["label_x0", "label_y0", "mode_n4"], true),
+                (&["label_x1", "label_z2"], false),
+                (&["label_x0", "label_y1", "label_z1"], true),
+            ];
+            let one = witnesses(&runs);
+            let other = witnesses(&[runs[2], runs[0], runs[1]]);
+            assert_eq!(one.format_text(), other.format_text());
+            assert_eq!(one.format_json(), other.format_json());
+            assert!(one.tuples.keys().all(|tuple| !tuple.contains("mode_n4")));
+            let json = one.format_json();
+            assert!(json.starts_with("{\"joint\":\"test\",\"cells\":[{\"values\":[\"x0\",\"y0\"],\"excluded\":null,\"safety_only\":false,\"runs\":1,\"executed\":1,\"witnessed\":1,\"shown\":{\"oracle_liveness_checked\":1}},"), "{json}");
+            assert!(json.contains("{\"values\":[\"x1\",\"z2\"],\"excluded\":\"x1 has no z2\",\"safety_only\":true,\"runs\":1,\"executed\":0,\"witnessed\":0,"), "{json}");
+            assert!(
+                json.contains("{\"values\":[\"x1\",\"y0\"],\"gap\":\"not_reached\"}"),
+                "{json}"
+            );
+            assert!(
+                json.contains("{\"values\":[\"x0\",\"y1\",\"z1\"],\"gap\":\"unwitnessed\"}"),
+                "{json}"
+            );
+            assert!(json.ends_with("]}"), "{json}");
+        }
+
+        /// The audit labels name the term length, the lookahead and the
+        /// elector kind, with no lookahead for a single-view term.
+        #[test]
+        fn the_audit_labels_name_the_exact_values() {
+            use labels::audit;
+            let cases = [
+                (
+                    1,
+                    3,
+                    ElectorKind::Cyclic,
+                    [audit::TERM_1, audit::LOOKAHEAD_0, audit::ELECTOR_CYCLIC],
+                ),
+                (
+                    3,
+                    2,
+                    ElectorKind::Dynamic,
+                    [audit::TERM_3, audit::LOOKAHEAD_2, audit::ELECTOR_DYNAMIC],
+                ),
+                (
+                    4,
+                    5,
+                    ElectorKind::ScheduledNonCyclic,
+                    [
+                        audit::TERM_4,
+                        audit::LOOKAHEAD_5,
+                        audit::ELECTOR_SCHEDULED_NON_CYCLIC,
+                    ],
+                ),
+            ];
+            for (length, lookahead, elector, expected) in cases {
+                let labels = labels_of(|| {
+                    record_audit_modes(term(length), ViewDelta::new(lookahead), elector)
+                });
+                assert_eq!(
+                    labels,
+                    expected.into_iter().collect::<BTreeSet<_>>(),
+                    "{length} {lookahead}"
+                );
+            }
+            assert_eq!(audit::term(6), None);
+            assert_eq!(audit::lookahead(8), None);
+        }
+    }
+
     mod cli {
-        use super::super::{RequiredProfile, audit, labels, record};
+        use super::super::{
+            AxisValue, JointAxis, JointProfile, RequiredProfile, audit, labels, record,
+        };
         use std::{fs, path::PathBuf};
 
         const DECODED: &str = "decoded_label";
@@ -1975,6 +3515,132 @@ mod tests {
                 out,
                 "fake prefix_len=2\n  decode_required: decoded_label\n  execute_required: executed_label\n"
             );
+        }
+
+        /// A profile over the length class of an input, witnessed by the
+        /// execute-mode label.
+        static JOINT: JointProfile = JointProfile {
+            name: "fake_joint",
+            axes: &[
+                JointAxis {
+                    name: "class",
+                    values: &[
+                        AxisValue {
+                            name: "short",
+                            all: &[labels::input::SHORT],
+                            any: &[],
+                            none: &[],
+                            safety_only: false,
+                        },
+                        AxisValue {
+                            name: "normal",
+                            all: &[labels::input::NORMAL],
+                            any: &[],
+                            none: &[],
+                            safety_only: false,
+                        },
+                    ],
+                },
+                JointAxis {
+                    name: "run",
+                    values: &[AxisValue {
+                        name: "any",
+                        all: &[],
+                        any: &[],
+                        none: &[],
+                        safety_only: false,
+                    }],
+                },
+            ],
+            excluded: &[],
+            extra: &[],
+            oracle: &[EXECUTED],
+            safety_only_oracle: &[EXECUTED],
+            shown: &[],
+        };
+
+        const JOINTS: [audit::Joint; 1] = [audit::Joint {
+            target: "fake",
+            profile: &JOINT,
+        }];
+
+        fn run_joint(args: &[&str]) -> (i32, String, String) {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = audit::run_with(&args, &TARGETS, &JOINTS, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+
+        /// With `--joint`, the report ends with the matrix, and the gate
+        /// fails on a decoded-only or unreached cell, naming it.
+        #[test]
+        fn the_joint_gate_names_every_cell_without_a_witness() {
+            let dir = corpus("joint", &[("a", &[1])]);
+            let path = dir.to_str().unwrap();
+            let args = [
+                "--target",
+                "fake",
+                "--corpus",
+                path,
+                "--joint",
+                "--check-gate",
+            ];
+            let (code, out, err) = run_joint(&args);
+            assert_eq!(code, audit::EXIT_GATE);
+            assert!(out.contains("joint: fake_joint\n"), "{out}");
+            assert!(out.contains("  short: any 0/1 DECODED-ONLY\n"), "{out}");
+            assert!(
+                err.contains(
+                    "joint gate failed, missing short x any (decoded only), normal x any (not reached)"
+                ),
+                "{err}"
+            );
+            let execute = [&args[..], &["--mode", "execute"]].concat();
+            let (code, out, err) = run_joint(&execute);
+            assert_eq!(code, audit::EXIT_GATE);
+            assert!(out.contains("  short: any 1/1\n"), "{out}");
+            assert!(
+                err.contains("missing normal x any (not reached)\n"),
+                "{err}"
+            );
+            // The fake's execute entry records no decode label, so only the
+            // label gate fails once every cell has a witness.
+            fs::write(dir.join("b"), [1; 16]).unwrap();
+            let (code, out, err) = run_joint(&execute);
+            assert_eq!(code, audit::EXIT_GATE);
+            assert!(out.ends_with("missing pairs: none\n"), "{out}");
+            assert!(!err.contains("joint gate"), "{err}");
+            let json = [&execute[..], &["--json"]].concat();
+            let (_, out, _) = run_joint(&json);
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 2, "{out}");
+            assert!(lines[0].starts_with("{\"target\":\"fake\","), "{out}");
+            assert!(lines[1].starts_with("{\"joint\":\"fake_joint\","), "{out}");
+            assert!(lines[1].ends_with("\"missing\":[]}"), "{out}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// Without `--joint` the report has no matrix, and a target without
+        /// a joint profile refuses the flag.
+        #[test]
+        fn the_joint_is_opt_in() {
+            let dir = corpus("joint-opt-in", &[("a", &[1])]);
+            let path = dir.to_str().unwrap();
+            let args = ["--target", "fake", "--corpus", path, "--check-gate"];
+            let (code, out, _) = run_joint(&args);
+            assert_eq!((code, run(&args).1), (audit::EXIT_OK, out.clone()));
+            assert!(!out.contains("joint"), "{out}");
+            let (code, _, err) = run(&["--target", "fake", "--corpus", path, "--joint"]);
+            assert_eq!(code, audit::EXIT_USAGE);
+            assert!(err.contains("fake has no joint profile"), "{err}");
+            let (code, out, _) = run_joint(&["--list-targets"]);
+            assert_eq!(code, audit::EXIT_OK);
+            assert!(out.ends_with("  joint: fake_joint\n"), "{out}");
+            fs::remove_dir_all(&dir).unwrap();
         }
     }
 }
