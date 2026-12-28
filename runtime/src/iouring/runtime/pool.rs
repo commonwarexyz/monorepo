@@ -155,12 +155,18 @@ impl Worker {
     /// task requeues itself, [`BATCH_SIZE`] polls end the batch regardless.
     #[inline]
     pub(super) fn poll_pool(
-        &mut self,
+        &self,
         pool: &Pool,
         searcher: &mut Searcher<'_>,
         shift: &mut Shift<'_>,
         owner: NonZeroU64,
     ) {
+        // A turn often starts with nothing to poll, as after a wait that a
+        // completion or a timer ended, so look before reading the clock.
+        let Some(mut runnable) = self.next_runnable(shift) else {
+            return;
+        };
+
         let start = Instant::now();
         let time = if self.backlog {
             BACKLOG_SLICE
@@ -177,27 +183,7 @@ impl Worker {
 
         let mut polled = 0;
         let mut check = 1;
-        while polled < BATCH_SIZE {
-            if polled == check {
-                let now = Instant::now();
-                if now < end {
-                    check = if self.backlog {
-                        polled + 1
-                    } else {
-                        recheck(polled, now - start, end - now)
-                    };
-                } else if self.local.borrow().ready().room() > 0 {
-                    break;
-                } else {
-                    check += 1;
-                }
-            }
-
-            let Some(runnable) = self.next_runnable(shift) else {
-                break;
-            };
-            polled += 1;
-
+        loop {
             // User code can wake a backlog and wait for a peer to run it.
             // Return the count so those wakes can kick a parked peer.
             searcher.leave_search();
@@ -218,6 +204,31 @@ impl Worker {
                 // the runnable's runs no user code.
                 AfterPoll::Retire(task) => drop(self.shared.tasks.remove(&task)),
             }
+
+            polled += 1;
+            if polled == BATCH_SIZE {
+                break;
+            }
+
+            if polled == check {
+                let now = Instant::now();
+                if now < end {
+                    check = if self.backlog {
+                        polled + 1
+                    } else {
+                        recheck(polled, now - start, end - now)
+                    };
+                } else if self.local.borrow().ready().room() > 0 {
+                    break;
+                } else {
+                    check += 1;
+                }
+            }
+
+            let Some(next) = self.next_runnable(shift) else {
+                break;
+            };
+            runnable = next;
         }
     }
 
