@@ -40,8 +40,6 @@ use terms::{all_reflexive, descends, is_collision, merkle_preconditions, reflexi
 /// sit in different peaks of different layouts, and a verifier that did not tie each element to
 /// its position would break it; so would one that used another leaf count, inactive peaks, start
 /// or elements than the caller gave, or ignored an error.
-/// Link to production: calls `<Bagging as PartialEq>::eq`, `<Position as Deref>::deref`, `<Position as TryFrom>::try_from`, `Bagging::domain`, `Location::as_u64`, `Location::new`, `Position::new`, `Proof::verify_range_inclusion`.
-/// Depends 64% on lawful code (statement 8%, assumptions 0%, plumbing 56%) of 1770 lines.
 pub(crate) fn verify_range_binding<
     F: AssumedFamily,
     H: commonware_cryptography::Hasher,
@@ -140,8 +138,6 @@ pub(crate) fn verify_range_binding<
 /// It rules out a server that proves another element at a location through
 /// `verify_multi_inclusion`. A verifier that did not tie each element to its location would break
 /// it, and so would one that used other elements, leaf count or inactive peaks than the caller gave.
-/// Link to production: calls `<Bagging as PartialEq>::eq`, `<Position as Deref>::deref`, `<Position as TryFrom>::try_from`, `Bagging::domain`, `Location::as_u64`, `Location::new`, `Position::as_u64`, `Position::new`, `Proof::verify_multi_inclusion`, `merkle::multi_proof_positions`.
-/// Depends 66% on lawful code (statement 7%, assumptions 0%, plumbing 59%) of 1451 lines.
 pub(crate) fn verify_multi_binding<
     F: AssumedFamily,
     H: commonware_cryptography::Hasher,
@@ -245,8 +241,6 @@ pub(crate) fn verify_multi_binding<
 /// Without it, a verifier that rejects every proof would satisfy `verify_multi_binding`, and so
 /// would a `multi_proof_positions` that left out a witness the verifier needs, which would make
 /// every proof production builds fail. The law pins the root to the one `range_root` gives.
-/// Link to production: calls `<Bagging as PartialEq>::eq`, `<Location as Deref>::deref`, `<Position as Deref>::deref`, `<Position as TryFrom>::try_from`, `Bagging::domain`, `Location::as_u64`, `Location::new`, `Position::new`, `Proof::verify_multi_inclusion`.
-/// Depends 56% on lawful code (statement 9%, assumptions 7%, plumbing 40%) of 1096 lines.
 pub(crate) fn multi_completeness<
     F: AssumedFamily,
     H: commonware_cryptography::Hasher,
@@ -321,8 +315,6 @@ pub(crate) fn multi_completeness<
 /// would a prover that lays out the digests in another order than the verifier reads them:
 /// another split of the peaks around the range into accumulators and listed peaks, or the
 /// siblings in another order. The law pins the root to the one `range_root` gives.
-/// Link to production: calls `<Bagging as PartialEq>::eq`, `<Location as Deref>::deref`, `<Position as Deref>::deref`, `<Position as TryFrom>::try_from`, `Bagging::domain`, `Location::new`, `Position::new`, `Proof::verify_element_inclusion`, `Proof::verify_range_inclusion`, `RangePlan::build`, `RangePlan::new`.
-/// Depends 44% on lawful code (statement 8%, assumptions 2%, plumbing 34%) of 1290 lines.
 pub(crate) fn range_completeness<
     F: AssumedFamily,
     H: commonware_cryptography::Hasher,

@@ -59,8 +59,6 @@ use super::{
 /// (`scalar_mul_is_elementwise`), so a wrong product here would corrupt recovery shards without
 /// any error. It compares production with `polynomial_mul`, which uses no table, and covers zero,
 /// which has no logarithm and which `mul` handles apart.
-/// Link to production: calls `reed_solomon::engine::tables::get_exp_log`, `reed_solomon::engine::tables::mul`.
-/// Depends 40% on lawful code (statement 8%, assumptions 32%, plumbing 0%) of 108 lines.
 pub fn mul_is_polynomial_mul(input: &inputs::MulIsPolynomialMul) -> bool {
     let a = input.a;
     let log_m = input.log_m;
@@ -77,8 +75,6 @@ pub fn mul_is_polynomial_mul(input: &inputs::MulIsPolynomialMul) -> bool {
 /// split between byte `i` and byte `i + SHARD_CHUNK_BYTES / 2`, so a layout bug would mix
 /// neighbouring elements. `mul16_chunk` and the nibble tables `mul16_entry` are the model's;
 /// `scalar_mul_is_elementwise` states the same of production's `Scalar` engine.
-/// Link to production: calls `reed_solomon::engine::tables::mul`; `mul16_chunk` MODEL ONLY.
-/// Depends 84% on lawful code (statement 12%, assumptions 72%, plumbing 0%) of 122 lines.
 pub fn chunk_mul_is_elementwise(input: &inputs::ChunkMulIsElementwise) -> bool {
     let chunk = input.chunk;
     let log_m = input.log_m;
@@ -102,8 +98,6 @@ pub fn chunk_mul_is_elementwise(input: &inputs::ChunkMulIsElementwise) -> bool {
 /// mixes neighbours.
 /// `mul16_add_chunk` is the model's; `high_rate_encoder_matches_schedule` and
 /// `low_rate_encoder_matches_schedule` run the butterflies of production's `Scalar` engine.
-/// Link to production: calls `reed_solomon::engine::tables::mul`; `mul16_add_chunk` MODEL ONLY.
-/// Depends 84% on lawful code (statement 12%, assumptions 72%, plumbing 0%) of 128 lines.
 pub fn chunk_mul_add_is_elementwise(input: &inputs::ChunkMulAddIsElementwise) -> bool {
     let x = input.x;
     let y = input.y;
@@ -136,8 +130,6 @@ pub fn chunk_mul_add_is_elementwise(input: &inputs::ChunkMulAddIsElementwise) ->
 /// holds for every input and the law fixes each recovery shard.
 /// `high_rate_encoder_matches_schedule` carries it to every element of the shards of
 /// `HighRateEncoder`.
-/// Link to production: `<HighRateEncoder as RateEncoder>::encode` proved (`high_rate_encoder_matches_schedule`).
-/// Depends 97% on lawful code (statement 5%, assumptions 92%, plumbing 0%) of 678 lines.
 pub fn encode_high_evaluates_codeword_polynomial(
     input: &inputs::EncodeHighEvaluatesCodewordPolynomial,
 ) -> bool {
@@ -186,8 +178,6 @@ pub fn encode_high_evaluates_codeword_polynomial(
 /// encoder that added a constant or depended on its inputs in any nonlinear way would fail it.
 /// `high_rate_encoder_matches_schedule` carries it to every element of the shards of
 /// `HighRateEncoder`.
-/// Link to production: `<HighRateEncoder as RateEncoder>::encode` proved (`high_rate_encoder_matches_schedule`).
-/// Depends 97% on lawful code (statement 4%, assumptions 91%, plumbing 2%) of 614 lines.
 pub fn encode_high_is_linear(input: &inputs::EncodeHighIsLinear) -> bool {
     let a = &input.a;
     let b = &input.b;
@@ -236,8 +226,6 @@ pub fn encode_high_is_linear(input: &inputs::EncodeHighIsLinear) -> bool {
 /// It is about the model's decoder. `high_rate_restores_originals` states that production's
 /// `HighRateDecoder` restores the originals, byte for byte; no law states the restored recovery
 /// shards of production.
-/// Link to production: `<HighRateEncoder as RateEncoder>::encode` proved (`high_rate_encoder_matches_schedule`); `decode_high` MODEL ONLY.
-/// Depends 92% on lawful code (statement 7%, assumptions 82%, plumbing 3%) of 926 lines.
 pub fn decode_high_restores_erasures(input: &inputs::DecodeHighRestoresErasures) -> bool {
     let work = &input.work;
     let original_count = input.original_count;
@@ -316,8 +304,6 @@ pub fn decode_high_restores_erasures(input: &inputs::DecodeHighRestoresErasures)
 /// hypothesis holds for every input and the law fixes each recovery shard.
 /// `low_rate_encoder_matches_schedule` carries it to every element of the shards of
 /// `LowRateEncoder`.
-/// Link to production: `<LowRateEncoder as RateEncoder>::encode` proved (`low_rate_encoder_matches_schedule`).
-/// Depends 97% on lawful code (statement 5%, assumptions 92%, plumbing 0%) of 668 lines.
 pub fn encode_low_evaluates_codeword_polynomial(
     input: &inputs::EncodeLowEvaluatesCodewordPolynomial,
 ) -> bool {
@@ -364,8 +350,6 @@ pub fn encode_low_evaluates_codeword_polynomial(
 /// encoder that added a constant or depended on its inputs in any nonlinear way would fail it.
 /// `low_rate_encoder_matches_schedule` carries it to every element of the shards of
 /// `LowRateEncoder`.
-/// Link to production: `<LowRateEncoder as RateEncoder>::encode` proved (`low_rate_encoder_matches_schedule`).
-/// Depends 97% on lawful code (statement 4%, assumptions 91%, plumbing 2%) of 611 lines.
 pub fn encode_low_is_linear(input: &inputs::EncodeLowIsLinear) -> bool {
     let a = &input.a;
     let b = &input.b;
@@ -415,8 +399,6 @@ pub fn encode_low_is_linear(input: &inputs::EncodeLowIsLinear) -> bool {
 /// It is about the model's decoder. `low_rate_restores_originals` states that production's
 /// `LowRateDecoder` restores the originals, byte for byte; no law states the restored recovery
 /// shards of production.
-/// Link to production: `<LowRateEncoder as RateEncoder>::encode` proved (`low_rate_encoder_matches_schedule`); `decode_low` MODEL ONLY.
-/// Depends 93% on lawful code (statement 7%, assumptions 81%, plumbing 5%) of 1003 lines.
 pub fn decode_low_restores_erasures(input: &inputs::DecodeLowRestoresErasures) -> bool {
     let work = &input.work;
     let original_count = input.original_count;
@@ -494,8 +476,6 @@ pub fn decode_low_restores_erasures(input: &inputs::DecodeLowRestoresErasures) -
 /// each original. With `encode_high_evaluates_codeword_polynomial`, recovery shards hold the values
 /// of the codeword polynomials of the elements. An encoder that mixed elements, misplaced the bytes
 /// of a partial last chunk or ran another schedule would break it.
-/// Link to production: calls `<HighRateEncoder as RateEncoder>::add_original_shard`, `<HighRateEncoder as RateEncoder>::encode`, `<HighRateEncoder as RateEncoder>::new`, `EncoderResult::recovery`, `Scalar::new`.
-/// Depends 43% on lawful code (statement 2%, assumptions 35%, plumbing 6%) of 1616 lines.
 pub fn high_rate_encoder_matches_schedule(input: &inputs::HighRateEncoderMatchesSchedule) -> bool {
     let originals = input.originals.as_slice();
     let recovery_count = input.recovery_count;
@@ -534,8 +514,6 @@ pub fn high_rate_encoder_matches_schedule(input: &inputs::HighRateEncoderMatches
 /// to restore only if every original was received. This is the promise of the codec, stated on the
 /// bytes a caller holds: no choice of received shards makes the decoder return a wrong original.
 /// It says nothing about restored recovery shards, which `input.compute_recovery` asks for.
-/// Link to production: calls `<HighRateDecoder as RateDecoder>::add_original_shard`, `<HighRateDecoder as RateDecoder>::add_recovery_shard`, `<HighRateDecoder as RateDecoder>::decode`, `<HighRateDecoder as RateDecoder>::new`, `<HighRateEncoder as RateEncoder>::add_original_shard`, `<HighRateEncoder as RateEncoder>::encode`, `<HighRateEncoder as RateEncoder>::new`, `DecoderResult::original`, `EncoderResult::recovery`, `Scalar::new`.
-/// Depends 13% on lawful code (statement 3%, assumptions 1%, plumbing 9%) of 1655 lines.
 pub fn high_rate_restores_originals(input: &inputs::HighRateRestoresOriginals) -> bool {
     let originals = input.originals.as_slice();
     let recovery_count = input.recovery_count;
@@ -590,8 +568,6 @@ pub fn high_rate_restores_originals(input: &inputs::HighRateRestoresOriginals) -
 /// each original. With `encode_low_evaluates_codeword_polynomial`, recovery shards hold the values
 /// of the codeword polynomials of the elements. An encoder that mixed elements, misplaced the bytes
 /// of a partial last chunk or ran another schedule would break it.
-/// Link to production: calls `<LowRateEncoder as RateEncoder>::add_original_shard`, `<LowRateEncoder as RateEncoder>::encode`, `<LowRateEncoder as RateEncoder>::new`, `EncoderResult::recovery`, `Scalar::new`.
-/// Depends 42% on lawful code (statement 2%, assumptions 34%, plumbing 6%) of 1619 lines.
 pub fn low_rate_encoder_matches_schedule(input: &inputs::LowRateEncoderMatchesSchedule) -> bool {
     let originals = input.originals.as_slice();
     let recovery_count = input.recovery_count;
@@ -630,8 +606,6 @@ pub fn low_rate_encoder_matches_schedule(input: &inputs::LowRateEncoderMatchesSc
 /// to restore only if every original was received. This is the promise of the codec, stated on the
 /// bytes a caller holds: no choice of received shards makes the decoder return a wrong original.
 /// It says nothing about restored recovery shards, which `input.compute_recovery` asks for.
-/// Link to production: calls `<LowRateDecoder as RateDecoder>::add_original_shard`, `<LowRateDecoder as RateDecoder>::add_recovery_shard`, `<LowRateDecoder as RateDecoder>::decode`, `<LowRateDecoder as RateDecoder>::new`, `<LowRateEncoder as RateEncoder>::add_original_shard`, `<LowRateEncoder as RateEncoder>::encode`, `<LowRateEncoder as RateEncoder>::new`, `DecoderResult::original`, `EncoderResult::recovery`, `Scalar::new`.
-/// Depends 13% on lawful code (statement 3%, assumptions 1%, plumbing 9%) of 1678 lines.
 pub fn low_rate_restores_originals(input: &inputs::LowRateRestoresOriginals) -> bool {
     let originals = input.originals.as_slice();
     let recovery_count = input.recovery_count;
@@ -683,8 +657,6 @@ pub fn low_rate_restores_originals(input: &inputs::LowRateRestoresOriginals) -> 
 /// chunk `c` after `Scalar::mul` is `mul` of element `i` of chunk `c`, whatever the other elements
 /// are. The decoders scale the received shards and reveal the missing ones with it, so a product that
 /// mixed elements or read the wrong table would corrupt restored shards.
-/// Link to production: calls `<Scalar as Engine>::mul`, `Scalar::new`, `reed_solomon::engine::tables::get_exp_log`, `reed_solomon::engine::tables::mul`.
-/// Depends 11% on lawful code (statement 10%, assumptions 1%, plumbing 0%) of 200 lines.
 pub fn scalar_mul_is_elementwise(input: &inputs::ScalarMulIsElementwise) -> bool {
     let log_m = input.log_m;
     let c = input.c;

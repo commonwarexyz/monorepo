@@ -5,7 +5,7 @@
 //! The code is the model of production's scheme in [`rules`], run on the [`Model`] of
 //! [`super::environment::model`]. [`check_matches_rules`] proves that production's `check` does
 //! what the model's does; that production's `encode` and `decode` do is not proved, which the
-//! line `Link to production` of a law says. Each law takes the model and one struct of
+//! report of `cargo lawful audit` says of each law. Each law takes the model and one struct of
 //! [`inputs`]; the laws that hold for every implementation of [`Backend`] take any backend
 //! instead. The hash and the commitment are arbitrary, so the laws that need them to bind name what would break it, in [`terms`]. The
 //! two laws that promise that decoding succeeds assume that the erasure code's table is maximum
@@ -40,8 +40,6 @@ use terms::{
 /// succeeds and pins every field of the checked shard, which decode later compares, so a `check`
 /// that hashed other bytes, verified another position or recorded another commitment would break
 /// it.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`); `encode` MODEL ONLY.
-/// Depends 100% on lawful code (statement 22%, assumptions 33%, plumbing 45%) of 359 lines.
 pub(crate) fn encoded_shards_check<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::EncodedShardsCheck,
@@ -66,8 +64,6 @@ pub(crate) fn encoded_shards_check<H: Hash<Vec<u8>, Digest = Digest>, C: Commitm
 /// without which erasure coding buys no availability. Every honest encoding meets its hypothesis,
 /// and it requires `Ok` with the exact bytes, so a decode that always fails, which satisfies every
 /// safety law here, violates it.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`); `decode`, `encode` MODEL ONLY.
-/// Depends 100% on lawful code (statement 4%, assumptions 22%, plumbing 74%) of 681 lines.
 pub(crate) fn encoded_shards_decode<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::EncodedShardsDecode,
@@ -102,8 +98,6 @@ pub(crate) fn encoded_shards_decode<H: Hash<Vec<u8>, Digest = Digest>, C: Commit
 /// different shards sent by a malicious encoder. The shard sets are arbitrary, so a decode that
 /// reconstructed from `min` shards without checking the rest of the codeword against the commitment
 /// would break it without any collision.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`); `decode`, `encode` MODEL ONLY.
-/// Depends 100% on lawful code (statement 14%, assumptions 21%, plumbing 65%) of 746 lines.
 pub(crate) fn decodes_agree<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::TwoDecodes<C::Proof>,
@@ -140,8 +134,6 @@ pub(crate) fn decodes_agree<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
 /// that some participants decode and others, holding `min` checked shards, cannot: once anyone
 /// decodes, everyone can. It is stronger than [`decodes_agree`], which a decode that fails on some
 /// valid sets of shards still satisfies.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`); `decode`, `encode` MODEL ONLY.
-/// Depends 100% on lawful code (statement 11%, assumptions 20%, plumbing 69%) of 745 lines.
 pub(crate) fn decoding_is_all_or_nothing<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::TwoDecodes<C::Proof>,
@@ -182,8 +174,6 @@ pub(crate) fn decoding_is_all_or_nothing<H: Hash<Vec<u8>, Digest = Digest>, C: C
 /// Commitments guarantee of `Scheme`: a commitment identifies its data, so callers can use it as the
 /// data's name. A commitment to another layout of the same bytes (other padding, width or positions)
 /// would decode under a decode that did not check the layout and rebuild the commitment.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`); `decode`, `encode` MODEL ONLY.
-/// Depends 100% on lawful code (statement 4%, assumptions 23%, plumbing 73%) of 655 lines.
 pub(crate) fn decode_commits_canonically<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::DecodeCommitsCanonically<C::Proof>,
@@ -218,8 +208,6 @@ pub(crate) fn decode_commits_canonically<H: Hash<Vec<u8>, Digest = Digest>, C: C
 /// not the canonical one, so that different sets of shards reconstruct different data. Any party
 /// can build such a commitment, and a decode that skipped the comparison of the re-encoded recovery
 /// shards, or the rebuild of the commitment after reconstruction, would accept it.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`); `decode`, `encode` MODEL ONLY.
-/// Depends 100% on lawful code (statement 11%, assumptions 21%, plumbing 68%) of 725 lines.
 pub(crate) fn forged_codeword_fails<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::ForgedCodewordFails,
@@ -255,8 +243,6 @@ pub(crate) fn forged_codeword_fails<H: Hash<Vec<u8>, Digest = Digest>, C: Commit
 /// It holds for every backend and for arbitrary checked shards, so a foreign shard may carry the
 /// same bytes as an honest one; decode must reject it on the commitment it was checked against, not
 /// on its bytes.
-/// Link to production: `decode` MODEL ONLY; no proved link (`ReedSolomon` fixes production's backend, so a law through it could not range over every MDS code and commitment).
-/// Depends 100% on lawful code (statement 11%, assumptions 0%, plumbing 89%) of 361 lines.
 pub(crate) fn decode_rejects_other_commitments<B: Backend<Shard = Vec<u8>, Digest = Digest>>(
     env: &B,
     input: &inputs::DecodeRejectsOtherCommitments,
@@ -287,8 +273,6 @@ pub(crate) fn decode_rejects_other_commitments<B: Backend<Shard = Vec<u8>, Diges
 /// for one position, both accepted, which decode relies on to treat a checked shard as the
 /// committed one. It pins every field `check` returns, so a `check` that took the digest from the
 /// opening rather than hashing the shard would break it.
-/// Link to production: `<ReedSolomon as Scheme>::check` proved (`check_matches_rules`).
-/// Depends 100% on lawful code (statement 17%, assumptions 57%, plumbing 26%) of 214 lines.
 pub(crate) fn check_binds<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::CheckBinds<C::Proof>,
@@ -327,8 +311,6 @@ pub(crate) fn check_binds<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
 /// participants holding the same shards could disagree. It holds for arbitrary checked shards
 /// although decode takes its width from the first shard it is given, and a decode that took the
 /// first `min` shards given rather than the shards at the first positions would break it.
-/// Link to production: `decode` MODEL ONLY; no proved link (`ReedSolomon` fixes production's backend, so a law through it could not range over every MDS code and commitment).
-/// Depends 100% on lawful code (statement 6%, assumptions 25%, plumbing 69%) of 469 lines.
 pub(crate) fn decode_ignores_order<H: Hash<Vec<u8>, Digest = Digest>, C: Commitment>(
     model: &Model<H, C>,
     input: &inputs::DecodeIgnoresOrder,
@@ -359,8 +341,6 @@ pub(crate) fn decode_ignores_order<H: Hash<Vec<u8>, Digest = Digest>, C: Commitm
 /// for every backend. It rules out reaching the `min` threshold by repeating one shard. A list of
 /// honest shards with one repeated meets the hypothesis, and a decode that overwrote the earlier
 /// shard at that position would count past `min` with fewer positions.
-/// Link to production: `decode` MODEL ONLY; no proved link (`ReedSolomon` fixes production's backend, so a law through it could not range over every MDS code and commitment).
-/// Depends 100% on lawful code (statement 15%, assumptions 0%, plumbing 85%) of 388 lines.
 pub(crate) fn decode_rejects_duplicates<B: Backend<Shard = Vec<u8>, Digest = Digest>>(
     env: &B,
     input: &inputs::DecodeRejectsDuplicates,
@@ -393,8 +373,6 @@ pub(crate) fn decode_rejects_duplicates<B: Backend<Shard = Vec<u8>, Digest = Dig
 /// fit a `u16`, which the model cannot express, is rejected with `TooManyTotalShards`. It links the
 /// laws about [`rules::check`] to production: a `check` that skipped or reordered a test, hashed
 /// other bytes or verified another position would break it.
-/// Link to production: calls `<ReedSolomon as Scheme>::check`, `Config::total_shards`.
-/// Depends 71% on lawful code (statement 19%, assumptions 0%, plumbing 52%) of 251 lines.
 pub(crate) fn check_matches_rules<H: Hasher>(input: &inputs::CheckMatchesRules<H::Digest>) -> bool {
     let config = &input.config;
     let commitment = &input.commitment;

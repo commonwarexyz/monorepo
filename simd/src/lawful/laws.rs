@@ -12,8 +12,6 @@ use terms::XorOne;
 /// Mirrors `check_consistent` over `EmulatedScalar`, `EmulatedX86V3`, `EmulatedX86V4C`,
 /// `EmulatedArmV9`, and `EmulatedNeon`, exercising the `portable`, `x86_v4c`, `arm_v9`,
 /// and `neon` paths.
-/// Link to production: no proved link (calls the five Emulated* Simd impls directly; runtime dispatch and Native* backends use unsafe intrinsics).
-/// Depends 2% on lawful code (statement 2%, assumptions 0%, plumbing 0%) of 1622 lines.
 pub(crate) fn xor_one_consistent(input: &inputs::XorOneConsistent) -> bool {
     let op = XorOne(input.value);
     let expected = op.run_portable(EmulatedScalar);

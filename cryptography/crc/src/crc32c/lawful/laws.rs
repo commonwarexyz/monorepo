@@ -10,8 +10,6 @@ use inputs::Crc32cWord;
 /// **Table-driven `portable` CRC-32C agrees with `simd::full_words` on every 8-byte word.** (Safety.)
 /// Checks `portable` against `full_words` across `EmulatedX86V3`, `EmulatedX86V4C`,
 /// `EmulatedArmV9`, and `EmulatedNeon` for every initial CRC state and 8-byte word.
-/// Link to production: no proved link (compares internal crc32c::portable and simd::full_words across Emulated* backends; public checksum/extend go through runtime dispatch).
-/// Depends 14% on lawful code (statement 14%, assumptions 0%, plumbing 0%) of 56 lines.
 pub(crate) fn crc32c_word_consistent(input: &Crc32cWord) -> bool {
     let expected = portable(input.crc, &input.word);
     let words = [input.word];

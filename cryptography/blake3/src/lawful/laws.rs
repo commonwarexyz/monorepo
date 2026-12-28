@@ -27,8 +27,6 @@ use crate::{
 /// block, for whole blocks up to a chunk, for shorter messages, and for 4, 8 and 16 chunks; the
 /// others walk the tree in batches and merge on a stack. A wrong flag, counter, padding or merge in
 /// any of them gives another digest for some message, and so a peer that disagrees.
-/// Link to production: calls `Hash::as_bytes`, `hash`.
-/// Depends 11% on lawful code (statement 0%, assumptions 10%, plumbing 1%) of 1666 lines.
 pub(crate) fn hash_is_blake3(input: &inputs::HashIsBlake3) -> bool {
     if !fits(&input.message) {
         return true;
@@ -44,8 +42,6 @@ pub(crate) fn hash_is_blake3(input: &inputs::HashIsBlake3) -> bool {
 /// `isize::MAX` bytes, which no Rust slice has. The mode has its own flag, which every compression
 /// must carry, and its key replaces the initial value in the chunks and in the parents: a kernel
 /// that kept either from the unkeyed mode would pass `hash_is_blake3` and fail this law.
-/// Link to production: calls `Hash::as_bytes`, `keyed_hash`.
-/// Depends 13% on lawful code (statement 1%, assumptions 11%, plumbing 1%) of 1559 lines.
 pub(crate) fn keyed_hash_is_blake3(input: &inputs::KeyedHashIsBlake3) -> bool {
     if !fits(&input.message) {
         return true;
@@ -63,8 +59,6 @@ pub(crate) fn keyed_hash_is_blake3(input: &inputs::KeyedHashIsBlake3) -> bool {
 /// aligned subtrees between them in one call and merges them on its stack. A subtree that is not
 /// aligned, or a full chunk taken before it is known not to be the last, gives a wrong digest only
 /// for some ways to cut a message, which tests with fixed cuts can miss.
-/// Link to production: calls `Hash::as_bytes`, `Hasher::finalize`, `Hasher::new`, `Hasher::update`.
-/// Depends 9% on lawful code (statement 0%, assumptions 7%, plumbing 2%) of 2392 lines.
 pub(crate) fn streaming_is_blake3(input: &inputs::StreamingIsBlake3) -> bool {
     let Some(message) = concat(&input.updates) else {
         return true;
@@ -82,8 +76,6 @@ pub(crate) fn streaming_is_blake3(input: &inputs::StreamingIsBlake3) -> bool {
 /// that divides an offset other than zero, and the offsets of the bytes must fit in `u64`. Workers
 /// that split a message call this function; a counter relative to the subtree instead of the
 /// message, or a root flag, would show only in the merged digest.
-/// Link to production: calls `hazmat::hash_subtree_non_root`.
-/// Depends 12% on lawful code (statement 1%, assumptions 10%, plumbing 1%) of 1605 lines.
 pub(crate) fn subtree_is_blake3(input: &inputs::SubtreeIsBlake3) -> bool {
     if !is_subtree(&input.bytes, input.offset) {
         return true;
@@ -106,8 +98,6 @@ pub(crate) fn subtree_is_blake3(input: &inputs::SubtreeIsBlake3) -> bool {
 /// With `subtree_is_blake3`, this is what a caller that splits a message needs to know of this
 /// crate: the two differ in the root flag alone, and swapping them is a length extension or a wrong
 /// digest.
-/// Link to production: calls `Hash::as_bytes`, `hazmat::merge_subtrees_non_root`, `hazmat::merge_subtrees_root`.
-/// Depends 9% on lawful code (statement 1%, assumptions 8%, plumbing 0%) of 1597 lines.
 pub(crate) fn merge_is_blake3(input: &inputs::MergeIsBlake3) -> bool {
     let inner = merge_subtrees_non_root(&input.left, &input.right, Mode::Hash);
     let root = merge_subtrees_root(&input.left, &input.right, Mode::Hash);

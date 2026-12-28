@@ -224,9 +224,9 @@ fuzz-lawful seconds=env("FUZZ_SECONDS", "60"):
 check-lawful: test-lawful fuzz-lawful
     cargo lawful check
 
-# Check law metadata and public entrypoints against the current extraction.
-check-public-entrypoints:
-    cargo lawful coverage --check
+# Report what each law trusts and how it is linked to production, from the current extraction.
+audit-lawful:
+    cargo lawful audit
 
 # Check that locked dependencies are at least 7 days old
 cooldown:

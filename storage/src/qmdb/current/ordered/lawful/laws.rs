@@ -27,8 +27,6 @@ use terms::{active, linked};
 /// key exists, for every `Graftable` family, value encoding, `Hasher`, operation proof, and root.
 /// Every honest database is linked, and a verifier that omitted the `query == key` check, included
 /// `next` in the span, or treated every span as wrapping would accept an active key.
-/// Link to production: calls `ExclusionProof::verify`.
-/// Depends 69% on lawful code (statement 51%, assumptions 0%, plumbing 18%) of 121 lines.
 pub(crate) fn exclusion_sound<F: Graftable, V: ValueEncoding, D: Digest, H: Hasher<Digest = D>>(
     op_proof: OperationProof<F, D, [u8; 1]>,
     root: &D,
@@ -67,8 +65,6 @@ where
 /// that ignored the span wrapping past the largest key would leave keys below the smallest and
 /// above the largest without a proof, and one that treated every span as wrapping would let several
 /// updates law the same key.
-/// Link to production: calls `<Update as Clone>::clone`, `ExclusionProof::verify`.
-/// Depends 75% on lawful code (statement 35%, assumptions 0%, plumbing 40%) of 149 lines.
 pub(crate) fn exclusion_complete<F: Graftable, V: ValueEncoding, D: Digest, H: Hasher<Digest = D>>(
     op_proof: OperationProof<F, D, [u8; 1]>,
     root: &D,
@@ -97,8 +93,6 @@ where
 /// last commit's floor and the commit, so such a commit shows that no key is active. A verifier that
 /// took the floor from the prover, or none, would let a server deny every key of a database that is
 /// not empty. That `op_proof` proves the last commit is for the caller's `root` to fix.
-/// Link to production: calls `ExclusionProof::verify`.
-/// Depends 64% on lawful code (statement 31%, assumptions 0%, plumbing 33%) of 67 lines.
 pub(crate) fn commit_excludes_at_own_floor<
     F: Graftable,
     V: ValueEncoding,

@@ -32,8 +32,6 @@ use terms::ascends;
 /// for every honest batch, and a `decide` that moved the floor past more than its update, limits
 /// that wrapped instead of saturating in `Walk::new`, or a `reachable` that counted differently
 /// from `reach` would break it.
-/// Link to production: calls `<Location as Deref>::deref`, `Location::new`.
-/// Depends 42% on lawful code (statement 25%, assumptions 0%, plumbing 17%) of 133 lines.
 pub(crate) fn walk_keeps_floor<F: Family>(input: &inputs::WalkKeepsFloor) -> bool {
     let floor = input.floor;
     let tip = input.tip;

@@ -2,7 +2,7 @@
 
 The lawful modules follow the [style of cargo lawful](https://github.com/vicsn/cargo-lawful/blob/main/docs/style.md):
 the layout of a lawful module, and how laws, their doc comments, the Lean proofs, the READMEs and
-the prose are written. `cargo lawful lint layout` and `cargo lawful coverage` check the rules that say
+the prose are written. `cargo lawful lint layout` checks the rules that say
 so. This file holds only what is particular to this repository.
 
 ## Trusted base
@@ -19,7 +19,7 @@ production uses.
 
 - The hash model that every target shares is `cryptography/src/lawful/environment.rs`, reached as
   `crate::lawful_hash`. It has only an `environment`, so it needs no `laws.rs`, and it counts as
-  an assumption in the last line of a law's doc comment.
+  an assumption in the audit report.
 - Where `mod lawful;` is inside a `stability_scope!`, the `#[cfg]` of the scope names `lawful`.
 
 ## Laws
@@ -28,8 +28,8 @@ production uses.
   over an `Assumed*` trait, as the style says: `AssumedFamily` of the Merkle proofs is the example.
 - A property about what production does not do on a path is stated with an argument that panics
   when it is used: `Unavailable` in SAKE is the example.
-- `just check-lawful` runs the tests, the fuzz targets and the proofs. `cargo lawful coverage`
-  prints how each law is linked to production.
+- `just check-lawful` runs the tests, the fuzz targets and the proofs. `just audit-lawful`
+  (`cargo lawful audit`) reports how each law is linked to production.
 
 ## Doc comments of laws
 

@@ -7,7 +7,7 @@
 # It writes the extraction to target/lawful, never to the repository. What it derives (the
 # release, the Charon options that make the extraction go through) it keeps there too.
 
-version = "0.38.0"
+version = "0.39.0"
 
 # The build of Charon and Aeneas: the release of the vicsn fork of Aeneas at adc5eead (branch
 # prod-reductions), with Charon 524cf7e3. cargo lawful pins the Lean std models.
@@ -43,7 +43,7 @@ ignored-features = ["fuzz", "fuzzing"]
 # Safe-Rust models of third-party crates.
 [models]
 git = "https://github.com/vicsn/aeneas-models"
-rev = "fe138d034682f40c3b8a81cb749e9279cffab4e8"
+rev = "5dcf71a9bd58d90085c8dcee353da7e1c4c531dd"
 crates = ["bytes", "fixedbitset", "zeroize"]
 
 # Every lawful module is compiled with cfg(lawful), which cargo lawful sets, and no feature (cargo
@@ -423,8 +423,8 @@ charon = [
   "--opaque={impl core::fmt::Display for _}",
 ]
 
-# How laws are linked to production: cargo lawful coverage writes it into their doc comments, and
-# fails if a law has no link and is no exception below.
+# How laws are linked to production, which cargo lawful audit reports: the models that the laws
+# run, and why a law is linked to no public function.
 [coverage]
 packages = ["commonware-codec", "commonware-parallel", "commonware-simd", "commonware-utils"]
 

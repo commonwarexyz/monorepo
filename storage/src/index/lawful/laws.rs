@@ -30,8 +30,6 @@ use terms::{same_values, too_long};
 /// not called directly because its `OccupiedEntry` holds a mutable borrow of the map, which Aeneas
 /// rejects as a type argument, so the law runs the cursor on the harness's entry and production's
 /// overflow map.
-/// Link to production: calls `<storage::Cursor as index::Cursor>::next`.
-/// Depends 41% on lawful code (statement 10%, assumptions 0%, plumbing 31%) of 209 lines.
 pub(crate) fn chain_visits<S: BuildHasher + Default + Send + Sync>(
     env: &Metrics,
     input: &inputs::Chain,
@@ -58,8 +56,6 @@ pub(crate) fn chain_visits<S: BuildHasher + Default + Send + Sync>(
 /// not called directly because its `OccupiedEntry` holds a mutable borrow of the map, which Aeneas
 /// rejects as a type argument, so the law runs the cursor on the harness's entry and production's
 /// overflow map.
-/// Link to production: calls `<storage::Cursor as index::Cursor>::next`, `<storage::Cursor as index::Cursor>::update`.
-/// Depends 41% on lawful code (statement 11%, assumptions 0%, plumbing 30%) of 234 lines.
 pub(crate) fn update_replaces<S: BuildHasher + Default + Send + Sync>(
     env: &Metrics,
     input: &inputs::UpdateReplaces,
@@ -89,8 +85,6 @@ pub(crate) fn update_replaces<S: BuildHasher + Default + Send + Sync>(
 /// overflow values yet.
 /// The law drives the cursor through `index::Cursor` and reads the chain through `Iterator::next` of
 /// `Values`, as `chain_visits` does.
-/// Link to production: calls `<storage::Cursor as index::Cursor>::insert`, `<storage::Cursor as index::Cursor>::next`.
-/// Depends 39% on lawful code (statement 12%, assumptions 0%, plumbing 27%) of 259 lines.
 pub(crate) fn insert_follows<S: BuildHasher + Default + Send + Sync>(
     env: &Metrics,
     input: &inputs::InsertFollows,
@@ -124,8 +118,6 @@ pub(crate) fn insert_follows<S: BuildHasher + Default + Send + Sync>(
 /// value of the resulting chain for every position, the inline value included.
 /// The law drives the cursor through `index::Cursor` and reads the chain through `Iterator::next` of
 /// `Values`, as `chain_visits` does.
-/// Link to production: calls `<storage::Cursor as index::Cursor>::delete`, `<storage::Cursor as index::Cursor>::next`.
-/// Depends 38% on lawful code (statement 10%, assumptions 0%, plumbing 28%) of 250 lines.
 pub(crate) fn delete_removes<S: BuildHasher + Default + Send + Sync>(
     env: &Metrics,
     input: &inputs::DeleteRemoves,

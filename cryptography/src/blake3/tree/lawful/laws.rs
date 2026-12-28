@@ -26,8 +26,6 @@ use crate::blake3::{hash_across, hash_many};
 /// can start and end anywhere in the tree, so it hashes several subtrees, whose values must be
 /// joined in order, the short last chunk included. The digests of two machines with different
 /// numbers of cores agree only if this holds. The extraction hashes a message of one part.
-/// Link to production: calls `<Sequential as Strategy>::map_collect_vec`, `blake3::hash_across`.
-/// Depends 82% on lawful code (statement 1%, assumptions 35%, plumbing 46%) of 478 lines.
 pub(crate) fn hash_across_is_blake3(input: &inputs::HashAcrossIsBlake3) -> bool {
     let strategy = Cuts(input.cuts.clone());
     let digest = hash_across::<Reference>(&[&input.message], &strategy);
@@ -41,8 +39,6 @@ pub(crate) fn hash_across_is_blake3(input: &inputs::HashAcrossIsBlake3) -> bool 
 /// among them, and the start of another, or lie inside a single message; a message can span many
 /// batches. An empty message at a cut that two batches or none take, or a fragment joined to the
 /// wrong tree, gives a wrong digest only for some lengths and some numbers of workers.
-/// Link to production: calls `<Sequential as Strategy>::map_collect_vec`, `blake3::hash_many`.
-/// Depends 69% on lawful code (statement 1%, assumptions 28%, plumbing 40%) of 605 lines.
 pub(crate) fn hash_many_is_blake3(input: &inputs::HashManyIsBlake3) -> bool {
     let strategy = Cuts(input.cuts.clone());
     let digests = hash_many::<Reference, Vec<u8>>(&input.messages, hash_whole, &strategy);

@@ -38,8 +38,6 @@ use terms::{fits, fixed_sizes, prefix_conflict, same_operation};
 /// two operations with one encoding would share every proof; `value_binding` relies on it. A
 /// frame that left out the tag or the metadata's presence would break it, as an append's value
 /// could then read as a commit.
-/// Link to production: calls `<Operation as Write>::write`, `Location::new`.
-/// Depends 51% on lawful code (statement 31%, assumptions 1%, plumbing 19%) of 176 lines.
 pub(crate) fn variable_injective<F: Family>(input: &inputs::VariableInjective) -> bool {
     let a = &input.a;
     let b = &input.b;
@@ -62,8 +60,6 @@ pub(crate) fn variable_injective<F: Family>(input: &inputs::VariableInjective) -
 /// commits to these bytes, so two operations with one encoding would share every proof. A commit
 /// without metadata is padded with zeros, so a frame without a presence marker would give it the
 /// encoding of a commit with all-zero metadata.
-/// Link to production: calls `<Operation as Write>::write`, `Location::new`.
-/// Depends 46% on lawful code (statement 25%, assumptions 1%, plumbing 20%) of 165 lines.
 pub(crate) fn fixed_injective<F: Family, S: FixedLen>(input: &inputs::FixedInjective) -> bool {
     let a = &input.a;
     let b = &input.b;
@@ -87,8 +83,6 @@ pub(crate) fn fixed_injective<F: Family, S: FixedLen>(input: &inputs::FixedInjec
 /// substituting another operation at a location, or passing one variant off as the other: binding
 /// the bytes at a location is not enough, and the law needs `variable_injective` to bind the
 /// operation.
-/// Link to production: calls `<Bagging as PartialEq>::eq`, `<Operation as Write>::write`, `<Position as Deref>::deref`, `<Position as TryFrom>::try_from`, `<Proof as ProofExt>::verify`, `Bagging::domain`, `Location::as_u64`, `Location::new`, `Position::new`, `qmdb::hasher`.
-/// Depends 55% on lawful code (statement 9%, assumptions 0%, plumbing 46%) of 1688 lines.
 pub(crate) fn value_binding<F: AssumedFamily, H: Hasher>(
     input: &inputs::ValueBinding<F, H::Digest>,
 ) -> bool {
@@ -181,8 +175,6 @@ pub(crate) fn value_binding<F: AssumedFamily, H: Hasher>(
 /// server showing a client two different last commits, and so two inactivity floors or metadata,
 /// under one root. Binding the bytes at one location does not cover it, as the two locations differ:
 /// it needs the root's commitment to the size.
-/// Link to production: calls `<Bagging as PartialEq>::eq`, `<Operation as Write>::write`, `<Position as Deref>::deref`, `<Position as TryFrom>::try_from`, `<Proof as ProofExt>::verify`, `Bagging::domain`, `Location::as_u64`, `Location::new`, `Position::new`, `qmdb::hasher`.
-/// Depends 56% on lawful code (statement 10%, assumptions 0%, plumbing 46%) of 1700 lines.
 pub(crate) fn last_operation_binding<F: AssumedFamily, H: Hasher>(
     input: &inputs::LastOperationBinding<F, H::Digest>,
 ) -> bool {
