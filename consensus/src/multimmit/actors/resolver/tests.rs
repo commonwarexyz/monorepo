@@ -1046,25 +1046,27 @@ fn header_at(
     .unwrap()
 }
 
-#[test]
-fn a_fetched_certificate_must_lie_above_the_requested_height() {
+#[rstest::rstest]
+#[case::at_requested_height(false)]
+#[case::truncated(true)]
+fn invalid_certificate_is_rejected_without_blocking_its_peer(#[case] truncate: bool) {
     Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee();
         let local = committee.identities[0].clone();
-        let stale = committee.identities[1].clone();
+        let first = committee.identities[1].clone();
         let correct = committee.identities[2].clone();
         let oracle = start_network(&context, committee.identities.clone(), 2 * 1024 * 1024).await;
-        link_all(&oracle, &[local.clone(), stale.clone()]).await;
+        link_all(&oracle, &[local.clone(), first.clone()]).await;
         let local_network = oracle
             .control(local.clone())
             .register(3, QUOTA)
             .await
             .expect("the local resolver network must register");
-        let (mut stale_sender, mut stale_receiver) = oracle
-            .control(stale.clone())
+        let (mut first_sender, mut first_receiver) = oracle
+            .control(first.clone())
             .register(3, QUOTA)
             .await
-            .expect("the stale resolver network must register");
+            .expect("the first resolver network must register");
         let (mut correct_sender, mut correct_receiver) = oracle
             .control(correct.clone())
             .register(3, QUOTA)
@@ -1111,23 +1113,29 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
                 .accepted()
         );
 
-        // A certificate at the requested height is counted as mismatched, and its peer stays
-        // unblocked.
-        let (_, request) = stale_receiver
+        // Reject both an intact certificate at the requested height and a
+        // truncated certificate that would otherwise satisfy the request.
+        let (_, request) = first_receiver
             .recv()
             .await
-            .expect("the stale peer must be asked");
-        let stale_certificate = committee.da_certificate(header_at(&committee, chain, 3));
-        let _ = stale_sender.send(
+            .expect("the first peer must be asked");
+        let height = if truncate { 4 } else { 3 };
+        let mut value = committee
+            .da_certificate(header_at(&committee, chain, height))
+            .encode();
+        if truncate {
+            value.truncate(value.len() - 1);
+        }
+        let _ = first_sender.send(
             Recipients::One(local.clone()),
-            resolver_value_response(request, key, stale_certificate.encode()),
+            resolver_value_response(request, key, value),
             true,
         );
         context.sleep(Duration::from_millis(10)).await;
         assert!(blocker.blocked().is_empty());
         assert!(context.encode().contains("resolver_mismatched_total 1\n"));
 
-        // A certificate above it reaches the voter.
+        // The retry must deliver the complete certificate to the same job.
         link_all(&oracle, &[local.clone(), correct.clone()]).await;
         let (_, request) = correct_receiver
             .recv()
