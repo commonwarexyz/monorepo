@@ -86,7 +86,7 @@ RUSTFLAGS="--cfg commonware_stability_BETA" cargo build -p my-app
 
 By default, `WIP` is left out, so published crates give you `ALPHA` and everything above it. `WIP` code is only compiled when the compiler is given `--cfg commonware_stability_WIP` and no other level. This repository passes that flag in [`.cargo/config.toml`](./.cargo/config.toml), so builds, tests and docs run here include `WIP` code. Cargo never reads that file when the crates are a dependency.
 
-If you set `RUSTFLAGS`, `RUSTDOCFLAGS` or target rustflags yourself, Cargo uses yours and drops the repository's flag. You then have to add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build stops with an error that tells you this. Code at `ALPHA` or above must not use `WIP` code because users cannot compile it, so CI builds at `ALPHA` to catch that.
+If you set `RUSTFLAGS` or `RUSTDOCFLAGS` yourself, Cargo uses yours and drops the repository's flag (target flags, such as `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, are added to it instead). You then have to add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build stops with an error that tells you this. Code at `ALPHA` or above must not use `WIP` code because users cannot compile it, so CI builds at `ALPHA` to catch that.
 
 ## Platform Compatibility
 
