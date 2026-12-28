@@ -21,11 +21,12 @@
 //!    the target term.
 //! 3. **Measurement.** Phase 1 ends once `L` has restarted (if crashing) and
 //!    any node applies a height past the target term, or a bounded fault-phase
-//!    cap expires. Phase 2 enforces post-GST liveness (I16): over all four
-//!    identities when pruning is disabled or `L` did not crash, and over the
-//!    surviving 3-node quorum (`P`, `O1`, `O2`) when pruning is enabled and `L`
-//!    crashed. The restart cluster's checks still run over all four: I1-I4,
-//!    I9, I13, and I14 for every adapter but the compact ones.
+//!    cap expires. Phase 2 waits for all four identities and enforces post-GST
+//!    liveness (I16): over all four when pruning is disabled or `L` did not
+//!    crash, and over the surviving 3-node quorum (`P`, `O1`, `O2`) when
+//!    pruning is enabled and `L` crashed, `L` then waited for but not watched.
+//!    The restart cluster's checks still run over all four: I1-I4, I9, I13,
+//!    and I14.
 //!
 //! The filter only narrows recipients, by the view each message names, and
 //! never delays a message: Glue keeps its links up and partitions on channels
@@ -621,29 +622,19 @@ pub fn run_stateful_rollback_db(input: StatefulRollbackDbFuzzInput) -> RollbackR
     }
 }
 
-/// The nodes Phase 2 watches in `mode`, and the restarted leader `L` when it
-/// crashed. Every node is watched, except that a pruned `HealMode::Progress`
-/// run whose leader crashed watches the surviving quorum (`P`, `O1`, `O2`)
-/// alone, since `L` can legally fall behind the marshal prune floor while
-/// down. Marked restarted, `L` waits for one fresh height in a safety-only
-/// tail ([`liveness::Heal::mark_restarted`]).
-fn heal_watch(
-    roles: Roles,
-    crash: bool,
-    prune_enabled: bool,
-    mode: HealMode,
-) -> (Vec<usize>, BTreeSet<usize>) {
-    let watched = if crash && prune_enabled && mode == HealMode::Progress {
-        vec![roles.peer, roles.others[0], roles.others[1]]
-    } else {
-        (0..NUM_IDENTITIES as usize).collect()
-    };
+/// The nodes Phase 2 waits for, every one, and the restarted leader `L` when
+/// it crashed. Marked restarted ([`liveness::Heal::mark_restarted`]), `L`
+/// waits for one fresh height in a safety-only tail, and on a pruned
+/// `HealMode::Progress` run it is waited for but not watched, since it can
+/// legally fall behind the marshal prune floor while down: the surviving
+/// quorum (`P`, `O1`, `O2`) alone is held to I16.
+fn heal_watch(roles: Roles, crash: bool) -> (Vec<usize>, BTreeSet<usize>) {
     let restarted = if crash {
         BTreeSet::from([roles.leader])
     } else {
         BTreeSet::new()
     };
-    (watched, restarted)
+    ((0..NUM_IDENTITIES as usize).collect(), restarted)
 }
 
 fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
@@ -745,7 +736,7 @@ async fn run<B: Backend>(
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
     // Only heights past the target term count toward `required_heights`, so no
     // run ends before its rollback has played out.
-    let (watched, restarted) = heal_watch(roles, plan.crash, input.prune.is_some(), mode);
+    let (watched, restarted) = heal_watch(roles, plan.crash);
     let mut heal = liveness::end_fault_phase(
         &context,
         HealNetwork {
@@ -1373,36 +1364,64 @@ mod tests {
         });
     }
 
-    /// A crashed leader is watched and waits for a fresh height in every
-    /// safety-only tail, also on a pruned run; under `HealMode::Progress` a
-    /// pruned run whose leader crashed watches `P`, `O1` and `O2` alone.
+    /// Every node is waited for. A crashed leader waits for a fresh height in
+    /// every safety-only tail, also on a pruned run; under
+    /// `HealMode::Progress` on a pruned run it is waited for but not watched,
+    /// leaving `P`, `O1` and `O2` held to I16.
     #[test]
     fn a_crashed_leader_waits_in_the_safety_tail() {
-        use crate::stateful::liveness::LivenessSkip;
+        use crate::stateful::liveness::{Heal, LivenessSkip, Watch};
+        use std::time::SystemTime;
         let roles = Roles {
             leader: 2,
             peer: 0,
             others: [1, 3],
         };
-        let every = vec![0, 1, 2, 3];
-        for prune in [false, true] {
-            for mode in [
-                HealMode::SafetyOnly(LivenessSkip::AggressiveKnobs),
-                HealMode::Progress,
-            ] {
-                let (watched, restarted) = heal_watch(roles, true, prune, mode);
-                let expected = if prune && mode == HealMode::Progress {
-                    vec![0, 1, 3]
-                } else {
-                    every.clone()
-                };
-                assert_eq!(watched, expected, "{prune} {mode:?}");
-                assert_eq!(restarted, BTreeSet::from([2]), "{prune} {mode:?}");
-                assert_eq!(
-                    heal_watch(roles, false, prune, mode),
-                    (every.clone(), BTreeSet::new()),
-                    "{prune} {mode:?}"
-                );
+        for crash in [false, true] {
+            let (watched, restarted) = heal_watch(roles, crash);
+            assert_eq!(watched, vec![0, 1, 2, 3], "{crash}");
+            let expected = if crash {
+                BTreeSet::from([2])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(restarted, expected, "{crash}");
+            for prune in [false, true] {
+                for mode in [
+                    HealMode::SafetyOnly(LivenessSkip::AggressiveKnobs),
+                    HealMode::Progress,
+                ] {
+                    let mut heal = Heal {
+                        at: SystemTime::UNIX_EPOCH,
+                        watches: watched
+                            .iter()
+                            .map(|&node| Watch {
+                                node,
+                                baseline: 1,
+                                target: 2,
+                                fresh_in_safety_tail: false,
+                                unwatched: None,
+                            })
+                            .collect(),
+                        target: 2,
+                    };
+                    heal.mark_restarted(&restarted, mode, prune);
+                    for watch in &heal.watches {
+                        let leader = crash && watch.node == roles.leader;
+                        assert_eq!(
+                            watch.fresh_in_safety_tail, leader,
+                            "{crash} {prune} {mode:?} {}",
+                            watch.node
+                        );
+                        let unwatched = (leader && prune && mode == HealMode::Progress)
+                            .then_some(LivenessSkip::PruneEnabled);
+                        assert_eq!(
+                            watch.unwatched, unwatched,
+                            "{crash} {prune} {mode:?} {}",
+                            watch.node
+                        );
+                    }
+                }
             }
         }
     }
@@ -1487,15 +1506,15 @@ mod tests {
 
     /// Live I16 controls on the rollback target: unpruned runs watch all four
     /// nodes and fail with `I16 violated:` when one node is isolated at GST;
-    /// pruned crashing runs watch only the surviving 3-node quorum (`P`, `O1`,
-    /// `O2`), so isolating `L` at GST still passes while isolating `P` fails
-    /// with `I16 violated:`.
+    /// pruned crashing runs wait for `L` without watching it, holding only the
+    /// surviving 3-node quorum (`P`, `O1`, `O2`) to I16, so isolating `L` at
+    /// GST still passes while isolating `P` fails with `I16 violated:`.
     #[test_group("slow")]
     #[test]
     fn rollback_checks_i16_and_detects_post_gst_stall() {
         use crate::stateful::{
             backend::plant::{self, Reported},
-            liveness::LivenessOutcome,
+            liveness::{LivenessOutcome, LivenessSkip},
         };
 
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
@@ -1505,7 +1524,11 @@ mod tests {
         assert!(
             matches!(
                 healthy.run.liveness,
-                LivenessOutcome::Checked { watched: 4, .. }
+                LivenessOutcome::Checked {
+                    watched: 4,
+                    excluded: None,
+                    ..
+                }
             ),
             "{healthy}"
         );
@@ -1517,14 +1540,19 @@ mod tests {
         assert!(message.starts_with("I16 violated:"), "{message}");
 
         // Pruned + crashing (`pruned_crash()` draws `plan.crash == true` and
-        // `prune == Some(AGGRESSIVE_PRUNE)`): only `P`, `O1`, `O2` are watched.
+        // `prune == Some(AGGRESSIVE_PRUNE)`): only `P`, `O1`, `O2` are watched,
+        // and `L` is waited for.
         let pruned_crash = pruned_crash();
         let baseline = run_stateful_rollback_db(pruned_crash.clone());
         assert!(baseline.plan.crash, "{baseline}");
         assert!(
             matches!(
                 baseline.run.liveness,
-                LivenessOutcome::Checked { watched: 3, .. }
+                LivenessOutcome::Checked {
+                    watched: 3,
+                    excluded: Some(LivenessSkip::PruneEnabled),
+                    ..
+                }
             ),
             "{baseline}"
         );
@@ -1536,7 +1564,11 @@ mod tests {
         assert!(
             matches!(
                 leader_stalled.run.liveness,
-                LivenessOutcome::Checked { watched: 3, .. }
+                LivenessOutcome::Checked {
+                    watched: 3,
+                    excluded: Some(LivenessSkip::PruneEnabled),
+                    ..
+                }
             ),
             "{leader_stalled}"
         );

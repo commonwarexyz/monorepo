@@ -201,6 +201,7 @@ produces, and on whether a block verifies.
     nodes when `prune == None` or `L` does not crash, and over the surviving 3-node quorum (`P`,
     `O1`, `O2`) when `prune == Some(_)` and `L` crashes (since `L` can legally fall behind the
     marshal prune boundary while down, whereas `P`, `O1`, and `O2` never crash and hold a quorum).
+    The crashed `L` is then waited for without being watched (`excluded: Some(PruneEnabled)`).
   - Clogs and slow links that heal at GST are healed before the heal barrier to the baseline
     full-mesh `LINK` (R28), so an unpruned run is held to I16 as one without them; a pruned run
     with any clog or slow link armed stays safety-only under rule 2 above.
@@ -448,7 +449,7 @@ produces, and on whether a block verifies.
   - post-GST liveness (I16) applies on every run whose engine settings are liveness-safe
     (`HealMode::Progress`, R8): over all four nodes when `prune == None` or `L` does not crash,
     and over the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and `L`
-    crashes;
+    crashes, `L` then waited for but not watched;
   - all four identities are correct, and `L`'s restart is the run's only one;
   - the plan and the partition are re-derived in `glue/fuzz`.
 
@@ -1088,10 +1089,11 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    traffic from `O1` and `O2` remain unfiltered (a 3-of-4 quorum), so staying inside the target
    term past the cap plus the post-GST window is the deadlock the rollback target exists to catch.
 4. **Post-GST recovery and measurement (Phase 2).** With liveness-safe engine settings (R8) the
-   driver enters `HealMode::Progress`, watching all four nodes when `prune == None` or `L` did
-   not crash, and watching the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)`
-   and `L` crashed. It waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
-   per-node `max_applied` baselines, and requires every watched node to advance strictly above
+   driver enters `HealMode::Progress` and waits for all four nodes, watching all four when
+   `prune == None` or `L` did not crash, and watching the surviving 3-node quorum (`P`, `O1`,
+   `O2`) when `prune == Some(_)` and `L` crashed, `L` then waited for but not watched. It waits
+   `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh per-node `max_applied`
+   baselines, and requires every watched node to advance strictly above
    `global_max` and apply `required_heights` distinct heights in views after the target term
    within the timer-derived post-GST recovery window (I16). Otherwise it enters
    `HealMode::SafetyOnly(AggressiveKnobs)`: every node is watched, and the tail waits, at most
@@ -1828,13 +1830,13 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      GST, pass and replay identically; the waiter test in `liveness.rs` checks the wait and its
      bound in isolation. The database-adapter target shares `restarts::execute` and is covered by both
      the restart control and live equivalence tests. On a pruned crashing rollback run, isolating
-     the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`
-     while isolating `P` panics with `I16 violated`. On the standard and coding Twins targets, a
-     checked run (bounded prefix, `Wait` or `Stage`) whose correct nodes cannot reach their
-     post-prefix height count panics with `I16 violated: glue twins: no post-prefix progress`;
-     with a workload fault (I14) planted on the same stalled run, `I14 violated` fires first; and
-     with the same unreachable count, a run without a bound and a `Vote` run pass and record
-     `LivenessOutcome::Skipped(SafetyOnlyTarget)`.
+     the crashed leader `L` at GST still passes with `LivenessOutcome::Checked { watched: 3, .. }`,
+     `L` waited for but not watched, while isolating `P` panics with `I16 violated`. On the standard
+     and coding Twins targets, a checked run (bounded prefix, `Wait` or `Stage`) whose correct nodes
+     cannot reach their post-prefix height count panics with
+     `I16 violated: glue twins: no post-prefix progress`; with a workload fault (I14) planted on the
+     same stalled run, `I14 violated` fires first; and with the same unreachable count, a run
+     without a bound and a `Vote` run pass and record `LivenessOutcome::Skipped(SafetyOnlyTarget)`.
      On an unpruned whole-cluster torn-crash run, isolating one node at GST panics with
      `I16 violated`, and with a workload fault (I14) planted on the same run, `I14 violated` fires
      first.
