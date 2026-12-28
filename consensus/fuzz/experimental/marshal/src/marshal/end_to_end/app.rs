@@ -367,10 +367,19 @@ where
     }
 }
 
-/// Out-of-band registry of blocks constructed by the fuzz applications, and of
+/// The parent digest and the height a block carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockLink {
+    pub(crate) parent: Sha256Digest,
+    pub(crate) height: Height,
+}
+
+/// Out-of-band registry of blocks constructed by the fuzz applications (their
+/// contexts, and the parent and height of each block recorded whole), and of
 /// those the compromised proposer corrupted.
 pub struct BlockContextRegistry<C> {
     contexts: Arc<Mutex<HashMap<Sha256Digest, C>>>,
+    links: Arc<Mutex<HashMap<Sha256Digest, BlockLink>>>,
     corrupted: Arc<Mutex<HashSet<Sha256Digest>>>,
 }
 
@@ -378,6 +387,7 @@ impl<C> Default for BlockContextRegistry<C> {
     fn default() -> Self {
         Self {
             contexts: Arc::new(Mutex::new(HashMap::new())),
+            links: Arc::new(Mutex::new(HashMap::new())),
             corrupted: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -387,6 +397,7 @@ impl<C> Clone for BlockContextRegistry<C> {
     fn clone(&self) -> Self {
         Self {
             contexts: self.contexts.clone(),
+            links: self.links.clone(),
             corrupted: self.corrupted.clone(),
         }
     }
@@ -395,6 +406,31 @@ impl<C> Clone for BlockContextRegistry<C> {
 impl<C> BlockContextRegistry<C> {
     pub fn record(&self, digest: Sha256Digest, context: C) {
         self.contexts.lock().insert(digest, context);
+    }
+
+    /// Records the context, the parent and the height of `block`.
+    pub(crate) fn record_block<B>(&self, block: &B)
+    where
+        B: CertifiableBlock<Context = C, Digest = Sha256Digest>,
+    {
+        self.record(block.digest(), block.context());
+        self.record_link(block);
+    }
+
+    /// Records the parent and the height of `block`.
+    pub(crate) fn record_link<B: ConsensusBlock<Digest = Sha256Digest>>(&self, block: &B) {
+        self.links.lock().insert(
+            block.digest(),
+            BlockLink {
+                parent: block.parent(),
+                height: block.height(),
+            },
+        );
+    }
+
+    /// The parent and the height of the block `digest`, when recorded.
+    pub(crate) fn link(&self, digest: &Sha256Digest) -> Option<BlockLink> {
+        self.links.lock().get(digest).copied()
     }
 
     /// Marks `digest` as a block the compromised proposer corrupted.
@@ -508,7 +544,8 @@ where
 }
 
 /// Builds the contiguous child of the ancestry's head around `consensus_context`,
-/// walking `depth` ancestors past the parent and recording the block's context.
+/// walking `depth` ancestors past the parent, and records the block and the
+/// parent's link (so the genesis block gets one too).
 async fn build_child<C, B>(
     runtime: &deterministic::Context,
     consensus_context: C,
@@ -527,7 +564,8 @@ where
     let height = parent.height().next();
     let block = B::build(consensus_context, parent.digest(), height, height.get());
     if let Some(block_contexts) = block_contexts {
-        block_contexts.record(block.digest(), block.context());
+        block_contexts.record_link(parent);
+        block_contexts.record_block(&block);
     }
     Some(ready(block))
 }

@@ -522,10 +522,32 @@ impl<P: Simplex, C: Copy, D: ConsensusParentDigest> HeaderMismatchInvariant<P, C
                     .iter()
                     .any(|context| self.verification_mismatch(context, &block_context, digest))
             });
-        mismatch && !(self.rejects)(self.app_choice, self.app_config, &block_context)
+        mismatch
+            && !(self.rejects)(self.app_choice, self.app_config, &block_context)
+            && !self.breaks_parent_link(&digest, &block_context)
+    }
+
+    /// Whether the block behind `digest` does not follow the parent its embedded
+    /// context `block_context` names: it carries another parent digest, or a
+    /// height that is not one above that parent's. Marshal refuses such a block
+    /// at certification under any header. A link the registry does not hold
+    /// decides nothing.
+    fn breaks_parent_link(&self, digest: &D, block_context: &GenericCtx<P, D>) -> bool {
+        let Some(link) = self.block_contexts.link(&digest.block_digest()) else {
+            return false;
+        };
+        let parent = block_context.parent.1.block_digest();
+        if link.parent != parent {
+            return true;
+        }
+        self.block_contexts
+            .link(&parent)
+            .is_some_and(|parent| link.height.previous() != Some(parent.height))
     }
 
     /// Check a completed certification outcome after a header-mismatching verification.
+    /// A refusal passes when the honest applications reject the block's embedded
+    /// context, or when the block does not follow the parent that context names.
     pub(crate) fn check_certification(&self, round: Round, digest: D, verdict: bool) {
         if verdict {
             return;
@@ -1515,7 +1537,10 @@ pub(super) fn check_scenario_progress(outcome: &ScenarioOutcome) {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::coding_stack::{CodingCtx, CommitmentOf},
+        super::{
+            app::BuildableBlock,
+            coding_stack::{CodingB, CodingCtx, CommitmentOf},
+        },
         *,
     };
     use commonware_consensus::{
@@ -2179,6 +2204,92 @@ mod tests {
         invariant.record_verify(mutated, payload);
 
         assert!(invariant.observed_mismatch(Round::new(Epoch::zero(), View::new(2)), payload,));
+    }
+
+    type TestCodingBlock = CodingB<SimplexCertificateMock>;
+
+    fn commitment_of(block: &TestCodingBlock) -> TestCommitment {
+        TestCommitment::from((
+            block.digest(),
+            digest(0xE0),
+            digest(0xE1),
+            commonware_consensus::simplex::marshal::mocks::harness::GENESIS_CODING_CONFIG,
+        ))
+    }
+
+    /// Records a coded genesis block, its child of view 1, and a block of view 2
+    /// whose embedded context names that child as its parent and which carries
+    /// `parent` (the child when `None`) and `height`. Returns the invariant over
+    /// that registry, the commitment of the view-2 block and a view-2 header
+    /// that differs from its embedded one.
+    fn coded_chain(
+        parent: Option<Sha256Digest>,
+        height: u64,
+    ) -> (
+        HeaderMismatchInvariant<SimplexCertificateMock, (), TestCommitment>,
+        TestCommitment,
+        CodingCtx<SimplexCertificateMock>,
+    ) {
+        let registry = BlockContextRegistry::default();
+        let genesis = TestCodingBlock::build(
+            coding_context(0, commitment(0)),
+            digest(0),
+            Height::zero(),
+            0,
+        );
+        registry.record_block(&genesis);
+        let first = TestCodingBlock::build(
+            coding_context(1, commitment_of(&genesis)),
+            genesis.digest(),
+            Height::new(1),
+            1,
+        );
+        registry.record_block(&first);
+        let embedded = coding_context(2, commitment_of(&first));
+        let block = TestCodingBlock::build(
+            embedded.clone(),
+            parent.unwrap_or_else(|| first.digest()),
+            Height::new(height),
+            height,
+        );
+        registry.record_block(&block);
+        let mut header = embedded;
+        header.parent = (View::zero(), commitment_of(&genesis));
+        let invariant = HeaderMismatchInvariant::coding(
+            ApplicationChoice::AlwaysAccept,
+            (),
+            |_, _, _| false,
+            registry,
+            "test".into(),
+        );
+        (invariant, commitment_of(&block), header)
+    }
+
+    #[test]
+    fn refused_skipped_height_after_a_header_mismatch_passes() {
+        let (invariant, payload, header) = coded_chain(None, 3);
+        invariant.record_verify(header, payload);
+
+        invariant.check_certification(round(2), payload, false);
+    }
+
+    #[test]
+    fn refused_wrong_parent_after_a_header_mismatch_passes() {
+        let (invariant, payload, header) = coded_chain(Some(digest(0xEE)), 2);
+        invariant.record_verify(header, payload);
+
+        invariant.check_certification(round(2), payload, false);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "marshal invariant violated: certification reused a header-scoped verification rejection"
+    )]
+    fn refused_valid_block_after_a_header_mismatch_is_rejected() {
+        let (invariant, payload, header) = coded_chain(None, 2);
+        invariant.record_verify(header, payload);
+
+        invariant.check_certification(round(2), payload, false);
     }
 
     #[test]

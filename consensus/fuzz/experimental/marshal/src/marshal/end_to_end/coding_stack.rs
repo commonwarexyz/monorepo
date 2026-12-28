@@ -961,7 +961,7 @@ impl<P: Simplex, A> FaultyProposer<P, A> {
             }
         };
         let block = CodingB::<P>::build(block_context, parent, height, height.get());
-        self.block_contexts.record(block.digest(), block.context());
+        self.block_contexts.record_block(&block);
         self.block_contexts.record_corrupted(block.digest());
         ready(block)
     }
