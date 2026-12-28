@@ -38,17 +38,16 @@ pub(crate) const PAYLOAD_OFFSET: usize = FramedInput::<catalog::Campaign>::PREFI
 /// Length of a Mallory input whose schedule and runtime tape take no fallback: the
 /// config extensions, the schedule and [`MIN_TAPE_LEN`] bytes of entropy.
 pub(crate) const MIN_INPUT_LEN: usize = PAYLOAD_OFFSET + SCHEDULE_LEN + MIN_TAPE_LEN;
-/// Modulus for role bytes at or past [`AdversaryRole::COUNT`]: the role count the
-/// stored corpora were written with, so those bytes keep their meaning and each
-/// newer role takes only the byte equal to its index.
-const BASE_ROLE_COUNT: usize = 7;
 
 const _: () = assert!(N_FAULTS <= 256, "an action byte must index every fault");
 const _: () = assert!(
     AdversaryRole::COUNT <= 256,
     "a role byte must index every role"
 );
-const _: () = assert!(BASE_ROLE_COUNT <= AdversaryRole::COUNT);
+const _: () = assert!(
+    256 % AdversaryRole::COUNT == 0,
+    "every role must take the same number of role bytes"
+);
 
 /// The decoded schedule prefix of one input, zero-padded to [`SCHEDULE_LEN`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,16 +64,11 @@ impl Schedule {
         Self { bytes }
     }
 
-    /// The episode role the role byte selects: a byte below
-    /// [`AdversaryRole::COUNT`] is the role's index, a larger byte is taken modulo
-    /// [`BASE_ROLE_COUNT`].
+    /// The episode role the role byte selects: the byte modulo
+    /// [`AdversaryRole::COUNT`], so every role takes the same share of the byte
+    /// values.
     pub(crate) fn role(&self) -> AdversaryRole {
-        let byte = usize::from(self.bytes[0]);
-        if byte < AdversaryRole::COUNT {
-            AdversaryRole::from_index(byte)
-        } else {
-            AdversaryRole::from_index(byte % BASE_ROLE_COUNT)
-        }
+        AdversaryRole::from_index(usize::from(self.bytes[0]) % AdversaryRole::COUNT)
     }
 
     /// The raw action byte of `step`, decoded against the step's legal mask by
@@ -238,17 +232,21 @@ mod tests {
         assert_eq!(long.action_byte(SCHEDULE_STEPS - 1), SCHEDULE_LEN as u8 - 1);
     }
 
+    /// Every role takes the same number of the 256 role byte values, the byte
+    /// modulo the role count.
     #[test]
-    fn role_bytes_keep_their_meaning_except_the_nullify_only_byte() {
+    fn every_role_takes_an_equal_share_of_the_role_bytes() {
+        let mut counts = [0usize; AdversaryRole::COUNT];
         for byte in 0..=u8::MAX {
-            let schedule = Schedule::decode(&[byte]);
-            let expected = if byte == 7 {
-                AdversaryRole::NullifyOnly
-            } else {
-                AdversaryRole::from_index(usize::from(byte) % 7)
-            };
-            assert_eq!(schedule.role(), expected, "role byte {byte}");
+            let role = Schedule::decode(&[byte]).role();
+            assert_eq!(
+                role.index(),
+                usize::from(byte) % AdversaryRole::COUNT,
+                "role byte {byte}"
+            );
+            counts[role.index()] += 1;
         }
+        assert_eq!(counts, [256 / AdversaryRole::COUNT; AdversaryRole::COUNT]);
     }
 
     #[test]
