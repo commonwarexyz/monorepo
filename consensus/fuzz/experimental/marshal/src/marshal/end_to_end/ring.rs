@@ -543,8 +543,8 @@ impl<C> RingNode<C> {
     }
 
     /// `template` built again with `word` in its timestamp; the new block is
-    /// recorded with the context of `template`, and as corrupted when
-    /// `template` is.
+    /// recorded with the context, the parent and the height of `template`, and
+    /// as corrupted when `template` is.
     fn rebuild<B>(&self, template: &Digested<B>, word: u64) -> Digested<B>
     where
         B: RingBlock<Context = C>,
@@ -558,7 +558,7 @@ impl<C> RingNode<C> {
             word,
         ));
         let digest = rebuilt.inner().digest();
-        self.block_contexts.record(digest, template.context());
+        self.block_contexts.record_block(rebuilt.inner());
         if self.block_contexts.is_corrupted(&template.digest()) {
             self.block_contexts.record_corrupted(digest);
         }
