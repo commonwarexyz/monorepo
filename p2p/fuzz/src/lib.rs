@@ -36,6 +36,7 @@ use std::{
 pub mod hosts;
 pub mod mux;
 pub mod simulated;
+pub mod transport_boundary;
 
 /// Stable identifier for a peer (index in the topology).
 pub type PeerId = u8;
