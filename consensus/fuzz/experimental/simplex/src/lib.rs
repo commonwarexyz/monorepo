@@ -73,7 +73,7 @@ use commonware_consensus_fuzz_core::{
     sizes, slow, spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler,
     spawn_network_fault_scheduler_over, start_disrupter_with_epoch_and_relay, state_bounds,
     strategy::StrategyChoice,
-    twins_prefix_views, types,
+    timers, twins_prefix_views, types,
     utils::{
         Action, BaselineTopology, Partition, apply_partition_over_topology, link_peers,
         longest_latency,
@@ -377,10 +377,32 @@ fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
 /// runtime's stream over the same bytes.
 const GST_TAG: u8 = 0x5a;
 
+/// Mixed into every byte of the stream that picks the band of the pre-GST
+/// fault window ([`gst_after`]), so that it differs from the GST stream and
+/// every other tagged stream over the same bytes.
+const LONG_GST_TAG: u8 = 0x6d;
+
+/// One input in this many draws its pre-GST fault window from the long band,
+/// [`LONG_GST_MIN`] to [`SIMPLEX_GST_MAX`] ([`gst_after`]).
+const LONG_GST_ODDS: u32 = 4;
+
+/// Upper bound of the short pre-GST fault window ([`gst_after`]). On 10 ms
+/// links with 1 s leader and 2 s certification timeouts, 1 to 5 s covers
+/// several leader and certification timeouts while bounding pre-GST churn and
+/// post-GST backfill.
+const SHORT_GST_MAX: Duration = Duration::from_secs(5);
+
+/// Lower bound of the long pre-GST fault window ([`gst_after`]): 2 s above the
+/// longest a default engine waits before it retries a nullify (the
+/// certification timeout and `timeout_retry`), skips the view of a silent
+/// leader (the skip timeout) or nullifies a stalled stable term (at most
+/// [`simplex::DEFAULT_STALL_TIMEOUT`]), so each of those timers can fire before
+/// GST.
+pub(crate) const LONG_GST_MIN: Duration = Duration::from_secs(14);
+
 /// Upper bound of the pre-GST fault window drawn by [`gst_after`] for Simplex
-/// runs. On 10 ms links with 1 s leader and 2 s certification timeouts, 1 to 5 s
-/// covers multiple timeouts while bounding pre-GST churn and post-GST backfill.
-pub(crate) const SIMPLEX_GST_MAX: Duration = Duration::from_secs(5);
+/// runs.
+pub(crate) const SIMPLEX_GST_MAX: Duration = Duration::from_secs(18);
 
 /// Maximum simulated time a safety-only run with a network fault waits after
 /// its heal ([`progress::run_three_phase`]).
@@ -392,12 +414,21 @@ const DROP_RECIPIENT_WAIT_CAP: Duration = Duration::from_secs(5);
 
 /// How long the network faults of a run last: from its network setup to the GST
 /// of a run of [`gst_of`], and the fault phase of a run of [`fault_schedule`].
-/// 1 to [`SIMPLEX_GST_MAX`] in whole seconds, drawn from the runtime tape (each
-/// byte XOR a tag) through a [`FuzzRng`] of its own, so the input decodes as
-/// before.
+/// Whole seconds drawn from the runtime tape through [`FuzzRng`]s of their own
+/// (each byte XOR a tag), so the input decodes as before: one input in
+/// [`LONG_GST_ODDS`], picked by the stream of [`LONG_GST_TAG`], draws
+/// [`LONG_GST_MIN`] to [`SIMPLEX_GST_MAX`], long enough for every default
+/// engine timer; every other input draws 1 to [`SHORT_GST_MAX`] from the
+/// stream of [`GST_TAG`].
 fn gst_after(tape: &[u8]) -> Duration {
+    let mut band = FuzzRng::new(tape.iter().map(|byte| byte ^ LONG_GST_TAG).collect());
     let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ GST_TAG).collect());
-    Duration::from_secs(stream.random_range(1..=SIMPLEX_GST_MAX.as_secs()))
+    let range = if band.random_ratio(1, LONG_GST_ODDS) {
+        LONG_GST_MIN.as_secs()..=SIMPLEX_GST_MAX.as_secs()
+    } else {
+        1..=SHORT_GST_MAX.as_secs()
+    };
+    Duration::from_secs(stream.random_range(range))
 }
 
 /// Mixed into every byte of the scheme stream, so that it differs from the
@@ -524,10 +555,13 @@ pub(crate) fn fault_schedule(input: &FuzzInput, trusted: bool) -> Option<FaultSc
         let lead_in_blocks = lead_in_blocks(input.runtime_tape());
         #[cfg(test)]
         let lead_in_blocks = tests::LEAD_IN.get().unwrap_or(lead_in_blocks);
+        let fault_duration = gst_after(input.runtime_tape());
+        #[cfg(test)]
+        let fault_duration = tests::FAULT_DURATION.get().unwrap_or(fault_duration);
         FaultSchedule {
             lead_in_blocks,
             lead_in_timeout: LEAD_IN_TIMEOUT,
-            fault_duration: gst_after(input.runtime_tape()),
+            fault_duration,
         }
     })
 }
@@ -1080,6 +1114,7 @@ pub(crate) async fn end_fault_phase<K: Array>(
             gst
         }
     };
+    timers::record_before_gst(&context.encode());
     healed.store(true, Ordering::Relaxed);
     // A temporary cut has dropped nothing since GST (`activate_until`), also
     // what a clog released then; healed before the barrier of the heal reads
@@ -2627,6 +2662,18 @@ fn check_state_bounds<P, EC>(
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
 {
+    #[cfg(test)]
+    if invariants::planted(invariants::Plant::PeerVoteBeyondAdmission)
+        && let Some((_, recorder)) = engines.last()
+    {
+        let mut vote = invariants::unentered_notarize(recorder);
+        vote.attestation.signer =
+            Participant::new((vote.attestation.signer.get() + 1) % configuration.n);
+        recorder.audit().record(simplex_audit::Event::Activity {
+            valid: true,
+            activity: commonware_consensus::simplex::types::Activity::Notarize(vote),
+        });
+    }
     let metrics = context.encode();
     for (node, recorder) in engines {
         let me = recorder.me().expect("an honest engine signs");
@@ -2801,6 +2848,10 @@ fn run_standard_once_armed<P: simplex::Simplex>(
     // The engines take a stall timeout drawn per input, and every run without
     // a continuation whose input enables the fuzzed sizes a size plan.
     let _stall = hook.is_none().then(|| {
+        #[cfg(test)]
+        if let Some(stall) = tests::STALL.get() {
+            return simplex::force_stall_timeout(stall, input.max_honest_certification_timeout());
+        }
         simplex::arm_stall_timeout(
             input.runtime_tape(),
             input.max_honest_certification_timeout(),
@@ -3222,7 +3273,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
                 });
                 #[cfg(test)]
                 tests::plant_unentered_vote::<P>(&schemes, &recordings);
-                invariants::check_history(term_length, &recordings);
+                invariants::check_history(term_length, input.handoff, &recordings);
                 let states = invariants::extract(reporter_only, config.n as usize);
                 reach::record(reach::labels::oracle::SAFETY_MEASURED);
                 invariants::check::<P>(config, term_length, max_lookahead, states);
@@ -4028,7 +4079,7 @@ struct MockTwinsBackend<P: simplex::Simplex> {
     record_audit: bool,
     hb_log: Option<happens_before::capture::EventLog>,
     warn_dispatch: Option<Dispatch>,
-    /// The honest engines of a TwinsMutator run that ran for the whole run, kept by
+    /// The honest engines of a Twins run that ran for the whole run, kept by
     /// `check_invariants` for [`Self::check_state_bounds`].
     whole_run: Vec<WholeRunEngine<P, TwinsElector<P>>>,
     /// Settings of the secondary half and the Twins case; `None` keeps the
@@ -4094,9 +4145,6 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
     /// Reading the metrics is an auditor event, so this runs after the shared Twins
     /// driver has returned and not inside `check_invariants`.
     fn check_state_bounds(&self, context: &deterministic::Context) {
-        if !matches!(self.role, TwinsRole::Mutator) {
-            return;
-        }
         check_state_bounds::<P, _>(
             context,
             self.input.configuration,
@@ -4928,21 +4976,19 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         topology: &TwinsTopology<P, Self::Case>,
     ) {
         let config = self.input.configuration;
-        if matches!(self.role, TwinsRole::Mutator) {
-            self.whole_run = state.reporters[state.honest_start..]
-                .iter()
-                .map(TwinsReporter::activities)
-                .filter_map(|recorder| {
-                    let index = usize::from(recorder.me().expect("an honest engine signs"));
-                    let crashed = state
-                        .taps
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|tap| tap.was_crashed());
-                    (!crashed).then(|| (state_bounds::Node::index(index), recorder))
-                })
-                .collect();
-        }
+        self.whole_run = state.reporters[state.honest_start..]
+            .iter()
+            .map(TwinsReporter::activities)
+            .filter_map(|recorder| {
+                let index = usize::from(recorder.me().expect("an honest engine signs"));
+                let crashed = state
+                    .taps
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|tap| tap.was_crashed());
+                (!crashed).then(|| (state_bounds::Node::index(index), recorder))
+            })
+            .collect();
         if !config.is_valid() {
             return;
         }
@@ -5033,7 +5079,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                 .iter()
                 .map(TwinsReporter::activities)
                 .collect::<Vec<_>>();
-            invariants::check_history(topology.term_length, &activities);
+            invariants::check_history(topology.term_length, self.input.handoff, &activities);
             invariants::check::<P>(
                 config,
                 topology.term_length,
@@ -5943,6 +5989,14 @@ mod tests {
         /// for, in place of its draw.
         pub(super) static LEAD_IN: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
+        /// Sets the fault phase of each later run on this thread, in place of
+        /// its draw.
+        pub(super) static FAULT_DURATION: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+        /// Sets the stall timeout of each later Standard run on this thread, in
+        /// place of its draw.
+        pub(super) static STALL: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
         /// Makes the omission target's final check on this thread fail, as a run
         /// whose victim did not omit both kinds.
         pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
@@ -6273,7 +6327,7 @@ mod tests {
 
     const PROPERTY_TEST_CONTAINERS: u64 = 30;
     const TERM_LENGTH_BOUNDARIES: [TermLength; 2] = [TermLength::ONE, TermLength::new(NZU32!(5))];
-    const SEED: u64 = 0;
+    pub(crate) const SEED: u64 = 0;
 
     /// The deadline must outlast the costliest workload the sampler can draw.
     /// A twins campaign under stable leaders was measured at ~12s of simulated
@@ -6574,12 +6628,152 @@ mod tests {
     }
 
     #[test]
-    fn gst_draw_covers_every_second_of_the_fault_phase() {
+    fn gst_draw_covers_every_second_of_both_bands() {
         let drawn: std::collections::BTreeSet<u64> = (0u64..2_000)
             .map(|seed| gst_after(&seed.to_be_bytes()).as_secs())
             .collect();
-        assert_eq!(drawn, (1..=SIMPLEX_GST_MAX.as_secs()).collect());
+        let bands = (1..=SHORT_GST_MAX.as_secs())
+            .chain(LONG_GST_MIN.as_secs()..=SIMPLEX_GST_MAX.as_secs())
+            .collect();
+        assert_eq!(drawn, bands);
         assert_eq!(gst_after(b"same input"), gst_after(b"same input"));
+    }
+
+    /// The default engine timers keep their margins, and the long band of the
+    /// fault phase outlasts each of them: the nullify retry (the certification
+    /// timeout and `timeout_retry`), the skip timeout and the longest stall
+    /// timeout.
+    #[test]
+    fn long_fault_phases_outlast_the_default_timers() {
+        let engine = EngineSettings::default();
+        let SkipPolicy::Enabled { timeout: skip, .. } = engine.skip else {
+            panic!("default engines skip the views of inactive leaders");
+        };
+        assert!(STANDARD_CERTIFICATION_TIMEOUT > STANDARD_LEADER_TIMEOUT);
+        assert!(skip > STANDARD_CERTIFICATION_TIMEOUT.max(engine.timeout_retry));
+        assert!(simplex::DEFAULT_STALL_TIMEOUT > STANDARD_CERTIFICATION_TIMEOUT);
+        for timer in [
+            STANDARD_CERTIFICATION_TIMEOUT + engine.timeout_retry,
+            skip,
+            simplex::DEFAULT_STALL_TIMEOUT,
+        ] {
+            assert!(LONG_GST_MIN > timer, "{LONG_GST_MIN:?} <= {timer:?}");
+        }
+        assert!(SHORT_GST_MAX < LONG_GST_MIN && LONG_GST_MIN <= SIMPLEX_GST_MAX);
+    }
+
+    /// Runs `run` with `key` set to `value`; the earlier setting comes back when
+    /// `run` returns or unwinds.
+    fn with_set<T: Copy + 'static, R>(
+        key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+        value: T,
+        run: impl FnOnce() -> R,
+    ) -> R {
+        struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+        impl<T: Copy + 'static> Drop for Restore<T> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(key, key.replace(value));
+        run()
+    }
+
+    /// A Standard run of four honest nodes on default knobs under the static
+    /// cut `blocks`, single-node blocks of it isolated until GST.
+    fn timer_input(blocks: &[u8], term_length: TermLength) -> FuzzInput {
+        FuzzInput {
+            configuration: N4F0C4,
+            partition: Partition::Static(SetPartition::from_blocks(blocks)),
+            optimistic_views: ViewDelta::zero(),
+            sizes_enable: false,
+            ..test_input(SEED, 3, term_length)
+        }
+    }
+
+    /// The timers the engines of a Standard run of `input` took by its GST, as
+    /// the run records them ([`timers::record_before_gst`]): its lead-in ends at
+    /// once, its fault phase lasts [`LONG_GST_MIN`] and, with `stall`, its
+    /// engines take that stall timeout.
+    fn timers_before_gst(input: FuzzInput, stall: Option<Duration>) -> timers::Timers {
+        reach::reset();
+        with_lead_in(0, || {
+            with_set(&FAULT_DURATION, Some(LONG_GST_MIN), || {
+                with_set(&STALL, stall, || {
+                    run_standard_once::<SimplexCertificateMock>(
+                        input, false, false, false, None, None,
+                    )
+                })
+            })
+        });
+        let timers = timers::Timers {
+            retries: reach::count(timers::RETRY_BEFORE_GST),
+            skips: reach::count(timers::SKIP_BEFORE_GST),
+            stalls: reach::count(timers::STALL_BEFORE_GST),
+        };
+        reach::reset();
+        timers
+    }
+
+    /// A cut into two halves leaves no quorum: every node nullifies its view
+    /// and retries the nullify `timeout_retry` later, before a long fault
+    /// phase ends.
+    #[test]
+    fn a_long_fault_phase_reaches_the_nullify_retry() {
+        let timers = timers_before_gst(timer_input(&[0, 0, 1, 1], TermLength::ONE), None);
+        assert!(timers.retries > 0, "{timers:?}");
+    }
+
+    /// A cut that isolates one node leaves the others a quorum: once that
+    /// node's leader has been silent for the skip timeout, the others skip its
+    /// views on entry, before a long fault phase ends.
+    #[test]
+    fn a_long_fault_phase_reaches_the_skip_timeout() {
+        let timers = timers_before_gst(timer_input(&[0, 0, 0, 1], TermLength::ONE), None);
+        assert!(timers.skips > 0, "{timers:?}");
+    }
+
+    /// A stable term whose views certify without a finalization. The leader of
+    /// the first term, the node after it that never answers a certification
+    /// and one more node are cut from the fourth, so the leader and that one
+    /// more node certify view 1 and enter view 2, whose proposal only they vote
+    /// for, and no view gathers a quorum of finalize votes. The stall timeout,
+    /// counted from view 1, the oldest unfinalized view of the term, fires
+    /// before view 2's certification timeout and before a long fault phase
+    /// ends. The test uses the lower bound of the stall timeouts the runners
+    /// draw under the default engine knobs (`STALL_TIMEOUT_MS`), not the 12 s
+    /// `DEFAULT_STALL_TIMEOUT`: in a static partition the certification timeout
+    /// nullifies the term's view long before a 12 s stall is due, so this test
+    /// does not exercise a 12 s stall.
+    #[test]
+    fn a_long_fault_phase_reaches_the_stall_timeout() {
+        use commonware_cryptography::{Signer as _, ed25519};
+        let term_length = TermLength::new(NZU32!(2));
+        let participants = commonware_utils::ordered::Set::try_from(
+            (0..4u64)
+                .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+                .collect::<Vec<_>>(),
+        )
+        .expect("distinct keys");
+        let elector = <<SimplexCertificateMock as simplex::Simplex>::Elector as ElectorConfig<
+            <SimplexCertificateMock as simplex::Simplex>::Scheme,
+        >>::build(
+            <SimplexCertificateMock as simplex::Simplex>::elector(term_length, ViewDelta::zero()),
+            &participants,
+        );
+        let leader = usize::from(elector.elect(Round::new(Epoch::new(EPOCH), View::new(1)), ()));
+        let pending = (leader + 1) % 4;
+        let mut blocks = [0; 4];
+        blocks[(leader + 2) % 4] = 1;
+        let input = FuzzInput {
+            certify: CertifyChoice::SinglePending {
+                target_idx: u8::try_from(pending).expect("four nodes"),
+            },
+            ..timer_input(&blocks, term_length)
+        };
+        let shortest = Duration::from_millis(*simplex::STALL_TIMEOUT_MS.start());
+        let timers = timers_before_gst(input, Some(shortest));
+        assert!(timers.stalls > 0, "{timers:?}");
     }
 
     /// When the GST of a run of `input` falls, counted from the start of its
@@ -6641,7 +6835,7 @@ mod tests {
     }
 
     /// Every tag mixed into a stream of the input's bytes is pairwise distinct:
-    /// the lead-in and GST tags, each wrapper's and target's own tag, each
+    /// the lead-in, GST and GST band tags, each wrapper's and target's own tag, each
     /// fault-envelope axis as its plan's decoder reads it (the axis tag XOR the
     /// plan's tag), and no tag (the inner decoder and the runtime tape).
     #[test]
@@ -6656,6 +6850,7 @@ mod tests {
             0x00,
             LEAD_IN_TAG,
             GST_TAG,
+            LONG_GST_TAG,
             CLOG_TAG,
             SLOW_TAG,
             CUT_TAG,
@@ -10775,7 +10970,7 @@ mod tests {
         run::<simplex::SimplexCertificateMock>(oracle_control_input(), false, false, false, None);
     }
 
-    fn test_input(seed: u64, containers: u64, term_length: TermLength) -> FuzzInput {
+    pub(crate) fn test_input(seed: u64, containers: u64, term_length: TermLength) -> FuzzInput {
         FuzzInput {
             tape: Vec::new(),
             raw_bytes: seed.to_be_bytes().to_vec(),
@@ -11238,6 +11433,62 @@ mod tests {
                     AdversaryRole::Honest,
                 ))
             });
+        }
+    }
+
+    /// Negative controls of the checks the ByzzFuzz and TwinsCampaign runners
+    /// make: each plants one fault in the call of the check it names.
+    mod runner_oracles {
+        use super::*;
+        use crate::invariants::{ENGINE_RETURNED, Plant, plant};
+
+        fn input() -> FuzzInput {
+            test_input(SEED, 3, TermLength::ONE)
+        }
+
+        fn byzzfuzz_with(fault: Plant) -> String {
+            let _plant = plant(fault, 0);
+            catch_panic(|| fuzz::<SimplexCertificateMock, Byzzfuzz, CodeCoverage>(input()))
+        }
+
+        #[test]
+        fn byzzfuzz_checks_that_engines_run() {
+            let message = byzzfuzz_with(Plant::EngineReturned);
+            assert!(message.contains(ENGINE_RETURNED), "{message}");
+        }
+
+        #[test]
+        fn byzzfuzz_checks_certificates() {
+            let message = byzzfuzz_with(Plant::InvalidCertificate);
+            assert!(
+                message.contains("counted 1 invalid certificates"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn byzzfuzz_checks_histories() {
+            let message = byzzfuzz_with(Plant::HistoryVoteWithoutEntry);
+            assert!(
+                message.contains("local notarize without entry evidence for view 1000000"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn byzzfuzz_checks_state_bounds() {
+            let message = byzzfuzz_with(Plant::PeerVoteBeyondAdmission);
+            assert!(message.starts_with("C6-I1:"), "{message}");
+        }
+
+        #[test]
+        fn twins_campaign_checks_state_bounds() {
+            let _plant = plant(Plant::PeerVoteBeyondAdmission, 0);
+            let message =
+                catch_panic(
+                    || fuzz::<SimplexCertificateMock, TwinsCampaign, CodeCoverage>(input()),
+                );
+            assert!(message.starts_with("C6-I1:"), "{message}");
         }
     }
 }

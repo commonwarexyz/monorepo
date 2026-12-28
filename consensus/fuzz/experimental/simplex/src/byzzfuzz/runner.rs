@@ -622,6 +622,14 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
             .iter()
             .map(|reporter| reporter.recording().clone())
             .collect();
+        let correct: Vec<_> = recordings
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !byzantine.contains(i))
+            .map(|(_, recording)| recording.clone())
+            .collect();
+        invariants::check_engines_running(&invariants::returned_engines(&correct));
+        invariants::check_no_invalid_certificates(&correct);
         invariants::check_recorded_vote_invariants_with_byzantine(
             &byzantine,
             P::elector(term_length, input.optimistic_views),
@@ -631,6 +639,7 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
             input.handoff,
             &recordings,
         );
+        invariants::check_history(term_length, input.handoff, &correct);
 
         // State-extraction invariants assume each reporter is honest;
         // include only correct reporters here. Quorum thresholds still
@@ -644,6 +653,30 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
         let states = invariants::extract(correct_reporters, config.n as usize);
         invariants::check::<P>(config, term_length, input.optimistic_views, states);
         crate::check_honest_blocks(&oracle, &participants, &byzantine).await;
+        let engines: Vec<_> = correct
+            .iter()
+            .map(|recording| {
+                let me = usize::from(recording.me().expect("an honest engine signs"));
+                (
+                    commonware_consensus_fuzz_core::state_bounds::Node::public_key(
+                        &participants[me],
+                    ),
+                    recording.clone(),
+                )
+            })
+            .collect();
+        crate::check_state_bounds::<P, _>(
+            &context,
+            config,
+            term_length,
+            |_| {
+                (
+                    input.optimistic_views,
+                    commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
+                )
+            },
+            &engines,
+        );
     });
 }
 
