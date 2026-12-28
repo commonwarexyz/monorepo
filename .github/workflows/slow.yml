@@ -143,11 +143,20 @@ jobs:
             partition: "3/4"
           - fuzz_dir: cryptography/fuzz
             partition: "4/4"
-          # reed_solomon_engine_neon is an empty stub off aarch64, so the rows above run no NEON
-          # code. This row runs only that target on Linux Arm, on every event that runs this job. Its
-          # cpu-features list is the set that the Linux Arm runners report.
+          # The rows above run on x86-64, where no native Arm instruction runs. This row runs the
+          # Reed-Solomon NEON, hash and checksum targets on Linux Arm, on every event that runs
+          # this job: reed_solomon_engine_neon (an empty stub off aarch64), and the targets of the
+          # blake3, sha2, keccak and crc crates and of the Sha256 and Sha512 hashers, whose native
+          # Arm paths only an aarch64 CPU selects. These runners have SVE2 and SHA-3, so SIMD
+          # dispatch runs each operation's Armv9 arm, else its NEON arm, else its portable one.
+          # This row's cpu-features list is the set that these runners report.
           - fuzz_dir: cryptography/fuzz
-            targets: reed_solomon_engine_neon
+            targets: >-
+              reed_solomon_engine_neon
+              blake3_hasher blake3_operations hasher_operations transcript_operations
+              sha2_operations sha256_hasher sha512_hasher
+              sha3_256_operations
+              crc32_hasher
             platform:
               os: ubuntu-26.04-arm
               cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
