@@ -706,6 +706,10 @@ pub fn run_scenario<P: Simplex>(
             Some("marshal-scenario"),
         );
         invariants::check_finalized_delivery(&correct, &finalized, &log, "marshal-scenario");
+        invariants::check_network_blocks(&oracle, &participants, |index| {
+            Role::from_index(index).is_correct()
+        })
+        .await;
 
         ScenarioOutcome {
             template,
@@ -935,6 +939,35 @@ mod tests {
             message.starts_with("marshal scenario: no post-GST progress within "),
             "{message}"
         );
+    }
+
+    /// A live control of RF-8 on the scenario runner: a correct node that
+    /// blocks another correct node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_scenario_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        run_checked_scenario::<SimplexCertificateMock>(&NotarizationBlockSplitScenarioInput {
+            raw_bytes: vec![0; 8],
+            template: ScenarioTemplate::Connected,
+            actions: Vec::new(),
+            byzantine_policy: ByzantinePolicy::ALL,
+            forwarding: ForwardPolicy::SilentVoters,
+        });
+    }
+
+    /// The other side of the scenario RF-8 control: a correct node that
+    /// blocks the byzantine node passes.
+    #[test]
+    fn a_planted_block_of_the_byzantine_node_passes_the_scenario_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+        run_checked_scenario::<SimplexCertificateMock>(&NotarizationBlockSplitScenarioInput {
+            raw_bytes: vec![0; 8],
+            template: ScenarioTemplate::Connected,
+            actions: Vec::new(),
+            byzantine_policy: ByzantinePolicy::ALL,
+            forwarding: ForwardPolicy::SilentVoters,
+        });
     }
 
     /// The byzantine node of this target is a correct engine whose messages

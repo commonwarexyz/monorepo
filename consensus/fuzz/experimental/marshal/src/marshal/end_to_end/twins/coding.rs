@@ -117,6 +117,8 @@ struct CodingTwinsBackend<P: Simplex, W = NoWorkload> {
     workload: W,
     /// The second instance of the Byzantine identity.
     second: SecondInstance,
+    /// The honest nodes at the end of the run, for RF-8.
+    honest: Vec<usize>,
     _marker: PhantomData<fn() -> P>,
 }
 
@@ -185,6 +187,7 @@ impl<P: Simplex, W> CodingTwinsBackend<P, W> {
             floor_node: None,
             workload,
             second,
+            honest: Vec::new(),
             _marker: PhantomData,
         }
     }
@@ -765,6 +768,7 @@ where
         _topology: &TwinsTopology<P, Self::Case>,
     ) {
         self.workload.check_end();
+        self.honest = state.honest.iter().map(|(idx, _)| *idx).collect();
         // The compromised primary's application accepts everything.
         for (idx, application) in &state.primaries {
             invariants::check_local_blocks(
@@ -813,6 +817,17 @@ where
             &state.log,
             &self.stack_label,
         );
+    }
+
+    async fn check_blocks(
+        &mut self,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+    ) {
+        invariants::check_network_blocks(oracle, participants, |index| {
+            self.honest.contains(&index)
+        })
+        .await;
     }
 
     fn install_taps(

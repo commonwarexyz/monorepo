@@ -2145,6 +2145,10 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 None,
             );
             invariants::check_finalized_delivery(&apps, &cluster.finalized, &cluster.log, &stack);
+            invariants::check_network_blocks(&oracle, &participants, |index| {
+                honest.contains(&index)
+            })
+            .await;
             for (idx, app) in &apps {
                 let mailbox = cluster.nodes[*idx].mailbox.lock().clone();
                 let Some(mailbox) = mailbox.filter(|_| down() != Some(*idx)) else {
@@ -2792,6 +2796,23 @@ mod tests {
             liveness(&input(2, 1, 1, false, vec![1, 2, 3])),
             Liveness::Checked
         );
+    }
+
+    /// A live control of RF-8 on the multi-epoch runner: an honest node that
+    /// blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_multi_epoch_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input(2, 1, 1, false, vec![]), &[]));
+    }
+
+    /// The other side of the multi-epoch RF-8 control: an honest node that
+    /// blocks the Byzantine node passes.
+    #[test]
+    fn a_planted_block_of_the_byzantine_node_passes_the_multi_epoch_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+        fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input(2, 1, 1, false, vec![]), &[]));
     }
 
     /// Two inputs too short to leave a byte past the knobs seed different

@@ -1944,7 +1944,7 @@ where
             #[cfg(test)]
             seams::push(seams::Event::CheckAllBlocks);
             if let Some(faults) = &faults {
-                faults.end().await;
+                faults.settle().await;
                 faults.check();
             }
 
@@ -1965,6 +1965,16 @@ where
                 None,
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            invariants::check_network_blocks(&oracle, &participants, |index| {
+                honest_apps.iter().any(|(idx, _)| *idx == index)
+            })
+            .await;
+            // A task that fails while the oracle answers, or a victim that
+            // stops then, is judged here, before `down` is read.
+            if let Some(faults) = &faults {
+                faults.end().await;
+                faults.check();
+            }
             let state = context.auditor().state();
             let up: HonestApps<P> = honest_apps
                 .iter()
@@ -2855,8 +2865,8 @@ pub(crate) struct CodingRun {
 /// A poison run without a hook first chooses its mode ([`ExtendedPoison::select`]).
 /// An extended run gives the poisoner its extended answers, gives every honest
 /// node claims of being ahead ([`coding_disrupter::start_claims`]) and records its
-/// resolver's blocks, and at the end checks RF-8 over the network's blocks and
-/// RF-9 over every honest delivery history.
+/// resolver's blocks, and at the end checks RF-9 over every honest delivery
+/// history. Every run checks RF-8 over the network's blocks at the end.
 pub(crate) fn run_coding_disrupter_observed<P>(
     input: MarshalDisrupterInput,
     poison: bool,
@@ -3606,9 +3616,11 @@ where
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
             let mut blocked = Vec::new();
+            let pairs = invariants::check_network_blocks(&oracle, &participants, |index| {
+                honest_apps.iter().any(|(idx, _)| *idx == index)
+            })
+            .await;
             if claims_rng.is_some() {
-                let pairs = oracle.blocked().await.expect("network is running");
-                coding_disrupter::check_no_honest_blocked(&pairs, &participants);
                 let index = |key: &PublicKeyOf<P>| participants.iter().position(|k| k == key);
                 blocked = pairs
                     .iter()
@@ -4057,6 +4069,46 @@ mod tests {
                 None,
             );
         }
+    }
+
+    /// A live control of RF-8 on the standard disrupter runner: an honest node
+    /// that blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_standard_disrupter_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(
+            smoke_input(vec![0], 2),
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// A live control of RF-8 on the coding disrupter runner: an honest node
+    /// that blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_coding_disrupter_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
+    }
+
+    /// The other side of the RF-8 controls: an honest node that blocks the
+    /// Byzantine node passes on both disrupter runners.
+    #[test]
+    fn a_planted_block_of_the_byzantine_node_passes_rf8() {
+        {
+            let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+            let _ = run_standard_disrupter::<SimplexCertificateMock>(
+                smoke_input(vec![0], 2),
+                None,
+                None,
+                None,
+            );
+        }
+        let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
     }
 
     /// A `Stage` run over multi-view terms with lookahead passes on both stacks.

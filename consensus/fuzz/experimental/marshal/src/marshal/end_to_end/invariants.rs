@@ -34,6 +34,8 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
 };
 use commonware_cryptography::{Digest, Digestible, Hasher, sha256::Digest as Sha256Digest};
+use commonware_p2p::simulated::Oracle;
+use commonware_runtime::deterministic;
 use commonware_utils::{Array, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -1334,9 +1336,63 @@ fn check_delivered_finalized(
     }
 }
 
-/// A fault planted in what the honest engines' finalizations are recorded as,
-/// for the live controls of [`check_finalized_delivery`]. Reachable from tests
-/// only, so no fuzz input changes.
+/// RF-8: no honest node blocked another honest node. `blocked` holds the
+/// network's `(blocker, blocked)` pairs, and `honest` tells which indexes of
+/// `participants` are honest. A pair with a compromised side passes: a
+/// compromised node, or the twin that shares its key, blocks whom it likes,
+/// and an honest node blocks a compromised one for what it sent. An honest
+/// marshal blocks a peer only for an invalid answer, and an honest node
+/// answers only with data it verified.
+pub(crate) fn check_no_honest_blocked<K: PartialEq + Debug>(
+    blocked: &[(K, K)],
+    participants: &[K],
+    honest: impl Fn(usize) -> bool,
+) {
+    let honest_index = |key: &K| {
+        participants
+            .iter()
+            .position(|participant| participant == key)
+            .filter(|index| honest(*index))
+    };
+    for (blocker, peer) in blocked {
+        if let (Some(by), Some(index)) = (honest_index(blocker), honest_index(peer)) {
+            panic!(
+                "RF-8 violated: honest node{index} ({peer:?}) was blocked by honest node{by} \
+                 ({blocker:?})"
+            );
+        }
+    }
+}
+
+/// [`check_no_honest_blocked`] over the blocks of the network of `oracle`
+/// at the end of a run; returns the network's `(blocker, blocked)` pairs.
+pub(crate) async fn check_network_blocks<K: Array>(
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    honest: impl Fn(usize) -> bool,
+) -> Vec<(K, K)> {
+    #[cfg(test)]
+    if let Some(peer) = plant::take_block() {
+        let mut honest_indexes = (0..participants.len()).filter(|index| honest(*index));
+        let by = honest_indexes.next().expect("a run has honest nodes");
+        let of = match peer {
+            plant::Peer::Honest => honest_indexes.next(),
+            plant::Peer::Compromised => (0..participants.len()).find(|index| !honest(*index)),
+        }
+        .expect("the planted peer exists");
+        let mut control = oracle.control(participants[by].clone());
+        #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+        let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+    }
+    let pairs = oracle.blocked().await.expect("network is running");
+    check_no_honest_blocked(&pairs, participants, honest);
+    pairs
+}
+
+/// Faults planted in what the end-of-run checks read: the honest engines'
+/// finalizations and the links of [`check_finalized_delivery`] and the
+/// network's blocks, for their live controls. Reachable from tests only, so no
+/// fuzz input changes.
 #[cfg(test)]
 pub(crate) mod plant {
     use super::{BTreeSet, Height, Link, Round, Sha256Digest};
@@ -1379,6 +1435,44 @@ pub(crate) mod plant {
         /// Whether a Twins floor node is checked against the height above its
         /// anchor.
         static SHIFTED_FLOOR: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The peer a planted block blocks.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Peer {
+        /// The second-lowest honest participant.
+        Honest,
+        /// The lowest compromised participant.
+        Compromised,
+    }
+
+    thread_local! {
+        /// The peer the lowest honest participant blocks before the next
+        /// end-of-run block check on this thread.
+        static BLOCK: Cell<Option<Peer>> = const { Cell::new(None) };
+    }
+
+    /// Makes the lowest honest participant block `peer` before the next
+    /// end-of-run block check on this thread, until the returned guard drops,
+    /// also on unwind.
+    pub(crate) fn block(peer: Peer) -> Planted {
+        Planted(BLOCK.replace(Some(peer)))
+    }
+
+    /// The block planted for the next end-of-run block check; it is then
+    /// spent.
+    pub(super) fn take_block() -> Option<Peer> {
+        BLOCK.take()
+    }
+
+    /// Guard of [`block`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Planted(Option<Peer>);
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            BLOCK.set(self.0);
+        }
     }
 
     /// Records every block an ancestry walk on this thread reaches below the

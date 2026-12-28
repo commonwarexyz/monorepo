@@ -208,7 +208,7 @@ struct MarshalTwinsBackend<P: Simplex, A: TwinsBlockBuilder<P>, M, W = NoWorkloa
     workload: W,
     /// The second instance of the Byzantine identity.
     second: SecondInstance,
-    /// The honest nodes at the end of the run, for RD-2.
+    /// The honest nodes at the end of the run, for RD-2 and RF-8.
     honest: Vec<usize>,
     _marker: BackendMarker<P, A, M>,
 }
@@ -988,6 +988,17 @@ where
         );
     }
 
+    async fn check_blocks(
+        &mut self,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+    ) {
+        invariants::check_network_blocks(oracle, participants, |index| {
+            self.honest.contains(&index)
+        })
+        .await;
+    }
+
     fn install_taps(
         &mut self,
         state: &mut Self::State,
@@ -1581,6 +1592,36 @@ mod tests {
                 "{marshal:?}: {expected} not in {labels:?}"
             );
         }
+    }
+
+    /// A live control of RF-8 on the standard Twins runner: an honest node
+    /// that blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_standard_twins_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_standard_twins(twins_input(2));
+    }
+
+    /// A live control of RF-8 on the coding Twins runner: an honest node that
+    /// blocks another honest node fails the end-of-run check.
+    #[test]
+    #[should_panic(expected = "RF-8 violated")]
+    fn a_planted_honest_block_fails_the_coding_twins_run() {
+        let _plant = invariants::plant::block(invariants::plant::Peer::Honest);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// The other side of the Twins RF-8 controls: an honest node that blocks
+    /// the compromised identity passes on both Twins runners.
+    #[test]
+    fn a_planted_block_of_the_compromised_identity_passes_rf8() {
+        {
+            let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+            fuzz_marshal_standard_twins(twins_input(2));
+        }
+        let _plant = invariants::plant::block(invariants::plant::Peer::Compromised);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
     }
 
     #[test]

@@ -1166,21 +1166,6 @@ pub(crate) fn check_eviction_order(node: usize, forged: &[(View, bool)], later: 
     }
 }
 
-/// RF-8: no honest node is the blocked peer of a `(blocker, blocked)` pair.
-pub(crate) fn check_no_honest_blocked<K: PartialEq + std::fmt::Display>(
-    blocked: &[(K, K)],
-    participants: &[K],
-) {
-    for (blocker, peer) in blocked {
-        let index = participants.iter().position(|key| key == peer);
-        assert!(
-            index.is_none_or(|index| index == BYZANTINE_IDX),
-            "RF-8 violated: honest node{} ({peer}) was blocked by {blocker}",
-            index.unwrap_or(usize::MAX),
-        );
-    }
-}
-
 /// RF-7, for the fixed tests: some requester's resolver blocked the Byzantine
 /// peer, and every answer the poisoner sent it at or before that block (at
 /// least one) is of `kind`.
