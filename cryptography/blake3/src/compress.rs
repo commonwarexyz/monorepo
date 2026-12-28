@@ -979,7 +979,21 @@ fn full_block<S: Simd>(
     (simd.u32x4_xor(r0, r2), simd.u32x4_xor(r1, r3))
 }
 
-/// Hashes a full chunk and a nonempty right child of at most half a chunk.
+#[inline(always)]
+fn parent_block<S: Simd>(
+    simd: S,
+    left: (S::U32x4, S::U32x4),
+    right: (S::U32x4, S::U32x4),
+) -> [u8; 64] {
+    let mut pair = [0; 64];
+    simd.u32x4_store_le(left.0, &mut pair);
+    simd.u32x4_store_le(left.1, &mut pair[16..]);
+    simd.u32x4_store_le(right.0, &mut pair[32..]);
+    simd.u32x4_store_le(right.1, &mut pair[48..]);
+    pair
+}
+
+/// Hashes a full chunk and a nonempty right child of at most one chunk.
 ///
 /// ```text
 /// left    [ paired blocks ][ remaining blocks ] --+
@@ -1001,8 +1015,7 @@ pub(super) fn two_chunks<S: Simd>(
     let end = (right.len() - 1) / 64;
     let (blocks, tail) = right.split_at(64 * end);
     let blocks = blocks.as_chunks::<64>().0;
-    let mut padded = [0; 64];
-    padded[..tail.len()].copy_from_slice(tail);
+    let padded = pad_tail_block(tail);
 
     // Advance both chains until the right child finishes.
     let iv = simd.u32x4_load(&IV);
@@ -1012,18 +1025,19 @@ pub(super) fn two_chunks<S: Simd>(
     let other = base + 1;
     for i in 0..=end {
         let common = flags | if i == 0 { CHUNK_START } else { 0 };
+        let left_flags = common | if i + 1 == left.len() { CHUNK_END } else { 0 };
         let (block, len, right_flags) = if i < end {
             (&blocks[i], 64, common)
         } else {
             (&padded, tail.len() as u32, common | CHUNK_END)
         };
-        let a = simd.u32x4_load(&[base as u32, (base >> 32) as u32, 64, common]);
+        let a = simd.u32x4_load(&[base as u32, (base >> 32) as u32, 64, left_flags]);
         let b = simd.u32x4_load(&[other as u32, (other >> 32) as u32, len, right_flags]);
         (l0, l1, r0, r1) =
             compress_2_interleaved_u32x4(simd, l0, l1, r0, r1, iv, a, b, &left[i], block);
     }
 
-    // The left child always has at least eight blocks left.
+    // Finish the left child when the right one used fewer blocks.
     let six = keep_rolled(6);
     for (i, block) in left.iter().enumerate().skip(end + 1) {
         let fl = flags | if i == left.len() - 1 { CHUNK_END } else { 0 };
@@ -1032,17 +1046,106 @@ pub(super) fn two_chunks<S: Simd>(
     }
 
     // Merge the two chaining values at parent counter zero.
-    let mut pair = [0; 64];
-    simd.u32x4_store_le(l0, &mut pair);
-    simd.u32x4_store_le(l1, &mut pair[16..]);
-    simd.u32x4_store_le(r0, &mut pair[32..]);
-    simd.u32x4_store_le(r1, &mut pair[48..]);
+    let pair = parent_block(simd, (l0, l1), (r0, r1));
     let info = simd.u32x4_load(&[0, 0, 64, flags | PARENT | if root { ROOT } else { 0 }]);
     let (a, b) = full_block(simd, key0, key1, iv, &pair, info, six);
     let mut out = [0; 32];
     simd.u32x4_store_le(a, &mut out);
     simd.u32x4_store_le(b, &mut out[16..]);
     out
+}
+
+/// Returns the two children of a three-chunk root. The chunk counters start at zero.
+///
+/// ```text
+///     chunk 0 ---+
+///                +-- parent --+
+///     chunk 1 ---+            +-- root
+///     chunk 2 ----------------+
+/// ```
+#[inline(always)]
+pub(super) fn three_chunks<S: Simd>(simd: S, key: &[u32; 8], input: &[u8], flags: u32) -> [u8; 64] {
+    // Only the third chunk can end before its sixteenth block.
+    let (both, last) = input.split_at(2 * crate::CHUNK_LEN);
+    let blocks = both.as_chunks::<64>().0;
+    let end = (last.len() - 1) / 64;
+    let (prefix, tail) = last.split_at(64 * end);
+    let padded = pad_tail_block(tail);
+    let prefix = prefix.as_chunks::<64>().0;
+
+    // Interleave three independent rows until the third child finishes.
+    let k0 = simd.u32x4_load(key);
+    let k1 = simd.u32x4_load(&key[4..]);
+    let iv = simd.u32x4_load(&IV);
+    let mut lo = [k0; 3];
+    let mut hi = [k1; 3];
+    let seven = keep_rolled(7);
+    for i in 0..=end {
+        let common = flags | if i == 0 { CHUNK_START } else { 0 };
+        let left = common | if i == 15 { CHUNK_END } else { 0 };
+        let (block, len, right) = if i < end {
+            (&prefix[i], 64, common)
+        } else {
+            (&padded, tail.len() as u32, common | CHUNK_END)
+        };
+        let mut v = [iv; 3];
+        let mut info = [
+            simd.u32x4_load(&[0, 0, 64, left]),
+            simd.u32x4_load(&[1, 0, 64, left]),
+            simd.u32x4_load(&[2, 0, len, right]),
+        ];
+        let mut words = [
+            load_u32x4_msg(simd, &blocks[i]),
+            load_u32x4_msg(simd, &blocks[16 + i]),
+            load_u32x4_msg(simd, block),
+        ];
+        for r in 0..seven {
+            for j in 0..3 {
+                round_u32x4_portable(
+                    simd,
+                    &mut lo[j],
+                    &mut hi[j],
+                    &mut v[j],
+                    &mut info[j],
+                    words[j],
+                );
+            }
+            if r < 6 {
+                for word in &mut words {
+                    permute_u32x4_msg(simd, word);
+                }
+            }
+        }
+        for j in 0..3 {
+            lo[j] = simd.u32x4_xor(lo[j], v[j]);
+            hi[j] = simd.u32x4_xor(hi[j], info[j]);
+        }
+    }
+
+    // Finish the two full chunks together.
+    for i in end + 1..16 {
+        let f = flags | if i == 15 { CHUNK_END } else { 0 };
+        let a = simd.u32x4_load(&[0, 0, 64, f]);
+        let b = simd.u32x4_load(&[1, 0, 64, f]);
+        (lo[0], hi[0], lo[1], hi[1]) = compress_2_interleaved_u32x4(
+            simd,
+            lo[0],
+            hi[0],
+            lo[1],
+            hi[1],
+            iv,
+            a,
+            b,
+            &blocks[i],
+            &blocks[i + 16],
+        );
+    }
+
+    // Only the caller's final merge sets ROOT.
+    let pair = parent_block(simd, (lo[0], hi[0]), (lo[1], hi[1]));
+    let info = simd.u32x4_load(&[0, 0, 64, flags | PARENT]);
+    let left = full_block(simd, k0, k1, iv, &pair, info, keep_rolled(6));
+    parent_block(simd, left, (lo[2], hi[2]))
 }
 
 impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
