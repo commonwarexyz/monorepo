@@ -713,7 +713,7 @@ impl Faults {
                     if carried_after_setup {
                         self.plant_carried(&parent);
                     } else {
-                        self.plant_stop(&parent, true);
+                        self.plant_stop(&parent, true, gate.as_ref().map(seams::AckGate::fail));
                     }
                 }
                 if let Some((_, tasks)) = &mut started {
@@ -770,7 +770,7 @@ impl Faults {
                 };
                 #[cfg(test)]
                 if seams::take(seams::Plant::StopInWindow) {
-                    self.plant_stop(&parent, false);
+                    self.plant_stop(&parent, false, None);
                 }
                 #[cfg(test)]
                 if seams::take(seams::Plant::UnrelatedInWindow) {
@@ -913,9 +913,15 @@ impl Faults {
     /// Plants a stop of the restarted victim under `parent` half a window
     /// after it started: on a failure injected into a scan of its Marshal
     /// storage when `inject` is set, else on a checksum mismatch of its
-    /// corrupted storage.
+    /// corrupted storage. The injected failure's error goes to `carry`, the
+    /// read that fails after it, when there is one.
     #[cfg(test)]
-    fn plant_stop(&self, parent: &deterministic::Context, inject: bool) {
+    fn plant_stop(
+        &self,
+        parent: &deterministic::Context,
+        inject: bool,
+        carry: Option<seams::FailedRead>,
+    ) {
         use commonware_runtime::Storage as _;
         let controller = self.controller.clone();
         let marshal = self.marshal.clone();
@@ -924,7 +930,11 @@ impl Faults {
                 context.sleep(STOP_WINDOW / 2).await;
                 if inject {
                     controller.arm_once(Ops::SCAN, 100);
-                    context.scan(&marshal).await.expect("a planted scan");
+                    let scanned = context.scan(&marshal).await;
+                    if let (Err(error), Some(carry)) = (&scanned, &carry) {
+                        carry.carry(error);
+                    }
+                    scanned.expect("a planted scan");
                 }
                 panic!("a planted stop of the victim: {}", seams::corruption());
             },
@@ -1136,8 +1146,8 @@ pub(crate) mod seams {
         /// delivery; the victim stops on a failure injected half a window
         /// later. Its sink then takes what the crash left and the oldest
         /// delivery of the restart, its actor panics on the read of that
-        /// height's finalization, and the sink takes the rest after the actor
-        /// ended, before the abort.
+        /// height's finalization with the error of that failure, and the sink
+        /// takes the rest after the actor ended, before the abort.
         HeldAcksAfterActorStop,
         /// A task of the victim panics on an unrelated assertion once the I/O
         /// error plan's failure reached the victim.
@@ -1206,6 +1216,14 @@ pub(crate) mod seams {
     pub(super) struct AckGate {
         first: oneshot::Sender<()>,
         rest: oneshot::Sender<()>,
+        fail: FailedRead,
+    }
+
+    impl AckGate {
+        /// The read the incarnation's actor fails.
+        pub(super) fn fail(&self) -> FailedRead {
+            self.fail.clone()
+        }
     }
 
     /// The acknowledger's side of an [`AckGate`], with the read its actor
@@ -1217,23 +1235,38 @@ pub(crate) mod seams {
     }
 
     /// The height whose finalization read of the gated incarnation's actor
-    /// panics, once the sink took that height's delivery.
+    /// panics, once the sink took that height's delivery, and the error of
+    /// the failure the plan delivered to that incarnation.
     #[derive(Clone, Default)]
-    pub(crate) struct FailedRead(Arc<Mutex<Option<Height>>>);
+    pub(crate) struct FailedRead {
+        height: Arc<Mutex<Option<Height>>>,
+        error: Arc<Mutex<Option<String>>>,
+    }
 
     impl FailedRead {
         /// Makes the read of the finalization at `height` panic.
         pub(crate) fn arm(&self, height: Height) {
-            *self.0.lock() = Some(height);
+            *self.height.lock() = Some(height);
+        }
+
+        /// Records `error`, the failure the plan delivered to the incarnation.
+        pub(super) fn carry(&self, error: &commonware_runtime::Error) {
+            *self.error.lock() = Some(error.to_string());
         }
 
         /// Panics when the read of the finalization at `index` is the armed
-        /// one: a storage failure the actor meets in its own task.
+        /// one: a storage failure the actor meets in its own task, with the
+        /// recorded error, as a store that cached a failure reports it on a
+        /// later read.
         pub(crate) fn check(&self, index: u64) {
-            if let Some(height) = *self.0.lock()
-                && height.get() == index
-            {
-                panic!("planted read failure of the finalization at height {index}");
+            let armed = *self.height.lock();
+            if armed.is_some_and(|height| height.get() == index) {
+                let error = self
+                    .error
+                    .lock()
+                    .clone()
+                    .expect("the plan delivered a failure before the read");
+                panic!("planted read failure of the finalization at height {index}: {error}");
             }
         }
     }
@@ -1331,10 +1364,10 @@ pub(crate) mod seams {
             *closed.borrow_mut() = Some(ClosedGate {
                 first: first_gate,
                 rest: rest_gate,
-                fail,
+                fail: fail.clone(),
             })
         });
-        AckGate { first, rest }
+        AckGate { first, rest, fail }
     }
 
     /// The gate [`close_ack_gate`] closed, once: its acknowledger takes
