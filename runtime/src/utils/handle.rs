@@ -233,9 +233,13 @@ where
             let (_guard, future) = unpolled;
             let result = future.await;
 
-            if let Ok(output) = result {
-                let _ = sender.send(output);
-            }
+            // A rejected output can panic on drop. Abort before unwinding
+            // into the caller can release its shutdown reservation.
+            guard::run(|| {
+                if let Ok(output) = result {
+                    let _ = sender.send(output);
+                }
+            });
         };
 
         (task, handle)

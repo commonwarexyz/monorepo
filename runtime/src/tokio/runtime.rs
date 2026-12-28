@@ -567,9 +567,10 @@ impl crate::Spawner for Context {
             return Handle::closed(metric);
         };
 
-        // A foreign caller can spawn outside the runner's own stack.
+        // A foreign caller can spawn outside the runner's own stack. Keep
+        // admission alive until the factory returns or the process aborts.
+        let (task, handle) = guard::run(|| Handle::init(f(self), metric, parent));
         guard::run(|| {
-            let (task, handle) = Handle::init(f(self), metric, parent);
             // Cover result publication and the release of task admission.
             let f = guard::task(async move {
                 let _task_guard = task_guard;
@@ -1552,6 +1553,31 @@ mod tests {
         guard::tests::assert_aborts("thread_start", "thread start failed", || {
             let config = Config::new().with_thread_start_hook(|| panic!("thread start failed"));
             Runner::new(config).start(|_| std::future::pending::<()>());
+        });
+
+        // A failed hook must abort before unwinding can destroy the unpolled task.
+        guard::tests::assert_aborts("dedicated_start", "dedicated start failed", || {
+            struct ExitOnDrop;
+            impl Drop for ExitOnDrop {
+                fn drop(&mut self) {
+                    std::process::exit(86);
+                }
+            }
+
+            let config = Config::new().with_thread_start_hook(|| {
+                // The dedicated thread is unnamed. Tokio names its workers.
+                if std::thread::current().name().is_none() {
+                    panic!("dedicated start failed");
+                }
+            });
+            Runner::new(config).start(|ctx| async move {
+                let guard = ExitOnDrop;
+                ctx.child("probe")
+                    .dedicated()
+                    .spawn(move |_| async move { drop(guard) })
+                    .await
+                    .unwrap();
+            });
         });
     }
 

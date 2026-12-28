@@ -1011,10 +1011,10 @@ impl crate::Spawner for Context {
         };
 
         // User construction runs on the caller with no runtime borrow or lock.
-        // Keep the reservation until publication or disposal on this thread.
+        // A factory panic must abort before it can release the reservation
+        // that shutdown is waiting on.
+        let (future, handle) = guard::run(|| Handle::init(f(self), metric, parent));
         guard::run(|| {
-            let (future, handle) = Handle::init(f(self), metric, parent);
-
             // A dedicated or blocking worker polls the future as its root. An
             // ordinary spawn becomes a task of the pool.
             match reserved {
@@ -2090,8 +2090,7 @@ impl crate::Runner for Runner {
         let context_shared = shared.clone();
         let context_tree = tree.clone();
 
-        // Both are filled by worker zero's root builder. The blocking I/O
-        // worker stays unset if startup fails before it starts.
+        // Worker zero starts these threads and joins them at shutdown.
         let mut threads = pool::Threads::default();
         let mut io = None;
 
@@ -2105,12 +2104,17 @@ impl crate::Runner for Runner {
                 parker,
                 None,
                 || {
-                    for (index, parker) in (1..).zip(parkers) {
-                        threads.start(&shared, index, parker);
-                    }
+                    // Abort a failed launch before dropping the uncalled
+                    // factory, whose captures may wait for those workers.
+                    guard::run(|| {
+                        for (index, parker) in (1..).zip(parkers) {
+                            threads.start(&shared, index, parker);
+                        }
 
-                    io = Some(blocking::IoWorker::start(&shared, io_parker));
-                    shared.blocking.start_minimum(&shared);
+                        io = Some(blocking::IoWorker::start(&shared, io_parker));
+                        shared.blocking.start_minimum(&shared);
+                    });
+
                     f(Context {
                         name: label.name().to_string(),
                         attributes: Vec::new(),

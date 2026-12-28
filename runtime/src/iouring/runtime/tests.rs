@@ -2426,15 +2426,15 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
 
 /// A failed launch or ring setup must abort before running user destructors
 /// or releasing the reservation that lets shutdown return.
-fn unstarted_task(_: Context) -> impl Future<Output = ()> {
-    struct MustNotDrop;
+pub(super) struct MustNotDrop;
 
-    impl Drop for MustNotDrop {
-        fn drop(&mut self) {
-            std::process::exit(86);
-        }
+impl Drop for MustNotDrop {
+    fn drop(&mut self) {
+        std::process::exit(86);
     }
+}
 
+fn unstarted_task(_: Context) -> impl Future<Output = ()> {
     let capture = MustNotDrop;
     async move { drop(capture) }
 }
@@ -2455,7 +2455,10 @@ fn test_worker_launch_failure_aborts() {
                 "blocking_io" => BLOCKING_IO_FAIL.set(Some(true)),
                 _ => {}
             }
-            Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
+            let capture = MustNotDrop;
+            let runner = Runner::new(config().with_worker_threads(NZUsize!(3)));
+            runner.start(move |context| async move {
+                let _capture = capture;
                 let (child, key) = match case {
                     "dedicated" => (
                         context.child("failed").dedicated(),

@@ -4,6 +4,7 @@
 use commonware_macros::stability;
 use std::{
     env,
+    mem::ManuallyDrop,
     panic::{RefUnwindSafe, catch_unwind},
     process,
     sync::{Arc, OnceLock},
@@ -129,15 +130,18 @@ impl ThreadStartHook {
     }
 }
 
-/// Spawns a thread with an explicit stack size.
+/// Start a dedicated task under the caller's abort guard.
 pub(crate) fn spawn<F, T>(stack_size: usize, f: F) -> thread::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    // On failure std drops the closure before returning the error. Only
+    // the new thread may destroy the task or release its admission.
+    let task = ManuallyDrop::new(f);
     thread::Builder::new()
         .stack_size(stack_size)
-        .spawn(f)
+        .spawn(move || ManuallyDrop::into_inner(task)())
         .expect("failed to spawn thread")
 }
 

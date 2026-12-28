@@ -603,7 +603,9 @@ mod tests {
     fn minimum_thread_launch_failure_aborts() {
         assert_aborts("minimum", "injected worker launch failure", || {
             BLOCKING_FAIL_AFTER.set(Some(1));
-            Runner::new(config().with_min_blocking_threads(2)).start(|_| async {});
+            let capture = MustNotDrop;
+            Runner::new(config().with_min_blocking_threads(2))
+                .start(move |_| async move { drop(capture) });
         });
     }
 
