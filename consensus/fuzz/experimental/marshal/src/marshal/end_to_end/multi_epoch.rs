@@ -65,6 +65,7 @@ use super::{
         ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig,
         SelectedBlockBuilderApp,
     },
+    block_disrupter::LeadPublisher,
     channel_cut, compound, congestion, crash,
     finalized_log::FinalizedLog,
     framing::{FramedInput, MarshalConfigExt, framed_input},
@@ -1114,6 +1115,9 @@ struct Cluster<P: Simplex> {
     faulty_config: FaultyConfig,
     /// The highest epoch an honest node entered.
     cluster_epoch: Arc<AtomicU64>,
+    /// The anchor the engines of each entered epoch start from, as the first
+    /// honest node to enter the epoch read it.
+    anchors: Arc<Mutex<BTreeMap<Epoch, Sha256Digest>>>,
     /// The acknowledgement window of every honest marshal.
     max_pending_acks: NonZeroUsize,
     nodes: Vec<NodeState<P>>,
@@ -1340,6 +1344,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             forwarding: config.forwarding,
             knobs: config.knobs,
             cluster_epoch: self.cluster_epoch.clone(),
+            cluster_anchors: self.anchors.clone(),
             storage_victim: victim(&prefix).is_some(),
         };
         let orchestrator_task = context
@@ -1403,6 +1408,8 @@ struct Orchestrator<P: Simplex> {
     /// The engine timers, view retention, skip policy and vote tracking.
     knobs: KnobPlan,
     cluster_epoch: Arc<AtomicU64>,
+    /// The run's record of each entered epoch's anchor.
+    cluster_anchors: Arc<Mutex<BTreeMap<Epoch, Sha256Digest>>>,
     /// Whether the node's marshal storage is the victim of a storage plan, whose
     /// failures stop the marshal actor and close the reporter.
     storage_victim: bool,
@@ -1515,6 +1522,7 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
             },
         );
         self.node.entered.lock().insert(epoch);
+        self.cluster_anchors.lock().entry(epoch).or_insert(floor);
         self.cluster_epoch.fetch_max(epoch.get(), Ordering::Relaxed);
         engine.start(vote, certificate, resolver)
     }
@@ -1674,7 +1682,12 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
 
 /// Starts the Byzantine node: one disrupter per epoch on that epoch's
 /// subchannels, each started once an honest node entered its epoch. The
-/// disrupter of an epoch above zero is stale when `stale` says so.
+/// disrupter of an epoch above zero is stale when `stale` says so. With
+/// `lead`, the publisher of epoch 0 of a leading plan, each disrupter
+/// publishes its blocks through the publisher of its subchannel's epoch,
+/// anchored at genesis in epoch 0 and above it at the block `anchors` holds
+/// for that epoch; a stale disrupter's rounds name the epoch before, which
+/// holds none of those heights, so it publishes nothing.
 #[allow(clippy::too_many_arguments)]
 async fn start_byzantine<P: MultiEpochSimplex>(
     context: deterministic::Context,
@@ -1682,6 +1695,8 @@ async fn start_byzantine<P: MultiEpochSimplex>(
     input: MarshalDisrupterInput,
     stale: Vec<bool>,
     cluster_epoch: Arc<AtomicU64>,
+    anchors: Arc<Mutex<BTreeMap<Epoch, Sha256Digest>>>,
+    lead: Option<LeadPublisher<P>>,
     channels: commonware_consensus_fuzz_core::NetworkChannels<PublicKeyOf<P>>,
 ) {
     let (vote, certificate, resolver) = channels;
@@ -1713,6 +1728,19 @@ async fn start_byzantine<P: MultiEpochSimplex>(
                     .await
                     .expect("certificate muxer runs");
                 let resolver = resolvers.register(next).await.expect("resolver muxer runs");
+                let publisher = lead.as_ref().map(|lead| {
+                    let entered = Epoch::new(next);
+                    let anchor = if next == 0 {
+                        disrupter::Publisher::genesis(lead)
+                    } else {
+                        *anchors
+                            .lock()
+                            .get(&entered)
+                            .expect("an honest node records an epoch's anchor before it enters it")
+                    };
+                    Arc::new(lead.of_epoch(entered, anchor))
+                        as Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>
+                });
                 start_disrupter_with_epoch::<P>(
                     context.child("disrupter").with_attribute("epoch", next),
                     scheme,
@@ -1722,7 +1750,7 @@ async fn start_byzantine<P: MultiEpochSimplex>(
                     vote,
                     certificate,
                     resolver,
-                    None,
+                    publisher,
                 );
                 next += 1;
             }
@@ -1946,6 +1974,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             input: input.clone(),
             faulty_config,
             cluster_epoch: Arc::new(AtomicU64::new(0)),
+            anchors: Arc::default(),
             max_pending_acks: sizes::max_pending_acks(MAX_PENDING_ACKS),
             nodes: (0..participants.len()).map(|_| NodeState::new()).collect(),
         };
@@ -1956,14 +1985,37 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             if idx == BYZANTINE_IDX {
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
+                let byzantine = context
+                    .child("validator")
+                    .with_attribute("public_key", validator);
+                // A leading plan publishes the Disrupters' blocks on a
+                // block-gossip engine of the Byzantine node's own.
+                let lead = if disrupter::plan().lead {
+                    Some(
+                        LeadPublisher::<P>::start(
+                            byzantine.child("lead_publisher"),
+                            &oracle,
+                            validator,
+                            epocher.clone(),
+                            genesis.digest(),
+                            cluster.block_contexts.clone(),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
+                let stale = stale_draws(&base.raw_bytes);
+                #[cfg(test)]
+                let stale = seams::stale(stale);
                 start_byzantine::<P>(
-                    context
-                        .child("validator")
-                        .with_attribute("public_key", validator),
+                    byzantine,
                     schemes.iter().map(|by| by[idx].clone()).collect(),
                     base.clone(),
-                    stale_draws(&base.raw_bytes),
+                    stale,
                     cluster.cluster_epoch.clone(),
+                    cluster.anchors.clone(),
+                    lead,
                     channels,
                 )
                 .await;
@@ -2447,6 +2499,22 @@ pub(super) mod seams {
         static PRUNE_PLANT: Cell<Option<PrunePlant>> = const { Cell::new(None) };
         static ANCHORS_LOST: Cell<bool> = const { Cell::new(false) };
         static GATE: Cell<Option<bool>> = const { Cell::new(None) };
+        static CURRENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Makes the disrupter of every epoch current on this thread's later runs.
+    pub(crate) fn current_disrupters() -> Planted {
+        CURRENT.set(true);
+        Planted(|| CURRENT.set(false))
+    }
+
+    /// The stale `draws`, none while [`current_disrupters`] holds.
+    pub(super) fn stale(draws: Vec<bool>) -> Vec<bool> {
+        if CURRENT.get() {
+            vec![false; draws.len()]
+        } else {
+            draws
+        }
     }
 
     /// Records whether the post-GST gate of a run on this thread met its
@@ -2587,7 +2655,11 @@ pub(super) mod seams {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{input::LAST_VALIDATOR, runner::seams as runner_seams},
+        super::{
+            block_disrupter::{LED_IN_FIRST_EPOCH, LED_IN_LATER_EPOCH},
+            input::LAST_VALIDATOR,
+            runner::seams as runner_seams,
+        },
         *,
     };
     use commonware_consensus::{
@@ -2805,6 +2877,30 @@ mod tests {
             liveness(&input(2, 1, 1, false, vec![1, 2, 3])),
             Liveness::Checked
         );
+    }
+
+    /// The adversary smoke test of the multi-epoch lead: a run whose current
+    /// Disrupters lead every view they can passes its checks, and the
+    /// Disrupter led a block in epoch 0 and one after the boundary, each
+    /// through the publisher of its epoch.
+    #[test]
+    fn a_leading_disrupter_in_every_epoch_passes() {
+        let _plan = disrupter::force(disrupter::Plan {
+            always_active: true,
+            noise: false,
+            lead: true,
+            receivers: disrupter::Receivers::Both,
+            join: false,
+        });
+        let _current = seams::current_disrupters();
+        fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input(4, 1, 3, false, vec![]), &[]));
+        for led in [LED_IN_FIRST_EPOCH, LED_IN_LATER_EPOCH] {
+            assert!(
+                reach::count(led) > 0,
+                "{led} not reached: {:?}",
+                reach::snapshot()
+            );
+        }
     }
 
     /// A live control of RF-8 on the multi-epoch runner: an honest node that

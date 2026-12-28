@@ -43,7 +43,7 @@ use commonware_consensus::{
         marshal::mocks::{block::ready, harness::TEST_QUOTA},
         types::{Notarize, Proposal, Vote},
     },
-    types::{Epoch, Height, Round, TermLength, View},
+    types::{Epoch, Epocher as _, FixedEpocher, Height, Round, TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX,
@@ -51,6 +51,7 @@ use commonware_consensus_fuzz_core::{
     clog,
     continuation::{MarkedReceiver, Marker},
     disrupter::Publisher,
+    reach,
     simplex::Simplex,
 };
 use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest as Sha256Digest};
@@ -76,6 +77,10 @@ pub(crate) const ANNOUNCE_ACTOR: &str = "block_announce";
 pub(crate) const GOSSIP_ACTOR: &str = "block_gossip";
 /// Label a gossiped block that claims a forged height counts under.
 pub(crate) const FORGED_HEIGHT_ACTOR: &str = "block_forged_height";
+/// Reach label of a block a leading Disrupter published in epoch 0.
+pub(crate) const LED_IN_FIRST_EPOCH: &str = "marshal_lead_block_epoch_zero";
+/// Reach label of a block a leading Disrupter published in an epoch above 0.
+pub(crate) const LED_IN_LATER_EPOCH: &str = "marshal_lead_block_later_epoch";
 
 /// Delay before the byzantine leader disseminates, giving honest engines time to
 /// enter the attack view. Well under the marshal engines' one-second leader
@@ -441,21 +446,29 @@ fn gossip_engine<P: Simplex>(
 /// built as an honest leader builds it, on the certified parent at the next
 /// height, recorded in the run's block contexts as an honest builder records
 /// its blocks, and gossiped on the Byzantine node's block channel.
+///
+/// A publisher serves the Disrupter of one epoch. Its genesis is the epoch's
+/// anchor: the genesis block in epoch 0, else the block at the last height of
+/// the epoch before, from which the engines of the epoch start. The Disrupter
+/// counts heights from its genesis, at height 0, so the publisher adds the
+/// anchor's height to every parent height it is given.
 pub(crate) struct LeadPublisher<P: Simplex> {
     mailbox: Mailbox<PublicKeyOf<P>, B<P>>,
-    genesis: Sha256Digest,
+    epocher: FixedEpocher,
+    anchor: (Sha256Digest, Height),
     block_contexts: BlockContextRegistry<Ctx<P>>,
 }
 
 impl<P: Simplex> LeadPublisher<P> {
     /// Registers `byzantine`'s block-gossip channel and starts its gossip
-    /// engine, which runs while the publisher lives; `genesis` is the digest
-    /// of the genesis block and `block_contexts` the run's registry of the
-    /// blocks built.
+    /// engine, which runs while a publisher over it lives. Returns the
+    /// publisher of epoch 0 of `epocher`, whose anchor is the genesis block
+    /// `genesis`; `block_contexts` is the run's registry of the blocks built.
     pub(crate) async fn start(
         context: deterministic::Context,
         oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
         byzantine: &PublicKeyOf<P>,
+        epocher: FixedEpocher,
         genesis: Sha256Digest,
         block_contexts: BlockContextRegistry<Ctx<P>>,
     ) -> Self {
@@ -471,46 +484,76 @@ impl<P: Simplex> LeadPublisher<P> {
         let (_, mailbox) = gossip_engine::<P>(&context, oracle, byzantine, broadcast, None);
         Self {
             mailbox,
-            genesis,
+            epocher,
+            anchor: (genesis, Height::zero()),
             block_contexts,
+        }
+    }
+
+    /// The publisher of `epoch` on the same gossip engine, whose anchor is the
+    /// block `anchor` (the genesis block for epoch 0).
+    pub(crate) fn of_epoch(&self, epoch: Epoch, anchor: Sha256Digest) -> Self {
+        let height = epoch.previous().map_or(Height::zero(), |previous| {
+            self.epocher
+                .last(previous)
+                .expect("a fixed epocher bounds every epoch")
+        });
+        Self {
+            mailbox: self.mailbox.clone(),
+            epocher: self.epocher.clone(),
+            anchor: (anchor, height),
+            block_contexts: self.block_contexts.clone(),
         }
     }
 }
 
 impl<P: Simplex> Publisher<PublicKeyOf<P>> for LeadPublisher<P> {
     fn genesis(&self) -> Sha256Digest {
-        self.genesis
+        self.anchor.0
     }
 
     fn publish(
         &self,
         round: Round,
         leader: &PublicKeyOf<P>,
-        parent: (View, Sha256Digest, u64),
+        (parent_view, parent, height): (View, Sha256Digest, u64),
         seed: u64,
         recipients: Recipients<PublicKeyOf<P>>,
     ) -> Option<Sha256Digest> {
-        let block = lead_block::<P>(&self.block_contexts, round, leader.clone(), parent, seed)?;
+        let height = self.anchor.1.get().checked_add(height)?;
+        let block = lead_block::<P>(
+            &self.block_contexts,
+            &self.epocher,
+            round,
+            leader.clone(),
+            (parent_view, parent, height),
+            seed,
+        )?;
         let digest = block.digest();
         self.mailbox.broadcast(recipients, ready(block));
+        reach::record(if round.epoch().is_zero() {
+            LED_IN_FIRST_EPOCH
+        } else {
+            LED_IN_LATER_EPOCH
+        });
         Some(digest)
     }
 }
 
 /// The block `leader` proposes for `round` on the block of `parent` (its
 /// view, digest and height), at the next height, with timestamp `seed`, its
-/// context recorded in `block_contexts`; `None` when that height would leave
-/// epoch 0.
+/// context recorded in `block_contexts`; `None` when that height is outside
+/// the round's epoch under `epocher`, as no block there is accepted.
 fn lead_block<P: Simplex>(
     block_contexts: &BlockContextRegistry<Ctx<P>>,
+    epocher: &FixedEpocher,
     round: Round,
     leader: PublicKeyOf<P>,
     (parent_view, parent, height): (View, Sha256Digest, u64),
     seed: u64,
 ) -> Option<B<P>> {
-    let height = height.checked_add(1)?;
-    // No block above the last height of epoch 0 is accepted.
-    if height >= BLOCKS_PER_EPOCH.get() {
+    let height = Height::new(height.checked_add(1)?);
+    if epocher.containing(height)?.epoch() != round.epoch() {
         return None;
     }
     let context = Ctx::<P> {
@@ -518,7 +561,7 @@ fn lead_block<P: Simplex>(
         leader,
         parent: (parent_view, parent),
     };
-    let block = B::<P>::new::<Sha256>(context, parent, Height::new(height), seed);
+    let block = B::<P>::new::<Sha256>(context, parent, height, seed);
     block_contexts.record(block.digest(), block.context.clone());
     Some(block)
 }
@@ -681,6 +724,7 @@ mod tests {
     };
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_runtime::Runner as _;
+    use commonware_utils::NZU64;
 
     /// A leading Disrupter's block carries the context, parent and height an
     /// honest marshal checks, and its seed tells two blocks of one round apart.
@@ -690,11 +734,13 @@ mod tests {
         executor.start(|mut context| async move {
             let (participants, _) = SimplexCertificateMock::setup(&mut context, b"lead_block", 4);
             let leader = participants[0].clone();
+            let epocher = FixedEpocher::new(BLOCKS_PER_EPOCH);
             let round = Round::new(Epoch::zero(), View::new(6));
             let parent = Sha256Digest::from([3u8; 32]);
             let registry = BlockContextRegistry::default();
             let block = lead_block::<SimplexCertificateMock>(
                 &registry,
+                &epocher,
                 round,
                 leader.clone(),
                 (View::new(4), parent, 2),
@@ -710,6 +756,7 @@ mod tests {
             assert_eq!(registry.get(&block.digest()), Some(block.context.clone()));
             let other = lead_block::<SimplexCertificateMock>(
                 &registry,
+                &epocher,
                 round,
                 leader.clone(),
                 (View::new(4), parent, 2),
@@ -722,6 +769,7 @@ mod tests {
             assert!(
                 lead_block::<SimplexCertificateMock>(
                     &registry,
+                    &epocher,
                     round,
                     leader.clone(),
                     (View::new(4), parent, last - 1),
@@ -732,6 +780,7 @@ mod tests {
             assert!(
                 lead_block::<SimplexCertificateMock>(
                     &registry,
+                    &epocher,
                     round,
                     leader,
                     (View::new(4), parent, last),
@@ -739,6 +788,129 @@ mod tests {
                 )
                 .is_none()
             );
+        });
+    }
+
+    /// A block of an epoch above 0 takes a height of that epoch only: above
+    /// the last height of the epoch before and at most the epoch's last.
+    #[test]
+    fn a_lead_block_stays_inside_its_rounds_epoch() {
+        let executor = deterministic::Runner::seeded(7);
+        executor.start(|mut context| async move {
+            let (participants, _) =
+                SimplexCertificateMock::setup(&mut context, b"lead_block_epochs", 4);
+            let leader = participants[0].clone();
+            // Epoch 1 spans heights 4..=7.
+            let epocher = FixedEpocher::new(NZU64!(4));
+            let round = Round::new(Epoch::new(1), View::new(2));
+            let parent = Sha256Digest::from([3u8; 32]);
+            let registry = BlockContextRegistry::default();
+            let at = |height: u64, round: Round| {
+                lead_block::<SimplexCertificateMock>(
+                    &registry,
+                    &epocher,
+                    round,
+                    leader.clone(),
+                    (View::new(1), parent, height),
+                    11,
+                )
+                .map(|block| block.height().get())
+            };
+            assert_eq!(at(3, round), Some(4));
+            assert_eq!(at(6, round), Some(7));
+            assert_eq!(at(7, round), None);
+            // A round of epoch 0 takes no height of epoch 1.
+            assert_eq!(at(3, Round::new(Epoch::zero(), View::new(2))), None);
+        });
+    }
+
+    /// The publisher of an epoch above 0 names that epoch's anchor as its
+    /// genesis and builds on the anchor at the first height of the epoch,
+    /// counting the Disrupter's heights from the anchor.
+    #[test]
+    fn an_epoch_publisher_builds_on_its_anchor() {
+        let executor = deterministic::Runner::seeded(7);
+        executor.start(|mut context| async move {
+            reach::reset();
+            let (participants, _) =
+                SimplexCertificateMock::setup(&mut context, b"lead_publisher_epochs", 4);
+            let mut oracle = super::super::twins::stack::setup_network::<SimplexCertificateMock>(
+                context.child("network"),
+                participants.clone(),
+            )
+            .await;
+            super::super::twins::stack::setup_network_links::<SimplexCertificateMock>(
+                &mut oracle,
+                &participants,
+            )
+            .await;
+            let registry = BlockContextRegistry::default();
+            let genesis = Sha256Digest::from([1u8; 32]);
+            let anchor = Sha256Digest::from([2u8; 32]);
+            // Epoch 1 spans heights 4..=7; its anchor is height 3.
+            let first = LeadPublisher::<SimplexCertificateMock>::start(
+                context.child("lead_publisher"),
+                &oracle,
+                &participants[0],
+                FixedEpocher::new(NZU64!(4)),
+                genesis,
+                registry.clone(),
+            )
+            .await;
+            let second = first.of_epoch(Epoch::new(1), anchor);
+            assert_eq!(first.genesis(), genesis);
+            assert_eq!(second.genesis(), anchor);
+            let round = Round::new(Epoch::new(1), View::new(1));
+            let digest = second
+                .publish(
+                    round,
+                    &participants[0],
+                    (View::zero(), anchor, 0),
+                    11,
+                    Recipients::All,
+                )
+                .expect("height 4 is in epoch 1");
+            let context = registry.get(&digest).expect("the block is recorded");
+            assert_eq!(context.round, round);
+            assert_eq!(context.parent, (View::zero(), anchor));
+            // A parent three heights above the anchor gives the last height
+            // of epoch 1; one four above gives a height of epoch 2.
+            assert!(
+                second
+                    .publish(
+                        round,
+                        &participants[0],
+                        (View::zero(), anchor, 3),
+                        11,
+                        Recipients::All,
+                    )
+                    .is_some()
+            );
+            assert!(
+                second
+                    .publish(
+                        round,
+                        &participants[0],
+                        (View::zero(), anchor, 4),
+                        11,
+                        Recipients::All,
+                    )
+                    .is_none()
+            );
+            // The publisher of epoch 0 counts from genesis at height 0.
+            assert!(
+                first
+                    .publish(
+                        Round::new(Epoch::zero(), View::new(1)),
+                        &participants[0],
+                        (View::zero(), genesis, 0),
+                        11,
+                        Recipients::All,
+                    )
+                    .is_some()
+            );
+            assert_eq!(reach::count(LED_IN_FIRST_EPOCH), 1);
+            assert_eq!(reach::count(LED_IN_LATER_EPOCH), 2);
         });
     }
 
@@ -760,6 +932,7 @@ mod tests {
             let parent = Sha256Digest::from([3u8; 32]);
             let block = lead_block::<SimplexCertificateMock>(
                 &registry,
+                &FixedEpocher::new(BLOCKS_PER_EPOCH),
                 round,
                 participants[0].clone(),
                 (View::new(4), parent, 2),

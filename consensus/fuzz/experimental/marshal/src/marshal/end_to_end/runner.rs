@@ -71,7 +71,7 @@
 //! honest validators must still deliver the target number of ordered blocks.
 
 use super::{
-    MAX_REQUIRED,
+    BLOCKS_PER_EPOCH, MAX_REQUIRED,
     app::{
         ApplicationChoice, BlockContextRegistry, DeliveryReporter, FaultyConfig, NodeRole,
         SelectedBlockBuilderApp,
@@ -128,7 +128,7 @@ use commonware_consensus::{
         scheme::Scheme as SimplexScheme,
         types::{Activity, Finalization},
     },
-    types::{Epoch, Height, Participant, Round, TermLength, View, ViewDelta},
+    types::{Epoch, FixedEpocher, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, clog,
@@ -1674,6 +1674,7 @@ where
                                     validator_ctx.child("lead_publisher"),
                                     &oracle,
                                     validator,
+                                    FixedEpocher::new(BLOCKS_PER_EPOCH),
                                     genesis_commitment,
                                     block_contexts.clone(),
                                 )
