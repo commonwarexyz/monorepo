@@ -3278,26 +3278,64 @@ mod tests {
         });
     }
 
-    /// A finished task's wake of its joiner sends no kick, since the poll that
-    /// sent it is over. The joiner spawns and awaits an empty task on worker
-    /// zero, alone there, while worker one is parked.
+    /// A finished task's wake of its joiner leaves an unmarked runnable and
+    /// sends no kick, since that task's future has already returned. The joiner
+    /// spawns and awaits an empty task on worker zero, alone there, while
+    /// worker one is parked.
     #[test]
     fn test_join_wake_does_not_offer_the_joiner_to_a_peer() {
+        /// What the joiner's wake left, before any worker could repoll it: the
+        /// runnables queued on worker zero, whether worker one could steal one,
+        /// and worker one's notifications.
+        type Left = (usize, bool, u32);
+
+        /// Wakes the joiner and records what that left.
+        struct Join {
+            joiner: Waker,
+            pool: Arc<Pool>,
+            left: Arc<Mutex<Option<Left>>>,
+        }
+
+        impl Wake for Join {
+            fn wake(self: Arc<Self>) {
+                self.joiner.wake_by_ref();
+                *self.left.lock() = Some((
+                    Local::current().unwrap().borrow().ready().len(),
+                    self.pool.has_stealable(1),
+                    notifications(&self.pool.mailbox(1).unparker),
+                ));
+            }
+        }
+
         Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             let pool = context.shared.pool.clone();
             every_worker_waits(&pool).await;
             let notified = notifications(&pool.mailbox(1).unparker);
+            let left = Arc::new(Mutex::new(None));
 
             // The joiner is a task, since a wake of the root queues nothing.
             context
                 .child("joiner")
-                .spawn(|context| async move {
-                    context.child("joined").spawn(|_| async {}).await.unwrap();
+                .spawn({
+                    let left = left.clone();
+                    |context| async move {
+                        let mut joined = context.child("joined").spawn(|_| async {});
+                        poll_fn(|cx| {
+                            let join = Waker::from(Arc::new(Join {
+                                joiner: cx.waker().clone(),
+                                pool: pool.clone(),
+                                left: left.clone(),
+                            }));
+                            joined.poll_unpin(&mut TaskContext::from_waker(&join))
+                        })
+                        .await
+                        .unwrap();
+                    }
                 })
                 .await
                 .unwrap();
 
-            assert_eq!(notifications(&pool.mailbox(1).unparker), notified);
+            assert_eq!(*left.lock(), Some((1, false, notified)));
         });
     }
 
