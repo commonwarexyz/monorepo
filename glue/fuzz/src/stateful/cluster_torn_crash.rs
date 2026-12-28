@@ -27,7 +27,7 @@ use super::{
         Any, Backend, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
     },
     input::{DatabaseKind, PruneControls, StatefulDbRestartsFuzzInput},
-    invariants::EngineObservations,
+    invariants::{self, EngineObservations},
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, TargetPolicy},
     marshal::Standard,
@@ -73,6 +73,16 @@ pub fn run_stateful_torn_crash_db(input: StatefulDbRestartsFuzzInput) -> RunRepo
     }
 }
 
+/// The heal mode of a run of `input` under the cluster settings `cluster`.
+/// Every identity crashes with the runtime, so every one can fall behind a
+/// prune floor.
+fn heal_mode(input: &StatefulDbRestartsFuzzInput, cluster: &ClusterSettings) -> HealMode {
+    liveness::apply_settings(
+        liveness::classify_prune_mode(false, false, input.prune.is_some(), NUM_IDENTITIES as usize),
+        cluster,
+    )
+}
+
 /// What every phase of a run reads.
 struct Settings {
     input: StatefulDbRestartsFuzzInput,
@@ -103,17 +113,9 @@ struct Carry {
 
 fn execute<B: Backend>(input: StatefulDbRestartsFuzzInput) -> RunReport {
     let pipeline = input.pipeline();
-    let events = runner::restart_schedule(
-        &mut FuzzRng::new(input.raw_bytes.clone()),
-        input.restarts,
-        NUM_IDENTITIES as usize,
-    );
-    // Every identity crashes with the runtime, so every one can fall behind a prune floor.
+    let events = runner::tape_schedule(&input.raw_bytes, input.restarts);
     let cluster = ClusterSettings::draw(&input.raw_bytes);
-    let mode = liveness::apply_settings(
-        liveness::classify_prune_mode(false, false, input.prune.is_some(), NUM_IDENTITIES as usize),
-        &cluster,
-    );
+    let mode = heal_mode(&input, &cluster);
     let window = liveness::phase_window(
         mode,
         cluster.window_scale(),
@@ -244,6 +246,9 @@ async fn phase<B: Backend>(
         })
         .await;
         plan.wait(&context).await;
+        // Every phase runs on a network of its own, so each phase is checked
+        // before its network ends with the crash.
+        invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
         for node in &carry.observations {
             let live = node.live();
             node.note_stopped();
@@ -293,6 +298,7 @@ async fn phase<B: Backend>(
     .await;
 
     trace_oracle::check(&settings.trace);
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &carry.observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     Phase::Done(runner::build_report::<B, Standard>(
@@ -306,7 +312,7 @@ mod tests {
     use crate::stateful::{
         backend::plant::{self, Reported, Workload},
         knobs,
-        liveness::{LivenessOutcome, LivenessSkip},
+        liveness::{LivenessOutcome, LivenessSkip, shares},
     };
     use commonware_consensus::types::TermLength;
     use commonware_macros::test_group;
@@ -397,13 +403,18 @@ mod tests {
     }
 
     /// A planted control of I16: an unpruned run that passes unplanted fails with
-    /// `I16 violated:` once one node is isolated at GST. With a workload fault (I14) planted on
-    /// the same stalled run, the safety checks run first and it fails with `I14 violated:`.
+    /// `I16 violated:` once one node is isolated at GST. The run requires the most heights, so
+    /// its post-GST target lies heights above any block a node already holds at GST, which an
+    /// isolated node could still apply. With a workload fault (I14) planted on the same stalled
+    /// run, the safety checks run first and it fails with `I14 violated:`.
     #[test_group("slow")]
     #[test]
     fn a_node_isolated_after_the_crashes_fails_i16_after_the_safety_checks() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
-        let control = || input(DatabaseKind::Any, 1, false, 0);
+        let control = || StatefulDbRestartsFuzzInput {
+            required_heights: crate::stateful::MAX_REQUIRED_HEIGHTS,
+            ..input(DatabaseKind::Any, 1, false, 0)
+        };
         let report = run_stateful_torn_crash_db(control());
         assert!(
             matches!(report.liveness, LivenessOutcome::Checked { watched: 4, .. }),
@@ -422,5 +433,22 @@ mod tests {
             stalled()
         };
         assert!(safety_first.starts_with("I14 violated:"), "{safety_first}");
+    }
+
+    /// The heal modes of uniformly drawn inputs, by cause: every reason the
+    /// target checks safety only occurs, and liveness is checked on the share
+    /// the draws give, within [`shares::TOLERANCE`]: unpruned (1/2) with
+    /// liveness-safe settings (49/64), 38.3 %.
+    #[test]
+    fn heal_mode_shares() {
+        let shares = shares::Shares::of(shares::inputs().map(|bytes| {
+            let input = StatefulDbRestartsFuzzInput::decode(&bytes);
+            heal_mode(&input, &ClusterSettings::draw(&input.raw_bytes))
+        }));
+        println!("{shares}");
+        for cause in ["progress", "prune-enabled", "aggressive-knobs"] {
+            assert!(shares.percent(cause) > 0.0, "{cause}: {shares}");
+        }
+        shares.assert_near("progress", 100.0 * (1.0 / 2.0) * (49.0 / 64.0));
     }
 }

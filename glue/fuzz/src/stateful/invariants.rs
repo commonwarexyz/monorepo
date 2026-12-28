@@ -6,7 +6,7 @@
 //! keyed by engine rather than by identity because the compromised identity's
 //! two halves share a key.
 
-use super::{Digest, app::Block, backend::StateFold, marshal::Marshal};
+use super::{Digest, PublicKey, app::Block, backend::StateFold, marshal::Marshal};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Block as _, Heightable as _, Reporter,
@@ -14,6 +14,8 @@ use commonware_consensus::{
     types::{Height, Round, View},
 };
 use commonware_cryptography::Digestible as _;
+use commonware_p2p::simulated::Oracle;
+use commonware_runtime::deterministic;
 use commonware_utils::{channel::mpsc, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1214,6 +1216,51 @@ pub(super) fn check_state_fold(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
     (checks, keys)
 }
 
+/// I20: no correct identity is blocked on the network of `oracle`, whose
+/// participants are `participants`; the identity at `compromised`, the Twins
+/// target's, may be.
+///
+/// A peer blocks another when it judges what that peer sent invalid, and a
+/// correct node sends only what its correct stack produces. The simulated
+/// network keeps every block for the rest of the run, since no harness lifts
+/// one, and with `disconnect_on_block` off a block cuts no traffic (R17), so
+/// a run with a wrongful block runs on and only this check sees it.
+pub(super) async fn check_no_correct_blocked(
+    oracle: &Oracle<PublicKey, deterministic::Context>,
+    participants: &[PublicKey],
+    compromised: Option<usize>,
+) {
+    let blocked = oracle.blocked().await.expect("network is up");
+    check_blocked(&blocked, participants, compromised);
+}
+
+/// I20 over the network's `(blocker, blocked)` pairs `blocked`: every
+/// blocked peer is the identity at `compromised`, so a run without one
+/// blocks nobody.
+fn check_blocked(
+    blocked: &[(PublicKey, PublicKey)],
+    participants: &[PublicKey],
+    compromised: Option<usize>,
+) {
+    let name = |key: &PublicKey| {
+        participants
+            .iter()
+            .position(|participant| participant == key)
+            .map_or_else(|| format!("{key}"), |index| format!("identity{index}"))
+    };
+    for (blocker, peer) in blocked {
+        let index = participants
+            .iter()
+            .position(|participant| participant == peer);
+        assert!(
+            index.is_some() && index == compromised,
+            "I20 violated: {} blocked the correct {}",
+            name(blocker),
+            name(peer),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2094,4 +2141,64 @@ mod tests {
     /// Silences an unused-import warning when the digest alias resolves to the
     /// same type as the hasher output.
     const _: Option<sha256::Digest> = None;
+
+    fn identities() -> Vec<PublicKey> {
+        (0..4)
+            .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+            .collect()
+    }
+
+    fn blocked_message(
+        blocked: &[(PublicKey, PublicKey)],
+        participants: &[PublicKey],
+        compromised: Option<usize>,
+    ) -> Option<String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_blocked(blocked, participants, compromised)
+        }))
+        .err()
+        .map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("a failed check carries its message")
+        })
+    }
+
+    /// I20 on an all-correct run: no block passes, and any block of one
+    /// identity by another fails.
+    #[test]
+    fn i20_fails_on_any_block_without_a_compromised_identity() {
+        let ids = identities();
+        assert_eq!(blocked_message(&[], &ids, None), None);
+        let message = blocked_message(&[(ids[0].clone(), ids[1].clone())], &ids, None)
+            .expect("a block of a correct identity fails");
+        assert!(
+            message.starts_with("I20 violated: identity0 blocked the correct identity1"),
+            "{message}"
+        );
+    }
+
+    /// I20 on a Twins run: a block of the compromised identity passes, by a
+    /// correct identity or by its own other half; a block of a correct
+    /// identity fails, whoever placed it.
+    #[test]
+    fn i20_allows_only_blocks_of_the_compromised_identity() {
+        let ids = identities();
+        let compromised = Some(2);
+        let allowed = [
+            (ids[0].clone(), ids[2].clone()),
+            (ids[2].clone(), ids[2].clone()),
+        ];
+        assert_eq!(blocked_message(&allowed, &ids, compromised), None);
+        for wrongful in [
+            (ids[0].clone(), ids[1].clone()),
+            (ids[2].clone(), ids[3].clone()),
+        ] {
+            let pairs = [allowed[0].clone(), wrongful];
+            let message = blocked_message(&pairs, &ids, compromised)
+                .expect("a block of a correct identity fails");
+            assert!(message.starts_with("I20 violated"), "{message}");
+        }
+    }
 }

@@ -41,16 +41,18 @@
 //! victim's [`StorageFaultContext`] is a victim task, and an injected failure
 //! is delivered to the poll of the victim task that receives it and to the
 //! victim's current incarnation; a swallowed failure is not delivered. The
-//! hook lets a panic unwind into the runtime only when it comes from a victim
-//! task after a failure was delivered to its incarnation, since one task's
-//! failure can stop the victim through another task or a later poll, or from
-//! any victim task once the victim runs on a flipped blob
-//! ([`StorageFaultController::set_replay`]).
-//! A failed [`Blob::start_sync`] or [`Blob::start_read_many`] delivers its
-//! failure when its handle is awaited. Every other panic goes to the previous
-//! hook, which in a fuzz binary aborts; [`take_stray_panic`] reports it to a
-//! driver whose previous hook returns. Outside a [`scope`] the hook only
-//! forwards.
+//! hook lets a panic unwind into the runtime when it comes from the victim
+//! poll that received an injected failure. One task's failure can stop the
+//! victim through another task or a later poll, so the hook also lets a
+//! victim task's panic unwind when its message carries the exact error of a
+//! failure delivered to its incarnation, and, once the victim runs on a
+//! flipped blob ([`StorageFaultController::set_replay`]), when it holds one of
+//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. A failed [`Blob::start_sync`] or
+//! [`Blob::start_read_many`] delivers its failure when its handle is awaited.
+//! Every other panic, such as a failed assertion of a victim task, goes to the
+//! previous hook, which in a fuzz binary aborts; [`take_stray_panic`] reports
+//! it to a driver whose previous hook returns. Outside a [`scope`] the hook
+//! only forwards.
 //!
 //! # The engine's storage stack
 //!
@@ -388,7 +390,7 @@ pub(crate) struct StorageFaultController {
     swallow: AtomicBool,
     swallow_next: AtomicBool,
     replay: AtomicBool,
-    delivered: AtomicBool,
+    carried: Mutex<Vec<String>>,
     injected: AtomicUsize,
     injected_total: AtomicUsize,
     failed_ops: AtomicU8,
@@ -415,7 +417,7 @@ impl StorageFaultController {
             swallow: AtomicBool::new(false),
             swallow_next: AtomicBool::new(false),
             replay: AtomicBool::new(false),
-            delivered: AtomicBool::new(false),
+            carried: Mutex::new(Vec::new()),
             injected: AtomicUsize::new(0),
             injected_total: AtomicUsize::new(0),
             failed_ops: AtomicU8::new(0),
@@ -483,10 +485,49 @@ impl StorageFaultController {
     }
 
     /// While `replay` is set, the hook of [`scope`] lets the panic of any
-    /// victim task unwind: the victim replays a blob whose bit flipped, and
-    /// a read of it may fail anywhere.
+    /// victim task unwind that holds one of the [`CORRUPTION_ERRORS`] or is
+    /// one of the [`CORRUPTION_STOPS`]: the
+    /// victim replays a blob whose bit flipped, and a read of it may fail
+    /// anywhere. A victim panic with another message stays stray.
     pub(crate) fn set_replay(&self, replay: bool) {
         self.replay.store(replay, Ordering::Relaxed);
+    }
+
+    /// Whether the victim replays a flipped blob ([`Self::set_replay`]).
+    #[cfg(test)]
+    fn replays(&self) -> bool {
+        self.replay.load(Ordering::Relaxed)
+    }
+
+    /// Whether a failure was delivered to the victim's current incarnation.
+    #[cfg(test)]
+    fn delivered(&self) -> bool {
+        !self.carried.lock().is_empty()
+    }
+
+    /// Whether `message` carries the exact error of a failure delivered to
+    /// the victim's current incarnation, not followed by more of a partition
+    /// name.
+    fn carries_delivered(&self, message: &str) -> bool {
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        self.carried.lock().iter().any(|error| {
+            message
+                .match_indices(error.as_str())
+                .any(|(at, _)| !message[at + error.len()..].starts_with(is_name))
+        })
+    }
+
+    /// Whether the panic with `message` of a victim task whose poll received
+    /// no injected failure is a stop the hook lets unwind: when it carries
+    /// the exact error of a failure delivered to the victim's current
+    /// incarnation, or, while the victim replays a flipped blob, when it
+    /// holds one of the [`CORRUPTION_ERRORS`] or is one of the
+    /// [`CORRUPTION_STOPS`].
+    fn accepts_later_stop(&self, message: Option<&str>) -> bool {
+        message.is_some_and(|message| {
+            self.carries_delivered(message)
+                || (self.replay.load(Ordering::Relaxed) && holds_corruption(message))
+        })
     }
 
     /// Whether operations can fail now.
@@ -525,12 +566,12 @@ impl StorageFaultController {
     }
 
     /// Forgets what the victim's previous incarnation received: its injected
-    /// and delivered failures, the operations they failed, and its accepted
-    /// panics. A driver calls it whenever the victim's engine is crashed or
+    /// failures and the errors delivered, the operations they failed, and its
+    /// accepted panics. A driver calls it whenever the victim's engine is crashed or
     /// about to be built again, so no failure of one incarnation excuses a
     /// panic or a return of the next.
     pub(crate) fn begin_incarnation(&self) {
-        self.delivered.store(false, Ordering::Relaxed);
+        self.carried.lock().clear();
         self.injected.store(0, Ordering::Relaxed);
         self.failed_ops.store(0, Ordering::Relaxed);
         self.accepted_panics.store(0, Ordering::Relaxed);
@@ -594,9 +635,12 @@ impl StorageFaultController {
 
     /// Delivers `error` to the victim's current incarnation and to the victim
     /// poll running on this thread, if any, and returns it: from then on the
-    /// hook accepts a panic of any victim task of the incarnation.
+    /// hook accepts a panic of any victim task of the incarnation that
+    /// carries it.
     fn deliver(&self, error: Error) -> Error {
-        self.delivered.store(true, Ordering::Relaxed);
+        if let Error::Io(io) = &error {
+            self.carried.lock().push(io.to_string());
+        }
         VICTIM_POLL.with(|poll| {
             if poll.get().is_some() {
                 poll.set(Some(true));
@@ -727,6 +771,61 @@ impl Drop for Scope {
     }
 }
 
+/// The errors that the victim's stack reports when it reads a blob a flip
+/// corrupted, each as an exact fragment of how the stack renders it: a
+/// journal's checksum mismatch, a journal's corruption, a failed page
+/// checksum, an archive record that fails its check, a variable journal whose
+/// offsets and data disagree, and a database or Merkle structure that fails a
+/// consistency check, each displayed and debug-formatted, and a database that
+/// recovers to another target than the one it synced, debug-formatted. While
+/// the victim replays a flipped blob, a panic of its tasks is a stop when it
+/// holds one of them.
+pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
+    "checksum mismatch: expected=",
+    "Journal(ChecksumMismatch(",
+    "corruption detected: ",
+    "Journal(Corruption(",
+    "invalid or missing checksum",
+    "Runtime(InvalidChecksum)",
+    "TargetMismatch { expected: ",
+    "record corrupted",
+    "RecordCorrupted",
+    "offset/data layout mismatch in section ",
+    "OffsetDataMismatch { ",
+    "data corrupted: ",
+    "DataCorrupted(",
+];
+
+/// The whole panic messages of Marshal's epoch cache that fails to initialize
+/// one of its archives, a site that drops the storage error: while the victim
+/// replays a flipped blob, a panic of its tasks is a stop when it equals one
+/// of them.
+pub(crate) const CORRUPTION_STOPS: &[&str] = &[
+    "failed to initialize verified archive",
+    "failed to initialize notarized archive",
+    "failed to initialize certified archive",
+    "failed to initialize notarizations archive",
+    "failed to initialize finalizations archive",
+];
+
+/// Whether `message` holds one of the [`CORRUPTION_ERRORS`] or is one of the
+/// [`CORRUPTION_STOPS`].
+fn holds_corruption(message: &str) -> bool {
+    CORRUPTION_ERRORS
+        .iter()
+        .any(|error| message.contains(error))
+        || CORRUPTION_STOPS.contains(&message)
+}
+
+/// The message of a panic, when its payload is a string.
+fn panic_message<'a>(info: &'a panic::PanicHookInfo<'_>) -> Option<&'a str> {
+    let payload = info.payload();
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+}
+
 /// Installs, once per process, the hook in front of the one in force (see the
 /// module documentation).
 fn install_hook() {
@@ -741,12 +840,13 @@ fn install_hook() {
             let Some(controller) = controller else {
                 return previous(info);
             };
-            let poll = VICTIM_POLL.try_with(Cell::get).ok().flatten();
             // A failure one victim task receives can stop the victim through
             // another, or through the same task in a later poll.
-            let excused = controller.delivered.load(Ordering::Relaxed)
-                || controller.replay.load(Ordering::Relaxed);
-            if poll == Some(true) || (poll.is_some() && excused) {
+            let accepted = match VICTIM_POLL.try_with(Cell::get).ok().flatten() {
+                Some(received) => received || controller.accepts_later_stop(panic_message(info)),
+                None => false,
+            };
+            if accepted {
                 controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
                 if std::env::var_os(REPORT_ENV).is_some() {
                     eprintln!("storage_io: victim stopped on a storage failure: {info}");
@@ -1693,8 +1793,9 @@ pub(crate) const FLIP_DIVERGED: &str = "STORAGE-IO violated: flip diverged";
 ///   stays down for the rest of the run, so a journal that lost votes cannot
 ///   make it vote twice, and the journal's replay after the flip must fail or
 ///   return what it held before as its recovery may ([`flip_judged`]). Any
-///   other victim restarts, and a panic of any of its
-///   tasks is accepted from then to the end of the run
+///   other victim restarts, and a panic of any of its tasks that holds one of
+///   the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`] is
+///   accepted from then to the end of the run
 ///   ([`StorageFaultController::set_replay`]), since a flipped page may be read
 ///   at any time; a victim whose engine stops on such a panic stays down. On a
 ///   run whose plan flipped a bit, the other three nodes, a quorum, are held to
@@ -1943,10 +2044,32 @@ impl StorageFaults {
             return;
         };
         #[cfg(test)]
+        if let Some(planted) =
+            seams::planted_flip_blob(context, controller.prefix(), &self.partitions).await
+        {
+            self.partitions.push(planted);
+        }
+        #[cfg(test)]
         if seams::take(seams::Plant::StrayPanic) {
             let planted = Spawner::spawn(context.child("stray"), |_| async move {
                 panic!("a planted panic outside the victim");
             });
+            assert!(
+                planted.await.is_err(),
+                "the runtime catches the planted panic"
+            );
+        }
+        #[cfg(test)]
+        if (controller.delivered() || controller.replays())
+            && seams::take(seams::Plant::UnrelatedVictimPanic)
+        {
+            let planted = Spawner::spawn(
+                task(context.child("unrelated"), controller.prefix()),
+                |_| async move {
+                    let holds = std::hint::black_box(false);
+                    assert!(holds, "{}", seams::UNRELATED_ASSERTION);
+                },
+            );
             assert!(
                 planted.await.is_err(),
                 "the runtime catches the planted panic"
@@ -2261,9 +2384,12 @@ fn note(line: String) {
 /// last run's plan did.
 #[cfg(test)]
 pub(crate) mod seams {
-    use super::{Artifact, DigestTrait, Flip, Scheme, StorageIoPlan, open_journal};
+    use super::{
+        Artifact, DigestTrait, Flip, PAGE_SIZE, Partition, Scheme, StorageIoPlan, WriteOptions,
+        deterministic, open_journal, physical_page_size,
+    };
     use commonware_consensus::types::{Epoch, Round, View};
-    use commonware_runtime::{Supervisor as _, deterministic};
+    use commonware_runtime::Supervisor as _;
     use std::cell::{Cell, RefCell};
 
     /// A fault planted into the next run on this thread.
@@ -2285,7 +2411,15 @@ pub(crate) mod seams {
         /// flipped one, so the replay after the flip lacks a record of a
         /// section the flip did not change.
         FlipLosesUnflippedRecord,
+        /// At the first event boundary after a failure was delivered to the
+        /// victim's current incarnation, or after its restart on a flipped
+        /// blob, a task of the victim panics on an unrelated assertion.
+        UnrelatedVictimPanic,
     }
+
+    /// The message of the unrelated assertion of
+    /// [`Plant::UnrelatedVictimPanic`].
+    pub(crate) const UNRELATED_ASSERTION: &str = "a planted unrelated assertion of the victim";
 
     /// What the plan of a run did.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2300,6 +2434,7 @@ pub(crate) mod seams {
 
     thread_local! {
         static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
+        static FLIP_BLOB: Cell<bool> = const { Cell::new(false) };
         static LAST: RefCell<Option<Summary>> = const { RefCell::new(None) };
         static CONFINED: RefCell<Option<String>> = const { RefCell::new(None) };
         static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
@@ -2447,6 +2582,60 @@ pub(crate) mod seams {
                 .as_deref()
                 .is_none_or(|infix| partition.contains(infix))
         })
+    }
+
+    /// The infix of the partition that [`plant_flip_blob`] writes its blob
+    /// into.
+    pub(crate) const FLIP_BLOB_INFIX: &str = "-planted-flip";
+
+    /// Makes the runs on this thread write one blob of three pages into the
+    /// victim partition `{prefix}-planted-flip`, which the engine never reads,
+    /// at the first event boundary, and confines the flips (and failures) to
+    /// it, until the returned guard drops: a flip then lands however little
+    /// the run wrote.
+    #[must_use = "the planted blob lasts until the guard drops"]
+    pub(crate) fn plant_flip_blob() -> FlipBlob {
+        FlipBlob {
+            previous: FLIP_BLOB.replace(true),
+            _confined: confine(FLIP_BLOB_INFIX),
+        }
+    }
+
+    /// The guard of [`plant_flip_blob`].
+    pub(crate) struct FlipBlob {
+        previous: bool,
+        _confined: Confined,
+    }
+
+    impl Drop for FlipBlob {
+        fn drop(&mut self) {
+            FLIP_BLOB.set(self.previous);
+        }
+    }
+
+    /// Under [`plant_flip_blob`], writes through the runtime's own storage the
+    /// blob of three pages into the planted partition of `prefix`, and
+    /// returns that partition when `partitions` does not list it yet.
+    pub(super) async fn planted_flip_blob(
+        context: &deterministic::Context,
+        prefix: &str,
+        partitions: &[Partition],
+    ) -> Option<Partition> {
+        use commonware_runtime::{Blob as _, Storage as _};
+        let name = format!("{prefix}{FLIP_BLOB_INFIX}");
+        if !FLIP_BLOB.get() || partitions.iter().any(|partition| partition.name == name) {
+            return None;
+        }
+        let (blob, _) = context
+            .open(&name, b"planted")
+            .await
+            .expect("a planted blob opens");
+        let len = usize::try_from(3 * physical_page_size(PAGE_SIZE)).expect("three pages fit");
+        blob.write_at(0, vec![0u8; len], WriteOptions::default())
+            .await
+            .expect("a planted blob is written");
+        blob.sync().await.expect("a planted blob syncs");
+        Some(Partition::sliced(name, PAGE_SIZE))
     }
 
     /// Whether a blob of `partition` may flip under the planted seams.
@@ -3020,11 +3209,16 @@ mod tests {
     /// victim panic after a swallowed one, and every panic of a task the
     /// victim's context did not spawn are stray. Once a failure is delivered
     /// to the victim's incarnation, a panic of any of its tasks, in any poll,
-    /// unwinds into the runtime and is counted, until the next incarnation.
-    /// Once the controller accepts a replay, a panic of any victim task is
-    /// accepted too.
+    /// unwinds into the runtime and is counted when its message carries the
+    /// delivered error, also debug-quoted, until the next incarnation; a
+    /// victim panic with another message (an unrelated assertion, an index out
+    /// of bounds, a teardown, the delivered error followed by more of a
+    /// partition name, a corruption error, a payload that is not a string)
+    /// stays stray. Once the controller accepts a replay, a victim panic that
+    /// holds a corruption error is accepted too, and an unrelated one stays
+    /// stray.
     #[test]
-    fn a_victim_panic_is_accepted_only_after_a_delivered_failure() {
+    fn a_later_victim_panic_must_carry_the_failure_or_a_corruption_error() {
         let controller = controller(&[]);
         let _scope = scope(controller.clone());
         let cfg = deterministic::Config::new().with_catch_panics(true);
@@ -3033,91 +3227,222 @@ mod tests {
                 StorageFaultContext::new(context.child("victim"), Some(controller.clone()));
             let other = passthrough(context.child("other"));
             let panics = |context: &StorageFaultContext<deterministic::Context>,
-                          message: &'static str| {
+                          message: String| {
                 context.child("task").spawn(move |_| async move {
                     panic!("{message}");
                 })
             };
+            let panics_any = |context: &StorageFaultContext<deterministic::Context>| {
+                context.child("task").spawn(|_| async move {
+                    panic::panic_any(0usize);
+                })
+            };
+            let stray = |fragment: &str, accepted: usize| {
+                let message = take_stray_panic().expect("a stray panic");
+                assert!(message.contains(fragment), "{message}");
+                assert_eq!(controller.accepted_panics(), accepted);
+            };
+            let corruption = || {
+                format!(
+                    "database initialization must succeed: {:?}",
+                    commonware_storage::journal::Error::Runtime(Error::InvalidChecksum)
+                )
+            };
+            let unrelated = [
+                "an unrelated invariant failed",
+                "mailbox closed",
+                "index out of bounds: the len is 2 but the index is 3",
+            ];
 
             assert!(
-                panics(&victim, "a victim panic without a storage failure")
+                panics(&victim, "failed to sync: io error".into())
                     .await
                     .is_err()
             );
-            assert_eq!(controller.accepted_panics(), 0);
-            let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("without a storage failure"), "{message}");
+            stray("failed to sync", 0);
 
             controller.arm(Ops::SCAN, 100);
             controller.set_swallow(true);
             assert!(!is_io(victim.scan(VICTIM).await));
             assert_eq!(controller.injected(), 1);
             assert!(
-                panics(&victim, "a victim panic after a swallowed failure")
-                    .await
-                    .is_err()
+                panics(
+                    &victim,
+                    format!("failed to scan: storage_io: injected scan failure on {VICTIM}")
+                )
+                .await
+                .is_err()
             );
-            assert_eq!(controller.accepted_panics(), 0);
-            let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("swallowed failure"), "{message}");
+            stray("failed to scan", 0);
             controller.set_swallow(false);
 
             // A task that survives its failure: its own later panic, and the
-            // panic of another victim task, stop the victim.
+            // panic of another victim task, stop the victim on its error.
             let (failed_tx, failed_rx) = futures::channel::oneshot::channel();
             let (panic_tx, panic_rx) = futures::channel::oneshot::channel::<()>();
             let survivor = victim.child("task").spawn(|context| async move {
-                assert!(context.scan(VICTIM).await.is_err());
-                failed_tx.send(()).unwrap();
+                let error = context.scan(VICTIM).await.expect_err("an injected failure");
+                failed_tx.send(error.to_string()).unwrap();
                 let _ = panic_rx.await;
-                panic!("a later panic of the task that survived its failure");
+                panic!("a later panic of the task that survived its failure: {error}");
             });
-            failed_rx.await.unwrap();
+            let delivered = failed_rx.await.unwrap();
             assert_eq!(controller.injected(), 2);
-            assert!(
-                panics(&victim, "a panic of another victim task")
-                    .await
-                    .is_err()
-            );
+            let carried = || format!("failed to persist: journal error: {delivered}");
+            assert!(panics(&victim, carried()).await.is_err());
             assert_eq!(controller.accepted_panics(), 1);
             panic_tx.send(()).unwrap();
             assert!(survivor.await.is_err());
             assert_eq!(controller.accepted_panics(), 2);
             assert_eq!(take_stray_panic(), None);
 
-            assert!(panics(&other, "a helper panic").await.is_err());
-            assert_eq!(controller.accepted_panics(), 2);
-            let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("a helper panic"), "{message}");
+            for message in unrelated {
+                assert!(panics(&victim, message.into()).await.is_err());
+                stray(message, 2);
+            }
+            assert!(panics_any(&victim).await.is_err());
+            stray("panicked at", 2);
+            for longer in [format!("{delivered}-other"), format!("{delivered}0")] {
+                let message = format!("failed to persist: {longer}");
+                assert!(panics(&victim, message).await.is_err());
+                stray(&longer, 2);
+            }
+            let quoted = format!("failed to persist: {:?}", delivered.as_str());
+            assert!(panics(&victim, quoted).await.is_err());
+            assert_eq!(controller.accepted_panics(), 3);
+            assert_eq!(take_stray_panic(), None);
+            assert!(panics(&victim, corruption()).await.is_err());
+            stray("InvalidChecksum", 3);
+            assert!(panics(&other, carried()).await.is_err());
+            stray("failed to persist", 3);
 
             controller.disarm();
             controller.begin_incarnation();
-            assert!(
-                panics(&victim, "a panic of the next incarnation")
-                    .await
-                    .is_err()
-            );
-            assert_eq!(controller.accepted_panics(), 0);
-            let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("next incarnation"), "{message}");
+            assert!(panics(&victim, carried()).await.is_err());
+            stray("failed to persist", 0);
 
             controller.set_replay(true);
-            assert!(
-                panics(&victim, "a checksum failure of the flipped page")
-                    .await
-                    .is_err()
-            );
+            assert!(panics(&victim, corruption()).await.is_err());
             assert_eq!(controller.accepted_panics(), 1);
             assert_eq!(take_stray_panic(), None);
-            assert!(
-                panics(&other, "a helper panic during the replay")
-                    .await
-                    .is_err()
-            );
-            assert_eq!(controller.accepted_panics(), 1);
-            let message = take_stray_panic().expect("a stray panic");
-            assert!(message.contains("during the replay"), "{message}");
+            for message in unrelated {
+                assert!(panics(&victim, message.into()).await.is_err());
+                stray(message, 1);
+            }
+            assert!(panics_any(&victim).await.is_err());
+            stray("panicked at", 1);
+            assert!(panics(&other, corruption()).await.is_err());
+            stray("InvalidChecksum", 1);
         });
+    }
+
+    /// Each corruption error holds the storage error it names as the
+    /// victim's stack renders it, each corruption stop holds its own message,
+    /// and none holds an unrelated assertion, an index out of bounds, a
+    /// teardown or a corruption stop's text followed by more.
+    #[test]
+    fn each_corruption_error_holds_the_storage_error_it_names() {
+        use commonware_glue::stateful::db::InitError;
+        use commonware_storage::{archive, journal, merkle, merkle::mmr, qmdb};
+        type DbError = InitError<qmdb::Error<mmr::Family>, u8>;
+        let layout = || journal::Error::OffsetDataMismatch {
+            section: 1,
+            offset: 2,
+            expected_len: 3,
+            actual_len: 4,
+        };
+        let checksum = || journal::Error::ChecksumMismatch(1, 2);
+        let corruption = || journal::Error::Corruption("a torn blob".into());
+        let page = || journal::Error::Runtime(Error::InvalidChecksum);
+        let rendered = [
+            format!(
+                "failed to get successor block: journal error: {}",
+                checksum()
+            ),
+            format!(
+                "failed to get cached block: {:?}",
+                archive::Error::Journal(checksum())
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Journal(corruption())
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::Journal(corruption()))
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Journal(page())
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::Journal(page()))
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::TargetMismatch {
+                    expected: 1,
+                    recovered: 2,
+                }
+            ),
+            format!("failed to get block: {}", archive::Error::RecordCorrupted),
+            format!(
+                "failed to initialize verified archive: {:?}",
+                archive::Error::RecordCorrupted
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Journal(layout())
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::Journal(layout()))
+            ),
+            format!(
+                "read-back failed to read the database: {}",
+                qmdb::Error::<mmr::Family>::Merkle(merkle::Error::DataCorrupted(
+                    "could not read digest at requested pos"
+                ))
+            ),
+            format!(
+                "database initialization must succeed: {:?}",
+                DbError::Database(qmdb::Error::DataCorrupted("a stored root"))
+            ),
+        ];
+        assert_eq!(CORRUPTION_ERRORS.len(), rendered.len());
+        for (error, message) in CORRUPTION_ERRORS.iter().zip(&rendered) {
+            assert!(message.contains(error), "{error} in {message}");
+            assert!(holds_corruption(message), "{message}");
+        }
+        for stop in CORRUPTION_STOPS {
+            assert!(holds_corruption(stop), "{stop}");
+        }
+        for unrelated in [
+            seams::UNRELATED_ASSERTION,
+            "index out of bounds: the len is 2 but the index is 3",
+            "mailbox closed",
+            "failed to initialize finalizations archive: mailbox closed",
+        ] {
+            assert!(!holds_corruption(unrelated), "{unrelated}");
+        }
+    }
+
+    /// The corruption stops are the messages of Marshal's epoch cache that
+    /// fails to initialize one of its five archives.
+    #[test]
+    fn the_corruption_stops_are_the_epoch_cache_archives_that_fail_to_initialize() {
+        let messages: Vec<String> = [
+            "verified",
+            "notarized",
+            "certified",
+            "notarizations",
+            "finalizations",
+        ]
+        .iter()
+        .map(|name| format!("failed to initialize {name} archive"))
+        .collect();
+        assert_eq!(CORRUPTION_STOPS, messages);
     }
 
     /// A root spawned for the victim's prefix is a victim task, its children

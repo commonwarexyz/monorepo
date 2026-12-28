@@ -24,6 +24,7 @@ use super::{
         ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, node_elector, register_channels,
         spawn_engine,
     },
+    tags::{self, RESTART_SCHEDULE_TAG},
 };
 use commonware_consensus::{
     simplex::{
@@ -381,6 +382,12 @@ pub(super) async fn setup<B: Backend, M: Marshal>(
     );
     let participants: Arc<[PublicKey]> = fixture.participants.clone().into();
     let oracle = network(context, &participants).await;
+    #[cfg(test)]
+    if let Some((blocker, blocked)) = super::backend::plant::blocks() {
+        use commonware_p2p::Blocker as _;
+        let mut control = oracle.control(participants[blocker].clone());
+        commonware_p2p::block!(control, participants[blocked].clone(), "planted block");
+    }
 
     // Every engine starts from the same block with no finalized floor.
     let genesis = Block::genesis(participants[0].clone(), B::initial());
@@ -750,6 +757,17 @@ pub(crate) fn restart_schedule(rng: &mut FuzzRng, count: u8, nodes: usize) -> Ve
             }
         })
         .collect()
+}
+
+/// The restart schedule of `count` events over the cluster's identities that
+/// a run draws from its `tape`, through the tape's stream under
+/// [`RESTART_SCHEDULE_TAG`].
+pub(crate) fn tape_schedule(tape: &[u8], count: u8) -> Vec<RestartEvent> {
+    restart_schedule(
+        &mut tags::tagged(tape, RESTART_SCHEDULE_TAG),
+        count,
+        NUM_IDENTITIES as usize,
+    )
 }
 
 /// Spawns one waiter per `(engine, observations, min_height)` entry, completing

@@ -42,19 +42,22 @@
 //!   [`JournalFlipPolicy::AllowFlippedPrefix`], or [`FLIP_DIVERGED`]). A flip
 //!   in a Marshal partition
 //!   restarts the victim on the corrupted storage, with every panic of its
-//!   tasks accepted for the rest of the run: it may stop at the restart or
-//!   later, when it reads the corruption, and then stays down. A run whose
-//!   flip changed a blob checks safety only.
+//!   tasks that holds one of the [`CORRUPTION_ERRORS`] or is one of the
+//!   [`CORRUPTION_STOPS`] accepted for the rest of the run: it may stop at the restart or later, when it reads the
+//!   corruption, and then stays down. A run whose flip changed a blob checks
+//!   safety only.
 //!
 //! No plan fails a scan of a Marshal epoch-cache partition
 //! ([`EPOCH_CACHE`]).
 //!
 //! An injected failure, and the corruption of a flip, excuse a stop of the
-//! victim only: the controller's hook lets a victim task's panic unwind only
-//! after an injected failure that was not swallowed reached the victim in its
-//! incarnation, or in a corrupted incarnation, and lets any task's panic
-//! unwind that carries the exact error of such a failure in that incarnation;
-//! any other panic is stray and fails the run at its next check with
+//! victim only: the controller's hook lets a panic unwind in the victim poll
+//! that received an injected failure; in a later poll or another task, it
+//! lets a panic unwind that carries the exact error of a failure that was not
+//! swallowed and reached the victim in its incarnation, and, in a corrupted
+//! incarnation, a victim task's panic that holds one of the
+//! [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. Any other panic, such as a failed assertion of a
+//! victim task, is stray and fails the run at its next check with
 //! [`STRAY_PANIC`]. A storage-owning task of the victim that ends without such
 //! a panic fails it with [`UNEXPECTED_EXIT`]. The run checks for both before
 //! the crash, after the restart and at its end ([`Faults::check`]), and the
@@ -127,6 +130,39 @@ pub(crate) const RESTART_FAILURE_SWALLOWED: &str =
 /// unwind.
 pub(crate) const STRAY_PANIC: &str = "MARSHAL-STORAGE-IO violated: stray panic";
 
+/// The errors that the victim's stack reports when it reads a Marshal blob a
+/// flip corrupted, each as an exact fragment of how the stack renders it,
+/// displayed and debug-formatted: a journal's checksum mismatch, a journal's
+/// corruption, a page that fails its checksum, an archive record that fails
+/// its check, an ordinal record that fails its check, and a freezer whose
+/// stored data does not match its checkpoint. A victim task's panic in a
+/// corrupted incarnation is a stop when it holds one of them.
+pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
+    "checksum mismatch: expected=",
+    "Journal(ChecksumMismatch(",
+    "corruption detected: ",
+    "Journal(Corruption(",
+    "invalid or missing checksum",
+    "Runtime(InvalidChecksum)",
+    "record corrupted",
+    "RecordCorrupted",
+    "invalid record: ",
+    "InvalidRecord(",
+    "checkpoint does not match stored data",
+    "CheckpointMismatch",
+];
+
+/// The whole panic messages of the epoch cache that fails to initialize one of
+/// its archives, a site that drops the storage error: a victim task's panic in
+/// a corrupted incarnation is a stop when it equals one of them.
+pub(crate) const CORRUPTION_STOPS: &[&str] = &[
+    "failed to initialize verified archive",
+    "failed to initialize notarized archive",
+    "failed to initialize certified archive",
+    "failed to initialize notarizations archive",
+    "failed to initialize finalizations archive",
+];
+
 /// The prefix of the failure of a victim task that returned without a panic
 /// the hook accepted.
 pub(crate) const UNEXPECTED_EXIT: &str = "MARSHAL-STORAGE-IO violated: unexpected exit";
@@ -195,16 +231,21 @@ pub(crate) const EPOCH_CACHE: &str = "-cache-cache-";
 
 /// The controller of a victim whose partitions are under `prefixes`, drawing
 /// from `tape`, with scans of its epoch-cache partitions exempt. After a
-/// failure reached the victim, every panic of its tasks is accepted until its
-/// incarnation ends: Marshal's archives and metadata cache a failed sync, and
-/// a later poll that reads it stops the victim. So is a panic of any task
-/// that carries the failure's exact error: the victim's Marshal application
-/// wrapper runs outside its storage stack and awaits the syncs of its writes.
+/// failure reached the victim, a panic of its tasks that carries the failure's
+/// exact error is accepted until its incarnation ends: Marshal's archives and
+/// metadata cache a failed sync, and a later poll that reads it stops the
+/// victim on the same error. So is a panic of any task that carries it: the
+/// victim's Marshal application wrapper runs outside its storage stack and
+/// awaits the syncs of its writes. In a corrupted incarnation, a panic of its
+/// tasks is accepted when it holds one of the [`CORRUPTION_ERRORS`] or is one
+/// of the [`CORRUPTION_STOPS`].
 fn controller(prefixes: Vec<String>, tape: &[u8]) -> StorageFaultController {
     let controller = StorageFaultController::new_prefixes(prefixes, tape);
     controller.exempt(Ops::SCAN, EPOCH_CACHE);
     controller.set_accept_after_delivery(true);
     controller.set_accept_carried_failures(true);
+    controller.set_corruption_errors(CORRUPTION_ERRORS);
+    controller.set_corruption_stops(CORRUPTION_STOPS);
     controller
 }
 
@@ -420,6 +461,10 @@ impl Faults {
         }
         #[cfg(test)]
         self.plant_live(context);
+        #[cfg(test)]
+        if seams::take(seams::Plant::UnrelatedAfterFailure) {
+            self.plant_unrelated(context, true);
+        }
         note(format!(
             "arm node={} {} on {:?}",
             self.victim,
@@ -560,6 +605,8 @@ impl Faults {
                 .into_iter()
                 .filter(|p| !self.is_journal(p))
                 .collect()
+        } else if seams::take(seams::Plant::FlipPlanted) {
+            vec![seams::planted_flip_blob(context, &self.marshal).await]
         } else {
             partitions
         };
@@ -675,7 +722,7 @@ impl Faults {
                     if carried_after_setup {
                         self.plant_carried(&parent);
                     } else {
-                        self.plant_stop(&parent, true);
+                        self.plant_stop(&parent, true, gate.as_ref().map(seams::AckGate::fail));
                     }
                 }
                 if let Some((_, tasks)) = &mut started {
@@ -732,7 +779,11 @@ impl Faults {
                 };
                 #[cfg(test)]
                 if seams::take(seams::Plant::StopInWindow) {
-                    self.plant_stop(&parent, false);
+                    self.plant_stop(&parent, false, None);
+                }
+                #[cfg(test)]
+                if seams::take(seams::Plant::UnrelatedInWindow) {
+                    self.plant_unrelated(&parent, false);
                 }
                 #[cfg(test)]
                 let tasks = seams::exit_in_window(&parent, tasks);
@@ -870,9 +921,16 @@ impl Faults {
 
     /// Plants a stop of the restarted victim under `parent` half a window
     /// after it started: on a failure injected into a scan of its Marshal
-    /// storage when `inject` is set, else on its corrupted storage.
+    /// storage when `inject` is set, else on a checksum mismatch of its
+    /// corrupted storage. The injected failure's error goes to `carry`, the
+    /// read that fails after it, when there is one.
     #[cfg(test)]
-    fn plant_stop(&self, parent: &deterministic::Context, inject: bool) {
+    fn plant_stop(
+        &self,
+        parent: &deterministic::Context,
+        inject: bool,
+        carry: Option<seams::FailedRead>,
+    ) {
         use commonware_runtime::Storage as _;
         let controller = self.controller.clone();
         let marshal = self.marshal.clone();
@@ -881,9 +939,34 @@ impl Faults {
                 context.sleep(STOP_WINDOW / 2).await;
                 if inject {
                     controller.arm_once(Ops::SCAN, 100);
-                    context.scan(&marshal).await.expect("a planted scan");
+                    let scanned = context.scan(&marshal).await;
+                    if let (Err(error), Some(carry)) = (&scanned, &carry) {
+                        carry.carry(error);
+                    }
+                    scanned.expect("a planted scan");
                 }
-                panic!("a planted stop of the victim");
+                panic!("a planted stop of the victim: {}", seams::corruption());
+            },
+        );
+    }
+
+    /// Plants a panic on an unrelated assertion in a task of the victim under
+    /// `parent`: once a failure reached the victim when `after_failure` is
+    /// set, else half a window after it started.
+    #[cfg(test)]
+    fn plant_unrelated(&self, parent: &deterministic::Context, after_failure: bool) {
+        let controller = self.controller.clone();
+        storage_io::wrap_context(parent.child("planted_unrelated"), &self.marshal).spawn(
+            move |context| async move {
+                if after_failure {
+                    while controller.observed() == 0 {
+                        context.sleep(STOP_POLL).await;
+                    }
+                } else {
+                    context.sleep(STOP_WINDOW / 2).await;
+                }
+                let holds = std::hint::black_box(false);
+                assert!(holds, "{}", seams::UNRELATED_ASSERTION);
             },
         );
     }
@@ -952,7 +1035,7 @@ impl Faults {
                     }
                     context.sleep(STOP_WINDOW + STOP_WINDOW / 2).await;
                     controller.set_accept_victim_panics(true);
-                    panic!("a planted late stop of the victim");
+                    panic!("a planted late stop of the victim: {}", seams::corruption());
                 },
             );
         }
@@ -1089,9 +1172,50 @@ pub(crate) mod seams {
         /// delivery; the victim stops on a failure injected half a window
         /// later. Its sink then takes what the crash left and the oldest
         /// delivery of the restart, its actor panics on the read of that
-        /// height's finalization, and the sink takes the rest after the actor
-        /// ended, before the abort.
+        /// height's finalization with the error of that failure, and the sink
+        /// takes the rest after the actor ended, before the abort.
         HeldAcksAfterActorStop,
+        /// A task of the victim panics on an unrelated assertion once the I/O
+        /// error plan's failure reached the victim.
+        UnrelatedAfterFailure,
+        /// A task of a victim restarted on a flipped Marshal blob panics on an
+        /// unrelated assertion half a window after it started.
+        UnrelatedInWindow,
+        /// The flip draws its blob from one blob of three pages that
+        /// [`planted_flip_blob`] writes into a Marshal partition of the victim
+        /// that its stack never reads.
+        FlipPlanted,
+    }
+
+    /// The message of the unrelated assertion of [`Plant::UnrelatedAfterFailure`]
+    /// and [`Plant::UnrelatedInWindow`].
+    pub(crate) const UNRELATED_ASSERTION: &str = "a planted unrelated assertion of the victim";
+
+    /// The corruption error a planted stop on corrupted storage reports.
+    pub(super) fn corruption() -> commonware_storage::journal::Error {
+        commonware_storage::journal::Error::ChecksumMismatch(0, 1)
+    }
+
+    /// Writes, through the runtime's own storage, one blob of three physical
+    /// pages into the partition `{marshal}-planted-flip` and returns the
+    /// partition, so a flip of [`Plant::FlipPlanted`] lands in a Marshal
+    /// partition however little the run wrote.
+    pub(super) async fn planted_flip_blob(
+        context: &deterministic::Context,
+        marshal: &str,
+    ) -> String {
+        use commonware_runtime::{Blob as _, Storage as _, WriteOptions};
+        let partition = format!("{marshal}-planted-flip");
+        let (blob, _) = context
+            .open(&partition, b"planted")
+            .await
+            .expect("a planted blob opens");
+        let len = usize::try_from(3 * storage_io::PHYSICAL_PAGE_SIZE).expect("three pages fit");
+        blob.write_at(0, vec![0u8; len], WriteOptions::default())
+            .await
+            .expect("a planted blob is written");
+        blob.sync().await.expect("a planted blob syncs");
+        partition
     }
 
     /// What the sink of a [`Plant::HeldAcksAfterActorStop`] incarnation held
@@ -1118,6 +1242,14 @@ pub(crate) mod seams {
     pub(super) struct AckGate {
         first: oneshot::Sender<()>,
         rest: oneshot::Sender<()>,
+        fail: FailedRead,
+    }
+
+    impl AckGate {
+        /// The read the incarnation's actor fails.
+        pub(super) fn fail(&self) -> FailedRead {
+            self.fail.clone()
+        }
     }
 
     /// The acknowledger's side of an [`AckGate`], with the read its actor
@@ -1129,23 +1261,38 @@ pub(crate) mod seams {
     }
 
     /// The height whose finalization read of the gated incarnation's actor
-    /// panics, once the sink took that height's delivery.
+    /// panics, once the sink took that height's delivery, and the error of
+    /// the failure the plan delivered to that incarnation.
     #[derive(Clone, Default)]
-    pub(crate) struct FailedRead(Arc<Mutex<Option<Height>>>);
+    pub(crate) struct FailedRead {
+        height: Arc<Mutex<Option<Height>>>,
+        error: Arc<Mutex<Option<String>>>,
+    }
 
     impl FailedRead {
         /// Makes the read of the finalization at `height` panic.
         pub(crate) fn arm(&self, height: Height) {
-            *self.0.lock() = Some(height);
+            *self.height.lock() = Some(height);
+        }
+
+        /// Records `error`, the failure the plan delivered to the incarnation.
+        pub(super) fn carry(&self, error: &commonware_runtime::Error) {
+            *self.error.lock() = Some(error.to_string());
         }
 
         /// Panics when the read of the finalization at `index` is the armed
-        /// one: a storage failure the actor meets in its own task.
+        /// one: a storage failure the actor meets in its own task, with the
+        /// recorded error, as a store that cached a failure reports it on a
+        /// later read.
         pub(crate) fn check(&self, index: u64) {
-            if let Some(height) = *self.0.lock()
-                && height.get() == index
-            {
-                panic!("planted read failure of the finalization at height {index}");
+            let armed = *self.height.lock();
+            if armed.is_some_and(|height| height.get() == index) {
+                let error = self
+                    .error
+                    .lock()
+                    .clone()
+                    .expect("the plan delivered a failure before the read");
+                panic!("planted read failure of the finalization at height {index}: {error}");
             }
         }
     }
@@ -1308,10 +1455,10 @@ pub(crate) mod seams {
             *closed.borrow_mut() = Some(ClosedGate {
                 first: first_gate,
                 rest: rest_gate,
-                fail,
+                fail: fail.clone(),
             })
         });
-        AckGate { first, rest }
+        AckGate { first, rest, fail }
     }
 
     /// The gate [`close_ack_gate`] closed, once: its acknowledger takes
@@ -1426,6 +1573,113 @@ mod tests {
     /// The plan of `raw_bytes` with a crash.
     fn drawn(raw_bytes: &[u8]) -> StorageIoPlan {
         plan_of(true, raw_bytes)
+    }
+
+    /// Each corruption error holds the storage error it names as the victim's
+    /// stack renders it, and none holds an unrelated assertion, an index out
+    /// of bounds, a teardown or a planted stop without a storage error.
+    #[test]
+    fn each_corruption_error_holds_the_storage_error_it_names() {
+        use commonware_runtime::Error as RuntimeError;
+        use commonware_storage::{archive, freezer, journal, ordinal};
+        let checksum = || journal::Error::ChecksumMismatch(1, 2);
+        let corruption = || journal::Error::Corruption("a torn section".into());
+        let page = || {
+            archive::Error::Freezer(freezer::Error::Journal(journal::Error::Runtime(
+                RuntimeError::InvalidChecksum,
+            )))
+        };
+        let rendered = [
+            format!(
+                "failed to get block: freezer error: journal error: {}",
+                checksum()
+            ),
+            format!(
+                "failed to get cached block: {:?}",
+                archive::Error::Journal(checksum())
+            ),
+            format!(
+                "failed to get block: {}",
+                archive::Error::Journal(corruption())
+            ),
+            format!(
+                "failed to initialize finalizations by height archive: {:?}",
+                archive::Error::Freezer(freezer::Error::Journal(corruption()))
+            ),
+            format!("failed to get finalization: {}", page()),
+            format!(
+                "failed to initialize finalized blocks archive: {:?}",
+                page()
+            ),
+            format!("failed to get block: {}", archive::Error::RecordCorrupted),
+            format!(
+                "failed to initialize verified archive: {:?}",
+                archive::Error::RecordCorrupted
+            ),
+            format!(
+                "failed to get finalization: {}",
+                archive::Error::Ordinal(ordinal::Error::InvalidRecord(4))
+            ),
+            format!(
+                "failed to initialize finalizations by height archive: {:?}",
+                archive::Error::Ordinal(ordinal::Error::InvalidRecord(4))
+            ),
+            format!(
+                "failed to get block: {}",
+                archive::Error::Freezer(freezer::Error::CheckpointMismatch)
+            ),
+            format!(
+                "failed to initialize finalized blocks archive: {:?}",
+                archive::Error::Freezer(freezer::Error::CheckpointMismatch)
+            ),
+        ];
+        assert_eq!(CORRUPTION_ERRORS.len(), rendered.len());
+        for (error, message) in CORRUPTION_ERRORS.iter().zip(&rendered) {
+            assert!(message.contains(error), "{error} in {message}");
+        }
+        let planted = format!("a planted stop of the victim: {}", seams::corruption());
+        assert!(
+            CORRUPTION_ERRORS
+                .iter()
+                .any(|error| planted.contains(error))
+        );
+        for unrelated in [
+            seams::UNRELATED_ASSERTION,
+            "index out of bounds: the len is 2 but the index is 3",
+            "mailbox closed",
+            "a planted stop of the victim",
+        ] {
+            assert!(
+                !CORRUPTION_ERRORS
+                    .iter()
+                    .any(|error| unrelated.contains(error)),
+                "{unrelated}"
+            );
+            assert!(!CORRUPTION_STOPS.contains(&unrelated), "{unrelated}");
+        }
+    }
+
+    /// The corruption stops are the messages of the epoch cache that fails to
+    /// initialize one of its five archives, and a stop of the stack's own
+    /// archive whose message starts with the same text and debug-formats an
+    /// injected failure is none of them.
+    #[test]
+    fn the_corruption_stops_are_the_epoch_cache_archives_that_fail_to_initialize() {
+        let archives = [
+            "verified",
+            "notarized",
+            "certified",
+            "notarizations",
+            "finalizations",
+        ];
+        let messages: Vec<String> = archives
+            .iter()
+            .map(|name| format!("failed to initialize {name} archive"))
+            .collect();
+        assert_eq!(CORRUPTION_STOPS, messages);
+        let injected = "failed to initialize finalizations archive: Journal(Runtime(Io(Custom { \
+            kind: Other, error: \"storage_io: injected read failure\" })))";
+        assert!(!CORRUPTION_STOPS.contains(&injected));
     }
 
     #[test]

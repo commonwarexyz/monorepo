@@ -44,7 +44,7 @@ use super::{
         Any, Backend, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
     },
     input::{DatabaseKind, PruneControls, StatefulRollbackDbFuzzInput},
-    invariants::EngineObservations,
+    invariants::{self, EngineObservations},
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy},
     marshal::{Marshal, Standard},
@@ -781,6 +781,7 @@ async fn run<B: Backend>(
     tests::record_wait(&context, &heal, &observations, mode);
 
     trace_oracle::check(&trace);
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&nodes, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     let run = runner::build_report::<B, Standard>(TARGET, pipeline, outcome, liveness, counts);

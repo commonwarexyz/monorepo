@@ -233,7 +233,7 @@ produces, and on whether a block verifies.
   identities with the runtime, so every identity is prune-vulnerable. With `prune == None` it
   runs in `HealMode::Progress` and asserts I16 over all four nodes; with `prune == Some(_)` it
   runs in `HealMode::SafetyOnly(PruneEnabled)` and waits for all four nodes as a restarted node is
-  waited for above. It reads the database-adapter input, so `prune == None` in 1/4 of its inputs.
+  waited for above. It reads the database-adapter input, so `prune == None` in 1/2 of its inputs.
 
   Every run MUST report whether liveness was checked (including watched count, target height,
   simulated GST-to-target duration, and why a node waited for was not watched, if one was not) or
@@ -245,7 +245,8 @@ produces, and on whether a block verifies.
   `restarts_db`, `restarts_db_clog`, `state_sync` and `multi_epoch`) check I16 whenever their
   network heals at GST and at most one identity can fall behind the prune boundary, and
   `rollback_db` on every run; on every target, only a run whose engines run liveness-safe settings.
-  The `prune == None` share is 1/4 in the restart, database-adapter, and rollback inputs.
+  The `prune == None` share is 1/4 in the restart and rollback inputs, and 1/2 in the
+  database-adapter inputs.
   Empty-plan `restarts_db_clog` runs are exactly equivalent to `restarts_db` under R28, including
   I16.
 - **R9 — Mock certificate scheme.** SimplexCertMock MUST be used. No real cryptography may be used
@@ -406,9 +407,9 @@ produces, and on whether a block verifies.
   marshal retention, which the actor asserts. The Twins targets do not prune.
 
   Pruning is a fixed 2-byte extension whose all-zero value is no pruning. Its first byte gives
-  `prune == None` for 1/4 of its values on the restart, database-adapter, clogged and rollback
-  targets, and for 1/2 on the state-sync and multi-epoch targets. The empty input does not
-  prune.
+  `prune == None` for 1/4 of its values on the restart and rollback targets, and for 1/2 on the
+  database-adapter, clogged, torn-crash, state-sync and multi-epoch targets. The empty input does
+  not prune.
 - **R25 — Late-joiner state sync.** The state-sync target MUST run three correct identities from
   genesis and start the fourth once they have applied a fuzz-selected number of heights or the
   lead-in cap (`LEAD_IN_TIMEOUT`, 10 s) expires, requesting peer state sync. The joiner MUST
@@ -468,9 +469,14 @@ produces, and on whether a block verifies.
   `SlowPlan::fit_spells(FAULT_WINDOW)`, with a 1 ms minimum spell length and without overlapping
   spells on a pair.
 
-  The same slot draws whether the faults are temporary or persistent (`heal_at_gst`): three slots
-  in four heal at GST, and the empty input heals. A persistent run keeps its clogs and slow links
-  past GST. A temporary run heals at GST (`net_faults::heal_at_gst`), before the heal barrier:
+  The same slot draws whether the faults are temporary or persistent (`heal_at_gst`): seven slots
+  in eight heal at GST, and the empty input heals. A persistent run keeps its clogs and slow links
+  past GST. A temporary run whose restart schedule is empty MUST keep its clogs and slow links
+  for `FAULT_WINDOW` after its engines start, before it reaches GST: every drawn clog and spell
+  ends within `FAULT_WINDOW` of the network's start, which comes before the engines' start
+  (`net_faults::fault_window_without_restarts`), and its latest GST counts that window. A run
+  that restarts a node reaches GST when its paced restarts end. A temporary run heals at GST
+  (`net_faults::heal_at_gst`), before the heal barrier:
   1. it ends the slow links (`slow::gst_to_heal`): no spell starts later, and every link the slow
      plan gives from then on is the baseline `LINK`; a pair keeps the link it has until step 2;
   2. it installs the baseline `LINK` on every ordered pair in place via `update_link`, which keeps
@@ -621,6 +627,10 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   from stray panics, the bit flip in a closed blob, and the driver that arms the plan and judges
   every engine's end.
 - `invariants.rs` — the checks in §8.
+- `tags.rs` — the tags of the byte streams a run draws from its tape: each draw (a restart
+  schedule, a fault schedule, a plan, the short-input fallback of each extension) reads the tape
+  with every byte XORed with a tag of its own, while the deterministic runtime's seed reads it
+  untagged, and one table lists every tag, all distinct.
 
 ### 5.2 Fuzz targets
 
@@ -837,7 +847,7 @@ byte 6.
    its structured input.
 2. **Execution and restarts (Phases 0 and 1).** Correct nodes execute the real stack on the
    baseline full-mesh `LINK`, pruning per the input (R24, with `prune == None` drawn in 1/4 of
-   inputs), while a bounded schedule crashes and restarts at most one identity at a time. Storage
+   restart inputs and 1/2 of database-adapter inputs), while a bounded schedule crashes and restarts at most one identity at a time. Storage
    partitions are retained, forcing reconciliation and lazy recovery. Each restart is paced by
    its victim's progress rather than by time: an event drawn with a delay of 50 to 800 ms
    restarts its victim once the victim has applied one to four heights (one per 200 ms of the
@@ -884,9 +894,9 @@ byte 6.
    an eighth flip one bit, and an eighth fail its opens, reads and scans at a restart:
    - **I/O error.** From the event on, the first operation of the class that the plan's draw
      at its rate (5 to 100 percent) hits fails. The victim's engine MUST stop within 1 s through
-     a panic of one of its tasks, which a failure delivered to the incarnation excuses in any of
-     them, since one task's failure can stop the engine through another; it then restarts on its
-     durable storage.
+     a panic of one of its tasks: the panic in the poll that received the failure, or a panic of
+     any of its tasks whose message carries the delivered failure's exact error, since one task's
+     failure can stop the engine through another; it then restarts on its durable storage.
    - **Failure at a restart.** The victim's restart at the event fails the first open, read or
      scan the draw hits, and its engine MUST stop within 1 s; it then restarts without faults.
    - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
@@ -901,13 +911,21 @@ byte 6.
      journal, the journal's replay MUST fail, or return the records it held before the flip in
      their order, with every other section unchanged and the flipped section a prefix of what it
      held; the victim stays down for the rest of the run. After any other flip the victim
-     restarts, and a panic of any of its tasks is accepted from then to the end of the run; a
-     victim that stops on one stays down. A victim down after a flip is outside R12's bound of
+     restarts, and from then to the end of the run a panic of any of its tasks is accepted when
+     its message holds a corruption error (a journal's checksum mismatch or corruption, a failed
+     page checksum, an archive record that fails its check, a variable journal whose offsets and
+     data disagree, a database or Merkle structure that fails a consistency check, or a database
+     that recovers to another target than the one it synced) or equals a fixed stop message that
+     drops one (an epoch-cache archive that fails to initialize); a victim that stops on one
+     stays down. A victim down after a flip is outside R12's bound of
      one identity down at a time: the schedule's restarts of the other identities go on. On a run
      with a flip, I16 watches the other three nodes (R8).
 
-   A panic outside the victim, a victim panic before any delivered failure or flip, a failure
-   the victim survives, and any other end of an engine fail the run. Nothing fails while another
+   A panic outside the victim, a victim panic before any delivered failure or flip, a victim
+   panic outside a poll that received a failure (such as a failed assertion) whose message
+   neither carries a delivered failure's exact error nor, after a flip, holds a corruption error
+   or equals a fixed stop message that drops one, a failure the victim survives, and any other
+   end of an engine fail the run. Nothing fails while another
    identity is down for a restart, and the engines are judged after every restart. GST ends the
    plan's failures. The plan is printed beside the input and in the restart record of a failing run; an
    off plan leaves the run unchanged.
@@ -1102,7 +1120,7 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    non-empty input completes the slot as every region (R3), so it already draws both plans. The
    empty input has neither plan and runs the database-adapter target's baseline, without
    faults. The heal at GST is drawn from the first byte of each half: it heals unless the two
-   bytes agree in their two lowest bits (R28), and the empty input heals.
+   bytes agree in their three lowest bits (R28), and the empty input heals.
 2. **Faults.**
    - The clog plan is empty for half of the inputs and otherwise holds one to three clogs. Each
      holds what one node sends, receives, or both, from a start to an end within 10 s of the
@@ -1170,8 +1188,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
      the node entered the next epoch.
 3. **Faults.** Paced restarts as in §7.2, and the clogs and slow links of §7.7, healed at GST
    when they are temporary. Pruning, when drawn, is the stateful actor's periodic marshal and
-   QMDB pruning, so it removes completed epochs' blocks. A run with no restart reaches GST, and
-   heals a temporary plan, right after its engines start, before any clog may have opened.
+   QMDB pruning, so it removes completed epochs' blocks. A run with no restart keeps a temporary
+   plan for its fault window (R28) after its engines start, then reaches GST and heals it.
 4. **Measurement.** I1-I4, I9, I13, I14, I15 and I17 as in §7.7, and I19 at every boundary a
    node crosses. At the heal, `TargetPolicy::AdvanceGlobalMaxBelow` sets the height
    `h = max(min(global_max + 1, last(4)), target)`, where `global_max` is the highest height any
@@ -1259,7 +1277,9 @@ database-adapter, multi-epoch, rollback, and state-sync targets. I18 applies to 
 target's runs whose post-GST wait under `HealMode::Progress` did not stall, over every node but
 one waited for without being watched, and I19 to every run
 of the multi-epoch target. I1-I3, I13 and I14
-apply to the multi-epoch target's correct nodes as to the restart target's.
+apply to the multi-epoch target's correct nodes as to the restart target's. I20 applies to every
+run of the Twins, restart, database-adapter, clogged database-adapter, state-sync, rollback,
+multi-epoch and whole-cluster torn-crash targets.
 I1-I3, I9, I13, I14 and I17 apply to the whole-cluster torn-crash target as to the
 database-adapter target, and I16 to its runs in `HealMode::Progress` (`prune == None` and
 liveness-safe engine settings), over all four correct nodes.
@@ -1583,6 +1603,17 @@ liveness-safe engine settings), over all four correct nodes.
   only through a descendant) is skipped. A run that fails it panics with `I19 violated: the
   marshal of <identity> serves a finalization ...`.
 
+- **I20 — No correct identity blocked.** In the cluster targets this section's opening lists, a
+  node MUST NOT block a correct identity: every `(blocker, blocked)` pair the network reports
+  (`Oracle::blocked`) MUST name the Twins compromised identity as the blocked peer, so a run
+  without one blocks nobody. A peer blocks another when it judges what that peer sent invalid,
+  and a correct identity sends only what its correct stack produces. With `disconnect_on_block`
+  off (R17) a block cuts no traffic, so a run with a wrongful block runs on and only this check
+  sees it. It is checked with the end-of-run checks of every run, and on the whole-cluster
+  torn-crash target also at the end of each crash phase, whose network the crash ends. A run
+  that fails it panics with `I20 violated: identity<blocker> blocked the correct
+  identity<blocked>`.
+
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
 no exclusion may be introduced in code.
@@ -1806,6 +1837,10 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      candidate with its bump one above the correct one and hands it on as accepted, so the
      processor finds its state off the block's sync targets. Each run panics with
      `I17 violated` naming the processor site the fault reaches.
+   - I20: one correct identity blocks another through its network control once the network
+     starts; a restart run panics with `I20 violated`. On the standard and coding Twins targets,
+     a correct identity's block of the compromised identity passes, and its block of another
+     correct identity panics with `I20 violated`.
    - I7, I8, I12: the probe records a finalization floor one view above the one it sampled,
      leaves the first block it places unrecorded, or records the first message it takes as
      blocked as well; the probe and the database resolver each measure one payload one byte over
@@ -1856,8 +1891,11 @@ reference implementation and may change without amending this document.
 - **Storage faults.** A storage fault plan MUST come from the input tape and MUST hit the storage
   of one identity only, matched by its partition prefix. Every failure it injects MUST stop the
   victim's engine through a panic of one of its tasks; a failure the victim survives, a panic of
-  any task outside the victim, a victim panic before any delivered failure and an end of any
-  other engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
+  any task outside the victim, a victim panic before any delivered failure or flip, a victim panic
+  outside a poll that received a failure whose message neither carries a delivered failure's exact
+  error nor, after a flip, holds a corruption error or equals a fixed stop message that drops one,
+  and an end of any other engine fail the run,
+  because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
   non-final page of a closed blob, so recovery may not truncate it. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the

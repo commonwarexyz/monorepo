@@ -24,8 +24,8 @@
 //! keeps its drawn end.
 //!
 //! The same slot decides whether the faults are temporary or persistent
-//! ([`NetFaults::heal_at_gst`]): three slots in four heal at GST, one in four
-//! keeps the links degraded past it, and the empty input heals. A temporary
+//! ([`NetFaults::heal_at_gst`]): seven slots in eight heal at GST, one in
+//! eight keeps the links degraded past it, and the empty input heals. A temporary
 //! run heals at GST to the full loss-free mesh ([`heal_at_gst`]); unpruned, it
 //! is then held to post-GST liveness (I16) like an undegraded run. A pruned
 //! run with any clog or slow link armed, and every persistent run, stay
@@ -93,8 +93,8 @@ const CLOG_SUBSLOT: Range<usize> = 0..8;
 const SLOW_SUBSLOT: Range<usize> = 8..PLAN_SLOT_BYTES;
 
 /// The bits of the first byte of each sub-slot, XORed together, that choose
-/// the heal at GST: any of them set heals, so three slots in four do.
-const HEAL_SELECTOR: u8 = 0x03;
+/// the heal at GST: any of them set heals, so seven slots in eight do.
+const HEAL_SELECTOR: u8 = 0x07;
 
 /// The plan slot of a clogged target: the clog plan from its first 8 bytes,
 /// scaled by [`CLOG_SCALE`], the slow plan from its last 8, fitted into
@@ -414,6 +414,31 @@ pub(super) fn temporary_degraded() -> bool {
     any_armed() && heals_at_gst()
 }
 
+/// The longest a run whose restart schedule has `restarts` events keeps its
+/// clogs and slow links after its engines start before it reaches GST, when
+/// it restarts no node and a plan is armed and heals at GST
+/// ([`temporary_degraded`]): [`FAULT_WINDOW`], within which of the network's
+/// start, which comes before the engines', every drawn clog and spell ends.
+/// Zero otherwise: a run that restarts a node reaches GST when its paced
+/// restarts end, and a persistent run keeps its faults past GST.
+pub(super) fn fault_window_without_restarts(restarts: usize) -> Duration {
+    if restarts == 0 && temporary_degraded() {
+        FAULT_WINDOW
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Keeps the clogs and slow links of a run that restarts no node for its
+/// fault window ([`fault_window_without_restarts`]), so its heal at GST
+/// comes after they acted. Without a window it returns at once, with no
+/// await point.
+pub(super) async fn hold_without_restarts(context: &deterministic::Context, window: Duration) {
+    if !window.is_zero() {
+        context.sleep(window).await;
+    }
+}
+
 /// The longest a heal at GST of a run whose links are `link` without slow
 /// links can wait before its baselines are read, for the runtime's deadline:
 /// the longest latency of the slowest link the armed slow plan makes of
@@ -554,6 +579,9 @@ pub(super) mod tests {
         },
         input::{DatabaseKind, DbRestartsLayout, PruneControls},
         knobs::{self, ClusterSettings},
+        liveness::{LivenessOutcome, LivenessSkip, shares},
+        restarts,
+        runner::Outcome,
     };
     use commonware_consensus::types::TermLength;
     use commonware_consensus_fuzz_core::{
@@ -961,12 +989,12 @@ pub(super) mod tests {
     }
 
     /// The heal at GST reads the first byte of each sub-slot and nothing
-    /// else: of every pair of those bytes, exactly three in four heal, and
+    /// else: of every pair of those bytes, exactly seven in eight heal, and
     /// every other byte of the slot leaves the heal as it is. The empty
     /// baseline heals.
     #[test_group("slow")]
     #[test]
-    fn three_slots_in_four_heal_at_gst() {
+    fn seven_slots_in_eight_heal_at_gst() {
         assert!(NetFaultsExt::empty_baseline().heal_at_gst);
         let (clog_byte, slow_byte) = (CLOG_SUBSLOT.start, SLOW_SUBSLOT.start);
         let mut rng = commonware_utils::test_rng();
@@ -987,7 +1015,7 @@ pub(super) mod tests {
                 assert_eq!(NetFaultsExt::decode_slot(&slot).heal_at_gst, heal);
             }
         }
-        assert_eq!(healing * 4, 3 * 256 * 256);
+        assert_eq!(healing * 8, 7 * 256 * 256);
     }
 
     /// The slowest link the heal's deadline assumes for a plan is the one
@@ -1277,5 +1305,48 @@ pub(super) mod tests {
         let _planted = plant::report(Reported::StallAfterGst(0));
         let message = runner::failure(|| run_stateful_db_restarts_clog(degraded(true)));
         assert!(message.starts_with("I16 violated:"), "{message}");
+    }
+
+    /// The heal modes of uniformly drawn inputs of the clogged
+    /// database-adapter target, by cause, as each run decides its mode under
+    /// its armed plans before it starts: every reason the target checks
+    /// safety only occurs, and liveness is checked on the share the draws
+    /// give, within [`shares::TOLERANCE`]: healed at GST (7/8), unpruned
+    /// (1/2), since a plan is armed on almost every input, with liveness-safe
+    /// settings (49/64), 33.5 %.
+    #[test]
+    fn heal_mode_shares() {
+        let shares = shares::Shares::of(shares::inputs().map(|bytes| {
+            let input = StatefulDbRestartsClogFuzzInput::decode(&bytes);
+            let mut mode = None;
+            let _ = input.run(|inner| {
+                let pipeline = inner.pipeline();
+                let (_, controls) = inner.into_controls();
+                mode = Some(restarts::planned_heal_mode(&controls));
+                RunReport::skipped(
+                    "heal-mode-shares",
+                    "",
+                    "",
+                    pipeline,
+                    false,
+                    Outcome::Timeout,
+                    LivenessOutcome::Skipped(LivenessSkip::SkippedRun),
+                )
+            });
+            mode.expect("every run decides its mode")
+        }));
+        println!("{shares}");
+        for cause in [
+            "progress",
+            "degraded-network",
+            "prune-enabled",
+            "aggressive-knobs",
+        ] {
+            assert!(shares.percent(cause) > 0.0, "{cause}: {shares}");
+        }
+        shares.assert_near(
+            "progress",
+            100.0 * (7.0 / 8.0) * (1.0 / 2.0) * (49.0 / 64.0),
+        );
     }
 }
