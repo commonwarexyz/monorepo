@@ -884,9 +884,9 @@ byte 6.
    an eighth flip one bit, and an eighth fail its opens, reads and scans at a restart:
    - **I/O error.** From the event on, the first operation of the class that the plan's draw
      at its rate (5 to 100 percent) hits fails. The victim's engine MUST stop within 1 s through
-     a panic of one of its tasks, which a failure delivered to the incarnation excuses in any of
-     them, since one task's failure can stop the engine through another; it then restarts on its
-     durable storage.
+     a panic of one of its tasks: the panic in the poll that received the failure, or a panic of
+     any of its tasks whose message carries the delivered failure's exact error, since one task's
+     failure can stop the engine through another; it then restarts on its durable storage.
    - **Failure at a restart.** The victim's restart at the event fails the first open, read or
      scan the draw hits, and its engine MUST stop within 1 s; it then restarts without faults.
    - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
@@ -901,13 +901,17 @@ byte 6.
      journal, the journal's replay MUST fail, or return the records it held before the flip in
      their order, with every other section unchanged and the flipped section a prefix of what it
      held; the victim stays down for the rest of the run. After any other flip the victim
-     restarts, and a panic of any of its tasks is accepted from then to the end of the run; a
+     restarts, and from then to the end of the run a panic of any of its tasks is accepted when
+     its message holds a corruption error: a journal's checksum mismatch or corruption, a failed
+     page checksum, or a database that recovers to another target than the one it synced; a
      victim that stops on one stays down. A victim down after a flip is outside R12's bound of
      one identity down at a time: the schedule's restarts of the other identities go on. On a run
      with a flip, I16 watches the other three nodes (R8).
 
-   A panic outside the victim, a victim panic before any delivered failure or flip, a failure
-   the victim survives, and any other end of an engine fail the run. Nothing fails while another
+   A panic outside the victim, a victim panic before any delivered failure or flip, a victim
+   panic outside a poll that received a failure whose message neither carries a delivered
+   failure's exact error nor, after a flip, holds a corruption error (such as a failed
+   assertion), a failure the victim survives, and any other end of an engine fail the run. Nothing fails while another
    identity is down for a restart, and the engines are judged after every restart. GST ends the
    plan's failures. The plan is printed beside the input and in the restart record of a failing run; an
    off plan leaves the run unchanged.
@@ -1856,8 +1860,10 @@ reference implementation and may change without amending this document.
 - **Storage faults.** A storage fault plan MUST come from the input tape and MUST hit the storage
   of one identity only, matched by its partition prefix. Every failure it injects MUST stop the
   victim's engine through a panic of one of its tasks; a failure the victim survives, a panic of
-  any task outside the victim, a victim panic before any delivered failure and an end of any
-  other engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
+  any task outside the victim, a victim panic before any delivered failure or flip, a victim panic
+  outside a poll that received a failure whose message neither carries a delivered failure's exact
+  error nor, after a flip, holds a corruption error, and an end of any other engine fail the run,
+  because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
   non-final page of a closed blob, so recovery may not truncate it. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the

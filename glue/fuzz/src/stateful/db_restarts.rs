@@ -370,17 +370,18 @@ mod tests {
     }
 
     /// Runs `input` under `plan` with `plant`, which must fail the run with a
-    /// message starting with `prefix`.
+    /// message starting with `prefix`, and returns the message.
     fn planted_failure(
         input: StatefulDbRestartsFuzzInput,
         plan: StorageIoPlan,
         plant: seams::Plant,
         prefix: &str,
-    ) {
+    ) -> String {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::plant(plant);
         let message = runner::failure(|| run_with_plan(input, plan));
         assert!(message.starts_with(prefix), "{message}");
+        message
     }
 
     /// Every partition a victim's engine uses is one of its partitions
@@ -464,6 +465,38 @@ mod tests {
             seams::Plant::StrayPanic,
             storage_io::STRAY_PANIC,
         );
+    }
+
+    /// A planted control of the stray-panic check after a delivered failure:
+    /// a task of the victim panics on an unrelated assertion at the first
+    /// event boundary after the I/O error plan's failure reached it, which
+    /// excuses only a panic that carries its error.
+    #[test]
+    fn an_unrelated_victim_panic_after_a_live_failure_fails_the_run() {
+        let message = planted_failure(
+            input(DatabaseKind::Any, 3, 1, 2, 5),
+            storage(4, 7, 0),
+            seams::Plant::UnrelatedVictimPanic,
+            storage_io::STRAY_PANIC,
+        );
+        assert!(message.contains(seams::UNRELATED_ASSERTION), "{message}");
+    }
+
+    /// A planted control of the stray-panic check on a flipped blob: a flip
+    /// confined to a planted blob of three pages restarts the victim on
+    /// corrupted storage, so the control needs no live blob of two pages, and
+    /// a task of the victim panics on an unrelated assertion at the next
+    /// event boundary, which the flip excuses only with a corruption error.
+    #[test]
+    fn an_unrelated_victim_panic_on_a_flipped_blob_fails_the_run() {
+        let _planted = seams::plant_flip_blob();
+        let message = planted_failure(
+            input(DatabaseKind::Any, 3, 1, 2, 5),
+            storage(6, 0, 0),
+            seams::Plant::UnrelatedVictimPanic,
+            storage_io::STRAY_PANIC,
+        );
+        assert!(message.contains(seams::UNRELATED_ASSERTION), "{message}");
     }
 
     /// A flip plan at the last of three restarts of a multi-height unpruned
