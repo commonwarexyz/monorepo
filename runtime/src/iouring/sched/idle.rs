@@ -2153,6 +2153,12 @@ mod loom_tests {
                     owner
                 }
             });
+
+            // The takes must run first. Loom only reorders a store with the
+            // last access to its atomic, and a take loads the length and its
+            // own tail before it stores them. After the return, those loads
+            // would hide the return's, leaving Loom a single execution.
+            thread::yield_now();
             thief.leave_search();
             let mut owner = taker.join().unwrap();
 
