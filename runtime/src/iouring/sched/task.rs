@@ -75,11 +75,12 @@
 //! leaves the requeue to the poller, on the poller's worker. A new task's first
 //! runnable stays on a spawning worker that meets the same condition and either
 //! is its pool's only worker or has nothing else queued, for the first spawn of
-//! a poll or one outside any poll. A poll's second spawn takes the first back
-//! if it is still queued alone and pushes both into the global queue, and the
-//! poll's later spawns go there too (see [`Pool::place`]). A runnable queued on
-//! a worker can still move before it runs. An overflow of that worker's run
-//! queue can send it to the global queue, and another worker can steal it.
+//! a poll or one outside any poll. While the global queue looks empty, a later
+//! spawn of a poll, normally the second, takes back a spawn still queued alone,
+//! normally the first, and pushes both into the global queue. Any other spawn
+//! goes there alone (see [`Pool::place`]). A runnable queued on a worker can
+//! still move before it runs. An overflow of that worker's run queue can send
+//! it to the global queue, and another worker can steal it.
 
 use super::{
     local::Local,
@@ -118,13 +119,13 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
         loom::thread_local! {
             /// The task this thread is polling, whether that poll has woken its
-            /// own task by reference, and what it has spawned.
+            /// own task by reference, and whether it has spawned.
             static POLLING: Polling = Polling::new();
         }
     } else {
         thread_local! {
             /// The task this thread is polling, whether that poll has woken its
-            /// own task by reference, and what it has spawned.
+            /// own task by reference, and whether it has spawned.
             static POLLING: Polling = const { Polling::new() };
         }
     }
@@ -146,11 +147,11 @@ cfg_if::cfg_if! {
 /// one in the record go through the state. This includes a wake of the outer
 /// task while a nested poll holds the record.
 ///
-/// The record also tracks the spawns of the poll that placement can keep on a
-/// pool worker (see [`Pool::place`]). The pinned root's poll installs a record
-/// of its own through [`with_root_poll`], with no task, so its spawns are
-/// tracked as well. Starting a record forgets earlier spawns without touching
-/// the run queue.
+/// The record also holds whether the poll has spawned, which placement on a
+/// pool worker reads and sets (see [`Pool::place`]). The pinned root's poll
+/// installs a record of its own through [`with_root_poll`], with no task, so
+/// its spawns are recorded as well. Starting a record forgets earlier spawns
+/// without touching the run queue.
 ///
 /// The record covers the future's poll, destructors that run inside it, and
 /// destruction of a panic payload caught at the poll boundary. [`Restore`]
@@ -1069,7 +1070,7 @@ impl Runnable {
     /// Deliver the runnable for `origin`, a new task's first or a woken task's.
     /// When the current worker belongs to the task's pool and is not closing,
     /// [`Pool::place`] places the runnable in its run queue or hands it back,
-    /// with the poll's first spawn when a second spawn takes it back, as its
+    /// in a pair with a lone spawn that a later spawn takes back, as its
     /// documentation describes. Otherwise, or when handed back, it goes to the
     /// pool's global queue after the borrow, and the push wakes a parked
     /// worker, or up to two for a pair. The caller must hold no `Local` borrow,

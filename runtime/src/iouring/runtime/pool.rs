@@ -2741,9 +2741,9 @@ mod tests {
         });
     }
 
-    /// A task stolen alone runs before another steal can take it, since only a
-    /// spawn marks a lone runnable claimable and a steal marks nothing it
-    /// moves.
+    /// A task stolen alone runs before another steal can take it while it stays
+    /// alone, since only a spawn marks a lone runnable claimable and a steal
+    /// marks nothing it moves.
     ///
     /// Worker one steals the only task, a lone spawn, and holds it after
     /// returning its search count until worker zero has searched and looked

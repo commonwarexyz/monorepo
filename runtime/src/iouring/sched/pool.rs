@@ -35,18 +35,21 @@
 //! queue.
 //!
 //! A poll that spawns twice usually spawns more or goes on running, so its
-//! children would wait behind it. While the global queue is empty, the second
-//! spawn of a poll therefore takes the first back if it is still alone in the
-//! run queue and no thief has claimed it, and queues both in the global queue
-//! under one lock ([`Pool::inject_pair`]). The push wakes up to two parked
-//! workers, and takes return the two one at a time, so neither waits in a
-//! taker's run queue behind the other. A pair goes only into the empty queue,
-//! so the runnables pushed after it keep their ordinary share. While the global
-//! queue holds work, or once a steal took the first spawn or a wake has queued
-//! another runnable beside it, the second spawn goes to the global queue alone.
-//! Every later spawn of the poll goes there as well. The poll's record on the
-//! worker's thread tracks its spawns, so the placement adds no state to the run
-//! queue.
+//! children would wait behind it. While the global queue's mirror reads zero,
+//! any later spawn of a poll therefore takes back a lone runnable with the
+//! spawn mark (see [Stealing](#stealing)) from the run queue and queues both in
+//! the global queue under one lock ([`Pool::inject_pair`]). Normally that is
+//! the second spawn taking back the first. The push wakes up to two parked
+//! workers. If a steal took the first spawn, a wake has queued another runnable
+//! beside it, or the mirror shows work, the later spawn goes to the global
+//! queue alone. The poll's record on the worker's thread holds whether it has
+//! spawned, so the placement adds no state to the run queue.
+//!
+//! The mirror is only a hint. If the global queue is still empty under the
+//! lock, takes return the pair one runnable at a time, so neither waits in a
+//! taker's run queue behind the other, and the runnables pushed after it keep
+//! their ordinary share. Otherwise the pair joins the queue as an ordinary push
+//! does.
 //!
 //! [`Shift`] checks the global queue first every [global queue interval] picks.
 //! Other picks try the local queue first. An empty local queue prompts a global
@@ -119,24 +122,24 @@
 //! has at least half its slots free, taking a lone runnable only if a spawn
 //! queued it (see below). It queues what it took in its own run queue,
 //! without the spawn mark, and runs again, so a runnable it took alone cannot
-//! be stolen again before its poll. A push offers its run queue to a parked
-//! worker only once [`KICK`] runnables are queued, so a lone runnable moves
-//! only to a worker that is already looking for work.
+//! be stolen again before its poll while it stays alone. A push offers its run
+//! queue to a parked worker only once [`KICK`] runnables are queued, so a lone
+//! runnable moves only to a worker that is already looking for work.
 //!
 //! A new task's first runnable, which a spawn keeps on its worker only while
 //! nothing else is queued there, can be stolen even while alone. A spawn asks
 //! for concurrency, and its spawner, still in its poll, usually goes on
 //! running, so its child should not wait for that poll to return. A poll that
 //! spawns once leaves its child alone in the run queue with the spawn mark,
-//! where a searching worker can take it. A poll that spawns again takes the
-//! first child back on its second spawn and exports both as a pair, and its
-//! later spawns go to the global queue (see Placement). The spawn sets the
-//! spawn mark in the run queue's tail as it pushes the runnable, and a claim
-//! reads the mark beside the tail it loads anyway. Any other lone runnable
-//! stays with its owner. A woken runnable's owner usually polls it next, so
-//! taking it would mostly split tasks that work together on one worker. A
-//! steal publishes what it moves without the spawn mark, so a runnable stolen
-//! alone stays with its thief.
+//! where a searching worker can take it. A poll that spawns again normally
+//! exports that child in a pair with the next one (see
+//! [Placement](#placement)). The spawn sets the spawn mark in the run queue's
+//! tail as it pushes the runnable, and a claim reads the mark beside the tail
+//! it loads anyway. Any other lone runnable stays with its owner. A woken
+//! runnable's owner usually polls it next, so taking it would mostly split
+//! tasks that work together on one worker. A steal publishes what it moves
+//! without the spawn mark, so a runnable stolen alone stays with its thief
+//! while it stays alone.
 //!
 //! Two limits follow. A woken lone runnable waits for its owner, behind a long
 //! poll included. A spawned lone runnable wakes no parked worker, since
@@ -464,10 +467,11 @@ impl Pool {
                 Placed::Local
             }
 
-            // A pair goes only to the empty global queue, where takes return
-            // its two runnables one at a time. The pop finds the poll's first
-            // spawn unless a thief took it or a wake queued another runnable
-            // beside it, and then the later spawn goes alone.
+            // The mirror is only a hint. Takes return a pair one runnable at a
+            // time only if its push still finds the global queue empty. The pop
+            // finds a lone marked runnable, normally the poll's first spawn,
+            // unless a thief took it or a wake queued another beside it, and
+            // then this spawn goes alone.
             Spawn::Later if !self.has_global() => match ready.pop_lone_marked() {
                 Some(first) => Placed::GlobalPair(first, runnable),
                 None => Placed::Global(runnable),

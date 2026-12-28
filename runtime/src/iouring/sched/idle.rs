@@ -970,7 +970,7 @@ pub mod tests {
 
     /// A steal publishes what it takes in the thief's run queue unmarked, so a
     /// runnable stolen alone there cannot be stolen again before the thief
-    /// polls it.
+    /// polls it while it stays alone.
     ///
     /// The count the thief returns before its poll wakes a worker that finds
     /// nothing to steal.

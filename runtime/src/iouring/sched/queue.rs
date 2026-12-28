@@ -121,10 +121,11 @@
 //! A steal takes half the unclaimed backlog, rounded down. It claims the values
 //! with one exchange on the head, moves them into the thief's own queue,
 //! releases the claim, then publishes them unmarked with one tail store, so a
-//! lone value it moves cannot be claimed again. It goes only into a queue
-//! with at least half its slots free, so the batch always fits.
-//! [`Queue::is_stealable`] is a hint about the source's backlog. The claim
-//! checks the source again, and the steal also checks the destination's room.
+//! lone value it moves cannot be claimed again while it stays alone. It goes
+//! only into a queue with at least half its slots free, so the batch always
+//! fits. [`Queue::is_stealable`] is a hint about the source's backlog. The
+//! claim checks the source again, and the steal also checks the destination's
+//! room.
 //!
 //! A claim takes a lone value only if the owner marked it as it pushed it.
 //! The tail word carries a mark beside its position, set by the store that

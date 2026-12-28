@@ -113,12 +113,13 @@
 //! task and retains it in [`Tasks`] on the caller's thread, then delivers its
 //! first runnable. A pool worker keeps it when it is the pool's only worker,
 //! or when nothing else is queued there and it is the first spawn of the poll
-//! running there, or a spawn outside any poll. While the global queue is
-//! empty, the second spawn of a poll takes the first back if it is still
-//! queued alone and pushes both into it as a pair, which wakes up to two
-//! parked workers and which takes return one at a time. Every other spawn,
-//! including one from a busy pool worker and every later spawn of the poll,
-//! goes to the pool's global queue, which wakes a parked worker.
+//! running there, or a spawn outside any poll. While the pool's global queue
+//! looks empty, a later spawn of a poll, normally the second, takes back a
+//! spawn still queued alone, normally the first, and pushes both into that
+//! queue as a pair, which wakes up to two parked workers. Takes return the pair
+//! one task at a time if its push still found the queue empty. Every other
+//! spawn, including one from a busy pool worker, goes to the global queue
+//! alone, which wakes a parked worker.
 //!
 //! A wake queues the task in the run queue of the pool worker that wakes it. A
 //! wake from outside the pool or on a closing worker pushes it into the global
@@ -140,12 +141,12 @@
 //! ordinary spawn:
 //!   check Tasks --> factory --> Task::register
 //!     +-- pool worker alone, or quiet on its poll's first spawn --> run queue
-//!     +-- second spawn of a poll, first still queued alone
-//!     |     --> both, as a pair --> global queue
+//!     +-- later spawn of a poll, a spawn still queued alone, and the
+//!     |     global queue looks empty --> both, as a pair --> global queue
 //!     `-- otherwise --> global queue --> any pool worker
 //!                                          +-- first: poll
 //!                                          `-- rest: run queue, none from
-//!                                              a pair
+//!                                              a pair pushed while empty
 //!
 //! dedicated spawn:
 //!   dedicated::Gate::reserve --> factory --> dedicated::launch
