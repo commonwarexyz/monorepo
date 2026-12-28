@@ -4,7 +4,20 @@ use crate::{Buf, Error, FixedSize, MaxEncodeSize, Read, varint::UInt};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
-use std::vec::Vec;
+use std::{io::IoSlice, vec::Vec};
+
+/// Borrows the remaining bytes without advancing `buf`. Unused slots are empty.
+///
+/// Returns `None` if [`bytes::Buf::chunks_vectored`] exposes only a prefix in `N` slots.
+#[cfg(feature = "std")]
+#[inline]
+pub fn remaining_chunks<const N: usize>(buf: &impl bytes::Buf) -> Option<[IoSlice<'_>; N]> {
+    let mut chunks = [IoSlice::new(&[]); N];
+    let count = buf.chunks_vectored(&mut chunks);
+    chunks[count..].fill(IoSlice::new(&[]));
+    let len = chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
+    (len == buf.remaining()).then_some(chunks)
+}
 
 /// Checks if the buffer has at least `len` bytes remaining. Returns an [Error::EndOfBuffer] if not.
 #[inline]
@@ -80,6 +93,34 @@ mod tests {
     use super::*;
     use crate::{Copying, EncodeSize, varint::MAX_U32_VARINT_SIZE};
     use bytes::Buf as _;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_remaining_chunks() {
+        // A full array can still describe only a prefix.
+        let body = b"body".as_slice();
+        let tail = b"tail".as_slice();
+        let mut input = b"head".as_slice().chain(body).chain(tail);
+        assert!(remaining_chunks::<2>(&input).is_none());
+        assert!(remaining_chunks::<0>(&input).is_none());
+
+        // Borrow both slices without consuming them.
+        input.advance(4);
+        assert!(remaining_chunks::<1>(&input).is_none());
+        let [a, b] = remaining_chunks(&input).unwrap();
+        assert!(core::ptr::eq(&*a, body));
+        assert!(core::ptr::eq(&*b, tail));
+
+        // A single chunk and an exhausted input leave the unused slots empty.
+        input.advance(body.len());
+        let [a, b] = remaining_chunks(&input).unwrap();
+        assert_eq!(&*a, tail);
+        assert!(b.is_empty());
+        input.advance(tail.len());
+        let [empty] = remaining_chunks(&input).unwrap();
+        assert!(empty.is_empty());
+        assert!(remaining_chunks::<0>(&input).is_some());
+    }
 
     #[test]
     fn test_max_items_size() {

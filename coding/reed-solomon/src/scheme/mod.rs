@@ -2,14 +2,16 @@
 
 use crate::{Error, Plan};
 use bytes::{Buf as _, BufMut, Bytes};
-use commonware_codec::{FixedSize, util::max_items_size};
+use commonware_codec::{
+    FixedSize,
+    util::{max_items_size, remaining_chunks},
+};
 use commonware_coding::{Config, Scheme};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_storage::bmt::{self, Builder};
 use commonware_utils::{MAX_ALLOCATION_BYTES, Widen};
 use core::{fmt, marker::PhantomData};
-use std::io::IoSlice;
 
 mod shard;
 mod stripes;
@@ -152,25 +154,15 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let width = checked_width(data.remaining(), k, m)?;
         let plan = Plan::encode(k, m)?;
 
-        // Assemble leading shards through the length prefix and any fragmented header.
-        // A short trailer can share the tail shard without forcing a serial copy of the body.
+        // Assemble leading shards until only the body and a short trailer remain.
         let prefix = (data.remaining() as u32).to_be_bytes();
         let mut input = prefix.as_slice().chain(data);
         let mut shards = Vec::with_capacity(k + m);
-        let [body, trailer] = loop {
-            let chunk = input.chunk();
-            if chunk.len() == input.remaining() {
-                break [IoSlice::new(chunk), IoSlice::new(&[])];
+        let (body, trailer) = loop {
+            match remaining_chunks(&input) {
+                Some([body, trailer]) if trailer.len() < width => break (body, trailer),
+                _ => shards.push(read_original(&mut input, width)),
             }
-            if chunk.len() >= width && input.remaining() - chunk.len() < width {
-                let mut parts = [IoSlice::new(&[]); 2];
-                if input.chunks_vectored(&mut parts) == 2
-                    && parts[0].len() + parts[1].len() == input.remaining()
-                {
-                    break parts;
-                }
-            }
-            shards.push(read_original(&mut input, width));
         };
 
         // Borrow whole shards directly from the input. Padding can span
