@@ -670,6 +670,95 @@ struct Faults {
     capped: BTreeSet<usize>,
 }
 
+impl Faults {
+    /// Sets the directed link from the machine at `ips[from]` to the machine at `ips[to]`.
+    fn set_link(&mut self, network: &Oracle, ips: &[IpAddr], from: usize, to: usize, link: Link) {
+        let (src, dst) = (ips[from], ips[to]);
+        if self.links.insert((from, to)) {
+            network.add_link(src, dst, link).expect("the link is new");
+        } else {
+            network
+                .update_link(src, dst, link)
+                .expect("the link exists");
+        }
+    }
+
+    /// Applies `fault` to the network of the machines at `ips`, one per peer. A crash or a
+    /// restart changes no link, so the caller applies it.
+    fn apply(&mut self, network: &Oracle, ips: &[IpAddr], fault: Fault) {
+        let peers = ips.len();
+        let one = |peer: u8| peer as usize % peers;
+        match fault {
+            Fault::Crash { .. } | Fault::Restart { .. } => {}
+            Fault::Partition { a, b } => {
+                let (a, b) = pair(a, b, peers);
+                network.partition(ips[a], ips[b]);
+                self.partitions.insert((a.min(b), a.max(b)));
+            }
+            Fault::Heal { a, b } => {
+                let (a, b) = pair(a, b, peers);
+                network.heal(ips[a], ips[b]);
+                self.partitions.remove(&(a.min(b), a.max(b)));
+                for (from, to) in [(a, b), (b, a)] {
+                    if self.links.contains(&(from, to)) {
+                        self.set_link(network, ips, from, to, Link::ZERO);
+                    }
+                }
+            }
+            Fault::Offline { peer } => {
+                let id = one(peer);
+                network.set_online(ips[id], false);
+                self.offline.insert(id);
+            }
+            Fault::Online { peer } => {
+                let id = one(peer);
+                network.set_online(ips[id], true);
+                self.offline.remove(&id);
+            }
+            Fault::OneWay { from, to, kind } => {
+                let (from, to) = pair(from, to, peers);
+                let behavior = match kind {
+                    OneWayKind::Fail => Behavior::Fail,
+                    OneWayKind::Blackhole => Behavior::Blackhole,
+                };
+                self.set_link(network, ips, from, to, Link::ZERO.with_behavior(behavior));
+            }
+            Fault::LimitBandwidth {
+                peer,
+                egress,
+                ingress,
+            } => {
+                let id = one(peer);
+                network.limit_bandwidth(ips[id], egress, ingress);
+                if egress.is_some() || ingress.is_some() {
+                    self.capped.insert(id);
+                } else {
+                    self.capped.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// Lifts every fault [Self::apply] made; with `restore_links` false, leaves changed links as
+    /// they are.
+    fn lift(&mut self, network: &Oracle, ips: &[IpAddr], restore_links: bool) {
+        if restore_links {
+            for (from, to) in self.links.clone() {
+                self.set_link(network, ips, from, to, Link::ZERO);
+            }
+        }
+        for (a, b) in std::mem::take(&mut self.partitions) {
+            network.heal(ips[a], ips[b]);
+        }
+        for id in std::mem::take(&mut self.offline) {
+            network.set_online(ips[id], true);
+        }
+        for id in std::mem::take(&mut self.capped) {
+            network.limit_bandwidth(ips[id], None, None);
+        }
+    }
+}
+
 /// The peers of a run, their machines and the oracles' state.
 struct Cluster<N: HostScheme> {
     world: World,
@@ -746,10 +835,6 @@ impl<N: HostScheme> Cluster<N> {
             tracked_peer_sets: TRACKED_PEER_SETS,
             pk_to_id: self.pk_to_id.clone(),
         })
-    }
-
-    fn ip(&self, id: usize) -> IpAddr {
-        self.machines[id].host.ip()
     }
 
     async fn start(&mut self, id: usize, context: Context) {
@@ -1014,74 +1099,26 @@ impl<N: HostScheme> Cluster<N> {
         }
     }
 
-    fn set_link(&mut self, from: usize, to: usize, link: Link) {
-        let (src, dst) = (self.ip(from), self.ip(to));
-        if self.faults.links.insert((from, to)) {
-            self.network
-                .add_link(src, dst, link)
-                .expect("the link is new");
-        } else {
-            self.network
-                .update_link(src, dst, link)
-                .expect("the link exists");
-        }
+    /// The address of every machine, in peer order.
+    fn ips(&self) -> Vec<IpAddr> {
+        self.machines
+            .iter()
+            .map(|machine| machine.host.ip())
+            .collect()
     }
 
     async fn fault(&mut self, event: &FaultEvent) {
         let peers = self.machines.len();
-        let one = |peer: u8| peer as usize % peers;
         match event.fault {
-            Fault::Crash { peer } => self.crash(one(peer)),
+            Fault::Crash { peer } => self.crash(peer as usize % peers),
             Fault::Restart { peer, new_port } => {
-                let id = one(peer);
+                let id = peer as usize % peers;
                 self.restart(id, new_port && N::may_move(id as PeerId))
                     .await;
             }
-            Fault::Partition { a, b } => {
-                let (a, b) = pair(a, b, peers);
-                self.network.partition(self.ip(a), self.ip(b));
-                self.faults.partitions.insert((a.min(b), a.max(b)));
-            }
-            Fault::Heal { a, b } => {
-                let (a, b) = pair(a, b, peers);
-                self.network.heal(self.ip(a), self.ip(b));
-                self.faults.partitions.remove(&(a.min(b), a.max(b)));
-                for (from, to) in [(a, b), (b, a)] {
-                    if self.faults.links.contains(&(from, to)) {
-                        self.set_link(from, to, Link::ZERO);
-                    }
-                }
-            }
-            Fault::Offline { peer } => {
-                let id = one(peer);
-                self.network.set_online(self.ip(id), false);
-                self.faults.offline.insert(id);
-            }
-            Fault::Online { peer } => {
-                let id = one(peer);
-                self.network.set_online(self.ip(id), true);
-                self.faults.offline.remove(&id);
-            }
-            Fault::OneWay { from, to, kind } => {
-                let (from, to) = pair(from, to, peers);
-                let behavior = match kind {
-                    OneWayKind::Fail => Behavior::Fail,
-                    OneWayKind::Blackhole => Behavior::Blackhole,
-                };
-                self.set_link(from, to, Link::ZERO.with_behavior(behavior));
-            }
-            Fault::LimitBandwidth {
-                peer,
-                egress,
-                ingress,
-            } => {
-                let id = one(peer);
-                self.network.limit_bandwidth(self.ip(id), egress, ingress);
-                if egress.is_some() || ingress.is_some() {
-                    self.faults.capped.insert(id);
-                } else {
-                    self.faults.capped.remove(&id);
-                }
+            fault => {
+                let ips = self.ips();
+                self.faults.apply(&self.network, &ips, fault);
             }
         }
         self.report.faults += 1;
@@ -1090,20 +1127,9 @@ impl<N: HostScheme> Cluster<N> {
 
     /// Lifts every fault and restarts every down machine.
     async fn heal(&mut self) {
-        if !self.plant.skip_link_restore {
-            for (from, to) in self.faults.links.clone() {
-                self.set_link(from, to, Link::ZERO);
-            }
-        }
-        for (a, b) in std::mem::take(&mut self.faults.partitions) {
-            self.network.heal(self.ip(a), self.ip(b));
-        }
-        for id in std::mem::take(&mut self.faults.offline) {
-            self.network.set_online(self.ip(id), true);
-        }
-        for id in std::mem::take(&mut self.faults.capped) {
-            self.network.limit_bandwidth(self.ip(id), None, None);
-        }
+        let ips = self.ips();
+        self.faults
+            .lift(&self.network, &ips, !self.plant.skip_link_restore);
         for id in 0..self.machines.len() {
             if self.machines[id].network.is_none() {
                 self.restart(id, false).await;
