@@ -8,6 +8,7 @@ use commonware_p2p::{
         lookup::{self, Network as LookupNetwork},
     },
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, Handle, IoBuf, Quota, Runner, Supervisor as _,
     deterministic::{self, Context},
@@ -134,6 +135,7 @@ fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, Cha
         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ))
 }
 

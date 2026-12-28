@@ -629,6 +629,23 @@ impl Strategy for GatedStrategy {
         }
     }
 
+    fn try_spawn<F, R, E>(
+        &self,
+        len: usize,
+        f: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+    where
+        F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        self.spawn(len, f)
+    }
+
+    fn fork(&self) -> Self {
+        self.clone()
+    }
+
     fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R
     where
         R: Send,

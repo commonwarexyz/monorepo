@@ -3,13 +3,13 @@
 //! Validators are named by an Ed25519 public key that never changes. The network moves from
 //! classical cryptography to ML-DSA at epoch `A` and from ML-DSA to FN-DSA at epoch `B`. At
 //! epoch `C` every node changes its FN-DSA key, and at epoch `D` the handshake moves from
-//! ML-KEM-768 to ML-KEM-1024 ([Plan](config::Plan)). The chain keeps finalizing through all
-//! five eras ([Era](types::Era)). The README describes each era, the tracked peer sets, which
-//! nodes that are behind the others reach, and what a node registers when it restarts.
+//! ML-KEM-768 to ML-KEM-1024. Epoch `E` switches to SLH-DSA identities and
+//! WOTS+C streams and votes. See [Plan](config::Plan) for the schedule and [Era](types::Era)
+//! for the keys and certificates each epoch uses.
 //!
-//! The classical suite uses BLAKE3 for SAKE and CUPS. From epoch `A`, each new suite uses SHA3-256
-//! for SAKE and SHAKE256 for both CUPS traffic keys. A node can still accept classical connections
-//! while it tracks a classical peer set.
+//! SAKE authenticates every connection. It uses BLAKE3 in the classical and WOTS+C eras.
+//! In between, SAKE uses SHA3-256 and CUPS derives its traffic keys with SHAKE256.
+//! A node can still accept classical connections while it tracks a classical peer set.
 //!
 //! The hash of a block changes too. The block type of a marshal fixes the hash of its blocks, so
 //! the hash changes where one marshal hands off to another: SHA-256 under the standard marshal
@@ -55,9 +55,8 @@
 //!
 //! Five parts must agree on the era of an epoch, and each follows [Plan](config::Plan):
 //!
-//! - [Keys::handshake](keys::Keys::handshake) registers every signing key at startup with the KEM
-//!   and transcript hasher of each entry that uses it ([Entries](keys::Entries)). The suites on a
-//!   connection select the entry and the two keys.
+//! - [Keys::handshake](keys::Keys::handshake) registers all six eras on one SAKE identity.
+//!   The registered [suites](keys::Suite) select the protocol and both credentials.
 //! - The peer sets of an epoch register every node under one entry with one key
 //!   ([Plan::peer_sets](config::Plan::peer_sets)). The network keeps a connection made under
 //!   an older pair of suites until its replacement under a newer one connects.
@@ -79,6 +78,7 @@
 //!   FnDsa       fn_dsa (1)            FN-DSA-512      FnDsa       FN-DSA-512
 //!   Rekeyed     fn_dsa (1)            FN-DSA-512'     Rekeyed     FN-DSA-512'
 //!   MlKem1024   ml_kem_1024 (2)       FN-DSA-512'     Rekeyed     FN-DSA-512'
+//!   WotsC       wots_c (3)            SLH-DSA         WotsC       per-epoch WOTS+C trees
 //! ```
 //!
 //! The scheme byte names an entry, never a key: `Rekeyed` gives every node a new key under the
@@ -115,6 +115,7 @@ pub mod lift;
 pub mod orchestrator;
 pub mod types;
 pub mod validator;
+pub mod wots;
 
 #[cfg(test)]
 mod tests;

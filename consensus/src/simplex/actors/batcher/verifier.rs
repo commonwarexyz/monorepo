@@ -1,5 +1,6 @@
 use crate::{
     simplex::{
+        actors::offload::try_offload,
         scheme::CertificateVerifier,
         types::{
             Certificate, Finalization, Kind, Notarization, Notarize, Nullification, Proposal,
@@ -17,22 +18,8 @@ use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{non_empty, ordered::Set};
 use rand::rngs::StdRng;
 use rand_core::{CryptoRng, SeedableRng};
-use std::{future::Future, mem, sync::Arc};
-use tracing::{Instrument as _, Span, info_span};
-
-/// Runs a CPU-bound job through [Strategy::spawn], entering `span` on the worker thread and
-/// instrumenting the returned future so the offloaded work stays attributed to the caller's trace.
-fn offload<P, F, T>(len: usize, span: Span, strategy: &P, job: F) -> impl Future<Output = T> + Send
-where
-    P: Strategy,
-    F: FnOnce(P) -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let worker_span = span.clone();
-    strategy
-        .spawn(len, move |strategy| worker_span.in_scope(|| job(strategy)))
-        .instrument(span)
-}
+use std::{mem, sync::Arc};
+use tracing::{Span, info_span};
 
 /// The outcome of processing one vote kind.
 pub struct Batch<C> {
@@ -167,7 +154,7 @@ impl<C, S: Attester> Certification<C, S> {
         let (pending, mut verified) = (mem::take(pending), mem::take(verified));
         let scheme = Arc::clone(scheme);
         let mut rng = StdRng::from_rng(rng);
-        let (votes, result) = offload(len, span(), strategy, move |strategy| {
+        let outcome = try_offload(len, span(), strategy, move |strategy| {
             let context = verified
                 .first()
                 .or_else(|| pending.first())
@@ -187,7 +174,7 @@ impl<C, S: Attester> Certification<C, S> {
                     &strategy,
                 ) {
                     Ok(certificate) => {
-                        return (
+                        return Ok((
                             Vec::new(),
                             Batch {
                                 processed,
@@ -195,7 +182,7 @@ impl<C, S: Attester> Certification<C, S> {
                                 certificate: Some(wrap(context, certificate)),
                                 fallback: false,
                             },
-                        );
+                        ));
                     }
                     Err(result) => (result, true),
                 }
@@ -228,17 +215,23 @@ impl<C, S: Attester> Certification<C, S> {
                 );
                 None
             };
-            (
-                verified,
-                Batch {
-                    processed,
-                    invalid: result.invalid,
-                    certificate,
-                    fallback,
-                },
-            )
+            let batch = Batch {
+                processed,
+                invalid: result.invalid,
+                certificate,
+                fallback,
+            };
+
+            // An undecodable signature skips its check, so a batch with any invalid vote does not
+            // show the cost of verification.
+            if batch.invalid.is_empty() {
+                Ok((verified, batch))
+            } else {
+                Err((verified, batch))
+            }
         })
         .await;
+        let (Ok((votes, result)) | Err((votes, result))) = outcome;
 
         // Only verified votes survive an incomplete attempt. A certificate completes
         // this kind and releases its buffers.
@@ -624,6 +617,7 @@ mod tests {
     use super::*;
     use crate::{
         simplex::{
+            marshal::mocks::strategy::GatedStrategy,
             mocks::wrapped,
             scheme::{
                 Scheme, bls12381_multisig,
@@ -644,6 +638,7 @@ mod tests {
     };
     use commonware_macros::test_async;
     use commonware_parallel::Sequential;
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{N3f1, TestRng, ordered::Quorum as _, test_rng};
 
     const NAMESPACE: &[u8] = b"test";
@@ -733,6 +728,33 @@ mod tests {
         verifier.add(Vote::Nullify(create_nullify(&schemes[1], round)), false);
         let (pending, _) = verifier.nullify.capacities();
         assert!(pending < quorum as usize);
+    }
+
+    /// A batch with an invalid vote reports a failed job, so it cannot lower the cost estimate.
+    #[test]
+    fn test_invalid_votes_fail_their_job() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut rng = test_rng();
+            let Fixture { schemes, .. } = secp256r1::fixture(&mut rng, NAMESPACE, 5);
+            let quorum = schemes[0].participants().quorum::<N3f1>();
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let strategy = GatedStrategy::new(context.child("strategy"));
+            let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
+
+            // The second vote carries a signature for another view.
+            let valid = create_nullify(&schemes[0], round);
+            let mut invalid = create_nullify(&schemes[1], Round::new(Epoch::zero(), View::new(2)));
+            invalid.round = round;
+            for (vote, failures) in [(valid, 0), (invalid, 1)] {
+                verifier.add(Vote::Nullify(vote), false);
+                let result = verifier
+                    .try_construct_nullification(&mut rng, &strategy)
+                    .await
+                    .unwrap();
+                assert_eq!(result.invalid.len(), failures);
+                assert_eq!(strategy.failures(), failures);
+            }
+        });
     }
 
     #[test_async]

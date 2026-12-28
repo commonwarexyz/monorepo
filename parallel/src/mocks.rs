@@ -204,6 +204,38 @@ impl Strategy for Explorer {
         }
     }
 
+    #[track_caller]
+    fn try_spawn<F, R, E>(
+        &self,
+        len: usize,
+        f: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+    where
+        F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        let strategy = self.clone();
+        if self.pick(Location::caller(), len, 2) == 1 {
+            // A single-worker pool runs a spawned job on the calling thread. That keeps the job on
+            // the pool only when the calling thread is the pool's worker, as on a runtime whose
+            // executor thread is registered with the pool. Otherwise a job the explorer chose to
+            // hand off would stay with the caller unnoticed.
+            let pool = self.strategy.groups.pool();
+            assert!(
+                pool.current_num_threads() > 1 || pool.current_thread_index().is_some(),
+                "a handed-off job must run on a multi-worker pool or on the pool's own worker"
+            );
+            Either::Left(self.strategy.try_spawn(len, move |_| f(strategy)))
+        } else {
+            Either::Right(future::ready(f(strategy)))
+        }
+    }
+
+    fn fork(&self) -> Self {
+        self.clone()
+    }
+
     fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.strategy.block_on(future)
     }

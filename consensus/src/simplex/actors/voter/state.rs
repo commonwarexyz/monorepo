@@ -911,16 +911,10 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             .and_then(|round| round.elapsed_since_entry(now))
     }
 
-    /// Immediately expires `view` on its first timeout when skip budget is
-    /// available, forcing a timeout to fire on the next tick. Otherwise, the
-    /// timeout remains latched until budget becomes available.
-    ///
-    /// If the round has already been marked timed out, this preserves the existing
-    /// retry schedule.
-    ///
-    /// This only latches the first timeout for the view (see
-    /// [`Round::latch_timeout`]); the latched reason is delivered back through
-    /// [`Self::next_timeout`] when the timeout fires.
+    /// Requests an early timeout for `view` without changing the retry schedule.
+    /// [`Self::next_timeout`] applies the latched reason when skip budget permits.
+    /// A proposal without equivocation suppresses inactivity, even if it arrives
+    /// after the hint. Other reasons take precedence over inactivity.
     ///
     /// [`Self::next_timeout`] only polls the current round, so views already
     /// advanced past are ignored: their latch would have no reader. Failures
@@ -3256,6 +3250,107 @@ mod tests {
             assert!(state.add_finalization(&finalization).0);
             assert_eq!(state.current_view(), View::new(2));
             assert_eq!(state.next_timeout(), (now, TimeoutReason::Inactivity));
+        });
+    }
+
+    /// Enters view 2 with no skip budget and an inactivity hint for its leader.
+    fn setup_deferred_inactivity(
+        context: &mut deterministic::Context,
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
+        // Certifying view 1 before it finalizes uses the only skip.
+        let (fixture, mut state) =
+            setup_state_with(context, 4, 0, 9, 10, TermLength::ONE, ViewDelta::zero(), 1);
+        certify_first_view(&mut state, &fixture.verifier, &fixture.schemes);
+        assert_eq!(state.current_view(), View::new(2));
+
+        // The leader still has time to propose.
+        state.trigger_timeout(View::new(2), TimeoutReason::Inactivity);
+        assert_eq!(
+            state.next_timeout(),
+            (
+                context.current() + Duration::from_secs(1),
+                TimeoutReason::LeaderTimeout
+            )
+        );
+        (fixture, state)
+    }
+
+    #[test]
+    fn deferred_inactivity_during_certification() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (fixture, mut state) = setup_deferred_inactivity(&mut context);
+            let Fixture {
+                schemes, verifier, ..
+            } = fixture;
+            let entered = context.current();
+
+            // Recover the proposal from a quorum while view 1 is still unfinalized.
+            let proposal = fetch_proposal(2, 1, 102);
+            let view = proposal.view();
+            let proof = build_notarization(&verifier, &schemes[1..], &proposal);
+            assert!(state.add_notarization(&proof).0);
+            assert_eq!(state.certify_candidates().0, vec![proposal.clone()]);
+            let mut pool = AbortablePool::<()>::default();
+            state.set_certify_handle(view, pool.push(futures::future::pending()));
+
+            // Restoring the budget must leave time to finish certification.
+            context.sleep(Duration::from_millis(10)).await;
+            let parent = build_finalization(&verifier, &schemes, &fetch_proposal(1, 0, 101));
+            assert!(state.add_finalization(&parent).0);
+            assert_eq!(
+                state.next_timeout(),
+                (
+                    entered + Duration::from_secs(2),
+                    TimeoutReason::CertificationTimeout
+                )
+            );
+            state.certified(view, true);
+            assert_eq!(state.construct_finalize(view).unwrap().proposal, proposal);
+        });
+    }
+
+    #[rstest]
+    #[case::pending(None)]
+    #[case::invalid(Some(TimeoutReason::InvalidProposal))]
+    #[case::ignored(Some(TimeoutReason::IgnoredProposal))]
+    fn deferred_inactivity_during_verification(#[case] failure: Option<TimeoutReason>) {
+        deterministic::Runner::default().start(move |mut context| async move {
+            let (fixture, mut state) = setup_deferred_inactivity(&mut context);
+            let Fixture {
+                schemes, verifier, ..
+            } = fixture;
+            let view = state.current_view();
+            let entered = context.current();
+
+            // Neither inactivity nor a rejection can skip view 2 yet.
+            assert!(state.set_proposal(view, &fetch_proposal(2, 1, 102)));
+            assert!(matches!(state.try_verify(), Verify::Ready(..)));
+            context.sleep(Duration::from_millis(10)).await;
+            let now = context.current();
+            if let Some(reason) = failure {
+                state.verification_failed(view, reason);
+            }
+            let deadline = (
+                entered + Duration::from_secs(2),
+                TimeoutReason::CertificationTimeout,
+            );
+            assert_eq!(state.next_timeout(), deadline);
+
+            // A rejection takes effect when the budget returns. A single
+            // proposal still disproves inactivity while verification is pending.
+            context.sleep(Duration::from_millis(10)).await;
+            let parent = build_finalization(&verifier, &schemes, &fetch_proposal(1, 0, 101));
+            assert!(state.add_finalization(&parent).0);
+            if let Some(reason) = failure {
+                assert_eq!(state.next_timeout(), (now, reason));
+                return;
+            }
+            assert_eq!(state.next_timeout(), deadline);
+
+            // A conflicting notarization makes the original hint eligible again.
+            let conflict = build_notarization(&verifier, &schemes[1..], &fetch_proposal(2, 1, 103));
+            assert!(state.add_notarization(&conflict).1.is_some());
+            assert_eq!(state.next_timeout(), (entered, TimeoutReason::Inactivity));
         });
     }
 

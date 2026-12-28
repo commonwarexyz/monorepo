@@ -91,6 +91,12 @@ impl<S> Storage<S> {
         &self.inner
     }
 
+    /// Record a batch submission, including one the runtime schedules itself.
+    pub(crate) fn submitted(&self, removal: Removal) -> Removal {
+        self.metrics.storage_removals_submitted.inc();
+        removal
+    }
+
     /// Forward an open transaction while metering the resulting blob.
     pub(crate) async fn open_versioned_with<B>(
         &self,
@@ -136,9 +142,7 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         removals: Vec<(String, Vec<u8>)>,
         after: Option<Removal>,
     ) -> Removal {
-        let removal = self.inner.start_remove_many(removals, after).await;
-        self.metrics.storage_removals_submitted.inc();
-        removal
+        self.submitted(self.inner.start_remove_many(removals, after).await)
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {

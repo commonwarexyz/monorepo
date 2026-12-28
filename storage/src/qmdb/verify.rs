@@ -48,8 +48,8 @@ pub trait ProofExt<F: Family, D: Digest>: sealed::Sealed<F, D> {
         root: &D,
     ) -> bool;
 
-    /// Verify the proof as [Self::verify] does and return every digest, with its position,
-    /// needed to reconstruct `root`, including the proof's own digests.
+    /// Verify the proof as [Self::verify] does and return authenticated node digests with
+    /// their positions. The result omits prefix and suffix accumulators, even for a single peak.
     ///
     /// # Errors
     ///

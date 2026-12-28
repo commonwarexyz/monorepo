@@ -206,6 +206,9 @@ where
     pub track_historical_votes: bool,
 
     /// Strategy for parallel operations.
+    ///
+    /// The engine takes its own [`fork`](Strategy::fork), so engines whose schemes differ in cost
+    /// can be given the same strategy.
     pub strategy: T,
 
     /// Journal partition for this node and epoch. Give each listener its own partition too.
@@ -230,9 +233,14 @@ where
     /// Keep this value fixed for the life of a batched [partition](Self::partition).
     /// Startup rejects records whose section does not match `view / views_per_section`.
     /// Existing per-view journals keep one file per view regardless of this setting.
+    ///
+    /// At startup, the voter replays one section at a time and buffers all its records above
+    /// the [floor](Self::floor). More views per section or larger certificates can increase
+    /// peak memory use.
     pub views_per_section: NonZeroU64,
 
-    /// Number of bytes to buffer when replaying during startup.
+    /// Size of the read buffer for the journal scan during startup. It does not limit the
+    /// records startup holds while it replays a section.
     pub replay_buffer: NonZeroUsize,
 
     /// The size of the write buffer to use for each blob in the journal.

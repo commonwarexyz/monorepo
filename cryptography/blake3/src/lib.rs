@@ -55,7 +55,7 @@ commonware_macros::stability_scope!(ALPHA {
         DERIVE_KEY_MATERIAL, IV, KEYED_HASH, PARENT, ROOT, words_from_le_bytes_32,
     };
     use core::fmt;
-    pub use keyed::KeyedBlocks;
+    pub use keyed::{KeyedBlocks, KeyedCounterBlocks};
     mod scheme;
     pub use scheme::Blake3;
     use simd::{

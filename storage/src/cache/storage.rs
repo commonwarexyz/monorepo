@@ -104,11 +104,6 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         (index / self.items_per_blob) * self.items_per_blob
     }
 
-    /// The journal reports the encoded payload length without its varint prefix.
-    fn frame(offset: u64, len: u32) -> Range<u64> {
-        offset..offset + UInt(len).encode_size() as u64 + u64::from(len)
-    }
-
     /// See [Cache::init].
     async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         // Initialize journal
@@ -131,18 +126,19 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         debug!("initializing cache");
         let mut indices = BTreeMap::new();
         let mut intervals = RMap::new();
-        let mut insert = |index, offset, len| {
-            indices.insert(index, Self::frame(offset, len));
+        let mut insert = |index, frame| {
+            indices.insert(index, frame);
             intervals.insert(index);
         };
-        if let Some((_, offset, len, record)) = replay.next().await.transpose()? {
-            insert(record.index, offset, len);
+        if let Some(result) = replay.next_as::<Record<V>>(|cfg| cfg).await {
+            let (_, frame, _, record) = result?;
+            insert(record.index, frame);
         }
 
         // Subsequent frames only contribute their index and stored byte range.
         while let Some(result) = replay.next_as::<RecordIndex>(|_| &()).await {
-            let (_, offset, len, RecordIndex(index)) = result?;
-            insert(index, offset, len);
+            let (_, frame, _, RecordIndex(index)) = result?;
+            insert(index, frame);
         }
         debug!(items = indices.len(), "cache initialized");
         let journal = replay.finish()?;
@@ -266,11 +262,12 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         // Store item in journal
         let record = Record::new(index, value);
         let section = self.section(index);
-        let (offset, len);
-        (self.journal, offset, len) = self.journal.append(section, &record).await?;
+        let offset;
+        (self.journal, offset, _) = self.journal.append(section, &record).await?;
 
         // Store index
-        self.indices.insert(index, Self::frame(offset, len));
+        let end = self.journal.size(section)?;
+        self.indices.insert(index, offset..end);
 
         // Add index to intervals
         self.intervals.insert(index);
@@ -430,7 +427,9 @@ mod tests {
             for index in [3, 1, 130, 128, 129] {
                 cache = cache.put(index, ReplayValue(index as u8)).await.unwrap();
             }
-            drop(cache.sync().await.unwrap());
+            let cache = cache.sync().await.unwrap();
+            let frames = cache.0.indices.clone();
+            drop(cache);
 
             // Only the first record goes through the value decoder during recovery.
             decodes.store(0, Ordering::Relaxed);
@@ -439,6 +438,7 @@ mod tests {
                 .unwrap();
             assert_eq!(cache.first(), Some(1));
             assert_eq!(cache.missing_items(127, 2), [127]);
+            assert_eq!(cache.0.indices, frames);
             assert_eq!(decodes.load(Ordering::Relaxed), 1);
 
             // Prune within a section and read through the recovered frame offsets.

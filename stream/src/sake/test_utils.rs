@@ -62,6 +62,7 @@ where
         own,
         listener,
         admit(accepted, listed, L::pairs),
+        0,
         |_| {},
     )
     .0
@@ -86,7 +87,7 @@ where
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
 {
-    run(dialer, peer, dialed, own, listener, pairs, |_| {})
+    run(dialer, peer, dialed, own, listener, pairs, 0, |_| {})
 }
 
 /// Runs [paired] with no own suite on either side and drops the own suites each side reports.
@@ -112,18 +113,21 @@ where
             None,
             listener,
             admit(accepted, Vec::new(), L::pairs),
+            0,
             |_| {},
         )
         .0,
     )
 }
 
-/// Runs [handshake] through a relay. The relay passes the bytes of the first frame the dialer
-/// sends to `rewrite`, which may change or resize them, and forwards every other frame unchanged:
+/// Runs [handshake] through a relay. The dialer sends three frames. The relay passes the bytes of
+/// the one at position `at` to `rewrite`, which may change or resize them, and forwards the others
+/// unchanged:
 ///
 /// ```text
-///   dialer --- prelude, Syn, Ack ---> relay --- rewritten prelude, Syn, Ack ---> listener
-///   dialer <------------------------- SynAck ----------------------------------- listener
+///   at             0        1    2
+///   dialer --- prelude ,  Syn ,  Ack ---> relay --- one rewritten ---> listener
+///   dialer <------------------------- SynAck ------------------------- listener
 /// ```
 pub(super) fn relayed<D, L>(
     dialer: D,
@@ -131,6 +135,7 @@ pub(super) fn relayed<D, L>(
     dialed: D::Suite,
     listener: L,
     accepted: Vec<L::Suite>,
+    at: usize,
     rewrite: impl FnOnce(&mut Vec<u8>) + Send + 'static,
 ) -> Outcome<L::Suite, D::Name>
 where
@@ -148,6 +153,7 @@ where
             None,
             listener,
             admit(accepted, Vec::new(), L::pairs),
+            at,
             rewrite,
         )
         .0,
@@ -176,6 +182,7 @@ where
         None,
         listener,
         admit(accepted, Vec::new(), L::pairs),
+        0,
         |_| {},
     );
     (unpaired(outcome), read)
@@ -201,7 +208,7 @@ impl<S: Stream> Stream for Counted<S> {
 /// Runs a handshake through the relay [relayed] describes, in which the bouncer of `listener`
 /// admits exactly `pairs`. Returns its outcome and the number of bytes the listener read from
 /// its stream.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn run<D, L>(
     dialer: D,
     peer: D::Name,
@@ -209,6 +216,7 @@ fn run<D, L>(
     own: Option<D::Suite>,
     listener: L,
     pairs: Vec<(L::Suite, Option<L::Suite>)>,
+    at: usize,
     rewrite: impl FnOnce(&mut Vec<u8>) + Send + 'static,
 ) -> (Paired<D::Suite, L::Suite, D::Name>, usize)
 where
@@ -227,16 +235,16 @@ where
             read: 0,
         };
 
-        // Forward the three frames the dialer sends, rewriting the first. The relay stops when
-        // either side fails and closes its end.
+        // Forward the three frames the dialer sends, rewriting one. The relay stops when either
+        // side fails and closes its end.
         let relay = context.child("relay").spawn(move |_| async move {
             const MAX_FRAME: u32 = 1 << 16;
             let mut rewrite = Some(rewrite);
-            for _ in 0..3 {
+            for position in 0..3 {
                 let Ok(frame) = recv_frame(&mut relay_stream, MAX_FRAME).await else {
                     return;
                 };
-                let frame = match rewrite.take() {
+                let frame = match rewrite.take_if(|_| position == at) {
                     Some(rewrite) => {
                         let mut bytes = frame.coalesce().as_ref().to_vec();
                         rewrite(&mut bytes);

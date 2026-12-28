@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer};
+#[cfg(test)]
+use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::{Admission, Upgrader};
 #[cfg(test)]
@@ -123,7 +125,12 @@ pub(super) fn test_upgrader<S: Signer>(
     max_handshake_age: Duration,
 ) -> SakeCups<S::PublicKey, ChaCha20Poly1305> {
     let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
-    SakeCups::new(Sake::new(identity, synchrony_bound, max_handshake_age))
+    SakeCups::new(Sake::new(
+        identity,
+        synchrony_bound,
+        max_handshake_age,
+        Sequential,
+    ))
 }
 
 #[cfg(test)]

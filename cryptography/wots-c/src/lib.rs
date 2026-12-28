@@ -5,7 +5,9 @@
 //!
 //! ```text
 //!   profile        chain bits    n     w    l    target sum   sig bytes   chained sig
-//!   ------------   ----------   --   ---   --   -----------   ---------   -----------
+//!   ------------   ----------   --  ----   --   -----------   ---------   -----------
+//!   W2048                 128   16  2048   11        13,300         192           208
+//!   W1024                 128   16  1024   12         7,200         208           224
 //!   W512                  128   16   512   14         4,900         240           256
 //!   W256                  128   16   256   16         2,585         272           288
 //!   W256Balanced          128   16   256   16         2,040         272           288
@@ -126,10 +128,11 @@ commonware_macros::stability_scope!(ALPHA {
     pub use scheme::{
         BatchItem, Blake3, ChainSigner, ChainVerifier, ChainedSignature, Error, HashFamily, LABEL_LEN, Label,
         Parameters, PreparedKey, PublicKey, SEED_LEN, Sha3, Sha256, Signature, Variant, W16, W256,
-        W256_192, W256_256, W256Balanced, W512, WotsC, WotsCBlake3_192, WotsCBlake3_256,
-        WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W256Balanced, WotsCBlake3W512, WotsCSha3_192,
-        WotsCSha3_256, WotsCSha3W16, WotsCSha3W256, WotsCSha3W256Balanced, WotsCSha3W512,
+        W256_192, W256_256, W256Balanced, W512, W1024, W2048, WotsC, WotsCBlake3_192,
+        WotsCBlake3_256, WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W256Balanced, WotsCBlake3W512,
+        WotsCBlake3W1024, WotsCBlake3W2048, WotsCSha3_192, WotsCSha3_256, WotsCSha3W16,
+        WotsCSha3W256, WotsCSha3W256Balanced, WotsCSha3W512, WotsCSha3W1024, WotsCSha3W2048,
         WotsCSha256_192, WotsCSha256_256, WotsCSha256W16, WotsCSha256W256, WotsCSha256W256Balanced,
-        WotsCSha256W512, verify_batch,
+        WotsCSha256W512, WotsCSha256W1024, WotsCSha256W2048, verify_batch,
     };
 });

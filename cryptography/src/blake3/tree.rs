@@ -129,6 +129,10 @@ pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
 
 /// BLAKE3 subtree operations. Each subtree starts at a whole chunk.
 pub trait Backend: Hasher<Digest = Digest> {
+    /// Most chunks of a fragmented subtree worth copying into one buffer for a single
+    /// [Backend::hash_subtree] call. Larger fragmented subtrees are split in two.
+    const MAX_GATHER_CHUNKS: NonZeroUsize;
+
     /// Start at the absolute byte offset of the first chunk in the message.
     fn start(offset: u64) -> Self;
 
@@ -173,17 +177,15 @@ impl Input<'_> {
             return H::hash_subtree(input, offset as u64);
         }
 
-        // Split only where a part boundary cuts the tree. Two vectors of
-        // sixteen chunks fill the widest kernel.
-        const GROUP: usize = 32 * CHUNK_LEN;
-        if len > GROUP {
+        // Split only where a part boundary cuts the tree.
+        if len.div_ceil(CHUNK_LEN) > H::MAX_GATHER_CHUNKS.get() {
             let left = left_len(len);
             let l = self.subtree::<H>(offset, left, scratch);
             let r = self.subtree::<H>(offset + left, len - left, scratch);
             return H::merge(&l, &r, false);
         }
 
-        // Gather one split group so even a short prefix can share the SIMD pass.
+        // Gather the subtree so even a short prefix can share the backend's pass.
         scratch.clear();
         scratch.reserve(len);
         scratch.extend_from_slice(part);
@@ -300,6 +302,87 @@ pub fn hash_across<H: Backend>(parts: &[&[u8]], strategy: &impl Strategy) -> Dig
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blake3::Blake3;
+    use commonware_parallel::Sequential;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Input length of each [Backend::hash_subtree] call to a [Probe].
+        static SUBTREES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Hashes like [Blake3] with its own gather limit.
+    #[derive(Default)]
+    struct Probe<const CHUNKS: usize>(Blake3);
+
+    impl<const CHUNKS: usize> Hasher for Probe<CHUNKS> {
+        type Digest = Digest;
+
+        fn hash(parts: &[&[u8]]) -> Digest {
+            Blake3::hash(parts)
+        }
+
+        fn hash_pair(left: &[&[u8]], right: &[&[u8]], _: &impl Strategy) -> (Digest, Digest) {
+            Blake3::hash_pair(left, right, &Sequential)
+        }
+
+        fn update(&mut self, bytes: &[u8]) -> &mut Self {
+            self.0.update(bytes);
+            self
+        }
+
+        fn finalize(self) -> (Self, Digest) {
+            let (hasher, digest) = self.0.finalize();
+            (Self(hasher), digest)
+        }
+    }
+
+    impl<const CHUNKS: usize> Backend for Probe<CHUNKS> {
+        const MAX_GATHER_CHUNKS: NonZeroUsize = NonZeroUsize::new(CHUNKS).unwrap();
+
+        fn start(offset: u64) -> Self {
+            Self(Blake3::start(offset))
+        }
+
+        fn finish(self) -> ChainingValue {
+            self.0.finish()
+        }
+
+        fn hash_subtree(input: &[u8], offset: u64) -> ChainingValue {
+            SUBTREES.with_borrow_mut(|subtrees| subtrees.push(input.len()));
+            Blake3::hash_subtree(input, offset)
+        }
+
+        fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue {
+            Blake3::merge(left, right, root)
+        }
+    }
+
+    /// The backend chooses how much of a fragmented subtree reaches it in one call.
+    #[test]
+    fn gathers_up_to_backend_limit() {
+        fn check<const CHUNKS: usize>(data: &[u8], parts: &[&[u8]], gathered: usize) {
+            let chunks = data.len() / CHUNK_LEN;
+            let input = Input { parts, base: 0 };
+            let nodes: Vec<_> = input.hash::<Probe<CHUNKS>>(0..chunks, data.len()).collect();
+            assert_eq!(nodes, [(chunks, Blake3::hash_subtree(data, 0))]);
+            assert_eq!(
+                SUBTREES.take(),
+                vec![gathered * CHUNK_LEN; chunks / gathered]
+            );
+        }
+
+        // No part holds a whole chunk, so every subtree must be gathered.
+        let data: Vec<_> = (0..64 * CHUNK_LEN).map(|i| (i % 251) as u8).collect();
+        let parts: Vec<_> = data.chunks(CHUNK_LEN - 1).collect();
+        check::<1>(&data, &parts, 1);
+        check::<3>(&data, &parts, 2);
+        check::<16>(&data, &parts, 16);
+        check::<64>(&data, &parts, 64);
+
+        // A contiguous subtree needs no copy and ignores the limit.
+        check::<1>(&data, &[&data], 64);
+    }
 
     #[test]
     fn mixed_batches_use_average_bytes_per_unit() {
