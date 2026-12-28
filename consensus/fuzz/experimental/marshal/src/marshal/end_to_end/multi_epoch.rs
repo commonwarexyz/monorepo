@@ -71,7 +71,10 @@ use super::{
     framing::{FramedInput, MarshalConfigExt, framed_input},
     hetero,
     input::{MAX_TWINS_ROUNDS, MarshalDisrupterExt},
-    invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
+    invariants::{
+        self, CertificationAgreementInvariant, FinalizationTap, HeaderMismatchInvariant,
+        HonestFinalizations, Liveness, Restart,
+    },
     modes,
     processed_tap::{ProcessedTap, TappedContext},
     runner::{
@@ -82,10 +85,10 @@ use super::{
     storage_io::{self, Faults, Restarted, Tasks},
     trace_oracle::{self, TraceProfile},
     twins::{
-        B, Ctx, PublicKeyOf, SchemeOf,
+        B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
         stack::{
-            DEQUE_SIZE, TwinsBlockBuilder, genesis_block, register_engine_networks, setup_network,
-            setup_network_links, spawn_acknowledger, stall_state,
+            DEQUE_SIZE, MarshalChoice, TwinsBlockBuilder, genesis_block, register_engine_networks,
+            setup_network, setup_network_links, spawn_acknowledger, stall_state,
         },
     },
 };
@@ -1120,6 +1123,13 @@ struct Cluster<P: Simplex> {
     anchors: Arc<Mutex<BTreeMap<Epoch, Sha256Digest>>>,
     /// The acknowledgement window of every honest marshal.
     max_pending_acks: NonZeroUsize,
+    /// The certification verdicts of every honest node.
+    certification_agreement: CertificationAgreementInvariant,
+    /// The header checks of each honest node, by participant index, shared by
+    /// its incarnations.
+    header_mismatch: Vec<HeaderMismatchInvariant<P, FaultyConfig>>,
+    /// The run's input, as the automaton checks print it.
+    probe_input: Arc<str>,
     nodes: Vec<NodeState<P>>,
 }
 
@@ -1295,6 +1305,16 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             mailbox.clone(),
             self.epocher.clone(),
         );
+        let observed = ObservedMarshal {
+            validator: idx,
+            probe_input: self.probe_input.clone(),
+            context: Arc::new(Mutex::new(context.child("automaton_invariants"))),
+            inner: deferred.clone(),
+            certification_agreement: self.certification_agreement.clone(),
+            header_mismatch: self.header_mismatch[idx].clone(),
+            verified: None,
+            refused_blocks: None,
+        };
         *node.mailbox.lock() = Some(mailbox.clone());
 
         let (mux, votes, vote_backup) = Muxer::builder(context.child("vote_mux"), vote.0, vote.1)
@@ -1330,6 +1350,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             genesis: self.genesis.digest(),
             mailbox,
             deferred,
+            observed,
             finalized: self.finalized.clone(),
             votes,
             certificates,
@@ -1381,6 +1402,8 @@ fn archive_config<C>(
 
 type NetworkSender<P> = commonware_p2p::simulated::Sender<PublicKeyOf<P>, deterministic::Context>;
 type Backup<P> = mpsc::Receiver<(u64, commonware_p2p::Message<PublicKeyOf<P>>)>;
+/// A node's Deferred wrapper.
+type NodeDeferred<P> = Deferred<deterministic::Context, SchemeOf<P>, App<P>, B<P>, FixedEpocher>;
 
 /// The epoch orchestrator of one incarnation of an honest node.
 struct Orchestrator<P: Simplex> {
@@ -1392,7 +1415,9 @@ struct Orchestrator<P: Simplex> {
     epocher: FixedEpocher,
     genesis: Sha256Digest,
     mailbox: Mailbox<SchemeOf<P>, Standard<B<P>>>,
-    deferred: Deferred<deterministic::Context, SchemeOf<P>, App<P>, B<P>, FixedEpocher>,
+    deferred: NodeDeferred<P>,
+    /// The automaton the engines run: `deferred` behind the automaton checks.
+    observed: ObservedMarshal<P, NodeDeferred<P>>,
     finalized: HonestFinalizations,
     votes: MuxHandle<NetworkSender<P>>,
     certificates: MuxHandle<NetworkSender<P>>,
@@ -1498,7 +1523,7 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                 blocker: self.oracle.control(self.participants[self.idx].clone()),
                 scheme,
                 elector: P::elector(self.term_length, self.optimistic_views),
-                automaton: self.deferred.clone(),
+                automaton: self.observed.clone(),
                 relay: self.deferred.clone(),
                 reporter,
                 partition,
@@ -1967,7 +1992,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             schemes: schemes.clone(),
             epocher: epocher.clone(),
             genesis: genesis.clone(),
-            block_contexts,
+            block_contexts: block_contexts.clone(),
             log: FinalizedLog::default(),
             finalized: HonestFinalizations::default(),
             stack: stack.clone(),
@@ -1976,6 +2001,24 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             cluster_epoch: Arc::new(AtomicU64::new(0)),
             anchors: Arc::default(),
             max_pending_acks: sizes::max_pending_acks(MAX_PENDING_ACKS),
+            certification_agreement: CertificationAgreementInvariant::new(
+                stack.clone(),
+                MarshalChoice::Deferred,
+                base.term_length,
+            ),
+            header_mismatch: (0..participants.len())
+                .map(|_| {
+                    HeaderMismatchInvariant::new(
+                        base.application,
+                        faulty_config,
+                        rejects,
+                        block_contexts.clone(),
+                        MarshalChoice::Deferred,
+                        stack.clone(),
+                    )
+                })
+                .collect(),
+            probe_input: format!("{input:?}").into(),
             nodes: (0..participants.len()).map(|_| NodeState::new()).collect(),
         };
 

@@ -34,11 +34,11 @@ use super::{
     },
     finalized_log::FinalizedLog,
     input::NotarizationBlockSplitScenarioInput,
-    invariants,
+    invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant},
     runner::{highest_delivered, wait_for_targets},
     trace_oracle::{self, TraceProfile},
     twins::{
-        B, Ctx, PublicKeyOf, SchemeOf,
+        B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
         stack::{
             DEFAULT_MAX_PENDING_ACKS, DeferredMarshal, MarshalChoice, TwinsBlockBuilder,
             TwinsMarshal, genesis_block, register_engine_networks, setup_network,
@@ -459,6 +459,7 @@ pub fn run_scenario<P: Simplex>(
     };
     let executor = deterministic::Runner::new(cfg);
     let fault_bytes = input.raw_bytes.clone();
+    let probe_input: std::sync::Arc<str> = format!("{input:?}").into();
 
     trace_oracle::start(trace_profile, executor, |mut context| async move {
         let (participants, schemes) = P::setup(
@@ -508,6 +509,13 @@ pub fn run_scenario<P: Simplex>(
 
         let mut apps: Vec<(usize, &'static str, Application<B<P>>)> = Vec::new();
         let finalized = invariants::HonestFinalizations::default();
+        // The certification verdicts of the correct nodes. The byzantine role
+        // runs a correct engine, whose verdicts are checked apart.
+        let certification_agreement = CertificationAgreementInvariant::new(
+            "marshal-scenario".into(),
+            MarshalChoice::Deferred,
+            TermLength::ONE,
+        );
         // Every marshal records its finalized-store writes here.
         let log = FinalizedLog::default();
         for (idx, validator) in participants.iter().enumerate() {
@@ -607,6 +615,36 @@ pub fn run_scenario<P: Simplex>(
                 marshal_node.mailbox.clone(),
             );
             marshal_node.start(application);
+            let observed = ObservedMarshal {
+                validator: idx,
+                probe_input: probe_input.clone(),
+                context: std::sync::Arc::new(commonware_utils::sync::Mutex::new(
+                    validator_ctx.child("automaton_invariants"),
+                )),
+                inner: builder.clone(),
+                certification_agreement: if role.is_correct() {
+                    certification_agreement.clone()
+                } else {
+                    CertificationAgreementInvariant::new(
+                        "marshal-scenario".into(),
+                        MarshalChoice::Deferred,
+                        TermLength::ONE,
+                    )
+                },
+                header_mismatch:
+                    HeaderMismatchInvariant::<P, FaultyConfig>::new(
+                        ApplicationChoice::AlwaysAccept,
+                        faulty_config,
+                        <AlwaysAcceptBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<
+                            P,
+                        >>::rejects,
+                        block_contexts.clone(),
+                        MarshalChoice::Deferred,
+                        "marshal-scenario".into(),
+                    ),
+                verified: None,
+                refused_blocks: None,
+            };
 
             // Only a correct node's engine reports honest finalizations.
             let reporter = invariants::FinalizationTap::new(
@@ -626,7 +664,7 @@ pub fn run_scenario<P: Simplex>(
                     TermLength::ONE,
                     commonware_consensus_fuzz_core::PINNED_OPTIMISTIC_VIEWS,
                 ),
-                builder.clone(),
+                observed,
                 builder,
                 reporter,
                 genesis_commitment,

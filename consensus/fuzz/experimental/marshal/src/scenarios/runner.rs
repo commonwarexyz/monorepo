@@ -21,18 +21,18 @@ use super::{
 };
 use crate::marshal::end_to_end::{
     app::{
-        AlwaysAcceptBlockBuilderApp, BlockContextRegistry, DeliveryReporter, NodeRole,
-        ProgressHandle,
+        AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
+        FaultyConfig, NodeRole, ProgressHandle,
     },
     finalized_log::FinalizedLog,
-    invariants,
+    invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant},
     trace_oracle::{self, TraceProfile},
     twins::{
-        B, Ctx, PublicKeyOf, SchemeOf,
+        B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
         stack::{
-            DEFAULT_MAX_PENDING_ACKS, DeferredMarshal, InlineMarshal, MarshalChoice, TwinsMarshal,
-            genesis_block, register_engine_networks, setup_network, setup_validator, stall_state,
-            start_engine_with_floor,
+            DEFAULT_MAX_PENDING_ACKS, DeferredMarshal, InlineMarshal, MarshalChoice,
+            TwinsBlockBuilder, TwinsMarshal, genesis_block, register_engine_networks,
+            setup_network, setup_validator, stall_state, start_engine_with_floor,
         },
     },
 };
@@ -50,7 +50,7 @@ use commonware_consensus::{
         },
         types::Artifact,
     },
-    types::View,
+    types::{TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
     NetworkChannels, VIEWS_PER_SECTION,
@@ -376,6 +376,11 @@ where
 
         // Every engine below is an honest node's: the adversary runs none.
         let finalized = invariants::HonestFinalizations::default();
+        let certification_agreement =
+            CertificationAgreementInvariant::new(stack_label.clone(), marshal, TermLength::ONE);
+        // Every honest application accepts every block.
+        let accepting = FaultyConfig::new(&mut FuzzRng::new(Vec::new()), 0, TermLength::ONE);
+        let probe_input: Arc<str> = format!("{input:?}").into();
         for (idx, validator) in participants.iter().enumerate() {
             let channels = engine_channels[idx].take().expect("engine channels");
             if byzantine && idx == Node::A.idx() {
@@ -417,6 +422,25 @@ where
             let (vote, certificate, resolver) = channels;
             let validator_ctx = context.child("validator").with_attribute("index", idx);
             let partition = format!("scenario-{idx}");
+            let observed = ObservedMarshal {
+                validator: idx,
+                probe_input: probe_input.clone(),
+                context: Arc::new(commonware_utils::sync::Mutex::new(
+                    validator_ctx.child("automaton_invariants"),
+                )),
+                inner: node.builder.clone(),
+                certification_agreement: certification_agreement.clone(),
+                header_mismatch: HeaderMismatchInvariant::<P, FaultyConfig>::new(
+                    ApplicationChoice::AlwaysAccept,
+                    accepting,
+                    <App<P> as TwinsBlockBuilder<P>>::rejects,
+                    block_contexts.clone(),
+                    marshal,
+                    stack_label.clone(),
+                ),
+                verified: None,
+                refused_blocks: None,
+            };
             if byzantine {
                 start_engine_with_floor::<P, _, _, _>(
                     validator_ctx,
@@ -424,7 +448,7 @@ where
                     validator.clone(),
                     schemes[idx].clone(),
                     ByzantineLeaderAtView { attack_view },
-                    node.builder.clone(),
+                    observed,
                     node.builder.clone(),
                     invariants::FinalizationTap::new(node.builder.clone(), finalized.clone()),
                     floor.clone(),
@@ -441,7 +465,7 @@ where
                     validator.clone(),
                     schemes[idx].clone(),
                     RoundRobin::<Sha256>::default(),
-                    node.builder.clone(),
+                    observed,
                     node.builder.clone(),
                     invariants::FinalizationTap::new(node.builder.clone(), finalized.clone()),
                     floor.clone(),
