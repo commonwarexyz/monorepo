@@ -1820,6 +1820,14 @@ where
             reschedule().await;
             if let Some(faults) = faults.as_mut() {
                 let journal = storage_io::standard_journal(idx);
+                #[cfg(test)]
+                storage_io::seams::pad_journal::<P::Scheme, Sha256Digest>(
+                    faults,
+                    &context,
+                    &schemes[idx],
+                    &journal,
+                )
+                .await;
                 faults
                     .flip(&context, async |partition, read| {
                         if partition != journal {
@@ -3396,6 +3404,14 @@ where
             reschedule().await;
             if let Some(faults) = faults.as_mut() {
                 let journal = storage_io::coding_journal(&participants[idx]);
+                #[cfg(test)]
+                storage_io::seams::pad_journal::<SchemeOf<P>, CommitmentOf<P>>(
+                    faults,
+                    &context,
+                    &schemes[idx],
+                    &journal,
+                )
+                .await;
                 faults
                     .flip(&context, async |partition, read| {
                         if partition != journal {
@@ -5165,23 +5181,31 @@ mod tests {
         storage_run(0, input, crash, super::storage_io::seams::plans()[1]);
     }
 
+    /// A bit flip run of the stack `stack` whose flip draws from the victim's
+    /// voter journals, one section of which the seam makes longer than a
+    /// page, crashed at the latest lead-in, and the delivery logs of its
+    /// honest nodes.
+    fn journal_flip_run(stack: usize) -> Vec<(usize, Vec<Height>)> {
+        let (input, _) = storage_case();
+        let crash = crash(
+            crash::MAX_START,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipJournal);
+        storage_run(stack, input, crash, super::storage_io::seams::plans()[2])
+    }
+
     /// A bit flip run of the standard and the coding stack whose flip draws
-    /// from the victim's voter journals, crashed at the latest lead-in, passes
-    /// and repeats.
+    /// from the victim's voter journals passes and repeats.
     #[test]
     fn storage_io_journal_flip_runs_pass_and_repeat() {
-        let run = |stack| {
-            let (input, _) = storage_case();
-            let crash = crash(
-                crash::MAX_START,
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            );
-            super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipJournal);
-            storage_run(stack, input, crash, super::storage_io::seams::plans()[2])
-        };
         for stack in [0, 2] {
-            assert_eq!(run(stack), run(stack), "stack={stack}");
+            assert_eq!(
+                journal_flip_run(stack),
+                journal_flip_run(stack),
+                "stack={stack}"
+            );
         }
     }
 
@@ -5197,6 +5221,16 @@ mod tests {
                 Duration::from_secs(1),
             )
         }
+    }
+
+    /// The control of the flip check on the sections the flip did not
+    /// change: when the read before a flip in the voter journal holds a record
+    /// of such a section that the replay after it lacks, the run fails.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: flip diverged")]
+    fn storage_io_rejects_a_lost_record_of_an_unflipped_journal_section() {
+        super::storage_io::seams::plant(super::storage_io::seams::Plant::FlipLosesUnflippedRecord);
+        journal_flip_run(0);
     }
 
     /// A faulty restart whose victim passes its setup, replays the deliveries

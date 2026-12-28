@@ -2209,9 +2209,24 @@ impl StorageFaults {
             self.spent = true;
             let journal = format!("{}-simplex", controller.prefix());
             let scheme = node.scheme().clone();
+            let partitions = self.partitions.as_slice();
+            #[cfg(test)]
+            let voter_journal = seams::restricted_flip(controller.prefix());
+            #[cfg(test)]
+            let partitions = match &voter_journal {
+                Some(voter_journal) => {
+                    seams::pad_journal::<M::Payload>(context, &scheme, voter_journal).await;
+                    let journal = partitions
+                        .iter()
+                        .find(|partition| partition.name == *voter_journal)
+                        .expect("the stack lists the victim's voter journal");
+                    std::slice::from_ref(journal)
+                }
+                None => partitions,
+            };
             self.flipped = flip_judged(
                 context,
-                &self.partitions,
+                partitions,
                 &journal,
                 &controller,
                 self.plan.bit,
@@ -2370,8 +2385,11 @@ fn note(line: String) {
 #[cfg(test)]
 pub(crate) mod seams {
     use super::{
-        Flip, PAGE_SIZE, Partition, StorageIoPlan, WriteOptions, deterministic, physical_page_size,
+        Artifact, DigestTrait, Flip, PAGE_SIZE, Partition, Scheme, StorageIoPlan, WriteOptions,
+        deterministic, open_journal, physical_page_size,
     };
+    use commonware_consensus::types::{Epoch, Round, View};
+    use commonware_runtime::Supervisor as _;
     use std::cell::{Cell, RefCell};
 
     /// A fault planted into the next run on this thread.
@@ -2420,6 +2438,7 @@ pub(crate) mod seams {
         static LAST: RefCell<Option<Summary>> = const { RefCell::new(None) };
         static CONFINED: RefCell<Option<String>> = const { RefCell::new(None) };
         static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
+        static JOURNAL_FLIP: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Plants `plant` into the next run on this thread; the guard restores
@@ -2482,6 +2501,78 @@ pub(crate) mod seams {
         fn drop(&mut self) {
             CONFINED.set(self.previous.take());
         }
+    }
+
+    /// Restricts the flip of the bit flip plans of the runs on this thread to
+    /// the victim's voter journal, which [`pad_journal`] first extends by a
+    /// section of more than one page, until the returned guard drops
+    /// ([`restricted_flip`]).
+    #[must_use = "the restriction lasts until the guard drops"]
+    pub(crate) fn flip_journal() -> JournalFlip {
+        JournalFlip {
+            previous: JOURNAL_FLIP.replace(true),
+        }
+    }
+
+    /// The guard of [`flip_journal`].
+    pub(crate) struct JournalFlip {
+        previous: bool,
+    }
+
+    impl Drop for JournalFlip {
+        fn drop(&mut self) {
+            JOURNAL_FLIP.set(self.previous);
+        }
+    }
+
+    /// The voter journal of the victim whose partitions carry `prefix`, named
+    /// as the engine names it, when [`flip_journal`] restricts the flip to it.
+    pub(super) fn restricted_flip(prefix: &str) -> Option<String> {
+        JOURNAL_FLIP.get().then(|| format!("{prefix}-simplex"))
+    }
+
+    /// The certification records [`pad_journal`] appends: a few bytes each,
+    /// together more than two pages.
+    const PADDED_RECORDS: u64 = 512;
+
+    /// Appends one section of [`PADDED_RECORDS`] certification records after
+    /// every section of the voter journal in `partition`, opened as the engine
+    /// opens it for payloads of type `D` and certificates of `scheme`, and
+    /// syncs it. A flip in the journal then finds a blob of more than one page
+    /// however little the run wrote. Call it once every task that owned the
+    /// journal was aborted, before the flip reads the journal.
+    pub(super) async fn pad_journal<D: DigestTrait>(
+        context: &deterministic::Context,
+        scheme: &Scheme,
+        partition: &str,
+    ) {
+        let writer = context.child("pad_journal");
+        let mut recovery = open_journal::<D>(&writer, scheme, partition)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("unable to open the voter journal {partition}: {error:?}")
+            });
+        while let Some(item) = recovery.next().await {
+            item.unwrap_or_else(|error| {
+                panic!("unable to replay the voter journal {partition}: {error:?}")
+            });
+        }
+        let mut journal = recovery
+            .finish()
+            .unwrap_or_else(|error| panic!("unable to recover {partition}: {error:?}"));
+        let section = journal.newest_section().map_or(0, |newest| newest + 1);
+        for view in 0..PADDED_RECORDS {
+            let round = Round::new(Epoch::zero(), View::new(view));
+            journal = journal
+                .append(section, &Artifact::Certification(round, true))
+                .await
+                .unwrap_or_else(|error| panic!("unable to append to {partition}: {error:?}"))
+                .0;
+        }
+        journal
+            .sync_all()
+            .await
+            .unwrap_or_else(|error| panic!("unable to sync {partition}: {error:?}"));
     }
 
     /// Whether `partition` lies inside the confinement of [`confine`].
