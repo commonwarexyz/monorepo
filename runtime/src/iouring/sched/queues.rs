@@ -189,6 +189,7 @@ impl Global {
         // queue since the check above, so the share never exceeds what is left.
         let len = queue.runnables.len();
         let share = if queue.pair > 0 {
+            queue.pair -= 1;
             1
         } else {
             (len / workers() + 1).min(len)
@@ -200,7 +201,6 @@ impl Global {
         // The room read here only grows before the pushes below.
         let admitted = ready.room().min(HALF.saturating_sub(ready.len()));
         let count = share.min(admitted + 1);
-        queue.pair = queue.pair.saturating_sub(count);
 
         // The rest join the tail of the run queue, behind the work already
         // there, published with one tail store before the length below, so a
