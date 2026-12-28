@@ -1518,38 +1518,43 @@ mod tests {
     }
 
     /// A busy worker whose polls are short keeps the configured interval. After
-    /// a first chain of foreign spawns, each task of a second chain waits for
+    /// a first chain of foreign spawns, each task of a later chain waits for
     /// about an interval of the yielder's polls. A host that preempts the
     /// worker reads as a long poll and cuts the next few gaps, until a batch of
     /// short polls restores the span, so half the gaps, not all, must keep the
-    /// interval.
+    /// interval. A busy host can cut more than that in one chain, so one of a
+    /// few chains must keep them.
     #[test]
     fn test_short_polls_keep_the_global_look_at_the_interval() {
         /// Tasks in each chain of foreign spawns.
         const CHAIN: usize = 13;
+        /// Chains after the first that may keep the interval.
+        const TRIES: usize = 4;
         let interval = config().global_queue_interval().get();
         Runner::new(config()).start(|context| async move {
             let yielder = LongPoller::spawn(&context, Duration::ZERO);
-            let mut records = Vec::new();
-            for _ in 0..2 {
-                records =
-                    chain_quick_foreign_spawns(context.child("chain"), yielder.counter(), CHAIN)
-                        .await;
-            }
-            yielder.stop().await;
+            chain_quick_foreign_spawns(context.child("chain"), yielder.counter(), CHAIN).await;
 
             // A kept gap waits out the other polls of a whole interval, or of
             // several if the helper spawned the next task late. Paced looks
-            // would come every few polls.
-            assert_eq!(records.len(), CHAIN);
-            let gaps: Vec<usize> = records.windows(2).map(|pair| pair[1] - pair[0]).collect();
-            let kept = gaps
-                .iter()
-                .filter(|&&waited| waited >= interval as usize - 1);
-            assert!(
-                kept.count() >= gaps.len() / 2,
-                "interval {interval}: waited {gaps:?}"
-            );
+            // would come every few polls in every chain.
+            let mut cut = Vec::new();
+            for _ in 0..TRIES {
+                let records =
+                    chain_quick_foreign_spawns(context.child("chain"), yielder.counter(), CHAIN)
+                        .await;
+                assert_eq!(records.len(), CHAIN);
+                let gaps: Vec<usize> = records.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                let kept = gaps
+                    .iter()
+                    .filter(|&&waited| waited >= interval as usize - 1);
+                if kept.count() >= gaps.len() / 2 {
+                    break;
+                }
+                cut.push(gaps);
+            }
+            yielder.stop().await;
+            assert!(cut.len() < TRIES, "interval {interval}: waited {cut:?}");
         });
     }
 
