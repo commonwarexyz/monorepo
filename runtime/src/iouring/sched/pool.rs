@@ -144,9 +144,12 @@
 //! until a search or last look takes it or the owner polls it. A task woken by
 //! a poll on that worker is also marked, and its push kicks a parked worker
 //! even if it queues just that runnable. The wakee can then run while the
-//! waking poll continues. A self-wake requeue, a wake queued outside a poll, or
-//! one from a poll whose future has returned ready uses the ordinary [`KICK`]
-//! threshold and stays with its owner while alone.
+//! waking poll continues. A thief first leaves such a lone runnable to its
+//! owner for about a microsecond, unless one recently outlasted that time, so
+//! tasks that wake each other and return at once stay on their worker (see
+//! [`Patience`](super::queues::Patience)). A self-wake requeue, a wake queued
+//! outside a poll, or one from a poll whose future has returned ready uses the
+//! ordinary [`KICK`] threshold and stays with its owner while alone.
 //!
 //! [`super::queue`] describes the claim and copy, and [`super::idle`]
 //! describes the search cap and how a backlog wakes a worker.

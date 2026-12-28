@@ -408,6 +408,18 @@ impl<T> Queue<T> {
         gap == 0 && claim_count(available, word) > 0
     }
 
+    /// The head and tail words of a snapshot that shows no claim and a lone
+    /// marked value, or `None`. Every pop and push moves a position, so a later
+    /// snapshot returns the same words only while that value stays queued.
+    pub fn lone_marked(&self) -> Option<(u64, u64)> {
+        // As in `Self::is_stealable`, the head first.
+        let head = self.0.head.load(Ordering::Acquire);
+        let word = self.0.tail.load(Ordering::Acquire);
+        let (real, gap) = unpack(head);
+        let lone = gap == 0 && (word as u32).wrapping_sub(real as u32) == 1;
+        (lone && word & MARKED != 0).then_some((head, word))
+    }
+
     /// Move half the unclaimed backlog, rounded down, into `into`, returning
     /// how many values moved. A lone value is claimed only if it was pushed
     /// marked.

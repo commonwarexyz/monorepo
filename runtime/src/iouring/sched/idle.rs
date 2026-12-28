@@ -173,7 +173,7 @@
 //! soft. Workers that check at once can all pass it, and wakes reserve counts
 //! without this cap, so the search count can exceed half the worker count.
 
-use super::queues::{Queues, Ready};
+use super::queues::{Patience, Queues, Ready};
 use crate::iouring::engine::park::Unparker;
 use std::{mem, thread, time::Duration};
 
@@ -529,6 +529,9 @@ pub struct Searcher<'a> {
     look: bool,
     /// State of the xorshift generator that picks where each search starts.
     rng: u32,
+    /// Whether this worker's searches leave lone runnables to their owners
+    /// first.
+    patience: Patience,
 }
 
 impl<'a> Searcher<'a> {
@@ -547,6 +550,7 @@ impl<'a> Searcher<'a> {
             look: false,
             // Zero is the generator's fixed point.
             rng: index + 1,
+            patience: Patience::default(),
         }
     }
 
@@ -576,7 +580,9 @@ impl<'a> Searcher<'a> {
         // Scan the other run queues from `start` and steal from the first
         // backlog found.
         let start = self.rng as usize % workers;
-        let stole = self.queues.steal(self.index, start, ready);
+        let stole = self
+            .queues
+            .steal(self.index, start, &mut self.patience, ready);
         self.look |= stole;
         stole
     }

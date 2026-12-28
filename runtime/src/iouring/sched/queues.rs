@@ -23,7 +23,11 @@ use super::{
     task::Runnable,
 };
 use crossbeam_utils::CachePadded;
-use std::{collections::VecDeque, mem};
+use std::{
+    collections::VecDeque,
+    hint, mem,
+    time::{Duration, Instant},
+};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -39,6 +43,15 @@ cfg_if::cfg_if! {
 
 /// Half a run queue: what an overflow keeps and what a take may fill one to.
 pub const HALF: usize = CAPACITY / 2;
+
+/// Time a thief leaves a lone marked runnable to its owner before it takes it.
+/// Longer than the rest of a poll that only wakes a task and returns, and short
+/// next to the cost of waking a parked worker.
+const GRACE: Duration = Duration::from_micros(1);
+
+/// Lone marked runnables a thief then takes at once after one outlasted its
+/// grace, so workers whose polls go on after a wake rarely pay for it.
+const EAGER: u32 = 64;
 
 /// A pool worker's run queue as the pool holds it: the shared end that the
 /// other workers steal through. The worker takes its [`queue::Owner`] when it
@@ -228,6 +241,51 @@ impl Global {
     }
 }
 
+/// One thief's record of whether owners soon poll the lone runnables they
+/// queue.
+///
+/// Two tasks that wake each other and return at once would otherwise move to a
+/// spinning thief on every wake, though their owner polls the wakee within a
+/// fraction of the time the move takes. The thief therefore gives a lone marked
+/// runnable [`GRACE`] before it takes it. A runnable still queued after that
+/// belongs to a busy owner, and the next [`EAGER`] ones are taken at once.
+#[derive(Default)]
+pub struct Patience {
+    /// Lone marked runnables left to take without a grace.
+    eager: u32,
+}
+
+impl Patience {
+    /// Whether to leave `queue` to its owner, which polled or replaced its lone
+    /// marked runnable during `grace`. Any other backlog gets no grace.
+    #[inline]
+    fn leaves(&mut self, queue: &LocalQueue, grace: impl FnOnce()) -> bool {
+        let Some(seen) = queue.lone_marked() else {
+            return false;
+        };
+        if self.eager > 0 {
+            self.eager -= 1;
+            return false;
+        }
+
+        grace();
+        if queue.lone_marked() != Some(seen) {
+            return true;
+        }
+        self.eager = EAGER;
+        false
+    }
+}
+
+/// Spin for [`GRACE`]. The queue is not read meanwhile, so its cache lines
+/// stay with the owner.
+fn grace() {
+    let start = Instant::now();
+    while start.elapsed() < GRACE {
+        hint::spin_loop();
+    }
+}
+
 /// The global queue and the shared end of every pool worker's run queue.
 pub struct Queues {
     /// The global queue and the mirror of its length.
@@ -276,14 +334,29 @@ impl Queues {
     /// `index`'s empty run queue, with `start` inside the pool. A pending claim
     /// can leave insufficient room even in an empty destination.
     ///
-    /// A lone runnable is taken only if its push marked it.
+    /// A lone runnable is taken only if its push marked it, and `patience`, the
+    /// caller's own, may leave it to its owner first. The caller's search count
+    /// covers it meanwhile, and its last look sees a runnable left queued.
     #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
+    pub fn steal(
+        &self,
+        index: u32,
+        start: usize,
+        patience: &mut Patience,
+        ready: &mut Ready,
+    ) -> bool {
         let workers = self.locals.len();
         (0..workers)
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize)
-            .any(|victim| self.locals[victim].steal_into(ready) > 0)
+            .any(|victim| {
+                let queue = &self.locals[victim];
+
+                // Loom models no time, and a grace only delays the claim or
+                // leaves it to the next look.
+                let leave = cfg!(not(feature = "loom")) && patience.leaves(queue, grace);
+                !leave && queue.steal_into(ready) > 0
+            })
     }
 
     /// Whether the global queue's mirror is nonzero, or any run queue holds an
@@ -310,6 +383,7 @@ impl Queues {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::iouring::sched::{pool::tests::task, tasks::Tasks};
 
     impl Global {
         /// Take the oldest runnable.
@@ -327,6 +401,50 @@ pub mod tests {
         /// Whether the queue has closed.
         pub fn is_closed(&self) -> bool {
             !self.lock().open
+        }
+    }
+
+    /// A thief leaves a lone marked runnable whose owner replaces it during the
+    /// grace. One that outlasts it is taken, and so are the next [`EAGER`]
+    /// without a grace, after which the thief waits again.
+    #[test]
+    fn test_patience_follows_the_owner() {
+        let set = Tasks::new(1);
+        let queue = LocalQueue::shared();
+        let mut owner = queue.owner();
+        let mut patience = Patience::default();
+        let mut tasks = Vec::new();
+        let mut push = |owner: &mut Ready| {
+            let (task, runnable) = task(&set);
+            tasks.push(task);
+            assert!(matches!(
+                owner.push_marked(runnable),
+                queue::Push::Pushed(1)
+            ));
+        };
+
+        // An empty queue gets no grace.
+        assert!(!patience.leaves(&queue, || panic!("nothing is queued")));
+
+        // The owner polls each runnable and wakes another meanwhile.
+        push(&mut owner);
+        for _ in 0..2 {
+            assert!(patience.leaves(&queue, || {
+                owner.pop().unwrap().discard();
+                push(&mut owner);
+            }));
+        }
+
+        // A busy owner leaves its runnable queued.
+        let mut waits = 0;
+        for _ in 0..EAGER + 2 {
+            assert!(!patience.leaves(&queue, || waits += 1));
+        }
+        assert_eq!(waits, 2);
+
+        owner.discard();
+        for task in tasks {
+            task.clear();
         }
     }
 }
