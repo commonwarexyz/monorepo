@@ -132,11 +132,12 @@
 //! A push that leaves two or more queued runnables offers them to a parked
 //! worker unless an existing search count covers finding or handing on that
 //! work. A wake from inside a task or root poll marks the runnable and offers
-//! it even while alone, so it can run while the waking poll continues. A task
-//! whose future has returned only sends its result, so the wake of its joiner
-//! does neither, and the worker usually polls the joiner next. A lone spawn is
-//! marked for peers already looking for work. A count can belong to a searching
-//! worker or to a wake that has reserved it but has yet to claim a worker.
+//! it even while alone, so it can run while the waking poll continues. Once a
+//! spawned future has returned ready, no later wake of its poll does either,
+//! such as those its final destruction makes and that of its joiner, which the
+//! worker usually polls next. A lone spawn is marked for peers already looking
+//! for work. A count can belong to a searching worker or to a wake that has
+//! reserved it but has yet to claim a worker.
 //!
 //! ```text
 //! ordinary spawn:
@@ -1144,8 +1145,9 @@ impl crate::Spawner for Context {
         let future = f(self);
 
         // The execution wrapper takes over cleanup once the factory returns.
-        // The user's future is wrapped inside it, so the wake that its result
-        // sends to a joiner comes after the future has recorded its end.
+        // The user's future is wrapped inside it, so the wakes that its
+        // destruction makes and the one its result sends to a joiner come after
+        // the future has recorded its end.
         let (future, handle) = Handle::init(
             Finishing::new(future),
             guard.disarm(),

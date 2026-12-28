@@ -163,9 +163,9 @@ cfg_if::cfg_if! {
 /// task, so its spawns and wakes are classified as well. Starting a record
 /// forgets earlier spawns without touching the run queue.
 ///
-/// A spawned task's future sets [`FINISHED`] as it returns ready, through
-/// [`Finishing`]. What is left of that poll completes the task, so placement
-/// treats its later wakes as wakes from outside a poll.
+/// A spawned future sets [`FINISHED`] as it returns ready, through
+/// [`Finishing`]. Placement treats every later wake of that poll as a wake from
+/// outside a poll.
 ///
 /// The record covers the future's poll, destructors that run inside it, and
 /// destruction of a panic payload caught at the poll boundary. [`Restore`]
@@ -198,8 +198,8 @@ const SELF_WAKE: u8 = 1 << 0;
 const ROOT_POLL: u8 = 1 << 1;
 /// The poll has spawned a task.
 const SPAWNED: u8 = 1 << 2;
-/// The spawned future returned ready in this poll, which now only completes
-/// the task.
+/// The spawned future returned ready in this poll. What is left destroys that
+/// future and completes the task.
 const FINISHED: u8 = 1 << 3;
 
 /// Which spawn of the poll running on a pool worker's thread a delivery is.
@@ -246,15 +246,22 @@ impl Polling {
         })
     }
 
+    /// Whether the record is that of a task or root poll, rather than the empty
+    /// one a thread has outside any poll.
+    #[inline]
+    const fn is_poll(&self) -> bool {
+        self.flags.get() & ROOT_POLL != 0 || !self.task.get().is_null()
+    }
+
     /// Which spawn of the current poll this one is, recording that the poll
     /// has spawned.
     pub fn on_spawn() -> Spawn {
         POLLING
             .try_with(|polling| {
-                let flags = polling.flags.get();
-                if flags & ROOT_POLL == 0 && polling.task.get().is_null() {
+                if !polling.is_poll() {
                     return Spawn::Outside;
                 }
+                let flags = polling.flags.get();
                 polling.flags.set(flags | SPAWNED);
                 if flags & SPAWNED == 0 {
                     Spawn::First
@@ -270,17 +277,20 @@ impl Polling {
     #[inline]
     pub fn on_wake() -> bool {
         POLLING
-            .try_with(|polling| {
-                let flags = polling.flags.get();
-                flags & FINISHED == 0 && (flags & ROOT_POLL != 0 || !polling.task.get().is_null())
-            })
+            .try_with(|polling| polling.is_poll() && polling.flags.get() & FINISHED == 0)
             .unwrap_or(false)
     }
 
-    /// Record that the future of the task this thread is polling has finished.
+    /// Record that the future of the task or root this thread is polling has
+    /// finished. Does nothing outside such a poll, where no [`Restore`] would
+    /// clear the flag.
     #[inline]
     fn finish() {
-        let _ = POLLING.try_with(|polling| polling.flags.set(polling.flags.get() | FINISHED));
+        let _ = POLLING.try_with(|polling| {
+            if polling.is_poll() {
+                polling.flags.set(polling.flags.get() | FINISHED);
+            }
+        });
     }
 
     /// Record a wake of `task` if this thread is polling it. Returns whether it
@@ -308,9 +318,17 @@ impl Polling {
 /// The rest of that poll drops the future and sends its result, which wakes
 /// the task that joins it. That wake comes at the end of the poll, so the
 /// joiner does not wait behind the poll, and a parked worker woken to steal it
-/// would usually arrive after this worker has polled it. A future that panics
-/// or is aborted records nothing, so its joiner is still offered to a parked
-/// worker.
+/// would usually arrive after this worker has polled it.
+///
+/// Every wake after the future returned ready uses ordinary placement, not only
+/// the joiner's. A task that the future's final destruction wakes is neither
+/// marked nor offered while alone, so it waits for the rest of the poll. A
+/// future that panics or is aborted records nothing, so its joiner is still
+/// offered to a parked worker.
+///
+/// Every spawn wraps its future. A dedicated or blocking task's future finishes
+/// in its worker's root poll, whose wakes never consult the flag, since that
+/// worker has no run queue.
 pub struct Finishing<F>(
     /// The spawned future, structurally pinned.
     F,
@@ -1403,6 +1421,7 @@ pub mod tests {
         future::{pending, poll_fn},
         marker::PhantomPinned,
         panic::{AssertUnwindSafe, catch_unwind},
+        pin::pin,
         ptr,
         sync::{
             Arc, Barrier,
@@ -2080,6 +2099,27 @@ pub mod tests {
             task.clear();
             retire(&set, task);
         }
+    }
+
+    /// A spawned future that returns ready ends the marking of wakes for the
+    /// rest of the poll that runs it. Outside a poll it leaves the thread's
+    /// empty record alone, which nothing would clear.
+    #[test]
+    fn test_finishing_changes_only_the_record_of_a_poll() {
+        let finish = || {
+            let future = pin!(Finishing::new(async {}));
+            let polled = future.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_ready());
+        };
+
+        finish();
+        POLLING.with(|polling| assert_eq!(polling.flags.get(), 0));
+
+        with_root_poll(|| {
+            assert!(Polling::on_wake());
+            finish();
+            assert!(!Polling::on_wake());
+        });
     }
 
     /// A panicking poll completes its task, which leaves the set, and its
