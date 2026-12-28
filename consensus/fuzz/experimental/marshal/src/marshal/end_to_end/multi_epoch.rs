@@ -73,9 +73,9 @@ use super::{
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
     modes,
     runner::{
-        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, check_ingress,
-        check_ingress_at_end, delivered, heal_mode, highest_delivered, node_task, signer_of,
-        wait_for_targets,
+        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, Recovery, check_ingress,
+        check_ingress_at_end, delivered, heal_mode, highest_delivered, node_task, restarts_of,
+        signer_of, wait_for_targets,
     },
     storage_io::{self, Faults, Restarted, Tasks},
     trace_oracle::{self, TraceProfile},
@@ -2054,17 +2054,30 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 MAX_PENDING_ACKS,
             );
             #[cfg(test)]
-            at_crash.plant(super::runner::seams::take_crash_plant());
+            let plant = super::runner::seams::take_crash_plant();
+            #[cfg(test)]
+            at_crash.plant(plant);
             context.sleep(plan.down).await;
             // Every incarnation that starts, also one that a storage plan
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
             let mut start = async |parent: &deterministic::Context| {
-                let at = node.application.delivered().len();
+                let delivered = node.application.delivered();
+                let at = delivered.len();
+                let bracket = at_crash.bracket_after(
+                    incarnations.last(),
+                    &delivered,
+                    node.application.pending_ack_heights().len(),
+                );
                 let (from, tasks) = cluster
                     .start_honest(&mut oracle, parent, idx, Duration::ZERO)
                     .await;
-                incarnations.push(Restart { at, from });
+                #[cfg(test)]
+                let from = super::runner::seams::recovered(plant, &incarnations, from);
+                incarnations.push(Recovery {
+                    restart: Restart { at, from },
+                    bracket,
+                });
                 (from, tasks)
             };
             let restarted = match faults.as_ref() {
@@ -2076,7 +2089,6 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 }
             };
             if let Restarted::Up(_) = restarted {
-                let from = incarnations[0].from;
                 if faults.as_ref().is_none_or(Faults::checks_restart) {
                     let mailbox = node
                         .mailbox
@@ -2084,13 +2096,13 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                         .clone()
                         .expect("the restarted node is running");
                     at_crash
-                        .check_retained(idx, from, &mailbox, || stores.floors(), &stack)
+                        .check_retained(idx, &incarnations, &mailbox, || stores.floors(), &stack)
                         .await;
                 }
                 fault_budget::healed(idx, Fault::Crashed);
             }
             if !incarnations.is_empty() {
-                restarts.push((idx, incarnations));
+                restarts.push((idx, restarts_of(&incarnations)));
             }
             if let Some(faults) = &faults {
                 faults.check();
@@ -2933,6 +2945,29 @@ mod tests {
         };
         let _forced = seams::force(seams::plans()[1]);
         assert_eq!(run(), run());
+    }
+
+    /// A faulty restart whose first incarnation passes its setup and stops,
+    /// and whose second recovers below its durable height with its blocks
+    /// intact, fails the recovery check.
+    #[test]
+    fn storage_io_multi_epoch_rejects_a_regressed_retry() {
+        use super::super::storage_io::seams;
+        let _forced = seams::force(seams::plans()[1]);
+        seams::plant(seams::Plant::StopAfterSetup);
+        runner_seams::plant_crash(runner_seams::CrashPlant::RegressedRetry);
+        let _planted = CrashPlanted;
+        let message = failure(|| {
+            crash::Crashed {
+                inner: input(2, 3, 2, false, vec![9; 16]),
+                crash: Some(boundary_crash()),
+            }
+            .run(run_multi_epoch::<Mock>);
+        });
+        assert!(
+            message.contains("recovered height 0 is below its durable processed height"),
+            "{message}"
+        );
     }
 
     /// A panic outside the victim during the end checks' reads fails a run
