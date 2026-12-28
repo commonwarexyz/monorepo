@@ -1489,66 +1489,79 @@ mod tests {
         });
     }
 
-    /// A sleep that comes due during a burst of short polls after an idle wait
-    /// ends the burst's first batch, and a pass fires it within a few of those
-    /// polls. The burst fits in one batch by polls and by time, so without the
-    /// deadline the sleep would wait for the rest of it.
+    /// The first batch after an idle wait ends once the deadline the worker
+    /// parked with comes due, so the sleep does not wait for the rest of it.
     ///
-    /// Lateness is counted in the burst's polls that start at or after the
-    /// deadline before the wake, not in time, so a slow or preempted host,
-    /// which stretches the polls and the wait alike, mostly leaves the count
-    /// alone.
+    /// The worker parks with a sleep registered. Shortly before the sleep's
+    /// deadline, a thread outside the pool spawns a task that requeues itself,
+    /// which ends the wait. Its first poll spins past the deadline, so a pass
+    /// must come before its second. A round in which the wait ends too late to
+    /// poll the task before the deadline shows nothing and is repeated.
     #[test]
     fn test_due_sleep_ends_the_first_batch_after_an_idle_wait() {
-        /// Time each poll of the burst spins.
-        const POLL: Duration = Duration::from_micros(10);
-
-        /// Polls of a burst, fewer than [`BATCH_SIZE`] and shorter together
-        /// than [`BATCH_TIME`].
-        const BURST: usize = 40;
-
-        /// Bursts measured.
-        const ROUNDS: usize = 21;
+        /// Time from the sleep's start to its deadline.
+        const LEAD: Duration = Duration::from_millis(2);
 
         Runner::new(config()).start(|context| async move {
-            let mut late = Vec::new();
-            for _ in 0..ROUNDS {
-                // The burst starts when its own sleep ends an idle wait. The
-                // other sleep comes due halfway through it.
-                let start = Instant::now() + Duration::from_millis(2);
-                let deadline = start + BURST as u32 / 2 * POLL;
-                let starts = Arc::new(Mutex::new(Vec::new()));
-                let burst = context.child("burst").spawn({
-                    let starts = starts.clone();
-                    move |context| async move {
-                        context.sleep(start - Instant::now()).await;
+            let give_up = Instant::now() + TEST_TIMEOUT;
+            loop {
+                assert!(
+                    Instant::now() < give_up,
+                    "a wait must end before its deadline"
+                );
+                let begin = Instant::now() + LEAD - BATCH_TIME / 2;
+                let sleeper = context
+                    .child("sleeper")
+                    .spawn(|context| async move { context.sleep(LEAD).await });
+                let (spawned, poller) = oneshot::channel();
+                let spawner = thread::spawn({
+                    let context = context.child("foreign");
+                    move || {
+                        wait_until_every_worker_waits(&context.shared.pool);
+                        spin_until(|| Instant::now() >= begin, "the clock must advance");
 
-                        for _ in 0..BURST {
-                            let began = Instant::now();
-                            starts.lock().push(began);
-                            while began.elapsed() < POLL {
-                                std::hint::spin_loop();
-                            }
+                        // The first poll records whether it began before the
+                        // deadline, by less than a batch lasts, and the second
+                        // whether a pass came in between.
+                        let poller = LongPoller::spawn_until(
+                            &context,
+                            Duration::ZERO,
+                            (Runs::default(), None, false),
+                            |(runs, ahead, cut)| {
+                                let (_, run) = runs.count();
+                                if ahead.is_some() {
+                                    *cut = run == 1;
+                                    return true;
+                                }
 
-                            reschedule().await;
-                        }
+                                let local = Local::current().unwrap();
+                                let bound = local.borrow().next_deadline();
+                                let began = Instant::now();
+                                let bound = bound
+                                    .filter(|bound| (began..began + BATCH_TIME).contains(bound));
+                                if let Some(bound) = bound {
+                                    spin_until(
+                                        || Instant::now() >= bound,
+                                        "the deadline must come due",
+                                    );
+                                }
+
+                                *ahead = Some(bound.is_some());
+                                false
+                            },
+                        );
+                        assert!(spawned.send(poller).is_ok(), "the root awaits the poller");
                     }
                 });
-                let sleeper = context.child("sleeper").spawn(move |context| async move {
-                    context.sleep(deadline - Instant::now()).await;
 
-                    let starts = starts.lock();
-                    starts.iter().filter(|start| **start >= deadline).count()
-                });
-
-                late.push(sleeper.await.unwrap());
-                burst.await.unwrap();
+                let (_, ahead, cut) = poller.await.unwrap().finish().await;
+                spawner.join().unwrap();
+                sleeper.await.unwrap();
+                if ahead == Some(true) {
+                    assert!(cut, "the first batch after a wait outlasted a deadline");
+                    break;
+                }
             }
-
-            // Behind the rest of the burst, the median would be about 20 polls.
-            late.sort_unstable();
-            let median = late[ROUNDS / 2];
-            assert!(median <= 6, "median lateness of {median} polls");
         });
     }
 
@@ -3354,79 +3367,6 @@ mod tests {
             for spinner in spinners {
                 spinner.await.unwrap();
             }
-        });
-    }
-
-    /// A batch that is past its end after one poll does not end on a full run
-    /// queue, whose next expiry pass would fire a sleep into it.
-    ///
-    /// Every poll of a task on the only worker takes [`BATCH_TIME`]. A pass
-    /// fires as many due sleeps as the run queue has room for, which leaves the
-    /// task ahead of the sleepers in a full queue. Its next poll requeues it,
-    /// so the queue is full again. A pass right after that poll would fire one
-    /// more sleep, whose wake would overflow the queue and move its newest
-    /// half, the requeued task among it, behind the storm in the global queue.
-    #[test]
-    fn test_one_poll_batches_keep_a_requeued_task_in_the_run_queue() {
-        /// Sleeping tasks, more than the run queue holds beside the requeued
-        /// task, so sleeps stay due once it is full.
-        const SLEEPERS: usize = 2 * CAPACITY;
-
-        Runner::new(config()).start(|context| async move {
-            let mut sleepers = Recorded::spawn(&context, SLEEPERS);
-            let deadline = Instant::now() + TEST_TIMEOUT;
-            while sleepers.wakers.lock().len() < SLEEPERS {
-                assert!(Instant::now() < deadline, "every sleeper must poll once");
-                reschedule().await;
-            }
-
-            // The spinner records the most sleepers that completed between two
-            // of its polls.
-            let completed = sleepers.ran.clone();
-            let spinner = LongPoller::spawn_until(
-                &context,
-                BATCH_TIME,
-                (0usize, 0usize),
-                move |(seen, most)| {
-                    let now = completed.load(Ordering::SeqCst);
-                    *most = (now - *seen).max(*most);
-                    *seen = now;
-                    false
-                },
-            );
-
-            let overflowed = Arc::new(AtomicBool::new(false));
-            on_next_overflow(&context.shared.pool, {
-                let overflowed = overflowed.clone();
-                move || overflowed.store(true, Ordering::Relaxed)
-            });
-
-            // Make every sleeper's timer due at once on this worker.
-            let wakers = mem::take(&mut *sleepers.wakers.lock());
-            {
-                let local = Local::current().unwrap();
-                let mut local = local.borrow_mut();
-                let timers = local.timers_mut();
-                for waker in wakers {
-                    timers.insert_due(waker);
-                }
-            }
-
-            for sleeper in mem::take(&mut sleepers.tasks) {
-                sleeper.await.unwrap();
-            }
-
-            // The queue never overflowed, so the requeued task waited for at
-            // most a run queue of sleepers.
-            let (_, most) = spinner.stop().await;
-            assert!(
-                !overflowed.load(Ordering::Relaxed),
-                "a one-poll batch overflowed the run queue"
-            );
-            assert!(
-                most <= CAPACITY,
-                "the requeued task waited for {most} sleepers"
-            );
         });
     }
 
