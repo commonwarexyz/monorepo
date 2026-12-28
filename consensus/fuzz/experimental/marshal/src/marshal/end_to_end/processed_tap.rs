@@ -16,7 +16,7 @@ use commonware_consensus::types::Height;
 use commonware_runtime::{
     BlobVersion, Clock, Error, Handle, Metrics, Name, Spawner, Storage, Supervisor,
     signal::Signal,
-    telemetry::metrics::{Metric, Registered, raw},
+    telemetry::metrics::{GaugeValue, Metric, Registered, raw},
 };
 use commonware_utils::sync::Mutex;
 use rand::{TryCryptoRng, TryRng};
@@ -27,7 +27,7 @@ const PROCESSED_HEIGHT: &str = "processed_height";
 
 /// The value of a captured gauge until the actor sets a processed height,
 /// which is never negative.
-const UNSET: i64 = -1;
+const UNSET: GaugeValue = -1;
 
 /// What a [`ProcessedTap`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl ProcessedTap {
             Reading::Unregistered => return Self::default(),
             Reading::Unset => UNSET,
             Reading::Height(height) => {
-                i64::try_from(height.get()).expect("a test height fits a gauge")
+                GaugeValue::try_from(height.get()).expect("a test height fits a gauge")
             }
         };
         let gauge = raw::Gauge::default();
