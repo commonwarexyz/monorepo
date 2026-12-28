@@ -30,8 +30,10 @@
 //!
 //! Wiring reuses the twins split model (one registered identity driven as two
 //! partition-scoped engines via `split_with`), the twins-aware elector with
-//! scripted leaders, chaos's `crash_stop` / durable restart, and byzzfuzz's
-//! bounded post-recovery liveness wait.
+//! scripted leaders, chaos's `crash_stop` / durable restart and single-node
+//! tear (the crash drops or tears the crashed node's unsynced writes before the
+//! restart reads its journal), and byzzfuzz's bounded post-recovery liveness
+//! wait.
 //!
 //! The Byzantine index is not pinned to a constant: the canonical twins
 //! generator elects the LAST index of a symmetry cell, so a low index (0) only
@@ -50,7 +52,7 @@
 
 use super::{
     log,
-    runner::{all_nodes_reached, check_durable_restart},
+    runner::{Tears, all_nodes_reached, check_durable_restart},
 };
 use crate::{
     invariants,
@@ -74,7 +76,7 @@ use commonware_consensus_fuzz_core::{
     progress,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
-    sizes,
+    single_node_tear, sizes,
     utils::Partition,
     yielding_sync,
 };
@@ -125,7 +127,8 @@ const CHAOS_TWINS_LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 /// When the runtime of a run times out: [`progress::DEADLINE_MARGIN`] after the
 /// longest a passing run takes. The pre-crash phase takes at most
 /// [`CHAOS_TWINS_MAX_PRE_CRASH_STEPS`] step windows, the down window at most
-/// [`CHAOS_TWINS_DOWN_STEPS`] paced steps (jitter and window each), and the
+/// [`CHAOS_TWINS_DOWN_STEPS`] paced steps (jitter and window each), the crash's
+/// tear at most [`single_node_tear::UNSYNCED_WAIT`] for unsynced work, and the
 /// liveness phase at most its window plus the paced step that starts just
 /// before the window ends. A run still going then is stuck, and a missed window
 /// fails first with its own message.
@@ -134,7 +137,12 @@ fn runtime_deadline() -> Duration {
     let pre_crash = CHAOS_TWINS_STEP_TIMEOUT
         * u32::try_from(CHAOS_TWINS_MAX_PRE_CRASH_STEPS).expect("the cap fits");
     let down = paced * u32::try_from(CHAOS_TWINS_DOWN_STEPS).expect("the cap fits");
-    pre_crash + down + CHAOS_TWINS_LIVENESS_WINDOW + paced + progress::DEADLINE_MARGIN
+    pre_crash
+        + down
+        + single_node_tear::UNSYNCED_WAIT
+        + CHAOS_TWINS_LIVENESS_WINDOW
+        + paced
+        + progress::DEADLINE_MARGIN
 }
 
 /// The honest managed reporter type: the recording reporter over the twins
@@ -558,7 +566,7 @@ async fn restart_honest<P: Simplex>(
         ctx,
         oracle,
         participants,
-        mv.scheme().clone(),
+        P::restart_scheme(mv.scheme(), commonware_consensus_fuzz_core::NAMESPACE),
         validator,
         elector,
         relay,
@@ -676,6 +684,8 @@ async fn paced_step<P: Simplex>(
 pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
     // Syncs of every engine suspend, so a restart can land while one is in flight.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    // The crash tears the crashed node's unsynced writes, as a Chaos crash does.
+    let _tear = single_node_tear::scope();
     input.configuration = N4F1C3;
     input.partition = Partition::Connected;
     input.degraded_network = false;
@@ -689,6 +699,7 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
         .with_timeout(Some(runtime_deadline()));
     let _sizes = input.sizes_enable.then(|| sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(cfg);
+    let mut tears = Tears::<PublicKeyOf<P>>::new(&input);
 
     executor.start(|mut context| async move {
         let (mut oracle, participants, schemes, mut registrations) =
@@ -866,7 +877,12 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
             crate::check_honest_blocks(&oracle, &participants, &HashSet::from([byz])).await;
             return;
         }
+        // The tear lands after the crash and before the restart reads the
+        // journal.
+        let partition = managed[crash_slot].partition().to_string();
+        let plan = tears.plan(&context, &partition).await;
         lifecycle::crash_stop(&mut managed[crash_slot]).await;
+        tears.tear(&context, crash, &partition, plan).await;
         log::push(format!("crash byz={byz} crash={crash} down_steps={down_steps}"));
 
         // Phase B: hold the outage across the Byzantine leader's term.
@@ -970,13 +986,17 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
 
 #[cfg(test)]
 mod tests {
+    use super::super::{log, runner::seams};
     use crate::{
         ChaosTwins, CodeCoverage, fuzz,
         invariants::{Plant, plant},
         tests::{SEED, test_input},
     };
     use commonware_consensus::types::TermLength;
-    use commonware_consensus_fuzz_core::SimplexCertificateMock;
+    use commonware_consensus_fuzz_core::{
+        SimplexCertificateMock,
+        simplex::{SimplexCertificateMockCountingRestarts, restart_schemes},
+    };
     use std::{
         cell::Cell,
         panic::{self, AssertUnwindSafe},
@@ -1005,6 +1025,51 @@ mod tests {
         if let Err(payload) = result {
             panic::resume_unwind(payload);
         }
+    }
+
+    /// A live control of the single-node tear of the crash: the planted
+    /// shadow counts no write as synced and every plan is clean, so the tear
+    /// cuts the votes the crashed node reported since its last open, which the
+    /// durability check of the restart then misses. A crash that tears
+    /// nothing, or tears another partition, passes the check.
+    #[test]
+    fn a_tear_that_cuts_synced_votes_fails_the_restart() {
+        let _episode = crate::chaos::episode_held();
+        let _ = log::take();
+        let _planted = seams::plant(seams::Plant::TearForgetsSyncs);
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            super::run::<SimplexCertificateMock>(test_input(SEED, 3, TermLength::ONE))
+        }));
+        let lines = log::take();
+        assert!(
+            lines.iter().any(|line| line.starts_with("tear node=")),
+            "the run must tear its crashed node: {lines:#?}"
+        );
+        let payload = result.expect_err("the torn restart must fail");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("an invariant fails with a formatted message");
+        assert!(
+            message.contains("Invariant violation: validator "),
+            "{message}"
+        );
+    }
+
+    /// The durable restart of the crashed node rebuilds its scheme through
+    /// `Simplex::restart_scheme`, once.
+    #[test]
+    fn the_restart_rebuilds_the_scheme_through_the_hook() {
+        let _episode = crate::chaos::episode_held();
+        let _ = log::take();
+        let before = restart_schemes();
+        super::run::<SimplexCertificateMockCountingRestarts>(test_input(SEED, 3, TermLength::ONE));
+        let lines = log::take();
+        assert!(
+            lines.iter().any(|line| line.starts_with("recover crash=")),
+            "the run must restart its crashed node: {lines:#?}"
+        );
+        assert_eq!(restart_schemes() - before, 1);
     }
 
     #[test]
