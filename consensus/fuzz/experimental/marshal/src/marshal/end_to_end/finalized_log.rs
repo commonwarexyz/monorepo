@@ -82,6 +82,8 @@ impl FinalizedLog {
         LoggedCertificates {
             inner,
             record: Arc::new(move |finalization| log.certify(&provider, finalization)),
+            #[cfg(test)]
+            failed_read: super::storage_io::seams::take_failed_read(),
         }
     }
 
@@ -250,6 +252,9 @@ type Record<T> = Arc<
 pub(crate) struct LoggedCertificates<T: Certificates> {
     inner: T,
     record: Record<T>,
+    /// The read a planted test failure ends the actor on.
+    #[cfg(test)]
+    failed_read: Option<super::storage_io::seams::FailedRead>,
 }
 
 impl<T: Certificates> Certificates for LoggedCertificates<T> {
@@ -289,6 +294,10 @@ impl<T: Certificates> Certificates for LoggedCertificates<T> {
         &self,
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
+        #[cfg(test)]
+        if let (Some(failed_read), Identifier::Index(index)) = (&self.failed_read, &id) {
+            failed_read.check(*index);
+        }
         self.inner.get(id).await
     }
 

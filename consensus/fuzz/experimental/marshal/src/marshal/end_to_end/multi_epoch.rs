@@ -72,6 +72,7 @@ use super::{
     input::{MAX_TWINS_ROUNDS, MarshalDisrupterExt},
     invariants::{self, FinalizationTap, HonestFinalizations, Liveness, Restart},
     modes,
+    processed_tap::{ProcessedTap, TappedContext},
     runner::{
         MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, Recovery, check_ingress,
         check_ingress_at_end, delivered, heal_mode, highest_delivered, node_task, restarts_of,
@@ -1122,14 +1123,14 @@ impl<P: MultiEpochSimplex> Cluster<P> {
 
     /// Starts honest node `idx` with every task under `parent`; `ack_delay` makes
     /// its application slow to acknowledge. Returns the height its marshal
-    /// dispatches first.
+    /// dispatches first with the processed height its actor records.
     async fn start_honest(
         &self,
         oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
         parent: &deterministic::Context,
         idx: usize,
         ack_delay: Duration,
-    ) -> (Height, Tasks) {
+    ) -> ((Height, ProcessedTap), Tasks) {
         let validator = self.participants[idx].clone();
         let node = self.nodes[idx].clone();
         let context = parent
@@ -1233,8 +1234,12 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             idx,
             &self.stack,
         );
+        let processed = ProcessedTap::default();
         let (actor, mailbox, floor) = Actor::<_, Standard<B<P>>, _, _, _, _, _, Exact>::init(
-            storage("actor"),
+            wrap_context(
+                TappedContext::new(context.child("actor"), processed.clone()),
+                &prefix,
+            ),
             finalizations,
             blocks,
             config,
@@ -1332,7 +1337,10 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         let orchestrator_task = context
             .child("orchestrator")
             .spawn(move |context| orchestrator.run(context));
-        (dispatch_from, Tasks::new([actor_task, orchestrator_task]))
+        (
+            (dispatch_from, processed),
+            Tasks::new([actor_task, orchestrator_task]),
+        )
     }
 }
 
@@ -2064,12 +2072,8 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             let mut start = async |parent: &deterministic::Context| {
                 let delivered = node.application.delivered();
                 let at = delivered.len();
-                let bracket = at_crash.bracket_after(
-                    incarnations.last(),
-                    &delivered,
-                    node.application.pending_ack_heights().len(),
-                );
-                let (from, tasks) = cluster
+                let bracket = at_crash.bracket_after(incarnations.last(), &delivered);
+                let ((from, processed), tasks) = cluster
                     .start_honest(&mut oracle, parent, idx, Duration::ZERO)
                     .await;
                 #[cfg(test)]
@@ -2077,6 +2081,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 incarnations.push(Recovery {
                     restart: Restart { at, from },
                     bracket,
+                    processed,
                 });
                 (from, tasks)
             };
