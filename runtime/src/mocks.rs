@@ -1286,7 +1286,7 @@ impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
             .batches
             .lock()
             .push_back((removals, after, sender));
-        crate::Removal::submitted(Handle::from_receiver(receiver))
+        crate::Removal::from_receiver(receiver)
     }
 }
 
@@ -2207,6 +2207,22 @@ mod tests {
             assert!(removes.is_empty());
             assert!(!removes.release_one(&storage).await);
             assert_eq!(context.scan("deferred").await.unwrap(), vec![b"b".to_vec()]);
+        });
+    }
+
+    /// A peek with no cooperative budget must still observe a later release.
+    #[test]
+    fn deferred_removal_is_visible_without_budget() {
+        let (context, removes) = DeferredRemoveContext::new(Storage::new());
+        with_last_budget_unit(async {
+            tokio::task::consume_budget().await;
+            let batch = vec![("deferred".to_string(), b"missing".to_vec())];
+            let removal = context.start_remove_many(batch, None).await;
+            assert!(removal.peek().is_none());
+
+            // Memory storage finishes the batch without yielding to Tokio.
+            assert!(removes.release_one(&context.inner).await);
+            assert!(matches!(removal.peek(), Some(Err(Error::BlobMissing(..)))));
         });
     }
 

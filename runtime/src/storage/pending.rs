@@ -65,8 +65,8 @@ pub(super) struct Hooks {
     /// Pause the next admission before it inspects the name's entry, letting predecessor work
     /// retire.
     pub(super) before_admit: Mutex<Option<(OneshotSender<()>, MpscReceiver<()>)>>,
-    /// Pause the next removal that kept a blob open across its unlink once it has released the
-    /// namespace, before it closes the blob.
+    /// Pause the next removal that kept a blob open across its unlink once it has delivered its
+    /// result and released the namespace, before it closes the blob.
     pub(super) before_close: Mutex<Option<(OneshotSender<()>, MpscReceiver<()>)>>,
 }
 
@@ -122,7 +122,7 @@ type Receiver = watch::Receiver<bool>;
 pub(crate) type Sender = watch::Sender<bool>;
 
 impl Pending {
-    /// Admit an open while the backend holds its namespace lock. `existing` reports whether
+    /// Admit an open during its exclusive directory turn. `existing` reports whether
     /// the file already had a valid header. Without one, the open starts a new incarnation,
     /// discards the name's previous durability state, and detaches any handle left from the
     /// previous incarnation.

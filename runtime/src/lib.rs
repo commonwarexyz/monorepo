@@ -916,6 +916,9 @@ stability_scope!(BETA {
         /// the default does, so an operation overlapping a pending call may observe part of the
         /// batch.
         ///
+        /// A later operation can observe the removals before the batch reports its result.
+        /// Await the [Removal] to learn whether the batch succeeded.
+        ///
         /// # Shutdown
         ///
         /// A batch still waiting for its turn when the runtime shuts down may be abandoned, leaving
